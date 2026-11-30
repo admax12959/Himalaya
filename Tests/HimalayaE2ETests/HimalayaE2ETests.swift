@@ -246,7 +246,42 @@ struct HimalayaE2ETests {
             </dict></plist>
             """
             try Data(hPlist.utf8).write(to: helperApp.appendingPathComponent("Contents/Info.plist"))
+
+            let helperEntURL = dir.appendingPathComponent("mock-helper-entitlements.plist")
+            let helperEnt = """
+            <?xml version="1.0" encoding="UTF-8"?>
+            <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+            <plist version="1.0"><dict>
+                <key>com.apple.security.cs.allow-jit</key><true/>
+            </dict></plist>
+            """
+            try Data(helperEnt.utf8).write(to: helperEntURL)
+            let (hSignRC, _, hSignErr) = try runProcess(
+                URL(fileURLWithPath: "/usr/bin/codesign"),
+                args: ["--force", "--sign", "-", "--options", "runtime", "--entitlements", helperEntURL.path, helperApp.path],
+                env: [:]
+            )
+            #expect(hSignRC == 0, "Failed signing mock helper: \(hSignErr)")
         }
+
+        // Pre-sign MockTarget.app with Electron-equivalent entitlements (allow-jit + apple-events)
+        // so E2E 4 proves RuntimeBuilder preserves original main-binary entitlements after swapping launcher.
+        let mainEntURL = dir.appendingPathComponent("mock-main-entitlements.plist")
+        let mainEnt = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>com.apple.security.cs.allow-jit</key><true/>
+            <key>com.apple.security.automation.apple-events</key><true/>
+        </dict></plist>
+        """
+        try Data(mainEnt.utf8).write(to: mainEntURL)
+        let (mSignRC, _, mSignErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--force", "--sign", "-", "--options", "runtime", "--entitlements", mainEntURL.path, appURL.path],
+            env: [:]
+        )
+        #expect(mSignRC == 0, "Failed signing mock app: \(mSignErr)")
 
         return appURL
     }
@@ -362,6 +397,32 @@ struct HimalayaE2ETests {
 
         #expect(stageBox.all() == RuntimeBuildStage.allCases)
         #expect(builder.verifySignature(at: runtimeApp))
+
+        // Regression guard: original main-binary Electron entitlements (allow-jit, apple-events) MUST
+        // survive on MockTarget.real, MockTarget.app, and nested Helper.app alongside DYLD entitlements.
+        let realExecURL = runtimeApp.appendingPathComponent("Contents/MacOS/MockTarget.real")
+        let helperURL = runtimeApp.appendingPathComponent("Contents/Frameworks/MockTarget Helper.app")
+        for targetURL in [realExecURL, runtimeApp] {
+            let (entRC, entOut, entErr) = try runProcess(
+                URL(fileURLWithPath: "/usr/bin/codesign"),
+                args: ["-d", "--entitlements", "-", "--xml", targetURL.path],
+                env: [:]
+            )
+            #expect(entRC == 0, "codesign -d failed for \(targetURL.lastPathComponent): \(entErr)")
+            #expect(entOut.contains("com.apple.security.cs.allow-jit"), "allow-jit lost on \(targetURL.lastPathComponent)")
+            #expect(entOut.contains("com.apple.security.automation.apple-events"), "apple-events lost on \(targetURL.lastPathComponent)")
+            #expect(entOut.contains("com.apple.security.cs.allow-dyld-environment-variables"))
+            #expect(entOut.contains("com.apple.security.cs.disable-library-validation"))
+        }
+        let (hEntRC, hEntOut, hEntErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["-d", "--entitlements", "-", "--xml", helperURL.path],
+            env: [:]
+        )
+        #expect(hEntRC == 0, "codesign -d failed for helper: \(hEntErr)")
+        #expect(hEntOut.contains("com.apple.security.cs.allow-jit"))
+        #expect(hEntOut.contains("com.apple.security.cs.allow-dyld-environment-variables"))
+        #expect(hEntOut.contains("com.apple.security.cs.disable-library-validation"))
 
         // Start mock SOCKS5 server #1 and hot-write external proxy.env
         let server1 = try E2ESocks5MockServer()

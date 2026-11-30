@@ -190,7 +190,11 @@ public struct RuntimeBuilder: Sendable {
                 }
             }
 
-            let mainEntURL = try writeMergedEntitlementsSync(for: prep.stagedAppURL, index: 9999, in: entTempDir)
+            // IMPORTANT: Stage 2 already moved the original executable to `installed.realExecURL`
+            // and placed `HimalayaGateLauncher` at `installed.origExecURL`. Reading entitlements from
+            // `prep.stagedAppURL` would read the unsigned/entitlement-free launcher and wipe
+            // Electron's `com.apple.security.cs.allow-jit`, causing V8 SIGTRAP on Apple Silicon.
+            let mainEntURL = try writeMergedEntitlementsSync(for: installed.realExecURL, index: 9999, in: entTempDir)
             try adHocSignSync(target: installed.realExecURL, entitlementsURL: mainEntURL)
             try adHocSignSync(target: installed.origExecURL, entitlementsURL: mainEntURL)
             try adHocSignSync(target: prep.stagedAppURL, entitlementsURL: mainEntURL)
@@ -292,7 +296,9 @@ public struct RuntimeBuilder: Sendable {
                 }
             }
 
-            let mainEntURL = try await writeMergedEntitlementsAsync(for: prep.stagedAppURL, index: 9999, in: entTempDir)
+            // IMPORTANT: Extract entitlements from `installed.realExecURL` (original binary before re-sign),
+            // never `prep.stagedAppURL` (whose main executable was already swapped to HimalayaGateLauncher).
+            let mainEntURL = try await writeMergedEntitlementsAsync(for: installed.realExecURL, index: 9999, in: entTempDir)
             try await adHocSignAsync(target: installed.realExecURL, entitlementsURL: mainEntURL)
             try await adHocSignAsync(target: installed.origExecURL, entitlementsURL: mainEntURL)
             try await adHocSignAsync(target: prep.stagedAppURL, entitlementsURL: mainEntURL)
@@ -462,7 +468,7 @@ public struct RuntimeBuilder: Sendable {
 
     private func writeMergedEntitlementsSync(for targetURL: URL, index: Int, in dir: URL) throws -> URL {
         let existing = parseEntitlementsOutput(
-            runToolSync("/usr/bin/codesign", ["-d", "--entitlements", ":-", targetURL.path])
+            runToolSync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", targetURL.path])
         )
         let merged = try EntitlementsMerger.merge(existingPlistData: existing)
         let url = dir.appendingPathComponent("ent-\(index).plist")
@@ -472,7 +478,7 @@ public struct RuntimeBuilder: Sendable {
 
     private func writeMergedEntitlementsAsync(for targetURL: URL, index: Int, in dir: URL) async throws -> URL {
         let existing = parseEntitlementsOutput(
-            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", ":-", targetURL.path])
+            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", targetURL.path])
         )
         let merged = try EntitlementsMerger.merge(existingPlistData: existing)
         let url = dir.appendingPathComponent("ent-\(index).plist")
