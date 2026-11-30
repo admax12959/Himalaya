@@ -44,6 +44,8 @@ private struct GUISmokeReport: Codable, Sendable {
     let autoExpandAt900OK: Bool
     let windowBackgroundDragDisabled: Bool
     let unifiedCompactToolbarConfigured: Bool
+    let scrollViewsChecked: Int
+    let allOverlayScrollersOK: Bool
     let trafficLights: TrafficLightMetrics
     let elapsedMs: Int
     let failures: [String]
@@ -56,6 +58,7 @@ private final class GUISmokeState {
     let managedProxyViewModel: ProxyHubViewModel
     let externalProxyViewModel: ProxyHubViewModel
     let antigravityViewModel: AntigravityViewModel
+    let logsViewModel: LogsViewModel
     let navigation: WorkspaceNavigationState
     var useExternalProxy: Bool = false
 
@@ -171,6 +174,11 @@ private final class GUISmokeState {
             overrideRuntimeExists: true,
             overrideHomebrewAvailable: true
         )
+        self.logsViewModel = LogsViewModel(
+            preferencesController: self.preferencesController,
+            enableIO: false,
+            overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
+        )
         self.navigation = WorkspaceNavigationState()
     }
 }
@@ -201,6 +209,8 @@ private struct GUISmokeRootView: View {
                 ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
             case .antigravity:
                 AntigravityModuleView(viewModel: state.antigravityViewModel, l10n: l10n)
+            case .logs:
+                LogsModuleView(viewModel: state.logsViewModel, l10n: l10n)
             case .settings:
                 SettingsModuleView(preferencesController: state.preferencesController, l10n: l10n)
             }
@@ -221,7 +231,45 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
     private var manualExpandOK = false
     private var autoCollapseAt640OK = false
     private var autoExpandAt900OK = false
+    private var scrollViewsChecked = 0
+    private var allOverlayScrollersOK = true
+    private var scrollerFailures: [String] = []
     private var completed = false
+
+    private func auditOverlayScrollers(context label: String) {
+        guard let rootView = window?.contentView else {
+            allOverlayScrollersOK = false
+            scrollerFailures.append("[\(label)] Missing window contentView during scroller audit")
+            return
+        }
+        rootView.layoutSubtreeIfNeeded()
+        let scrollViews = collectScrollViews(in: rootView)
+        guard !scrollViews.isEmpty else {
+            allOverlayScrollersOK = false
+            scrollerFailures.append("[\(label)] Expected at least 1 NSScrollView, found 0")
+            return
+        }
+        for (index, scrollView) in scrollViews.enumerated() {
+            scrollViewsChecked += 1
+            if scrollView.scrollerStyle != .overlay || !scrollView.autohidesScrollers {
+                allOverlayScrollersOK = false
+                scrollerFailures.append(
+                    "[\(label)] NSScrollView[\(index)] violated overlay contract (scrollerStyle=\(scrollView.scrollerStyle.rawValue), autohidesScrollers=\(scrollView.autohidesScrollers))"
+                )
+            }
+        }
+    }
+
+    private func collectScrollViews(in view: NSView) -> [NSScrollView] {
+        var result: [NSScrollView] = []
+        if let scrollView = view as? NSScrollView {
+            result.append(scrollView)
+        }
+        for subview in view.subviews {
+            result.append(contentsOf: collectScrollViews(in: subview))
+        }
+        return result
+    }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -257,33 +305,46 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             exit(1)
         }
 
-        // Step 1: Switch .proxy from managedSingBox -> external
+        // Step 1: Audit .proxy:managed scrollers, then switch .proxy from managedSingBox -> external
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
             guard let self else { return }
+            self.auditOverlayScrollers(context: "proxy:managed")
             self.state.useExternalProxy = true
             self.modulesVisited.append("proxy:external")
             self.window?.displayIfNeeded()
         }
 
-        // Step 2: Switch to .antigravity
+        // Step 2: Audit .proxy:external scrollers, then switch to .antigravity
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.44) { [weak self] in
             guard let self else { return }
+            self.auditOverlayScrollers(context: "proxy:external")
             self.state.navigation.selectModule(.antigravity)
             self.modulesVisited.append("antigravity")
             self.window?.displayIfNeeded()
         }
 
-        // Step 3: Switch to .settings
+        // Step 3: Audit .antigravity scrollers, then switch to .logs
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) { [weak self] in
             guard let self else { return }
+            self.auditOverlayScrollers(context: "antigravity")
+            self.state.navigation.selectModule(.logs)
+            self.modulesVisited.append("logs")
+            self.window?.displayIfNeeded()
+        }
+
+        // Step 4: Audit .logs scrollers, then switch to .settings
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.88) { [weak self] in
+            guard let self else { return }
+            self.auditOverlayScrollers(context: "logs")
             self.state.navigation.selectModule(.settings)
             self.modulesVisited.append("settings")
             self.window?.displayIfNeeded()
         }
 
-        // Step 4: Switch back to .proxy (managed) and trigger SidebarMachine manual collapse
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.88) { [weak self] in
+        // Step 5: Audit .settings scrollers, then switch back to .proxy (managed) and trigger SidebarMachine manual collapse
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.10) { [weak self] in
             guard let self else { return }
+            self.auditOverlayScrollers(context: "settings")
             self.state.useExternalProxy = false
             self.state.navigation.selectModule(.proxy)
             self.modulesVisited.append("proxy:managed")
@@ -292,16 +353,16 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             self.window?.displayIfNeeded()
         }
 
-        // Step 5: Trigger SidebarMachine manual expand
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.10) { [weak self] in
+        // Step 6: Trigger SidebarMachine manual expand
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.32) { [weak self] in
             guard let self else { return }
             self.state.navigation.toggleSidebar()
             self.manualExpandOK = !self.state.navigation.sidebarMachine.isCollapsed
             self.window?.displayIfNeeded()
         }
 
-        // Step 6: Real window.setFrame 900x640 -> 640x560 (verifies hysteresis auto-collapse)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.32) { [weak self] in
+        // Step 7: Real window.setFrame 900x640 -> 640x560 (verifies hysteresis auto-collapse)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.54) { [weak self] in
             guard let self, let win = self.window else { return }
             let cur = win.frame
             let narrow = NSRect(x: cur.origin.x, y: cur.maxY - 560, width: 640, height: 560)
@@ -309,8 +370,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.contentView?.layoutSubtreeIfNeeded()
         }
 
-        // Step 7: Record 640x560 auto-collapse, then resize back to 900x640 (verifies lockout-free auto-expand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.58) { [weak self] in
+        // Step 8: Record 640x560 auto-collapse, then resize back to 900x640 (verifies lockout-free auto-expand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.80) { [weak self] in
             guard let self, let win = self.window else { return }
             self.autoCollapseAt640OK = self.state.navigation.sidebarMachine.isCollapsed
             let cur = win.frame
@@ -319,8 +380,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.contentView?.layoutSubtreeIfNeeded()
         }
 
-        // Step 8: Validate traffic lights, chrome invariants, emit JSON report, and exit cleanly
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.84) { [weak self] in
+        // Step 9: Validate traffic lights, scrollers, chrome invariants, emit JSON report, and exit cleanly
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.06) { [weak self] in
             self?.finishAndExit()
         }
     }
@@ -330,6 +391,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         completed = true
 
         self.autoExpandAt900OK = !state.navigation.sidebarMachine.isCollapsed
+        auditOverlayScrollers(context: "final")
 
         guard let win = window else {
             fputs("{\"guiSmoke\":\"fail\",\"failures\":[\"Window missing\"]}\n", stderr)
@@ -364,6 +426,13 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !autoExpandAt900OK { failures.append("SidebarMachine failed auto-expand recovery at 900x640") }
         if !backgroundDragDisabled { failures.append("window.isMovableByWindowBackground was not false") }
         if !unifiedCompactConfigured { failures.append("NSToolbar(.unifiedCompact) not configured") }
+        if scrollViewsChecked == 0 {
+            allOverlayScrollersOK = false
+            failures.append("No NSScrollViews checked during GUI smoke run")
+        }
+        if !allOverlayScrollersOK {
+            failures.append(contentsOf: scrollerFailures)
+        }
         if !(closePresent && miniPresent && zoomPresent) {
             failures.append("One or more native traffic-light buttons missing")
         }
@@ -384,6 +453,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             autoExpandAt900OK: autoExpandAt900OK,
             windowBackgroundDragDisabled: backgroundDragDisabled,
             unifiedCompactToolbarConfigured: unifiedCompactConfigured,
+            scrollViewsChecked: scrollViewsChecked,
+            allOverlayScrollersOK: allOverlayScrollersOK,
             trafficLights: GUISmokeReport.TrafficLightMetrics(
                 closePresent: closePresent,
                 miniaturizePresent: miniPresent,

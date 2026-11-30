@@ -35,6 +35,7 @@ public struct TemplateEditorSheet: View {
                 .font(.system(size: 12, design: .monospaced))
                 .autocorrectionDisabled(true)
                 .scrollContentBackground(.hidden)
+                .himalayaOverlayScrollers()
                 .padding(10)
                 .background(
                     HimalayaColor.inputSurface(isDark),
@@ -119,7 +120,7 @@ public struct ConfigPreviewSheet: View {
                 .keyboardShortcut(.cancelAction)
             }
 
-            ScrollView([.vertical, .horizontal]) {
+            HimalayaScrollView([.vertical, .horizontal]) {
                 Text(verbatim: compiledText)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))

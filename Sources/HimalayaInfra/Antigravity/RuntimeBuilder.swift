@@ -94,12 +94,38 @@ public struct RuntimeBuilder: Sendable {
 
     public func verifySignature(at appURL: URL) -> Bool {
         let res = runToolSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
-        return res.exitCode == 0
+        if res.exitCode == 0 {
+            AppLogCenter.shared.debug(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Signature verified for \(appURL.lastPathComponent)"
+            )
+            return true
+        }
+        AppLogCenter.shared.warning(
+            category: .runtime,
+            source: "RuntimeBuilder",
+            "Signature verification failed for \(appURL.lastPathComponent): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+        )
+        return false
     }
 
     public func verifySignatureAsync(at appURL: URL) async -> Bool {
         let res = await runToolAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", appURL.path])
-        return res.exitCode == 0
+        if res.exitCode == 0 {
+            AppLogCenter.shared.debug(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Signature verified for \(appURL.lastPathComponent)"
+            )
+            return true
+        }
+        AppLogCenter.shared.warning(
+            category: .runtime,
+            source: "RuntimeBuilder",
+            "Signature verification failed for \(appURL.lastPathComponent): \(res.stderr.trimmingCharacters(in: .whitespacesAndNewlines))"
+        )
+        return false
     }
 
     // MARK: - Synchronous Build Execution
@@ -118,8 +144,15 @@ public struct RuntimeBuilder: Sendable {
         defer { cleanupStagingDir(prep.stagingDir) }
 
         do {
+            AppLogCenter.shared.info(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Starting isolated runtime build for \(sourceAppURL.lastPathComponent)"
+            )
+
             // Stage 1: stagingCopy
             onStage?(.stagingCopy)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 1/6: stagingCopy")
             let copyRes = runToolSync("/usr/bin/ditto", [sourceAppURL.path, prep.stagedAppURL.path])
             guard copyRes.exitCode == 0 else {
                 throw RuntimeBuilderError.stageFailed(.stagingCopy, copyRes.stderr)
@@ -128,17 +161,20 @@ public struct RuntimeBuilder: Sendable {
 
             // Stage 2: installingPayloads
             onStage?(.installingPayloads)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 2/6: installingPayloads")
             let installed = try installPayloads(stagedAppURL: prep.stagedAppURL, payloads: payloads)
             _ = machine.transition(event: .stageSucceeded)
 
             // Stage 3: rewritingPlists / entitlements preparation
             onStage?(.rewritingPlists)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 3/6: rewritingPlists")
             let entTempDir = prep.stagingDir.appendingPathComponent("entitlements", isDirectory: true)
             try fm.createDirectory(at: entTempDir, withIntermediateDirectories: true)
             _ = machine.transition(event: .stageSucceeded)
 
             // Stage 4: signing (strip xattrs, then bottom-up: dylib -> nested helper apps -> real exec -> main exec -> app)
             onStage?(.signing)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 4/6: signing")
             let xattrRes = runToolSync("/usr/bin/xattr", ["-cr", prep.stagedAppURL.path])
             if xattrRes.exitCode != 0 {
                 Self.logger.debug("xattr -cr on staged app returned \(xattrRes.exitCode): \(xattrRes.stderr, privacy: .public)")
@@ -162,6 +198,7 @@ public struct RuntimeBuilder: Sendable {
 
             // Stage 5: verifying (`codesign --verify --deep --strict`)
             onStage?(.verifying)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 5/6: verifying")
             let verify = runToolSync("/usr/bin/codesign", ["--verify", "--deep", "--strict", prep.stagedAppURL.path])
             guard verify.exitCode == 0 else {
                 throw RuntimeBuilderError.stageFailed(.verifying, verify.stderr)
@@ -170,14 +207,25 @@ public struct RuntimeBuilder: Sendable {
 
             // Stage 6: swapping (atomic swap preserving previous valid copy if swap fails)
             onStage?(.swapping)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 6/6: swapping")
             try swapStagedApp(stagedAppURL: prep.stagedAppURL, finalAppURL: prep.finalAppURL)
             _ = machine.transition(event: .stageSucceeded)
 
+            AppLogCenter.shared.info(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Completed isolated runtime build for \(prep.finalAppURL.lastPathComponent)"
+            )
             return prep.finalAppURL
         } catch {
             _ = machine.transition(event: .stageFailed)
             Self.logger.error(
                 "Isolated runtime build failed (preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription, privacy: .public)"
+            )
+            AppLogCenter.shared.error(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Isolated runtime build failed (preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription)"
             )
             throw error
         }
@@ -198,8 +246,15 @@ public struct RuntimeBuilder: Sendable {
         defer { cleanupStagingDir(prep.stagingDir) }
 
         do {
+            AppLogCenter.shared.info(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Starting isolated runtime async build for \(sourceAppURL.lastPathComponent)"
+            )
+
             // Stage 1: stagingCopy
             onStage?(.stagingCopy)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 1/6: stagingCopy")
             let copyRes = await runToolAsync("/usr/bin/ditto", [sourceAppURL.path, prep.stagedAppURL.path])
             guard copyRes.exitCode == 0 else {
                 throw RuntimeBuilderError.stageFailed(.stagingCopy, copyRes.stderr)
@@ -208,17 +263,20 @@ public struct RuntimeBuilder: Sendable {
 
             // Stage 2: installingPayloads
             onStage?(.installingPayloads)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 2/6: installingPayloads")
             let installed = try installPayloads(stagedAppURL: prep.stagedAppURL, payloads: payloads)
             _ = machine.transition(event: .stageSucceeded)
 
             // Stage 3: rewritingPlists / entitlements preparation
             onStage?(.rewritingPlists)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 3/6: rewritingPlists")
             let entTempDir = prep.stagingDir.appendingPathComponent("entitlements", isDirectory: true)
             try FileManager.default.createDirectory(at: entTempDir, withIntermediateDirectories: true)
             _ = machine.transition(event: .stageSucceeded)
 
             // Stage 4: signing (strip xattrs, then bottom-up)
             onStage?(.signing)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 4/6: signing")
             let xattrRes = await runToolAsync("/usr/bin/xattr", ["-cr", prep.stagedAppURL.path])
             if xattrRes.exitCode != 0 {
                 Self.logger.debug("xattr -cr on staged app returned \(xattrRes.exitCode): \(xattrRes.stderr, privacy: .public)")
@@ -242,6 +300,7 @@ public struct RuntimeBuilder: Sendable {
 
             // Stage 5: verifying (`codesign --verify --deep --strict`)
             onStage?(.verifying)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 5/6: verifying")
             let verify = await runToolAsync("/usr/bin/codesign", ["--verify", "--deep", "--strict", prep.stagedAppURL.path])
             guard verify.exitCode == 0 else {
                 throw RuntimeBuilderError.stageFailed(.verifying, verify.stderr)
@@ -250,14 +309,25 @@ public struct RuntimeBuilder: Sendable {
 
             // Stage 6: swapping
             onStage?(.swapping)
+            AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 6/6: swapping")
             try swapStagedApp(stagedAppURL: prep.stagedAppURL, finalAppURL: prep.finalAppURL)
             _ = machine.transition(event: .stageSucceeded)
 
+            AppLogCenter.shared.info(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Completed isolated runtime async build for \(prep.finalAppURL.lastPathComponent)"
+            )
             return prep.finalAppURL
         } catch {
             _ = machine.transition(event: .stageFailed)
             Self.logger.error(
                 "Isolated runtime async build failed (preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription, privacy: .public)"
+            )
+            AppLogCenter.shared.error(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Isolated runtime async build failed (preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription)"
             )
             throw error
         }

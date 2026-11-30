@@ -115,7 +115,22 @@ public enum ProxyAutoDetector {
                     found.append(item)
                 }
             }
-            return found.sorted { $0.socksPort < $1.socksPort }
+            let sorted = found.sorted { $0.socksPort < $1.socksPort }
+            if sorted.isEmpty {
+                AppLogCenter.shared.debug(
+                    category: .proxy,
+                    source: "ProxyAutoDetector",
+                    "Scanned \(specs.count) local proxy preset(s): no active SOCKS5 endpoint detected"
+                )
+            } else {
+                let summary = sorted.map { "\($0.preset.rawValue)@\($0.host):\($0.socksPort)(\($0.latencyMs)ms)" }.joined(separator: ", ")
+                AppLogCenter.shared.info(
+                    category: .proxy,
+                    source: "ProxyAutoDetector",
+                    "Scanned \(specs.count) local proxy preset(s): detected \(sorted.count) candidate(s) [\(summary)]"
+                )
+            }
+            return sorted
         }
     }
 }

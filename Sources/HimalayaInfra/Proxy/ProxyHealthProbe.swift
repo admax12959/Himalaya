@@ -48,6 +48,11 @@ public enum ProxyHealthProbe {
         do {
             try config.validate()
         } catch {
+            AppLogCenter.shared.warning(
+                category: .proxy,
+                source: "ProxyHealthProbe",
+                "Skipped probe due to invalid proxy configuration: \(error.localizedDescription)"
+            )
             return ProxyHealthReport(
                 isHealthy: false,
                 latencyMs: nil,
@@ -76,6 +81,19 @@ public enum ProxyHealthProbe {
         switch socksResult {
         case .reachable(let latency):
             let overallHealthy = (config.portMode == .mixed) ? true : (httpOK && httpsOK)
+            if overallHealthy {
+                AppLogCenter.shared.debug(
+                    category: .proxy,
+                    source: "ProxyHealthProbe",
+                    "Proxy healthy at \(host):\(socksPort) (\(latency)ms)"
+                )
+            } else {
+                AppLogCenter.shared.warning(
+                    category: .proxy,
+                    source: "ProxyHealthProbe",
+                    "SOCKS5 reachable at \(host):\(socksPort) (\(latency)ms), but HTTP/HTTPS split port unreachable (http=\(httpOK), https=\(httpsOK))"
+                )
+            }
             return ProxyHealthReport(
                 isHealthy: overallHealthy,
                 latencyMs: latency,
@@ -87,6 +105,11 @@ public enum ProxyHealthProbe {
                 errorSummary: overallHealthy ? nil : "HTTP/HTTPS port unreachable"
             )
         case .httpOnlyPort:
+            AppLogCenter.shared.warning(
+                category: .proxy,
+                source: "ProxyHealthProbe",
+                "HTTP-only port detected at \(host):\(socksPort); SOCKS5 or mixed port required"
+            )
             return ProxyHealthReport(
                 isHealthy: false,
                 latencyMs: nil,
@@ -98,6 +121,11 @@ public enum ProxyHealthProbe {
                 errorSummary: "HTTP-only port detected; SOCKS5 or mixed port required"
             )
         case .authRequired:
+            AppLogCenter.shared.warning(
+                category: .proxy,
+                source: "ProxyHealthProbe",
+                "SOCKS5 authentication required at \(host):\(socksPort)"
+            )
             return ProxyHealthReport(
                 isHealthy: false,
                 latencyMs: nil,
@@ -109,6 +137,11 @@ public enum ProxyHealthProbe {
                 errorSummary: "SOCKS5 authentication required"
             )
         case .unreachable:
+            AppLogCenter.shared.warning(
+                category: .proxy,
+                source: "ProxyHealthProbe",
+                "Proxy unreachable at \(host):\(socksPort)"
+            )
             return ProxyHealthReport(
                 isHealthy: false,
                 latencyMs: nil,

@@ -291,6 +291,26 @@ struct CorePropertyTests {
                 return
             }
 
+            // sing-box 1.13/1.14 DNS & route.default_domain_resolver invariants
+            if case .object(let routeObj) = root["route"] {
+                #expect(routeObj["default_domain_resolver"] == .string("dns-local"))
+            } else {
+                Issue.record("Missing route object")
+            }
+            if case .object(let dnsObj) = root["dns"] {
+                #expect(dnsObj["final"] == .string("dns-local"))
+                if case .array(let dnsRules) = dnsObj["rules"],
+                   case .object(let firstRule) = dnsRules.first,
+                   case .array(let domains) = firstRule["domain"] {
+                    #expect(firstRule["server"] == .string("node-hosts"))
+                    #expect(domains.contains(.string("a\(i).example.com")))
+                } else {
+                    Issue.record("Missing node-hosts DNS rule when resolvedNodeHosts is non-empty")
+                }
+            } else {
+                Issue.record("Missing dns object")
+            }
+
             let autoTCP = outbounds.first { item in
                 if case .object(let o) = item, case .string("auto-tcp") = o["tag"] { return true }
                 return false
@@ -341,5 +361,84 @@ struct CorePropertyTests {
             #expect(rawDict?["com.apple.application-identifier"] == nil)
             #expect(rawDict?["com.apple.developer.team-identifier"] == nil)
         }
+    }
+
+    @Test("CircularLogBuffer capacity bound, FIFO overwrite, filtering & clear invariants (1,200 cases)")
+    func circularLogBufferProperties() throws {
+        var rng = SplitMix64(seed: 0xC0DE_0009)
+        let levels = AppLogLevel.allCases
+        let categories = AppLogCategory.allCases
+        let tokens = ["alpha", "beta", "gamma", "singbox", "proxy", "timeout"]
+
+        for caseIndex in 0..<1200 {
+            let capacity = rng.nextInt(in: 1...35)
+            let writeCount = rng.nextInt(in: 0...100)
+            var buffer = CircularLogBuffer(capacity: capacity)
+            var reference: [AppLogEntry] = []
+
+            for step in 0..<writeCount {
+                let level = rng.pick(from: levels)
+                let category = rng.pick(from: categories)
+                let token = rng.pick(from: tokens)
+                let source = "Src\(step % 5)"
+                let message = "event-\(caseIndex)-\(step) \(token)"
+                let ts = Date(timeIntervalSince1970: Double(1_700_000_000 + step))
+
+                let entry = buffer.append(
+                    level: level,
+                    category: category,
+                    source: source,
+                    message: message,
+                    timestamp: ts
+                )
+                reference.append(entry)
+            }
+
+            let expectedEntries = Array(reference.suffix(capacity))
+            #expect(buffer.capacity == capacity)
+            #expect(buffer.entries.count <= capacity)
+            #expect(buffer.entries == expectedEntries)
+            #expect(buffer.totalWritten == UInt64(writeCount))
+            #expect(buffer.evictedCount == UInt64(max(0, writeCount - capacity)))
+
+            let minLevel = rng.pick(from: levels)
+            let filterCategory: AppLogCategory? = rng.nextBool() ? rng.pick(from: categories) : nil
+            let query = rng.nextBool() ? rng.pick(from: tokens).uppercased() : "   "
+            let trimmedQuery = query.trimmingCharacters(in: .whitespacesAndNewlines)
+
+            let expectedFiltered = expectedEntries.filter { entry in
+                guard entry.level >= minLevel else { return false }
+                if let filterCategory, entry.category != filterCategory { return false }
+                if !trimmedQuery.isEmpty {
+                    let hit = entry.message.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.source.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.category.rawValue.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.category.displayName.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.level.shortCode.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.level.displayName.localizedCaseInsensitiveContains(trimmedQuery)
+                    if !hit { return false }
+                }
+                return true
+            }
+            #expect(buffer.filtered(minLevel: minLevel, category: filterCategory, searchQuery: query) == expectedFiltered)
+
+            buffer.clear()
+            #expect(buffer.isEmpty)
+            #expect(buffer.count == 0)
+            #expect(buffer.entries.isEmpty)
+            #expect(buffer.totalWritten == 0)
+            #expect(buffer.evictedCount == 0)
+            #expect(buffer == CircularLogBuffer(capacity: capacity))
+        }
+
+        // AppPreferences backward-compatible logLevel decoding
+        let legacyJSON = Data(#"{"appearance":"dark","language":"en"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
+        #expect(decodedLegacy.logLevel == .info)
+
+        let customPrefs = AppPreferences(appearance: .dark, logLevel: .debug)
+        let encodedPrefs = try JSONEncoder().encode(customPrefs)
+        let decodedPrefs = try JSONDecoder().decode(AppPreferences.self, from: encodedPrefs)
+        #expect(decodedPrefs == customPrefs)
     }
 }

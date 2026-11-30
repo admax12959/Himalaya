@@ -59,6 +59,7 @@ public struct L10n: Sendable, Equatable {
     // MARK: - Modules & Shell
     public var moduleProxy: String { t(en: "Proxy", zhHans: "代理", zhHant: "代理", ja: "プロキシ", de: "Proxy") }
     public var moduleAntigravity: String { "Antigravity" }
+    public var moduleLogs: String { t(en: "Logs", zhHans: "日志", zhHant: "日誌", ja: "ログ", de: "Protokolle") }
     public var moduleSettings: String { t(en: "Settings", zhHans: "设置", zhHant: "設定", ja: "設定", de: "Einstellungen") }
     public var toggleSidebar: String { t(en: "Toggle Sidebar", zhHans: "展开 / 收起侧边栏", zhHant: "展開 / 收合側邊欄", ja: "サイドバーを切替", de: "Seitenleiste umschalten") }
 
@@ -146,4 +147,56 @@ public struct L10n: Sendable, Equatable {
     public var autoCollapseSidebar: String { t(en: "Auto-Collapse Sidebar", zhHans: "自动收起侧边栏", zhHant: "自動收合側邊欄", ja: "サイドバーを自動収納", de: "Seitenleiste auto-einklappen") }
     public var menuBarIcon: String { t(en: "Menu Bar Icon", zhHans: "菜单栏图标", zhHant: "選單列圖示", ja: "メニューバーアイコン", de: "Menüleisten-Symbol") }
     public var launchAtLogin: String { t(en: "Launch at Login", zhHans: "登录时启动", zhHant: "登入時啟動", ja: "ログイン時に開く", de: "Bei Anmeldung öffnen") }
+
+    // MARK: - Logs
+    public var logsCopy: String { t(en: "Copy", zhHans: "复制", zhHant: "複製", ja: "コピー", de: "Kopieren") }
+    public var logsRevealInFinder: String { t(en: "Reveal Log File in Finder", zhHans: "在 Finder 中显示日志文件", zhHant: "在 Finder 中顯示日誌檔案", ja: "Finder でログファイルを表示", de: "Protokolldatei im Finder zeigen") }
+    public var logsClear: String { t(en: "Clear Logs", zhHans: "清空日志", zhHant: "清除日誌", ja: "ログをクリア", de: "Protokolle löschen") }
+    public var logsSectionFilter: String { t(en: "Capture & Filter", zhHans: "输出与筛选", zhHant: "輸出與篩選", ja: "出力とフィルタ", de: "Erfassung & Filter") }
+    public var logsGlobalLevel: String { t(en: "Output Level", zhHans: "全局输出级别", zhHant: "全域輸出層級", ja: "出力レベル", de: "Ausgabestufe") }
+    public var logsAllCategories: String { t(en: "All Modules", zhHans: "全部模块", zhHant: "全部模組", ja: "すべてのモジュール", de: "Alle Module") }
+    public var logsAllLevels: String { t(en: "All Levels", zhHans: "全部级别", zhHant: "全部層級", ja: "すべてのレベル", de: "Alle Stufen") }
+    public var logsSearchPlaceholder: String { t(en: "Search logs…", zhHans: "搜索日志关键词…", zhHant: "搜尋日誌關鍵字…", ja: "ログを検索…", de: "Protokolle durchsuchen…") }
+    public var logsSectionStream: String { t(en: "Runtime Stream", zhHans: "实时日志流", zhHant: "即時日誌流", ja: "リアルタイムログ", de: "Laufzeit-Stream") }
+    public var logsEmpty: String { t(en: "No matching log entries", zhHans: "暂无匹配的日志记录", zhHant: "尚無符合的日誌記錄", ja: "一致するログはありません", de: "Keine passenden Protokolleinträge") }
+    public var logsCopyEntry: String { t(en: "Copy log entry", zhHans: "复制此条日志", zhHant: "複製此筆日誌", ja: "このログ行をコピー", de: "Protokolleintrag kopieren") }
+
+    public func logsOverwritten(_ count: UInt64) -> String {
+        t(
+            en: "↻ \(count)",
+            zhHans: "循环覆盖 \(count)",
+            zhHant: "循環覆寫 \(count)",
+            ja: "上書き \(count)",
+            de: "Überschrieben \(count)"
+        )
+    }
+
+    public func logsShowingLatest(_ shown: Int, total: Int) -> String {
+        t(
+            en: "Showing latest \(shown) of \(total) matching entries",
+            zhHans: "仅展示最新 \(shown) 条（共匹配 \(total) 条）",
+            zhHant: "僅顯示最新 \(shown) 筆（共符合 \(total) 筆）",
+            ja: "最新 \(shown) 件を表示中（一致 \(total) 件）",
+            de: "Neueste \(shown) von \(total) passenden Einträgen"
+        )
+    }
+
+    public func logCategoryName(_ category: AppLogCategory) -> String {
+        switch category {
+        case .app:
+            return t(en: "App", zhHans: "应用", zhHant: "應用", ja: "アプリ", de: "App")
+        case .proxy:
+            return t(en: "Proxy", zhHans: "代理", zhHant: "代理", ja: "プロキシ", de: "Proxy")
+        case .singBox:
+            return "sing-box"
+        case .antigravity:
+            return "Antigravity"
+        case .runtime:
+            return t(en: "Runtime", zhHans: "运行时", zhHant: "執行環境", ja: "ランタイム", de: "Laufzeit")
+        case .storage:
+            return t(en: "Storage", zhHans: "存储", zhHant: "儲存", ja: "ストレージ", de: "Speicher")
+        case .system:
+            return t(en: "System", zhHans: "系统", zhHant: "系統", ja: "システム", de: "System")
+        }
+    }
 }

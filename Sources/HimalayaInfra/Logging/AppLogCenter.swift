@@ -1,0 +1,478 @@
+public import Foundation
+public import HimalayaCore
+import Darwin
+import os
+
+public struct AppLogSnapshot: Sendable, Equatable {
+    public let entries: [AppLogEntry]
+    public let capacity: Int
+    public let totalWritten: UInt64
+    public let evictedCount: UInt64
+    public let minimumLevel: AppLogLevel
+    public let revision: UInt64
+    public let logFileURL: URL
+
+    public init(
+        entries: [AppLogEntry],
+        capacity: Int,
+        totalWritten: UInt64,
+        evictedCount: UInt64,
+        minimumLevel: AppLogLevel,
+        revision: UInt64,
+        logFileURL: URL
+    ) {
+        self.entries = entries
+        self.capacity = capacity
+        self.totalWritten = totalWritten
+        self.evictedCount = evictedCount
+        self.minimumLevel = minimumLevel
+        self.revision = revision
+        self.logFileURL = logFileURL
+    }
+}
+
+/// Global thread-safe logging engine backed by an in-memory `CircularLogBuffer`,
+/// synchronous `os.Logger` forwarding, and serial FIFO JSONL disk persistence with
+/// automatic circular overwrite (`0600`, `O_NOFOLLOW`, atomic rename).
+public final class AppLogCenter: Sendable {
+    public static let shared = AppLogCenter()
+
+    public let paths: AppSupportPaths
+    public let capacity: Int
+    public let maxDiskBytes: Int
+    public let enableDiskPersistence: Bool
+
+    private struct CoreState: Sendable {
+        var buffer: CircularLogBuffer
+        var minimumLevel: AppLogLevel
+        var revision: UInt64 = 0
+        var nextEntryID: UInt64 = 1
+        var observers: [UUID: @Sendable () -> Void] = [:]
+    }
+
+    private struct DiskState: Sendable {
+        var retainedLines: [Data] = []
+        var totalBytes: Int = 0
+    }
+
+    private let state: OSAllocatedUnfairLock<CoreState>
+    private let diskState: OSAllocatedUnfairLock<DiskState>
+    private let persistenceQueue: FIFOPersistenceQueue
+    private let osLoggers: [AppLogCategory: Logger]
+    private static let internalLogger = Logger(subsystem: "dev.himalaya.infra", category: "AppLogCenter")
+
+    public init(
+        paths: AppSupportPaths = AppSupportPaths(),
+        capacity: Int = 2000,
+        maxDiskBytes: Int = 2 * 1024 * 1024,
+        minimumLevel: AppLogLevel = .info,
+        enableDiskPersistence: Bool = true
+    ) {
+        let clampedCapacity = max(1, capacity)
+        let clampedMaxBytes = max(256, maxDiskBytes)
+
+        self.paths = paths
+        self.capacity = clampedCapacity
+        self.maxDiskBytes = clampedMaxBytes
+        self.enableDiskPersistence = enableDiskPersistence
+        self.persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.logging.fifo")
+
+        var loggers: [AppLogCategory: Logger] = [:]
+        for cat in AppLogCategory.allCases {
+            loggers[cat] = Logger(subsystem: "dev.himalaya.app", category: cat.rawValue)
+        }
+        self.osLoggers = loggers
+
+        var initialBuffer = CircularLogBuffer(capacity: clampedCapacity)
+        var initialNextID: UInt64 = 1
+        var initialDiskLines: [Data] = []
+        var initialDiskBytes = 0
+
+        if enableDiskPersistence, FileManager.default.fileExists(atPath: paths.appLogURL.path) {
+            if let loaded = Self.loadPersistedLines(
+                from: paths.appLogURL,
+                capacity: clampedCapacity,
+                maxDiskBytes: clampedMaxBytes
+            ) {
+                for entry in loaded.entries {
+                    initialBuffer.append(entry)
+                    if entry.id >= initialNextID {
+                        initialNextID = entry.id &+ 1
+                    }
+                }
+                initialDiskLines = loaded.lines
+                initialDiskBytes = loaded.totalBytes
+            }
+        }
+
+        self.state = OSAllocatedUnfairLock(
+            initialState: CoreState(
+                buffer: initialBuffer,
+                minimumLevel: minimumLevel,
+                revision: 0,
+                nextEntryID: initialNextID,
+                observers: [:]
+            )
+        )
+        self.diskState = OSAllocatedUnfairLock(
+            initialState: DiskState(
+                retainedLines: initialDiskLines,
+                totalBytes: initialDiskBytes
+            )
+        )
+    }
+
+    public var minimumLevel: AppLogLevel {
+        get {
+            state.withLock { $0.minimumLevel }
+        }
+        set {
+            let observers = state.withLock { core -> [@Sendable () -> Void] in
+                guard core.minimumLevel != newValue else { return [] }
+                core.minimumLevel = newValue
+                core.revision &+= 1
+                return Array(core.observers.values)
+            }
+            for observer in observers {
+                observer()
+            }
+        }
+    }
+
+    public func log(
+        _ level: AppLogLevel,
+        category: AppLogCategory,
+        source: String,
+        _ message: String
+    ) {
+        let now = Date()
+        let result = state.withLock { core -> (entry: AppLogEntry, observers: [@Sendable () -> Void])? in
+            guard level >= core.minimumLevel else { return nil }
+            let entry = AppLogEntry(
+                id: core.nextEntryID,
+                timestamp: now,
+                level: level,
+                category: category,
+                source: source,
+                message: message
+            )
+            core.nextEntryID &+= 1
+            core.buffer.append(entry)
+            core.revision &+= 1
+            return (entry, Array(core.observers.values))
+        }
+
+        guard let (entry, observers) = result else {
+            return
+        }
+
+        forwardToOSLogger(entry)
+
+        if enableDiskPersistence, let lineData = Self.encodeEntryLine(entry) {
+            let logURL = paths.appLogURL
+            let pathsRef = paths
+            let maxLines = capacity
+            let maxBytes = maxDiskBytes
+            let diskBox = diskState
+
+            persistenceQueue.enqueue {
+                Self.persistAppendedLine(
+                    lineData,
+                    to: logURL,
+                    paths: pathsRef,
+                    maxLines: maxLines,
+                    maxDiskBytes: maxBytes,
+                    diskState: diskBox
+                )
+            }
+        }
+
+        for observer in observers {
+            observer()
+        }
+    }
+
+    public func debug(category: AppLogCategory, source: String, _ message: String) {
+        log(.debug, category: category, source: source, message)
+    }
+
+    public func info(category: AppLogCategory, source: String, _ message: String) {
+        log(.info, category: category, source: source, message)
+    }
+
+    public func warning(category: AppLogCategory, source: String, _ message: String) {
+        log(.warning, category: category, source: source, message)
+    }
+
+    public func error(category: AppLogCategory, source: String, _ message: String) {
+        log(.error, category: category, source: source, message)
+    }
+
+    public func clear() {
+        let observers = state.withLock { core -> [@Sendable () -> Void] in
+            core.buffer.clear()
+            core.revision &+= 1
+            return Array(core.observers.values)
+        }
+
+        if enableDiskPersistence {
+            let logURL = paths.appLogURL
+            let pathsRef = paths
+            let diskBox = diskState
+
+            persistenceQueue.enqueue {
+                diskBox.withLock { disk in
+                    disk.retainedLines.removeAll(keepingCapacity: false)
+                    disk.totalBytes = 0
+                }
+                do {
+                    try pathsRef.ensureBaseDirectories()
+                    try AtomicFileStore.writeAtomically(Data(), to: logURL, permissions: 0o600)
+                } catch {
+                    Self.internalLogger.error("Failed clearing app log file: \(error.localizedDescription, privacy: .public)")
+                }
+            }
+        }
+
+        for observer in observers {
+            observer()
+        }
+    }
+
+    public func snapshot() -> AppLogSnapshot {
+        state.withLock { core in
+            AppLogSnapshot(
+                entries: core.buffer.entries,
+                capacity: core.buffer.capacity,
+                totalWritten: core.buffer.totalWritten,
+                evictedCount: core.buffer.evictedCount,
+                minimumLevel: core.minimumLevel,
+                revision: core.revision,
+                logFileURL: paths.appLogURL
+            )
+        }
+    }
+
+    @discardableResult
+    public func addObserver(_ handler: @escaping @Sendable () -> Void) -> UUID {
+        let id = UUID()
+        state.withLock { core in
+            core.observers[id] = handler
+        }
+        return id
+    }
+
+    public func removeObserver(_ id: UUID) {
+        state.withLock { core in
+            _ = core.observers.removeValue(forKey: id)
+        }
+    }
+
+    public func exportPlainText(entries: [AppLogEntry]) -> String {
+        entries.map { entry in
+            let ts = Self.formatTimestamp(entry.timestamp)
+            return "\(ts) [\(entry.level.shortCode)] [\(entry.category.rawValue)] \(entry.source): \(entry.message)"
+        }.joined(separator: "\n")
+    }
+
+    /// Waits for all queued JSONL disk writes and clear operations to finish.
+    public func flushPersistence() async {
+        await persistenceQueue.flush()
+    }
+
+    // MARK: - Internal Forwarding & JSONL Persistence
+
+    private func forwardToOSLogger(_ entry: AppLogEntry) {
+        let logger = osLoggers[entry.category] ?? Self.internalLogger
+        switch entry.level {
+        case .debug:
+            logger.debug("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+        case .info:
+            logger.info("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+        case .warning:
+            logger.warning("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+        case .error:
+            logger.error("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+        }
+    }
+
+    private static let iso8601FractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let iso8601WholeStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+    private static func formatTimestamp(_ date: Date) -> String {
+        iso8601FractionalStyle.format(date)
+    }
+
+    private static func encodeEntryLine(_ entry: AppLogEntry) -> Data? {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .custom { date, encoder in
+            var container = encoder.singleValueContainer()
+            try container.encode(Self.formatTimestamp(date))
+        }
+        do {
+            var data = try encoder.encode(entry)
+            data.append(0x0A)
+            return data
+        } catch {
+            internalLogger.error("Failed encoding app log entry: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    private static func decodeEntryLine(_ data: Data) -> AppLogEntry? {
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .custom { decoder in
+            let container = try decoder.singleValueContainer()
+            if let str = try? container.decode(String.self) {
+                if let parsed = try? Self.iso8601FractionalStyle.parse(str) {
+                    return parsed
+                }
+                if let parsed = try? Self.iso8601WholeStyle.parse(str) {
+                    return parsed
+                }
+            }
+            if let seconds = try? container.decode(Double.self) {
+                return Date(timeIntervalSinceReferenceDate: seconds)
+            }
+            throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid timestamp in app log entry")
+        }
+        return try? decoder.decode(AppLogEntry.self, from: data)
+    }
+
+    private struct LoadedDiskLog {
+        let entries: [AppLogEntry]
+        let lines: [Data]
+        let totalBytes: Int
+    }
+
+    private static func loadPersistedLines(
+        from url: URL,
+        capacity: Int,
+        maxDiskBytes: Int
+    ) -> LoadedDiskLog? {
+        let rawData: Data
+        do {
+            rawData = try AtomicFileStore.readData(at: url)
+        } catch {
+            internalLogger.warning("Failed reading persisted app log at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+        guard !rawData.isEmpty else {
+            return LoadedDiskLog(entries: [], lines: [], totalBytes: 0)
+        }
+
+        var decodedPairs: [(entry: AppLogEntry, lineData: Data)] = []
+        let newline: UInt8 = 0x0A
+        for slice in rawData.split(separator: newline, omittingEmptySubsequences: true) {
+            let lineWithoutNewline = Data(slice)
+            guard let entry = decodeEntryLine(lineWithoutNewline) else {
+                continue
+            }
+            var lineWithNewline = lineWithoutNewline
+            lineWithNewline.append(newline)
+            decodedPairs.append((entry, lineWithNewline))
+        }
+
+        var retained = decodedPairs
+        var totalBytes = retained.reduce(0) { $0 + $1.lineData.count }
+        while !retained.isEmpty && (retained.count > capacity || totalBytes > maxDiskBytes) {
+            let dropped = retained.removeFirst()
+            totalBytes -= dropped.lineData.count
+        }
+
+        return LoadedDiskLog(
+            entries: retained.map(\.entry),
+            lines: retained.map(\.lineData),
+            totalBytes: totalBytes
+        )
+    }
+
+    private static func persistAppendedLine(
+        _ lineData: Data,
+        to url: URL,
+        paths: AppSupportPaths,
+        maxLines: Int,
+        maxDiskBytes: Int,
+        diskState: OSAllocatedUnfairLock<DiskState>
+    ) {
+        enum WriteAction {
+            case appendSingle(Data)
+            case rewriteAll(Data)
+        }
+
+        let action: WriteAction = diskState.withLock { disk in
+            let projectedLines = disk.retainedLines.count + 1
+            let projectedBytes = disk.totalBytes + lineData.count
+            let fileExists = FileManager.default.fileExists(atPath: url.path)
+
+            if fileExists && projectedLines <= maxLines && projectedBytes <= maxDiskBytes {
+                disk.retainedLines.append(lineData)
+                disk.totalBytes = projectedBytes
+                return .appendSingle(lineData)
+            }
+
+            disk.retainedLines.append(lineData)
+            disk.totalBytes = projectedBytes
+
+            while !disk.retainedLines.isEmpty && (disk.retainedLines.count > maxLines || disk.totalBytes > maxDiskBytes) {
+                let evicted = disk.retainedLines.removeFirst()
+                disk.totalBytes -= evicted.count
+            }
+
+            var combined = Data()
+            combined.reserveCapacity(disk.totalBytes)
+            for line in disk.retainedLines {
+                combined.append(line)
+            }
+            return .rewriteAll(combined)
+        }
+
+        do {
+            try paths.ensureBaseDirectories()
+            try AtomicFileStore.rejectIfSymlink(at: url)
+
+            switch action {
+            case .appendSingle(let line):
+                if !appendLineDirect(line, to: url) {
+                    let fullPayload = diskState.withLock { disk -> Data in
+                        var combined = Data()
+                        combined.reserveCapacity(disk.totalBytes)
+                        for item in disk.retainedLines {
+                            combined.append(item)
+                        }
+                        return combined
+                    }
+                    try AtomicFileStore.writeAtomically(fullPayload, to: url, permissions: 0o600)
+                }
+            case .rewriteAll(let payload):
+                try AtomicFileStore.writeAtomically(payload, to: url, permissions: 0o600)
+            }
+        } catch {
+            internalLogger.error("Failed persisting app log line: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func appendLineDirect(_ line: Data, to url: URL) -> Bool {
+        let fd = open(url.path, O_WRONLY | O_APPEND | O_NOFOLLOW)
+        guard fd >= 0 else {
+            return false
+        }
+        defer { _ = close(fd) }
+        _ = fchmod(fd, 0o600)
+
+        return line.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return true }
+            var offset = 0
+            while offset < rawBuf.count {
+                let written = write(fd, base.advanced(by: offset), rawBuf.count - offset)
+                if written < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                offset += written
+            }
+            return true
+        }
+    }
+}

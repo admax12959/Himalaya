@@ -74,6 +74,11 @@ extension ManagedSingBoxController {
         )
 
         if let existing = existingPID {
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "sing-box already running (pid=\(existing))"
+            )
             return existing
         }
 
@@ -103,11 +108,26 @@ extension ManagedSingBoxController {
                 if let pid = await verifiedRunningPID() {
                     writePIDFile(pid)
                     _ = machine.transition(event: .startRequested(pid: pid, port: activeListenPort))
+                    AppLogCenter.shared.info(
+                        category: .singBox,
+                        source: "ManagedSingBoxController",
+                        "Started sing-box via LaunchAgent (pid=\(pid), port=\(activeListenPort))"
+                    )
                     return pid
                 }
                 Self.logger.warning("launchctl bootstrap succeeded but sing-box PID not observed; falling back to direct spawn")
+                AppLogCenter.shared.warning(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "launchctl bootstrap succeeded but sing-box PID not observed; falling back to direct spawn"
+                )
             } else {
                 Self.logger.warning("launchctl bootstrap failed (exit \(boot.exitCode)): \(boot.stderr, privacy: .public)")
+                AppLogCenter.shared.warning(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "launchctl bootstrap failed (exit \(boot.exitCode)); falling back to direct spawn"
+                )
             }
         }
 
@@ -136,6 +156,11 @@ extension ManagedSingBoxController {
             try proc.run()
         } catch {
             _ = machine.transition(event: .startFailed)
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Failed spawning sing-box process: \(error.localizedDescription)"
+            )
             throw ManagedSingBoxError.processStartFailed(error.localizedDescription)
         }
 
@@ -146,10 +171,20 @@ extension ManagedSingBoxController {
         if !proc.isRunning {
             _ = machine.transition(event: .startFailed)
             Self.removeItemIfExists(at: paths.singBoxPIDURL, label: "stale sing-box PID file")
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "sing-box exited immediately after launch (status=\(proc.terminationStatus))"
+            )
             throw ManagedSingBoxError.processStartFailed("sing-box exited immediately (status \(proc.terminationStatus))")
         }
 
         _ = machine.transition(event: .startRequested(pid: pid, port: activeListenPort))
+        AppLogCenter.shared.info(
+            category: .singBox,
+            source: "ManagedSingBoxController",
+            "Started sing-box (pid=\(pid), port=\(activeListenPort))"
+        )
         return pid
     }
 
@@ -188,6 +223,11 @@ extension ManagedSingBoxController {
         }
 
         if let pid = runningPID {
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Stopping sing-box (pid=\(pid))"
+            )
             _ = kill(pid, SIGTERM)
             for _ in 0..<20 {
                 do {
@@ -199,8 +239,19 @@ extension ManagedSingBoxController {
                 if kill(pid, 0) != 0 { break }
             }
             if kill(pid, 0) == 0 {
+                AppLogCenter.shared.warning(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "sing-box pid=\(pid) did not exit after SIGTERM; escalating to SIGKILL"
+                )
                 _ = kill(pid, SIGKILL)
             }
+        } else {
+            AppLogCenter.shared.debug(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Stop requested with no active sing-box process"
+            )
         }
 
         Self.removeItemIfExists(at: paths.singBoxPIDURL, label: "sing-box PID file")
@@ -223,6 +274,11 @@ extension ManagedSingBoxController {
             )
             let plistData = try buildLaunchAgentPlistData()
             try AtomicFileStore.writeAtomically(plistData, to: paths.singBoxLaunchAgentPlistURL, permissions: 0o600)
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Enabled sing-box LaunchAgent plist"
+            )
 
             if paths.isSystemLaunchAgentsScope, await verifiedRunningPID() != nil {
                 // Keep launchd synchronized if already running
@@ -230,6 +286,11 @@ extension ManagedSingBoxController {
                     _ = try await restart()
                 } catch {
                     Self.logger.error("Failed restarting sing-box to synchronize LaunchAgent: \(error.localizedDescription, privacy: .public)")
+                    AppLogCenter.shared.error(
+                        category: .singBox,
+                        source: "ManagedSingBoxController",
+                        "Failed restarting sing-box to synchronize LaunchAgent: \(error.localizedDescription)"
+                    )
                     throw error
                 }
             }
@@ -246,6 +307,11 @@ extension ManagedSingBoxController {
                 }
             }
             Self.removeItemIfExists(at: paths.singBoxLaunchAgentPlistURL, label: "sing-box LaunchAgent plist")
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Disabled sing-box LaunchAgent plist"
+            )
         }
     }
 
@@ -301,11 +367,29 @@ extension ManagedSingBoxController {
         let fd = open(logPath, O_WRONLY | O_NOFOLLOW)
         if fd >= 0 {
             if ftruncate(fd, 0) != 0 {
-                Self.logger.error("ftruncate failed on active sing-box log (errno=\(errno))")
+                let err = errno
+                Self.logger.error("ftruncate failed on active sing-box log (errno=\(err))")
+                AppLogCenter.shared.error(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "ftruncate failed on active sing-box log (errno=\(err))"
+                )
+            } else {
+                AppLogCenter.shared.info(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "Rotated sing-box.log (\(fileSize) bytes -> retained \(keep) bytes in sing-box.log.1)"
+                )
             }
             _ = close(fd)
         } else {
-            Self.logger.error("Failed opening active sing-box log for truncation (errno=\(errno))")
+            let err = errno
+            Self.logger.error("Failed opening active sing-box log for truncation (errno=\(err))")
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Failed opening active sing-box log for truncation (errno=\(err))"
+            )
         }
     }
 

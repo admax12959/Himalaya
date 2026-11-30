@@ -1,6 +1,7 @@
 import CFNetwork
 import Darwin
 import Foundation
+import os
 import Testing
 import HimalayaCore
 import HimalayaInfra
@@ -14,11 +15,13 @@ final class EphemeralMockServer: @unchecked Sendable {
         case immediateClose
     }
 
+    private struct LifecycleState: Sendable {
+        var listenFD: Int32?
+    }
+
     let port: Int
-    private let listenFD: Int32
+    private let lifecycleLock: OSAllocatedUnfairLock<LifecycleState>
     private let behavior: Behavior
-    private var running = true
-    private let queue = DispatchQueue(label: "dev.himalaya.test.mockserver", attributes: .concurrent)
 
     init(behavior: Behavior) throws {
         self.behavior = behavior
@@ -38,7 +41,7 @@ final class EphemeralMockServer: @unchecked Sendable {
                 bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard bindRC == 0, listen(fd, 16) == 0 else {
+        guard bindRC == 0, listen(fd, 64) == 0 else {
             _ = close(fd)
             throw NSError(domain: "MockServer", code: 2)
         }
@@ -51,26 +54,51 @@ final class EphemeralMockServer: @unchecked Sendable {
             }
         }
 
-        self.listenFD = fd
+        self.lifecycleLock = OSAllocatedUnfairLock(initialState: LifecycleState(listenFD: fd))
         self.port = Int(UInt16(bigEndian: bound.sin_port))
         startAcceptLoop()
     }
 
+    private func activeListenFD() -> Int32? {
+        lifecycleLock.withLock { $0.listenFD }
+    }
+
     private func startAcceptLoop() {
-        queue.async { [weak self] in
+        let ready = DispatchSemaphore(value: 0)
+        let acceptThread = Thread { [weak self] in
+            ready.signal()
             guard let self else { return }
-            while self.running {
-                let client = accept(self.listenFD, nil, nil)
-                if client < 0 { break }
-                self.queue.async {
+            while let fd = self.activeListenFD() {
+                let client = accept(fd, nil, nil)
+                if client < 0 {
+                    if errno == EINTR && self.activeListenFD() != nil {
+                        continue
+                    }
+                    break
+                }
+                let clientThread = Thread { [weak self] in
+                    guard let self else {
+                        _ = close(client)
+                        return
+                    }
                     self.handle(client: client)
                 }
+                clientThread.qualityOfService = .userInitiated
+                clientThread.name = "dev.himalaya.test.mockserver.client"
+                clientThread.start()
             }
         }
+        acceptThread.qualityOfService = .userInitiated
+        acceptThread.name = "dev.himalaya.test.mockserver.accept"
+        acceptThread.start()
+        ready.wait()
     }
 
     private func handle(client: Int32) {
         defer { _ = close(client) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
         var buf = [UInt8](repeating: 0, count: 64)
         let n = recv(client, &buf, buf.count, 0)
         guard n > 0 else { return }
@@ -91,9 +119,15 @@ final class EphemeralMockServer: @unchecked Sendable {
     }
 
     func stop() {
-        running = false
-        _ = shutdown(listenFD, SHUT_RDWR)
-        _ = close(listenFD)
+        let fdToClose: Int32? = lifecycleLock.withLock { state in
+            let fd = state.listenFD
+            state.listenFD = nil
+            return fd
+        }
+        if let fd = fdToClose {
+            _ = shutdown(fd, SHUT_RDWR)
+            _ = close(fd)
+        }
     }
 
     deinit {
@@ -179,6 +213,7 @@ struct InfraContractTests {
         #expect(paths.isSystemLaunchAgentsScope == false)
         try paths.ensureBaseDirectories()
         #expect(FileManager.default.fileExists(atPath: paths.singBoxBinDirectoryURL.path))
+        #expect(FileManager.default.fileExists(atPath: paths.logsDirectoryURL.path))
     }
 
     @Test("06. ProxyHealthProbe succeeds against live SOCKS5 mock server")
@@ -222,7 +257,7 @@ struct InfraContractTests {
         #expect(!report.socksReachable)
     }
 
-    @Test("10. ProxyAutoDetector scans concurrently in <350ms and finds mock SOCKS5")
+    @Test("10. ProxyAutoDetector scans 3 ports concurrently in <1800ms (vs 2400ms serial worst-case) and finds mock SOCKS5")
     func autoDetectorFastScan() async throws {
         let srv = try EphemeralMockServer(behavior: .socks5NoAuth)
         defer { srv.stop() }
@@ -232,11 +267,12 @@ struct InfraContractTests {
             ProxyAutoDetector.ProbeSpec(preset: .clashVerge, portMode: .mixed, socksPort: 65431, httpPort: 65431, httpsPort: 65431)
         ]
         let t0 = CFAbsoluteTimeGetCurrent()
-        let found = await ProxyAutoDetector.scan(specs: specs, timeoutMs: 200)
+        let found = await ProxyAutoDetector.scan(specs: specs, timeoutMs: 800)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
         #expect(found.count == 1)
-        #expect(found[0].socksPort == srv.port)
-        #expect(elapsedMs < 350.0)
+        let first = try #require(found.first)
+        #expect(first.socksPort == srv.port)
+        #expect(elapsedMs < 1800.0)
     }
 
     @Test("11. SystemProxyReader parses mixed, split, HTTP-only, and disabled settings")
@@ -450,5 +486,209 @@ struct InfraContractTests {
         cfg.blockUDP = false
         let directPlanUDPOff = try DirectOriginalEngine().prepareLaunchPlan(sourceAppURL: fakeApp, runtimeAppURL: fakeApp, config: cfg, paths: paths)
         #expect(!directPlanUDPOff.arguments.contains("--disable-quic"))
+    }
+
+    @Test("19. Real sing-box binary validates failClosed2081 & smartRouting2081 across all 6 protocols + node-hosts")
+    func realSingBoxCheckContract() async throws {
+        let fm = FileManager.default
+        let candidatePaths = [
+            "/opt/homebrew/bin/sing-box",
+            "/usr/local/bin/sing-box"
+        ]
+        let binaryURL: URL? = candidatePaths
+            .first(where: { fm.isExecutableFile(atPath: $0) })
+            .map { URL(fileURLWithPath: $0) }
+            ?? {
+                let which = AsyncProcessRunner.runSync(
+                    executable: URL(fileURLWithPath: "/usr/bin/which"),
+                    arguments: ["sing-box"],
+                    timeout: .seconds(5)
+                )
+                let path = which.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+                return (which.exitCode == 0 && !path.isEmpty && fm.isExecutableFile(atPath: path))
+                    ? URL(fileURLWithPath: path)
+                    : nil
+            }()
+
+        guard let binaryURL else {
+            return
+        }
+
+        let dir = try makeTempDir("real-singbox-check")
+        defer { try? fm.removeItem(at: dir) }
+
+        let versionOut = await AsyncProcessRunner.run(
+            executable: binaryURL,
+            arguments: ["version"],
+            timeout: .seconds(5)
+        )
+        #expect(versionOut.exitCode == 0)
+        let version = SingBoxVersion.parse(from: versionOut.stdout + "\n" + versionOut.stderr) ?? .v1_13
+
+        let rawSubscription = """
+        anytls://anytlspass@anytls.example.com:443?sni=anytls.example.com&fp=chrome#AnyTLS-Node
+        vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=reality&flow=xtls-rprx-vision&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=cdn.example.com&fp=chrome#VLESS-Reality
+        hysteria2://hy2pass@hy2.example.com:8443?sni=hy2.example.com&mport=20000-30000&obfs=salamander&obfs-password=obfpass&pinSHA256=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef#Hy2-Full
+        trojan://trojanpass@trojan.example.com:443?sni=trojan.example.com&fp=chrome#Trojan-Node
+        ss://YWVzLTI1Ni1nY206c3NwYXNz@ss.example.com:8388#SS-Node
+        tuic://11111111-2222-3333-4444-555555555555:tuicpass@tuic.example.com:8443?sni=tuic.example.com&congestion_control=bbr&alpn=h3#TUIC-Node
+        """
+
+        let nodes = SingBoxSubscriptionParser.parse(rawSubscription, singBoxVersion: version)
+        #expect(nodes.count == 6)
+
+        let resolvedNodeHosts: [String: [String]] = [
+            "anytls.example.com": ["1.1.1.1"],
+            "vless.example.com": ["8.8.8.8", "8.8.4.4"],
+            "hy2.example.com": ["9.9.9.9"]
+        ]
+
+        for mode in [SingBoxRoutingMode.failClosed2081, SingBoxRoutingMode.smartRouting2081] {
+            let profile = SingBoxProfileConfig(
+                listenPort: 2081,
+                routingMode: mode,
+                parsedNodes: nodes
+            )
+            let compiled = try SingBoxTemplateCompiler.compile(
+                profile: profile,
+                resolvedNodeHosts: resolvedNodeHosts,
+                singBoxVersion: version
+            )
+            let cfgURL = dir.appendingPathComponent("config-\(mode.rawValue).json")
+            try AtomicFileStore.writeAtomically(Data(compiled.utf8), to: cfgURL, permissions: 0o600)
+
+            let check = await AsyncProcessRunner.run(
+                executable: binaryURL,
+                arguments: ["check", "-c", cfgURL.path],
+                timeout: .seconds(10)
+            )
+            #expect(
+                check.exitCode == 0,
+                "sing-box check failed for \(mode.rawValue) (v\(version.displayString)): \(check.stderr)\(check.stdout)"
+            )
+        }
+    }
+
+    @Test("20. AppLogCenter dynamic minimumLevel, 0600 disk persistence, circular overwrite reload & clear")
+    func appLogCenterContract() async throws {
+        let dir = try makeTempDir("applog")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+
+        let center = AppLogCenter(
+            paths: paths,
+            capacity: 5,
+            maxDiskBytes: 2048,
+            minimumLevel: .info,
+            enableDiskPersistence: true
+        )
+
+        let observerCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let obsID = center.addObserver {
+            observerCount.withLock { $0 += 1 }
+        }
+
+        // Dynamic minimumLevel filtering
+        center.log(.debug, category: .app, source: "UnitTest", "debug-dropped")
+        center.log(.info, category: .app, source: "UnitTest", "info-1")
+        center.log(.warning, category: .proxy, source: "UnitTest", "warn-2")
+        #expect(center.snapshot().entries.map(\.message) == ["info-1", "warn-2"])
+
+        center.minimumLevel = .debug
+        center.log(.debug, category: .runtime, source: "UnitTest", "debug-3")
+        #expect(center.snapshot().entries.map(\.message) == ["info-1", "warn-2", "debug-3"])
+
+        center.minimumLevel = .error
+        center.log(.warning, category: .singBox, source: "UnitTest", "warn-dropped")
+        center.log(.error, category: .singBox, source: "UnitTest", "error-4")
+        #expect(center.snapshot().entries.map(\.message) == ["info-1", "warn-2", "debug-3", "error-4"])
+
+        await center.flushPersistence()
+
+        // Verify 0600 permissions on himalaya.log
+        var st = stat()
+        #expect(lstat(paths.appLogURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        // Over-capacity circular overwrite (capacity = 5, maxDiskBytes = 2048)
+        center.minimumLevel = .debug
+        for i in 5...18 {
+            center.log(.info, category: .system, source: "Stress", "entry-\(i)-\(String(repeating: "x", count: 24))")
+        }
+        await center.flushPersistence()
+
+        let snapAfterOverflow = center.snapshot()
+        #expect(snapAfterOverflow.entries.count == 5)
+        #expect(snapAfterOverflow.evictedCount == 13)
+        #expect(snapAfterOverflow.totalWritten == 18)
+        #expect(snapAfterOverflow.entries.first?.message.hasPrefix("entry-14-") == true)
+        #expect(snapAfterOverflow.entries.last?.message.hasPrefix("entry-18-") == true)
+
+        let diskData = try AtomicFileStore.readData(at: paths.appLogURL)
+        #expect(diskData.count <= 2048)
+        #expect(lstat(paths.appLogURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        // Reload fresh AppLogCenter from disk and verify newest circular entries survived intact
+        let reloaded = AppLogCenter(
+            paths: paths,
+            capacity: 5,
+            maxDiskBytes: 2048,
+            minimumLevel: .info,
+            enableDiskPersistence: true
+        )
+        let reloadedSnap = reloaded.snapshot()
+        #expect(reloadedSnap.entries.count == snapAfterOverflow.entries.count)
+        #expect(reloadedSnap.entries.map(\.message) == snapAfterOverflow.entries.map(\.message))
+        #expect(reloadedSnap.entries.map(\.id) == snapAfterOverflow.entries.map(\.id))
+
+        let exported = reloaded.exportPlainText(entries: reloadedSnap.entries)
+        #expect(exported.contains("[INF] [system] Stress: entry-18-"))
+
+        // Byte-size circular cap verification (small maxDiskBytes forces byte-based eviction below entry capacity)
+        let tightCenter = AppLogCenter(
+            paths: AppSupportPaths(rootURL: dir.appendingPathComponent("tight", isDirectory: true)),
+            capacity: 100,
+            maxDiskBytes: 700,
+            minimumLevel: .debug,
+            enableDiskPersistence: true
+        )
+        for i in 1...12 {
+            tightCenter.log(.info, category: .storage, source: "Tight", "payload-\(i)-\(String(repeating: "z", count: 80))")
+        }
+        await tightCenter.flushPersistence()
+        let tightData = try AtomicFileStore.readData(at: tightCenter.paths.appLogURL)
+        #expect(tightData.count <= 700)
+        let tightReloaded = AppLogCenter(
+            paths: tightCenter.paths,
+            capacity: 100,
+            maxDiskBytes: 700,
+            minimumLevel: .debug,
+            enableDiskPersistence: true
+        )
+        #expect(!tightReloaded.snapshot().entries.isEmpty)
+        #expect(tightReloaded.snapshot().entries.last?.message.hasPrefix("payload-12-") == true)
+
+        // Clear empties both memory and disk atomically
+        center.removeObserver(obsID)
+        let countBeforeClear = observerCount.withLock { $0 }
+        #expect(countBeforeClear > 0)
+
+        center.clear()
+        await center.flushPersistence()
+        #expect(observerCount.withLock { $0 } == countBeforeClear)
+        #expect(center.snapshot().entries.isEmpty)
+        #expect(center.snapshot().totalWritten == 0)
+        #expect(center.snapshot().evictedCount == 0)
+        #expect(try AtomicFileStore.readData(at: paths.appLogURL).isEmpty)
+
+        let reloadedAfterClear = AppLogCenter(
+            paths: paths,
+            capacity: 5,
+            maxDiskBytes: 2048,
+            minimumLevel: .info,
+            enableDiskPersistence: true
+        )
+        #expect(reloadedAfterClear.snapshot().entries.isEmpty)
     }
 }

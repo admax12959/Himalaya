@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import SwiftUI
 import Testing
@@ -86,6 +87,13 @@ struct DesignSystemContractTests {
         #expect(a1 == a2)
         #expect(a1 != a3)
 
+        let l1 = LogsModuleMark(size: 16, isSelected: true)
+        let l2 = LogsModuleMark(size: 16, isSelected: true)
+        let l3 = LogsModuleMark(size: 16, isSelected: false)
+        #expect(l1 == l2)
+        #expect(l1 != l3)
+        let _: any Sendable = l1
+
         let m1 = HimalayaPeakMark(style: .micro, size: 20)
         let m2 = HimalayaPeakMark(style: .micro, size: 20)
         let m3 = HimalayaPeakMark(style: .watermark, size: 20)
@@ -172,6 +180,7 @@ struct DesignSystemContractTests {
         #expect(names.contains("HimalayaPeakMark.swift"))
         #expect(names.contains("ProxyModuleMark.swift"))
         #expect(names.contains("AntigravityModuleMark.swift"))
+        #expect(names.contains("LogsModuleMark.swift"))
 
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
@@ -200,7 +209,8 @@ struct DesignSystemContractTests {
             "HimalayaSegmentedControl.swift",
             "HimalayaStatusPill.swift",
             "HimalayaFormRows.swift",
-            "FeatureExplainerPopover.swift"
+            "FeatureExplainerPopover.swift",
+            "HimalayaScrollView.swift"
         ]
         for expected in expectedFiles {
             #expect(filesByName[expected] != nil, "Missing expected modular component file: \(expected)")
@@ -282,5 +292,153 @@ struct DesignSystemContractTests {
                 #expect(ov < ht, "\(target.marker): 44pt hit target MUST follow .overlay to prevent visual bloat")
             }
         }
+    }
+
+    @Test("HimalayaScrollView fulfills overlay scroller design-system contract")
+    func verifyDesignSystemScrollViewContract() throws {
+        let scrollFile = repoRoot
+            .appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaScrollView.swift")
+        let source = try String(contentsOf: scrollFile, encoding: .utf8)
+
+        #expect(source.contains("public enum HimalayaScrollIndicatorMode: Sendable, Equatable"))
+        #expect(source.contains("public enum HimalayaOverlayScroller"))
+        #expect(source.contains("public static func enforce(on scrollView: NSScrollView, hidden: Bool = false)"))
+        #expect(source.contains("public struct HimalayaScrollView<Content: View>: View"))
+        #expect(source.contains("func himalayaOverlayScrollers(hidden: Bool = false) -> some View"))
+        #expect(source.contains("override func hitTest(_ point: NSPoint) -> NSView?"))
+        #expect(source.contains("preferredScrollerStyleDidChangeNotification"))
+        #expect(source.contains("viewWillMove(toWindow"))
+        #expect(source.contains("deinit"))
+        #expect(source.contains("DispatchQueue.main.async"))
+
+        // NOTE: Once log-ui-author finishes migrating Sources/HimalayaApp/** to HimalayaScrollView,
+        // enable the repo-wide zero-raw-ScrollView scan over Sources/HimalayaApp here.
+    }
+
+    @Test("HimalayaOverlayScroller enforces overlay style and survives preferredScrollerStyleDidChangeNotification")
+    @MainActor
+    func verifyOverlayScrollerEnforcerPreventsLegacyGutter() {
+        let directScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        directScrollView.hasVerticalScroller = true
+        directScrollView.hasHorizontalScroller = true
+        directScrollView.scrollerStyle = .legacy
+        directScrollView.autohidesScrollers = false
+        directScrollView.drawsBackground = true
+        directScrollView.verticalScroller?.scrollerStyle = .legacy
+        directScrollView.horizontalScroller?.scrollerStyle = .legacy
+
+        HimalayaOverlayScroller.enforce(on: directScrollView)
+
+        #expect(directScrollView.scrollerStyle == .overlay)
+        #expect(directScrollView.autohidesScrollers)
+        #expect(!directScrollView.drawsBackground)
+        if let vScroller = directScrollView.verticalScroller {
+            #expect(vScroller.scrollerStyle == .overlay)
+        }
+        if let hScroller = directScrollView.horizontalScroller {
+            #expect(hScroller.scrollerStyle == .overlay)
+        }
+
+        HimalayaOverlayScroller.enforce(on: directScrollView, hidden: true)
+        #expect(!directScrollView.hasVerticalScroller)
+        #expect(!directScrollView.hasHorizontalScroller)
+
+        let hostedScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        hostedScrollView.hasVerticalScroller = true
+        hostedScrollView.scrollerStyle = .legacy
+        hostedScrollView.autohidesScrollers = false
+        hostedScrollView.drawsBackground = true
+
+        let documentView = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 800))
+        hostedScrollView.documentView = documentView
+
+        let enforcer = HimalayaOverlayScroller.makeEnforcerView(hidden: false)
+        documentView.addSubview(enforcer)
+
+        #expect(enforcer.hitTest(NSPoint(x: 1, y: 1)) == nil)
+        #expect(hostedScrollView.scrollerStyle == .overlay)
+        #expect(hostedScrollView.autohidesScrollers)
+        #expect(!hostedScrollView.drawsBackground)
+
+        // Simulate AppKit resetting style back to .legacy when an external mouse is attached
+        hostedScrollView.scrollerStyle = .legacy
+        hostedScrollView.autohidesScrollers = false
+        hostedScrollView.drawsBackground = true
+
+        NotificationCenter.default.post(
+            name: NSScroller.preferredScrollerStyleDidChangeNotification,
+            object: nil
+        )
+
+        #expect(hostedScrollView.scrollerStyle == .overlay)
+        #expect(hostedScrollView.autohidesScrollers)
+        #expect(!hostedScrollView.drawsBackground)
+
+        // Verify observer unregisters cleanly on detach
+        enforcer.removeFromSuperview()
+        hostedScrollView.scrollerStyle = .legacy
+        NotificationCenter.default.post(
+            name: NSScroller.preferredScrollerStyleDidChangeNotification,
+            object: nil
+        )
+        #expect(hostedScrollView.scrollerStyle == .legacy)
+
+        // Verify sibling-subtree enforcement (covers .background(enforcer) on TextEditor)
+        let siblingContainer = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        let textEditorScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 240))
+        textEditorScrollView.hasVerticalScroller = true
+        textEditorScrollView.scrollerStyle = .legacy
+        textEditorScrollView.autohidesScrollers = false
+        textEditorScrollView.drawsBackground = true
+        siblingContainer.addSubview(textEditorScrollView)
+
+        let siblingEnforcer = HimalayaOverlayScroller.makeEnforcerView(hidden: false)
+        siblingContainer.addSubview(siblingEnforcer)
+
+        #expect(textEditorScrollView.scrollerStyle == .overlay)
+        #expect(textEditorScrollView.autohidesScrollers)
+        #expect(!textEditorScrollView.drawsBackground)
+    }
+
+    @Test("Sources/HimalayaApp contains zero raw SwiftUI ScrollView usages")
+    func verifyAppContainsZeroRawScrollViews() throws {
+        let appRoot = repoRoot.appendingPathComponent("Sources/HimalayaApp")
+        let enumerator = FileManager.default.enumerator(
+            at: appRoot,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        var swiftFileURLs: [URL] = []
+        while let url = enumerator?.nextObject() as? URL {
+            if url.pathExtension == "swift" {
+                swiftFileURLs.append(url)
+            }
+        }
+        #expect(!swiftFileURLs.isEmpty, "Expected Swift files under Sources/HimalayaApp")
+
+        let rawScrollViewPattern = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])ScrollView\s*[({]"#)
+        var violations: [String] = []
+
+        for fileURL in swiftFileURLs.sorted(by: { $0.path < $1.path }) {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let relativePath = fileURL.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+            let lines = source.components(separatedBy: .newlines)
+
+            for (index, line) in lines.enumerated() {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*") {
+                    continue
+                }
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if rawScrollViewPattern.firstMatch(in: line, range: nsRange) != nil {
+                    violations.append("\(relativePath):\(index + 1): \(trimmed)")
+                }
+            }
+        }
+
+        #expect(
+            violations.isEmpty,
+            "Raw SwiftUI ScrollView is forbidden in Sources/HimalayaApp/** (use HimalayaScrollView): \(violations.joined(separator: "; "))"
+        )
     }
 }

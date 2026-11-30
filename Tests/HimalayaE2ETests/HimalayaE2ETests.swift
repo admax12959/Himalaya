@@ -1,17 +1,19 @@
 import Darwin
 import Foundation
+import os
 import Testing
 import HimalayaCore
 import HimalayaInfra
 
 /// Full SOCKS5 CONNECT mock server recording intercepted targets (IPv4 / DOMAINNAME) and echoing responses.
 final class E2ESocks5MockServer: @unchecked Sendable {
+    private struct LifecycleState: Sendable {
+        var listenFD: Int32?
+    }
+
     let port: Int
-    private let listenFD: Int32
-    private var running = true
-    private let lock = NSLock()
-    private var recordedTargets: [String] = []
-    private let queue = DispatchQueue(label: "dev.himalaya.e2e.socks5", attributes: .concurrent)
+    private let lifecycleLock: OSAllocatedUnfairLock<LifecycleState>
+    private let targetsLock = OSAllocatedUnfairLock<[String]>(initialState: [])
 
     init() throws {
         let fd = socket(AF_INET, SOCK_STREAM, 0)
@@ -30,7 +32,7 @@ final class E2ESocks5MockServer: @unchecked Sendable {
                 bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
             }
         }
-        guard rc == 0, listen(fd, 16) == 0 else {
+        guard rc == 0, listen(fd, 64) == 0 else {
             _ = close(fd)
             throw NSError(domain: "E2ESocks5", code: 2)
         }
@@ -42,32 +44,52 @@ final class E2ESocks5MockServer: @unchecked Sendable {
                 getsockname(fd, sa, &len)
             }
         }
-        self.listenFD = fd
+        self.lifecycleLock = OSAllocatedUnfairLock(initialState: LifecycleState(listenFD: fd))
         self.port = Int(UInt16(bigEndian: bound.sin_port))
         startAcceptLoop()
     }
 
     func snapshotTargets() -> [String] {
-        lock.lock()
-        defer { lock.unlock() }
-        return recordedTargets
+        targetsLock.withLock { $0 }
     }
 
     private func record(_ target: String) {
-        lock.lock()
-        recordedTargets.append(target)
-        lock.unlock()
+        targetsLock.withLock { $0.append(target) }
+    }
+
+    private func activeListenFD() -> Int32? {
+        lifecycleLock.withLock { $0.listenFD }
     }
 
     private func startAcceptLoop() {
-        queue.async { [weak self] in
+        let ready = DispatchSemaphore(value: 0)
+        let acceptThread = Thread { [weak self] in
+            ready.signal()
             guard let self else { return }
-            while self.running {
-                let c = accept(self.listenFD, nil, nil)
-                if c < 0 { break }
-                self.queue.async { self.handle(client: c) }
+            while let fd = self.activeListenFD() {
+                let c = accept(fd, nil, nil)
+                if c < 0 {
+                    if errno == EINTR && self.activeListenFD() != nil {
+                        continue
+                    }
+                    break
+                }
+                let clientThread = Thread { [weak self] in
+                    guard let self else {
+                        _ = close(c)
+                        return
+                    }
+                    self.handle(client: c)
+                }
+                clientThread.qualityOfService = .userInitiated
+                clientThread.name = "dev.himalaya.e2e.socks5.client"
+                clientThread.start()
             }
         }
+        acceptThread.qualityOfService = .userInitiated
+        acceptThread.name = "dev.himalaya.e2e.socks5.accept"
+        acceptThread.start()
+        ready.wait()
     }
 
     private func recvExact(_ fd: Int32, count: Int) -> [UInt8]? {
@@ -83,6 +105,9 @@ final class E2ESocks5MockServer: @unchecked Sendable {
 
     private func handle(client: Int32) {
         defer { _ = close(client) }
+        var noSigPipe: Int32 = 1
+        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+
         // 1. Greeting
         guard let hdr = recvExact(client, count: 2), hdr[0] == 0x05 else { return }
         let nMethods = Int(hdr[1])
@@ -128,15 +153,21 @@ final class E2ESocks5MockServer: @unchecked Sendable {
     }
 
     func stop() {
-        running = false
-        _ = shutdown(listenFD, SHUT_RDWR)
-        _ = close(listenFD)
+        let fdToClose: Int32? = lifecycleLock.withLock { state in
+            let fd = state.listenFD
+            state.listenFD = nil
+            return fd
+        }
+        if let fd = fdToClose {
+            _ = shutdown(fd, SHUT_RDWR)
+            _ = close(fd)
+        }
     }
 
     deinit { stop() }
 }
 
-@Suite("Sandboxed E2E Tests (MockTarget.app ONLY — never touches host Antigravity.app)")
+@Suite("Sandboxed E2E Tests (MockTarget.app ONLY — never touches host Antigravity.app)", .serialized)
 struct HimalayaE2ETests {
 
     private var repoRoot: URL {

@@ -102,6 +102,7 @@ public enum SingBoxTemplateCompiler {
 
         var routeObj: [String: JSONValue] = [
             "auto_detect_interface": .bool(true),
+            "default_domain_resolver": .string("dns-local"),
             "final": .string("proxy")
         ]
 
@@ -142,6 +143,7 @@ public enum SingBoxTemplateCompiler {
             ]),
             "dns": .object([
                 "servers": .array(dnsServers),
+                "final": .string("dns-local"),
                 "strategy": .string("ipv4_only")
             ]),
             "inbounds": .array(inbounds),
@@ -358,6 +360,23 @@ public enum SingBoxTemplateCompiler {
             )
         }
         dnsDict["servers"] = .array(servers)
+
+        let mappedDomains = predefined.keys.sorted()
+        if !mappedDomains.isEmpty {
+            let hostsRule: JSONValue = .object([
+                "domain": .array(mappedDomains.map { .string($0) }),
+                "server": .string("node-hosts")
+            ])
+            var existingRules: [JSONValue]
+            if case .array(let rules) = dnsDict["rules"] {
+                existingRules = rules
+            } else {
+                existingRules = []
+            }
+            existingRules.insert(hostsRule, at: 0)
+            dnsDict["rules"] = .array(existingRules)
+        }
+
         rootDict["dns"] = .object(dnsDict)
         return .object(rootDict)
     }

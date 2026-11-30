@@ -29,9 +29,19 @@ extension ManagedSingBoxController {
 
             let hasConfig = FileManager.default.fileExists(atPath: paths.singBoxConfigURL.path)
             _ = machine.transition(event: .installSucceeded(hasExistingConfig: hasConfig))
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Imported local sing-box binary v\(version.displayString) from \(candidate)"
+            )
             return version
         } catch {
             await handleInstallFailure(hadExistingBinary: hadExistingBinary)
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Failed importing local sing-box binary: \(error.localizedDescription)"
+            )
             throw error
         }
     }
@@ -43,6 +53,11 @@ extension ManagedSingBoxController {
         beginInstallTransition()
 
         do {
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Downloading latest official sing-box release from GitHub"
+            )
             let releaseAPI = URL(string: "https://api.github.com/repos/SagerNet/sing-box/releases/latest")!
             var req = URLRequest(url: releaseAPI)
             req.timeoutInterval = 20
@@ -112,9 +127,19 @@ extension ManagedSingBoxController {
 
             let hasConfig = FileManager.default.fileExists(atPath: paths.singBoxConfigURL.path)
             _ = machine.transition(event: .installSucceeded(hasExistingConfig: hasConfig))
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Installed official sing-box binary v\(version.displayString) (\(asset.name))"
+            )
             return version
         } catch {
             await handleInstallFailure(hadExistingBinary: hadExistingBinary)
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Failed downloading official sing-box release: \(error.localizedDescription)"
+            )
             throw error
         }
     }
@@ -196,18 +221,45 @@ extension ManagedSingBoxController {
         if let proxyConfig {
             do {
                 try proxyConfig.validate()
-                return try await performSubscriptionRequest(url: url, proxyConfig: proxyConfig, maxBytes: maxBytes)
+                let text = try await performSubscriptionRequest(url: url, proxyConfig: proxyConfig, maxBytes: maxBytes)
+                AppLogCenter.shared.info(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "Fetched remote subscription via proxy (\(text.utf8.count) bytes)"
+                )
+                return text
             } catch {
                 Self.logger.info("Proxy-routed subscription fetch failed (\(error.localizedDescription, privacy: .public)); falling back to direct request")
+                AppLogCenter.shared.warning(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "Proxy-routed subscription fetch failed (\(error.localizedDescription)); falling back to direct request"
+                )
             }
         }
 
         // 2. Fallback to direct request
         do {
-            return try await performSubscriptionRequest(url: url, proxyConfig: nil, maxBytes: maxBytes)
+            let text = try await performSubscriptionRequest(url: url, proxyConfig: nil, maxBytes: maxBytes)
+            AppLogCenter.shared.info(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Fetched remote subscription directly (\(text.utf8.count) bytes)"
+            )
+            return text
         } catch let err as ManagedSingBoxError {
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Remote subscription fetch failed: \(err.localizedDescription)"
+            )
             throw err
         } catch {
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Remote subscription fetch failed: \(error.localizedDescription)"
+            )
             throw ManagedSingBoxError.subscriptionFetchFailed(error.localizedDescription)
         }
     }

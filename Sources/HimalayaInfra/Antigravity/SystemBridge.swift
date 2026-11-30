@@ -26,10 +26,20 @@ public final class SystemBridge {
             } else {
                 try SMAppService.mainApp.unregister()
             }
+            AppLogCenter.shared.info(
+                category: .system,
+                source: "SystemBridge",
+                "Launch at login \(enabled ? "enabled" : "disabled")"
+            )
             return .success(())
         } catch {
             Self.logger.error(
                 "SMAppService.mainApp \(enabled ? "register" : "unregister", privacy: .public) failed: \(error.localizedDescription, privacy: .public)"
+            )
+            AppLogCenter.shared.error(
+                category: .system,
+                source: "SystemBridge",
+                "SMAppService.mainApp \(enabled ? "register" : "unregister") failed: \(error.localizedDescription)"
             )
             return .failure(error)
         }
@@ -60,9 +70,19 @@ public final class SystemBridge {
         if enabled {
             _ = guardMachine.transition(event: .enable)
             startObservingWorkspaceLaunches()
+            AppLogCenter.shared.info(
+                category: .antigravity,
+                source: "SystemBridge",
+                "Enabled original app guard (targets=\(guardedOriginalPaths.count))"
+            )
         } else {
             _ = guardMachine.transition(event: .disable)
             stopObservingWorkspaceLaunches()
+            AppLogCenter.shared.info(
+                category: .antigravity,
+                source: "SystemBridge",
+                "Disabled original app guard"
+            )
         }
     }
 
@@ -107,8 +127,18 @@ public final class SystemBridge {
 
         let effects = guardMachine.transition(event: .appLaunched(pid: pid, kind: kind))
         if effects.contains(.terminateOriginalAndRelaunchIsolated(pid: pid)) {
+            AppLogCenter.shared.warning(
+                category: .antigravity,
+                source: "SystemBridge",
+                "Intercepted original app launch (pid=\(pid), path=\(path)); terminating and relaunching isolated copy"
+            )
             if !runningApp.terminate() {
                 Self.logger.warning("Failed requesting termination of intercepted original app pid=\(pid)")
+                AppLogCenter.shared.warning(
+                    category: .antigravity,
+                    source: "SystemBridge",
+                    "Failed requesting termination of intercepted original app (pid=\(pid))"
+                )
             }
             onInterceptOriginal?()
             _ = guardMachine.transition(event: .interceptionCompleted)

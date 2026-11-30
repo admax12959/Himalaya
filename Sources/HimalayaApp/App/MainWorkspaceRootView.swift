@@ -25,6 +25,7 @@ struct MainWorkspaceRootView: View {
     @Bindable var preferencesController: AppPreferencesController
     @Bindable var proxyHubViewModel: ProxyHubViewModel
     @Bindable var antigravityViewModel: AntigravityViewModel
+    @Bindable var logsViewModel: LogsViewModel
     @Bindable var navigationState: WorkspaceNavigationState
 
     @Environment(\.colorScheme) private var systemScheme
@@ -58,6 +59,8 @@ struct MainWorkspaceRootView: View {
                 ProxyHubModuleView(viewModel: proxyHubViewModel, l10n: l10n)
             case .antigravity:
                 AntigravityModuleView(viewModel: antigravityViewModel, l10n: l10n)
+            case .logs:
+                LogsModuleView(viewModel: logsViewModel, l10n: l10n)
             case .settings:
                 SettingsModuleView(preferencesController: preferencesController, l10n: l10n)
             }

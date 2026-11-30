@@ -40,6 +40,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var autoCollapseSidebar: Bool
     public var menuBarEnabled: Bool
     public var launchAtLogin: Bool
+    public var logLevel: AppLogLevel
 
     public init(
         appearance: AppAppearance = .system,
@@ -47,7 +48,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         language: AppLanguage = .system,
         autoCollapseSidebar: Bool = true,
         menuBarEnabled: Bool = true,
-        launchAtLogin: Bool = false
+        launchAtLogin: Bool = false,
+        logLevel: AppLogLevel = .info
     ) {
         self.appearance = appearance
         self.palette = palette
@@ -55,6 +57,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.autoCollapseSidebar = autoCollapseSidebar
         self.menuBarEnabled = menuBarEnabled
         self.launchAtLogin = launchAtLogin
+        self.logLevel = logLevel
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -64,6 +67,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         case autoCollapseSidebar
         case menuBarEnabled
         case launchAtLogin
+        case logLevel
     }
 
     public init(from decoder: any Decoder) throws {
@@ -74,5 +78,6 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.autoCollapseSidebar = try c.decodeIfPresent(Bool.self, forKey: .autoCollapseSidebar) ?? true
         self.menuBarEnabled = try c.decodeIfPresent(Bool.self, forKey: .menuBarEnabled) ?? true
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
+        self.logLevel = try c.decodeIfPresent(AppLogLevel.self, forKey: .logLevel) ?? .info
     }
 }

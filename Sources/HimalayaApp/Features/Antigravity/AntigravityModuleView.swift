@@ -13,7 +13,7 @@ public struct AntigravityModuleView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        HimalayaScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if viewModel.discoveredApps.isEmpty {
                     AntigravityEmptyInstallCardView(viewModel: viewModel, l10n: l10n)

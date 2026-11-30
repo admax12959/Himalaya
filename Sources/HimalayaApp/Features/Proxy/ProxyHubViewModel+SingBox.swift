@@ -15,17 +15,20 @@ extension ProxyHubViewModel {
 
     public func installSingBoxFromGitHub() {
         guard beginWorkflowJob(.installingSingBox) else { return }
+        logApp(.info, category: .singBox, "Installing official sing-box release")
         Task { [weak self] in
             guard let self else { return }
             do {
                 _ = try await self.singBoxController.installLatestOfficialRelease()
                 await self.refreshSingBoxStatus()
+                self.logApp(.info, category: .singBox, "Installed sing-box binary successfully")
                 self.finishWorkflowJob(banner: nil, drainQueuedRecompile: true)
                 if self.workflowState.isIdle && !self.singBoxProfile.parsedNodes.isEmpty {
                     self.compileAndVerifyConfig(autoRestartIfRunning: true)
                 }
             } catch {
                 Self.logger.error("Failed installing sing-box: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .singBox, "Failed installing sing-box: \(error.localizedDescription)")
                 self.finishWorkflowJob(
                     banner: .singBoxError(error.localizedDescription),
                     drainQueuedRecompile: false
@@ -36,17 +39,20 @@ extension ProxyHubViewModel {
 
     public func importLocalSingBoxBinary() {
         guard beginWorkflowJob(.importingLocalSingBox) else { return }
+        logApp(.info, category: .singBox, "Importing local sing-box binary")
         Task { [weak self] in
             guard let self else { return }
             do {
                 _ = try await self.singBoxController.importLocalBinary()
                 await self.refreshSingBoxStatus()
+                self.logApp(.info, category: .singBox, "Imported local sing-box binary successfully")
                 self.finishWorkflowJob(banner: nil, drainQueuedRecompile: true)
                 if self.workflowState.isIdle && !self.singBoxProfile.parsedNodes.isEmpty {
                     self.compileAndVerifyConfig(autoRestartIfRunning: true)
                 }
             } catch {
                 Self.logger.error("Failed importing local sing-box: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .singBox, "Failed importing local sing-box binary: \(error.localizedDescription)")
                 self.finishWorkflowJob(
                     banner: .singBoxError(error.localizedDescription),
                     drainQueuedRecompile: false
@@ -65,20 +71,24 @@ extension ProxyHubViewModel {
         if !SingBoxSubscriptionParser.isRemoteSubscriptionURL(raw) {
             let parsed = SingBoxSubscriptionParser.parse(raw, singBoxVersion: version)
             guard !parsed.isEmpty else {
+                logApp(.warning, category: .singBox, "Local node import produced 0 valid nodes")
                 setFeedbackBannerIfIdle(.singBoxError(SingBoxConfigError.noNodesAvailable.localizedDescription))
                 return
             }
             singBoxProfile.subscriptionURL = nil // Clear stale subscription URL on local paste
             singBoxProfile.rawNodeInput = raw
             singBoxProfile.parsedNodes = parsed
+            logApp(.info, category: .singBox, "Imported \(parsed.count) local node(s)")
             flashConfirmation(.importNodes)
             triggerAutoRecompileOrQueue()
             return
         }
 
-        // Remote HTTP(S) subscription fetch
+        // Remote HTTP(S) subscription fetch (log host only, never secret path/query tokens)
         guard beginWorkflowJob(.importingNodes) else { return }
+        let hostForLog = URL(string: raw)?.host ?? "remote"
         let currentProxy: ProxyConfig? = (lastHealthReport?.isHealthy == true) ? config : nil
+        logApp(.info, category: .singBox, "Fetching remote subscription from host=\(hostForLog) (viaProxy=\(currentProxy != nil))")
 
         Task { [weak self] in
             guard let self else { return }
@@ -89,6 +99,7 @@ extension ProxyHubViewModel {
                 )
                 let parsed = SingBoxSubscriptionParser.parse(payload, singBoxVersion: version)
                 guard !parsed.isEmpty else {
+                    self.logApp(.warning, category: .singBox, "Remote subscription from host=\(hostForLog) produced 0 valid nodes")
                     self.finishWorkflowJob(
                         banner: .singBoxError(SingBoxConfigError.noNodesAvailable.localizedDescription),
                         drainQueuedRecompile: true
@@ -98,12 +109,14 @@ extension ProxyHubViewModel {
                 self.singBoxProfile.subscriptionURL = raw
                 self.singBoxProfile.rawNodeInput = payload
                 self.singBoxProfile.parsedNodes = parsed
+                self.logApp(.info, category: .singBox, "Imported \(parsed.count) node(s) from remote subscription host=\(hostForLog)")
                 self.finishWorkflowJob(banner: .confirmed(.importNodes), drainQueuedRecompile: true)
                 if self.workflowState.isIdle {
                     self.triggerAutoRecompileOrQueue()
                 }
             } catch {
                 Self.logger.error("Failed fetching remote subscription: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .singBox, "Failed fetching remote subscription from host=\(hostForLog): \(error.localizedDescription)")
                 self.finishWorkflowJob(
                     banner: .singBoxError(error.localizedDescription),
                     drainQueuedRecompile: true
@@ -116,6 +129,7 @@ extension ProxyHubViewModel {
         guard singBoxProfile.routingMode != mode else { return }
         clearFeedbackBannerIfIdle()
         singBoxProfile.routingMode = mode
+        logApp(.info, category: .singBox, "Changed sing-box routing policy to \(mode.rawValue)")
         if !singBoxProfile.parsedNodes.isEmpty {
             triggerAutoRecompileOrQueue()
         }
@@ -126,9 +140,11 @@ extension ProxyHubViewModel {
         do {
             _ = try JSONValue.parse(normalized)
         } catch {
+            logApp(.warning, category: .singBox, "Rejected invalid custom sing-box template JSON: \(error.localizedDescription)")
             return error.localizedDescription
         }
         singBoxProfile.customTemplateJSON = normalized
+        logApp(.info, category: .singBox, "Saved custom sing-box template (\(normalized.utf8.count) bytes)")
         if !singBoxProfile.parsedNodes.isEmpty {
             triggerAutoRecompileOrQueue()
         }
@@ -137,6 +153,7 @@ extension ProxyHubViewModel {
 
     public func resetCustomTemplate() {
         singBoxProfile.customTemplateJSON = nil
+        logApp(.info, category: .singBox, "Reset sing-box template to default")
         if !singBoxProfile.parsedNodes.isEmpty {
             triggerAutoRecompileOrQueue()
         }
@@ -189,6 +206,7 @@ extension ProxyHubViewModel {
 
         let profileSnapshot = singBoxProfile
         let wasRunning = singBoxStatus.isRunning
+        logApp(.info, category: .singBox, "Compiling and validating sing-box config (nodes=\(profileSnapshot.parsedNodes.count), port=\(profileSnapshot.listenPort))")
 
         Task { [weak self] in
             guard let self else { return }
@@ -200,9 +218,11 @@ extension ProxyHubViewModel {
                     await self.refreshSingBoxStatus()
                     await self.runAutoProbe()
                 }
+                self.logApp(.info, category: .singBox, "Compiled and verified sing-box config (restarted=\(autoRestartIfRunning && wasRunning))")
                 self.finishWorkflowJob(banner: .confirmed(.compileConfig), drainQueuedRecompile: true)
             } catch {
                 Self.logger.error("Failed compiling/verifying sing-box config: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .singBox, "Failed compiling/verifying sing-box config: \(error.localizedDescription)")
                 self.finishWorkflowJob(
                     banner: .singBoxError(error.localizedDescription),
                     drainQueuedRecompile: false
@@ -215,6 +235,7 @@ extension ProxyHubViewModel {
         guard singBoxStatus.isInstalled else { return }
         guard beginWorkflowJob(.togglingSingBox) else { return }
         let shouldStop = singBoxStatus.isRunning
+        logApp(.info, category: .singBox, shouldStop ? "Stopping managed sing-box service" : "Starting managed sing-box service")
 
         Task { [weak self] in
             guard let self else { return }
@@ -228,10 +249,12 @@ extension ProxyHubViewModel {
                     _ = try await self.singBoxController.start()
                 }
                 await self.refreshSingBoxStatus()
+                self.logApp(.info, category: .singBox, "Managed sing-box state updated: running=\(self.singBoxStatus.isRunning), pid=\(self.singBoxStatus.runningPID ?? 0)")
                 self.finishWorkflowJob(banner: nil, drainQueuedRecompile: true)
                 await self.runAutoProbe()
             } catch {
                 Self.logger.error("Failed toggling sing-box state: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .singBox, "Failed toggling sing-box state: \(error.localizedDescription)")
                 self.finishWorkflowJob(
                     banner: .singBoxError(error.localizedDescription),
                     drainQueuedRecompile: true
@@ -243,6 +266,7 @@ extension ProxyHubViewModel {
     public func setSingBoxAutoStart(_ enabled: Bool) {
         clearFeedbackBannerIfIdle()
         singBoxProfile.autoStartOnLogin = enabled
+        logApp(.info, category: .singBox, "Updating sing-box start-on-login: enabled=\(enabled)")
         Task { [weak self] in
             guard let self else { return }
             do {
@@ -250,6 +274,7 @@ extension ProxyHubViewModel {
                 await self.refreshSingBoxStatus()
             } catch {
                 Self.logger.error("Failed updating sing-box auto-start: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .singBox, "Failed updating sing-box start-on-login: \(error.localizedDescription)")
                 self.setFeedbackBannerIfIdle(.singBoxError(error.localizedDescription))
                 await self.refreshSingBoxStatus()
             }

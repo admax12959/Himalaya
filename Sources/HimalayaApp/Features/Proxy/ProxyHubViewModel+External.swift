@@ -8,6 +8,7 @@ extension ProxyHubViewModel {
         config.apply(preset: preset)
         config.sourceMode = .external
         syncTextFieldsFromConfig()
+        logApp(.info, category: .proxy, "Applied external preset \(preset.displayName) (\(config.normalizedHost):\(config.effectiveSocksPort))")
         scheduleAutoProbe()
     }
 
@@ -28,6 +29,7 @@ extension ProxyHubViewModel {
             httpPort: config.effectiveHttpPort
         )
         syncTextFieldsFromConfig()
+        logApp(.info, category: .proxy, "Changed port mode to \(mode.rawValue) (socks=\(config.effectiveSocksPort), http=\(config.effectiveHttpPort))")
         scheduleAutoProbe()
     }
 
@@ -77,6 +79,7 @@ extension ProxyHubViewModel {
             httpPort: config.effectiveHttpPort
         )
         syncTextFieldsFromConfig()
+        logApp(.info, category: .proxy, "Applied pasted proxy endpoint \(parsed.host):\(parsed.port)")
         Task { [weak self] in
             guard let self else { return }
             await self.runAutoProbe()
@@ -137,10 +140,12 @@ extension ProxyHubViewModel {
 
     public func importFromSystemProxy(l10n: L10n) {
         guard beginWorkflowJob(.readingSystemProxy) else { return }
+        logApp(.info, category: .proxy, "Reading macOS system proxy configuration")
         Task { [weak self] in
             guard let self else { return }
             let snapshot = SystemProxyReader.readCurrent()
             guard let snapshot else {
+                self.logApp(.warning, category: .proxy, "No active macOS system proxy found")
                 self.finishWorkflowJob(banner: .externalError(l10n.noSystemProxyFound))
                 return
             }
@@ -158,6 +163,7 @@ extension ProxyHubViewModel {
                     httpPort: self.config.effectiveHttpPort
                 )
                 self.syncTextFieldsFromConfig()
+                self.logApp(.info, category: .proxy, "Imported macOS system proxy \(snapshot.host):\(socks) (mode=\(snapshot.portMode.rawValue))")
                 self.finishWorkflowJob(banner: .confirmed(.systemProxy(port: socks)))
                 await self.runAutoProbe()
             } else if let http = snapshot.httpPort ?? snapshot.httpsPort {
@@ -169,11 +175,14 @@ extension ProxyHubViewModel {
                 self.syncTextFieldsFromConfig()
                 await self.runAutoProbe()
                 if self.lastHealthReport?.isHealthy == true {
+                    self.logApp(.info, category: .proxy, "Imported macOS system proxy \(snapshot.host):\(http) (mixed verified)")
                     self.finishWorkflowJob(banner: .confirmed(.systemProxy(port: http)))
                 } else {
+                    self.logApp(.warning, category: .proxy, "Imported macOS system proxy \(snapshot.host):\(http) is HTTP-only")
                     self.finishWorkflowJob(banner: .externalError(l10n.httpOnlyWarning))
                 }
             } else {
+                self.logApp(.warning, category: .proxy, "macOS system proxy snapshot contained no usable port")
                 self.finishWorkflowJob(banner: .externalError(l10n.noSystemProxyFound))
             }
         }
@@ -182,16 +191,20 @@ extension ProxyHubViewModel {
     public func runAutoScan(l10n: L10n) {
         guard beginWorkflowJob(.scanningExternal) else { return }
         candidatePickerState = .closed
+        logApp(.info, category: .proxy, "Scanning local ports for active SOCKS5 proxies")
         Task { [weak self] in
             guard let self else { return }
             let found = await ProxyAutoDetector.scan()
             if found.isEmpty {
+                self.logApp(.warning, category: .proxy, "Local proxy scan completed: 0 candidates found")
                 self.candidatePickerState = .closed
                 self.finishWorkflowJob(banner: .externalError(l10n.noLocalProxyFound))
             } else if found.count == 1 {
+                self.logApp(.info, category: .proxy, "Local proxy scan found 1 candidate: \(found[0].host):\(found[0].socksPort)")
                 self.finishWorkflowJob(banner: nil)
                 self.applyDetectedCandidate(found[0])
             } else {
+                self.logApp(.info, category: .proxy, "Local proxy scan found \(found.count) candidates; awaiting user selection")
                 self.candidatePickerState = .presenting(found)
                 self.finishWorkflowJob(banner: nil)
             }
@@ -209,6 +222,7 @@ extension ProxyHubViewModel {
         config.httpPort = candidate.httpPort
         config.httpsPort = candidate.httpsPort
         syncTextFieldsFromConfig()
+        logApp(.info, category: .proxy, "Applied scanned proxy candidate \(candidate.preset.displayName) at \(candidate.host):\(candidate.socksPort) (latency=\(candidate.latencyMs)ms)")
         flashConfirmation(.autoScan(port: candidate.socksPort))
         scheduleAutoProbe()
     }

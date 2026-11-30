@@ -57,10 +57,19 @@ public final class AppPreferencesController {
         }
     }
 
+    public var logLevel: AppLogLevel {
+        didSet {
+            guard logLevel != oldValue else { return }
+            applyLogLevelChange(from: oldValue, to: logLevel)
+        }
+    }
+
     public var launchAtLoginError: String? = nil
 
     @ObservationIgnored public let paths: AppSupportPaths
     @ObservationIgnored public var onMenuBarEnabledChanged: ((Bool) -> Void)?
+
+    public var isIOEnabled: Bool { enableDiskPersistence }
 
     @ObservationIgnored private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.preferences.fifo")
     @ObservationIgnored private let systemBridge: SystemBridge
@@ -89,6 +98,11 @@ public final class AppPreferencesController {
                 Self.logger.error(
                     "Failed to decode preferences at \(paths.preferencesURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
                 )
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "AppPreferencesController",
+                    "Failed decoding preferences.json: \(error.localizedDescription)"
+                )
                 initial = AppPreferences()
             }
         } else {
@@ -101,7 +115,12 @@ public final class AppPreferencesController {
         self.autoCollapseSidebar = initial.autoCollapseSidebar
         self.menuBarEnabled = initial.menuBarEnabled
         self.launchAtLogin = initial.launchAtLogin
+        self.logLevel = initial.logLevel
         self.lastCommittedLaunchAtLogin = initial.launchAtLogin
+
+        if enableDiskPersistence {
+            AppLogCenter.shared.minimumLevel = initial.logLevel
+        }
     }
 
     /// Computed immutable snapshot for disk serialization and `--cli-status`.
@@ -112,8 +131,16 @@ public final class AppPreferencesController {
             language: language,
             autoCollapseSidebar: autoCollapseSidebar,
             menuBarEnabled: menuBarEnabled,
-            launchAtLogin: launchAtLogin
+            launchAtLogin: launchAtLogin,
+            logLevel: logLevel
         )
+    }
+
+    /// Updates the global log level, persists to `preferences.json`, and updates `AppLogCenter.shared`
+    /// when disk persistence / IO is enabled.
+    public func setLogLevel(_ level: AppLogLevel) {
+        guard logLevel != level else { return }
+        logLevel = level
     }
 
     public var l10n: L10n {
@@ -156,12 +183,44 @@ public final class AppPreferencesController {
         case .success:
             lastCommittedLaunchAtLogin = enabled
             persist()
+            AppLogCenter.shared.info(
+                category: .system,
+                source: "AppPreferencesController",
+                "Launch at login updated: enabled=\(enabled)"
+            )
         case .failure(let error):
             Self.logger.error(
                 "Launch at login update (\(enabled ? "enable" : "disable", privacy: .public)) failed: \(error.localizedDescription, privacy: .public)"
             )
+            AppLogCenter.shared.error(
+                category: .system,
+                source: "AppPreferencesController",
+                "Launch at login update (enabled=\(enabled)) failed: \(error.localizedDescription)"
+            )
             launchAtLoginError = error.localizedDescription
             launchAtLogin = lastCommittedLaunchAtLogin
+        }
+    }
+
+    private func applyLogLevelChange(from oldValue: AppLogLevel, to newValue: AppLogLevel) {
+        persist()
+        guard enableDiskPersistence else { return }
+        if newValue <= .info {
+            AppLogCenter.shared.minimumLevel = newValue
+            AppLogCenter.shared.info(
+                category: .app,
+                source: "AppPreferencesController",
+                "Global log level changed: \(oldValue.displayName) -> \(newValue.displayName)"
+            )
+        } else {
+            if oldValue <= .info {
+                AppLogCenter.shared.info(
+                    category: .app,
+                    source: "AppPreferencesController",
+                    "Global log level changed: \(oldValue.displayName) -> \(newValue.displayName)"
+                )
+            }
+            AppLogCenter.shared.minimumLevel = newValue
         }
     }
 
@@ -188,6 +247,11 @@ public final class AppPreferencesController {
             } catch {
                 logger.error(
                     "Failed to persist preferences at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "AppPreferencesController",
+                    "Failed persisting preferences.json: \(error.localizedDescription)"
                 )
             }
         }

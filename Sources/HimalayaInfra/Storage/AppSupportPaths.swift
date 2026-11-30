@@ -43,6 +43,14 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("runtime", isDirectory: true)
     }
 
+    public var logsDirectoryURL: URL {
+        rootURL.appendingPathComponent("logs", isDirectory: true)
+    }
+
+    public var appLogURL: URL {
+        logsDirectoryURL.appendingPathComponent("himalaya.log", isDirectory: false)
+    }
+
     public func runtimeAppURL(appName: String = "Antigravity.app") -> URL {
         runtimeDirectoryURL.appendingPathComponent(appName, isDirectory: true)
     }
@@ -106,6 +114,7 @@ public struct AppSupportPaths: Sendable, Equatable {
         let dirs = [
             rootURL,
             runtimeDirectoryURL,
+            logsDirectoryURL,
             singBoxRootURL,
             singBoxBinDirectoryURL,
             singBoxConfigDirectoryURL,

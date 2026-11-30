@@ -60,6 +60,14 @@ public enum SnapshotRenderer {
             sourceMode: .managedSingBox
         ),
         SnapshotSpec(
+            filename: "logs-light.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .light,
+            module: .logs,
+            collapsed: false,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
             filename: "settings-light.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
@@ -179,6 +187,11 @@ public enum SnapshotRenderer {
             overrideRuntimeExists: true,
             overrideHomebrewAvailable: true
         )
+        let logsVM = LogsViewModel(
+            preferencesController: prefsCtrl,
+            enableIO: false,
+            overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
+        )
 
         let l10n = prefsCtrl.l10n
         let theme = HimalayaTheme(palette: prefs.palette, colorScheme: spec.colorScheme)
@@ -202,6 +215,8 @@ public enum SnapshotRenderer {
                 ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
             case .antigravity:
                 AntigravityModuleView(viewModel: agVM, l10n: l10n)
+            case .logs:
+                LogsModuleView(viewModel: logsVM, l10n: l10n)
             case .settings:
                 SettingsModuleView(preferencesController: prefsCtrl, l10n: l10n)
             }

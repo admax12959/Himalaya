@@ -31,6 +31,10 @@
   - Delay loading `ProgressView` spinners by `150ms` so `<150ms` actions never flicker.
   - Show a `1.2s` green `✓` in-place confirmation for zero-delta actions (scan, import, validate, rebuild, probe).
   - Use `Text(verbatim:)` + `.monospacedDigit()` for port numbers and latencies.
+- **Unified Overlay Scrolling (Zero Raw `ScrollView`)**:
+  - macOS switches `NSScrollView` to `.legacy` (rendering an opaque 15pt scrollbar gutter) whenever an external mouse is connected or "Show scroll bars: Always" is enabled.
+  - All scrollable containers in `Sources/HimalayaApp/**` MUST use `HimalayaScrollView` (and apply `.himalayaOverlayScrollers()` to native scroll-backed controls such as `TextEditor`); raw `ScrollView` is forbidden in app views.
+  - Guarded by both `DesignSystemContractTests` and `--gui-smoke` anti-regression checks.
 
 ## 3. Hard Host Safety Red Lines
 - **NEVER** kill, modify, re-sign, or launch the host machine's installed `/Applications/Antigravity.app`, `~/Applications/Antigravity.app`, or any existing user proxy service (e.g., `sb-1`).

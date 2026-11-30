@@ -48,6 +48,14 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
+        let shortVersion = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "dev"
+        let buildNumber = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String ?? "0"
+        AppLogCenter.shared.info(
+            category: .app,
+            source: "HimalayaApp",
+            "Application launched (version=\(shortVersion), build=\(buildNumber), logLevel=\(AppLogCenter.shared.minimumLevel.displayName))"
+        )
+
         let center = NotificationCenter.default
         center.addObserver(
             self,
@@ -60,6 +68,14 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             selector: #selector(handleWindowDidBecomeMain(_:)),
             name: NSWindow.didBecomeMainNotification,
             object: nil
+        )
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        AppLogCenter.shared.info(
+            category: .app,
+            source: "HimalayaApp",
+            "Application terminating"
         )
     }
 
@@ -111,6 +127,11 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     func handleMenuBarPreferenceChanged(_ enabled: Bool) {
         guard isConfigured else { return }
+        AppLogCenter.shared.info(
+            category: .app,
+            source: "HimalayaApp",
+            "Menu bar icon toggled: enabled=\(enabled)"
+        )
         let effects = policyMachine.transition(event: .menuBarPreferenceChanged(enabled: enabled))
         applyPresentation(effects: effects)
     }
@@ -184,6 +205,7 @@ struct HimalayaDesktopApp: App {
     @State private var preferencesController: AppPreferencesController
     @State private var proxyHubViewModel: ProxyHubViewModel
     @State private var antigravityViewModel: AntigravityViewModel
+    @State private var logsViewModel: LogsViewModel
     @State private var navigationState = WorkspaceNavigationState()
     @State private var hasBootstrapped = false
 
@@ -194,9 +216,11 @@ struct HimalayaDesktopApp: App {
         let prefs = AppPreferencesController(paths: paths)
         let proxyVM = ProxyHubViewModel(paths: paths)
         let agVM = AntigravityViewModel(proxyHub: proxyVM, paths: paths)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)
         _antigravityViewModel = State(initialValue: agVM)
+        _logsViewModel = State(initialValue: logsVM)
     }
 
     var body: some Scene {
@@ -205,6 +229,7 @@ struct HimalayaDesktopApp: App {
                 preferencesController: preferencesController,
                 proxyHubViewModel: proxyHubViewModel,
                 antigravityViewModel: antigravityViewModel,
+                logsViewModel: logsViewModel,
                 navigationState: navigationState
             )
             .onAppear {

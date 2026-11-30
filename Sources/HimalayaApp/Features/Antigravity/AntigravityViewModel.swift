@@ -95,8 +95,14 @@ public final class AntigravityViewModel {
         self.homebrewAvailable = overrideHomebrewAvailable ?? (enableIO && AntigravityInstaller.detectHomebrewPath() != nil)
 
         if enableIO {
+            logApp(.debug, category: .antigravity, "Initialized AntigravityViewModel (discoveredApps=\(apps.count), runtimeExists=\(initialRuntimeExists))")
             syncOriginalAppGuard()
         }
+    }
+
+    private func logApp(_ level: AppLogLevel, category: AppLogCategory = .antigravity, _ message: String) {
+        guard enableIO else { return }
+        AppLogCenter.shared.log(level, category: category, source: "AntigravityViewModel", message)
     }
 
     // MARK: - Writable Properties (KeyPath Bindings)
@@ -106,6 +112,7 @@ public final class AntigravityViewModel {
         set {
             guard proxyHub.config.engineMode != newValue else { return }
             proxyHub.config.engineMode = newValue
+            logApp(.info, category: .antigravity, "Changed runtime engine mode to \(newValue.rawValue)")
         }
     }
 
@@ -114,6 +121,7 @@ public final class AntigravityViewModel {
         set {
             guard proxyHub.config.preLaunchGateEnabled != newValue else { return }
             proxyHub.config.preLaunchGateEnabled = newValue
+            logApp(.info, category: .antigravity, "Toggled pre-launch gate: enabled=\(newValue)")
         }
     }
 
@@ -122,6 +130,7 @@ public final class AntigravityViewModel {
         set {
             guard proxyHub.config.blockUDP != newValue else { return }
             proxyHub.config.blockUDP = newValue
+            logApp(.info, category: .antigravity, "Toggled UDP/QUIC blocking: enabled=\(newValue)")
         }
     }
 
@@ -130,6 +139,7 @@ public final class AntigravityViewModel {
         set {
             guard proxyHub.config.guardOriginalApp != newValue else { return }
             proxyHub.config.guardOriginalApp = newValue
+            logApp(.info, category: .antigravity, "Toggled original app guard: enabled=\(newValue)")
             syncOriginalAppGuard()
         }
     }
@@ -203,6 +213,7 @@ public final class AntigravityViewModel {
                 syncBuildMachineWithDisk()
             }
             syncOriginalAppGuard()
+            logApp(.info, category: .antigravity, "Rescanned source apps: count=\(apps.count), selected=\(selectedApp?.path ?? "none")")
         }
         if activityState.isIdle {
             flashConfirmation(.rescan)
@@ -212,11 +223,13 @@ public final class AntigravityViewModel {
     public func selectSourceApp(_ app: DiscoveredApp) {
         guard proxyHub.config.selectedSourceAppPath != app.path else { return }
         proxyHub.config.selectedSourceAppPath = app.path
+        logApp(.info, category: .antigravity, "Selected source app: \(app.path)")
         syncOriginalAppGuard()
     }
 
     public func openOfficialDownload() {
         guard enableIO else { return }
+        logApp(.info, category: .antigravity, "Opened official Antigravity download page")
         systemBridge.openExternalURL(AntigravityInstaller.officialDownloadURL)
     }
 
@@ -226,15 +239,18 @@ public final class AntigravityViewModel {
         confirmationTask?.cancel()
         activityState = .installingHomebrew
         let cfg = proxyHub.config
+        logApp(.info, category: .antigravity, "Installing Antigravity via Homebrew")
 
         Task { [weak self] in
             guard let self else { return }
             do {
                 try await AntigravityInstaller.installViaHomebrew(proxyConfig: cfg)
+                self.logApp(.info, category: .antigravity, "Homebrew installation completed")
                 self.activityState = .idle(feedback: nil)
                 self.rescanApps()
             } catch {
                 Self.logger.error("Homebrew installation failed: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .antigravity, "Homebrew installation failed: \(error.localizedDescription)")
                 self.activityState = .idle(feedback: .failed(error.localizedDescription))
             }
         }
@@ -250,6 +266,7 @@ public final class AntigravityViewModel {
         }
         guard let source = selectedApp else { return }
         guard let payloads = RuntimePayloads.locateDefault() else {
+            logApp(.error, category: .runtime, "Cannot rebuild isolated runtime copy: missing runtime payloads")
             activityState = .idle(feedback: .failed(RuntimeBuilderError.missingPayloads.localizedDescription))
             return
         }
@@ -258,6 +275,7 @@ public final class AntigravityViewModel {
         syncBuildMachineWithDisk()
         _ = buildMachine.transition(event: .forceRebuild)
         activityState = .rebuilding(stage: .stagingCopy)
+        logApp(.info, category: .runtime, "Rebuilding isolated runtime copy from \(source.path)")
 
         let builder = RuntimeBuilder(paths: paths)
         let sourceURL = source.url
@@ -275,10 +293,12 @@ public final class AntigravityViewModel {
                     }
                 }
                 self.completeBuildMachineSuccess()
+                self.logApp(.info, category: .runtime, "Isolated runtime copy rebuild completed successfully")
                 self.activityState = .idle(feedback: nil)
                 self.flashConfirmation(.rebuildCopy)
             } catch {
                 Self.logger.error("Isolated runtime copy rebuild failed: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .runtime, "Isolated runtime copy rebuild failed: \(error.localizedDescription)")
                 _ = self.buildMachine.transition(event: .stageFailed)
                 self.activityState = .idle(feedback: .failed(error.localizedDescription))
             }
@@ -295,6 +315,7 @@ public final class AntigravityViewModel {
         let sourceURL = source.url
         let runtimeURL = paths.runtimeAppURL(appName: "Antigravity.app")
         let pathsCopy = paths
+        logApp(.info, category: .antigravity, "Launch requested (mode=\(cfg.engineMode.rawValue), gate=\(cfg.preLaunchGateEnabled), blockUDP=\(cfg.blockUDP), proxy=\(cfg.normalizedHost):\(cfg.effectiveSocksPort))")
 
         var gate = LaunchGateMachine(maxAttempts: 3)
         if cfg.preLaunchGateEnabled {
@@ -329,9 +350,11 @@ public final class AntigravityViewModel {
                     }
 
                     if case .blocked(let reason) = gate.state {
+                        self.logApp(.warning, category: .antigravity, "Pre-launch gate blocked launch: \(reason.rawValue)")
                         self.activityState = .idle(feedback: .failed("Gate blocked launch: \(reason.rawValue)"))
                         return
                     }
+                    self.logApp(.info, category: .antigravity, "Pre-launch SOCKS5 gate passed for \(cfg.normalizedHost):\(cfg.effectiveSocksPort)")
                 }
 
                 // 2. Ensure isolated runtime copy exists when in isolatedCopy mode
@@ -339,6 +362,7 @@ public final class AntigravityViewModel {
                     guard let payloads = RuntimePayloads.locateDefault() else {
                         throw RuntimeBuilderError.missingPayloads
                     }
+                    self.logApp(.info, category: .runtime, "Isolated runtime copy missing; building before launch")
                     self.syncBuildMachineWithDisk()
                     _ = self.buildMachine.transition(event: .forceRebuild)
 
@@ -354,6 +378,7 @@ public final class AntigravityViewModel {
                             }
                         }
                         self.completeBuildMachineSuccess()
+                        self.logApp(.info, category: .runtime, "Pre-launch isolated runtime copy build completed")
                     } catch {
                         _ = self.buildMachine.transition(event: .stageFailed)
                         throw error
@@ -380,9 +405,11 @@ public final class AntigravityViewModel {
                 }
                 proc.environment = env
                 try proc.run()
+                self.logApp(.info, category: .antigravity, "Spawned Antigravity process (\(plan.executableURL.lastPathComponent), pid=\(proc.processIdentifier))")
                 self.activityState = .idle(feedback: nil)
             } catch {
                 Self.logger.error("Antigravity launch failed: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .antigravity, "Antigravity launch failed: \(error.localizedDescription)")
                 self.activityState = .idle(feedback: .failed(error.localizedDescription))
             }
         }
@@ -390,9 +417,11 @@ public final class AntigravityViewModel {
 
     public func syncOriginalAppGuard() {
         guard enableIO else { return }
+        let pathsList = discoveredApps.map(\.path)
+        logApp(.debug, category: .antigravity, "Configured original app guard (enabled=\(proxyHub.config.guardOriginalApp), targets=\(pathsList.count))")
         systemBridge.configureOriginalAppGuard(
             enabled: proxyHub.config.guardOriginalApp,
-            originalAppPaths: discoveredApps.map(\.path),
+            originalAppPaths: pathsList,
             runtimeAppPath: runtimeCopyPath
         ) { [weak self] in
             self?.launchAntigravity()
@@ -414,6 +443,7 @@ public final class AntigravityViewModel {
     }
 
     private func handleRebuildStageProgress(_ reportedStage: RuntimeBuildStage, updateActivityState: Bool) {
+        logApp(.debug, category: .runtime, "Runtime copy rebuild stage: \(reportedStage)")
         while case .rebuilding(let currentStage, _) = buildMachine.state, currentStage < reportedStage {
             _ = buildMachine.transition(event: .stageSucceeded)
         }

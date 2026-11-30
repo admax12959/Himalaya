@@ -1,6 +1,7 @@
 import AppKit
 import HimalayaCore
 import HimalayaDesign
+import HimalayaInfra
 import SwiftUI
 
 /// Native AppKit menu bar controller (`NSStatusItem` + lazily mounted `NSPopover`).
@@ -71,6 +72,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     func popoverDidClose(_ notification: Notification) {
         removeOutsideClickMonitor()
         popover?.contentViewController = nil
+        if preferencesController.isIOEnabled {
+            AppLogCenter.shared.debug(
+                category: .app,
+                source: "StatusBarController",
+                "Menu bar popover closed"
+            )
+        }
     }
 
     private func ensureStatusItem() {
@@ -137,6 +145,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         activePopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         activePopover.contentViewController?.view.window?.makeKey()
         installOutsideClickMonitor()
+        if preferencesController.isIOEnabled {
+            AppLogCenter.shared.debug(
+                category: .app,
+                source: "StatusBarController",
+                "Menu bar popover opened"
+            )
+        }
     }
 
     private func installOutsideClickMonitor() {
@@ -187,6 +202,13 @@ private struct MenuBarPopoverView: View {
                     isConfirmed: proxyHubViewModel.isStatusProbeConfirmed,
                     compact: true
                 ) {
+                    if preferencesController.isIOEnabled {
+                        AppLogCenter.shared.info(
+                            category: .app,
+                            source: "StatusBarController",
+                            "Menu bar quick action: probe proxy"
+                        )
+                    }
                     proxyHubViewModel.testProxy()
                 }
             }
@@ -201,6 +223,13 @@ private struct MenuBarPopoverView: View {
                 isDisabled: antigravityViewModel.discoveredApps.isEmpty,
                 fullWidth: true
             ) {
+                if preferencesController.isIOEnabled {
+                    AppLogCenter.shared.info(
+                        category: .app,
+                        source: "StatusBarController",
+                        "Menu bar quick action: launch Antigravity"
+                    )
+                }
                 antigravityViewModel.launchAntigravity()
             }
 
@@ -210,6 +239,13 @@ private struct MenuBarPopoverView: View {
                     systemImage: "macwindow",
                     fullWidth: true
                 ) {
+                    if preferencesController.isIOEnabled {
+                        AppLogCenter.shared.info(
+                            category: .app,
+                            source: "StatusBarController",
+                            "Menu bar quick action: open main window"
+                        )
+                    }
                     onOpenMainWindow()
                 }
                 HimalayaSecondaryButton(
@@ -217,6 +253,13 @@ private struct MenuBarPopoverView: View {
                     systemImage: "power",
                     fullWidth: true
                 ) {
+                    if preferencesController.isIOEnabled {
+                        AppLogCenter.shared.info(
+                            category: .app,
+                            source: "StatusBarController",
+                            "Menu bar quick action: quit Himalaya"
+                        )
+                    }
                     NSApp.terminate(nil)
                 }
             }

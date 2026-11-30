@@ -16,7 +16,7 @@ public struct SettingsModuleView: View {
     public var body: some View {
         let isDark = colorScheme == .dark
 
-        ScrollView {
+        HimalayaScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 Text(l10n.moduleSettings)
                     .font(.system(size: 22, weight: .bold))

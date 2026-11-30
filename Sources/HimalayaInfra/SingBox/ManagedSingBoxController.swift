@@ -203,6 +203,11 @@ public actor ManagedSingBoxController {
         )
 
         _ = machine.transition(event: .beginValidate)
+        AppLogCenter.shared.info(
+            category: .singBox,
+            source: "ManagedSingBoxController",
+            "Compiling sing-box config (nodes=\(profile.parsedNodes.count), port=\(profile.listenPort), mode=\(profile.routingMode.rawValue))"
+        )
 
         let version = await probeBinaryVersion(at: paths.singBoxBinaryURL) ?? .v1_14
         var resolvedHosts: [String: [String]] = [:]
@@ -230,6 +235,11 @@ public actor ManagedSingBoxController {
                     }
                     return collected
                 }
+                AppLogCenter.shared.debug(
+                    category: .singBox,
+                    source: "ManagedSingBoxController",
+                    "Resolved public IPv4 node-hosts for \(resolvedHosts.count)/\(uniqueDomains.count) domains"
+                )
             }
         }
 
@@ -242,6 +252,11 @@ public actor ManagedSingBoxController {
             )
         } catch {
             _ = machine.transition(event: .validationFailed)
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "Failed compiling sing-box config: \(error.localizedDescription)"
+            )
             throw error
         }
 
@@ -255,6 +270,11 @@ public actor ManagedSingBoxController {
             try AtomicFileStore.writeAtomically(Data(compiledJSON.utf8), to: stagedURL, permissions: 0o600)
         } catch {
             _ = machine.transition(event: .validationFailed)
+            AppLogCenter.shared.error(
+                category: .storage,
+                source: "ManagedSingBoxController",
+                "Failed staging sing-box config: \(error.localizedDescription)"
+            )
             throw error
         }
 
@@ -270,6 +290,11 @@ public actor ManagedSingBoxController {
             let detail = check.timedOut
                 ? "sing-box check timed out"
                 : (errText.isEmpty ? "exit \(check.exitCode)" : errText)
+            AppLogCenter.shared.error(
+                category: .singBox,
+                source: "ManagedSingBoxController",
+                "sing-box config check failed: \(detail)"
+            )
             throw ManagedSingBoxError.configValidationFailed(detail)
         }
 
@@ -286,6 +311,11 @@ public actor ManagedSingBoxController {
                 }
             } catch {
                 Self.logger.error("Failed backing up previous good config: \(error.localizedDescription, privacy: .public)")
+                AppLogCenter.shared.warning(
+                    category: .storage,
+                    source: "ManagedSingBoxController",
+                    "Failed backing up previous good sing-box config: \(error.localizedDescription)"
+                )
             }
         }
 
@@ -293,10 +323,20 @@ public actor ManagedSingBoxController {
             try AtomicFileStore.writeAtomically(Data(compiledJSON.utf8), to: paths.singBoxConfigURL, permissions: 0o600)
         } catch {
             _ = machine.transition(event: .validationFailed)
+            AppLogCenter.shared.error(
+                category: .storage,
+                source: "ManagedSingBoxController",
+                "Failed installing validated sing-box config: \(error.localizedDescription)"
+            )
             throw error
         }
 
         _ = machine.transition(event: .validationSucceeded)
+        AppLogCenter.shared.info(
+            category: .singBox,
+            source: "ManagedSingBoxController",
+            "Validated and installed sing-box config (v\(version.displayString), port=\(profile.listenPort))"
+        )
         return compiledJSON
     }
 

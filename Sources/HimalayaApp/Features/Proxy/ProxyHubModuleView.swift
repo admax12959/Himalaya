@@ -12,7 +12,7 @@ public struct ProxyHubModuleView: View {
     }
 
     public var body: some View {
-        ScrollView {
+        HimalayaScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 ProxyHubHeaderView(viewModel: viewModel, l10n: l10n)
 

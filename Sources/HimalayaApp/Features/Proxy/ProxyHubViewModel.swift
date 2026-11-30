@@ -203,6 +203,11 @@ public final class ProxyHubViewModel {
                 loadedConfig = try AtomicFileStore.readJSON(ProxyConfig.self, from: paths.configURL)
             } catch {
                 Self.logger.error("Failed reading config.json: \(error.localizedDescription, privacy: .public)")
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "ProxyHubViewModel",
+                    "Failed reading config.json: \(error.localizedDescription)"
+                )
                 loadedConfig = ProxyConfig()
                 initialBanner = .externalError(error.localizedDescription)
             }
@@ -218,6 +223,11 @@ public final class ProxyHubViewModel {
                 loadedProfile = try AtomicFileStore.readJSON(SingBoxProfileConfig.self, from: paths.singBoxProfileURL)
             } catch {
                 Self.logger.error("Failed reading singbox_profile.json: \(error.localizedDescription, privacy: .public)")
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "ProxyHubViewModel",
+                    "Failed reading singbox_profile.json: \(error.localizedDescription)"
+                )
                 loadedProfile = SingBoxProfileConfig()
                 if initialBanner == nil {
                     initialBanner = .singBoxError(error.localizedDescription)
@@ -259,8 +269,14 @@ public final class ProxyHubViewModel {
 
     public func bootstrap() async {
         guard enableIO else { return }
+        logApp(.debug, category: .proxy, "Bootstrapping proxy hub (mode=\(config.sourceMode.rawValue), endpoint=\(config.normalizedHost):\(config.effectiveSocksPort))")
         await refreshSingBoxStatus()
         await runAutoProbe()
+    }
+
+    func logApp(_ level: AppLogLevel, category: AppLogCategory = .proxy, _ message: String) {
+        guard enableIO else { return }
+        AppLogCenter.shared.log(level, category: category, source: "ProxyHubViewModel", message)
     }
 
     // MARK: - Writable Properties (KeyPath Bindings)
@@ -462,6 +478,7 @@ public final class ProxyHubViewModel {
         } else {
             config.sourceMode = .external
         }
+        logApp(.info, category: .proxy, "Switched proxy source mode to \(mode.rawValue) (\(config.normalizedHost):\(config.effectiveSocksPort))")
         scheduleAutoProbe()
     }
 
@@ -477,15 +494,20 @@ public final class ProxyHubViewModel {
         let generation = probeGeneration
         let snapshot = config
         probeState = .probing(trigger: .manual, generation: generation, lastKnown: probeState.report)
+        logApp(.info, category: .proxy, "Manual proxy probe started (\(snapshot.normalizedHost):\(snapshot.effectiveSocksPort))")
 
         activeProbeTask = Task { [weak self] in
             let report = await ProxyHealthProbe.probe(config: snapshot)
             guard let self, self.probeGeneration == generation else { return }
             self.probeState = .evaluated(report: report, generation: generation)
             if report.isHealthy {
+                self.logApp(.info, category: .proxy, "Manual proxy probe healthy: \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (latency=\(report.latencyMs ?? 0)ms, socks5=\(report.socksReachable), http=\(report.httpReachable))")
                 self.flashConfirmation(.statusProbe)
             } else if report.httpOnlyDetected, let summary = report.errorSummary {
+                self.logApp(.warning, category: .proxy, "Manual proxy probe detected HTTP-only port on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort): \(summary)")
                 self.setFeedbackBannerIfIdle(.externalError(summary))
+            } else {
+                self.logApp(.warning, category: .proxy, "Manual proxy probe offline on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (socks5=\(report.socksReachable), http=\(report.httpReachable))")
             }
         }
     }
@@ -502,6 +524,7 @@ public final class ProxyHubViewModel {
         let report = await ProxyHealthProbe.probe(config: snapshot)
         guard probeGeneration == generation else { return }
         probeState = .evaluated(report: report, generation: generation)
+        logApp(.debug, category: .proxy, "Auto proxy probe finished: \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (healthy=\(report.isHealthy), latency=\(report.latencyMs ?? -1)ms, httpOnly=\(report.httpOnlyDetected))")
     }
 
     public func scheduleAutoProbe() {
@@ -616,6 +639,11 @@ public final class ProxyHubViewModel {
                 try AtomicFileStore.writeAtomically(Data(envText.utf8), to: envURL, permissions: 0o600)
             } catch {
                 Self.logger.error("Failed persisting proxy config/env: \(error.localizedDescription, privacy: .public)")
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "ProxyHubViewModel",
+                    "Failed persisting proxy config/env: \(error.localizedDescription)"
+                )
                 let message = error.localizedDescription
                 Task { @MainActor [weak self] in
                     self?.setFeedbackBannerIfIdle(.externalError(message))
@@ -633,6 +661,11 @@ public final class ProxyHubViewModel {
                 try AtomicFileStore.writeJSON(prof, to: url, permissions: 0o600)
             } catch {
                 Self.logger.error("Failed persisting singbox_profile.json: \(error.localizedDescription, privacy: .public)")
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "ProxyHubViewModel",
+                    "Failed persisting singbox_profile.json: \(error.localizedDescription)"
+                )
                 let message = error.localizedDescription
                 Task { @MainActor [weak self] in
                     self?.setFeedbackBannerIfIdle(.singBoxError(message))
