@@ -161,8 +161,20 @@ struct HimalayaDesktopApp: App {
     @State private var antigravityViewModel: AntigravityViewModel
     @State private var selectedModule: WorkspaceModuleID = .proxy
     @State private var isSidebarCollapsed: Bool = false
+    @State private var hasBootstrapped: Bool = false
 
     @Environment(\.openWindow) private var openWindow
+
+    private static let cachedMenuBarTemplateImage: NSImage? = {
+        guard let url = Bundle.main.url(forResource: "menubar-36", withExtension: "png"),
+              let img = NSImage(contentsOf: url)
+        else {
+            return nil
+        }
+        img.size = NSSize(width: 18, height: 18)
+        img.isTemplate = true
+        return img
+    }()
 
     init() {
         let paths = AppSupportPaths()
@@ -183,12 +195,15 @@ struct HimalayaDesktopApp: App {
                 selectedModule: $selectedModule,
                 isSidebarCollapsed: $isSidebarCollapsed
             )
+            .background(WindowChromeConfigurator())
             .onAppear {
                 appDelegate.preferencesController = preferencesController
                 appDelegate.onReopenMainWindow = {
                     openWindow(id: "main")
                 }
                 preferencesController.applyAppearanceIfNeeded()
+                guard !hasBootstrapped else { return }
+                hasBootstrapped = true
                 Task {
                     await proxyHubViewModel.bootstrap()
                 }
@@ -227,7 +242,12 @@ struct HimalayaDesktopApp: App {
         MenuBarExtra(
             isInserted: Binding(
                 get: { preferencesController.preferences.menuBarEnabled },
-                set: { preferencesController.preferences.menuBarEnabled = $0 }
+                set: { newValue in
+                    // Critical: MenuBarExtraController KVO echoes set(true) on every updateConfiguration;
+                    // guarding equality BEFORE touching @Observable prevents an infinite ObservationRegistrar.willSet loop.
+                    guard preferencesController.preferences.menuBarEnabled != newValue else { return }
+                    preferencesController.preferences.menuBarEnabled = newValue
+                }
             )
         ) {
             MenuBarContentView(
@@ -247,23 +267,12 @@ struct HimalayaDesktopApp: App {
 
     private var menuBarIconLabel: some View {
         Group {
-            if let img = loadMenuBarTemplateImage() {
+            if let img = Self.cachedMenuBarTemplateImage {
                 Image(nsImage: img)
             } else {
                 Image(systemName: "mountain.2.fill")
             }
         }
-    }
-
-    private func loadMenuBarTemplateImage() -> NSImage? {
-        guard let url = Bundle.main.url(forResource: "menubar-36", withExtension: "png"),
-              let img = NSImage(contentsOf: url)
-        else {
-            return nil
-        }
-        img.size = NSSize(width: 18, height: 18)
-        img.isTemplate = true
-        return img
     }
 }
 
@@ -314,6 +323,34 @@ private struct MainWorkspaceRootView: View {
         }
         .preferredColorScheme(preferencesController.preferredColorScheme)
         .environment(\.himalayaTheme, theme)
+    }
+}
+
+/// Configures native macOS full-size transparent titlebar & window drag ergonomics once per window.
+private struct WindowChromeConfigurator: NSViewRepresentable {
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        DispatchQueue.main.async {
+            configure(window: view.window)
+        }
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {
+        DispatchQueue.main.async {
+            configure(window: nsView.window)
+        }
+    }
+
+    @MainActor
+    private func configure(window: NSWindow?) {
+        guard let window else { return }
+        if !window.styleMask.contains(.fullSizeContentView) {
+            window.styleMask.insert(.fullSizeContentView)
+        }
+        window.titlebarAppearsTransparent = true
+        window.titleVisibility = .hidden
+        window.isMovableByWindowBackground = true
     }
 }
 

@@ -35,7 +35,10 @@ public struct SettingsModuleView: View {
     private func appearanceCard(isDark: Bool) -> some View {
         let appearanceBinding = Binding<AppAppearance>(
             get: { preferencesController.preferences.appearance },
-            set: { preferencesController.preferences.appearance = $0 }
+            set: {
+                guard preferencesController.preferences.appearance != $0 else { return }
+                preferencesController.preferences.appearance = $0
+            }
         )
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -107,15 +110,24 @@ public struct SettingsModuleView: View {
     private var workspaceCard: some View {
         let autoCollapseBinding = Binding<Bool>(
             get: { preferencesController.preferences.autoCollapseSidebar },
-            set: { preferencesController.preferences.autoCollapseSidebar = $0 }
+            set: {
+                guard preferencesController.preferences.autoCollapseSidebar != $0 else { return }
+                preferencesController.preferences.autoCollapseSidebar = $0
+            }
         )
         let menuBarBinding = Binding<Bool>(
             get: { preferencesController.preferences.menuBarEnabled },
-            set: { preferencesController.preferences.menuBarEnabled = $0 }
+            set: {
+                guard preferencesController.preferences.menuBarEnabled != $0 else { return }
+                preferencesController.preferences.menuBarEnabled = $0
+            }
         )
         let launchAtLoginBinding = Binding<Bool>(
             get: { preferencesController.preferences.launchAtLogin },
-            set: { preferencesController.setLaunchAtLogin($0) }
+            set: {
+                guard preferencesController.preferences.launchAtLogin != $0 else { return }
+                preferencesController.setLaunchAtLogin($0)
+            }
         )
 
         return VStack(alignment: .leading, spacing: 0) {

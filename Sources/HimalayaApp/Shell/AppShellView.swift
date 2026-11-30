@@ -115,6 +115,7 @@ public struct AppShellView<ModuleContent: View>: View {
             }
         }
         .frame(minWidth: 640, minHeight: 560)
+        .ignoresSafeArea(.container, edges: .top)
         .onGeometryChange(for: SidebarWidthZone.self) { proxy in
             SidebarWidthZone.classify(proxy.size.width)
         } action: { newZone in
@@ -145,11 +146,11 @@ public struct AppShellView<ModuleContent: View>: View {
                 HimalayaPeakMark(style: .micro, size: 22)
                     .frame(width: 44, height: 44)
 
-                if !isSidebarCollapsed {
-                    HimalayaWordmark(fontSize: 15.5)
-                        .transition(.opacity)
-                }
+                HimalayaWordmark(fontSize: 15.5)
+                    .opacity(isSidebarCollapsed ? 0 : 1)
+                    .allowsHitTesting(!isSidebarCollapsed)
             }
+            .frame(width: Self.expandedRailWidth - 20, alignment: .leading)
             .padding(.horizontal, 10)
             .padding(.top, 10)
             .padding(.bottom, 12)
@@ -157,63 +158,105 @@ public struct AppShellView<ModuleContent: View>: View {
             // Primary modules
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(primaryModules) { module in
-                    sidebarItem(module: module, isDark: isDark)
+                    SidebarNavItem(
+                        module: module,
+                        title: module.title(l10n: l10n),
+                        isSelected: selectedModule == module.id,
+                        isCollapsed: isSidebarCollapsed,
+                        expandedItemWidth: Self.expandedRailWidth - 20,
+                        badgeColor: moduleBadgeColor(module.id)
+                    ) {
+                        guard selectedModule != module.id else { return }
+                        HimalayaHaptics.snap()
+                        selectedModule = module.id
+                    }
                 }
             }
 
             Spacer(minLength: 8)
 
             // Bottom pinned Settings only (zero collapse button at bottom)
-            sidebarItem(module: settingsModule, isDark: isDark)
-                .padding(.bottom, 10)
+            SidebarNavItem(
+                module: settingsModule,
+                title: settingsModule.title(l10n: l10n),
+                isSelected: selectedModule == settingsModule.id,
+                isCollapsed: isSidebarCollapsed,
+                expandedItemWidth: Self.expandedRailWidth - 20,
+                badgeColor: moduleBadgeColor(settingsModule.id)
+            ) {
+                guard selectedModule != settingsModule.id else { return }
+                HimalayaHaptics.snap()
+                selectedModule = settingsModule.id
+            }
+            .padding(.bottom, 10)
         }
         .frame(width: width, alignment: .leading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(HimalayaColor.sidebarSurface(isDark))
         .clipped()
     }
+}
 
-    private func sidebarItem(module: WorkspaceModuleDescriptor, isDark: Bool) -> some View {
-        let isSelected = selectedModule == module.id
-        let badgeColor = moduleBadgeColor(module.id)
+private struct SidebarNavItem: View {
+    let module: WorkspaceModuleDescriptor
+    let title: String
+    let isSelected: Bool
+    let isCollapsed: Bool
+    let expandedItemWidth: CGFloat
+    let badgeColor: Color?
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var isHovered = false
+
+    var body: some View {
+        let isDark = colorScheme == .dark
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let bgColor: Color = if isSelected {
+            HimalayaColor.selectedNeutral(isDark)
+        } else if isHovered {
+            HimalayaColor.hoverNeutral(isDark)
+        } else {
+            Color.clear
+        }
 
-        return Button {
-            guard selectedModule != module.id else { return }
-            HimalayaHaptics.snap()
-            selectedModule = module.id
-        } label: {
-            HStack(spacing: 10) {
-                // Fixed 44x44pt icon slot with 10pt outer padding -> center strictly locked at x = 32.0pt
-                ZStack {
-                    module.iconView(isSelected: isSelected)
-                        .foregroundStyle(
-                            isSelected
-                                ? HimalayaColor.textPrimary(isDark)
-                                : HimalayaColor.textSecondary(isDark)
-                        )
+        Button(action: action) {
+            ZStack(alignment: .leading) {
+                // Background pill smoothly resizes between 44pt square (collapsed) and full rail width (expanded)
+                shape
+                    .fill(bgColor)
+                    .frame(width: isCollapsed ? 44 : expandedItemWidth, height: 44)
 
-                    if let badgeColor {
-                        Circle()
-                            .fill(badgeColor)
-                            .frame(width: 7, height: 7)
-                            .overlay(
-                                Circle()
-                                    .strokeBorder(
-                                        isSelected
-                                            ? HimalayaColor.selectedNeutral(isDark)
-                                            : HimalayaColor.sidebarSurface(isDark),
-                                        lineWidth: 1.5
-                                    )
-                                    .padding(-1.5)
+                HStack(spacing: 10) {
+                    // Fixed 44x44pt icon slot with 10pt outer padding -> center strictly locked at x = 32.0pt
+                    ZStack {
+                        module.iconView(isSelected: isSelected)
+                            .foregroundStyle(
+                                isSelected
+                                    ? HimalayaColor.textPrimary(isDark)
+                                    : HimalayaColor.textSecondary(isDark)
                             )
-                            .offset(x: 8, y: 8)
-                    }
-                }
-                .frame(width: 44, height: 44)
 
-                if !isSidebarCollapsed {
-                    Text(module.title(l10n: l10n))
+                        if let badgeColor {
+                            Circle()
+                                .fill(badgeColor)
+                                .frame(width: 7, height: 7)
+                                .overlay(
+                                    Circle()
+                                        .strokeBorder(
+                                            isSelected
+                                                ? HimalayaColor.selectedNeutral(isDark)
+                                                : HimalayaColor.sidebarSurface(isDark),
+                                            lineWidth: 1.5
+                                        )
+                                        .padding(-1.5)
+                                )
+                                .offset(x: 8, y: 8)
+                        }
+                    }
+                    .frame(width: 44, height: 44)
+
+                    Text(title)
                         .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                         .foregroundStyle(
                             isSelected
@@ -221,24 +264,21 @@ public struct AppShellView<ModuleContent: View>: View {
                                 : HimalayaColor.textSecondary(isDark)
                         )
                         .lineLimit(1)
-                        .transition(.opacity)
+                        .opacity(isCollapsed ? 0 : 1)
+                        .allowsHitTesting(!isCollapsed)
+
                     Spacer(minLength: 6)
                 }
+                .frame(width: expandedItemWidth, height: 44, alignment: .leading)
             }
-            .frame(
-                width: isSidebarCollapsed ? 44 : (Self.expandedRailWidth - 20),
-                height: 44,
-                alignment: .leading
-            )
-            .background(
-                isSelected ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
-                in: shape
-            )
+            .frame(width: isCollapsed ? 44 : expandedItemWidth, height: 44, alignment: .leading)
+            .clipped()
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .padding(.horizontal, 10)
-        .help(module.title(l10n: l10n))
+        .help(title)
+        .onHover { isHovered = $0 }
     }
 }

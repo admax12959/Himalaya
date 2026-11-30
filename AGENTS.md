@@ -9,6 +9,7 @@
 - **极高品味与工程审美标准**：在架构设计、代码洁净度、视觉排版与交互手感上均按极高品味把关；拒绝凑合方案、胶水补丁与粗糙 UI，追求克制、精准、优雅与细节一致。
 
 ## 1. Product & Architecture Laws
+- **Open-Source First（开源优先调研，强制）**: 在进行任何设计或功能实现之前，**必须先检索成熟开源项目**，调研是否已存在相关功能或工程处理方案；优先评估直接复用、借鉴架构与处理方案、或在遵循开源许可证（必要时更新 `THIRD_PARTY_NOTICES.md`）的前提下直接移植/复用代码实现，拒绝闭门造车与重复造轮子。
 - **Module-Agnostic Shell**: `AppShellView` and the top title bar MUST NEVER hardcode any business feature (such as Proxy or Antigravity). New workspace modules attach purely through `WorkspaceModule`.
 - **Single Source of Truth**: `ProxyHubViewModel` owns the global `ProxyConfig` and `SingBoxProfileConfig`. Downstream modules (e.g. `Antigravity`) consume shared proxy state without duplicating proxy input fields.
 - **Explicit State Machines Only（禁止隐式状态机）**: **严禁使用隐式状态机**（如多个松散布尔标志 `isLoading` / `isReady` / `hasError` 隐式拼凑状态与转移）。所有状态驱动逻辑**必须使用显式状态机**（强类型 `enum` 状态 + 显式转移函数）；所有安全关键流程（`LaunchGateMachine`, `RuntimeBuildMachine`, `OriginalAppGuardMachine`, `ManagedSingBoxMachine`）必须为纯显式有限状态机，经穷举 BFS 模型检查（`HimalayaFormalTests`）验证并在 `specs/HimalayaMachines.tla` 中完整建模。

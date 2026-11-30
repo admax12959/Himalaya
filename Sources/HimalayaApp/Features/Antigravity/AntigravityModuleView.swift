@@ -152,7 +152,10 @@ public struct AntigravityModuleView: View {
         let isDark = colorScheme == .dark
         let engineBinding = Binding<AntigravityEngineMode>(
             get: { viewModel.proxyHub.config.engineMode },
-            set: { viewModel.proxyHub.config.engineMode = $0 }
+            set: {
+                guard viewModel.proxyHub.config.engineMode != $0 else { return }
+                viewModel.proxyHub.config.engineMode = $0
+            }
         )
 
         return VStack(alignment: .leading, spacing: 0) {
@@ -226,15 +229,22 @@ public struct AntigravityModuleView: View {
     private var securityCard: some View {
         let gateBinding = Binding<Bool>(
             get: { viewModel.proxyHub.config.preLaunchGateEnabled },
-            set: { viewModel.proxyHub.config.preLaunchGateEnabled = $0 }
+            set: {
+                guard viewModel.proxyHub.config.preLaunchGateEnabled != $0 else { return }
+                viewModel.proxyHub.config.preLaunchGateEnabled = $0
+            }
         )
         let udpBinding = Binding<Bool>(
             get: { viewModel.proxyHub.config.blockUDP },
-            set: { viewModel.proxyHub.config.blockUDP = $0 }
+            set: {
+                guard viewModel.proxyHub.config.blockUDP != $0 else { return }
+                viewModel.proxyHub.config.blockUDP = $0
+            }
         )
         let guardBinding = Binding<Bool>(
             get: { viewModel.proxyHub.config.guardOriginalApp },
             set: {
+                guard viewModel.proxyHub.config.guardOriginalApp != $0 else { return }
                 viewModel.proxyHub.config.guardOriginalApp = $0
                 viewModel.syncOriginalAppGuard()
             }
