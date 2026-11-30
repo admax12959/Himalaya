@@ -1,0 +1,59 @@
+import SwiftUI
+import HimalayaDesign
+
+public enum WorkspaceModuleID: String, CaseIterable, Identifiable, Sendable, Hashable {
+    case proxy
+    case antigravity
+    case settings
+
+    public var id: String { rawValue }
+}
+
+public struct WorkspaceModuleDescriptor: Identifiable, Sendable, Equatable {
+    public let id: WorkspaceModuleID
+    public let shortcutKey: String
+    public let isPrimary: Bool
+
+    public init(id: WorkspaceModuleID, shortcutKey: String, isPrimary: Bool) {
+        self.id = id
+        self.shortcutKey = shortcutKey
+        self.isPrimary = isPrimary
+    }
+
+    public func title(l10n: L10n) -> String {
+        switch id {
+        case .proxy: return l10n.moduleProxy
+        case .antigravity: return l10n.moduleAntigravity
+        case .settings: return l10n.moduleSettings
+        }
+    }
+
+    @MainActor
+    @ViewBuilder
+    public func iconView(isSelected: Bool) -> some View {
+        switch id {
+        case .proxy:
+            ProxyModuleMark(size: 16, isSelected: isSelected)
+        case .antigravity:
+            AntigravityModuleMark(size: 16, isSelected: isSelected)
+        case .settings:
+            HimalayaIcon("gearshape", size: 15)
+        }
+    }
+}
+
+public enum WorkspaceModuleRegistry {
+    public static let allModules: [WorkspaceModuleDescriptor] = [
+        WorkspaceModuleDescriptor(id: .proxy, shortcutKey: "1", isPrimary: true),
+        WorkspaceModuleDescriptor(id: .antigravity, shortcutKey: "2", isPrimary: true),
+        WorkspaceModuleDescriptor(id: .settings, shortcutKey: ",", isPrimary: false)
+    ]
+
+    public static var primaryModules: [WorkspaceModuleDescriptor] {
+        allModules.filter(\.isPrimary)
+    }
+
+    public static var settingsModule: WorkspaceModuleDescriptor {
+        allModules.first(where: { !$0.isPrimary })!
+    }
+}

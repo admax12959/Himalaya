@@ -1,0 +1,21 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run 6-stage verification pipeline
+        run: bash scripts/verify_all.sh --dmg
+      - name: Dump 2x Retina UI snapshots
+        run: build/Himalaya.app/Contents/MacOS/Himalaya --dump-ui-snapshots build/snapshots
+      - name: Upload UI snapshots
+        uses: actions/upload-artifact@v4
+        with:
+          name: ui-snapshots
+          path: build/snapshots/*.png
