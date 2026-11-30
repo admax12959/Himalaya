@@ -44,12 +44,10 @@ public struct TemplateEditorSheet: View {
                     RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
                         .strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1)
                 )
-                .onChange(of: draftJSON) { _, newValue in
-                    let normalized = SingBoxTemplateCompiler.normalizeSmartQuotes(newValue)
-                    if normalized != newValue {
-                        draftJSON = normalized
+                .onChange(of: draftJSON) { _, _ in
+                    if errorMessage != nil {
+                        errorMessage = nil
                     }
-                    errorMessage = nil
                 }
 
             ReservedErrorSlot(message: errorMessage)
@@ -69,7 +67,9 @@ public struct TemplateEditorSheet: View {
                 .keyboardShortcut(.cancelAction)
 
                 HimalayaPrimaryButton(l10n.save, size: .standard) {
-                    if let err = viewModel.saveCustomTemplate(draftJSON) {
+                    let normalized = SingBoxTemplateCompiler.normalizeSmartQuotes(draftJSON)
+                    draftJSON = normalized
+                    if let err = viewModel.saveCustomTemplate(normalized) {
                         errorMessage = err
                     } else {
                         dismiss()
@@ -97,6 +97,7 @@ public struct ConfigPreviewSheet: View {
 
     @Environment(\.dismiss) private var dismiss
     @Environment(\.colorScheme) private var colorScheme
+    @State private var compiledText: String = ""
 
     public init(viewModel: ProxyHubViewModel, l10n: L10n) {
         self.viewModel = viewModel
@@ -105,7 +106,6 @@ public struct ConfigPreviewSheet: View {
 
     public var body: some View {
         let isDark = colorScheme == .dark
-        let text = viewModel.previewCompiledConfigText()
 
         VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -120,7 +120,7 @@ public struct ConfigPreviewSheet: View {
             }
 
             ScrollView([.vertical, .horizontal]) {
-                Text(verbatim: text)
+                Text(verbatim: compiledText)
                     .font(.system(size: 12, design: .monospaced))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     .textSelection(.enabled)
@@ -139,5 +139,8 @@ public struct ConfigPreviewSheet: View {
         .padding(20)
         .frame(minWidth: 620, minHeight: 480)
         .background(HimalayaColor.canvas(isDark))
+        .task {
+            compiledText = viewModel.previewCompiledConfigText()
+        }
     }
 }

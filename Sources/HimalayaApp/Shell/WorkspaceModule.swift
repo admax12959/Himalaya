@@ -49,11 +49,11 @@ public enum WorkspaceModuleRegistry {
         WorkspaceModuleDescriptor(id: .settings, shortcutKey: ",", isPrimary: false)
     ]
 
-    public static var primaryModules: [WorkspaceModuleDescriptor] {
-        allModules.filter(\.isPrimary)
-    }
+    public static let primaryModules: [WorkspaceModuleDescriptor] = allModules.filter(\.isPrimary)
 
-    public static var settingsModule: WorkspaceModuleDescriptor {
-        allModules.first(where: { !$0.isPrimary })!
-    }
+    public static let settingsModule: WorkspaceModuleDescriptor = WorkspaceModuleDescriptor(
+        id: .settings,
+        shortcutKey: ",",
+        isPrimary: false
+    )
 }

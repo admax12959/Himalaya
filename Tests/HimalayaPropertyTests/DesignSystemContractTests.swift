@@ -1,9 +1,49 @@
 import Foundation
+import SwiftUI
 import Testing
 import HimalayaDesign
 
-@Suite("Design System Height Ladder & Visual/Hit-Target Separation Contracts")
+@Suite("Design System Height Ladder, DisplayLink Safety & Visual/Hit-Target Separation Contracts")
 struct DesignSystemContractTests {
+
+    private var repoRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func swiftFiles(in directory: URL) throws -> [URL] {
+        let entries = try FileManager.default.contentsOfDirectory(
+            at: directory,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        )
+        return entries
+            .filter { $0.pathExtension == "swift" }
+            .sorted { $0.lastPathComponent < $1.lastPathComponent }
+    }
+
+    private func structBlock(named marker: String, in source: String) -> String? {
+        guard let startRange = source.range(of: marker) else {
+            return nil
+        }
+        let tail = source[startRange.lowerBound...]
+        let searchStart = tail.index(tail.startIndex, offsetBy: marker.count)
+        let searchTail = tail[searchStart...]
+
+        let candidateBoundaries = [
+            searchTail.range(of: "\npublic struct ")?.lowerBound,
+            searchTail.range(of: "\nprivate struct ")?.lowerBound,
+            searchTail.range(of: "\npublic enum ")?.lowerBound,
+            searchTail.range(of: "\nprivate enum ")?.lowerBound
+        ].compactMap { $0 }
+
+        if let nextBoundary = candidateBoundaries.min() {
+            return String(tail[..<nextBoundary])
+        }
+        return String(tail)
+    }
 
     @Test("Authoritative 34pt control height ladder tokens match specification")
     func verifyHeightTokens() {
@@ -14,6 +54,7 @@ struct DesignSystemContractTests {
         #expect(HimalayaHitTarget.minimum == 44)
         #expect(HimalayaPrimaryButtonSize.standard.visualHeight == 34)
         #expect(HimalayaPrimaryButtonSize.hero.visualHeight == 40)
+        #expect(LeadingIndicatorSlot.slotSize == 14)
     }
 
     @Test("Concentric card radius satisfies outerRadius == innerRadius + padding")
@@ -30,9 +71,9 @@ struct DesignSystemContractTests {
         #expect(HimalayaMotion.standardDuration < 0.25)
     }
 
-    @Test("Custom vector marks conform to Equatable for deterministic SwiftUI diffing")
+    @Test("Custom vector marks and segmented options conform to Equatable/Sendable for deterministic SwiftUI diffing")
     @MainActor
-    func verifyMarkEquatableConformance() {
+    func verifyMarkAndOptionEquatableConformance() {
         let p1 = ProxyModuleMark(size: 16, isSelected: true)
         let p2 = ProxyModuleMark(size: 16, isSelected: true)
         let p3 = ProxyModuleMark(size: 16, isSelected: false)
@@ -41,57 +82,188 @@ struct DesignSystemContractTests {
 
         let a1 = AntigravityModuleMark(size: 16, isSelected: true)
         let a2 = AntigravityModuleMark(size: 16, isSelected: true)
+        let a3 = AntigravityModuleMark(size: 16, isSelected: false)
         #expect(a1 == a2)
+        #expect(a1 != a3)
 
         let m1 = HimalayaPeakMark(style: .micro, size: 20)
         let m2 = HimalayaPeakMark(style: .micro, size: 20)
+        let m3 = HimalayaPeakMark(style: .watermark, size: 20)
         #expect(m1 == m2)
+        #expect(m1 != m3)
+
+        let w1 = HimalayaWordmark(fontSize: 15)
+        let w2 = HimalayaWordmark(fontSize: 15)
+        #expect(w1 == w2)
+
+        let opt1 = HimalayaSegmentedOption("a", title: "Alpha")
+        let opt2 = HimalayaSegmentedOption("a", title: "Alpha")
+        let opt3 = HimalayaSegmentedOption("b", title: "Beta")
+        #expect(opt1 == opt2)
+        #expect(opt1 != opt3)
+        #expect(opt1.id == "a")
     }
 
-    @Test("Components.swift enforces strict visual-height before background/overlay and 44pt hit target after")
-    func verifyModifierOrderingRegressionGuard() throws {
-        let testFile = URL(fileURLWithPath: #filePath)
-        let repoRoot = testFile
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let componentsURL = repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/Components.swift")
-        let source = try String(contentsOf: componentsURL, encoding: .utf8)
+    @Test("New backward-compatible layout parameters (fullWidth, compact) and LeadingIndicatorSlot initialize cleanly")
+    @MainActor
+    func verifyExtendedPublicAPIs() {
+        let primaryFull = HimalayaPrimaryButton("Launch", systemImage: "play.fill", fullWidth: true) {}
+        #expect(primaryFull.fullWidth)
 
-        // 1. Forbidden offscreen Core Image filter on pressed states
-        #expect(!source.contains(".brightness("), "Never use .brightness() on interactive press states")
+        let primaryDefault = HimalayaPrimaryButton("Save") {}
+        #expect(!primaryDefault.fullWidth)
 
-        // 2. StatusPill must use Capsule(style: .circular)
-        #expect(source.contains("Capsule(style: .circular)"))
+        let secondaryFull = HimalayaSecondaryButton("Open", systemImage: "macwindow", fullWidth: true) {}
+        #expect(secondaryFull.fullWidth)
 
-        // 3. HimalayaMenuButton must suppress double chevron
-        #expect(source.contains(".menuStyle(.button)"))
-        #expect(source.contains(".menuIndicator(.hidden)"))
+        let compactPill = StatusPill(tone: .green, text: "2081 · Ready", compact: true)
+        #expect(compactPill.compact)
 
-        // 4. Delayed loading spinner 150ms anti-flicker gate
-        #expect(source.contains(".milliseconds(150)"))
+        let standardPill = StatusPill(tone: .neutral, text: "2081 · Stopped")
+        #expect(!standardPill.compact)
 
-        // 5. Verify in every interactive component struct that `.frame(height:` precedes `.background(`
-        //    and `.frame(minHeight: HimalayaHitTarget.minimum)` appears AFTER `.overlay(`!
-        let interactiveStructs = [
-            "struct HimalayaPrimaryButton",
-            "struct HimalayaSecondaryButton",
-            "struct QuickFillPillButton",
-            "struct HimalayaSegmentedControl",
-            "struct HimalayaMenuButton",
-            "struct HimalayaInputChromeModifier",
-            "struct StatusPill",
-            "struct HimalayaIconButton"
+        let slot = LeadingIndicatorSlot(
+            idleContent: .dot(color: .green, diameter: 7),
+            isLoading: false,
+            isConfirmed: false,
+            checkmarkColor: .green
+        )
+        #expect(slot.idleContent == .dot(color: .green, diameter: 7))
+    }
+
+    @Test("PopoverTriggerState state machine resolves hover/click conflicts deterministically")
+    func verifyPopoverTriggerStateMachine() {
+        // Idle transitions
+        #expect(PopoverTriggerState.next(from: .idle, on: .hoverChanged(true)) == .hoverPresented)
+        #expect(PopoverTriggerState.next(from: .idle, on: .hoverChanged(false)) == .idle)
+        #expect(PopoverTriggerState.next(from: .idle, on: .clickToggled) == .pinnedByClick)
+        #expect(PopoverTriggerState.next(from: .idle, on: .popoverDismissed) == .idle)
+
+        // Hover-presented transitions
+        #expect(PopoverTriggerState.next(from: .hoverPresented, on: .hoverChanged(true)) == .hoverPresented)
+        #expect(PopoverTriggerState.next(from: .hoverPresented, on: .hoverChanged(false)) == .idle)
+        #expect(PopoverTriggerState.next(from: .hoverPresented, on: .clickToggled) == .pinnedByClick)
+        #expect(PopoverTriggerState.next(from: .hoverPresented, on: .popoverDismissed) == .idle)
+
+        // Pinned-by-click MUST ignore hover exit
+        #expect(PopoverTriggerState.next(from: .pinnedByClick, on: .hoverChanged(false)) == .pinnedByClick)
+        #expect(PopoverTriggerState.next(from: .pinnedByClick, on: .hoverChanged(true)) == .pinnedByClick)
+        #expect(PopoverTriggerState.next(from: .pinnedByClick, on: .clickToggled) == .idle)
+        #expect(PopoverTriggerState.next(from: .pinnedByClick, on: .popoverDismissed) == .idle)
+
+        // Writable isPresented KeyPath projection (zero Binding(get:set:))
+        var state: PopoverTriggerState = .idle
+        #expect(!state.isPresented)
+        state.handle(.clickToggled)
+        #expect(state == .pinnedByClick)
+        #expect(state.isPresented)
+        state.handle(.hoverChanged(false))
+        #expect(state == .pinnedByClick)
+        state.isPresented = false
+        #expect(state == .idle)
+    }
+
+    @Test("Sources/HimalayaDesign/Marks uses pure nonisolated Shapes with zero Canvas closures")
+    func verifyMarksZeroCanvasAndPureShape() throws {
+        let marksDir = repoRoot.appendingPathComponent("Sources/HimalayaDesign/Marks")
+        let files = try swiftFiles(in: marksDir)
+        let names = Set(files.map(\.lastPathComponent))
+
+        #expect(names.contains("HimalayaPeakMark.swift"))
+        #expect(names.contains("ProxyModuleMark.swift"))
+        #expect(names.contains("AntigravityModuleMark.swift"))
+
+        for file in files {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let name = file.lastPathComponent
+            #expect(!source.contains("Canvas {"), "\(name) must not use Canvas { (DisplayLink SIGTRAP hazard)")
+            #expect(!source.contains("Canvas("), "\(name) must not use Canvas( (DisplayLink SIGTRAP hazard)")
+            #expect(source.contains(": Shape"), "\(name) must render using pure SwiftUI Shape types")
+            #expect(source.contains("nonisolated func path(in"), "\(name) Shape.path(in:) must be explicitly nonisolated")
+        }
+    }
+
+    @Test("Sources/HimalayaDesign/Components enforces modular split, 34pt modifier order, 150ms gate, and DisplayLink safety")
+    func verifyComponentsDirectoryContractsAndModifierOrdering() throws {
+        let componentsDir = repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components")
+        let files = try swiftFiles(in: componentsDir)
+        let filesByName = Dictionary(uniqueKeysWithValues: files.map { ($0.lastPathComponent, $0) })
+
+        // Monolith must remain deleted
+        #expect(filesByName["Components.swift"] == nil, "Legacy 901-line Components.swift must remain split")
+
+        let expectedFiles = [
+            "HimalayaHaptics.swift",
+            "LeadingIndicatorSlot.swift",
+            "ConcentricCard.swift",
+            "HimalayaButtons.swift",
+            "HimalayaSegmentedControl.swift",
+            "HimalayaStatusPill.swift",
+            "HimalayaFormRows.swift",
+            "FeatureExplainerPopover.swift"
+        ]
+        for expected in expectedFiles {
+            #expect(filesByName[expected] != nil, "Missing expected modular component file: \(expected)")
+        }
+
+        var sourcesByName: [String: String] = [:]
+        for (name, url) in filesByName {
+            let source = try String(contentsOf: url, encoding: .utf8)
+            sourcesByName[name] = source
+
+            // Global invariants across every component file
+            #expect(!source.contains(".brightness("), "\(name): never use .brightness() on interactive press states")
+            #expect(!source.contains("Binding("), "\(name): never construct inline Binding(get:set:) in views")
+            #expect(!source.contains("Group {"), "\(name): avoid redundant Group wrappers")
+            #expect(!source.contains("Canvas {"), "\(name): avoid Canvas closures")
+        }
+
+        // Targeted design-system invariants
+        let statusPillSource = try #require(sourcesByName["HimalayaStatusPill.swift"])
+        #expect(statusPillSource.contains("Capsule(style: .circular)"))
+        #expect(statusPillSource.contains("LeadingIndicatorSlot("))
+        #expect(statusPillSource.contains("compact: Bool = false"))
+
+        let buttonsSource = try #require(sourcesByName["HimalayaButtons.swift"])
+        #expect(buttonsSource.contains(".menuStyle(.button)"))
+        #expect(buttonsSource.contains(".menuIndicator(.hidden)"))
+        #expect(buttonsSource.contains("LeadingIndicatorSlot("))
+        #expect(buttonsSource.contains("fullWidth: Bool = false"))
+
+        let slotSource = try #require(sourcesByName["LeadingIndicatorSlot.swift"])
+        #expect(slotSource.contains(".milliseconds(150)"))
+        #expect(slotSource.contains("slotSize: CGFloat = 14"))
+
+        let segmentedSource = try #require(sourcesByName["HimalayaSegmentedControl.swift"])
+        #expect(
+            segmentedSource.contains("ForEach(options) { @Sendable"),
+            "HimalayaSegmentedControl must annotate ForEach closure @Sendable to eliminate DisplayLink SIGTRAP"
+        )
+        #expect(segmentedSource.contains("HimalayaControlHeight.standard"))
+
+        let popoverSource = try #require(sourcesByName["FeatureExplainerPopover.swift"])
+        #expect(popoverSource.contains("enum PopoverTriggerState"))
+        #expect(popoverSource.contains("case pinnedByClick"))
+
+        // Strict modifier ordering across EVERY interactive control struct:
+        // visual height -> .background -> .overlay -> 44pt invisible hit target
+        let interactiveTargets: [(file: String, marker: String)] = [
+            ("HimalayaButtons.swift", "public struct HimalayaPrimaryButton"),
+            ("HimalayaButtons.swift", "public struct HimalayaSecondaryButton"),
+            ("HimalayaButtons.swift", "public struct QuickFillPillButton"),
+            ("HimalayaButtons.swift", "public struct HimalayaIconButton"),
+            ("HimalayaButtons.swift", "public struct HimalayaMenuButton"),
+            ("HimalayaStatusPill.swift", "private struct StatusPillContent"),
+            ("HimalayaFormRows.swift", "public struct HimalayaInputChromeModifier"),
+            ("HimalayaSegmentedControl.swift", "private struct SegmentOptionButton")
         ]
 
-        for marker in interactiveStructs {
-            guard let startRange = source.range(of: marker) else {
-                Issue.record("Missing expected component: \(marker)")
+        for target in interactiveTargets {
+            guard let source = sourcesByName[target.file],
+                  let block = structBlock(named: target.marker, in: source) else {
+                Issue.record("Missing expected component \(target.marker) in \(target.file)")
                 continue
             }
-            let tail = source[startRange.lowerBound...]
-            let nextStructRange = tail.dropFirst(marker.count).range(of: "\npublic struct ")
-            let block = String(nextStructRange.map { tail[..<$0.lowerBound] } ?? tail)
 
             let frameHeightIdx = block.range(of: ".frame(height:")?.lowerBound
                 ?? block.range(of: "height: HimalayaControlHeight.standard")?.lowerBound
@@ -99,15 +271,15 @@ struct DesignSystemContractTests {
             let overlayIdx = block.range(of: ".overlay(")?.lowerBound
             let hitTargetIdx = block.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound
 
-            #expect(frameHeightIdx != nil, "\(marker) missing explicit visual height")
-            #expect(bgIdx != nil, "\(marker) missing .background")
-            #expect(overlayIdx != nil, "\(marker) missing .overlay")
-            #expect(hitTargetIdx != nil, "\(marker) missing 44pt invisible hit target")
+            #expect(frameHeightIdx != nil, "\(target.marker) missing explicit visual height")
+            #expect(bgIdx != nil, "\(target.marker) missing .background")
+            #expect(overlayIdx != nil, "\(target.marker) missing .overlay")
+            #expect(hitTargetIdx != nil, "\(target.marker) missing 44pt invisible hit target")
 
             if let fh = frameHeightIdx, let bg = bgIdx, let ov = overlayIdx, let ht = hitTargetIdx {
-                #expect(fh < bg, "\(marker): visual height MUST precede .background")
-                #expect(bg < ov, "\(marker): .background MUST precede .overlay")
-                #expect(ov < ht, "\(marker): 44pt hit target MUST follow .overlay to prevent visual bloat")
+                #expect(fh < bg, "\(target.marker): visual height MUST precede .background")
+                #expect(bg < ov, "\(target.marker): .background MUST precede .overlay")
+                #expect(ov < ht, "\(target.marker): 44pt hit target MUST follow .overlay to prevent visual bloat")
             }
         }
     }

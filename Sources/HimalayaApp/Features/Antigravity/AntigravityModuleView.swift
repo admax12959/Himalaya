@@ -1,12 +1,11 @@
 import SwiftUI
 import HimalayaCore
 import HimalayaDesign
+import HimalayaInfra
 
 public struct AntigravityModuleView: View {
     @Bindable public var viewModel: AntigravityViewModel
     public let l10n: L10n
-
-    @Environment(\.colorScheme) private var colorScheme
 
     public init(viewModel: AntigravityViewModel, l10n: L10n) {
         self.viewModel = viewModel
@@ -17,11 +16,11 @@ public struct AntigravityModuleView: View {
         ScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if viewModel.discoveredApps.isEmpty {
-                    emptyInstallCard
+                    AntigravityEmptyInstallCardView(viewModel: viewModel, l10n: l10n)
                 } else {
-                    heroStageCard
-                    runtimeModeCard
-                    securityCard
+                    AntigravityHeroStageCardView(viewModel: viewModel, l10n: l10n)
+                    AntigravityRuntimeModeCardView(viewModel: viewModel, l10n: l10n)
+                    AntigravitySecurityCardView(viewModel: viewModel, l10n: l10n)
                 }
                 ReservedErrorSlot(message: viewModel.errorMessage)
             }
@@ -31,13 +30,20 @@ public struct AntigravityModuleView: View {
             .frame(maxWidth: .infinity)
         }
     }
+}
 
-    // MARK: - Empty / Not Installed State
+// MARK: - Empty / Not Installed State
 
-    private var emptyInstallCard: some View {
+private struct AntigravityEmptyInstallCardView: View {
+    let viewModel: AntigravityViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let isDark = colorScheme == .dark
 
-        return ConcentricCard {
+        ConcentricCard {
             VStack(alignment: .center, spacing: 16) {
                 AntigravityModuleMark(size: 36, isSelected: true)
 
@@ -54,42 +60,32 @@ public struct AntigravityModuleView: View {
                         .background(HimalayaColor.segmentedTrack(isDark), in: Capsule(style: .circular))
                 }
 
-                let downloadBtn = HimalayaPrimaryButton(
-                    l10n.downloadAntigravity,
-                    systemImage: "arrow.down.circle",
-                    size: .standard
-                ) {
-                    viewModel.openOfficialDownload()
-                }
-
-                let brewBtn: HimalayaSecondaryButton? = viewModel.homebrewAvailable ? HimalayaSecondaryButton(
-                    l10n.installViaHomebrew,
-                    systemImage: "terminal",
-                    isLoading: viewModel.isInstallingHomebrew
-                ) {
-                    viewModel.installWithHomebrew()
-                } : nil
-
-                let rescanBtn = HimalayaSecondaryButton(
-                    l10n.rescan,
-                    systemImage: "arrow.clockwise",
-                    isConfirmed: viewModel.activeConfirmation == .rescan
-                ) {
-                    viewModel.rescanApps()
-                }
-
-                ViewThatFits(in: .horizontal) {
-                    HStack(spacing: 10) {
-                        downloadBtn
-                        if let brewBtn { brewBtn }
-                        rescanBtn
+                HStack(spacing: 10) {
+                    HimalayaPrimaryButton(
+                        l10n.downloadAntigravity,
+                        systemImage: "arrow.down.circle",
+                        size: .standard
+                    ) {
+                        viewModel.openOfficialDownload()
                     }
-                    VStack(spacing: 8) {
-                        downloadBtn
-                        HStack(spacing: 8) {
-                            if let brewBtn { brewBtn }
-                            rescanBtn
+
+                    if viewModel.homebrewAvailable {
+                        HimalayaSecondaryButton(
+                            l10n.installViaHomebrew,
+                            systemImage: "terminal",
+                            isLoading: viewModel.isInstallingHomebrew,
+                            isDisabled: viewModel.isBusy && !viewModel.isInstallingHomebrew
+                        ) {
+                            viewModel.installWithHomebrew()
                         }
+                    }
+
+                    HimalayaSecondaryButton(
+                        l10n.rescan,
+                        systemImage: "arrow.clockwise",
+                        isConfirmed: viewModel.isRescanConfirmed
+                    ) {
+                        viewModel.rescanApps()
                     }
                 }
             }
@@ -97,13 +93,21 @@ public struct AntigravityModuleView: View {
             .padding(.vertical, 28)
         }
     }
+}
 
-    // MARK: - Hero Stage Card
+// MARK: - Hero Stage Card
 
-    private var heroStageCard: some View {
+private struct AntigravityHeroStageCardView: View {
+    let viewModel: AntigravityViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let isDark = colorScheme == .dark
+        let proxyHub = viewModel.proxyHub
 
-        return ConcentricCard {
+        ConcentricCard {
             ZStack(alignment: .trailing) {
                 HimalayaPeakMark(style: .watermark, size: 120)
                     .offset(x: 10, y: 12)
@@ -120,12 +124,12 @@ public struct AntigravityModuleView: View {
                         }
 
                         StatusPill(
-                            tone: viewModel.proxyHub.statusPillTone,
-                            text: viewModel.proxyHub.statusPillText(l10n: l10n),
-                            isLoading: viewModel.proxyHub.isManualProbing,
-                            isConfirmed: viewModel.proxyHub.activeConfirmation == .statusProbe
+                            tone: proxyHub.statusPillTone,
+                            text: proxyHub.statusPillText(l10n: l10n),
+                            isLoading: proxyHub.isManualProbing,
+                            isConfirmed: proxyHub.isStatusProbeConfirmed
                         ) {
-                            viewModel.proxyHub.testProxy()
+                            proxyHub.testProxy()
                         }
                     }
 
@@ -135,7 +139,8 @@ public struct AntigravityModuleView: View {
                         l10n.launch,
                         systemImage: "play.fill",
                         size: .hero,
-                        isLoading: viewModel.isLaunching
+                        isLoading: viewModel.isLaunching,
+                        isDisabled: viewModel.isBusy && !viewModel.isLaunching
                     ) {
                         viewModel.launchAntigravity()
                     }
@@ -145,20 +150,24 @@ public struct AntigravityModuleView: View {
             }
         }
     }
+}
 
-    // MARK: - Card 01 · Runtime Mode
+// MARK: - Card 01 · Runtime Mode
 
-    private var runtimeModeCard: some View {
+private struct AntigravityRuntimeModeCardView: View {
+    @Bindable var viewModel: AntigravityViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
         let isDark = colorScheme == .dark
-        let engineBinding = Binding<AntigravityEngineMode>(
-            get: { viewModel.proxyHub.config.engineMode },
-            set: {
-                guard viewModel.proxyHub.config.engineMode != $0 else { return }
-                viewModel.proxyHub.config.engineMode = $0
-            }
-        )
+        let apps = viewModel.discoveredApps
+        let onSelectApp: @MainActor @Sendable (DiscoveredApp) -> Void = { app in
+            viewModel.selectSourceApp(app)
+        }
 
-        return VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: 0) {
             HimalayaSectionHeader(index: "01", title: l10n.sectionRunMode)
             ConcentricCard {
                 LabeledRow(l10n.sectionRunMode) {
@@ -167,7 +176,7 @@ public struct AntigravityModuleView: View {
                             HimalayaSegmentedOption(.isolatedCopy, title: l10n.engineIsolatedCopy),
                             HimalayaSegmentedOption(.directOriginal, title: l10n.engineDirectOriginal)
                         ],
-                        selection: engineBinding
+                        selection: $viewModel.engineMode
                     )
                 }
 
@@ -179,10 +188,8 @@ public struct AntigravityModuleView: View {
                             viewModel.selectedApp?.path ?? "",
                             truncationMode: .middle
                         ) {
-                            ForEach(viewModel.discoveredApps) { app in
-                                Button(app.path) {
-                                    viewModel.selectSourceApp(app)
-                                }
+                            ForEach(apps) { @Sendable app in
+                                SourceAppMenuItemButton(app: app, onSelect: onSelectApp)
                             }
                         }
                         .frame(maxWidth: 280)
@@ -190,14 +197,14 @@ public struct AntigravityModuleView: View {
                         HimalayaIconButton(
                             systemImage: "arrow.clockwise",
                             helpText: l10n.rescan,
-                            isConfirmed: viewModel.activeConfirmation == .rescan
+                            isConfirmed: viewModel.isRescanConfirmed
                         ) {
                             viewModel.rescanApps()
                         }
                     }
                 }
 
-                if viewModel.proxyHub.config.engineMode == .isolatedCopy {
+                if viewModel.engineMode == .isolatedCopy {
                     HimalayaRowDivider()
 
                     LabeledRow(l10n.runtimeCopyLabel) {
@@ -213,7 +220,8 @@ public struct AntigravityModuleView: View {
                                 l10n.rebuildCopy,
                                 systemImage: "hammer",
                                 isLoading: viewModel.isRebuilding,
-                                isConfirmed: viewModel.activeConfirmation == .rebuildCopy
+                                isConfirmed: viewModel.isRebuildCopyConfirmed,
+                                isDisabled: viewModel.isBusy && !viewModel.isRebuilding
                             ) {
                                 viewModel.rebuildRuntimeCopy()
                             }
@@ -223,37 +231,38 @@ public struct AntigravityModuleView: View {
             }
         }
     }
+}
 
-    // MARK: - Card 02 · Security Protection
+private struct SourceAppMenuItemButton: View {
+    let app: DiscoveredApp
+    let onSelect: @MainActor @Sendable (DiscoveredApp) -> Void
 
-    private var securityCard: some View {
-        let gateBinding = Binding<Bool>(
-            get: { viewModel.proxyHub.config.preLaunchGateEnabled },
-            set: {
-                guard viewModel.proxyHub.config.preLaunchGateEnabled != $0 else { return }
-                viewModel.proxyHub.config.preLaunchGateEnabled = $0
-            }
-        )
-        let udpBinding = Binding<Bool>(
-            get: { viewModel.proxyHub.config.blockUDP },
-            set: {
-                guard viewModel.proxyHub.config.blockUDP != $0 else { return }
-                viewModel.proxyHub.config.blockUDP = $0
-            }
-        )
-        let guardBinding = Binding<Bool>(
-            get: { viewModel.proxyHub.config.guardOriginalApp },
-            set: {
-                guard viewModel.proxyHub.config.guardOriginalApp != $0 else { return }
-                viewModel.proxyHub.config.guardOriginalApp = $0
-                viewModel.syncOriginalAppGuard()
-            }
-        )
+    nonisolated init(
+        app: DiscoveredApp,
+        onSelect: @escaping @MainActor @Sendable (DiscoveredApp) -> Void
+    ) {
+        self.app = app
+        self.onSelect = onSelect
+    }
 
-        return VStack(alignment: .leading, spacing: 0) {
+    var body: some View {
+        Button(app.path) {
+            onSelect(app)
+        }
+    }
+}
+
+// MARK: - Card 02 · Security Protection
+
+private struct AntigravitySecurityCardView: View {
+    @Bindable var viewModel: AntigravityViewModel
+    let l10n: L10n
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 0) {
             HimalayaSectionHeader(index: "02", title: l10n.sectionSecurity)
             ConcentricCard {
-                HimalayaToggleRow(l10n.preLaunchGate, isOn: gateBinding) {
+                HimalayaToggleRow(l10n.preLaunchGate, isOn: $viewModel.preLaunchGateEnabled) {
                     FeatureDemoTrigger(
                         kind: .preLaunchGate,
                         title: l10n.preLaunchGate,
@@ -263,7 +272,7 @@ public struct AntigravityModuleView: View {
 
                 HimalayaRowDivider()
 
-                HimalayaToggleRow(l10n.blockUDP, isOn: udpBinding) {
+                HimalayaToggleRow(l10n.blockUDP, isOn: $viewModel.blockUDP) {
                     FeatureDemoTrigger(
                         kind: .blockUDP,
                         title: l10n.blockUDP,
@@ -273,7 +282,7 @@ public struct AntigravityModuleView: View {
 
                 HimalayaRowDivider()
 
-                HimalayaToggleRow(l10n.guardOriginalApp, isOn: guardBinding) {
+                HimalayaToggleRow(l10n.guardOriginalApp, isOn: $viewModel.guardOriginalApp) {
                     FeatureDemoTrigger(
                         kind: .guardOriginalApp,
                         title: l10n.guardOriginalApp,

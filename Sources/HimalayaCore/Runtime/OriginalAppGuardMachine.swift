@@ -8,6 +8,15 @@ public enum LaunchedAppKind: String, Sendable, Equatable, Hashable, CaseIterable
 }
 
 /// Explicit finite state machine guarding against accidental direct launch of the original app.
+///
+/// Safety invariants:
+/// 1. Unconditional target isolation: NEVER intercepts `himalayaRuntimeCopy`, `himalayaSelf`,
+///    `unrelated`, or invalid (`pid <= 0`) processes regardless of `safeMode`.
+/// 2. Single-flight protection (`safeMode == true`): while `.intercepting`, ignores overlapping
+///    launches until `.interceptionCompleted` returns the machine to `.watching`, preventing
+///    re-entrant terminate/relaunch storms. When `safeMode == false`, a distinct `.originalTarget`
+///    PID may preempt an in-flight interception while still enforcing invariant (1) and never
+///    re-terminating the same active PID.
 public struct OriginalAppGuardMachine: Sendable, Equatable, Hashable {
     public enum State: Sendable, Equatable, Hashable {
         case disabled
@@ -47,13 +56,17 @@ public struct OriginalAppGuardMachine: Sendable, Equatable, Hashable {
             return [.none]
 
         case (.watching, .appLaunched(let pid, let kind)):
-            // Safety invariant: NEVER intercept himalayaRuntimeCopy, himalayaSelf, or unrelated apps
+            // Unconditional safety invariant: NEVER intercept himalayaRuntimeCopy, himalayaSelf, or unrelated apps.
             guard kind == .originalTarget, pid > 0 else {
                 return [.none]
             }
-            if safeMode {
-                state = .intercepting(pid: pid)
-                return [.terminateOriginalAndRelaunchIsolated(pid: pid)]
+            state = .intercepting(pid: pid)
+            return [.terminateOriginalAndRelaunchIsolated(pid: pid)]
+
+        case (.intercepting(let activePid), .appLaunched(let pid, let kind)):
+            // Single-flight protection in safeMode prevents overlapping terminate/relaunch storms.
+            guard !safeMode, kind == .originalTarget, pid > 0, pid != activePid else {
+                return [.none]
             }
             state = .intercepting(pid: pid)
             return [.terminateOriginalAndRelaunchIsolated(pid: pid)]

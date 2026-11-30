@@ -1,0 +1,420 @@
+import AppKit
+import Foundation
+import HimalayaCore
+import HimalayaDesign
+import HimalayaInfra
+import SwiftUI
+
+/// Real-window macOS GUI + DisplayLink automated smoke engine (`--gui-smoke`).
+///
+/// Host Safety Red Line (`AGENTS.md` §3):
+/// - Runs strictly with `enableIO: false` and `enableDiskPersistence: false`.
+/// - Never touches `/Applications/Antigravity.app`, LaunchAgents, user proxy services, or disk config.
+///
+/// Exercises real `NSApplication`, real `.titled` `NSWindow` with `WindowChromeConfigurator` and
+/// system traffic lights, real `NSHostingView` frames driven by `CVDisplayLink`/`CADisplayLink`,
+/// module switching, `SidebarMachine` collapse/expand & resize hysteresis, and traffic-light alignment.
+@MainActor
+enum GUISmokeRunner {
+    static func run() -> Never {
+        let app = NSApplication.shared
+        let delegate = GUISmokeAppDelegate()
+        app.delegate = delegate
+        app.run()
+        exit(0)
+    }
+}
+
+private struct GUISmokeReport: Codable, Sendable {
+    struct TrafficLightMetrics: Codable, Sendable {
+        let closePresent: Bool
+        let miniaturizePresent: Bool
+        let zoomPresent: Bool
+        let centerYFromTop: Double
+        let zoomMaxX: Double
+        let withinTitlebarBand: Bool
+        let clearsTrafficLightSafeZone: Bool
+    }
+
+    let guiSmoke: String
+    let modulesVisited: [String]
+    let manualCollapseOK: Bool
+    let manualExpandOK: Bool
+    let autoCollapseAt640OK: Bool
+    let autoExpandAt900OK: Bool
+    let windowBackgroundDragDisabled: Bool
+    let unifiedCompactToolbarConfigured: Bool
+    let trafficLights: TrafficLightMetrics
+    let elapsedMs: Int
+    let failures: [String]
+}
+
+@MainActor
+@Observable
+private final class GUISmokeState {
+    let preferencesController: AppPreferencesController
+    let managedProxyViewModel: ProxyHubViewModel
+    let externalProxyViewModel: ProxyHubViewModel
+    let antigravityViewModel: AntigravityViewModel
+    let navigation: WorkspaceNavigationState
+    var useExternalProxy: Bool = false
+
+    var activeProxyViewModel: ProxyHubViewModel {
+        useExternalProxy ? externalProxyViewModel : managedProxyViewModel
+    }
+
+    init() {
+        let prefs = AppPreferences(
+            appearance: .light,
+            palette: .alpenglow,
+            language: .en,
+            autoCollapseSidebar: true,
+            menuBarEnabled: false,
+            launchAtLogin: false
+        )
+        self.preferencesController = AppPreferencesController(
+            enableDiskPersistence: false,
+            overridePreferences: prefs
+        )
+
+        let sampleNodes = [
+            SingBoxParsedNode(
+                tag: "Smoke-AnyTLS-01",
+                protocolType: "anytls",
+                server: "smoke1.example.invalid",
+                serverPort: 443,
+                transport: .tcp,
+                outboundJSON: [:]
+            ),
+            SingBoxParsedNode(
+                tag: "Smoke-VLESS-02",
+                protocolType: "vless",
+                server: "smoke2.example.invalid",
+                serverPort: 443,
+                transport: .tcp,
+                outboundJSON: [:]
+            )
+        ]
+
+        var managedCfg = ProxyConfig()
+        managedCfg.sourceMode = .managedSingBox
+        managedCfg.host = "127.0.0.1"
+        managedCfg.mixedPort = 2081
+        managedCfg.socksPort = 2081
+        managedCfg.httpPort = 2081
+        managedCfg.httpsPort = 2081
+        managedCfg.selectedSourceAppPath = "/tmp/MockAntigravity.app"
+
+        var externalCfg = managedCfg
+        externalCfg.sourceMode = .external
+        externalCfg.preset = .clashVerge
+        externalCfg.mixedPort = 7897
+        externalCfg.socksPort = 7897
+        externalCfg.httpPort = 7897
+        externalCfg.httpsPort = 7897
+
+        let profile = SingBoxProfileConfig(
+            listenPort: 2081,
+            routingMode: .failClosed2081,
+            parsedNodes: sampleNodes,
+            autoStartOnLogin: false
+        )
+
+        let sbStatus = ManagedSingBoxStatus(
+            isInstalled: true,
+            version: .v1_14,
+            isRunning: true,
+            runningPID: 99_999,
+            hasValidConfig: true,
+            isLaunchAgentEnabled: false,
+            isManuallyPaused: false,
+            localImportCandidatePath: nil
+        )
+
+        let health = ProxyHealthReport(
+            isHealthy: true,
+            latencyMs: 12,
+            socksReachable: true,
+            httpReachable: true,
+            httpsReachable: true
+        )
+
+        let managedVM = ProxyHubViewModel(
+            enableIO: false,
+            overrideConfig: managedCfg,
+            overrideProfile: profile,
+            overrideSingBoxStatus: sbStatus,
+            overrideHealth: health
+        )
+        let externalVM = ProxyHubViewModel(
+            enableIO: false,
+            overrideConfig: externalCfg,
+            overrideProfile: profile,
+            overrideSingBoxStatus: sbStatus,
+            overrideHealth: health
+        )
+        let mockApps = [
+            DiscoveredApp(
+                name: "Antigravity",
+                path: "/tmp/MockAntigravity.app",
+                bundleIdentifier: "com.example.mock.antigravity",
+                version: "0.0.0-smoke"
+            )
+        ]
+
+        self.managedProxyViewModel = managedVM
+        self.externalProxyViewModel = externalVM
+        self.antigravityViewModel = AntigravityViewModel(
+            proxyHub: managedVM,
+            enableIO: false,
+            overrideDiscoveredApps: mockApps,
+            overrideRuntimeExists: true,
+            overrideHomebrewAvailable: true
+        )
+        self.navigation = WorkspaceNavigationState()
+    }
+}
+
+private struct GUISmokeRootView: View {
+    @Bindable var state: GUISmokeState
+    @Bindable var navigation: WorkspaceNavigationState
+    @State private var isFullScreen = false
+
+    var body: some View {
+        let proxyVM = state.activeProxyViewModel
+        let l10n = state.preferencesController.l10n
+        let theme = HimalayaTheme(palette: state.preferencesController.palette, colorScheme: .light)
+        let moduleBadges: [WorkspaceModuleID: StatusDotTone] = proxyVM.sidebarBadgeTone.map {
+            [.proxy: $0]
+        } ?? [:]
+
+        AppShellView(
+            selectedModule: $navigation.selectedModule,
+            sidebarMachine: $navigation.sidebarMachine,
+            autoCollapseSidebar: state.preferencesController.autoCollapseSidebar,
+            isFullScreen: isFullScreen,
+            l10n: l10n,
+            moduleBadges: moduleBadges
+        ) { moduleID in
+            switch moduleID {
+            case .proxy:
+                ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
+            case .antigravity:
+                AntigravityModuleView(viewModel: state.antigravityViewModel, l10n: l10n)
+            case .settings:
+                SettingsModuleView(preferencesController: state.preferencesController, l10n: l10n)
+            }
+        }
+        .background(WindowChromeConfigurator(isFullScreen: $isFullScreen))
+        .preferredColorScheme(.light)
+        .environment(\.himalayaTheme, theme)
+    }
+}
+
+@MainActor
+private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
+    private let startTime = Date()
+    private let state = GUISmokeState()
+    private var window: NSWindow?
+    private var modulesVisited: [String] = []
+    private var manualCollapseOK = false
+    private var manualExpandOK = false
+    private var autoCollapseAt640OK = false
+    private var autoExpandAt900OK = false
+    private var completed = false
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+
+        let initialRect = NSRect(x: 120, y: 120, width: 900, height: 640)
+        let win = NSWindow(
+            contentRect: initialRect,
+            styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
+            backing: .buffered,
+            defer: false
+        )
+        win.title = "Himalaya"
+        win.minSize = NSSize(width: 640, height: 560)
+        WindowChromeConfigurator.configure(window: win)
+
+        let hostingView = NSHostingView(
+            rootView: GUISmokeRootView(state: state, navigation: state.navigation)
+        )
+        hostingView.frame = NSRect(origin: .zero, size: initialRect.size)
+        win.contentView = hostingView
+        win.center()
+        win.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        win.displayIfNeeded()
+        self.window = win
+        self.modulesVisited.append("proxy:managed")
+
+        // Watchdog guarantees --gui-smoke can never hang indefinitely.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+            guard let self, !self.completed else { return }
+            fputs("{\"guiSmoke\":\"fail\",\"failures\":[\"Timed out waiting for GUI smoke sequence\"]}\n", stderr)
+            fflush(stderr)
+            exit(1)
+        }
+
+        // Step 1: Switch .proxy from managedSingBox -> external
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
+            guard let self else { return }
+            self.state.useExternalProxy = true
+            self.modulesVisited.append("proxy:external")
+            self.window?.displayIfNeeded()
+        }
+
+        // Step 2: Switch to .antigravity
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.44) { [weak self] in
+            guard let self else { return }
+            self.state.navigation.selectModule(.antigravity)
+            self.modulesVisited.append("antigravity")
+            self.window?.displayIfNeeded()
+        }
+
+        // Step 3: Switch to .settings
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) { [weak self] in
+            guard let self else { return }
+            self.state.navigation.selectModule(.settings)
+            self.modulesVisited.append("settings")
+            self.window?.displayIfNeeded()
+        }
+
+        // Step 4: Switch back to .proxy (managed) and trigger SidebarMachine manual collapse
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.88) { [weak self] in
+            guard let self else { return }
+            self.state.useExternalProxy = false
+            self.state.navigation.selectModule(.proxy)
+            self.modulesVisited.append("proxy:managed")
+            self.state.navigation.toggleSidebar()
+            self.manualCollapseOK = self.state.navigation.sidebarMachine.isCollapsed
+            self.window?.displayIfNeeded()
+        }
+
+        // Step 5: Trigger SidebarMachine manual expand
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.10) { [weak self] in
+            guard let self else { return }
+            self.state.navigation.toggleSidebar()
+            self.manualExpandOK = !self.state.navigation.sidebarMachine.isCollapsed
+            self.window?.displayIfNeeded()
+        }
+
+        // Step 6: Real window.setFrame 900x640 -> 640x560 (verifies hysteresis auto-collapse)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.32) { [weak self] in
+            guard let self, let win = self.window else { return }
+            let cur = win.frame
+            let narrow = NSRect(x: cur.origin.x, y: cur.maxY - 560, width: 640, height: 560)
+            win.setFrame(narrow, display: true, animate: false)
+            win.contentView?.layoutSubtreeIfNeeded()
+        }
+
+        // Step 7: Record 640x560 auto-collapse, then resize back to 900x640 (verifies lockout-free auto-expand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.58) { [weak self] in
+            guard let self, let win = self.window else { return }
+            self.autoCollapseAt640OK = self.state.navigation.sidebarMachine.isCollapsed
+            let cur = win.frame
+            let wide = NSRect(x: cur.origin.x, y: cur.maxY - 640, width: 900, height: 640)
+            win.setFrame(wide, display: true, animate: false)
+            win.contentView?.layoutSubtreeIfNeeded()
+        }
+
+        // Step 8: Validate traffic lights, chrome invariants, emit JSON report, and exit cleanly
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.84) { [weak self] in
+            self?.finishAndExit()
+        }
+    }
+
+    private func finishAndExit() {
+        guard !completed else { return }
+        completed = true
+
+        self.autoExpandAt900OK = !state.navigation.sidebarMachine.isCollapsed
+
+        guard let win = window else {
+            fputs("{\"guiSmoke\":\"fail\",\"failures\":[\"Window missing\"]}\n", stderr)
+            fflush(stderr)
+            exit(1)
+        }
+
+        let closeBtn = win.standardWindowButton(.closeButton)
+        let miniBtn = win.standardWindowButton(.miniaturizeButton)
+        let zoomBtn = win.standardWindowButton(.zoomButton)
+
+        let closePresent = closeBtn != nil && closeBtn?.isHidden == false
+        let miniPresent = miniBtn != nil && miniBtn?.isHidden == false
+        let zoomPresent = zoomBtn != nil && zoomBtn?.isHidden == false
+
+        let winHeight = win.frame.height
+        let closeRect = closeBtn.map { $0.convert($0.bounds, to: nil) } ?? .zero
+        let zoomRect = zoomBtn.map { $0.convert($0.bounds, to: nil) } ?? .zero
+
+        let centerYFromTop = Double(winHeight - closeRect.midY)
+        let zoomMaxX = Double(zoomRect.maxX)
+        let withinTitlebarBand = centerYFromTop >= 8.0 && centerYFromTop <= Double(AppShellMetrics.titlebarHeight)
+        let clearsTrafficLightSafeZone = zoomMaxX > 0.0 && zoomMaxX <= Double(AppShellMetrics.trafficLightClearance)
+
+        let backgroundDragDisabled = !win.isMovableByWindowBackground
+        let unifiedCompactConfigured = win.toolbar != nil && win.toolbarStyle == .unifiedCompact
+
+        var failures: [String] = []
+        if !manualCollapseOK { failures.append("SidebarMachine failed manual collapse") }
+        if !manualExpandOK { failures.append("SidebarMachine failed manual expand") }
+        if !autoCollapseAt640OK { failures.append("SidebarMachine failed auto-collapse at 640x560") }
+        if !autoExpandAt900OK { failures.append("SidebarMachine failed auto-expand recovery at 900x640") }
+        if !backgroundDragDisabled { failures.append("window.isMovableByWindowBackground was not false") }
+        if !unifiedCompactConfigured { failures.append("NSToolbar(.unifiedCompact) not configured") }
+        if !(closePresent && miniPresent && zoomPresent) {
+            failures.append("One or more native traffic-light buttons missing")
+        }
+        if !withinTitlebarBand {
+            failures.append("Traffic-light centerYFromTop (\(centerYFromTop)) outside 40pt top chrome band")
+        }
+        if !clearsTrafficLightSafeZone {
+            failures.append("Zoom button maxX (\(zoomMaxX)) exceeds \(AppShellMetrics.trafficLightClearance)pt clearance")
+        }
+
+        let elapsedMs = Int(Date().timeIntervalSince(startTime) * 1000.0)
+        let report = GUISmokeReport(
+            guiSmoke: failures.isEmpty ? "ok" : "fail",
+            modulesVisited: modulesVisited,
+            manualCollapseOK: manualCollapseOK,
+            manualExpandOK: manualExpandOK,
+            autoCollapseAt640OK: autoCollapseAt640OK,
+            autoExpandAt900OK: autoExpandAt900OK,
+            windowBackgroundDragDisabled: backgroundDragDisabled,
+            unifiedCompactToolbarConfigured: unifiedCompactConfigured,
+            trafficLights: GUISmokeReport.TrafficLightMetrics(
+                closePresent: closePresent,
+                miniaturizePresent: miniPresent,
+                zoomPresent: zoomPresent,
+                centerYFromTop: (centerYFromTop * 100).rounded() / 100,
+                zoomMaxX: (zoomMaxX * 100).rounded() / 100,
+                withinTitlebarBand: withinTitlebarBand,
+                clearsTrafficLightSafeZone: clearsTrafficLightSafeZone
+            ),
+            elapsedMs: elapsedMs,
+            failures: failures
+        )
+
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        do {
+            let data = try encoder.encode(report)
+            if let json = String(data: data, encoding: .utf8) {
+                print(json)
+                fflush(stdout)
+            }
+        } catch {
+            fputs("{\"guiSmoke\":\"fail\",\"failures\":[\"Failed to encode report: \(error.localizedDescription)\"]}\n", stderr)
+            fflush(stderr)
+            win.orderOut(nil)
+            win.close()
+            exit(1)
+        }
+
+        win.orderOut(nil)
+        win.close()
+        exit(failures.isEmpty ? 0 : 1)
+    }
+}

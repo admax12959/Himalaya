@@ -125,7 +125,7 @@ public enum AtomicFileStore {
 }
 
 /// Serial FIFO persistence queue ensuring rapid edits are persisted strictly in order without races.
-public final class FIFOPersistenceQueue: @unchecked Sendable {
+public final class FIFOPersistenceQueue: Sendable {
     private let queue: DispatchQueue
 
     public init(label: String = "dev.himalaya.persistence.fifo") {

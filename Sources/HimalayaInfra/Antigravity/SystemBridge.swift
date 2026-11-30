@@ -2,9 +2,12 @@ public import Foundation
 import HimalayaCore
 import AppKit
 import ServiceManagement
+import os
 
 @MainActor
 public final class SystemBridge {
+    private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "SystemBridge")
+
     private var launchObserver: (any NSObjectProtocol)?
     private var guardMachine = OriginalAppGuardMachine(safeMode: true)
     private var guardedOriginalPaths: Set<String> = []
@@ -13,16 +16,22 @@ public final class SystemBridge {
 
     public init() {}
 
-    public func setLaunchAtLogin(_ enabled: Bool) -> Bool {
+    /// Registers or unregisters `SMAppService.mainApp` as a login item and returns a structured `Result`
+    /// while logging failures via `os.Logger` (never silently swallows `SMAppService` errors).
+    @discardableResult
+    public func setLaunchAtLogin(_ enabled: Bool) -> Result<Void, any Error> {
         do {
             if enabled {
                 try SMAppService.mainApp.register()
             } else {
                 try SMAppService.mainApp.unregister()
             }
-            return true
+            return .success(())
         } catch {
-            return false
+            Self.logger.error(
+                "SMAppService.mainApp \(enabled ? "register" : "unregister", privacy: .public) failed: \(error.localizedDescription, privacy: .public)"
+            )
+            return .failure(error)
         }
     }
 
@@ -98,7 +107,9 @@ public final class SystemBridge {
 
         let effects = guardMachine.transition(event: .appLaunched(pid: pid, kind: kind))
         if effects.contains(.terminateOriginalAndRelaunchIsolated(pid: pid)) {
-            _ = runningApp.terminate()
+            if !runningApp.terminate() {
+                Self.logger.warning("Failed requesting termination of intercepted original app pid=\(pid)")
+            }
             onInterceptOriginal?()
             _ = guardMachine.transition(event: .interceptionCompleted)
         }

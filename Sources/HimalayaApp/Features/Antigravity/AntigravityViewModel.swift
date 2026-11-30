@@ -2,22 +2,68 @@ import AppKit
 import Foundation
 import HimalayaCore
 import HimalayaInfra
+import os
+
+public enum AntigravityConfirmationKey: Hashable, Sendable {
+    case rescan
+    case rebuildCopy
+}
+
+public enum AntigravityFeedback: Equatable, Sendable {
+    case confirmed(AntigravityConfirmationKey)
+    case failed(String)
+}
+
+public enum AntigravityActivityState: Equatable, Sendable {
+    case idle(feedback: AntigravityFeedback?)
+    case installingHomebrew
+    case rebuilding(stage: RuntimeBuildStage)
+    case gatingAndLaunching(gate: LaunchGateMachine.State)
+
+    public var isIdle: Bool {
+        if case .idle = self {
+            return true
+        }
+        return false
+    }
+
+    public var isInstallingHomebrew: Bool {
+        if case .installingHomebrew = self {
+            return true
+        }
+        return false
+    }
+
+    public var isRebuilding: Bool {
+        if case .rebuilding = self {
+            return true
+        }
+        return false
+    }
+
+    public var isLaunching: Bool {
+        if case .gatingAndLaunching = self {
+            return true
+        }
+        return false
+    }
+
+    public var feedback: AntigravityFeedback? {
+        if case .idle(let feedback) = self {
+            return feedback
+        }
+        return nil
+    }
+}
 
 @MainActor
 @Observable
 public final class AntigravityViewModel {
-    public enum ConfirmationKey: Hashable, Sendable {
-        case rescan
-        case rebuildCopy
-    }
+    private nonisolated static let logger = Logger(subsystem: "dev.himalaya.app", category: "AntigravityViewModel")
 
     public var discoveredApps: [DiscoveredApp]
-    public var runtimeCopyExists: Bool
-    public var isLaunching: Bool = false
-    public var isRebuilding: Bool = false
-    public var isInstallingHomebrew: Bool = false
-    public var errorMessage: String? = nil
-    public var activeConfirmation: ConfirmationKey? = nil
+    public private(set) var buildMachine: RuntimeBuildMachine
+    public private(set) var activityState: AntigravityActivityState = .idle(feedback: nil)
     public let homebrewAvailable: Bool
 
     public let proxyHub: ProxyHubViewModel
@@ -42,17 +88,87 @@ public final class AntigravityViewModel {
 
         let apps = overrideDiscoveredApps ?? (enableIO ? AppDiscovery.discoverAntigravityApps() : [])
         self.discoveredApps = apps
-        if proxyHub.config.selectedSourceAppPath == nil, let first = apps.first {
-            proxyHub.config.selectedSourceAppPath = first.path
-        }
 
         let runtimeURL = paths.runtimeAppURL(appName: "Antigravity.app")
-        self.runtimeCopyExists = overrideRuntimeExists ?? (enableIO && FileManager.default.fileExists(atPath: runtimeURL.path))
+        let initialRuntimeExists = overrideRuntimeExists ?? (enableIO && FileManager.default.fileExists(atPath: runtimeURL.path))
+        self.buildMachine = RuntimeBuildMachine(initialState: initialRuntimeExists ? .hotReady : .notBuilt)
         self.homebrewAvailable = overrideHomebrewAvailable ?? (enableIO && AntigravityInstaller.detectHomebrewPath() != nil)
 
         if enableIO {
             syncOriginalAppGuard()
         }
+    }
+
+    // MARK: - Writable Properties (KeyPath Bindings)
+
+    public var engineMode: AntigravityEngineMode {
+        get { proxyHub.config.engineMode }
+        set {
+            guard proxyHub.config.engineMode != newValue else { return }
+            proxyHub.config.engineMode = newValue
+        }
+    }
+
+    public var preLaunchGateEnabled: Bool {
+        get { proxyHub.config.preLaunchGateEnabled }
+        set {
+            guard proxyHub.config.preLaunchGateEnabled != newValue else { return }
+            proxyHub.config.preLaunchGateEnabled = newValue
+        }
+    }
+
+    public var blockUDP: Bool {
+        get { proxyHub.config.blockUDP }
+        set {
+            guard proxyHub.config.blockUDP != newValue else { return }
+            proxyHub.config.blockUDP = newValue
+        }
+    }
+
+    public var guardOriginalApp: Bool {
+        get { proxyHub.config.guardOriginalApp }
+        set {
+            guard proxyHub.config.guardOriginalApp != newValue else { return }
+            proxyHub.config.guardOriginalApp = newValue
+            syncOriginalAppGuard()
+        }
+    }
+
+    // MARK: - Derived State Projections
+
+    public var runtimeCopyExists: Bool {
+        buildMachine.hasUsableRuntime
+    }
+
+    public var isBusy: Bool {
+        !activityState.isIdle
+    }
+
+    public var isLaunching: Bool {
+        activityState.isLaunching
+    }
+
+    public var isRebuilding: Bool {
+        activityState.isRebuilding
+    }
+
+    public var isInstallingHomebrew: Bool {
+        activityState.isInstallingHomebrew
+    }
+
+    public var errorMessage: String? {
+        if case .failed(let message) = activityState.feedback {
+            return message
+        }
+        return nil
+    }
+
+    public var isRescanConfirmed: Bool {
+        activityState.feedback == .confirmed(.rescan)
+    }
+
+    public var isRebuildCopyConfirmed: Bool {
+        activityState.feedback == .confirmed(.rebuildCopy)
     }
 
     public var selectedApp: DiscoveredApp? {
@@ -71,24 +187,30 @@ public final class AntigravityViewModel {
         AntigravityInstaller.currentArchitecture
     }
 
+    // MARK: - Actions
+
     public func rescanApps() {
-        errorMessage = nil
         if enableIO {
             let apps = AppDiscovery.discoverAntigravityApps()
             discoveredApps = apps
             if let current = proxyHub.config.selectedSourceAppPath,
                !apps.contains(where: { $0.path == current }) {
                 proxyHub.config.selectedSourceAppPath = apps.first?.path
-            } else if proxyHub.config.selectedSourceAppPath == nil {
-                proxyHub.config.selectedSourceAppPath = apps.first?.path
+            } else if proxyHub.config.selectedSourceAppPath == nil, let first = apps.first {
+                proxyHub.config.selectedSourceAppPath = first.path
             }
-            runtimeCopyExists = FileManager.default.fileExists(atPath: runtimeCopyPath)
+            if activityState.isIdle {
+                syncBuildMachineWithDisk()
+            }
             syncOriginalAppGuard()
         }
-        flashConfirmation(.rescan)
+        if activityState.isIdle {
+            flashConfirmation(.rescan)
+        }
     }
 
     public func selectSourceApp(_ app: DiscoveredApp) {
+        guard proxyHub.config.selectedSourceAppPath != app.path else { return }
         proxyHub.config.selectedSourceAppPath = app.path
         syncOriginalAppGuard()
     }
@@ -99,71 +221,94 @@ public final class AntigravityViewModel {
     }
 
     public func installWithHomebrew() {
-        guard enableIO, !isInstallingHomebrew else { return }
-        errorMessage = nil
-        isInstallingHomebrew = true
+        guard activityState.isIdle else { return }
+        guard enableIO else { return }
+        confirmationTask?.cancel()
+        activityState = .installingHomebrew
         let cfg = proxyHub.config
-        Task {
+
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 try await AntigravityInstaller.installViaHomebrew(proxyConfig: cfg)
-                isInstallingHomebrew = false
-                rescanApps()
+                self.activityState = .idle(feedback: nil)
+                self.rescanApps()
             } catch {
-                isInstallingHomebrew = false
-                errorMessage = error.localizedDescription
+                Self.logger.error("Homebrew installation failed: \(error.localizedDescription, privacy: .public)")
+                self.activityState = .idle(feedback: .failed(error.localizedDescription))
             }
         }
     }
 
     public func rebuildRuntimeCopy() {
-        guard enableIO, !isRebuilding else {
+        // Mutual exclusion: never allow rebuilding concurrently with launch/install/another rebuild,
+        // and never flash a false-positive green checkmark while already busy.
+        guard activityState.isIdle else { return }
+        guard enableIO else {
             flashConfirmation(.rebuildCopy)
             return
         }
         guard let source = selectedApp else { return }
         guard let payloads = RuntimePayloads.locateDefault() else {
-            errorMessage = RuntimeBuilderError.missingPayloads.localizedDescription
+            activityState = .idle(feedback: .failed(RuntimeBuilderError.missingPayloads.localizedDescription))
             return
         }
 
-        errorMessage = nil
-        isRebuilding = true
+        confirmationTask?.cancel()
+        syncBuildMachineWithDisk()
+        _ = buildMachine.transition(event: .forceRebuild)
+        activityState = .rebuilding(stage: .stagingCopy)
+
         let builder = RuntimeBuilder(paths: paths)
         let sourceURL = source.url
 
-        Task {
+        Task { [weak self] in
+            guard let self else { return }
             do {
-                _ = try await Task.detached(priority: .userInitiated) {
-                    try builder.buildIsolatedCopy(sourceAppURL: sourceURL, payloads: payloads, targetAppName: "Antigravity.app")
-                }.value
-                runtimeCopyExists = true
-                isRebuilding = false
-                flashConfirmation(.rebuildCopy)
+                _ = try await builder.buildIsolatedCopyAsync(
+                    sourceAppURL: sourceURL,
+                    payloads: payloads,
+                    targetAppName: "Antigravity.app"
+                ) { [weak self] stage in
+                    Task { @MainActor [weak self] in
+                        self?.handleRebuildStageProgress(stage, updateActivityState: true)
+                    }
+                }
+                self.completeBuildMachineSuccess()
+                self.activityState = .idle(feedback: nil)
+                self.flashConfirmation(.rebuildCopy)
             } catch {
-                isRebuilding = false
-                errorMessage = error.localizedDescription
+                Self.logger.error("Isolated runtime copy rebuild failed: \(error.localizedDescription, privacy: .public)")
+                _ = self.buildMachine.transition(event: .stageFailed)
+                self.activityState = .idle(feedback: .failed(error.localizedDescription))
             }
         }
     }
 
     public func launchAntigravity() {
-        guard enableIO, !isLaunching else { return }
+        guard activityState.isIdle else { return }
+        guard enableIO else { return }
         guard let source = selectedApp else { return }
-        errorMessage = nil
-        isLaunching = true
 
+        confirmationTask?.cancel()
         let cfg = proxyHub.config
         let sourceURL = source.url
         let runtimeURL = paths.runtimeAppURL(appName: "Antigravity.app")
         let pathsCopy = paths
 
-        Task {
+        var gate = LaunchGateMachine(maxAttempts: 3)
+        if cfg.preLaunchGateEnabled {
+            _ = gate.transition(event: .startGate(requireInternetProbe: false))
+            activityState = .gatingAndLaunching(gate: gate.state)
+        } else {
+            activityState = .gatingAndLaunching(gate: .readyToExec)
+        }
+
+        Task { [weak self] in
+            guard let self else { return }
             do {
                 // 1. Pre-launch fail-closed gate via LaunchGateMachine
                 if cfg.preLaunchGateEnabled {
-                    var gate = LaunchGateMachine(maxAttempts: 3)
-                    _ = gate.transition(event: .startGate(requireInternetProbe: false))
-
                     while case .probingSocks5 = gate.state {
                         let outcome = await ProxyHealthProbe.probeSocks5(
                             host: cfg.normalizedHost,
@@ -180,11 +325,11 @@ public final class AntigravityViewModel {
                         case .unreachable:
                             _ = gate.transition(event: .socks5TransientFailure)
                         }
+                        self.activityState = .gatingAndLaunching(gate: gate.state)
                     }
 
                     if case .blocked(let reason) = gate.state {
-                        isLaunching = false
-                        errorMessage = "Gate blocked launch: \(reason.rawValue)"
+                        self.activityState = .idle(feedback: .failed("Gate blocked launch: \(reason.rawValue)"))
                         return
                     }
                 }
@@ -194,11 +339,25 @@ public final class AntigravityViewModel {
                     guard let payloads = RuntimePayloads.locateDefault() else {
                         throw RuntimeBuilderError.missingPayloads
                     }
+                    self.syncBuildMachineWithDisk()
+                    _ = self.buildMachine.transition(event: .forceRebuild)
+
                     let builder = RuntimeBuilder(paths: pathsCopy)
-                    _ = try await Task.detached(priority: .userInitiated) {
-                        try builder.buildIsolatedCopy(sourceAppURL: sourceURL, payloads: payloads, targetAppName: "Antigravity.app")
-                    }.value
-                    runtimeCopyExists = true
+                    do {
+                        _ = try await builder.buildIsolatedCopyAsync(
+                            sourceAppURL: sourceURL,
+                            payloads: payloads,
+                            targetAppName: "Antigravity.app"
+                        ) { [weak self] stage in
+                            Task { @MainActor [weak self] in
+                                self?.handleRebuildStageProgress(stage, updateActivityState: false)
+                            }
+                        }
+                        self.completeBuildMachineSuccess()
+                    } catch {
+                        _ = self.buildMachine.transition(event: .stageFailed)
+                        throw error
+                    }
                 }
 
                 // 3. Prepare launch plan & spawn
@@ -221,10 +380,10 @@ public final class AntigravityViewModel {
                 }
                 proc.environment = env
                 try proc.run()
-                isLaunching = false
+                self.activityState = .idle(feedback: nil)
             } catch {
-                isLaunching = false
-                errorMessage = error.localizedDescription
+                Self.logger.error("Antigravity launch failed: \(error.localizedDescription, privacy: .public)")
+                self.activityState = .idle(feedback: .failed(error.localizedDescription))
             }
         }
     }
@@ -240,14 +399,48 @@ public final class AntigravityViewModel {
         }
     }
 
-    private func flashConfirmation(_ key: ConfirmationKey) {
+    // MARK: - RuntimeBuildMachine & Feedback Helpers
+
+    private func syncBuildMachineWithDisk() {
+        let exists = FileManager.default.fileExists(atPath: runtimeCopyPath)
+        if exists {
+            if !buildMachine.hasUsableRuntime {
+                _ = buildMachine.transition(event: .checkRuntime)
+                _ = buildMachine.transition(event: .runtimeUpToDate)
+            }
+        } else {
+            _ = buildMachine.transition(event: .invalidate)
+        }
+    }
+
+    private func handleRebuildStageProgress(_ reportedStage: RuntimeBuildStage, updateActivityState: Bool) {
+        while case .rebuilding(let currentStage, _) = buildMachine.state, currentStage < reportedStage {
+            _ = buildMachine.transition(event: .stageSucceeded)
+        }
+        if updateActivityState, case .rebuilding = activityState {
+            activityState = .rebuilding(stage: reportedStage)
+        }
+    }
+
+    private func completeBuildMachineSuccess() {
+        while case .rebuilding = buildMachine.state {
+            _ = buildMachine.transition(event: .stageSucceeded)
+        }
+    }
+
+    private func flashConfirmation(_ key: AntigravityConfirmationKey) {
+        guard activityState.isIdle else { return }
         confirmationTask?.cancel()
-        activeConfirmation = key
-        confirmationTask = Task {
-            try? await Task.sleep(for: .milliseconds(1200))
-            guard !Task.isCancelled else { return }
-            if activeConfirmation == key {
-                activeConfirmation = nil
+        activityState = .idle(feedback: .confirmed(key))
+        confirmationTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1200))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            if self.activityState == .idle(feedback: .confirmed(key)) {
+                self.activityState = .idle(feedback: nil)
             }
         }
     }

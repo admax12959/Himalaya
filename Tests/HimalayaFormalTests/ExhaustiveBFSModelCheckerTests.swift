@@ -1,7 +1,7 @@
 import Testing
 import HimalayaCore
 
-@Suite("Exhaustive BFS Model Checker (4 Formal State Machines)")
+@Suite("Exhaustive BFS Model Checker (6 Formal State Machines)")
 struct ExhaustiveBFSModelCheckerTests {
 
     private func runBFS<State: Hashable, Event>(
@@ -135,20 +135,23 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored >= 126)
     }
 
-    @Test("OriginalAppGuardMachine exhaustive BFS invariants")
+    @Test("OriginalAppGuardMachine exhaustive BFS invariants (safeMode true & false)")
     func verifyOriginalAppGuardMachine() {
         let events: [OriginalAppGuardMachine.Event] = [
             .enable,
             .disable,
             .appLaunched(pid: 1001, kind: .originalTarget),
-            .appLaunched(pid: 1002, kind: .himalayaRuntimeCopy),
-            .appLaunched(pid: 1003, kind: .himalayaSelf),
-            .appLaunched(pid: 1004, kind: .unrelated),
+            .appLaunched(pid: 1002, kind: .originalTarget),
+            .appLaunched(pid: 1003, kind: .himalayaRuntimeCopy),
+            .appLaunched(pid: 1004, kind: .himalayaSelf),
+            .appLaunched(pid: 1005, kind: .unrelated),
             .appLaunched(pid: 0, kind: .originalTarget),
+            .appLaunched(pid: -7, kind: .originalTarget),
             .interceptionCompleted
         ]
 
-        let result = runBFS(
+        // 1. safeMode == true: unconditional target isolation + strict single-flight interception
+        let safeResult = runBFS(
             initialStates: [OriginalAppGuardMachine.State.disabled],
             events: events
         ) { state, event in
@@ -160,8 +163,8 @@ struct ExhaustiveBFSModelCheckerTests {
                 return false
             }
 
-            // Safety Invariant: safeMode NEVER terminates runtime copy, self, or unrelated apps
-            let inv: Bool = {
+            // Invariant 1: NEVER terminates runtime copy, self, unrelated apps, or pid <= 0
+            let inv1: Bool = {
                 if case .appLaunched(let pid, let kind) = event {
                     if kind != .originalTarget || pid <= 0 {
                         return !killed
@@ -170,12 +173,81 @@ struct ExhaustiveBFSModelCheckerTests {
                 return true
             }()
 
-            return (m.state, inv)
+            // Invariant 2: Single-flight protection — while already intercepting, NEVER preempts or re-terminates
+            let inv2: Bool = {
+                if case .intercepting(let activePid) = state, case .appLaunched = event {
+                    return !killed && m.state == .intercepting(pid: activePid)
+                }
+                return true
+            }()
+
+            // Invariant 3: Disabled state NEVER terminates anything
+            let inv3: Bool = {
+                if state == .disabled { return !killed }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3)
         }
 
-        #expect(result.violations == 0)
-        #expect(result.statesVisited >= 3)
-        #expect(result.edgesExplored >= 24)
+        #expect(safeResult.violations == 0)
+        #expect(safeResult.statesVisited == 4)
+        #expect(safeResult.edgesExplored == 40)
+
+        // 2. safeMode == false: unconditional target isolation still holds; distinct originalTarget PID may preempt
+        let permissiveResult = runBFS(
+            initialStates: [OriginalAppGuardMachine.State.disabled],
+            events: events
+        ) { state, event in
+            var m = OriginalAppGuardMachine(safeMode: false, initialState: state)
+            let effects = m.transition(event: event)
+
+            let killed = effects.contains { effect in
+                if case .terminateOriginalAndRelaunchIsolated = effect { return true }
+                return false
+            }
+
+            // Invariant 1: Unconditional red line — NEVER terminates runtime copy, self, unrelated, or pid <= 0
+            let inv1: Bool = {
+                if case .appLaunched(let pid, let kind) = event {
+                    if kind != .originalTarget || pid <= 0 {
+                        return !killed
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 2: Never double-terminates the SAME active PID while already intercepting it
+            let inv2: Bool = {
+                if case .intercepting(let activePid) = state,
+                   case .appLaunched(let pid, .originalTarget) = event {
+                    if pid == activePid {
+                        return !killed && m.state == .intercepting(pid: activePid)
+                    } else if pid > 0 {
+                        return effects == [.terminateOriginalAndRelaunchIsolated(pid: pid)]
+                            && m.state == .intercepting(pid: pid)
+                    }
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2)
+        }
+
+        #expect(permissiveResult.violations == 0)
+        #expect(permissiveResult.statesVisited == 4)
+        #expect(permissiveResult.edgesExplored == 40)
+
+        // Prove safeMode carries real non-dead semantics on overlapping originalTarget launch
+        var safeGuard = OriginalAppGuardMachine(safeMode: true, initialState: .intercepting(pid: 1001))
+        let safeEffects = safeGuard.transition(event: .appLaunched(pid: 1002, kind: .originalTarget))
+        #expect(safeEffects == [.none])
+        #expect(safeGuard.state == .intercepting(pid: 1001))
+
+        var permissiveGuard = OriginalAppGuardMachine(safeMode: false, initialState: .intercepting(pid: 1001))
+        let permissiveEffects = permissiveGuard.transition(event: .appLaunched(pid: 1002, kind: .originalTarget))
+        #expect(permissiveEffects == [.terminateOriginalAndRelaunchIsolated(pid: 1002)])
+        #expect(permissiveGuard.state == .intercepting(pid: 1002))
     }
 
     @Test("ManagedSingBoxMachine exhaustive BFS invariants")
@@ -247,9 +319,226 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored >= 196)
     }
 
-    @Test("Combined 4-machine state space meets formal coverage floor (59+ states / 784+ edges)")
+    @Test("SidebarMachine exhaustive BFS invariants & hysteresis recovery")
+    func verifySidebarMachine() {
+        // Verify exact width classification boundaries
+        #expect(SidebarWidthZone.classify(0) == .below728)
+        #expect(SidebarWidthZone.classify(727.99) == .below728)
+        #expect(SidebarWidthZone.classify(728.0) == .midBelow740)
+        #expect(SidebarWidthZone.classify(739.99) == .midBelow740)
+        #expect(SidebarWidthZone.classify(740.0) == .midAbove740)
+        #expect(SidebarWidthZone.classify(751.99) == .midAbove740)
+        #expect(SidebarWidthZone.classify(752.0) == .above752)
+        #expect(SidebarWidthZone.classify(1440.0) == .above752)
+
+        var events: [SidebarMachine.Event] = [.toggleCommand]
+        for zone in SidebarWidthZone.allCases {
+            for enabled in [false, true] {
+                events.append(.widthZoneChanged(zone, autoCollapseEnabled: enabled))
+                events.append(.autoCollapseSettingChanged(enabled, currentZone: zone))
+            }
+        }
+
+        let result = runBFS(
+            initialStates: [SidebarMachine.State.expanded(origin: .auto)],
+            events: events
+        ) { state, event in
+            var m = SidebarMachine(initialState: state)
+            let effects = m.transition(event: event)
+
+            // Invariant 1: Effect is emitted iff visibility (`isCollapsed`) changed
+            let inv1: Bool = {
+                if m.isCollapsed != state.isCollapsed {
+                    return effects == [.setCollapsed(m.isCollapsed)]
+                } else {
+                    return effects.isEmpty
+                }
+            }()
+
+            // Invariant 2: `.toggleCommand` always flips visibility and marks `.userOverride`
+            let inv2: Bool = {
+                if case .toggleCommand = event {
+                    return m.isCollapsed == !state.isCollapsed && m.state.origin == .userOverride
+                }
+                return true
+            }()
+
+            // Invariant 3: Explicit user collapse NEVER expands via width or autoCollapse setting changes
+            let inv3: Bool = {
+                if state == .collapsed(origin: .userOverride) {
+                    switch event {
+                    case .toggleCommand:
+                        return m.state == .expanded(origin: .userOverride)
+                    case .widthZoneChanged, .autoCollapseSettingChanged:
+                        return m.state == .collapsed(origin: .userOverride) && effects.isEmpty
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 4: Hysteresis deadband `[728, 752)` NEVER mutates state on width changes
+            let inv4: Bool = {
+                if case .widthZoneChanged(let zone, _) = event,
+                   zone == .midBelow740 || zone == .midAbove740 {
+                    return m.state == state && effects.isEmpty
+                }
+                return true
+            }()
+
+            // Invariant 5: When auto-collapse is disabled, width changes are no-ops and setting off releases `.collapsed(.auto)`
+            let inv5: Bool = {
+                switch event {
+                case .widthZoneChanged(_, autoCollapseEnabled: false):
+                    return m.state == state && effects.isEmpty
+                case .autoCollapseSettingChanged(false, _):
+                    return m.state != .collapsed(origin: .auto)
+                default:
+                    return true
+                }
+            }()
+
+            // Invariant 6: Shrinking below 728 from ANY expanded state enters `.collapsed(.auto)`,
+            // and widening above 752 from `.collapsed(.auto)` restores `.expanded(.auto)`
+            let inv6: Bool = {
+                if case .expanded = state,
+                   event == .widthZoneChanged(.below728, autoCollapseEnabled: true) {
+                    return m.state == .collapsed(origin: .auto)
+                }
+                if state == .collapsed(origin: .auto),
+                   event == .widthZoneChanged(.above752, autoCollapseEnabled: true) {
+                    return m.state == .expanded(origin: .auto)
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3 && inv4 && inv5 && inv6)
+        }
+
+        #expect(result.violations == 0)
+        #expect(result.statesVisited == 4)
+        #expect(result.edgesExplored == 68)
+
+        // Key regression proof: manual expand -> shrink <728 -> widen >752 MUST recover expanded (fixes permanent lockout)
+        for origin in SidebarStateOrigin.allCases {
+            var m = SidebarMachine(initialState: .expanded(origin: origin))
+            let shrinkEffects = m.transition(event: .widthZoneChanged(.below728, autoCollapseEnabled: true))
+            #expect(m.state == .collapsed(origin: .auto))
+            #expect(shrinkEffects == [.setCollapsed(true)])
+
+            let widenEffects = m.transition(event: .widthZoneChanged(.above752, autoCollapseEnabled: true))
+            #expect(m.state == .expanded(origin: .auto))
+            #expect(!m.isCollapsed)
+            #expect(widenEffects == [.setCollapsed(false)])
+        }
+
+        // User collapses on wide viewport -> stays collapsed across shrink/widen cycles
+        var pinned = SidebarMachine(initialState: .expanded(origin: .auto))
+        _ = pinned.transition(event: .toggleCommand)
+        #expect(pinned.state == .collapsed(origin: .userOverride))
+        _ = pinned.transition(event: .widthZoneChanged(.below728, autoCollapseEnabled: true))
+        _ = pinned.transition(event: .widthZoneChanged(.above752, autoCollapseEnabled: true))
+        #expect(pinned.state == .collapsed(origin: .userOverride))
+        #expect(pinned.isCollapsed)
+    }
+
+    @Test("AppPresentationPolicyMachine exhaustive BFS invariants (anti-ghost process)")
+    func verifyAppPresentationPolicyMachine() {
+        // Type-level check across every representable state
+        for state in AppPresentationPolicyMachine.State.allCases {
+            #expect(state.hasVisibleEntryPoint)
+            #expect(state.isDockVisible || state.isMenuBarVisible)
+        }
+
+        // Convenience initializer semantics
+        #expect(AppPresentationPolicyMachine(menuBarEnabled: true, mainWindowVisible: true).state == .dockAndMenuBar)
+        #expect(AppPresentationPolicyMachine(menuBarEnabled: true, mainWindowVisible: false).state == .menuBarAccessoryOnly)
+        #expect(AppPresentationPolicyMachine(menuBarEnabled: false, mainWindowVisible: true).state == .dockOnly)
+        #expect(AppPresentationPolicyMachine(menuBarEnabled: false, mainWindowVisible: false).state == .dockOnly)
+
+        let events: [AppPresentationPolicyMachine.Event] = [
+            .mainWindowVisibilityChanged(isVisible: true),
+            .mainWindowVisibilityChanged(isVisible: false),
+            .menuBarPreferenceChanged(enabled: true),
+            .menuBarPreferenceChanged(enabled: false),
+            .reopenRequested
+        ]
+
+        let result = runBFS(
+            initialStates: AppPresentationPolicyMachine.State.allCases,
+            events: events
+        ) { state, event in
+            var m = AppPresentationPolicyMachine(initialState: state)
+            let effects = m.transition(event: event)
+
+            // Invariant 1: Anti-ghost-process invariant — NEVER both Dock & Menu Bar hidden
+            let inv1 = m.state.hasVisibleEntryPoint && (m.isDockVisible || m.isMenuBarVisible)
+
+            // Invariant 2: Disabling menu bar ALWAYS yields `.dockOnly` + `.setActivationPolicyRegular`
+            // (and also wakes/opens main window if coming from `.menuBarAccessoryOnly`)
+            let inv2: Bool = {
+                if event == .menuBarPreferenceChanged(enabled: false) {
+                    let base = m.state == .dockOnly
+                        && effects.contains(.setActivationPolicyRegular)
+                        && !effects.contains(.setActivationPolicyAccessory)
+                    if state == .menuBarAccessoryOnly {
+                        return base && effects.contains(.activateAndOpenMainWindow)
+                    }
+                    return base
+                }
+                return true
+            }()
+
+            // Invariant 3: Closing main window in `.dockOnly` NEVER switches to accessory
+            let inv3: Bool = {
+                if state == .dockOnly, event == .mainWindowVisibilityChanged(isVisible: false) {
+                    return m.state == .dockOnly
+                        && effects.contains(.setActivationPolicyRegular)
+                        && !effects.contains(.setActivationPolicyAccessory)
+                }
+                return true
+            }()
+
+            // Invariant 4: `.setActivationPolicyAccessory` is ONLY valid when transitioning to `.menuBarAccessoryOnly`
+            // and NEVER paired with `.setActivationPolicyRegular`
+            let inv4: Bool = {
+                let setsAccessory = effects.contains(.setActivationPolicyAccessory)
+                let setsRegular = effects.contains(.setActivationPolicyRegular)
+                if setsAccessory && setsRegular { return false }
+                if setsAccessory { return m.state == .menuBarAccessoryOnly && m.isMenuBarVisible }
+                if setsRegular { return m.isDockVisible }
+                return true
+            }()
+
+            // Invariant 5: `.reopenRequested` ALWAYS restores Dock visibility, preserves menuBar visibility,
+            // and emits both `.setActivationPolicyRegular` and `.activateAndOpenMainWindow`
+            let inv5: Bool = {
+                if event == .reopenRequested {
+                    return m.isDockVisible
+                        && m.isMenuBarVisible == state.isMenuBarVisible
+                        && effects.contains(.setActivationPolicyRegular)
+                        && effects.contains(.activateAndOpenMainWindow)
+                }
+                return true
+            }()
+
+            // Invariant 6: Showing main window ALWAYS ensures Dock is visible
+            let inv6: Bool = {
+                if event == .mainWindowVisibilityChanged(isVisible: true) {
+                    return m.isDockVisible
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3 && inv4 && inv5 && inv6)
+        }
+
+        #expect(result.violations == 0)
+        #expect(result.statesVisited == 3)
+        #expect(result.edgesExplored == 15)
+    }
+
+    @Test("Combined 6-machine state space meets formal coverage floor (66+ states / 867+ edges)")
     func verifyCombinedStateSpaceFloor() {
-        // Explore combined state spaces including richer retry/port/pid configurations
         var totalStates = 0
         var totalEdges = 0
 
@@ -281,7 +570,7 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += b.statesVisited
         totalEdges += b.edgesExplored
 
-        // 3. OriginalAppGuardMachine (with 2 distinct target PIDs)
+        // 3. OriginalAppGuardMachine (with 2 distinct target PIDs, safeMode true & false)
         let guardEvents: [OriginalAppGuardMachine.Event] = [
             .enable, .disable,
             .appLaunched(pid: 1001, kind: .originalTarget),
@@ -307,7 +596,7 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += agUnsafe.statesVisited
         totalEdges += agUnsafe.edgesExplored
 
-        // 4. ManagedSingBoxMachine (with 2 ports & 2 PIDs)
+        // 4. ManagedSingBoxMachine (with 3 ports & distinct PIDs)
         let sbEvents: [ManagedSingBoxMachine.Event] = [
             .beginInstall,
             .installSucceeded(hasExistingConfig: false),
@@ -336,7 +625,7 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += sb.statesVisited
         totalEdges += sb.edgesExplored
 
-        // Also explore extended LaunchGateMachine (maxAttempts = 5) for full retry depth
+        // Extended LaunchGateMachine (maxAttempts = 5) for full retry depth
         let g5 = runBFS(initialStates: [LaunchGateMachine.State.idle], events: gateEvents) { s, e in
             var m = LaunchGateMachine(maxAttempts: 5, initialState: s)
             _ = m.transition(event: e)
@@ -345,7 +634,39 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += g5.statesVisited
         totalEdges += g5.edgesExplored
 
-        #expect(totalStates >= 59, "Expected >= 59 states, got \(totalStates)")
-        #expect(totalEdges >= 784, "Expected >= 784 edges, got \(totalEdges)")
+        // 5. SidebarMachine (4 states x 17 events = 68 edges)
+        var sidebarEvents: [SidebarMachine.Event] = [.toggleCommand]
+        for zone in SidebarWidthZone.allCases {
+            for enabled in [false, true] {
+                sidebarEvents.append(.widthZoneChanged(zone, autoCollapseEnabled: enabled))
+                sidebarEvents.append(.autoCollapseSettingChanged(enabled, currentZone: zone))
+            }
+        }
+        let side = runBFS(initialStates: [SidebarMachine.State.expanded(origin: .auto)], events: sidebarEvents) { s, e in
+            var m = SidebarMachine(initialState: s)
+            _ = m.transition(event: e)
+            return (m.state, true)
+        }
+        totalStates += side.statesVisited
+        totalEdges += side.edgesExplored
+
+        // 6. AppPresentationPolicyMachine (3 states x 5 events = 15 edges)
+        let presentationEvents: [AppPresentationPolicyMachine.Event] = [
+            .mainWindowVisibilityChanged(isVisible: true),
+            .mainWindowVisibilityChanged(isVisible: false),
+            .menuBarPreferenceChanged(enabled: true),
+            .menuBarPreferenceChanged(enabled: false),
+            .reopenRequested
+        ]
+        let pres = runBFS(initialStates: AppPresentationPolicyMachine.State.allCases, events: presentationEvents) { s, e in
+            var m = AppPresentationPolicyMachine(initialState: s)
+            _ = m.transition(event: e)
+            return (m.state, true)
+        }
+        totalStates += pres.statesVisited
+        totalEdges += pres.edgesExplored
+
+        #expect(totalStates >= 66, "Expected >= 66 states, got \(totalStates)")
+        #expect(totalEdges >= 867, "Expected >= 867 edges, got \(totalEdges)")
     }
 }

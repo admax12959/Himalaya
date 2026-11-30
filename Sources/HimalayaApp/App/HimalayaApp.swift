@@ -12,8 +12,12 @@ struct HimalayaEntry {
         let args = CommandLine.arguments
 
         if args.contains("--cli-status") {
-            let exitCode = runCLIStatusBlocking()
+            let exitCode = CLIStatusRunner.runSynchronously()
             exit(exitCode)
+        }
+
+        if args.contains("--gui-smoke") {
+            GUISmokeRunner.run()
         }
 
         if let idx = args.firstIndex(of: "--dump-ui-snapshots"), idx + 1 < args.count {
@@ -30,97 +34,33 @@ struct HimalayaEntry {
 
         HimalayaDesktopApp.main()
     }
-
-    private static func runCLIStatusBlocking() -> Int32 {
-        let sema = DispatchSemaphore(value: 0)
-        final class ExitBox: @unchecked Sendable { var code: Int32 = 0 }
-        let box = ExitBox()
-
-        Task.detached {
-            do {
-                let paths = AppSupportPaths()
-                let prefs = (try? AtomicFileStore.readJSON(AppPreferences.self, from: paths.preferencesURL)) ?? AppPreferences()
-                let config = (try? AtomicFileStore.readJSON(ProxyConfig.self, from: paths.configURL)) ?? ProxyConfig()
-                let profile = (try? AtomicFileStore.readJSON(SingBoxProfileConfig.self, from: paths.singBoxProfileURL)) ?? SingBoxProfileConfig()
-                let sbController = ManagedSingBoxController(paths: paths)
-                let sbStatus = await sbController.inspectStatus()
-                let health = await ProxyHealthProbe.probe(config: config, timeoutMs: 400)
-                let apps = AppDiscovery.discoverAntigravityApps()
-                let runtimeExists = FileManager.default.fileExists(atPath: paths.runtimeAppURL(appName: "Antigravity.app").path)
-
-                let payload = CLIStatusPayload(
-                    app: "Himalaya",
-                    bundleIdentifier: "dev.himalaya.macos",
-                    appearance: prefs.appearance.rawValue,
-                    palette: prefs.palette.rawValue,
-                    language: prefs.language.rawValue,
-                    sourceMode: config.sourceMode.rawValue,
-                    managedSingBoxInstalled: sbStatus.isInstalled,
-                    managedSingBoxRunning: sbStatus.isRunning,
-                    managedSingBoxPort: profile.listenPort,
-                    proxy: config,
-                    proxyHealth: health,
-                    discoveredApps: apps,
-                    runtimeExists: runtimeExists
-                )
-
-                let encoder = JSONEncoder()
-                encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
-                encoder.dateEncodingStrategy = .iso8601
-                let data = try encoder.encode(payload)
-                if let json = String(data: data, encoding: .utf8) {
-                    print(json)
-                }
-                box.code = 0
-            } catch {
-                fputs("CLI status error: \(error.localizedDescription)\n", stderr)
-                box.code = 1
-            }
-            sema.signal()
-        }
-
-        sema.wait()
-        return box.code
-    }
 }
 
-public struct CLIStatusPayload: Codable, Sendable {
-    public let app: String
-    public let bundleIdentifier: String
-    public let appearance: String
-    public let palette: String
-    public let language: String
-    public let sourceMode: String
-    public let managedSingBoxInstalled: Bool
-    public let managedSingBoxRunning: Bool
-    public let managedSingBoxPort: Int
-    public let proxy: ProxyConfig
-    public let proxyHealth: ProxyHealthReport
-    public let discoveredApps: [DiscoveredApp]
-    public let runtimeExists: Bool
-}
-
-// MARK: - AppDelegate (P0 Anti-Ghost-Process Invariant)
+// MARK: - AppDelegate (Explicit AppPresentationPolicyMachine + Native StatusBarController)
 
 @MainActor
 final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
-    weak var preferencesController: AppPreferencesController?
-    var onReopenMainWindow: (() -> Void)?
-
-    private var windowCloseObserver: (any NSObjectProtocol)?
+    private var policyMachine = AppPresentationPolicyMachine(initialState: .dockAndMenuBar)
+    private var statusBarController: StatusBarController?
+    private var onReopenMainWindow: (() -> Void)?
+    private var isConfigured = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
-        windowCloseObserver = NotificationCenter.default.addObserver(
-            forName: NSWindow.willCloseNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] notification in
-            guard let closing = notification.object as? NSWindow else { return }
-            Task { @MainActor [weak self] in
-                self?.handleWindowWillClose(closing)
-            }
-        }
+
+        let center = NotificationCenter.default
+        center.addObserver(
+            self,
+            selector: #selector(handleWindowWillClose(_:)),
+            name: NSWindow.willCloseNotification,
+            object: nil
+        )
+        center.addObserver(
+            self,
+            selector: #selector(handleWindowDidBecomeMain(_:)),
+            name: NSWindow.didBecomeMainNotification,
+            object: nil
+        )
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -129,29 +69,114 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         if !flag {
-            NSApp.setActivationPolicy(.regular)
-            NSApp.activate(ignoringOtherApps: true)
-            onReopenMainWindow?()
+            requestReopenMainWindow()
         }
         return true
     }
 
-    private func handleWindowWillClose(_ closingWindow: NSWindow) {
-        let otherVisible = NSApp.windows.contains { win in
-            win !== closingWindow && win.isVisible && win.canBecomeMain
-        }
-        guard !otherVisible else { return }
+    func configure(
+        preferencesController: AppPreferencesController,
+        proxyHubViewModel: ProxyHubViewModel,
+        antigravityViewModel: AntigravityViewModel,
+        onReopenMainWindow: @escaping () -> Void
+    ) {
+        self.onReopenMainWindow = onReopenMainWindow
+        guard !isConfigured else { return }
+        isConfigured = true
 
-        // P0 Invariant: ONLY hide Dock icon when menuBarEnabled == true; otherwise keep Dock icon visible.
-        if preferencesController?.preferences.menuBarEnabled == true {
-            NSApp.setActivationPolicy(.accessory)
-        } else {
-            NSApp.setActivationPolicy(.regular)
+        policyMachine = AppPresentationPolicyMachine(
+            menuBarEnabled: preferencesController.menuBarEnabled,
+            mainWindowVisible: hasVisibleMainWindow()
+        )
+        statusBarController = StatusBarController(
+            preferencesController: preferencesController,
+            proxyHubViewModel: proxyHubViewModel,
+            antigravityViewModel: antigravityViewModel,
+            onOpenMainWindow: { [weak self] in
+                self?.requestReopenMainWindow()
+            }
+        )
+        preferencesController.onMenuBarEnabledChanged = { [weak self] enabled in
+            self?.handleMenuBarPreferenceChanged(enabled)
         }
+
+        syncPresentationImmediately()
+    }
+
+    func handleMainWindowShown() {
+        guard isConfigured else { return }
+        let effects = policyMachine.transition(event: .mainWindowVisibilityChanged(isVisible: true))
+        applyPresentation(effects: effects)
+    }
+
+    func handleMenuBarPreferenceChanged(_ enabled: Bool) {
+        guard isConfigured else { return }
+        let effects = policyMachine.transition(event: .menuBarPreferenceChanged(enabled: enabled))
+        applyPresentation(effects: effects)
+    }
+
+    func requestReopenMainWindow() {
+        let effects = policyMachine.transition(event: .reopenRequested)
+        applyPresentation(effects: effects)
+    }
+
+    @objc private func handleWindowWillClose(_ notification: Notification) {
+        guard isConfigured,
+              let closingWindow = notification.object as? NSWindow,
+              isMainWorkspaceWindow(closingWindow)
+        else {
+            return
+        }
+        guard !hasVisibleMainWindow(excluding: closingWindow) else { return }
+        let effects = policyMachine.transition(event: .mainWindowVisibilityChanged(isVisible: false))
+        applyPresentation(effects: effects)
+    }
+
+    @objc private func handleWindowDidBecomeMain(_ notification: Notification) {
+        guard isConfigured,
+              let window = notification.object as? NSWindow,
+              isMainWorkspaceWindow(window)
+        else {
+            return
+        }
+        handleMainWindowShown()
+    }
+
+    private func syncPresentationImmediately() {
+        statusBarController?.setVisible(policyMachine.isMenuBarVisible)
+        NSApp.setActivationPolicy(policyMachine.isDockVisible ? .regular : .accessory)
+    }
+
+    private func applyPresentation(effects: [AppPresentationPolicyMachine.Effect]) {
+        statusBarController?.setVisible(policyMachine.isMenuBarVisible)
+        for effect in effects {
+            switch effect {
+            case .setActivationPolicyRegular:
+                NSApp.setActivationPolicy(.regular)
+            case .setActivationPolicyAccessory:
+                NSApp.setActivationPolicy(.accessory)
+            case .activateAndOpenMainWindow:
+                for window in NSApp.windows where isMainWorkspaceWindow(window) && window.isMiniaturized {
+                    window.deminiaturize(nil)
+                }
+                NSApp.activate(ignoringOtherApps: true)
+                onReopenMainWindow?()
+            }
+        }
+    }
+
+    private func hasVisibleMainWindow(excluding excluded: NSWindow? = nil) -> Bool {
+        NSApp.windows.contains { window in
+            window !== excluded && window.isVisible && isMainWorkspaceWindow(window)
+        }
+    }
+
+    private func isMainWorkspaceWindow(_ window: NSWindow) -> Bool {
+        window.styleMask.contains(.titled) && window.canBecomeMain && !(window is NSPanel)
     }
 }
 
-// MARK: - SwiftUI Desktop App
+// MARK: - SwiftUI Desktop App (Single Window Scene, Zero MenuBarExtra)
 
 struct HimalayaDesktopApp: App {
     @NSApplicationDelegateAdaptor(HimalayaAppDelegate.self) private var appDelegate
@@ -159,22 +184,10 @@ struct HimalayaDesktopApp: App {
     @State private var preferencesController: AppPreferencesController
     @State private var proxyHubViewModel: ProxyHubViewModel
     @State private var antigravityViewModel: AntigravityViewModel
-    @State private var selectedModule: WorkspaceModuleID = .proxy
-    @State private var isSidebarCollapsed: Bool = false
-    @State private var hasBootstrapped: Bool = false
+    @State private var navigationState = WorkspaceNavigationState()
+    @State private var hasBootstrapped = false
 
     @Environment(\.openWindow) private var openWindow
-
-    private static let cachedMenuBarTemplateImage: NSImage? = {
-        guard let url = Bundle.main.url(forResource: "menubar-36", withExtension: "png"),
-              let img = NSImage(contentsOf: url)
-        else {
-            return nil
-        }
-        img.size = NSSize(width: 18, height: 18)
-        img.isTemplate = true
-        return img
-    }()
 
     init() {
         let paths = AppSupportPaths()
@@ -192,15 +205,17 @@ struct HimalayaDesktopApp: App {
                 preferencesController: preferencesController,
                 proxyHubViewModel: proxyHubViewModel,
                 antigravityViewModel: antigravityViewModel,
-                selectedModule: $selectedModule,
-                isSidebarCollapsed: $isSidebarCollapsed
+                navigationState: navigationState
             )
-            .background(WindowChromeConfigurator())
             .onAppear {
-                appDelegate.preferencesController = preferencesController
-                appDelegate.onReopenMainWindow = {
+                appDelegate.configure(
+                    preferencesController: preferencesController,
+                    proxyHubViewModel: proxyHubViewModel,
+                    antigravityViewModel: antigravityViewModel
+                ) {
                     openWindow(id: "main")
                 }
+                appDelegate.handleMainWindowShown()
                 preferencesController.applyAppearanceIfNeeded()
                 guard !hasBootstrapped else { return }
                 hasBootstrapped = true
@@ -213,205 +228,82 @@ struct HimalayaDesktopApp: App {
         .defaultSize(width: 900, height: 640)
         .windowResizability(.contentMinSize)
         .commands {
-            CommandGroup(after: .sidebar) {
-                Button(preferencesController.l10n.toggleSidebar) {
-                    isSidebarCollapsed.toggle()
-                }
-                .keyboardShortcut("s", modifiers: [.option, .command])
-            }
-
-            CommandMenu("Workspace") {
-                ForEach(WorkspaceModuleRegistry.primaryModules) { module in
-                    if let key = module.shortcutKey.first {
-                        Button(module.title(l10n: preferencesController.l10n)) {
-                            selectedModule = module.id
-                        }
-                        .keyboardShortcut(KeyEquivalent(key), modifiers: .command)
-                    }
-                }
-            }
-
-            CommandGroup(replacing: .appSettings) {
-                Button(preferencesController.l10n.moduleSettings) {
-                    selectedModule = .settings
-                }
-                .keyboardShortcut(",", modifiers: .command)
-            }
-        }
-
-        MenuBarExtra(
-            isInserted: Binding(
-                get: { preferencesController.preferences.menuBarEnabled },
-                set: { newValue in
-                    // Critical: MenuBarExtraController KVO echoes set(true) on every updateConfiguration;
-                    // guarding equality BEFORE touching @Observable prevents an infinite ObservationRegistrar.willSet loop.
-                    guard preferencesController.preferences.menuBarEnabled != newValue else { return }
-                    preferencesController.preferences.menuBarEnabled = newValue
-                }
+            WorkspaceCommands(
+                l10n: preferencesController.l10n,
+                navigationState: navigationState
             )
-        ) {
-            MenuBarContentView(
-                preferencesController: preferencesController,
-                proxyHubViewModel: proxyHubViewModel,
-                antigravityViewModel: antigravityViewModel
-            ) {
-                NSApp.setActivationPolicy(.regular)
-                NSApp.activate(ignoringOtherApps: true)
-                openWindow(id: "main")
-            }
-        } label: {
-            menuBarIconLabel
-        }
-        .menuBarExtraStyle(.window)
-    }
-
-    private var menuBarIconLabel: some View {
-        Group {
-            if let img = Self.cachedMenuBarTemplateImage {
-                Image(nsImage: img)
-            } else {
-                Image(systemName: "mountain.2.fill")
-            }
         }
     }
 }
 
-private struct MainWorkspaceRootView: View {
-    @Bindable var preferencesController: AppPreferencesController
-    @Bindable var proxyHubViewModel: ProxyHubViewModel
-    @Bindable var antigravityViewModel: AntigravityViewModel
-    @Binding var selectedModule: WorkspaceModuleID
-    @Binding var isSidebarCollapsed: Bool
+// MARK: - DisplayLink-Safe App Commands
 
-    @Environment(\.colorScheme) private var systemScheme
+private struct WorkspaceCommands: Commands {
+    let l10n: L10n
+    let navigationState: WorkspaceNavigationState
+
+    var body: some Commands {
+        let currentL10n = l10n
+        let nav = navigationState
+        let selectAction: @MainActor @Sendable (WorkspaceModuleID) -> Void = { moduleID in
+            nav.selectModule(moduleID)
+        }
+
+        CommandGroup(after: .sidebar) {
+            Button(currentL10n.toggleSidebar) {
+                nav.toggleSidebar()
+            }
+            .keyboardShortcut("s", modifiers: [.option, .command])
+        }
+
+        CommandMenu("Workspace") {
+            ForEach(WorkspaceModuleRegistry.primaryModules) { @Sendable module in
+                WorkspaceModuleCommandButton(
+                    moduleID: module.id,
+                    title: module.title(l10n: currentL10n),
+                    shortcutKey: module.shortcutKey.first,
+                    onSelect: selectAction
+                )
+            }
+        }
+
+        CommandGroup(replacing: .appSettings) {
+            Button(currentL10n.moduleSettings) {
+                nav.selectModule(.settings)
+            }
+            .keyboardShortcut(",", modifiers: .command)
+        }
+    }
+}
+
+private struct WorkspaceModuleCommandButton: View {
+    let moduleID: WorkspaceModuleID
+    let title: String
+    let shortcutKey: Character?
+    let onSelect: @MainActor @Sendable (WorkspaceModuleID) -> Void
+
+    nonisolated init(
+        moduleID: WorkspaceModuleID,
+        title: String,
+        shortcutKey: Character?,
+        onSelect: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void
+    ) {
+        self.moduleID = moduleID
+        self.title = title
+        self.shortcutKey = shortcutKey
+        self.onSelect = onSelect
+    }
 
     var body: some View {
-        let effectiveScheme: ColorScheme = switch preferencesController.preferences.appearance {
-        case .system: systemScheme
-        case .light: .light
-        case .dark: .dark
-        }
-        let isDark = effectiveScheme == .dark
-        let theme = HimalayaTheme(
-            palette: preferencesController.preferences.palette,
-            colorScheme: effectiveScheme
-        )
-        let l10n = preferencesController.l10n
-
-        AppShellView(
-            selectedModule: $selectedModule,
-            isSidebarCollapsed: $isSidebarCollapsed,
-            autoCollapseSidebar: preferencesController.preferences.autoCollapseSidebar,
-            l10n: l10n,
-            moduleBadgeColor: { moduleID in
-                switch moduleID {
-                case .proxy:
-                    return proxyHubViewModel.sidebarBadgeColor(isDark: isDark)
-                case .antigravity, .settings:
-                    return nil
-                }
-            }
-        ) { moduleID in
-            switch moduleID {
-            case .proxy:
-                ProxyHubModuleView(viewModel: proxyHubViewModel, l10n: l10n)
-            case .antigravity:
-                AntigravityModuleView(viewModel: antigravityViewModel, l10n: l10n)
-            case .settings:
-                SettingsModuleView(preferencesController: preferencesController, l10n: l10n)
-            }
-        }
-        .preferredColorScheme(preferencesController.preferredColorScheme)
-        .environment(\.himalayaTheme, theme)
-    }
-}
-
-/// Configures native macOS full-size transparent titlebar & window drag ergonomics once per window.
-private struct WindowChromeConfigurator: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSView {
-        let view = NSView()
-        DispatchQueue.main.async {
-            configure(window: view.window)
-        }
-        return view
-    }
-
-    func updateNSView(_ nsView: NSView, context: Context) {
-        DispatchQueue.main.async {
-            configure(window: nsView.window)
+        if let shortcutKey {
+            Button(title, action: trigger)
+                .keyboardShortcut(KeyEquivalent(shortcutKey), modifiers: .command)
+        } else {
+            Button(title, action: trigger)
         }
     }
 
-    @MainActor
-    private func configure(window: NSWindow?) {
-        guard let window else { return }
-        if !window.styleMask.contains(.fullSizeContentView) {
-            window.styleMask.insert(.fullSizeContentView)
-        }
-        window.titlebarAppearsTransparent = true
-        window.titleVisibility = .hidden
-        window.isMovableByWindowBackground = true
-    }
-}
-
-private struct MenuBarContentView: View {
-    @Bindable var preferencesController: AppPreferencesController
-    @Bindable var proxyHubViewModel: ProxyHubViewModel
-    @Bindable var antigravityViewModel: AntigravityViewModel
-    let onOpenMainWindow: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let l10n = preferencesController.l10n
-        let isDark = colorScheme == .dark
-
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                HimalayaPeakMark(style: .micro, size: 18)
-                HimalayaWordmark(fontSize: 14)
-                Spacer()
-                StatusPill(
-                    tone: proxyHubViewModel.statusPillTone,
-                    text: proxyHubViewModel.statusPillText(l10n: l10n),
-                    isLoading: proxyHubViewModel.isManualProbing,
-                    isConfirmed: proxyHubViewModel.activeConfirmation == .statusProbe
-                ) {
-                    proxyHubViewModel.testProxy()
-                }
-            }
-
-            HimalayaRowDivider()
-
-            HimalayaPrimaryButton(
-                l10n.launchAntigravity,
-                systemImage: "play.fill",
-                size: .standard,
-                isLoading: antigravityViewModel.isLaunching,
-                isDisabled: antigravityViewModel.discoveredApps.isEmpty
-            ) {
-                antigravityViewModel.launchAntigravity()
-            }
-
-            HStack(spacing: 8) {
-                HimalayaSecondaryButton(l10n.openHimalaya, systemImage: "macwindow") {
-                    onOpenMainWindow()
-                }
-                Spacer()
-                HimalayaSecondaryButton(l10n.quitHimalaya, systemImage: "power") {
-                    NSApp.terminate(nil)
-                }
-            }
-        }
-        .padding(14)
-        .frame(width: 300)
-        .background(HimalayaColor.cardSurface(isDark))
-        .environment(
-            \.himalayaTheme,
-            HimalayaTheme(
-                palette: preferencesController.preferences.palette,
-                colorScheme: colorScheme
-            )
-        )
+    private func trigger() {
+        onSelect(moduleID)
     }
 }

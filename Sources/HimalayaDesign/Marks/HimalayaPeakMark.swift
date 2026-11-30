@@ -7,12 +7,13 @@ public enum HimalayaPeakMarkStyle: Sendable, Equatable {
 }
 
 /// Frameless geometric Real Everest North Face (Alpenglow Crest) brand mark.
+/// Rendered with pure `nonisolated` `Shape` paths so DisplayLink off-main rasterization never hits actor assertions.
 public struct HimalayaPeakMark: View, Equatable {
-    public let style: HimalayaPeakMarkStyle
-    public let size: CGFloat
-
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
+
+    public let style: HimalayaPeakMarkStyle
+    public let size: CGFloat
 
     public init(style: HimalayaPeakMarkStyle = .micro, size: CGFloat = 20) {
         self.style = style
@@ -42,42 +43,57 @@ public struct HimalayaPeakMark: View, Equatable {
             theme.accent.opacity(isDark ? 0.10 : 0.08)
         }
 
-        Canvas { ctx, sz in
-            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: x * sz.width, y: y * sz.height)
-            }
-
-            // Shadowed North Face (left)
-            var leftFace = Path()
-            leftFace.move(to: pt(0.06, 0.86))
-            leftFace.addLine(to: pt(0.32, 0.48))
-            leftFace.addLine(to: pt(0.42, 0.56))
-            leftFace.addLine(to: pt(0.54, 0.16))
-            leftFace.addLine(to: pt(0.47, 0.56))
-            leftFace.addLine(to: pt(0.54, 0.86))
-            leftFace.closeSubpath()
-            ctx.fill(leftFace, with: .color(shadowColor))
-
-            // Sunlit Alpenglow Ridge (right)
-            var rightFace = Path()
-            rightFace.move(to: pt(0.54, 0.16))
-            rightFace.addLine(to: pt(0.71, 0.44))
-            rightFace.addLine(to: pt(0.94, 0.86))
-            rightFace.addLine(to: pt(0.52, 0.86))
-            rightFace.addLine(to: pt(0.47, 0.56))
-            rightFace.closeSubpath()
-            ctx.fill(rightFace, with: .color(litColor))
+        ZStack {
+            EverestNorthFaceShape()
+                .fill(shadowColor)
+            EverestAlpenglowRidgeShape()
+                .fill(litColor)
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
     }
 }
 
+private struct EverestNorthFaceShape: Shape {
+    nonisolated func path(in rect: CGRect) -> Path {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height)
+        }
+
+        var path = Path()
+        path.move(to: pt(0.06, 0.86))
+        path.addLine(to: pt(0.32, 0.48))
+        path.addLine(to: pt(0.42, 0.56))
+        path.addLine(to: pt(0.54, 0.16))
+        path.addLine(to: pt(0.47, 0.56))
+        path.addLine(to: pt(0.54, 0.86))
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct EverestAlpenglowRidgeShape: Shape {
+    nonisolated func path(in rect: CGRect) -> Path {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height)
+        }
+
+        var path = Path()
+        path.move(to: pt(0.54, 0.16))
+        path.addLine(to: pt(0.71, 0.44))
+        path.addLine(to: pt(0.94, 0.86))
+        path.addLine(to: pt(0.52, 0.86))
+        path.addLine(to: pt(0.47, 0.56))
+        path.closeSubpath()
+        return path
+    }
+}
+
 /// Alpenglow Crest brand wordmark (`#161E2E -> #C96A09` Light, `#F8FAFC -> #F5A623` Dark).
 public struct HimalayaWordmark: View, Equatable {
-    public let fontSize: CGFloat
-
     @Environment(\.colorScheme) private var colorScheme
+
+    public let fontSize: CGFloat
 
     public init(fontSize: CGFloat = 15) {
         self.fontSize = fontSize

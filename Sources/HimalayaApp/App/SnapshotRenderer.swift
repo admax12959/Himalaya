@@ -6,10 +6,10 @@ import HimalayaInfra
 import SwiftUI
 
 /// Zero-IO offscreen 2x Retina snapshot exporter (`--dump-ui-snapshots <dir>`).
-/// Renders directly via AppKit `NSHostingView` without requiring Screen Recording permissions.
+/// Renders directly via AppKit `NSHostingView` without `AnyView` type erasure or Screen Recording permissions.
 @MainActor
 public enum SnapshotRenderer {
-    public struct SnapshotSpec {
+    public struct SnapshotSpec: Sendable {
         public let filename: String
         public let size: CGSize
         public let colorScheme: ColorScheme
@@ -81,7 +81,7 @@ public enum SnapshotRenderer {
         }
     }
 
-    private static func makeSnapshotView(for spec: SnapshotSpec) -> AnyView {
+    private static func makeSnapshotView(for spec: SnapshotSpec) -> some View {
         let prefs = AppPreferences(
             appearance: spec.colorScheme == .dark ? .dark : .light,
             palette: .alpenglow,
@@ -182,16 +182,20 @@ public enum SnapshotRenderer {
 
         let l10n = prefsCtrl.l10n
         let theme = HimalayaTheme(palette: prefs.palette, colorScheme: spec.colorScheme)
-        let isDark = spec.colorScheme == .dark
+        let sidebar = SidebarMachine(
+            initialState: spec.collapsed ? .collapsed(origin: .userOverride) : .expanded(origin: .auto)
+        )
+        let moduleBadges: [WorkspaceModuleID: StatusDotTone] = proxyVM.sidebarBadgeTone.map {
+            [.proxy: $0]
+        } ?? [:]
 
-        let shell = AppShellView(
+        return AppShellView(
             selectedModule: .constant(spec.module),
-            isSidebarCollapsed: .constant(spec.collapsed),
+            sidebarMachine: .constant(sidebar),
             autoCollapseSidebar: false,
+            isFullScreen: false,
             l10n: l10n,
-            moduleBadgeColor: { id in
-                id == .proxy ? proxyVM.sidebarBadgeColor(isDark: isDark) : nil
-            }
+            moduleBadges: moduleBadges
         ) { moduleID in
             switch moduleID {
             case .proxy:
@@ -205,11 +209,9 @@ public enum SnapshotRenderer {
         .frame(width: spec.size.width, height: spec.size.height)
         .environment(\.himalayaTheme, theme)
         .environment(\.colorScheme, spec.colorScheme)
-
-        return AnyView(shell)
     }
 
-    private static func renderRetinaPNG(view: AnyView, size: CGSize, isDark: Bool) throws -> Data {
+    private static func renderRetinaPNG<Content: View>(view: Content, size: CGSize, isDark: Bool) throws -> Data {
         let scale: CGFloat = 2.0
         let hostingView = NSHostingView(rootView: view)
         hostingView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
@@ -241,7 +243,11 @@ public enum SnapshotRenderer {
             bytesPerRow: 0,
             bitsPerPixel: 0
         ) else {
-            throw NSError(domain: "SnapshotRenderer", code: 1, userInfo: [NSLocalizedDescriptionKey: "Failed to allocate 2x bitmap"])
+            throw NSError(
+                domain: "SnapshotRenderer",
+                code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to allocate 2x bitmap"]
+            )
         }
         rep.size = size
 
@@ -257,7 +263,11 @@ public enum SnapshotRenderer {
         window.orderOut(nil)
 
         guard let pngData = rep.representation(using: .png, properties: [:]) else {
-            throw NSError(domain: "SnapshotRenderer", code: 2, userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG"])
+            throw NSError(
+                domain: "SnapshotRenderer",
+                code: 2,
+                userInfo: [NSLocalizedDescriptionKey: "Failed to encode PNG"]
+            )
         }
         return pngData
     }

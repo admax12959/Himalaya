@@ -1,8 +1,10 @@
 public import Foundation
 public import HimalayaCore
 import Darwin
+import os
 
 public struct ManagedSingBoxStatus: Sendable, Equatable {
+    public let engineState: ManagedSingBoxMachine.State
     public let isInstalled: Bool
     public let version: SingBoxVersion?
     public let isRunning: Bool
@@ -20,7 +22,8 @@ public struct ManagedSingBoxStatus: Sendable, Equatable {
         hasValidConfig: Bool,
         isLaunchAgentEnabled: Bool,
         isManuallyPaused: Bool,
-        localImportCandidatePath: String?
+        localImportCandidatePath: String?,
+        engineState: ManagedSingBoxMachine.State? = nil
     ) {
         self.isInstalled = isInstalled
         self.version = version
@@ -30,6 +33,30 @@ public struct ManagedSingBoxStatus: Sendable, Equatable {
         self.isLaunchAgentEnabled = isLaunchAgentEnabled
         self.isManuallyPaused = isManuallyPaused
         self.localImportCandidatePath = localImportCandidatePath
+        self.engineState = engineState ?? Self.deriveEngineState(
+            isInstalled: isInstalled,
+            isRunning: isRunning,
+            runningPID: runningPID,
+            hasValidConfig: hasValidConfig,
+            isManuallyPaused: isManuallyPaused
+        )
+    }
+
+    public static func deriveEngineState(
+        isInstalled: Bool,
+        isRunning: Bool,
+        runningPID: Int32?,
+        hasValidConfig: Bool,
+        isManuallyPaused: Bool,
+        listenPort: UInt16 = 2081
+    ) -> ManagedSingBoxMachine.State {
+        guard isInstalled else {
+            return .notInstalled
+        }
+        if isRunning, let pid = runningPID {
+            return .running(pid: pid, port: listenPort)
+        }
+        return .stopped(hasValidConfig: hasValidConfig, manuallyPaused: isManuallyPaused)
     }
 }
 
@@ -56,11 +83,22 @@ public enum ManagedSingBoxError: Error, Sendable, Equatable, LocalizedError {
 }
 
 /// Manages the isolated sing-box subprocess, config compilation/validation, binary install/import, and LaunchAgent.
+/// Internally drives `HimalayaCore.ManagedSingBoxMachine` for explicit finite-state lifecycle management.
 public actor ManagedSingBoxController {
+    internal static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ManagedSingBoxController")
+    internal static let dnsQueue = DispatchQueue(
+        label: "dev.himalaya.infra.singbox.dns",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     public let paths: AppSupportPaths
     public let localCandidatePaths: [String]
     public let logMaxBytes: Int
     public let logRetainBytes: Int
+
+    internal var machine = ManagedSingBoxMachine(initialState: .notInstalled)
+    internal var activeListenPort: UInt16 = 2081
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -79,15 +117,25 @@ public actor ManagedSingBoxController {
         self.logRetainBytes = logRetainBytes
     }
 
+    public func currentEngineState() -> ManagedSingBoxMachine.State {
+        machine.state
+    }
+
     public func inspectStatus() async -> ManagedSingBoxStatus {
-        let fm = FileManager.default
-        let isInstalled = fm.isExecutableFile(atPath: paths.singBoxBinaryURL.path)
+        let isInstalled = FileManager.default.isExecutableFile(atPath: paths.singBoxBinaryURL.path)
         let version = isInstalled ? await probeBinaryVersion(at: paths.singBoxBinaryURL) : nil
-        let pid = verifiedRunningPID()
-        let hasConfig = fm.fileExists(atPath: paths.singBoxConfigURL.path)
-        let launchAgentExists = fm.fileExists(atPath: paths.singBoxLaunchAgentPlistURL.path)
-        let paused = fm.fileExists(atPath: paths.singBoxAutostartPausedURL.path)
+        let pid = await verifiedRunningPID()
+        let hasConfig = FileManager.default.fileExists(atPath: paths.singBoxConfigURL.path)
+        let launchAgentExists = FileManager.default.fileExists(atPath: paths.singBoxLaunchAgentPlistURL.path)
+        let paused = FileManager.default.fileExists(atPath: paths.singBoxAutostartPausedURL.path)
         let localCandidate = findLocalSingBoxCandidate()
+
+        reconcileMachineState(
+            isInstalled: isInstalled,
+            hasConfig: hasConfig,
+            isPaused: paused,
+            runningPID: pid
+        )
 
         return ManagedSingBoxStatus(
             isInstalled: isInstalled,
@@ -97,7 +145,8 @@ public actor ManagedSingBoxController {
             hasValidConfig: hasConfig,
             isLaunchAgentEnabled: launchAgentExists,
             isManuallyPaused: paused,
-            localImportCandidatePath: localCandidate
+            localImportCandidatePath: localCandidate,
+            engineState: machine.state
         )
     }
 
@@ -113,73 +162,238 @@ public actor ManagedSingBoxController {
     }
 
     public func probeBinaryVersion(at binaryURL: URL) async -> SingBoxVersion? {
-        let result = runSubprocessSync(executable: binaryURL, arguments: ["version"])
-        guard result.exitCode == 0 else { return nil }
+        let result = await AsyncProcessRunner.run(
+            executable: binaryURL,
+            arguments: ["version"],
+            timeout: .seconds(5)
+        )
+        guard result.exitCode == 0 else {
+            if result.timedOut {
+                Self.logger.warning("Timed out probing sing-box version at \(binaryURL.path, privacy: .public)")
+            }
+            return nil
+        }
         return SingBoxVersion.parse(from: result.stdout + "\n" + result.stderr)
     }
 
     /// Compiles, validates with `sing-box check -c <staged>`, backs up last-good config, and atomically replaces `config.json`.
-    /// On failure, preserves any existing `config.json` untouched.
+    /// On failure, preserves any existing `config.json` untouched and records `.failed(..., reason: .validationFailed)`.
     public func compileValidateAndInstallConfig(
         profile: SingBoxProfileConfig,
         resolvePublicIPv4: Bool = true
     ) async throws -> String {
         try paths.ensureBaseDirectories()
-        let fm = FileManager.default
-        guard fm.isExecutableFile(atPath: paths.singBoxBinaryURL.path) else {
+        guard FileManager.default.isExecutableFile(atPath: paths.singBoxBinaryURL.path) else {
+            _ = machine.transition(event: .binaryRemoved)
             throw ManagedSingBoxError.binaryNotInstalled
         }
+
+        if (1...65535).contains(profile.listenPort) {
+            activeListenPort = UInt16(profile.listenPort)
+        }
+
+        let hasExistingConfig = FileManager.default.fileExists(atPath: paths.singBoxConfigURL.path)
+        let isPaused = FileManager.default.fileExists(atPath: paths.singBoxAutostartPausedURL.path)
+        let runningPID = await verifiedRunningPID()
+        reconcileMachineState(
+            isInstalled: true,
+            hasConfig: hasExistingConfig,
+            isPaused: isPaused,
+            runningPID: runningPID
+        )
+
+        _ = machine.transition(event: .beginValidate)
 
         let version = await probeBinaryVersion(at: paths.singBoxBinaryURL) ?? .v1_14
         var resolvedHosts: [String: [String]] = [:]
         if resolvePublicIPv4 {
-            for node in profile.parsedNodes {
-                let server = node.server
-                if NoProxyMatcher.parseIPv4(server) == nil && NoProxyMatcher.parseIPv6(server) == nil {
-                    let ips = Self.resolvePublicIPv4Addresses(for: server)
-                    if !ips.isEmpty {
-                        resolvedHosts[server] = ips
+            let uniqueDomains = Array(
+                Set(
+                    profile.parsedNodes
+                        .map(\.server)
+                        .filter { NoProxyMatcher.parseIPv4($0) == nil && NoProxyMatcher.parseIPv6($0) == nil }
+                )
+            )
+            if !uniqueDomains.isEmpty {
+                resolvedHosts = await withTaskGroup(of: (String, [String]).self) { group in
+                    for server in uniqueDomains {
+                        group.addTask {
+                            let ips = await Self.resolvePublicIPv4AddressesAsync(for: server, timeout: .seconds(3))
+                            return (server, ips)
+                        }
                     }
+                    var collected: [String: [String]] = [:]
+                    for await (server, ips) in group {
+                        if !ips.isEmpty {
+                            collected[server] = ips
+                        }
+                    }
+                    return collected
                 }
             }
         }
 
-        let compiledJSON = try SingBoxTemplateCompiler.compile(
-            profile: profile,
-            resolvedNodeHosts: resolvedHosts,
-            singBoxVersion: version
-        )
+        let compiledJSON: String
+        do {
+            compiledJSON = try SingBoxTemplateCompiler.compile(
+                profile: profile,
+                resolvedNodeHosts: resolvedHosts,
+                singBoxVersion: version
+            )
+        } catch {
+            _ = machine.transition(event: .validationFailed)
+            throw error
+        }
 
         let stagedURL = paths.singBoxConfigDirectoryURL
             .appendingPathComponent(".config.staged.\(UUID().uuidString).json", isDirectory: false)
-        defer { try? fm.removeItem(at: stagedURL) }
+        defer {
+            Self.removeItemIfExists(at: stagedURL, label: "staged sing-box config")
+        }
 
-        try AtomicFileStore.writeAtomically(Data(compiledJSON.utf8), to: stagedURL, permissions: 0o600)
+        do {
+            try AtomicFileStore.writeAtomically(Data(compiledJSON.utf8), to: stagedURL, permissions: 0o600)
+        } catch {
+            _ = machine.transition(event: .validationFailed)
+            throw error
+        }
 
-        let check = runSubprocessSync(
+        let check = await AsyncProcessRunner.run(
             executable: paths.singBoxBinaryURL,
-            arguments: ["check", "-c", stagedURL.path]
+            arguments: ["check", "-c", stagedURL.path],
+            timeout: .seconds(10)
         )
         guard check.exitCode == 0 else {
+            _ = machine.transition(event: .validationFailed)
             let errText = (check.stderr.isEmpty ? check.stdout : check.stderr)
                 .trimmingCharacters(in: .whitespacesAndNewlines)
-            throw ManagedSingBoxError.configValidationFailed(errText.isEmpty ? "exit \(check.exitCode)" : errText)
+            let detail = check.timedOut
+                ? "sing-box check timed out"
+                : (errText.isEmpty ? "exit \(check.exitCode)" : errText)
+            throw ManagedSingBoxError.configValidationFailed(detail)
         }
 
         // Backup existing valid config before atomic promotion
-        if let existingData = try? AtomicFileStore.readData(at: paths.singBoxConfigURL), !existingData.isEmpty {
-            try? AtomicFileStore.writeAtomically(existingData, to: paths.singBoxLastGoodConfigURL, permissions: 0o600)
+        if FileManager.default.fileExists(atPath: paths.singBoxConfigURL.path) {
+            do {
+                let existingData = try AtomicFileStore.readData(at: paths.singBoxConfigURL)
+                if !existingData.isEmpty {
+                    try AtomicFileStore.writeAtomically(
+                        existingData,
+                        to: paths.singBoxLastGoodConfigURL,
+                        permissions: 0o600
+                    )
+                }
+            } catch {
+                Self.logger.error("Failed backing up previous good config: \(error.localizedDescription, privacy: .public)")
+            }
         }
 
-        try AtomicFileStore.writeAtomically(Data(compiledJSON.utf8), to: paths.singBoxConfigURL, permissions: 0o600)
+        do {
+            try AtomicFileStore.writeAtomically(Data(compiledJSON.utf8), to: paths.singBoxConfigURL, permissions: 0o600)
+        } catch {
+            _ = machine.transition(event: .validationFailed)
+            throw error
+        }
+
+        _ = machine.transition(event: .validationSucceeded)
         return compiledJSON
     }
 
     public func readCurrentConfigText() -> String? {
-        guard let data = try? AtomicFileStore.readData(at: paths.singBoxConfigURL) else {
+        guard FileManager.default.fileExists(atPath: paths.singBoxConfigURL.path) else {
             return nil
         }
-        return String(data: data, encoding: .utf8)
+        do {
+            let data = try AtomicFileStore.readData(at: paths.singBoxConfigURL)
+            return String(data: data, encoding: .utf8)
+        } catch {
+            Self.logger.error("Failed reading current sing-box config: \(error.localizedDescription, privacy: .public)")
+            return nil
+        }
+    }
+
+    // MARK: - State Machine Reconciliation
+
+    internal func reconcileMachineState(
+        isInstalled: Bool,
+        hasConfig: Bool,
+        isPaused: Bool,
+        runningPID: Int32?
+    ) {
+        guard isInstalled else {
+            if machine.state != .notInstalled {
+                _ = machine.transition(event: .binaryRemoved)
+            }
+            return
+        }
+
+        switch machine.state {
+        case .installing, .validating:
+            // Preserve active in-flight state transitions
+            return
+
+        case .notInstalled:
+            _ = machine.transition(event: .beginInstall)
+            _ = machine.transition(event: .installSucceeded(hasExistingConfig: hasConfig))
+            if let pid = runningPID, hasConfig {
+                _ = machine.transition(event: .startRequested(pid: pid, port: activeListenPort))
+            } else if isPaused {
+                _ = machine.transition(event: .stopRequested)
+            }
+
+        case .stopped(let hadConfig, let wasPaused):
+            if !hasConfig && hadConfig {
+                _ = machine.transition(event: .binaryRemoved)
+                _ = machine.transition(event: .beginInstall)
+                _ = machine.transition(event: .installSucceeded(hasExistingConfig: false))
+                if isPaused {
+                    _ = machine.transition(event: .stopRequested)
+                }
+                return
+            }
+            if hasConfig && !hadConfig {
+                _ = machine.transition(event: .beginValidate)
+                _ = machine.transition(event: .validationSucceeded)
+            }
+            if let pid = runningPID, hasConfig {
+                _ = machine.transition(event: .startRequested(pid: pid, port: activeListenPort))
+            } else if isPaused && !wasPaused {
+                _ = machine.transition(event: .stopRequested)
+            }
+
+        case .running(let currentPID, _):
+            if let pid = runningPID {
+                if pid != currentPID {
+                    _ = machine.transition(event: .processExited(unexpected: true))
+                    _ = machine.transition(event: .watchdogTick(pid: pid, port: activeListenPort))
+                }
+            } else {
+                _ = machine.transition(event: .processExited(unexpected: !isPaused))
+            }
+
+        case .failed(let hadGood, let reason):
+            if let pid = runningPID, hasConfig {
+                if reason == .installFailed {
+                    _ = machine.transition(event: .beginInstall)
+                    _ = machine.transition(event: .installSucceeded(hasExistingConfig: true))
+                } else if !hadGood {
+                    _ = machine.transition(event: .beginValidate)
+                    _ = machine.transition(event: .validationSucceeded)
+                }
+                _ = machine.transition(event: .startRequested(pid: pid, port: activeListenPort))
+            }
+        }
+    }
+
+    internal static func removeItemIfExists(at url: URL, label: String) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: url.path) else { return }
+        do {
+            try fm.removeItem(at: url)
+        } catch {
+            logger.error("Failed to remove \(label, privacy: .public) at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
     }
 
     // MARK: - Public IPv4 Resolution (filters loopback/private/link-local/CGNAT/FakeIP)
@@ -195,6 +409,44 @@ public actor ManagedSingBoxController {
         if FakeIPTable.isFakeIP(ipHostOrder) { return false } // 198.18.0.0/15 FakeIP
         if a >= 224 { return false } // multicast / reserved
         return true
+    }
+
+    /// Resolves public IPv4 addresses off the Swift Cooperative Thread Pool with a bounded wall-clock timeout.
+    public static func resolvePublicIPv4AddressesAsync(
+        for host: String,
+        timeout: Duration = .seconds(3)
+    ) async -> [String] {
+        let clampedSeconds = min(max(timeout.components.seconds, 0), 60)
+        let subsecMs = max(timeout.components.attoseconds, 0) / 1_000_000_000_000_000
+        let timeoutMs = max(50, Int(clampedSeconds) * 1_000 + Int(subsecMs))
+
+        return await withCheckedContinuation { continuation in
+            let pending = OSAllocatedUnfairLock<CheckedContinuation<[String], Never>?>(
+                initialState: continuation
+            )
+
+            dnsQueue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
+                let timedOutCont = pending.withLock { cont -> CheckedContinuation<[String], Never>? in
+                    let current = cont
+                    cont = nil
+                    return current
+                }
+                if let timedOutCont {
+                    logger.warning("Public IPv4 DNS resolution timed out (\(timeoutMs)ms) for host: \(host, privacy: .public)")
+                    timedOutCont.resume(returning: [])
+                }
+            }
+
+            dnsQueue.async {
+                let ips = resolvePublicIPv4Addresses(for: host)
+                let readyCont = pending.withLock { cont -> CheckedContinuation<[String], Never>? in
+                    let current = cont
+                    cont = nil
+                    return current
+                }
+                readyCont?.resume(returning: ips)
+            }
+        }
     }
 
     public static func resolvePublicIPv4Addresses(for host: String) -> [String] {
@@ -231,6 +483,12 @@ public actor ManagedSingBoxController {
         public let exitCode: Int32
         public let stdout: String
         public let stderr: String
+
+        public init(exitCode: Int32, stdout: String, stderr: String) {
+            self.exitCode = exitCode
+            self.stdout = stdout
+            self.stderr = stderr
+        }
     }
 
     nonisolated public func runSubprocessSync(
@@ -238,32 +496,15 @@ public actor ManagedSingBoxController {
         arguments: [String],
         environment: [String: String]? = nil
     ) -> SubprocessResult {
-        let proc = Process()
-        proc.executableURL = executable
-        proc.arguments = arguments
-        if let environment {
-            proc.environment = environment
-        }
-
-        let outPipe = Pipe()
-        let errPipe = Pipe()
-        proc.standardOutput = outPipe
-        proc.standardError = errPipe
-
-        do {
-            try proc.run()
-        } catch {
-            return SubprocessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
-        }
-
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-        proc.waitUntilExit()
-
+        let output = AsyncProcessRunner.runSync(
+            executable: executable,
+            arguments: arguments,
+            environment: environment
+        )
         return SubprocessResult(
-            exitCode: proc.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
+            exitCode: output.exitCode,
+            stdout: output.stdout,
+            stderr: output.stderr
         )
     }
 }

@@ -6,8 +6,6 @@ public struct ProxyHubModuleView: View {
     @Bindable public var viewModel: ProxyHubViewModel
     public let l10n: L10n
 
-    @Environment(\.colorScheme) private var colorScheme
-
     public init(viewModel: ProxyHubViewModel, l10n: L10n) {
         self.viewModel = viewModel
         self.l10n = l10n
@@ -16,9 +14,9 @@ public struct ProxyHubModuleView: View {
     public var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: 18) {
-                headerBar
+                ProxyHubHeaderView(viewModel: viewModel, l10n: l10n)
 
-                if viewModel.config.sourceMode == .managedSingBox {
+                if viewModel.sourceMode == .managedSingBox {
                     ProxyHubSingBoxCards(viewModel: viewModel, l10n: l10n)
                 } else {
                     ProxyHubExternalCard(viewModel: viewModel, l10n: l10n)
@@ -29,78 +27,88 @@ public struct ProxyHubModuleView: View {
             .frame(maxWidth: 640, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-        .sheet(isPresented: $viewModel.showTemplateEditor) {
-            TemplateEditorSheet(viewModel: viewModel, l10n: l10n)
-        }
-        .sheet(isPresented: $viewModel.showConfigPreview) {
-            ConfigPreviewSheet(viewModel: viewModel, l10n: l10n)
-        }
-    }
-
-    private var headerBar: some View {
-        let isDark = colorScheme == .dark
-        let modeBinding = Binding<ProxySourceMode>(
-            get: { viewModel.config.sourceMode },
-            set: { viewModel.switchSourceMode(to: $0) }
-        )
-
-        let titleAndPill = HStack(spacing: 12) {
-            Text(l10n.moduleProxy)
-                .font(.system(size: 22, weight: .bold))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                .fixedSize(horizontal: true, vertical: false)
-
-            StatusPill(
-                tone: viewModel.statusPillTone,
-                text: viewModel.statusPillText(l10n: l10n),
-                isLoading: viewModel.isManualProbing,
-                isConfirmed: viewModel.activeConfirmation == .statusProbe
-            ) {
-                viewModel.testProxy()
+        .sheet(item: $viewModel.activeSheet) { sheet in
+            switch sheet {
+            case .templateEditor:
+                TemplateEditorSheet(viewModel: viewModel, l10n: l10n)
+            case .configPreview:
+                ConfigPreviewSheet(viewModel: viewModel, l10n: l10n)
             }
         }
+    }
+}
 
-        let controls = HStack(spacing: 8) {
-            HimalayaSegmentedControl(
-                options: [
-                    HimalayaSegmentedOption(.managedSingBox, title: l10n.modeManagedSingBox),
-                    HimalayaSegmentedOption(.external, title: l10n.modeExternalProxy)
-                ],
-                selection: modeBinding
-            )
+private struct ProxyHubHeaderView: View {
+    @Bindable var viewModel: ProxyHubViewModel
+    let l10n: L10n
 
-            if viewModel.config.sourceMode == .managedSingBox && viewModel.singBoxStatus.isInstalled {
-                if viewModel.singBoxStatus.isRunning {
-                    HimalayaSecondaryButton(
-                        l10n.stop,
-                        systemImage: "stop.fill",
-                        isLoading: viewModel.operationPhase == .togglingSingBox
-                    ) {
-                        viewModel.toggleSingBoxRunning()
-                    }
-                } else {
-                    HimalayaPrimaryButton(
-                        l10n.start,
-                        systemImage: "play.fill",
-                        size: .standard,
-                        isLoading: viewModel.operationPhase == .togglingSingBox,
-                        isDisabled: !viewModel.singBoxStatus.hasValidConfig && viewModel.singBoxProfile.parsedNodes.isEmpty
-                    ) {
-                        viewModel.toggleSingBoxRunning()
-                    }
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+
+        HStack(spacing: 12) {
+            HStack(spacing: 12) {
+                Text(l10n.moduleProxy)
+                    .font(.system(size: 22, weight: .bold))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: true, vertical: false)
+
+                StatusPill(
+                    tone: viewModel.statusPillTone,
+                    text: viewModel.statusPillText(l10n: l10n),
+                    isLoading: viewModel.isManualProbing,
+                    isConfirmed: viewModel.isStatusProbeConfirmed
+                ) {
+                    viewModel.testProxy()
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HStack(spacing: 8) {
+                HimalayaSegmentedControl(
+                    options: [
+                        HimalayaSegmentedOption(.managedSingBox, title: l10n.modeManagedSingBox),
+                        HimalayaSegmentedOption(.external, title: l10n.modeExternalProxy)
+                    ],
+                    selection: $viewModel.sourceMode
+                )
+
+                if viewModel.sourceMode == .managedSingBox && viewModel.singBoxStatus.isInstalled {
+                    SingBoxPowerButton(viewModel: viewModel, l10n: l10n)
                 }
             }
         }
+    }
+}
 
-        return ViewThatFits(in: .horizontal) {
-            HStack(spacing: 12) {
-                titleAndPill
-                Spacer(minLength: 8)
-                controls
+private struct SingBoxPowerButton: View {
+    let viewModel: ProxyHubViewModel
+    let l10n: L10n
+
+    var body: some View {
+        let isToggling = viewModel.activeJob == .togglingSingBox
+        let isBusyElsewhere = viewModel.activeJob != nil && !isToggling
+
+        if viewModel.singBoxStatus.isRunning {
+            HimalayaSecondaryButton(
+                l10n.stop,
+                systemImage: "stop.fill",
+                isLoading: isToggling,
+                isDisabled: isBusyElsewhere
+            ) {
+                viewModel.toggleSingBoxRunning()
             }
-            VStack(alignment: .leading, spacing: 10) {
-                titleAndPill
-                controls
+        } else {
+            HimalayaPrimaryButton(
+                l10n.start,
+                systemImage: "play.fill",
+                size: .standard,
+                isLoading: isToggling,
+                isDisabled: isBusyElsewhere || (!viewModel.singBoxStatus.hasValidConfig && viewModel.singBoxProfile.parsedNodes.isEmpty)
+            ) {
+                viewModel.toggleSingBoxRunning()
             }
         }
     }

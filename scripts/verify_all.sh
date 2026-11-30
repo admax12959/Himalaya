@@ -4,11 +4,28 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${ROOT_DIR}"
 
+if [[ -f "${ROOT_DIR}/version.env" ]]; then
+    # shellcheck disable=SC1091
+    source "${ROOT_DIR}/version.env"
+fi
+
+APP_NAME="${APP_NAME:-Himalaya}"
+APP_DIR="${ROOT_DIR}/build/${APP_NAME}.app"
+APP_EXEC="${APP_DIR}/Contents/MacOS/${APP_NAME}"
+
 EXTRA_BUNDLE_ARGS=()
+RUN_GUI_SMOKE=0
+
 for arg in "$@"; do
     case "$arg" in
         --dmg)
             EXTRA_BUNDLE_ARGS+=(--dmg)
+            ;;
+        --universal)
+            EXTRA_BUNDLE_ARGS+=(--universal)
+            ;;
+        --gui-smoke)
+            RUN_GUI_SMOKE=1
             ;;
         *)
             echo "Unknown option: $arg" >&2
@@ -34,13 +51,20 @@ if [[ -d "${CLT_FRAMEWORKS}" ]]; then
 fi
 swift test "${TEST_FLAGS[@]}"
 
-echo "=== Stage 5/6: Assemble and ad-hoc sign build/Himalaya.app ==="
-bash "${ROOT_DIR}/scripts/bundle.sh" "${EXTRA_BUNDLE_ARGS[@]}"
+echo "=== Stage 5/6: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
+bash "${ROOT_DIR}/scripts/bundle.sh" ${EXTRA_BUNDLE_ARGS[@]+"${EXTRA_BUNDLE_ARGS[@]}"}
 
-echo "=== Stage 6/6: Verify signature & --cli-status JSON contract ==="
-codesign --verify --deep --strict "${ROOT_DIR}/build/Himalaya.app"
-CLI_JSON="$("${ROOT_DIR}/build/Himalaya.app/Contents/MacOS/Himalaya" --cli-status)"
+echo "=== Stage 6/6: Verify signature, DisplayLink formal safety gate & --cli-status JSON contract ==="
+codesign --verify --deep --strict "${APP_DIR}"
+bash "${ROOT_DIR}/scripts/check_displaylink_safety.sh" "${APP_EXEC}"
+
+CLI_JSON="$("${APP_EXEC}" --cli-status)"
 echo "${CLI_JSON}" | python3 -m json.tool > /dev/null
 echo "${CLI_JSON}"
+
+if [[ "${RUN_GUI_SMOKE}" -eq 1 ]]; then
+    echo "=== Optional GUI Liveness Smoke (compile_and_run.sh --auto-stop) ==="
+    bash "${ROOT_DIR}/scripts/compile_and_run.sh" --auto-stop
+fi
 
 echo "=== ALL 6 STAGES PASSED ==="

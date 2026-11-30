@@ -1,0 +1,391 @@
+public import SwiftUI
+
+// MARK: - Primary Button (34pt standard / 40pt hero, visual frame separated from 44pt hit target)
+
+public enum HimalayaPrimaryButtonSize: Sendable, Equatable {
+    case standard
+    case hero
+
+    public var visualHeight: CGFloat {
+        switch self {
+        case .standard: return HimalayaControlHeight.standard
+        case .hero: return HimalayaControlHeight.hero
+        }
+    }
+}
+
+public struct HimalayaPrimaryButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    public let title: String
+    public let systemImage: String?
+    public let size: HimalayaPrimaryButtonSize
+    public let isLoading: Bool
+    public let isConfirmed: Bool
+    public let isDisabled: Bool
+    public let fullWidth: Bool
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    private var iconSize: CGFloat {
+        size == .hero ? 14 : 12
+    }
+
+    public init(
+        _ title: String,
+        systemImage: String? = nil,
+        size: HimalayaPrimaryButtonSize = .standard,
+        isLoading: Bool = false,
+        isConfirmed: Bool = false,
+        isDisabled: Bool = false,
+        fullWidth: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.size = size
+        self.isLoading = isLoading
+        self.isConfirmed = isConfirmed
+        self.isDisabled = isDisabled
+        self.fullWidth = fullWidth
+        self.action = action
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let fillColor = isConfirmed ? HimalayaColor.statusGreen(isDark) : theme.accent
+        let fgColor = isConfirmed ? Color.white : theme.accentForeground
+        let idleIndicator: LeadingIndicatorIdleContent = systemImage.map {
+            .symbol(name: $0, size: iconSize)
+        } ?? .none
+
+        Button(action: triggerAction) {
+            HStack(spacing: 0) {
+                LeadingIndicatorSlot(
+                    idleContent: idleIndicator,
+                    isLoading: isLoading,
+                    isConfirmed: isConfirmed,
+                    checkmarkSize: iconSize,
+                    checkmarkColor: Color.white,
+                    spinnerTint: fgColor,
+                    trailingSpacing: 6
+                )
+                Text(title)
+                    .font(.system(size: size == .hero ? 14 : 13, weight: .semibold))
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .foregroundStyle(fgColor)
+            .padding(.horizontal, size == .hero ? 18 : 14)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .frame(height: size.visualHeight)
+            .background(fillColor.opacity(isHovered ? 0.92 : 1.0), in: shape)
+            .overlay(shape.strokeBorder(Color.white.opacity(isDark ? 0.14 : 0.22), lineWidth: 1))
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .disabled(isDisabled || isLoading)
+        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
+        .onHover { isHovered = $0 }
+    }
+
+    private func triggerAction() {
+        HimalayaHaptics.tap()
+        action()
+    }
+}
+
+// MARK: - Secondary Button (34pt visual height, 44pt invisible hit target, in-place ✓ confirmation)
+
+public struct HimalayaSecondaryButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let title: String
+    public let systemImage: String?
+    public let isLoading: Bool
+    public let isConfirmed: Bool
+    public let isDisabled: Bool
+    public let fullWidth: Bool
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    public init(
+        _ title: String,
+        systemImage: String? = nil,
+        isLoading: Bool = false,
+        isConfirmed: Bool = false,
+        isDisabled: Bool = false,
+        fullWidth: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.isLoading = isLoading
+        self.isConfirmed = isConfirmed
+        self.isDisabled = isDisabled
+        self.fullWidth = fullWidth
+        self.action = action
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let green = HimalayaColor.statusGreen(isDark)
+        let idleIndicator: LeadingIndicatorIdleContent = systemImage.map {
+            .symbol(name: $0, size: 12, color: HimalayaColor.textSecondary(isDark))
+        } ?? .none
+
+        Button(action: triggerAction) {
+            HStack(spacing: 0) {
+                LeadingIndicatorSlot(
+                    idleContent: idleIndicator,
+                    isLoading: isLoading,
+                    isConfirmed: isConfirmed,
+                    checkmarkSize: 12,
+                    checkmarkColor: green,
+                    trailingSpacing: 6
+                )
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 12)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(
+                    isConfirmed ? green.opacity(0.65) : HimalayaColor.borderControl(isDark),
+                    lineWidth: 1
+                )
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .disabled(isDisabled || isLoading)
+        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
+        .onHover { isHovered = $0 }
+    }
+
+    private func triggerAction() {
+        HimalayaHaptics.tap()
+        action()
+    }
+}
+
+// MARK: - Quick Fill Pill Button (equal-width action pills, 34pt height, 1.2s ✓ :port confirmation)
+
+public struct QuickFillPillButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let title: String
+    public let confirmedLabel: String?
+    public let systemImage: String
+    public let isLoading: Bool
+    public let isConfirmed: Bool
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    public init(
+        _ title: String,
+        confirmedLabel: String? = nil,
+        systemImage: String,
+        isLoading: Bool = false,
+        isConfirmed: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.confirmedLabel = confirmedLabel
+        self.systemImage = systemImage
+        self.isLoading = isLoading
+        self.isConfirmed = isConfirmed
+        self.action = action
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let green = HimalayaColor.statusGreen(isDark)
+
+        Button(action: triggerAction) {
+            HStack(spacing: 6) {
+                LeadingIndicatorSlot(
+                    idleContent: .symbol(
+                        name: systemImage,
+                        size: 12,
+                        color: HimalayaColor.textSecondary(isDark)
+                    ),
+                    isLoading: isLoading,
+                    isConfirmed: isConfirmed,
+                    checkmarkSize: 12,
+                    checkmarkColor: green
+                )
+
+                if isConfirmed, let confirmedLabel {
+                    Text(verbatim: confirmedLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(green)
+                        .fixedSize(horizontal: true, vertical: false)
+                } else {
+                    Text(title)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.horizontal, 10)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(
+                    isConfirmed ? green.opacity(0.70) : HimalayaColor.borderControl(isDark),
+                    lineWidth: 1
+                )
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .disabled(isLoading)
+        .opacity(1.0) // Anti-flicker rule: never dim sibling or self during fast <150ms probe
+        .onHover { isHovered = $0 }
+    }
+
+    private func triggerAction() {
+        HimalayaHaptics.tap()
+        action()
+    }
+}
+
+// MARK: - Icon Action Button (34pt visual, 44pt invisible hit target, in-place ✓ confirmation)
+
+public struct HimalayaIconButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let systemImage: String
+    public let helpText: String
+    public let isConfirmed: Bool
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    public init(
+        systemImage: String,
+        helpText: String,
+        isConfirmed: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.systemImage = systemImage
+        self.helpText = helpText
+        self.isConfirmed = isConfirmed
+        self.action = action
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let green = HimalayaColor.statusGreen(isDark)
+
+        Button(action: triggerAction) {
+            HimalayaIcon(isConfirmed ? "checkmark" : systemImage, size: 12.5)
+                .foregroundStyle(isConfirmed ? green : HimalayaColor.textSecondary(isDark))
+                .frame(width: HimalayaControlHeight.standard, height: HimalayaControlHeight.standard)
+                .background(
+                    isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                    in: shape
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        isConfirmed ? green.opacity(0.65) : HimalayaColor.borderControl(isDark),
+                        lineWidth: 1
+                    )
+                )
+                .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .accessibilityLabel(helpText)
+        .help(helpText)
+        .onHover { isHovered = $0 }
+    }
+
+    private func triggerAction() {
+        HimalayaHaptics.tap()
+        action()
+    }
+}
+
+// MARK: - Menu Button (34pt height, .menuStyle(.button) + .menuIndicator(.hidden) to prevent double chevron)
+
+public struct HimalayaMenuButton<MenuContent: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let title: String
+    public let truncationMode: Text.TruncationMode
+    private let menuContent: MenuContent
+
+    @State private var isHovered = false
+
+    public init(
+        _ title: String,
+        truncationMode: Text.TruncationMode = .tail,
+        @ViewBuilder content: () -> MenuContent
+    ) {
+        self.title = title
+        self.truncationMode = truncationMode
+        self.menuContent = content()
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+
+        Menu {
+            menuContent
+        } label: {
+            HStack(spacing: 8) {
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(truncationMode)
+                Spacer(minLength: 4)
+                HimalayaIcon("chevron.up.chevron.down", size: 10.5)
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            }
+            .padding(.horizontal, 11)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(shape.strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1))
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .onHover { isHovered = $0 }
+    }
+}

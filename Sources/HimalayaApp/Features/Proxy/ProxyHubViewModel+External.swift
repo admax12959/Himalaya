@@ -4,7 +4,7 @@ import HimalayaInfra
 
 extension ProxyHubViewModel {
     public func selectExternalPreset(_ preset: ProxyPreset) {
-        externalErrorMessage = nil
+        clearFeedbackBannerIfIdle()
         config.apply(preset: preset)
         config.sourceMode = .external
         syncTextFieldsFromConfig()
@@ -13,7 +13,7 @@ extension ProxyHubViewModel {
 
     public func setPortMode(_ mode: ProxyPortMode) {
         guard config.portMode != mode else { return }
-        externalErrorMessage = nil
+        clearFeedbackBannerIfIdle()
         config.portMode = mode
         if mode == .split {
             if config.socksPort == 0 { config.socksPort = config.mixedPort }
@@ -35,7 +35,7 @@ extension ProxyHubViewModel {
     /// Triggers invisible smart-paste parsing ONLY on multi-character paste (`newValue.count - oldValue.count > 1`)
     /// so manual typing of `127.0.0.1:7890` or `http://...` is never hijacked mid-keystroke.
     public func handleHostFieldChange(oldValue: String, newValue: String, l10n: L10n) {
-        externalErrorMessage = nil
+        clearFeedbackBannerIfIdle()
         let isLikelyPaste = (newValue.count - oldValue.count) > 1
         if isLikelyPaste, let parsed = ProxyURLParser.parse(newValue) {
             applyParsedEndpoint(parsed, l10n: l10n)
@@ -77,10 +77,11 @@ extension ProxyHubViewModel {
             httpPort: config.effectiveHttpPort
         )
         syncTextFieldsFromConfig()
-        Task {
-            await runAutoProbe()
-            if lastHealthReport?.httpOnlyDetected == true {
-                externalErrorMessage = l10n.httpOnlyWarning
+        Task { [weak self] in
+            guard let self else { return }
+            await self.runAutoProbe()
+            if self.lastHealthReport?.httpOnlyDetected == true {
+                self.setFeedbackBannerIfIdle(.externalError(l10n.httpOnlyWarning))
             }
         }
     }
@@ -89,7 +90,7 @@ extension ProxyHubViewModel {
         let digits = raw.filter(\.isNumber)
         if digits != mixedPortText { mixedPortText = digits }
         guard let port = Int(digits), (1...65535).contains(port) else { return }
-        externalErrorMessage = nil
+        clearFeedbackBannerIfIdle()
         config.mixedPort = port
         config.socksPort = port
         config.httpPort = port
@@ -99,22 +100,33 @@ extension ProxyHubViewModel {
     }
 
     public func commitSplitPort(socks: String? = nil, http: String? = nil, https: String? = nil) {
-        externalErrorMessage = nil
+        var mutatedValidPort = false
         if let socks {
-            let d = socks.filter(\.isNumber)
-            if d != socksPortText { socksPortText = d }
-            if let p = Int(d), (1...65535).contains(p) { config.socksPort = p }
+            let digits = socks.filter(\.isNumber)
+            if digits != socksPortText { socksPortText = digits }
+            if let port = Int(digits), (1...65535).contains(port) {
+                config.socksPort = port
+                mutatedValidPort = true
+            }
         }
         if let http {
-            let d = http.filter(\.isNumber)
-            if d != httpPortText { httpPortText = d }
-            if let p = Int(d), (1...65535).contains(p) { config.httpPort = p }
+            let digits = http.filter(\.isNumber)
+            if digits != httpPortText { httpPortText = digits }
+            if let port = Int(digits), (1...65535).contains(port) {
+                config.httpPort = port
+                mutatedValidPort = true
+            }
         }
         if let https {
-            let d = https.filter(\.isNumber)
-            if d != httpsPortText { httpsPortText = d }
-            if let p = Int(d), (1...65535).contains(p) { config.httpsPort = p }
+            let digits = https.filter(\.isNumber)
+            if digits != httpsPortText { httpsPortText = digits }
+            if let port = Int(digits), (1...65535).contains(port) {
+                config.httpsPort = port
+                mutatedValidPort = true
+            }
         }
+        guard mutatedValidPort else { return }
+        clearFeedbackBannerIfIdle()
         config.preset = ProxyPreset.detectPreset(
             portMode: .split,
             socksPort: config.socksPort,
@@ -124,68 +136,70 @@ extension ProxyHubViewModel {
     }
 
     public func importFromSystemProxy(l10n: L10n) {
-        externalErrorMessage = nil
-        operationPhase = .readingSystemProxy
-        Task {
+        guard beginWorkflowJob(.readingSystemProxy) else { return }
+        Task { [weak self] in
+            guard let self else { return }
             let snapshot = SystemProxyReader.readCurrent()
-            operationPhase = .idle
             guard let snapshot else {
-                externalErrorMessage = l10n.noSystemProxyFound
+                self.finishWorkflowJob(banner: .externalError(l10n.noSystemProxyFound))
                 return
             }
-            config.sourceMode = .external
-            config.host = snapshot.host
+            self.config.sourceMode = .external
+            self.config.host = snapshot.host
             if let socks = snapshot.socksPort {
-                config.portMode = snapshot.portMode
-                config.mixedPort = socks
-                config.socksPort = socks
-                config.httpPort = snapshot.httpPort ?? socks
-                config.httpsPort = snapshot.httpsPort ?? config.httpPort
-                config.preset = ProxyPreset.detectPreset(
-                    portMode: config.portMode,
-                    socksPort: config.effectiveSocksPort,
-                    httpPort: config.effectiveHttpPort
+                self.config.portMode = snapshot.portMode
+                self.config.mixedPort = socks
+                self.config.socksPort = socks
+                self.config.httpPort = snapshot.httpPort ?? socks
+                self.config.httpsPort = snapshot.httpsPort ?? self.config.httpPort
+                self.config.preset = ProxyPreset.detectPreset(
+                    portMode: self.config.portMode,
+                    socksPort: self.config.effectiveSocksPort,
+                    httpPort: self.config.effectiveHttpPort
                 )
-                syncTextFieldsFromConfig()
-                flashConfirmation(.systemProxy, badge: ":\(socks)")
-                await runAutoProbe()
+                self.syncTextFieldsFromConfig()
+                self.finishWorkflowJob(banner: .confirmed(.systemProxy(port: socks)))
+                await self.runAutoProbe()
             } else if let http = snapshot.httpPort ?? snapshot.httpsPort {
-                config.portMode = .mixed
-                config.mixedPort = http
-                config.socksPort = http
-                config.httpPort = http
-                config.httpsPort = snapshot.httpsPort ?? http
-                syncTextFieldsFromConfig()
-                await runAutoProbe()
-                if lastHealthReport?.isHealthy == true {
-                    flashConfirmation(.systemProxy, badge: ":\(http)")
+                self.config.portMode = .mixed
+                self.config.mixedPort = http
+                self.config.socksPort = http
+                self.config.httpPort = http
+                self.config.httpsPort = snapshot.httpsPort ?? http
+                self.syncTextFieldsFromConfig()
+                await self.runAutoProbe()
+                if self.lastHealthReport?.isHealthy == true {
+                    self.finishWorkflowJob(banner: .confirmed(.systemProxy(port: http)))
                 } else {
-                    externalErrorMessage = l10n.httpOnlyWarning
+                    self.finishWorkflowJob(banner: .externalError(l10n.httpOnlyWarning))
                 }
+            } else {
+                self.finishWorkflowJob(banner: .externalError(l10n.noSystemProxyFound))
             }
         }
     }
 
     public func runAutoScan(l10n: L10n) {
-        externalErrorMessage = nil
-        operationPhase = .scanningExternal
-        Task {
+        guard beginWorkflowJob(.scanningExternal) else { return }
+        candidatePickerState = .closed
+        Task { [weak self] in
+            guard let self else { return }
             let found = await ProxyAutoDetector.scan()
-            operationPhase = .idle
-            detectedCandidates = found
             if found.isEmpty {
-                externalErrorMessage = l10n.noLocalProxyFound
+                self.candidatePickerState = .closed
+                self.finishWorkflowJob(banner: .externalError(l10n.noLocalProxyFound))
             } else if found.count == 1 {
-                applyDetectedCandidate(found[0])
+                self.finishWorkflowJob(banner: nil)
+                self.applyDetectedCandidate(found[0])
             } else {
-                showDetectedCandidatesPopover = true
+                self.candidatePickerState = .presenting(found)
+                self.finishWorkflowJob(banner: nil)
             }
         }
     }
 
     public func applyDetectedCandidate(_ candidate: DetectedProxyCandidate) {
-        showDetectedCandidatesPopover = false
-        externalErrorMessage = nil
+        candidatePickerState = .closed
         config.sourceMode = .external
         config.preset = candidate.preset
         config.host = candidate.host
@@ -195,7 +209,7 @@ extension ProxyHubViewModel {
         config.httpPort = candidate.httpPort
         config.httpsPort = candidate.httpsPort
         syncTextFieldsFromConfig()
-        flashConfirmation(.autoScan, badge: ":\(candidate.socksPort)")
+        flashConfirmation(.autoScan(port: candidate.socksPort))
         scheduleAutoProbe()
     }
 }

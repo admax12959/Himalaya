@@ -38,29 +38,21 @@ public enum AntigravityInstaller {
         env["HTTPS_PROXY"] = "http://\(host):\(proxyConfig.effectiveHttpsPort)"
         env["NO_PROXY"] = proxyConfig.noProxy
 
-        let result: (Int32, String) = await Task.detached(priority: .userInitiated) {
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: brewPath)
-            proc.arguments = ["install", "--cask", "antigravity"]
-            proc.environment = env
-            let errPipe = Pipe()
-            proc.standardError = errPipe
-            proc.standardOutput = Pipe()
-            do {
-                try proc.run()
-            } catch {
-                return (-1, error.localizedDescription)
-            }
-            let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
-            proc.waitUntilExit()
-            return (proc.terminationStatus, String(data: errData, encoding: .utf8) ?? "")
-        }.value
+        let result = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: brewPath),
+            arguments: ["install", "--cask", "antigravity"],
+            environment: env,
+            timeout: .seconds(600)
+        )
 
-        guard result.0 == 0 else {
+        guard result.exitCode == 0 else {
+            let detail = result.timedOut
+                ? "Homebrew install timed out"
+                : (result.stderr.isEmpty ? "Homebrew install failed (exit \(result.exitCode))" : result.stderr)
             throw NSError(
                 domain: "Himalaya.AntigravityInstaller",
-                code: Int(result.0),
-                userInfo: [NSLocalizedDescriptionKey: result.1.isEmpty ? "Homebrew install failed" : result.1]
+                code: Int(result.exitCode),
+                userInfo: [NSLocalizedDescriptionKey: detail]
             )
         }
     }

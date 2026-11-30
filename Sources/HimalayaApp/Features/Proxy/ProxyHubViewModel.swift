@@ -2,29 +2,143 @@ import Foundation
 import HimalayaCore
 import HimalayaDesign
 import HimalayaInfra
+import os
 import SwiftUI
+
+public enum ProbeTrigger: Equatable, Sendable {
+    case auto
+    case manual
+}
+
+public enum ProbeMachineState: Equatable, Sendable {
+    case unprobed
+    case probing(trigger: ProbeTrigger, generation: UInt64, lastKnown: ProxyHealthReport?)
+    case evaluated(report: ProxyHealthReport, generation: UInt64)
+
+    public var report: ProxyHealthReport? {
+        switch self {
+        case .unprobed:
+            return nil
+        case .probing(_, _, let lastKnown):
+            return lastKnown
+        case .evaluated(let report, _):
+            return report
+        }
+    }
+
+    public var isManualProbing: Bool {
+        if case .probing(.manual, _, _) = self {
+            return true
+        }
+        return false
+    }
+
+    public var isAutoProbing: Bool {
+        if case .probing(.auto, _, _) = self {
+            return true
+        }
+        return false
+    }
+}
+
+public enum ProxyJob: Equatable, Sendable {
+    case installingSingBox
+    case importingLocalSingBox
+    case importingNodes
+    case compilingConfig
+    case togglingSingBox
+    case scanningExternal
+    case readingSystemProxy
+}
+
+public enum ConfirmationBadge: Equatable, Sendable {
+    case statusProbe
+    case systemProxy(port: Int)
+    case autoScan(port: Int)
+    case importNodes
+    case compileConfig
+
+    public var portBadgeText: String? {
+        switch self {
+        case .systemProxy(let port), .autoScan(let port):
+            return ":\(port)"
+        case .statusProbe, .importNodes, .compileConfig:
+            return nil
+        }
+    }
+}
+
+public enum ProxyFeedbackBanner: Equatable, Sendable {
+    case confirmed(ConfirmationBadge)
+    case externalError(String)
+    case singBoxError(String)
+}
+
+public enum ProxyWorkflowState: Equatable, Sendable {
+    case idle(banner: ProxyFeedbackBanner?)
+    case executing(job: ProxyJob, queuedRecompile: Bool)
+
+    public var isIdle: Bool {
+        if case .idle = self {
+            return true
+        }
+        return false
+    }
+
+    public var activeJob: ProxyJob? {
+        if case .executing(let job, _) = self {
+            return job
+        }
+        return nil
+    }
+
+    public var banner: ProxyFeedbackBanner? {
+        if case .idle(let banner) = self {
+            return banner
+        }
+        return nil
+    }
+}
+
+public enum ActiveProxySheet: String, Identifiable, Sendable {
+    case templateEditor
+    case configPreview
+
+    public var id: String { rawValue }
+}
+
+public enum CandidatePickerState: Equatable, Sendable {
+    case closed
+    case presenting([DetectedProxyCandidate])
+
+    public var candidates: [DetectedProxyCandidate] {
+        switch self {
+        case .closed:
+            return []
+        case .presenting(let list):
+            return list
+        }
+    }
+
+    public var isPresented: Bool {
+        get {
+            if case .presenting = self {
+                return true
+            }
+            return false
+        }
+        set {
+            if !newValue {
+                self = .closed
+            }
+        }
+    }
+}
 
 @MainActor
 @Observable
 public final class ProxyHubViewModel {
-    public enum OperationPhase: Equatable, Sendable {
-        case idle
-        case installingSingBox
-        case importingLocalSingBox
-        case importingNodes
-        case compilingConfig
-        case togglingSingBox
-        case scanningExternal
-        case readingSystemProxy
-    }
-
-    public enum ConfirmationKey: Hashable, Sendable {
-        case statusProbe
-        case systemProxy
-        case autoScan
-        case importNodes
-        case compileConfig
-    }
+    nonisolated static let logger = Logger(subsystem: "dev.himalaya.app", category: "ProxyHubViewModel")
 
     public var config: ProxyConfig {
         didSet {
@@ -41,18 +155,12 @@ public final class ProxyHubViewModel {
     }
 
     public var singBoxStatus: ManagedSingBoxStatus
-    public var lastHealthReport: ProxyHealthReport?
-    public var isManualProbing: Bool = false
-    public var isAutoProbing: Bool = false
 
-    public var operationPhase: OperationPhase = .idle
-    public var activeConfirmation: ConfirmationKey? = nil
-    public var confirmedPortBadge: String? = nil
-
-    public var externalErrorMessage: String? = nil
-    public var singBoxErrorMessage: String? = nil
-    public var detectedCandidates: [DetectedProxyCandidate] = []
-    public var showDetectedCandidatesPopover: Bool = false
+    // Four orthogonal explicit state machines (zero loose boolean flags)
+    public private(set) var probeState: ProbeMachineState
+    public private(set) var workflowState: ProxyWorkflowState = .idle(banner: nil)
+    public var activeSheet: ActiveProxySheet? = nil
+    public var candidatePickerState: CandidatePickerState = .closed
 
     // Text field buffers for external proxy editing
     public var hostText: String
@@ -64,19 +172,14 @@ public final class ProxyHubViewModel {
     // Text field buffer for sing-box node/subscription import
     public var nodeInputText: String
 
-    // Sheet presentation state
-    public var showTemplateEditor: Bool = false
-    public var showConfigPreview: Bool = false
-
-    // Auto-recompile queue flag
-    public var pendingRecompileAfterBusy: Bool = false
-
     public let paths: AppSupportPaths
     public let singBoxController: ManagedSingBoxController
     private let enableIO: Bool
     private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.proxy.fifo")
     private var confirmationTask: Task<Void, Never>?
-    private var autoProbeTask: Task<Void, Never>?
+    private var scheduledProbeTask: Task<Void, Never>?
+    private var activeProbeTask: Task<Void, Never>?
+    private var probeGeneration: UInt64 = 0
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -90,12 +193,19 @@ public final class ProxyHubViewModel {
         self.singBoxController = ManagedSingBoxController(paths: paths)
         self.enableIO = enableIO
 
+        var initialBanner: ProxyFeedbackBanner? = nil
+
         let loadedConfig: ProxyConfig
         if let overrideConfig {
             loadedConfig = overrideConfig
-        } else if enableIO,
-                  let disk = try? AtomicFileStore.readJSON(ProxyConfig.self, from: paths.configURL) {
-            loadedConfig = disk
+        } else if enableIO && FileManager.default.fileExists(atPath: paths.configURL.path) {
+            do {
+                loadedConfig = try AtomicFileStore.readJSON(ProxyConfig.self, from: paths.configURL)
+            } catch {
+                Self.logger.error("Failed reading config.json: \(error.localizedDescription, privacy: .public)")
+                loadedConfig = ProxyConfig()
+                initialBanner = .externalError(error.localizedDescription)
+            }
         } else {
             loadedConfig = ProxyConfig()
         }
@@ -103,9 +213,16 @@ public final class ProxyHubViewModel {
         let loadedProfile: SingBoxProfileConfig
         if let overrideProfile {
             loadedProfile = overrideProfile
-        } else if enableIO,
-                  let disk = try? AtomicFileStore.readJSON(SingBoxProfileConfig.self, from: paths.singBoxProfileURL) {
-            loadedProfile = disk
+        } else if enableIO && FileManager.default.fileExists(atPath: paths.singBoxProfileURL.path) {
+            do {
+                loadedProfile = try AtomicFileStore.readJSON(SingBoxProfileConfig.self, from: paths.singBoxProfileURL)
+            } catch {
+                Self.logger.error("Failed reading singbox_profile.json: \(error.localizedDescription, privacy: .public)")
+                loadedProfile = SingBoxProfileConfig()
+                if initialBanner == nil {
+                    initialBanner = .singBoxError(error.localizedDescription)
+                }
+            }
         } else {
             loadedProfile = SingBoxProfileConfig()
         }
@@ -129,7 +246,15 @@ public final class ProxyHubViewModel {
             isManuallyPaused: false,
             localImportCandidatePath: nil
         )
-        self.lastHealthReport = overrideHealth
+
+        if let overrideHealth {
+            self.probeGeneration = 1
+            self.probeState = .evaluated(report: overrideHealth, generation: 1)
+        } else {
+            self.probeState = .unprobed
+        }
+
+        self.workflowState = .idle(banner: initialBanner)
     }
 
     public func bootstrap() async {
@@ -138,15 +263,169 @@ public final class ProxyHubViewModel {
         await runAutoProbe()
     }
 
+    // MARK: - Writable Properties (KeyPath Bindings)
+
+    public var sourceMode: ProxySourceMode {
+        get { config.sourceMode }
+        set {
+            guard config.sourceMode != newValue else { return }
+            switchSourceMode(to: newValue)
+        }
+    }
+
+    public var routingMode: SingBoxRoutingMode {
+        get { singBoxProfile.routingMode }
+        set {
+            guard singBoxProfile.routingMode != newValue else { return }
+            setRoutingMode(newValue)
+        }
+    }
+
+    public var autoStartOnLogin: Bool {
+        get { singBoxProfile.autoStartOnLogin }
+        set {
+            guard singBoxProfile.autoStartOnLogin != newValue else { return }
+            setSingBoxAutoStart(newValue)
+        }
+    }
+
+    public var portMode: ProxyPortMode {
+        get { config.portMode }
+        set {
+            guard config.portMode != newValue else { return }
+            setPortMode(newValue)
+        }
+    }
+
+    // MARK: - Explicit Port Validation
+
+    public static func isValidPortText(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty,
+              let port = Int(trimmed),
+              (1...65535).contains(port)
+        else {
+            return false
+        }
+        return true
+    }
+
+    public var isMixedPortValid: Bool {
+        Self.isValidPortText(mixedPortText)
+    }
+
+    public var isSocksPortValid: Bool {
+        Self.isValidPortText(socksPortText)
+    }
+
+    public var isHttpPortValid: Bool {
+        Self.isValidPortText(httpPortText)
+    }
+
+    public var isHttpsPortValid: Bool {
+        Self.isValidPortText(httpsPortText)
+    }
+
+    // MARK: - Derived State Projections
+
+    public var lastHealthReport: ProxyHealthReport? {
+        probeState.report
+    }
+
     public var isHealthy: Bool {
-        lastHealthReport?.isHealthy == true
+        probeState.report?.isHealthy == true
+    }
+
+    public var isManualProbing: Bool {
+        probeState.isManualProbing
+    }
+
+    public var isAutoProbing: Bool {
+        probeState.isAutoProbing
+    }
+
+    public var isStatusProbeConfirmed: Bool {
+        workflowState.banner == .confirmed(.statusProbe)
+    }
+
+    public var isImportNodesConfirmed: Bool {
+        workflowState.banner == .confirmed(.importNodes)
+    }
+
+    public var isCompileConfigConfirmed: Bool {
+        workflowState.banner == .confirmed(.compileConfig)
+    }
+
+    public var isSystemProxyConfirmed: Bool {
+        if case .confirmed(.systemProxy) = workflowState.banner {
+            return true
+        }
+        return false
+    }
+
+    public var confirmedSystemProxyBadgeText: String? {
+        if case .confirmed(.systemProxy(let port)) = workflowState.banner {
+            return ":\(port)"
+        }
+        return nil
+    }
+
+    public var isAutoScanConfirmed: Bool {
+        if case .confirmed(.autoScan) = workflowState.banner {
+            return true
+        }
+        return false
+    }
+
+    public var confirmedAutoScanBadgeText: String? {
+        if case .confirmed(.autoScan(let port)) = workflowState.banner {
+            return ":\(port)"
+        }
+        return nil
+    }
+
+    public var externalErrorMessage: String? {
+        if case .externalError(let message) = workflowState.banner {
+            return message
+        }
+        return nil
+    }
+
+    public var singBoxErrorMessage: String? {
+        if case .singBoxError(let message) = workflowState.banner {
+            return message
+        }
+        return nil
+    }
+
+    public var activeJob: ProxyJob? {
+        workflowState.activeJob
+    }
+
+    public var sidebarBadgeTone: StatusDotTone? {
+        if config.sourceMode == .managedSingBox && !singBoxStatus.isRunning {
+            return nil
+        }
+        guard let report = probeState.report else { return nil }
+        if report.isHealthy { return .green }
+        if report.httpOnlyDetected { return .amber }
+        return .red
+    }
+
+    public func sidebarBadgeColor(isDark: Bool) -> Color? {
+        switch sidebarBadgeTone {
+        case .green: return HimalayaColor.statusGreen(isDark)
+        case .amber: return HimalayaColor.statusAmber(isDark)
+        case .red: return HimalayaColor.statusRed(isDark)
+        case .neutral, .none: return nil
+        }
     }
 
     public var statusPillTone: StatusDotTone {
         if config.sourceMode == .managedSingBox && !singBoxStatus.isRunning {
             return .neutral
         }
-        if let report = lastHealthReport {
+        if let report = probeState.report {
             if report.isHealthy { return .green }
             if report.httpOnlyDetected { return .amber }
             return .red
@@ -159,7 +438,7 @@ public final class ProxyHubViewModel {
         if config.sourceMode == .managedSingBox && !singBoxStatus.isRunning {
             return "\(port) · \(l10n.statusStopped)"
         }
-        if let report = lastHealthReport {
+        if let report = probeState.report {
             if report.isHealthy, let ms = report.latencyMs {
                 return "\(port) · \(ms) ms"
             }
@@ -171,20 +450,12 @@ public final class ProxyHubViewModel {
         return "\(port) · \(l10n.statusOffline)"
     }
 
-    public func sidebarBadgeColor(isDark: Bool) -> Color? {
-        if config.sourceMode == .managedSingBox && !singBoxStatus.isRunning {
-            return nil
-        }
-        guard let report = lastHealthReport else { return nil }
-        if report.isHealthy { return HimalayaColor.statusGreen(isDark) }
-        if report.httpOnlyDetected { return HimalayaColor.statusAmber(isDark) }
-        return HimalayaColor.statusRed(isDark)
-    }
+    // MARK: - Actions & Transitions
 
     public func switchSourceMode(to mode: ProxySourceMode) {
         guard config.sourceMode != mode else { return }
-        externalErrorMessage = nil
-        singBoxErrorMessage = nil
+        clearFeedbackBannerIfIdle()
+        candidatePickerState = .closed
         if mode == .managedSingBox {
             config.syncManagedSingBox(port: singBoxProfile.listenPort)
             syncTextFieldsFromConfig()
@@ -199,50 +470,126 @@ public final class ProxyHubViewModel {
             flashConfirmation(.statusProbe)
             return
         }
-        isManualProbing = true
+        scheduledProbeTask?.cancel()
+        activeProbeTask?.cancel()
+
+        probeGeneration &+= 1
+        let generation = probeGeneration
         let snapshot = config
-        Task {
+        probeState = .probing(trigger: .manual, generation: generation, lastKnown: probeState.report)
+
+        activeProbeTask = Task { [weak self] in
             let report = await ProxyHealthProbe.probe(config: snapshot)
-            self.lastHealthReport = report
-            self.isManualProbing = false
+            guard let self, self.probeGeneration == generation else { return }
+            self.probeState = .evaluated(report: report, generation: generation)
             if report.isHealthy {
-                self.externalErrorMessage = nil
                 self.flashConfirmation(.statusProbe)
-            } else if report.httpOnlyDetected {
-                self.externalErrorMessage = report.errorSummary
+            } else if report.httpOnlyDetected, let summary = report.errorSummary {
+                self.setFeedbackBannerIfIdle(.externalError(summary))
             }
         }
     }
 
     public func runAutoProbe() async {
         guard enableIO else { return }
-        isAutoProbing = true
+        activeProbeTask?.cancel()
+
+        probeGeneration &+= 1
+        let generation = probeGeneration
         let snapshot = config
+        probeState = .probing(trigger: .auto, generation: generation, lastKnown: probeState.report)
+
         let report = await ProxyHealthProbe.probe(config: snapshot)
-        self.lastHealthReport = report
-        self.isAutoProbing = false
+        guard probeGeneration == generation else { return }
+        probeState = .evaluated(report: report, generation: generation)
     }
 
     public func scheduleAutoProbe() {
         guard enableIO else { return }
-        autoProbeTask?.cancel()
-        autoProbeTask = Task {
-            try? await Task.sleep(for: .milliseconds(180))
-            guard !Task.isCancelled else { return }
-            await runAutoProbe()
+        scheduledProbeTask?.cancel()
+        scheduledProbeTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(180))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.runAutoProbe()
         }
     }
 
-    public func flashConfirmation(_ key: ConfirmationKey, badge: String? = nil) {
+    // MARK: - Workflow State Machine Helpers
+
+    @discardableResult
+    func beginWorkflowJob(_ job: ProxyJob) -> Bool {
+        guard workflowState.isIdle else { return false }
         confirmationTask?.cancel()
-        activeConfirmation = key
-        confirmedPortBadge = badge
-        confirmationTask = Task {
-            try? await Task.sleep(for: .milliseconds(1200))
-            guard !Task.isCancelled else { return }
-            if activeConfirmation == key {
-                activeConfirmation = nil
-                confirmedPortBadge = nil
+        workflowState = .executing(job: job, queuedRecompile: false)
+        return true
+    }
+
+    func markQueuedRecompileIfBusy() {
+        if case .executing(let job, _) = workflowState {
+            workflowState = .executing(job: job, queuedRecompile: true)
+        }
+    }
+
+    func finishWorkflowJob(
+        banner: ProxyFeedbackBanner? = nil,
+        drainQueuedRecompile: Bool = true
+    ) {
+        let shouldDrainRecompile: Bool
+        if case .executing(_, let queued) = workflowState {
+            shouldDrainRecompile = queued
+        } else {
+            shouldDrainRecompile = false
+        }
+
+        workflowState = .idle(banner: banner)
+        if case .confirmed(let badge) = banner {
+            scheduleConfirmationAutoClear(for: badge)
+        } else {
+            confirmationTask?.cancel()
+        }
+
+        if drainQueuedRecompile && shouldDrainRecompile && singBoxStatus.isInstalled && !singBoxProfile.parsedNodes.isEmpty {
+            compileAndVerifyConfig(autoRestartIfRunning: true)
+        }
+    }
+
+    func setFeedbackBannerIfIdle(_ banner: ProxyFeedbackBanner?) {
+        guard workflowState.isIdle else { return }
+        workflowState = .idle(banner: banner)
+        if case .confirmed(let badge) = banner {
+            scheduleConfirmationAutoClear(for: badge)
+        } else {
+            confirmationTask?.cancel()
+        }
+    }
+
+    func clearFeedbackBannerIfIdle() {
+        guard workflowState.isIdle else { return }
+        confirmationTask?.cancel()
+        workflowState = .idle(banner: nil)
+    }
+
+    public func flashConfirmation(_ badge: ConfirmationBadge) {
+        guard workflowState.isIdle else { return }
+        workflowState = .idle(banner: .confirmed(badge))
+        scheduleConfirmationAutoClear(for: badge)
+    }
+
+    private func scheduleConfirmationAutoClear(for badge: ConfirmationBadge) {
+        confirmationTask?.cancel()
+        confirmationTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1200))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            if self.workflowState == .idle(banner: .confirmed(badge)) {
+                self.workflowState = .idle(banner: nil)
             }
         }
     }
@@ -255,15 +602,25 @@ public final class ProxyHubViewModel {
         httpsPortText = String(config.httpsPort)
     }
 
+    // MARK: - Persistence (Zero Swallowed Exceptions)
+
     private func persistConfigAndProxyEnv() {
         guard enableIO else { return }
         let cfg = config
         let cfgURL = paths.configURL
         let envURL = paths.proxyEnvURL
-        persistenceQueue.enqueue {
-            try? AtomicFileStore.writeJSON(cfg, to: cfgURL, permissions: 0o600)
-            let envText = ProxyEnvCodec.encode(config: cfg)
-            try? AtomicFileStore.writeAtomically(Data(envText.utf8), to: envURL, permissions: 0o600)
+        persistenceQueue.enqueue { [weak self] in
+            do {
+                try AtomicFileStore.writeJSON(cfg, to: cfgURL, permissions: 0o600)
+                let envText = ProxyEnvCodec.encode(config: cfg)
+                try AtomicFileStore.writeAtomically(Data(envText.utf8), to: envURL, permissions: 0o600)
+            } catch {
+                Self.logger.error("Failed persisting proxy config/env: \(error.localizedDescription, privacy: .public)")
+                let message = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.setFeedbackBannerIfIdle(.externalError(message))
+                }
+            }
         }
     }
 
@@ -271,8 +628,16 @@ public final class ProxyHubViewModel {
         guard enableIO else { return }
         let prof = singBoxProfile
         let url = paths.singBoxProfileURL
-        persistenceQueue.enqueue {
-            try? AtomicFileStore.writeJSON(prof, to: url, permissions: 0o600)
+        persistenceQueue.enqueue { [weak self] in
+            do {
+                try AtomicFileStore.writeJSON(prof, to: url, permissions: 0o600)
+            } catch {
+                Self.logger.error("Failed persisting singbox_profile.json: \(error.localizedDescription, privacy: .public)")
+                let message = error.localizedDescription
+                Task { @MainActor [weak self] in
+                    self?.setFeedbackBannerIfIdle(.singBoxError(message))
+                }
+            }
         }
     }
 }

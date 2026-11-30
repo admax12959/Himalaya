@@ -1,12 +1,13 @@
 public import SwiftUI
 
 /// Custom 16x16pt geometric floating prism + orbital arc mark for the Antigravity module.
+/// Rendered with pure `nonisolated` `Shape` paths for GPU vector caching and DisplayLink safety.
 public struct AntigravityModuleMark: View, Equatable {
-    public let size: CGFloat
-    public let isSelected: Bool
-
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
+
+    public let size: CGFloat
+    public let isSelected: Bool
 
     public init(size: CGFloat = 16, isSelected: Bool = false) {
         self.size = size
@@ -23,44 +24,68 @@ public struct AntigravityModuleMark: View, Equatable {
             ? HimalayaColor.textPrimary(isDark)
             : HimalayaColor.textSecondary(isDark)
         let accentColor = theme.accent
+        let lineWidth = max(1.15, size * 0.075)
 
-        Canvas { ctx, sz in
-            func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
-                CGPoint(x: x * sz.width, y: y * sz.height)
-            }
-            let lw = max(1.15, sz.width * 0.075)
-
-            // Floating upward prism (chevron/diamond)
-            var prism = Path()
-            prism.move(to: pt(0.50, 0.11))
-            prism.addLine(to: pt(0.82, 0.72))
-            prism.addLine(to: pt(0.50, 0.56))
-            prism.addLine(to: pt(0.18, 0.72))
-            prism.closeSubpath()
-
-            ctx.stroke(
-                prism,
-                with: .color(strokeColor),
-                style: StrokeStyle(lineWidth: lw, lineCap: .round, lineJoin: .round)
-            )
-
-            // Central lift spine
-            var spine = Path()
-            spine.move(to: pt(0.50, 0.14))
-            spine.addLine(to: pt(0.50, 0.55))
-            ctx.stroke(spine, with: .color(isSelected ? accentColor : strokeColor.opacity(0.75)), lineWidth: lw * 0.85)
-
-            // Orbital gravity-defying arc beneath prism
-            var arc = Path()
-            arc.move(to: pt(0.18, 0.83))
-            arc.addQuadCurve(to: pt(0.82, 0.83), control: pt(0.50, 0.96))
-            ctx.stroke(
-                arc,
-                with: .color(strokeColor.opacity(0.8)),
-                style: StrokeStyle(lineWidth: lw * 0.9, lineCap: .round)
-            )
+        ZStack {
+            AntigravityPrismShape()
+                .stroke(
+                    strokeColor,
+                    style: StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round)
+                )
+            AntigravitySpineShape()
+                .stroke(
+                    isSelected ? accentColor : strokeColor.opacity(0.75),
+                    lineWidth: lineWidth * 0.85
+                )
+            AntigravityOrbitalArcShape()
+                .stroke(
+                    strokeColor.opacity(0.8),
+                    style: StrokeStyle(lineWidth: lineWidth * 0.9, lineCap: .round)
+                )
         }
         .frame(width: size, height: size)
         .accessibilityHidden(true)
+    }
+}
+
+private struct AntigravityPrismShape: Shape {
+    nonisolated func path(in rect: CGRect) -> Path {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height)
+        }
+
+        var path = Path()
+        path.move(to: pt(0.50, 0.11))
+        path.addLine(to: pt(0.82, 0.72))
+        path.addLine(to: pt(0.50, 0.56))
+        path.addLine(to: pt(0.18, 0.72))
+        path.closeSubpath()
+        return path
+    }
+}
+
+private struct AntigravitySpineShape: Shape {
+    nonisolated func path(in rect: CGRect) -> Path {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height)
+        }
+
+        var path = Path()
+        path.move(to: pt(0.50, 0.14))
+        path.addLine(to: pt(0.50, 0.55))
+        return path
+    }
+}
+
+private struct AntigravityOrbitalArcShape: Shape {
+    nonisolated func path(in rect: CGRect) -> Path {
+        func pt(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.minX + x * rect.width, y: rect.minY + y * rect.height)
+        }
+
+        var path = Path()
+        path.move(to: pt(0.18, 0.83))
+        path.addQuadCurve(to: pt(0.82, 0.83), control: pt(0.50, 0.96))
+        return path
     }
 }
