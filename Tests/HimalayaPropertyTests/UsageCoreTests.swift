@@ -185,9 +185,12 @@ struct UsageCoreTests {
             "gemini-3.5-flash",
             "gemini-3.1-pro-preview",
             "gemini-3-flash-preview",
+            "claude-haiku-4-5",
             "claude-sonnet-4-5",
             "claude-opus-4-6",
             "claude-sonnet-4-6",
+            "claude-opus-5",
+            "claude-sonnet-5",
             "claude-opus-5-5",
             "claude-sonnet-5-5",
             "openai/gpt-oss-120b-maas",
@@ -226,16 +229,137 @@ struct UsageCoreTests {
         }
 
         let flash2026 = try #require(catalog.resolvePricing(for: "gemini-3.8-flash", at: beforeJan2027))
-        #expect(flash2026.provenance == .priced(.rateSchedule))
+        #expect(flash2026.provenance == .priced(.bundled))
         #expect(flash2026.baseRates.inputPerMillion == dec("0.75"))
         #expect(flash2026.baseRates.outputPerMillion == dec("3.75"))
         #expect(flash2026.baseRates.cacheReadPerMillion == dec("0.075"))
 
+        let flashNoTimestamp = try #require(catalog.resolvePricing(for: "gemini-3.8-flash", at: nil))
+        #expect(flashNoTimestamp.provenance == .priced(.bundled))
+        #expect(flashNoTimestamp.baseRates.inputPerMillion == dec("0.75"))
+        #expect(flashNoTimestamp.baseRates.outputPerMillion == dec("3.75"))
+        #expect(flashNoTimestamp.baseRates.cacheReadPerMillion == dec("0.075"))
+
         let flash2027 = try #require(catalog.resolvePricing(for: "gemini-3.8-flash", at: atJan2027))
-        #expect(flash2027.provenance == .priced(.bundled))
+        #expect(flash2027.provenance == .priced(.rateSchedule))
         #expect(flash2027.baseRates.inputPerMillion == dec("1.50"))
         #expect(flash2027.baseRates.outputPerMillion == dec("7.50"))
         #expect(flash2027.baseRates.cacheReadPerMillion == dec("0.15"))
+    }
+
+    @Test("Regression [Carbon HIGH-2 + LOW-1]: live models.dev gemini-3.8-flash is never hijacked, smokeSample latestPricedTimestamp matches historical rates, and Claude 5/Haiku 4.5 bundled")
+    func testGemini38FlashRemoteNotHijackedAndSmokeSampleRatesMatch() throws {
+        let beforeJan2027 = Date(timeIntervalSince1970: 1_798_761_599) // 2026-12-31T23:59:59Z
+        let atJan2027 = Date(timeIntervalSince1970: 1_798_761_600)     // 2027-01-01T00:00:00Z
+        let dec2026 = Date(timeIntervalSince1970: 1_796_126_400)       // 2026-12-01T12:00:00Z
+        let beforeDec2026 = Date(timeIntervalSince1970: 1_795_608_000) // 2026-11-25T12:00:00Z
+
+        let remoteJSON = Data(
+            """
+            {
+              "anthropic": {
+                "models": {
+                  "claude-opus-4-6": {
+                    "name": "Claude Opus 4.6",
+                    "cost": { "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25 }
+                  }
+                }
+              },
+              "google": {
+                "models": {
+                  "gemini-3.8-flash": {
+                    "name": "Gemini 3.8 Flash",
+                    "cost": { "input": 0.80, "output": 4.00, "cache_read": 0.08 }
+                  },
+                  "gemini-4-argon": {
+                    "name": "Gemini 4 Argon",
+                    "cost": { "input": 4, "output": 20, "cache_read": 0.20 }
+                  }
+                }
+              }
+            }
+            """.utf8
+        )
+
+        let parsedRemote = try PricingCatalog.parseModelsDevJSON(remoteJSON, generatedAt: dec2026)
+        let merged = parsedRemote.mergingFallbackPricing(from: BundledPricingSnapshot.defaultCatalog)
+
+        // 1. Live models.dev pricing for gemini-3.8-flash MUST NOT be hijacked before OR after 2027-01-01!
+        let remoteFlash2026 = try #require(merged.resolvePricing(for: "gemini-3.8-flash", at: beforeJan2027))
+        #expect(remoteFlash2026.provenance == .priced(.modelsDev))
+        #expect(remoteFlash2026.baseRates.inputPerMillion == dec("0.80"))
+        #expect(remoteFlash2026.baseRates.outputPerMillion == dec("4.00"))
+        #expect(remoteFlash2026.baseRates.cacheReadPerMillion == dec("0.08"))
+
+        let remoteFlash2027 = try #require(merged.resolvePricing(for: "gemini-3.8-flash", at: atJan2027))
+        #expect(remoteFlash2027.provenance == .priced(.modelsDev))
+        #expect(remoteFlash2027.baseRates.inputPerMillion == dec("0.80"))
+        #expect(remoteFlash2027.baseRates.outputPerMillion == dec("4.00"))
+
+        let remoteFlashNil = try #require(merged.resolvePricing(for: "gemini-3.8-flash", at: nil))
+        #expect(remoteFlashNil.provenance == .priced(.modelsDev))
+        #expect(remoteFlashNil.baseRates.inputPerMillion == dec("0.80"))
+
+        // 2. Historical window (`effectiveUntil <= generatedAt`) on gemini-4-argon IS preserved on merged remote catalog!
+        let remoteArgonHist = try #require(merged.resolvePricing(for: "gemini-4-argon", at: beforeDec2026))
+        #expect(remoteArgonHist.provenance == .priced(.rateSchedule))
+        #expect(remoteArgonHist.baseRates.inputPerMillion == dec("2"))
+        #expect(remoteArgonHist.baseRates.outputPerMillion == dec("10"))
+        #expect(remoteArgonHist.baseRates.cacheReadPerMillion == dec("0.10"))
+
+        let remoteArgonCurr = try #require(merged.resolvePricing(for: "gemini-4-argon", at: dec2026))
+        #expect(remoteArgonCurr.provenance == .priced(.modelsDev))
+        #expect(remoteArgonCurr.baseRates.inputPerMillion == dec("4"))
+
+        // 3. smokeSample gemini-4-argon & gemini-4-carbon latestPricedTimestamp resolves to historical $2/$10/$0.10!
+        let smoke = UsageAggregateSnapshot.smokeSample
+        for familyID in ["gemini-4-argon", "gemini-4-carbon"] {
+            let summary = try #require(smoke.models.first(where: { $0.canonicalFamilyID == familyID }))
+            #expect(summary.costProvenance == .priced(.rateSchedule))
+            let latestTS = try #require(summary.latestPricedTimestamp)
+            #expect(latestTS < BundledPricingSnapshot.gemini4DoublingEffectiveDate)
+
+            let resolvedAtLatest = try #require(
+                BundledPricingSnapshot.defaultCatalog.resolvePricing(
+                    for: summary.canonicalFamilyID,
+                    displayLabel: summary.displayName,
+                    at: latestTS
+                )
+            )
+            #expect(resolvedAtLatest.provenance == .priced(.rateSchedule))
+            #expect(resolvedAtLatest.baseRates.inputPerMillion == dec("2"))
+            #expect(resolvedAtLatest.baseRates.outputPerMillion == dec("10"))
+            #expect(resolvedAtLatest.baseRates.cacheReadPerMillion == dec("0.10"))
+        }
+
+        // 4. [LOW-1] Bundled snapshot and normalizer include Claude Opus 5, Sonnet 5, and Haiku 4.5.
+        let opus5 = try #require(BundledPricingSnapshot.defaultCatalog.resolvePricing(for: "claude-opus-5-thinking"))
+        #expect(opus5.displayName == "Claude Opus 5")
+        #expect(ModelIDNormalizer.displayName(for: "claude-opus-5") == "Claude Opus 5")
+        #expect(opus5.baseRates.inputPerMillion == dec("5"))
+        #expect(opus5.baseRates.outputPerMillion == dec("25"))
+        #expect(opus5.baseRates.cacheReadPerMillion == dec("0.50"))
+        #expect(opus5.baseRates.cacheWrite5mPerMillion == dec("6.25"))
+        #expect(opus5.baseRates.cacheWrite1hPerMillion == dec("10"))
+
+        let sonnet5 = try #require(BundledPricingSnapshot.defaultCatalog.resolvePricing(for: "claude-sonnet-5"))
+        #expect(sonnet5.displayName == "Claude Sonnet 5")
+        #expect(ModelIDNormalizer.displayName(for: "claude-sonnet-5") == "Claude Sonnet 5")
+        #expect(sonnet5.baseRates.inputPerMillion == dec("2"))
+        #expect(sonnet5.baseRates.outputPerMillion == dec("10"))
+        #expect(sonnet5.baseRates.cacheReadPerMillion == dec("0.20"))
+        #expect(sonnet5.baseRates.cacheWrite5mPerMillion == dec("2.50"))
+        #expect(sonnet5.baseRates.cacheWrite1hPerMillion == dec("4"))
+
+        let haiku45 = try #require(BundledPricingSnapshot.defaultCatalog.resolvePricing(for: "claude-haiku-4.5-20251001"))
+        #expect(haiku45.canonicalFamilyID == "claude-haiku-4-5")
+        #expect(haiku45.displayName == "Claude Haiku 4.5")
+        #expect(ModelIDNormalizer.displayName(for: "claude-haiku-4-5") == "Claude Haiku 4.5")
+        #expect(haiku45.baseRates.inputPerMillion == dec("1"))
+        #expect(haiku45.baseRates.outputPerMillion == dec("5"))
+        #expect(haiku45.baseRates.cacheReadPerMillion == dec("0.10"))
+        #expect(haiku45.baseRates.cacheWrite5mPerMillion == dec("1.25"))
+        #expect(haiku45.baseRates.cacheWrite1hPerMillion == dec("2"))
     }
 
     @Test("models.dev parser selectively decodes 5 providers into exact Decimal, parses tiers, and rejects invalid/free entries")
@@ -853,5 +977,110 @@ struct UsageCoreTests {
             let snapShuffled = UsageAggregator.aggregate(turns: shuffled, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
             #expect(snapShuffled == snapAll, "Permutation invariance violated on trial \(trial)")
         }
+    }
+
+    @Test("Regression [Carbon MEDIUM-3]: extreme Int64.max token counts clamp safely and saturate without SIGTRAP overflow")
+    func testExtremeTokenCountsClampAndSaturateWithoutOverflow() throws {
+        let now = Date(timeIntervalSince1970: 1_796_126_400)
+        let cap = UsageTokenLimits.maxTokensPerField
+
+        // 1. RawUsageTurn.init clamps every field to maxTokensPerField (1_000_000_000_000).
+        let extremeTurn1 = RawUsageTurn(
+            conversationID: "extreme-1",
+            stepIndex: 1,
+            timestamp: now.addingTimeInterval(-60),
+            rawModelID: "gemini-4-neon",
+            inputTokens: Int64.max,
+            outputTokens: Int64.max,
+            thinkingTokens: Int64.max,
+            cacheReadTokens: Int64.max,
+            cacheWriteTokens: Int64.max,
+            cacheWrite1hTokens: Int64.max,
+            ttftMs: Int64.max,
+            streamingMs: Int64.max,
+            hasNativeTiming: true,
+            hasExplicitCacheFields: true
+        )
+        #expect(extremeTurn1.inputTokens == cap)
+        #expect(extremeTurn1.outputTokens == cap)
+        #expect(extremeTurn1.thinkingTokens == cap)
+        #expect(extremeTurn1.cacheReadTokens == cap)
+        #expect(extremeTurn1.cacheWriteTokens == cap)
+        #expect(extremeTurn1.cacheWrite1hTokens == cap)
+        #expect(extremeTurn1.totalPromptTokens == cap * 4)
+        #expect(extremeTurn1.totalTokens == cap * 5)
+
+        // 2. Corrupted JSON-decoded turn with raw Int64.max bypassing RawUsageTurn.init MUST ALSO not trap!
+        let corruptJSON = Data(
+            """
+            {
+              "conversationID": "extreme-json",
+              "stepIndex": 2,
+              "timestamp": 1796126300,
+              "rawModelID": "gemini-4-neon",
+              "inputTokens": 9223372036854775807,
+              "outputTokens": 9223372036854775807,
+              "thinkingTokens": 9223372036854775807,
+              "cacheReadTokens": 9223372036854775807,
+              "cacheWriteTokens": 9223372036854775807,
+              "cacheWrite1hTokens": 9223372036854775807,
+              "ttftMs": 9223372036854775807,
+              "streamingMs": 9223372036854775807,
+              "hasNativeTiming": true,
+              "hasExplicitCacheFields": true,
+              "source": "sqliteProtobuf"
+            }
+            """.utf8
+        )
+        let decodedCorrupt = try JSONDecoder().decode(RawUsageTurn.self, from: corruptJSON)
+        #expect(decodedCorrupt.totalPromptTokens == cap * 4)
+        #expect(decodedCorrupt.totalTokens == cap * 5)
+
+        let snap = UsageAggregator.aggregate(
+            turns: [extremeTurn1, decodedCorrupt],
+            catalog: BundledPricingSnapshot.defaultCatalog,
+            timeRange: .all,
+            now: now,
+            calendar: utcCalendar()
+        )
+        #expect(snap.totalRequests == 2)
+        #expect(snap.totalInputTokens == cap * 2)
+        #expect(snap.totalTokens == cap * 10)
+        #expect(snap.models.count == 1)
+        #expect(snap.models[0].totalTokens == cap * 10)
+        #expect(snap.totalCostUSD > 0)
+
+        // 3. Direct saturatingAdd & exactMedian saturation checks at Int64.max boundary.
+        #expect(UsageTokenLimits.saturatingAdd(Int64.max, 1) == Int64.max)
+        #expect(UsageTokenLimits.saturatingAdd(Int64.max, Int64.max) == Int64.max)
+        #expect(UsageTokenLimits.saturatingAdd(Int64.min, -1) == Int64.min)
+        let medianMax = UsageAggregator.exactMedian(of: [Int64.max, Int64.max])
+        #expect(medianMax != nil && medianMax!.isFinite)
+
+        let hugeSummary = ModelUsageSummary(
+            canonicalFamilyID: "gemini-4-neon",
+            displayName: "Gemini 4 Neon",
+            providerID: "google",
+            requestCount: 2,
+            inputTokens: Int64.max,
+            outputTokens: Int64.max,
+            thinkingTokens: Int64.max,
+            cacheReadTokens: Int64.max,
+            cacheWrite5mTokens: Int64.max,
+            cacheWrite1hTokens: Int64.max,
+            cacheHitRate: 0.5,
+            decodeTokensPerSecond: nil,
+            e2eTokensPerSecond: nil,
+            medianTTFTMs: nil,
+            speedSampleCount: 0,
+            ttftSampleCount: 0,
+            totalCostUSD: 0,
+            pricedRequestCount: 2,
+            unpricedRequestCount: 0,
+            costProvenance: .priced(.bundled)
+        )
+        #expect(hugeSummary.cacheWriteTokens == Int64.max)
+        #expect(hugeSummary.totalPromptTokens == Int64.max)
+        #expect(hugeSummary.totalTokens == Int64.max)
     }
 }

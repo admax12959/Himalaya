@@ -65,7 +65,6 @@ public final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, 
 public enum ProxyAwareHTTPClient {
     public static let defaultMaxResponseBytes: Int64 = 16 * 1024 * 1024
     private static let maxInitialReserveBytes: Int = 4 * 1024 * 1024
-    private static let cancellationCheckStride: Int = 64 * 1024
 
     /// Builds an ephemeral `URLSession` protected by `HTTPSOnlyRedirectDelegate`.
     ///
@@ -108,8 +107,9 @@ public enum ProxyAwareHTTPClient {
         return URLSession(configuration: config, delegate: HTTPSOnlyRedirectDelegate(), delegateQueue: nil)
     }
 
-    /// Streams an HTTPS response using an ephemeral session, aborting immediately with
-    /// `HTTPClientError.responseTooLarge(limit:)` if the response body exceeds `maxBytes`.
+    /// Streams an HTTPS response using an ephemeral session with chunked `URLSessionDataDelegate`
+    /// delivery, aborting immediately with `HTTPClientError.responseTooLarge(limit:)` if the
+    /// response body exceeds `maxBytes`.
     ///
     /// Cleanly handles `304 Not Modified` with empty `data` and extracted `ETag` header.
     public static func fetchBytesLimited(
@@ -129,81 +129,30 @@ public enum ProxyAwareHTTPClient {
         return try await fetchBytesLimited(request: request, using: session, maxBytes: maxBytes)
     }
 
-    /// Streams an HTTPS response on a caller-provided `URLSession`, aborting immediately if
-    /// the response body exceeds `maxBytes`.
+    /// Streams an HTTPS response on a caller-provided `URLSession` using chunked
+    /// `URLSessionDataDelegate` delivery (avoiding per-byte async iterator overhead),
+    /// aborting immediately if `expectedContentLength` or streamed bytes exceed `maxBytes`.
     public static func fetchBytesLimited(
         request: URLRequest,
         using session: URLSession,
         maxBytes: Int64 = defaultMaxResponseBytes
     ) async throws -> HTTPByteResponse {
         try validateHTTPSRequest(request)
+        try Task.checkCancellation()
+
         let effectiveLimit = max(0, maxBytes)
+        let delegate = BoundedChunkedTransferDelegate(
+            maxBytes: effectiveLimit,
+            maxInitialReserveBytes: maxInitialReserveBytes
+        )
 
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await session.bytes(for: request)
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw HTTPClientError.networkFailed(error.localizedDescription)
-        }
-
-        guard let http = response as? HTTPURLResponse else {
-            bytes.task.cancel()
-            throw HTTPClientError.invalidHTTPResponse
-        }
-
-        let rawETag = http.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let etag = (rawETag?.isEmpty == false) ? rawETag : nil
-
-        if http.statusCode == 304 {
-            bytes.task.cancel()
-            return HTTPByteResponse(statusCode: 304, etag: etag, data: Data())
-        }
-
-        if response.expectedContentLength > effectiveLimit {
-            bytes.task.cancel()
-            throw HTTPClientError.responseTooLarge(limit: effectiveLimit)
-        }
-
-        var data = Data()
-        if response.expectedContentLength > 0 {
-            let cappedExpected = min(response.expectedContentLength, effectiveLimit)
-            let initialReserve = min(Int(cappedExpected), maxInitialReserveBytes)
-            if initialReserve > 0 {
-                data.reserveCapacity(initialReserve)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(request: request, on: session, continuation: continuation)
             }
+        } onCancel: {
+            delegate.cancel()
         }
-
-        var receivedBytes: Int64 = 0
-        var sinceLastCancelCheck = 0
-
-        do {
-            for try await byte in bytes {
-                if receivedBytes >= effectiveLimit {
-                    bytes.task.cancel()
-                    throw HTTPClientError.responseTooLarge(limit: effectiveLimit)
-                }
-                data.append(byte)
-                receivedBytes += 1
-                sinceLastCancelCheck += 1
-                if sinceLastCancelCheck >= cancellationCheckStride {
-                    sinceLastCancelCheck = 0
-                    try Task.checkCancellation()
-                }
-            }
-        } catch let error as HTTPClientError {
-            throw error
-        } catch is CancellationError {
-            bytes.task.cancel()
-            throw CancellationError()
-        } catch {
-            bytes.task.cancel()
-            throw HTTPClientError.networkFailed(error.localizedDescription)
-        }
-
-        return HTTPByteResponse(statusCode: http.statusCode, etag: etag, data: data)
     }
 
     private static func validateHTTPSRequest(_ request: URLRequest) throws {
@@ -214,5 +163,213 @@ public enum ProxyAwareHTTPClient {
         else {
             throw HTTPClientError.insecureURL(request.url?.absoluteString ?? "")
         }
+    }
+}
+
+/// Thread-safe per-task `URLSessionDataDelegate` that streams whole `Data` chunks with a strict
+/// `maxBytes` ceiling, immediate `304 Not Modified` short-circuit, HTTPS-only redirect enforcement,
+/// and deterministic single-resume `CheckedContinuation` semantics.
+private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let maxBytes: Int64
+    private let maxInitialReserveBytes: Int
+    private let lock = NSLock()
+
+    private var continuation: CheckedContinuation<HTTPByteResponse, any Error>?
+    private var activeTask: URLSessionDataTask?
+    private var httpResponse: HTTPURLResponse?
+    private var etag: String?
+    private var buffer = Data()
+    private var receivedBytes: Int64 = 0
+    private var isCancelled: Bool = false
+    private var isFinished: Bool = false
+
+    init(maxBytes: Int64, maxInitialReserveBytes: Int) {
+        self.maxBytes = maxBytes
+        self.maxInitialReserveBytes = maxInitialReserveBytes
+        super.init()
+    }
+
+    func start(
+        request: URLRequest,
+        on session: URLSession,
+        continuation: CheckedContinuation<HTTPByteResponse, any Error>
+    ) {
+        lock.lock()
+        if isCancelled || isFinished {
+            isFinished = true
+            lock.unlock()
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        let task = session.dataTask(with: request)
+        task.delegate = self
+        self.continuation = continuation
+        self.activeTask = task
+        lock.unlock()
+
+        task.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let cont = continuation
+        continuation = nil
+        let task = activeTask
+        activeTask = nil
+        buffer = Data()
+        isFinished = true
+        lock.unlock()
+
+        task?.cancel()
+        cont?.resume(throwing: CancellationError())
+    }
+
+    // MARK: - URLSessionTaskDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        if request.url?.scheme?.lowercased() == "https" {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    // MARK: - URLSessionDataDelegate
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        if isFinished || continuation == nil {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            let cont = continuation
+            continuation = nil
+            activeTask = nil
+            buffer = Data()
+            isFinished = true
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(throwing: HTTPClientError.invalidHTTPResponse)
+            return
+        }
+
+        let rawETag = http.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let extractedETag = (rawETag?.isEmpty == false) ? rawETag : nil
+
+        if http.statusCode == 304 {
+            let cont = continuation
+            continuation = nil
+            activeTask = nil
+            buffer = Data()
+            isFinished = true
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(returning: HTTPByteResponse(statusCode: 304, etag: extractedETag, data: Data()))
+            return
+        }
+
+        if response.expectedContentLength > maxBytes {
+            let cont = continuation
+            continuation = nil
+            activeTask = nil
+            buffer = Data()
+            isFinished = true
+            lock.unlock()
+            completionHandler(.cancel)
+            cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
+            return
+        }
+
+        self.httpResponse = http
+        self.etag = extractedETag
+        if response.expectedContentLength > 0 {
+            let cappedExpected = min(response.expectedContentLength, maxBytes)
+            let initialReserve = min(Int(cappedExpected), maxInitialReserveBytes)
+            if initialReserve > 0 {
+                buffer.reserveCapacity(initialReserve)
+            }
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        if isFinished || continuation == nil {
+            lock.unlock()
+            return
+        }
+
+        let chunkLen = Int64(data.count)
+        let (nextTotal, overflow) = receivedBytes.addingReportingOverflow(chunkLen)
+        if overflow || nextTotal > maxBytes {
+            let cont = continuation
+            continuation = nil
+            let task = activeTask
+            activeTask = nil
+            buffer = Data()
+            isFinished = true
+            lock.unlock()
+            task?.cancel()
+            cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
+            return
+        }
+
+        buffer.append(data)
+        receivedBytes = nextTotal
+        lock.unlock()
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        lock.lock()
+        guard !isFinished, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        continuation = nil
+        activeTask = nil
+        isFinished = true
+
+        if let error {
+            let wasCancelled = isCancelled
+            buffer = Data()
+            lock.unlock()
+            if wasCancelled {
+                cont.resume(throwing: CancellationError())
+            } else {
+                cont.resume(throwing: HTTPClientError.networkFailed(error.localizedDescription))
+            }
+            return
+        }
+
+        guard let http = httpResponse else {
+            buffer = Data()
+            lock.unlock()
+            cont.resume(throwing: HTTPClientError.invalidHTTPResponse)
+            return
+        }
+
+        let finalData = buffer
+        let finalETag = etag
+        buffer = Data()
+        lock.unlock()
+
+        cont.resume(returning: HTTPByteResponse(statusCode: http.statusCode, etag: finalETag, data: finalData))
     }
 }

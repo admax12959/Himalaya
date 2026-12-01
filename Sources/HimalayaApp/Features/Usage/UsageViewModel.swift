@@ -6,8 +6,90 @@ import os
 
 // MARK: - Explicit ViewModel Lifecycle & Feedback State Enums (Zero Loose Booleans)
 
+/// Coalesced user/lifecycle intent queued while single-flight disk hydration is in progress.
+public enum PendingActivationIntent: Sendable, Equatable, Hashable {
+    case automatic
+    case manualRescan
+    case manualRefreshPrices
+    case manualRescanAndAutoPricing
+    case autoScanAndManualRefreshPrices
+    case manualRescanAndManualRefreshPrices
+
+    private enum ScanAxis: Equatable {
+        case none
+        case automatic
+        case manual
+
+        func merged(with other: ScanAxis) -> ScanAxis {
+            switch (self, other) {
+            case (.manual, _), (_, .manual): return .manual
+            case (.automatic, _), (_, .automatic): return .automatic
+            case (.none, .none): return .none
+            }
+        }
+    }
+
+    private enum PricingAxis: Equatable {
+        case none
+        case automatic
+        case manualForce
+
+        func merged(with other: PricingAxis) -> PricingAxis {
+            switch (self, other) {
+            case (.manualForce, _), (_, .manualForce): return .manualForce
+            case (.automatic, _), (_, .automatic): return .automatic
+            case (.none, .none): return .none
+            }
+        }
+    }
+
+    private var scanAxis: ScanAxis {
+        switch self {
+        case .automatic, .autoScanAndManualRefreshPrices:
+            return .automatic
+        case .manualRescan, .manualRescanAndAutoPricing, .manualRescanAndManualRefreshPrices:
+            return .manual
+        case .manualRefreshPrices:
+            return .none
+        }
+    }
+
+    private var pricingAxis: PricingAxis {
+        switch self {
+        case .automatic, .manualRescanAndAutoPricing:
+            return .automatic
+        case .manualRefreshPrices, .autoScanAndManualRefreshPrices, .manualRescanAndManualRefreshPrices:
+            return .manualForce
+        case .manualRescan:
+            return .none
+        }
+    }
+
+    public func coalesced(with incoming: PendingActivationIntent) -> PendingActivationIntent {
+        let mergedScan = scanAxis.merged(with: incoming.scanAxis)
+        let mergedPricing = pricingAxis.merged(with: incoming.pricingAxis)
+        switch (mergedScan, mergedPricing) {
+        case (.automatic, .automatic):
+            return .automatic
+        case (.manual, .none):
+            return .manualRescan
+        case (.none, .manualForce):
+            return .manualRefreshPrices
+        case (.manual, .automatic):
+            return .manualRescanAndAutoPricing
+        case (.automatic, .manualForce):
+            return .autoScanAndManualRefreshPrices
+        case (.manual, .manualForce):
+            return .manualRescanAndManualRefreshPrices
+        case (.automatic, .none), (.none, .automatic), (.none, .none):
+            return .automatic
+        }
+    }
+}
+
 public enum UsageActivationState: Sendable, Equatable {
     case dormant
+    case hydrating(pendingIntent: PendingActivationIntent)
     case active
 }
 
@@ -270,27 +352,13 @@ public final class UsageViewModel {
     public func activateIfNeeded() {
         guard enableIO else { return }
 
-        let now = Date()
-        reconcileBackoffAndTTL(now: now)
-
         switch activationState {
         case .dormant:
-            activationState = .active
-            hydrationTask?.cancel()
-            hydrationTask = Task { [weak self] in
-                guard let self else { return }
-                let cached = await self.pricingService.loadCachedState(now: Date())
-                guard !Task.isCancelled else { return }
-                self.applyHydratedPricing(
-                    catalog: cached.catalog,
-                    source: cached.source,
-                    isStale: cached.isStale,
-                    refreshedAt: cached.lastRefreshedAt
-                )
-                self.requestScan(origin: .automatic)
-                self.requestAutoPricingRefresh()
-            }
+            beginHydration(initialIntent: .automatic)
+        case .hydrating(let pendingIntent):
+            activationState = .hydrating(pendingIntent: pendingIntent.coalesced(with: .automatic))
         case .active:
+            reconcileBackoffAndTTL(now: effectiveReferenceDate)
             requestScan(origin: .automatic)
             requestAutoPricingRefresh()
         }
@@ -302,29 +370,31 @@ public final class UsageViewModel {
             flashConfirmation(.rescan)
             return
         }
-        if activationState == .dormant {
-            activationState = .active
+        clearConfirmationIfShowing(.rescan)
+        switch activationState {
+        case .dormant:
+            beginHydration(initialIntent: .manualRescan)
+        case .hydrating(let pendingIntent):
+            activationState = .hydrating(pendingIntent: pendingIntent.coalesced(with: .manualRescan))
+        case .active:
+            requestScan(origin: .manual)
         }
-        requestScan(origin: .manual)
     }
 
-    /// Manual user-triggered remote pricing refresh (bypasses 15m backoff via `.forceRefreshRequested`).
+    /// Manual user-triggered remote pricing refresh (bypasses backoff via `.forceRefreshRequested`).
     public func manualRefreshPrices() {
         guard enableIO else {
             flashConfirmation(.refreshPrices)
             return
         }
-        if activationState == .dormant {
-            activationState = .active
-        }
-        backoffTask?.cancel()
-        backoffTask = nil
-        backoffUntil = nil
-        pricingTriggerOrigin = .manual
-
-        let effect = pricingMachine.transition(event: .forceRefreshRequested)
-        if case .fetchRemote(let force) = effect {
-            launchPricingRefreshTask(force: force)
+        clearConfirmationIfShowing(.refreshPrices)
+        switch activationState {
+        case .dormant:
+            beginHydration(initialIntent: .manualRefreshPrices)
+        case .hydrating(let pendingIntent):
+            activationState = .hydrating(pendingIntent: pendingIntent.coalesced(with: .manualRefreshPrices))
+        case .active:
+            executeManualRefreshPrices()
         }
     }
 
@@ -334,12 +404,13 @@ public final class UsageViewModel {
         sortKey = key
     }
 
-    /// Resolves effective unit pricing rates for hover/click progressive disclosure on a model row.
+    /// Resolves effective unit pricing rates for hover/click progressive disclosure on a model row,
+    /// anchored to the model's `latestPricedTimestamp` so historical rows display their exact billed rates.
     public func resolvedPricing(for summary: ModelUsageSummary) -> ResolvedModelPricing? {
         catalog.resolvePricing(
             for: summary.canonicalFamilyID,
             displayLabel: summary.displayName,
-            at: effectiveReferenceDate
+            at: summary.latestPricedTimestamp ?? effectiveReferenceDate
         )
     }
 
@@ -510,13 +581,87 @@ public final class UsageViewModel {
 
     // MARK: - Private Orchestration
 
+    private func beginHydration(initialIntent: PendingActivationIntent) {
+        activationState = .hydrating(pendingIntent: initialIntent)
+        hydrationTask?.cancel()
+        let referenceDate = effectiveReferenceDate
+        hydrationTask = Task { [weak self] in
+            guard let self else { return }
+            let cached = await self.pricingService.loadCachedState(now: referenceDate)
+            guard !Task.isCancelled else { return }
+            self.completeHydration(
+                catalog: cached.catalog,
+                source: cached.source,
+                isStale: cached.isStale,
+                refreshedAt: cached.lastRefreshedAt
+            )
+        }
+    }
+
+    private func completeHydration(
+        catalog hydratedCatalog: PricingCatalog,
+        source: RemotePricingSource?,
+        isStale: Bool,
+        refreshedAt: Date?
+    ) {
+        let pendingIntent: PendingActivationIntent
+        switch activationState {
+        case .hydrating(let intent):
+            pendingIntent = intent
+        case .dormant:
+            pendingIntent = .automatic
+        case .active:
+            return
+        }
+
+        hydrationTask = nil
+        activationState = .active
+        applyHydratedPricing(
+            catalog: hydratedCatalog,
+            source: source,
+            isStale: isStale,
+            refreshedAt: refreshedAt
+        )
+
+        switch pendingIntent {
+        case .automatic:
+            requestScan(origin: .automatic)
+            requestAutoPricingRefresh()
+        case .manualRescan:
+            requestScan(origin: .manual)
+        case .manualRefreshPrices:
+            executeManualRefreshPrices()
+        case .manualRescanAndAutoPricing:
+            requestScan(origin: .manual)
+            requestAutoPricingRefresh()
+        case .autoScanAndManualRefreshPrices:
+            requestScan(origin: .automatic)
+            executeManualRefreshPrices()
+        case .manualRescanAndManualRefreshPrices:
+            requestScan(origin: .manual)
+            executeManualRefreshPrices()
+        }
+    }
+
+    private func executeManualRefreshPrices() {
+        backoffTask?.cancel()
+        backoffTask = nil
+        backoffUntil = nil
+        pricingTriggerOrigin = .manual
+
+        let effect = pricingMachine.transition(event: .forceRefreshRequested)
+        if case .fetchRemote(let force) = effect {
+            launchPricingRefreshTask(force: force)
+        }
+    }
+
     private func applyHydratedPricing(
         catalog hydratedCatalog: PricingCatalog,
         source: RemotePricingSource?,
         isStale: Bool,
         refreshedAt: Date?
     ) {
-        // Never overwrite a newer live refresh if manualRefreshPrices() already succeeded while hydrating.
+        // Never overwrite a newer live refresh if one already succeeded.
         guard !pricingMachine.baseline.isRemoteCached else { return }
         self.catalog = hydratedCatalog
         self.lastPricingRefreshedAt = refreshedAt
@@ -536,7 +681,7 @@ public final class UsageViewModel {
             _ = pricingMachine.transition(event: .backoffElapsed)
         }
         if let lastRefreshed = lastPricingRefreshedAt,
-           now.timeIntervalSince(lastRefreshed) >= ModelPricingService.defaultTTL {
+           now.timeIntervalSince(lastRefreshed) >= pricingService.ttl {
             _ = pricingMachine.transition(event: .cacheExpired)
         }
     }
@@ -555,7 +700,7 @@ public final class UsageViewModel {
     }
 
     private func requestAutoPricingRefresh() {
-        reconcileBackoffAndTTL(now: Date())
+        reconcileBackoffAndTTL(now: effectiveReferenceDate)
         if pricingTriggerOrigin == .none {
             pricingTriggerOrigin = .automatic
         }
@@ -569,10 +714,11 @@ public final class UsageViewModel {
 
     private func launchScanTask() {
         startScanSpinnerDelay()
+        let referenceDate = effectiveReferenceDate
         scanTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await self.collector.collect(now: Date())
+                let result = try await self.collector.collect(now: referenceDate)
                 guard !Task.isCancelled else { return }
                 self.handleScanSucceeded(result)
             } catch {
@@ -629,10 +775,11 @@ public final class UsageViewModel {
 
         logApp(.debug, "Starting pricing refresh (force=\(force), policy=\(Self.policyDescription(policy)))")
 
+        let referenceDate = effectiveReferenceDate
         pricingTask = Task { [weak self] in
             guard let self else { return }
             do {
-                let outcome = try await self.pricingService.refreshRemote(policy: policy, now: Date())
+                let outcome = try await self.pricingService.refreshRemote(policy: policy, now: referenceDate)
                 guard !Task.isCancelled else { return }
                 self.handlePricingRefreshSucceeded(outcome)
             } catch {
@@ -690,21 +837,22 @@ public final class UsageViewModel {
         }
 
         pricingTriggerOrigin = .none
-        scheduleBackoffTimer(from: Date())
+        scheduleBackoffTimer(from: effectiveReferenceDate)
     }
 
     private func scheduleBackoffTimer(from now: Date) {
         backoffTask?.cancel()
-        let interval = ModelPricingService.defaultBackoffInterval
+        let interval = pricingService.backoffInterval
         let deadline = now.addingTimeInterval(interval)
         backoffUntil = deadline
 
         backoffTask = Task { [weak self] in
-            let sleepSeconds = max(1, Int(interval.rounded()))
-            do {
-                try await Task.sleep(for: .seconds(sleepSeconds))
-            } catch {
-                return
+            if interval > 0 {
+                do {
+                    try await Task.sleep(for: .seconds(interval))
+                } catch {
+                    return
+                }
             }
             guard !Task.isCancelled, let self else { return }
             self.backoffUntil = nil
@@ -712,17 +860,18 @@ public final class UsageViewModel {
         }
     }
 
-    private func reaggregateInMemory(now: Date = Date()) {
+    private func reaggregateInMemory(now: Date? = nil) {
         if rawTurns.isEmpty, let overrideSnapshot {
             snapshot = overrideSnapshot
             sortedModels = overrideSnapshot.sortedModels(by: sortKey)
             return
         }
+        let referenceDate = now ?? effectiveReferenceDate
         let updated = UsageAggregator.aggregate(
             turns: rawTurns,
             catalog: catalog,
             timeRange: selectedTimeRange,
-            now: now
+            now: referenceDate
         )
         snapshot = updated
         sortedModels = updated.sortedModels(by: sortKey)
@@ -784,6 +933,13 @@ public final class UsageViewModel {
         pricingSpinnerTask?.cancel()
         pricingSpinnerTask = nil
         pricingSpinnerPhase = .hidden
+    }
+
+    private func clearConfirmationIfShowing(_ kind: UsageConfirmationKind) {
+        guard confirmationState.isConfirmed(kind) else { return }
+        confirmationTask?.cancel()
+        confirmationTask = nil
+        confirmationState = .none
     }
 
     private func flashConfirmation(_ kind: UsageConfirmationKind) {

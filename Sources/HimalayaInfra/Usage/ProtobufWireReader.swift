@@ -1,4 +1,5 @@
 public import Foundation
+internal import HimalayaCore
 
 /// Typed fail-closed error surface for `ProtobufWireReader`.
 public enum ProtobufWireError: Error, Sendable, Equatable {
@@ -469,8 +470,7 @@ public enum ProtobufWireReader: Sendable {
     }
 
     private static func clampNonNegativeTokenCount(_ raw: UInt64) -> Int64 {
-        let signed = Int64(bitPattern: raw)
-        return signed >= 0 ? signed : 0
+        UsageTokenLimits.clampUnsignedVarint(raw)
     }
 
     private static func decodeNonEmptyUTF8(_ data: Data) -> String? {

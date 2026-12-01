@@ -1203,9 +1203,10 @@ struct UsageInfraTests {
         // Pass 2 fallback call (index 2) MUST have nil If-None-Match (never models.dev's ETag).
         #expect(seen[2].url == ModelPricingService.defaultFallbackURL.absoluteString)
         #expect(seen[2].etag == nil)
-        // Pass 3 primary call (index 3) sent models.dev's ETag; Pass 3 fallback call (index 4) sent LiteLLM's ETag!
+        // Pass 3 primary call (index 3) MUST omit models.dev's stale ETag because active catalog is from LiteLLM!
+        // Pass 3 fallback call (index 4) sends LiteLLM's own ETag and accepts 304 cleanly.
         #expect(seen[3].url == ModelPricingService.defaultPrimaryURL.absoluteString)
-        #expect(seen[3].etag == "\"models-dev-etag\"")
+        #expect(seen[3].etag == nil)
         #expect(seen[4].url == ModelPricingService.defaultFallbackURL.absoluteString)
         #expect(seen[4].etag == "\"litellm-etag-1\"")
     }
@@ -1304,5 +1305,255 @@ struct UsageInfraTests {
             #expect(error.failureKind == .responseTooLarge)
         }
         #expect(recorder.snapshot().count == 2) // Primary + Fallback attempted
+    }
+
+    // MARK: - 12. Regression [Carbon HIGH-1]: Recovering from LiteLLM to models.dev Omits Stale ETag & Restores Rates
+
+    @Test("Regression [Carbon HIGH-1]: recovering from LiteLLM back to models.dev omits stale ETag, rejects cross-source 304, and restores models.dev rates")
+    func pricingServiceRecoveryFromLiteLLMOmitsStaleETagAndRestoresPrimaryRates() async throws {
+        let dir = try Self.makeTempDir("pricing-recovery-etag")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let t0 = Date(timeIntervalSince1970: 1_796_126_400)
+        let t1 = t0.addingTimeInterval(3_600)
+        let t2 = t1.addingTimeInterval(3_600)
+        let t3 = t2.addingTimeInterval(3_600)
+        let t4 = t3.addingTimeInterval(3_600)
+
+        enum PrimaryBehavior: Sendable {
+            case ok200
+            case fail503
+            case spurious304
+            case ok304
+        }
+
+        final class RecoveryRouter: @unchecked Sendable {
+            private let lock = NSLock()
+            var primaryBehavior: PrimaryBehavior = .ok200
+            var requests: [(url: String, ifNoneMatch: String?)] = []
+
+            func setPrimary(_ behavior: PrimaryBehavior) {
+                lock.lock()
+                primaryBehavior = behavior
+                lock.unlock()
+            }
+
+            func recordAndBehavior(url: String, etag: String?) -> PrimaryBehavior {
+                lock.lock()
+                defer { lock.unlock() }
+                requests.append((url, etag))
+                return primaryBehavior
+            }
+
+            func recorded() -> [(url: String, ifNoneMatch: String?)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return requests
+            }
+        }
+
+        let router = RecoveryRouter()
+        let service = ModelPricingService(
+            cacheDirectory: dir,
+            transport: { request, _, _ in
+                let urlStr = request.url?.absoluteString ?? ""
+                let etag = request.value(forHTTPHeaderField: "If-None-Match")
+                let mode = router.recordAndBehavior(url: urlStr, etag: etag)
+
+                if request.url == ModelPricingService.defaultPrimaryURL {
+                    switch mode {
+                    case .ok200:
+                        return HTTPByteResponse(statusCode: 200, etag: "\"md-etag-1\"", data: Self.sampleModelsDevJSON)
+                    case .fail503:
+                        return HTTPByteResponse(statusCode: 503, etag: nil, data: Data())
+                    case .spurious304, .ok304:
+                        return HTTPByteResponse(statusCode: 304, etag: "\"md-etag-1\"", data: Data())
+                    }
+                }
+                if request.url == ModelPricingService.defaultFallbackURL {
+                    return HTTPByteResponse(statusCode: 200, etag: "\"ll-etag-1\"", data: Self.sampleLiteLLMJSON)
+                }
+                throw HTTPClientError.networkFailed("Unexpected URL \(urlStr)")
+            }
+        )
+
+        let rate325 = Decimal(string: "3.25", locale: Locale(identifier: "en_US_POSIX"))!
+        let rate350 = Decimal(string: "3.5", locale: Locale(identifier: "en_US_POSIX"))!
+
+        // Step 1: models.dev 200 OK ($3.25)
+        let r1 = try await service.refreshRemote(policy: .direct, now: t0)
+        #expect(r1.source == .modelsDev)
+        #expect(r1.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == rate325)
+
+        // Step 2: models.dev fails (503) -> LiteLLM 200 OK ($3.50)
+        router.setPrimary(.fail503)
+        let r2 = try await service.refreshRemote(policy: .direct, now: t1)
+        #expect(r2.source == .liteLLM)
+        #expect(r2.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == rate350)
+
+        // Step 3: Spurious 304 from models.dev while active catalog is LiteLLM MUST be rejected (falls back to LiteLLM)
+        router.setPrimary(.spurious304)
+        let r3 = try await service.refreshRemote(policy: .direct, now: t2)
+        #expect(r3.source == .liteLLM)
+
+        // Step 4: models.dev recovers with 200 OK -> MUST NOT send stale ETag and MUST restore $3.25!
+        router.setPrimary(.ok200)
+        let r4 = try await service.refreshRemote(policy: .direct, now: t3)
+        #expect(r4.source == .modelsDev)
+        #expect(!r4.wasNotModified)
+        #expect(r4.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == rate325)
+
+        // Step 5: Now that lastSource == .modelsDev, subsequent refresh sends ETag and accepts 304 cleanly!
+        router.setPrimary(.ok304)
+        let r5 = try await service.refreshRemote(policy: .direct, now: t4)
+        #expect(r5.source == .modelsDev)
+        #expect(r5.wasNotModified)
+        #expect(r5.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == rate325)
+
+        let reqs = router.recorded()
+        // reqs[0] = Step 1 primary (nil), reqs[1] = Step 2 primary ("md-etag-1"), reqs[2] = Step 2 fallback (nil),
+        // reqs[3] = Step 3 primary (nil!), reqs[4] = Step 3 fallback ("ll-etag-1"),
+        // reqs[5] = Step 4 primary (nil!), reqs[6] = Step 5 primary ("md-etag-1").
+        #expect(reqs.count == 7)
+        #expect(reqs[3].url == ModelPricingService.defaultPrimaryURL.absoluteString)
+        #expect(reqs[3].ifNoneMatch == nil)
+        #expect(reqs[5].url == ModelPricingService.defaultPrimaryURL.absoluteString)
+        #expect(reqs[5].ifNoneMatch == nil)
+        #expect(reqs[6].url == ModelPricingService.defaultPrimaryURL.absoluteString)
+        #expect(reqs[6].ifNoneMatch == "\"md-etag-1\"")
+    }
+
+    // MARK: - 13. Regression [Argon MEDIUM-1 + Carbon MEDIUM-2]: Subdirectory Permission Denied & Cache Persistence Resilience
+
+    @Test("Regression [Argon MEDIUM-1]: subdirectory EACCES throws permissionDenied even when lstat(root) succeeds and preserves cached history")
+    func subdirectoryPermissionDeniedThrowsAndSkipsCachePruning() async throws {
+        let dir = try Self.makeTempDir("perm-denied")
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let convDir = root.appendingPathComponent("conversations", isDirectory: true)
+        let brainDir = root.appendingPathComponent("brain", isDirectory: true)
+        let logsDir = brainDir.appendingPathComponent("conv-brain/.system_generated/logs", isDirectory: true)
+        let cacheURL = dir.appendingPathComponent("usage-cache.json", isDirectory: false)
+
+        defer {
+            _ = chmod(convDir.path, 0o755)
+            _ = chmod(brainDir.path, 0o755)
+            _ = chmod(root.path, 0o755)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+
+        let dbURL = convDir.appendingPathComponent("conv-db.db", isDirectory: false)
+        do {
+            let db = try Self.openWritableDB(at: dbURL)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            try Self.insertStep(
+                db,
+                idx: 1,
+                stepType: 15,
+                status: 3,
+                metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0, omitZeroTag3: true)
+            )
+            try Self.insertGenMetadata(
+                db,
+                idx: 0,
+                data: Self.makeGenMetadataBlob(canonicalModel: "gemini-4-neon", inputTokens: 1_000, outputTokens: 200)
+            )
+        }
+
+        let transcriptURL = logsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false)
+        let line = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:20:00Z","model":"claude-sonnet-4-6","input_tokens":2000,"output_tokens":300}"# + "\n"
+        try Data(line.utf8).write(to: transcriptURL)
+
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let initial = try await collector.collect()
+        #expect(initial.turns.count == 2)
+
+        // Partial EACCES: lock ONLY brain/ (0000) while conversations/ stays readable.
+        // Collector must succeed on conversations/ AND skip cache pruning so brain/ cache survives!
+        #expect(chmod(brainDir.path, 0o000) == 0)
+        let partial = try await collector.collect()
+        #expect(partial.turns.count == 1)
+
+        // Restore brain/ and verify its cached entry was NOT pruned (cacheHit == 2, zero rescans)!
+        #expect(chmod(brainDir.path, 0o755) == 0)
+        let afterRestore = try await collector.collect()
+        #expect(afterRestore.turns.count == 2)
+        #expect(afterRestore.scannedDatabases == 0)
+        #expect(afterRestore.scannedTranscripts == 0)
+        #expect(afterRestore.cacheHits == 2)
+
+        // Total subdirectory EACCES: lock BOTH conversations/ and brain/ (while lstat(root) still succeeds!).
+        // Collector MUST throw .permissionDenied even though root itself is lstat-able!
+        #expect(chmod(convDir.path, 0o000) == 0)
+        #expect(chmod(brainDir.path, 0o000) == 0)
+        do {
+            _ = try await collector.collect()
+            Issue.record("Expected AntigravityUsageCollectorError.permissionDenied when all subdirectories are unreadable")
+        } catch let error as AntigravityUsageCollectorError {
+            guard case .permissionDenied = error else {
+                Issue.record("Expected .permissionDenied, got \(error)")
+                return
+            }
+            #expect(error.scanErrorKind == .permissionDenied)
+        }
+
+        // Restore permissions and confirm cached history is STILL intact!
+        #expect(chmod(convDir.path, 0o755) == 0)
+        #expect(chmod(brainDir.path, 0o755) == 0)
+        let freshCollector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let afterFullRestore = try await freshCollector.collect()
+        #expect(afterFullRestore.turns.count == 2)
+        #expect(afterFullRestore.cacheHits == 2)
+    }
+
+    @Test("Regression [Carbon MEDIUM-2]: persistCache I/O failure preserves in-memory collection while symlink tampering still throws")
+    func persistCacheIOFailurePreservesResultWhileSymlinkStillThrows() async throws {
+        let dir = try Self.makeTempDir("cache-io-resilience")
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let logsDir = root.appendingPathComponent("brain/conv-resilient/.system_generated/logs", isDirectory: true)
+        let readOnlyCacheDir = dir.appendingPathComponent("readonly-cache", isDirectory: true)
+        let readOnlyCacheURL = readOnlyCacheDir.appendingPathComponent("usage-cache.json", isDirectory: false)
+
+        defer {
+            _ = chmod(readOnlyCacheDir.path, 0o755)
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: readOnlyCacheDir, withIntermediateDirectories: true)
+
+        let transcriptURL = logsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false)
+        let line = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:20:00Z","model":"gemini-4-neon","input_tokens":5000,"output_tokens":400}"# + "\n"
+        try Data(line.utf8).write(to: transcriptURL)
+
+        // 1. Ordinary write failure (read-only cache directory): collect() MUST NOT discard in-memory result!
+        #expect(chmod(readOnlyCacheDir.path, 0o555) == 0)
+        let resilientCollector = AntigravityUsageCollector(roots: [root], cacheFileURL: readOnlyCacheURL)
+        let collected = try await resilientCollector.collect()
+        #expect(collected.turns.count == 1)
+        #expect(collected.turns[0].inputTokens == 5_000)
+        #expect(!FileManager.default.fileExists(atPath: readOnlyCacheURL.path))
+
+        // 2. Symlink tampering on usage-cache.json MUST STILL throw storageCorrupted!
+        let symlinkCacheDir = dir.appendingPathComponent("symlink-cache", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkCacheDir, withIntermediateDirectories: true)
+        let decoyTarget = dir.appendingPathComponent("decoy.json", isDirectory: false)
+        try Data("{}".utf8).write(to: decoyTarget)
+        let symlinkCacheURL = symlinkCacheDir.appendingPathComponent("usage-cache.json", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkCacheURL, withDestinationURL: decoyTarget)
+
+        let tamperedCollector = AntigravityUsageCollector(roots: [root], cacheFileURL: symlinkCacheURL)
+        do {
+            _ = try await tamperedCollector.collect()
+            Issue.record("Expected symlink tampering on usage-cache.json to throw storageCorrupted")
+        } catch let error as AntigravityUsageCollectorError {
+            guard case .storageCorrupted = error else {
+                Issue.record("Expected .storageCorrupted for symlinked cache file, got \(error)")
+                return
+            }
+        }
     }
 }

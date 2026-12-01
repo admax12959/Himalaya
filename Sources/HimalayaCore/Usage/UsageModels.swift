@@ -1,5 +1,36 @@
 public import Foundation
 
+/// Bounds and overflow-safe saturating arithmetic helpers for raw and aggregated token counters.
+///
+/// Prevents corrupt/malformed telemetry values (e.g. `Int64.max` varints or JSONL integers) from
+/// triggering `Int64` arithmetic overflow traps (`SIGTRAP`) during per-turn totals or aggregation.
+public enum UsageTokenLimits {
+    /// Safe physical ceiling per individual turn token field (`1_000_000_000_000` = 1T tokens).
+    public static let maxTokensPerField: Int64 = 1_000_000_000_000
+
+    /// Clamps a signed token field into `0...maxTokensPerField`.
+    public static func clampField(_ value: Int64) -> Int64 {
+        min(max(0, value), maxTokensPerField)
+    }
+
+    /// Clamps a raw unsigned protobuf varint token field into `0...maxTokensPerField`,
+    /// mapping negative two's-complement bit patterns to `0`.
+    public static func clampUnsignedVarint(_ raw: UInt64) -> Int64 {
+        let signed = Int64(bitPattern: raw)
+        guard signed >= 0 else { return 0 }
+        return min(signed, maxTokensPerField)
+    }
+
+    /// Saturating `Int64` addition clamped to `[Int64.min, Int64.max]`.
+    public static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
+        let (sum, overflow) = lhs.addingReportingOverflow(rhs)
+        if overflow {
+            return (lhs >= 0 && rhs >= 0) ? Int64.max : Int64.min
+        }
+        return sum
+    }
+}
+
 /// Unique cross-source deduplication key for a single Antigravity planner response turn.
 /// Path A (SQLite WAL) and Path B (JSONL transcript) converge strictly on `(conversationID, stepIndex)`.
 public struct TurnKey: Sendable, Equatable, Hashable, Codable, Comparable {
@@ -78,12 +109,12 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
         self.timestamp = timestamp
         self.rawModelID = rawModelID
         self.displayLabel = displayLabel
-        self.inputTokens = max(0, inputTokens)
-        self.outputTokens = max(0, outputTokens)
-        self.thinkingTokens = thinkingTokens.map { max(0, $0) }
-        self.cacheReadTokens = max(0, cacheReadTokens)
-        self.cacheWriteTokens = max(0, cacheWriteTokens)
-        self.cacheWrite1hTokens = max(0, cacheWrite1hTokens)
+        self.inputTokens = UsageTokenLimits.clampField(inputTokens)
+        self.outputTokens = UsageTokenLimits.clampField(outputTokens)
+        self.thinkingTokens = thinkingTokens.map { UsageTokenLimits.clampField($0) }
+        self.cacheReadTokens = UsageTokenLimits.clampField(cacheReadTokens)
+        self.cacheWriteTokens = UsageTokenLimits.clampField(cacheWriteTokens)
+        self.cacheWrite1hTokens = UsageTokenLimits.clampField(cacheWrite1hTokens)
         self.ttftMs = ttftMs
         self.streamingMs = streamingMs
         self.hasNativeTiming = hasNativeTiming
@@ -97,14 +128,13 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
     }
 
     public var totalPromptTokens: Int64 {
-        max(0, inputTokens)
-            + max(0, cacheReadTokens)
-            + max(0, cacheWriteTokens)
-            + max(0, cacheWrite1hTokens)
+        let a = UsageTokenLimits.saturatingAdd(UsageTokenLimits.clampField(inputTokens), UsageTokenLimits.clampField(cacheReadTokens))
+        let b = UsageTokenLimits.saturatingAdd(UsageTokenLimits.clampField(cacheWriteTokens), UsageTokenLimits.clampField(cacheWrite1hTokens))
+        return UsageTokenLimits.saturatingAdd(a, b)
     }
 
     public var totalTokens: Int64 {
-        totalPromptTokens + max(0, outputTokens)
+        UsageTokenLimits.saturatingAdd(totalPromptTokens, UsageTokenLimits.clampField(outputTokens))
     }
 
     public var isEmptyUsage: Bool {
@@ -443,6 +473,9 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
     public let pricedRequestCount: Int
     public let unpricedRequestCount: Int
     public let costProvenance: CostProvenance
+    /// Timestamp of the latest priced turn included in this model summary within the active window,
+    /// enabling unit-rate disclosures to match the exact point-in-time schedule used for billing.
+    public let latestPricedTimestamp: Date?
 
     public init(
         canonicalFamilyID: String,
@@ -464,7 +497,8 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
         totalCostUSD: Decimal?,
         pricedRequestCount: Int,
         unpricedRequestCount: Int,
-        costProvenance: CostProvenance
+        costProvenance: CostProvenance,
+        latestPricedTimestamp: Date? = nil
     ) {
         self.canonicalFamilyID = canonicalFamilyID
         self.displayName = displayName
@@ -486,18 +520,20 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
         self.pricedRequestCount = pricedRequestCount
         self.unpricedRequestCount = unpricedRequestCount
         self.costProvenance = costProvenance
+        self.latestPricedTimestamp = latestPricedTimestamp
     }
 
     public var cacheWriteTokens: Int64 {
-        cacheWrite5mTokens + cacheWrite1hTokens
+        UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, cacheWrite1hTokens)
     }
 
     public var totalPromptTokens: Int64 {
-        inputTokens + cacheReadTokens + cacheWriteTokens
+        let promptA = UsageTokenLimits.saturatingAdd(inputTokens, cacheReadTokens)
+        return UsageTokenLimits.saturatingAdd(promptA, cacheWriteTokens)
     }
 
     public var totalTokens: Int64 {
-        totalPromptTokens + outputTokens
+        UsageTokenLimits.saturatingAdd(totalPromptTokens, outputTokens)
     }
 }
 
@@ -606,15 +642,16 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     }
 
     public var totalCacheWriteTokens: Int64 {
-        totalCacheWrite5mTokens + totalCacheWrite1hTokens
+        UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, totalCacheWrite1hTokens)
     }
 
     public var totalPromptTokens: Int64 {
-        totalInputTokens + totalCacheReadTokens + totalCacheWriteTokens
+        let promptA = UsageTokenLimits.saturatingAdd(totalInputTokens, totalCacheReadTokens)
+        return UsageTokenLimits.saturatingAdd(promptA, totalCacheWriteTokens)
     }
 
     public var totalTokens: Int64 {
-        totalPromptTokens + totalOutputTokens
+        UsageTokenLimits.saturatingAdd(totalPromptTokens, totalOutputTokens)
     }
 
     public var isEmpty: Bool {

@@ -150,12 +150,12 @@ public actor ModelPricingService {
         directory.appendingPathComponent("pricing-meta.json", isDirectory: false)
     }
 
-    public let cacheDirectory: URL?
-    public let ttl: TimeInterval
-    public let backoffInterval: TimeInterval
-    public let primaryURL: URL
-    public let fallbackURL: URL
-    public let maxResponseBytes: Int64
+    public nonisolated let cacheDirectory: URL?
+    public nonisolated let ttl: TimeInterval
+    public nonisolated let backoffInterval: TimeInterval
+    public nonisolated let primaryURL: URL
+    public nonisolated let fallbackURL: URL
+    public nonisolated let maxResponseBytes: Int64
 
     private let transport: Transport
     private var inMemoryState: PersistedPricingState?
@@ -311,8 +311,15 @@ public actor ModelPricingService {
         request.setValue("application/json", forHTTPHeaderField: "Accept")
         request.setValue("Himalaya/1.0", forHTTPHeaderField: "User-Agent")
 
-        // Only send `If-None-Match` when a valid cached remote catalog exists and has an ETag for THIS URL.
-        if let previousState, let storedETag = previousState.etagsByURL[urlKey], !storedETag.isEmpty {
+        // Only send `If-None-Match` when a valid cached remote catalog exists, was last populated
+        // by THIS same source, and has an ETag for THIS URL.
+        // Guarding `previousState.lastSource == source` guarantees that recovering from fallback
+        // (`.liteLLM`) back to primary (`.modelsDev`) omits `If-None-Match` so a full `200 OK`
+        // rebuilds the authoritative primary catalog instead of accepting `304` over LiteLLM rates.
+        if let previousState,
+           previousState.lastSource == source,
+           let storedETag = previousState.etagsByURL[urlKey],
+           !storedETag.isEmpty {
             request.setValue(storedETag, forHTTPHeaderField: "If-None-Match")
         }
 
@@ -330,9 +337,10 @@ public actor ModelPricingService {
         }
 
         // Case A: 304 Not Modified — update ONLY metadata timestamp (`pricing-meta.json`),
-        // NEVER rewrite `pricing-catalog.json` and NEVER fabricate a remote cache from bundled-only.
+        // NEVER rewrite `pricing-catalog.json`, NEVER fabricate a remote cache from bundled-only,
+        // and NEVER accept `304` when the cached catalog came from a different source.
         if response.statusCode == 304 {
-            guard let previousState else {
+            guard let previousState, previousState.lastSource == source else {
                 throw PricingRefreshError.httpError(statusCode: 304, url: urlKey)
             }
 

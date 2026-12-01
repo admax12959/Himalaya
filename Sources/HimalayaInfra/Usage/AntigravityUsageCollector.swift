@@ -143,14 +143,10 @@ public actor AntigravityUsageCollector {
         var discoveredDBs: [DiscoveredDatabase] = []
         var discoveredTranscripts: [DiscoveredTranscript] = []
         var permissionDeniedPath: String?
-        var accessibleRootCount = 0
 
         for root in roots {
             try Task.checkCancellation()
             let rootDiscovery = discoverSources(in: root)
-            if rootDiscovery.rootAccessible {
-                accessibleRootCount += 1
-            }
             if let denied = rootDiscovery.permissionDeniedPath, permissionDeniedPath == nil {
                 permissionDeniedPath = denied
             }
@@ -158,7 +154,7 @@ public actor AntigravityUsageCollector {
             discoveredTranscripts.append(contentsOf: rootDiscovery.transcripts)
         }
 
-        if accessibleRootCount == 0, let deniedPath = permissionDeniedPath {
+        if discoveredDBs.isEmpty, discoveredTranscripts.isEmpty, let deniedPath = permissionDeniedPath {
             throw AntigravityUsageCollectorError.permissionDenied(deniedPath)
         }
 
@@ -268,20 +264,28 @@ public actor AntigravityUsageCollector {
         }
 
         // MARK: Prune Deleted Files from Incremental Cache
-        let staleDBKeys = cache.databases.keys.filter { !liveDBKeys.contains($0) }
-        if !staleDBKeys.isEmpty {
-            for key in staleDBKeys {
-                cache.databases.removeValue(forKey: key)
+        // Skip pruning whenever any root or subdirectory hit EACCES/EPERM so transient permission
+        // failures never wipe cached telemetry history.
+        if permissionDeniedPath == nil {
+            let staleDBKeys = cache.databases.keys.filter { !liveDBKeys.contains($0) }
+            if !staleDBKeys.isEmpty {
+                for key in staleDBKeys {
+                    cache.databases.removeValue(forKey: key)
+                }
+                cacheDirty = true
             }
-            cacheDirty = true
-        }
 
-        let staleTranscriptKeys = cache.transcripts.keys.filter { !liveTranscriptKeys.contains($0) }
-        if !staleTranscriptKeys.isEmpty {
-            for key in staleTranscriptKeys {
-                cache.transcripts.removeValue(forKey: key)
+            let staleTranscriptKeys = cache.transcripts.keys.filter { !liveTranscriptKeys.contains($0) }
+            if !staleTranscriptKeys.isEmpty {
+                for key in staleTranscriptKeys {
+                    cache.transcripts.removeValue(forKey: key)
+                }
+                cacheDirty = true
             }
-            cacheDirty = true
+        } else {
+            Self.logger.warning(
+                "Skipping incremental cache pruning due to permission-denied path \(permissionDeniedPath ?? "", privacy: .public)"
+            )
         }
 
         inMemoryCache = cache
@@ -338,10 +342,15 @@ public actor AntigravityUsageCollector {
     }
 
     private struct RootDiscoveryResult: Sendable {
-        var rootAccessible: Bool = false
         var permissionDeniedPath: String?
         var databases: [DiscoveredDatabase] = []
         var transcripts: [DiscoveredTranscript] = []
+
+        mutating func recordPermissionDenied(_ path: String) {
+            if permissionDeniedPath == nil {
+                permissionDeniedPath = path
+            }
+        }
     }
 
     private enum LStatOutcome {
@@ -401,11 +410,11 @@ public actor AntigravityUsageCollector {
 
         switch Self.lstatPath(root.path) {
         case .directory:
-            result.rootAccessible = true
+            break
         case .missing:
             return result
         case .error(let code) where code == EACCES || code == EPERM:
-            result.permissionDeniedPath = root.path
+            result.recordPermissionDenied(root.path)
             Self.logger.warning("Permission denied inspecting Antigravity root at \(root.path, privacy: .public)")
             return result
         case .rejectedSymlink:
@@ -435,9 +444,8 @@ public actor AntigravityUsageCollector {
                     result.databases.append(DiscoveredDatabase(url: entry, conversationID: conversationID))
                 }
             } catch {
-                let nsErr = error as NSError
-                if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoPermissionError {
-                    result.permissionDeniedPath = conversationsDir.path
+                if Self.isPermissionDeniedError(error) {
+                    result.recordPermissionDenied(conversationsDir.path)
                 }
                 Self.logger.warning(
                     "Failed enumerating conversations directory \(conversationsDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -446,7 +454,7 @@ public actor AntigravityUsageCollector {
         case .rejectedSymlink:
             Self.logger.warning("Rejected symlinked conversations directory at \(conversationsDir.path, privacy: .public)")
         case .error(let code) where code == EACCES || code == EPERM:
-            result.permissionDeniedPath = conversationsDir.path
+            result.recordPermissionDenied(conversationsDir.path)
             Self.logger.warning("Permission denied inspecting \(conversationsDir.path, privacy: .public)")
         default:
             break
@@ -465,18 +473,36 @@ public actor AntigravityUsageCollector {
                 for convDir in convDirs {
                     let convID = convDir.lastPathComponent
                     guard !convID.hasPrefix("."), !convID.isEmpty else { continue }
-                    guard case .directory = Self.lstatPath(convDir.path) else {
-                        if case .rejectedSymlink = Self.lstatPath(convDir.path) {
-                            Self.logger.warning("Rejected symlinked brain session directory \(convID, privacy: .public)")
-                        }
+                    switch Self.lstatPath(convDir.path) {
+                    case .directory:
+                        break
+                    case .rejectedSymlink:
+                        Self.logger.warning("Rejected symlinked brain session directory \(convID, privacy: .public)")
+                        continue
+                    case .error(let code) where code == EACCES || code == EPERM:
+                        result.recordPermissionDenied(convDir.path)
+                        continue
+                    default:
                         continue
                     }
                     let sysGenDir = convDir.appendingPathComponent(".system_generated", isDirectory: true)
-                    guard case .directory = Self.lstatPath(sysGenDir.path) else {
+                    switch Self.lstatPath(sysGenDir.path) {
+                    case .directory:
+                        break
+                    case .error(let code) where code == EACCES || code == EPERM:
+                        result.recordPermissionDenied(sysGenDir.path)
+                        continue
+                    default:
                         continue
                     }
                     let logsDir = sysGenDir.appendingPathComponent("logs", isDirectory: true)
-                    guard case .directory = Self.lstatPath(logsDir.path) else {
+                    switch Self.lstatPath(logsDir.path) {
+                    case .directory:
+                        break
+                    case .error(let code) where code == EACCES || code == EPERM:
+                        result.recordPermissionDenied(logsDir.path)
+                        continue
+                    default:
                         continue
                     }
 
@@ -489,6 +515,8 @@ public actor AntigravityUsageCollector {
                         Self.logger.warning(
                             "Rejected non-regular/symlink transcript_full.jsonl for \(convID, privacy: .public)"
                         )
+                    case .error(let code) where code == EACCES || code == EPERM:
+                        result.recordPermissionDenied(fullURL.path)
                     case .missing:
                         let compactURL = logsDir.appendingPathComponent("transcript.jsonl", isDirectory: false)
                         switch Self.lstatPath(compactURL.path) {
@@ -498,6 +526,8 @@ public actor AntigravityUsageCollector {
                             Self.logger.warning(
                                 "Rejected non-regular/symlink transcript.jsonl for \(convID, privacy: .public)"
                             )
+                        case .error(let code) where code == EACCES || code == EPERM:
+                            result.recordPermissionDenied(compactURL.path)
                         default:
                             break
                         }
@@ -506,9 +536,8 @@ public actor AntigravityUsageCollector {
                     }
                 }
             } catch {
-                let nsErr = error as NSError
-                if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoPermissionError {
-                    result.permissionDeniedPath = brainDir.path
+                if Self.isPermissionDeniedError(error) {
+                    result.recordPermissionDenied(brainDir.path)
                 }
                 Self.logger.warning(
                     "Failed enumerating brain directory \(brainDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
@@ -517,13 +546,29 @@ public actor AntigravityUsageCollector {
         case .rejectedSymlink:
             Self.logger.warning("Rejected symlinked brain directory at \(brainDir.path, privacy: .public)")
         case .error(let code) where code == EACCES || code == EPERM:
-            result.permissionDeniedPath = brainDir.path
+            result.recordPermissionDenied(brainDir.path)
             Self.logger.warning("Permission denied inspecting \(brainDir.path, privacy: .public)")
         default:
             break
         }
 
         return result
+    }
+
+    private static func isPermissionDeniedError(_ error: any Error) -> Bool {
+        var current: NSError? = error as NSError
+        var depth = 0
+        while let nsErr = current, depth < 4 {
+            depth += 1
+            if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoPermissionError {
+                return true
+            }
+            if nsErr.domain == NSPOSIXErrorDomain && (nsErr.code == Int(EACCES) || nsErr.code == Int(EPERM)) {
+                return true
+            }
+            current = nsErr.userInfo[NSUnderlyingErrorKey] as? NSError
+        }
+        return false
     }
 
     private func preflightDatabase(at dbURL: URL) -> DatabasePreflight? {
@@ -1583,8 +1628,10 @@ public actor AntigravityUsageCollector {
         do {
             payload = try encoder.encode(cache)
         } catch {
-            Self.logger.error("Failed encoding usage cache: \(error.localizedDescription, privacy: .public)")
-            throw AntigravityUsageCollectorError.ioFailure("Failed encoding usage cache: \(error.localizedDescription)")
+            Self.logger.error(
+                "Failed encoding usage cache (keeping in-memory collection result): \(error.localizedDescription, privacy: .public)"
+            )
+            return
         }
 
         do {
@@ -1595,17 +1642,18 @@ public actor AntigravityUsageCollector {
             )
             switch error {
             case .symlinkRejected, .nonRegularFileRejected:
+                // Symlink / non-regular tampering on `usage-cache.json` MUST remain a hard error.
                 throw AntigravityUsageCollectorError.storageCorrupted(error.localizedDescription)
-            case .openFailed(let code, let path) where code == EACCES || code == EPERM:
-                throw AntigravityUsageCollectorError.permissionDenied(path)
             default:
-                throw AntigravityUsageCollectorError.ioFailure(error.localizedDescription)
+                // Ordinary disk-write I/O errors (e.g. ENOSPC, read-only volume) are non-fatal
+                // so the already-collected in-memory telemetry is preserved cleanly.
+                return
             }
         } catch {
             Self.logger.error(
-                "Failed persisting usage cache at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Failed persisting usage cache at \(url.path, privacy: .public) (keeping in-memory collection result): \(error.localizedDescription, privacy: .public)"
             )
-            throw AntigravityUsageCollectorError.ioFailure(error.localizedDescription)
+            return
         }
     }
 }

@@ -112,11 +112,11 @@ public enum UsageAggregator {
             }
         }
 
-        let inputUSD = (Decimal(max(0, turn.inputTokens)) * inputRate) / tokensPerMillion
-        let outputUSD = (Decimal(max(0, turn.outputTokens)) * outputRate) / tokensPerMillion
-        let cacheReadUSD = (Decimal(max(0, turn.cacheReadTokens)) * cacheReadRate) / tokensPerMillion
-        let cacheWrite5mUSD = (Decimal(max(0, turn.cacheWriteTokens)) * cacheWrite5mRate) / tokensPerMillion
-        let cacheWrite1hUSD = (Decimal(max(0, turn.cacheWrite1hTokens)) * cacheWrite1hRate) / tokensPerMillion
+        let inputUSD = (Decimal(UsageTokenLimits.clampField(turn.inputTokens)) * inputRate) / tokensPerMillion
+        let outputUSD = (Decimal(UsageTokenLimits.clampField(turn.outputTokens)) * outputRate) / tokensPerMillion
+        let cacheReadUSD = (Decimal(UsageTokenLimits.clampField(turn.cacheReadTokens)) * cacheReadRate) / tokensPerMillion
+        let cacheWrite5mUSD = (Decimal(UsageTokenLimits.clampField(turn.cacheWriteTokens)) * cacheWrite5mRate) / tokensPerMillion
+        let cacheWrite1hUSD = (Decimal(UsageTokenLimits.clampField(turn.cacheWrite1hTokens)) * cacheWrite1hRate) / tokensPerMillion
         let totalUSD = inputUSD + outputUSD + cacheReadUSD + cacheWrite5mUSD + cacheWrite1hUSD
 
         return TurnCostBreakdown(
@@ -211,20 +211,20 @@ public enum UsageAggregator {
                 return .unpriced
             }()
 
-            let input = max(0, turn.inputTokens)
-            let output = max(0, turn.outputTokens)
-            let thinking = max(0, turn.thinkingTokens ?? 0)
-            let cacheRead = max(0, turn.cacheReadTokens)
-            let cacheWrite5m = max(0, turn.cacheWriteTokens)
-            let cacheWrite1h = max(0, turn.cacheWrite1hTokens)
+            let input = UsageTokenLimits.clampField(turn.inputTokens)
+            let output = UsageTokenLimits.clampField(turn.outputTokens)
+            let thinking = UsageTokenLimits.clampField(turn.thinkingTokens ?? 0)
+            let cacheRead = UsageTokenLimits.clampField(turn.cacheReadTokens)
+            let cacheWrite5m = UsageTokenLimits.clampField(turn.cacheWriteTokens)
+            let cacheWrite1h = UsageTokenLimits.clampField(turn.cacheWrite1hTokens)
 
             totalRequests += 1
-            totalInputTokens += input
-            totalOutputTokens += output
-            totalThinkingTokens += thinking
-            totalCacheReadTokens += cacheRead
-            totalCacheWrite5mTokens += cacheWrite5m
-            totalCacheWrite1hTokens += cacheWrite1h
+            totalInputTokens = UsageTokenLimits.saturatingAdd(totalInputTokens, input)
+            totalOutputTokens = UsageTokenLimits.saturatingAdd(totalOutputTokens, output)
+            totalThinkingTokens = UsageTokenLimits.saturatingAdd(totalThinkingTokens, thinking)
+            totalCacheReadTokens = UsageTokenLimits.saturatingAdd(totalCacheReadTokens, cacheRead)
+            totalCacheWrite5mTokens = UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, cacheWrite5m)
+            totalCacheWrite1hTokens = UsageTokenLimits.saturatingAdd(totalCacheWrite1hTokens, cacheWrite1h)
 
             if let turnUSD = costBreakdown.totalUSD {
                 pricedRequests += 1
@@ -258,11 +258,12 @@ public enum UsageAggregator {
             }()
 
             if let streamingMs = qualifiedStreamingMs {
-                overallDecodeOutputSum += output
-                overallDecodeStreamingMsSum += streamingMs
+                overallDecodeOutputSum = UsageTokenLimits.saturatingAdd(overallDecodeOutputSum, output)
+                overallDecodeStreamingMsSum = UsageTokenLimits.saturatingAdd(overallDecodeStreamingMsSum, streamingMs)
                 if let ttft = validTTFTMs {
-                    overallE2EOutputSum += output
-                    overallE2ETotalMsSum += (ttft + streamingMs)
+                    overallE2EOutputSum = UsageTokenLimits.saturatingAdd(overallE2EOutputSum, output)
+                    let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
+                    overallE2ETotalMsSum = UsageTokenLimits.saturatingAdd(overallE2ETotalMsSum, e2eStepMs)
                 }
             }
             if let ttft = validTTFTMs {
@@ -276,12 +277,12 @@ public enum UsageAggregator {
                 defaultProviderID: normalized.preferredProviders.first
             )
             modelAcc.requestCount += 1
-            modelAcc.inputTokens += input
-            modelAcc.outputTokens += output
-            modelAcc.thinkingTokens += thinking
-            modelAcc.cacheReadTokens += cacheRead
-            modelAcc.cacheWrite5mTokens += cacheWrite5m
-            modelAcc.cacheWrite1hTokens += cacheWrite1h
+            modelAcc.inputTokens = UsageTokenLimits.saturatingAdd(modelAcc.inputTokens, input)
+            modelAcc.outputTokens = UsageTokenLimits.saturatingAdd(modelAcc.outputTokens, output)
+            modelAcc.thinkingTokens = UsageTokenLimits.saturatingAdd(modelAcc.thinkingTokens, thinking)
+            modelAcc.cacheReadTokens = UsageTokenLimits.saturatingAdd(modelAcc.cacheReadTokens, cacheRead)
+            modelAcc.cacheWrite5mTokens = UsageTokenLimits.saturatingAdd(modelAcc.cacheWrite5mTokens, cacheWrite5m)
+            modelAcc.cacheWrite1hTokens = UsageTokenLimits.saturatingAdd(modelAcc.cacheWrite1hTokens, cacheWrite1h)
             if cacheRead > 0 || cacheWrite5m > 0 || cacheWrite1h > 0 {
                 modelAcc.hasCacheActivity = true
             }
@@ -289,12 +290,13 @@ public enum UsageAggregator {
                 modelAcc.hasExplicitCacheFields = true
             }
             if let streamingMs = qualifiedStreamingMs {
-                modelAcc.decodeOutputSum += output
-                modelAcc.decodeStreamingMsSum += streamingMs
+                modelAcc.decodeOutputSum = UsageTokenLimits.saturatingAdd(modelAcc.decodeOutputSum, output)
+                modelAcc.decodeStreamingMsSum = UsageTokenLimits.saturatingAdd(modelAcc.decodeStreamingMsSum, streamingMs)
                 modelAcc.speedSampleCount += 1
                 if let ttft = validTTFTMs {
-                    modelAcc.e2eOutputSum += output
-                    modelAcc.e2eTotalMsSum += (ttft + streamingMs)
+                    modelAcc.e2eOutputSum = UsageTokenLimits.saturatingAdd(modelAcc.e2eOutputSum, output)
+                    let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
+                    modelAcc.e2eTotalMsSum = UsageTokenLimits.saturatingAdd(modelAcc.e2eTotalMsSum, e2eStepMs)
                 }
             }
             if let ttft = validTTFTMs {
@@ -304,6 +306,15 @@ public enum UsageAggregator {
                 modelAcc.totalCostUSD += turnUSD
                 modelAcc.pricedRequestCount += 1
                 modelAcc.observedTiers.insert(tier)
+                if let ts = turn.timestamp {
+                    if let existingLatest = modelAcc.latestPricedTimestamp {
+                        if ts > existingLatest {
+                            modelAcc.latestPricedTimestamp = ts
+                        }
+                    } else {
+                        modelAcc.latestPricedTimestamp = ts
+                    }
+                }
                 if let resolvedPricing {
                     if let resolvedDisplay = resolvedPricing.displayName, !resolvedDisplay.isEmpty {
                         modelAcc.resolvedDisplayNames.insert(resolvedDisplay)
@@ -319,12 +330,16 @@ public enum UsageAggregator {
             if let ts = turn.timestamp {
                 let (dayKey, dayStart) = makeDayKey(for: ts, calendar: calendar)
                 var dayAcc = dailyAccumulators[dayKey] ?? DailyAccumulator(dayKey: dayKey, dayStart: dayStart)
+                let turnCacheWrite = UsageTokenLimits.saturatingAdd(cacheWrite5m, cacheWrite1h)
+                let turnPromptA = UsageTokenLimits.saturatingAdd(input, cacheRead)
+                let turnPrompt = UsageTokenLimits.saturatingAdd(turnPromptA, turnCacheWrite)
+                let turnTotal = UsageTokenLimits.saturatingAdd(turnPrompt, output)
                 dayAcc.requestCount += 1
-                dayAcc.inputTokens += input
-                dayAcc.outputTokens += output
-                dayAcc.cacheReadTokens += cacheRead
-                dayAcc.cacheWriteTokens += (cacheWrite5m + cacheWrite1h)
-                dayAcc.totalTokens += (input + output + cacheRead + cacheWrite5m + cacheWrite1h)
+                dayAcc.inputTokens = UsageTokenLimits.saturatingAdd(dayAcc.inputTokens, input)
+                dayAcc.outputTokens = UsageTokenLimits.saturatingAdd(dayAcc.outputTokens, output)
+                dayAcc.cacheReadTokens = UsageTokenLimits.saturatingAdd(dayAcc.cacheReadTokens, cacheRead)
+                dayAcc.cacheWriteTokens = UsageTokenLimits.saturatingAdd(dayAcc.cacheWriteTokens, turnCacheWrite)
+                dayAcc.totalTokens = UsageTokenLimits.saturatingAdd(dayAcc.totalTokens, turnTotal)
                 if let turnUSD = costBreakdown.totalUSD {
                     dayAcc.totalCostUSD += turnUSD
                     dayAcc.pricedRequestCount += 1
@@ -342,7 +357,9 @@ public enum UsageAggregator {
         summaries.reserveCapacity(modelAccumulators.count)
 
         for acc in modelAccumulators.values {
-            let groupPrompt = acc.inputTokens + acc.cacheReadTokens + acc.cacheWrite5mTokens + acc.cacheWrite1hTokens
+            let promptA = UsageTokenLimits.saturatingAdd(acc.inputTokens, acc.cacheReadTokens)
+            let promptB = UsageTokenLimits.saturatingAdd(acc.cacheWrite5mTokens, acc.cacheWrite1hTokens)
+            let groupPrompt = UsageTokenLimits.saturatingAdd(promptA, promptB)
             let cachingApplicable = ModelIDNormalizer.supportsContextCaching(canonicalFamilyID: acc.canonicalFamilyID)
                 || acc.hasCacheActivity
                 || acc.hasExplicitCacheFields
@@ -350,8 +367,8 @@ public enum UsageAggregator {
             let cacheHitRate: Double?
             if cachingApplicable && groupPrompt > 0 {
                 cacheHitRate = Double(acc.cacheReadTokens) / Double(groupPrompt)
-                overallCacheEligibleRead += acc.cacheReadTokens
-                overallCacheEligiblePrompt += groupPrompt
+                overallCacheEligibleRead = UsageTokenLimits.saturatingAdd(overallCacheEligibleRead, acc.cacheReadTokens)
+                overallCacheEligiblePrompt = UsageTokenLimits.saturatingAdd(overallCacheEligiblePrompt, groupPrompt)
             } else {
                 cacheHitRate = nil
             }
@@ -393,7 +410,8 @@ public enum UsageAggregator {
                     totalCostUSD: acc.pricedRequestCount > 0 ? acc.totalCostUSD : nil,
                     pricedRequestCount: acc.pricedRequestCount,
                     unpricedRequestCount: acc.unpricedRequestCount,
-                    costProvenance: provenance
+                    costProvenance: provenance,
+                    latestPricedTimestamp: acc.latestPricedTimestamp
                 )
             )
         }
@@ -521,7 +539,7 @@ public enum UsageAggregator {
         } else {
             let lower = sorted[(count / 2) - 1]
             let upper = sorted[count / 2]
-            return Double(lower + upper) / 2.0
+            return (Double(lower) + Double(upper)) / 2.0
         }
     }
 
@@ -642,6 +660,7 @@ public enum UsageAggregator {
         var pricedRequestCount: Int = 0
         var unpricedRequestCount: Int = 0
         var observedTiers: Set<PricingSourceTier> = []
+        var latestPricedTimestamp: Date? = nil
     }
 
     private struct DailyAccumulator {

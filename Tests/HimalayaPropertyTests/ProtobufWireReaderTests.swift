@@ -453,6 +453,58 @@ struct ProtobufWireReaderTests {
             )
         }
 
+        // 3b. Response declaring Content-Length > maxBytes aborts immediately on response headers
+        let headerLargePath = "/header-large-\(UUID().uuidString)"
+        StubURLProtocol.register(
+            path: headerLargePath,
+            response: .init(
+                statusCode: 200,
+                headers: ["Content-Length": "4096"],
+                chunks: [Data(repeating: 0x43, count: 64)]
+            )
+        )
+        defer { StubURLProtocol.unregister(path: headerLargePath) }
+
+        let headerLargeURL = URL(string: "https://himalaya-stub.test\(headerLargePath)")!
+        await #expect(throws: HTTPClientError.responseTooLarge(limit: 1024)) {
+            _ = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: URLRequest(url: headerLargeURL),
+                using: session,
+                maxBytes: 1024
+            )
+        }
+
+        // 3c. Large multi-chunk streaming (6 MiB across 96x64 KiB chunks) completes with exact fidelity
+        let bulkPath = "/bulk-\(UUID().uuidString)"
+        let chunk64K = Data(repeating: 0x5A, count: 64 * 1024)
+        let bulkChunks = Array(repeating: chunk64K, count: 96) // 6 MiB
+        StubURLProtocol.register(
+            path: bulkPath,
+            response: .init(
+                statusCode: 200,
+                headers: ["Content-Length": "\(96 * 64 * 1024)", "ETag": "\"bulk-v1\""],
+                chunks: bulkChunks
+            )
+        )
+        defer { StubURLProtocol.unregister(path: bulkPath) }
+
+        let bulkURL = URL(string: "https://himalaya-stub.test\(bulkPath)")!
+        let bulkResponse = try await ProxyAwareHTTPClient.fetchBytesLimited(
+            request: URLRequest(url: bulkURL),
+            using: session,
+            maxBytes: ProxyAwareHTTPClient.defaultMaxResponseBytes
+        )
+        #expect(bulkResponse.statusCode == 200)
+        #expect(bulkResponse.etag == "\"bulk-v1\"")
+        #expect(bulkResponse.data.count == 96 * 64 * 1024)
+
+        // 3d. ProtobufWireReader clamps Int64.max token counts to safe physical ceiling
+        let hugeUsage = Self.signedVarintField(2, Int64.max) + Self.signedVarintField(3, Int64.max)
+        let hugeGenBlob = Data(Self.lengthDelimitedField(1, Self.lengthDelimitedField(4, hugeUsage)))
+        let parsedHuge = try ProtobufWireReader.parseGenMetadata(from: hugeGenBlob)
+        #expect(parsedHuge.inputTokens == UsageTokenLimits.maxTokensPerField)
+        #expect(parsedHuge.outputTokens == UsageTokenLimits.maxTokensPerField)
+
         // 4. Non-HTTPS URL rejected fail-closed
         let insecureReq = URLRequest(url: URL(string: "http://himalaya-stub.test/insecure")!)
         await #expect(throws: HTTPClientError.insecureURL("http://himalaya-stub.test/insecure")) {

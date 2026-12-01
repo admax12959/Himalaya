@@ -64,9 +64,21 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
 
             for (modelKey, fallbackEntry) in fallbackModels {
                 if let existing = providerBucket[modelKey] {
-                    let mergedSchedules = existing.effectiveDateSchedules.isEmpty
-                        ? fallbackEntry.effectiveDateSchedules
-                        : existing.effectiveDateSchedules
+                    let mergedSchedules: [EffectiveDateRateSchedule]
+                    if existing.effectiveDateSchedules.isEmpty {
+                        if existing.sourceTier == .bundled {
+                            mergedSchedules = fallbackEntry.effectiveDateSchedules
+                        } else {
+                            // Carry over ONLY already-occurred historical windows (`effectiveUntil != nil && effectiveUntil <= generatedAt`)
+                            // so future bundled schedules never hijack live remote pricing catalogs.
+                            mergedSchedules = fallbackEntry.effectiveDateSchedules.filter { schedule in
+                                guard let until = schedule.effectiveUntil else { return false }
+                                return until <= generatedAt
+                            }
+                        }
+                    } else {
+                        mergedSchedules = existing.effectiveDateSchedules
+                    }
 
                     let mergedDisplayName = existing.displayName ?? fallbackEntry.displayName
 
@@ -153,12 +165,24 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
             return nil
         }
 
-        let schedules = entry.effectiveDateSchedules.isEmpty
+        let rawSchedules = entry.effectiveDateSchedules.isEmpty
             ? (fallbackSchedules[canonicalKey] ?? [])
             : entry.effectiveDateSchedules
 
+        let applicableSchedules = rawSchedules.filter { schedule in
+            if schedule.effectiveUntil == nil {
+                // Forward-looking schedules (`effectiveUntil == nil`) apply ONLY to bundled offline entries;
+                // live remote catalogs (`models.dev` / `LiteLLM`) carry authoritative current rates.
+                return entry.sourceTier == .bundled
+            }
+            if entry.sourceTier != .bundled, let until = schedule.effectiveUntil, until > generatedAt {
+                return false
+            }
+            return true
+        }
+
         if let timestamp,
-           let matchedSchedule = schedules.first(where: { $0.matches(timestamp: timestamp) }),
+           let matchedSchedule = applicableSchedules.first(where: { $0.matches(timestamp: timestamp) }),
            matchedSchedule.baseRates.isValid {
             return ResolvedModelPricing(
                 canonicalFamilyID: canonicalKey,
