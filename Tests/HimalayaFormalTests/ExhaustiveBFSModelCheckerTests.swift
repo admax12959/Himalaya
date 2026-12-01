@@ -1,7 +1,7 @@
 import Testing
 import HimalayaCore
 
-@Suite("Exhaustive BFS Model Checker (6 Formal State Machines)")
+@Suite("Exhaustive BFS Model Checker (8 Formal State Machines)")
 struct ExhaustiveBFSModelCheckerTests {
 
     private func runBFS<State: Hashable, Event>(
@@ -537,7 +537,227 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored == 15)
     }
 
-    @Test("Combined 6-machine state space meets formal coverage floor (66+ states / 867+ edges)")
+    @Test("UsageTelemetryMachine exhaustive BFS invariants")
+    func verifyUsageTelemetryMachine() {
+        // Guardrail check: invalid `.ready(.none)` collapses safely to `.idle`
+        #expect(UsageTelemetryMachine(initialState: .ready(presence: .none)).state == .idle)
+
+        var events: [UsageTelemetryMachine.Event] = [
+            .scanRequested,
+            .scanSucceeded(isEmpty: true),
+            .scanSucceeded(isEmpty: false),
+            .reset
+        ]
+        for kind in UsageScanErrorKind.allCases {
+            events.append(.scanFailed(kind: kind))
+        }
+
+        let result = runBFS(
+            initialStates: [UsageTelemetryMachine.State.idle],
+            events: events
+        ) { state, event in
+            var m = UsageTelemetryMachine(initialState: state)
+            let effect = m.transition(event: event)
+
+            // Invariant 1: `.ready` NEVER holds `.none`
+            let inv1: Bool = {
+                if case .ready(let presence) = m.state {
+                    return presence == .empty || presence == .populated
+                }
+                return true
+            }()
+
+            // Invariant 2: Single-flight exclusion — `.scanRequested` while scanning NEVER emits `.startScan`
+            // and coalesces `pendingRescan = true` while preserving `previous`
+            let inv2: Bool = {
+                if case .scanning(let prev, _) = state, event == .scanRequested {
+                    return effect == .none && m.state == .scanning(previous: prev, pendingRescan: true)
+                }
+                return true
+            }()
+
+            // Invariant 3: Snapshot preservation on failure — `.scanFailed` NEVER wipes a prior snapshot
+            let inv3: Bool = {
+                if case .scanning(let prev, let pending) = state, case .scanFailed(let kind) = event {
+                    if pending {
+                        return effect == .startScan && m.state == .scanning(previous: prev, pendingRescan: false)
+                    } else {
+                        return effect == .none && m.state == .failed(previous: prev, kind: kind) && m.snapshotPresence == prev
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 4: Coalesced rescan consumption on `.scanSucceeded`
+            let inv4: Bool = {
+                if case .scanning(_, let pending) = state, case .scanSucceeded(let isEmpty) = event {
+                    let expectedPresence: SnapshotPresence = isEmpty ? .empty : .populated
+                    if pending {
+                        return effect == .startScan && m.state == .scanning(previous: expectedPresence, pendingRescan: false)
+                    } else {
+                        return effect == .none && m.state == .ready(presence: expectedPresence)
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 5: Effect soundness — `.startScan` is ONLY emitted when entering `.scanning(_, pendingRescan: false)`
+            let inv5: Bool = {
+                if effect == .startScan {
+                    if case .scanning(_, let pending) = m.state {
+                        return !pending
+                    }
+                    return false
+                }
+                return true
+            }()
+
+            // Invariant 6: Late completion immunity — `.scanSucceeded` / `.scanFailed` outside `.scanning` are pure no-ops
+            let inv6: Bool = {
+                if !state.isScanning {
+                    switch event {
+                    case .scanSucceeded, .scanFailed:
+                        return m.state == state && effect == .none
+                    case .scanRequested, .reset:
+                        return true
+                    }
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3 && inv4 && inv5 && inv6)
+        }
+
+        #expect(result.violations == 0)
+        // 1 idle + 6 scanning(3x2) + 2 ready(empty/populated) + 12 failed(3x4) = 21 exact reachable states
+        #expect(result.statesVisited == 21)
+        // 21 states x 8 events = 168 transitions
+        #expect(result.edgesExplored == 168)
+    }
+
+    @Test("PricingCatalogMachine exhaustive BFS invariants")
+    func verifyPricingCatalogMachine() {
+        var events: [PricingCatalogMachine.Event] = [
+            .hydratedFromDisk(source: .modelsDev, isStale: false),
+            .hydratedFromDisk(source: .modelsDev, isStale: true),
+            .hydratedFromDisk(source: .liteLLM, isStale: false),
+            .hydratedFromDisk(source: .liteLLM, isStale: true),
+            .cacheExpired,
+            .autoRefreshRequested,
+            .forceRefreshRequested,
+            .refreshSucceeded(source: .modelsDev),
+            .refreshSucceeded(source: .liteLLM),
+            .refreshNotModified(source: .modelsDev),
+            .refreshNotModified(source: .liteLLM),
+            .backoffElapsed
+        ]
+        for reason in PricingRefreshFailureKind.allCases {
+            events.append(.refreshFailed(reason: reason))
+        }
+
+        let result = runBFS(
+            initialStates: [PricingCatalogMachine.State.idle(.bundledOnly)],
+            events: events
+        ) { state, event in
+            var m = PricingCatalogMachine(initialState: state)
+            let effect = m.transition(event: event)
+
+            // Invariant 1: Remote baseline non-degradation — once `.remoteCached`, NEVER reverts to `.bundledOnly`
+            let inv1: Bool = {
+                if state.baseline.isRemoteCached {
+                    return m.baseline.isRemoteCached
+                }
+                return true
+            }()
+
+            // Invariant 2: Single-flight exclusion while `.refreshing`
+            let inv2: Bool = {
+                if case .refreshing(let base, let pending) = state {
+                    switch event {
+                    case .autoRefreshRequested:
+                        return effect == .none && m.state == .refreshing(baseline: base, pendingForce: pending)
+                    case .forceRefreshRequested:
+                        return effect == .none && m.state == .refreshing(baseline: base, pendingForce: true)
+                    default:
+                        return true
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 3: Backoff compliance for `.autoRefreshRequested`
+            let inv3: Bool = {
+                if case .backoff = state, event == .autoRefreshRequested {
+                    return m.state == state && effect == .none
+                }
+                return true
+            }()
+
+            // Invariant 4: Force refresh escapes `.idle` and `.backoff`
+            let inv4: Bool = {
+                if event == .forceRefreshRequested {
+                    switch state {
+                    case .idle(let base), .backoff(let base, _):
+                        return m.state == .refreshing(baseline: base, pendingForce: false)
+                            && effect == .fetchRemote(force: true)
+                    case .refreshing:
+                        return true
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 5: Fresh remote cache short-circuit for `.autoRefreshRequested`
+            let inv5: Bool = {
+                if case .idle(.remoteCached(_, false)) = state, event == .autoRefreshRequested {
+                    return m.state == state && effect == .none
+                }
+                return true
+            }()
+
+            // Invariant 6: 304 Not Modified NEVER fabricates `.remoteCached` from `.bundledOnly`
+            let inv6: Bool = {
+                if case .refreshing(.bundledOnly, _) = state, case .refreshNotModified = event {
+                    return m.baseline == .bundledOnly
+                }
+                return true
+            }()
+
+            // Invariant 7: Effect soundness — `.fetchRemote` is ONLY emitted when entering `.refreshing(_, pendingForce: false)`
+            let inv7: Bool = {
+                if case .fetchRemote = effect {
+                    if case .refreshing(_, let pending) = m.state {
+                        return !pending
+                    }
+                    return false
+                }
+                return true
+            }()
+
+            // Invariant 8: Late refresh completion events outside `.refreshing` are pure no-ops
+            let inv8: Bool = {
+                if !state.isRefreshing {
+                    switch event {
+                    case .refreshSucceeded, .refreshNotModified, .refreshFailed:
+                        return m.state == state && effect == .none
+                    default:
+                        return true
+                    }
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3 && inv4 && inv5 && inv6 && inv7 && inv8)
+        }
+
+        #expect(result.violations == 0)
+        // 5 baselines x (1 idle + 2 refreshing + 6 backoff) = 45 exact reachable states
+        #expect(result.statesVisited == 45)
+        // 45 states x 18 events = 810 transitions
+        #expect(result.edgesExplored == 810)
+    }
+
+    @Test("Combined 8-machine state space meets formal coverage floor (132+ states / 1845+ edges)")
     func verifyCombinedStateSpaceFloor() {
         var totalStates = 0
         var totalEdges = 0
@@ -666,7 +886,51 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += pres.statesVisited
         totalEdges += pres.edgesExplored
 
-        #expect(totalStates >= 66, "Expected >= 66 states, got \(totalStates)")
-        #expect(totalEdges >= 867, "Expected >= 867 edges, got \(totalEdges)")
+        // 7. UsageTelemetryMachine (21 states x 8 events = 168 edges)
+        var usageEvents: [UsageTelemetryMachine.Event] = [
+            .scanRequested,
+            .scanSucceeded(isEmpty: true),
+            .scanSucceeded(isEmpty: false),
+            .reset
+        ]
+        for kind in UsageScanErrorKind.allCases {
+            usageEvents.append(.scanFailed(kind: kind))
+        }
+        let usage = runBFS(initialStates: [UsageTelemetryMachine.State.idle], events: usageEvents) { s, e in
+            var m = UsageTelemetryMachine(initialState: s)
+            _ = m.transition(event: e)
+            return (m.state, true)
+        }
+        totalStates += usage.statesVisited
+        totalEdges += usage.edgesExplored
+
+        // 8. PricingCatalogMachine (45 states x 18 events = 810 edges)
+        var pricingEvents: [PricingCatalogMachine.Event] = [
+            .hydratedFromDisk(source: .modelsDev, isStale: false),
+            .hydratedFromDisk(source: .modelsDev, isStale: true),
+            .hydratedFromDisk(source: .liteLLM, isStale: false),
+            .hydratedFromDisk(source: .liteLLM, isStale: true),
+            .cacheExpired,
+            .autoRefreshRequested,
+            .forceRefreshRequested,
+            .refreshSucceeded(source: .modelsDev),
+            .refreshSucceeded(source: .liteLLM),
+            .refreshNotModified(source: .modelsDev),
+            .refreshNotModified(source: .liteLLM),
+            .backoffElapsed
+        ]
+        for reason in PricingRefreshFailureKind.allCases {
+            pricingEvents.append(.refreshFailed(reason: reason))
+        }
+        let pricing = runBFS(initialStates: [PricingCatalogMachine.State.idle(.bundledOnly)], events: pricingEvents) { s, e in
+            var m = PricingCatalogMachine(initialState: s)
+            _ = m.transition(event: e)
+            return (m.state, true)
+        }
+        totalStates += pricing.statesVisited
+        totalEdges += pricing.edgesExplored
+
+        #expect(totalStates >= 132, "Expected >= 132 states, got \(totalStates)")
+        #expect(totalEdges >= 1845, "Expected >= 1845 edges, got \(totalEdges)")
     }
 }
