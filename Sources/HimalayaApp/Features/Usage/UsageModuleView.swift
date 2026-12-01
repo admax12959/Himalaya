@@ -9,46 +9,21 @@ public struct UsageModuleView: View {
     @Bindable public var viewModel: UsageViewModel
     public let l10n: L10n
 
-    @Environment(\.colorScheme) private var colorScheme
-
     public init(viewModel: UsageViewModel, l10n: L10n) {
         self.viewModel = viewModel
         self.l10n = l10n
     }
 
     public var body: some View {
-        let isDark = colorScheme == .dark
-        let snapshot = viewModel.snapshot
-        let rowSnapshots = buildRowSnapshots(models: viewModel.sortedModels)
-
         HimalayaScrollView {
             VStack(alignment: .leading, spacing: 18) {
                 UsageHeaderSectionView(viewModel: viewModel, l10n: l10n)
 
-                UsageHeroMetricStripView(snapshot: snapshot, l10n: l10n)
+                UsageHeroMetricStripSection(viewModel: viewModel, l10n: l10n)
 
-                UsageModelsTableSectionView(
-                    rows: rowSnapshots,
-                    activeSortKey: viewModel.sortKey,
-                    selectedTimeRange: viewModel.selectedTimeRange,
-                    isInitialScanning: viewModel.telemetryMachine.snapshotPresence == .none
-                        && viewModel.isScanSpinnerVisible,
-                    isScanning: viewModel.isScanning,
-                    isScanConfirmed: viewModel.isScanConfirmed,
-                    l10n: l10n,
-                    isDark: isDark,
-                    onSelectSort: { key in
-                        viewModel.selectSortKey(key)
-                    },
-                    onRescan: {
-                        viewModel.manualRescan()
-                    },
-                    onShowAllRange: {
-                        viewModel.selectedTimeRange = .all
-                    }
-                )
+                UsageModelsTableContainerView(viewModel: viewModel, l10n: l10n)
 
-                ReservedErrorSlot(message: viewModel.localizedScanErrorBanner(l10n: l10n))
+                UsageScanErrorSlotView(viewModel: viewModel, l10n: l10n)
             }
             .padding(.horizontal, 28)
             .padding(.top, 14)
@@ -56,151 +31,6 @@ public struct UsageModuleView: View {
             .frame(maxWidth: 720, alignment: .leading)
             .frame(maxWidth: .infinity)
         }
-    }
-
-    /// Pre-computes all formatted strings, fractions, tones, and hover-detail snapshots on `@MainActor`
-    /// BEFORE entering `ForEach`, guaranteeing zero `@MainActor` executor checks on the DisplayLink thread.
-    private func buildRowSnapshots(models: [ModelUsageSummary]) -> [UsageModelRowSnapshot] {
-        var result: [UsageModelRowSnapshot] = []
-        result.reserveCapacity(models.count)
-
-        for (index, model) in models.enumerated() {
-            let resolvedPricing = viewModel.resolvedPricing(for: model)
-            let isUnpriced = !model.costProvenance.isPriced || model.totalCostUSD == nil
-            let provenanceShort: String = if let tier = model.costProvenance.sourceTier {
-                l10n.usageSourceTierShort(tier)
-            } else {
-                l10n.usageUnpricedShort
-            }
-            let provenanceFull: String = if let tier = model.costProvenance.sourceTier {
-                l10n.usageSourceTierLabel(tier)
-            } else {
-                l10n.usageUnpricedShort
-            }
-
-            let cacheTone = UsageCacheTone.classify(model.cacheHitRate)
-            let cacheFraction: Double? = model.cacheHitRate.map { min(max($0, 0.0), 1.0) }
-            let ttftFormatted = UsageViewModel.formatLatencyMs(model.medianTTFTMs)
-            let ttftDisplay = model.medianTTFTMs != nil ? "TTFT \(ttftFormatted)" : "—"
-
-            let inCompact = UsageViewModel.formatCompactTokens(model.inputTokens)
-            let outCompact = UsageViewModel.formatCompactTokens(model.outputTokens)
-            let cacheRCompact = UsageViewModel.formatCompactTokens(model.cacheReadTokens)
-
-            let rateItems = buildRateLines(resolvedPricing: resolvedPricing)
-            let aboveTierSummary = buildAboveTierSummary(resolvedPricing: resolvedPricing)
-
-            let detail = UsageModelDetailSnapshot(
-                displayName: model.displayName,
-                canonicalFamilyID: model.canonicalFamilyID,
-                sourceLabel: l10n.usageDetailSource,
-                sourceValue: provenanceFull,
-                unitRatesHeader: l10n.usageDetailUnitRates,
-                rateLines: rateItems,
-                aboveTierLabel: aboveTierSummary != nil ? l10n.usageDetailAboveTier : nil,
-                aboveTierValue: aboveTierSummary,
-                unpricedHint: isUnpriced ? l10n.usageDetailUnpricedHint : nil,
-                telemetryHeader: l10n.usageDetailTelemetry,
-                requestsLabel: l10n.usageColRequests,
-                requestsValue: UsageViewModel.formatExactInteger(Int64(model.requestCount)),
-                inputLabel: l10n.usageDetailInput,
-                inputValue: UsageViewModel.formatExactInteger(model.inputTokens),
-                outputLabel: l10n.usageDetailOutput,
-                outputValue: UsageViewModel.formatExactInteger(model.outputTokens),
-                thinkingLabel: model.thinkingTokens > 0 ? l10n.usageDetailThinking : nil,
-                thinkingValue: model.thinkingTokens > 0
-                    ? UsageViewModel.formatExactInteger(model.thinkingTokens)
-                    : nil,
-                cacheReadLabel: l10n.usageDetailCacheRead,
-                cacheReadValue: UsageViewModel.formatExactInteger(model.cacheReadTokens),
-                cacheWriteLabel: model.cacheWriteTokens > 0 ? l10n.usageDetailCacheWrite5m : nil,
-                cacheWriteValue: model.cacheWriteTokens > 0
-                    ? UsageViewModel.formatExactInteger(model.cacheWriteTokens)
-                    : nil,
-                decodeSpeedLabel: l10n.usageMethodologyDecodeTitle,
-                decodeSpeedValue: UsageViewModel.formatSpeedWithUnit(model.decodeTokensPerSecond),
-                e2eSpeedLabel: l10n.usageDetailE2ESpeed,
-                e2eSpeedValue: UsageViewModel.formatSpeedWithUnit(model.e2eTokensPerSecond),
-                ttftLabel: l10n.usageMethodologyTTFTTitle,
-                ttftValue: ttftFormatted
-            )
-
-            let row = UsageModelRowSnapshot(
-                id: model.canonicalFamilyID,
-                displayName: model.displayName,
-                requestsSubtitle: "\(model.requestCount) \(l10n.usageRequestsShort)",
-                isUnpriced: isUnpriced,
-                unpricedShortLabel: l10n.usageUnpricedShort,
-                hasHistoricalRateBadge: model.costProvenance.sourceTier == .rateSchedule,
-                decodeSpeedText: UsageViewModel.formatSpeedWithUnit(model.decodeTokensPerSecond),
-                ttftText: ttftDisplay,
-                cacheHitText: UsageViewModel.formatCacheHitRate(model.cacheHitRate),
-                cacheFillFraction: cacheFraction,
-                cacheTone: cacheTone,
-                totalTokensText: UsageViewModel.formatCompactTokens(model.totalTokens),
-                tokenBreakdownText: "\(inCompact) / \(outCompact) / \(cacheRCompact)",
-                costText: UsageViewModel.formatCostUSD(model.totalCostUSD),
-                provenanceShortText: provenanceShort,
-                showTopDivider: index > 0,
-                detail: detail
-            )
-            result.append(row)
-        }
-
-        return result
-    }
-
-    private func buildRateLines(resolvedPricing: ResolvedModelPricing?) -> [UsageRateLineSnapshot] {
-        guard let pricing = resolvedPricing else {
-            return []
-        }
-        let rates = pricing.baseRates
-        var lines: [UsageRateLineSnapshot] = [
-            UsageRateLineSnapshot(
-                label: l10n.usageDetailInput,
-                value: UsageViewModel.formatRatePerMillion(rates.inputPerMillion)
-            ),
-            UsageRateLineSnapshot(
-                label: l10n.usageDetailOutput,
-                value: UsageViewModel.formatRatePerMillion(rates.outputPerMillion)
-            )
-        ]
-        if let cacheRead = rates.cacheReadPerMillion {
-            lines.append(
-                UsageRateLineSnapshot(
-                    label: l10n.usageDetailCacheRead,
-                    value: UsageViewModel.formatRatePerMillion(cacheRead)
-                )
-            )
-        }
-        if let cacheWrite5m = rates.cacheWrite5mPerMillion {
-            lines.append(
-                UsageRateLineSnapshot(
-                    label: l10n.usageDetailCacheWrite5m,
-                    value: UsageViewModel.formatRatePerMillion(cacheWrite5m)
-                )
-            )
-        }
-        if let cacheWrite1h = rates.cacheWrite1hPerMillion {
-            lines.append(
-                UsageRateLineSnapshot(
-                    label: l10n.usageDetailCacheWrite1h,
-                    value: UsageViewModel.formatRatePerMillion(cacheWrite1h)
-                )
-            )
-        }
-        return lines
-    }
-
-    private func buildAboveTierSummary(resolvedPricing: ResolvedModelPricing?) -> String? {
-        guard let pricing = resolvedPricing, let above = pricing.aboveThreshold else {
-            return nil
-        }
-        let threshold = pricing.contextThresholdTokens ?? UsageAggregator.defaultContextThresholdTokens
-        let thresholdLabel = UsageViewModel.formatCompactTokens(threshold)
-        let inRate = UsageViewModel.formatRatePerMillion(above.inputPerMillion)
-        let outRate = UsageViewModel.formatRatePerMillion(above.outputPerMillion)
-        return ">\(thresholdLabel): \(inRate) / \(outRate)"
     }
 }
 
@@ -238,12 +68,7 @@ private struct UsageHeaderSectionView: View {
 
                 Spacer(minLength: 8)
 
-                UsagePricingStatusBadge(
-                    tone: viewModel.pricingBadgeTone,
-                    text: viewModel.pricingStatusPillText(l10n: l10n),
-                    isSpinnerVisible: viewModel.isPricingSpinnerVisible,
-                    tooltip: viewModel.pricingStatusTooltip(l10n: l10n)
-                )
+                UsagePricingStatusBadgeContainer(viewModel: viewModel, l10n: l10n)
             }
 
             HStack(spacing: 8) {
@@ -254,25 +79,48 @@ private struct UsageHeaderSectionView: View {
 
                 Spacer(minLength: 8)
 
-                HStack(spacing: 6) {
-                    HimalayaSecondaryButton(
-                        l10n.usageRefreshPrices,
-                        systemImage: "arrow.triangle.2.circlepath",
-                        isLoading: viewModel.isRefreshingPrices,
-                        isConfirmed: viewModel.isPricingRefreshConfirmed
-                    ) {
-                        viewModel.manualRefreshPrices()
-                    }
+                UsageHeaderActionButtonsView(viewModel: viewModel, l10n: l10n)
+            }
+        }
+    }
+}
 
-                    HimalayaSecondaryButton(
-                        l10n.rescan,
-                        systemImage: "arrow.clockwise",
-                        isLoading: viewModel.isScanning,
-                        isConfirmed: viewModel.isScanConfirmed
-                    ) {
-                        viewModel.manualRescan()
-                    }
-                }
+private struct UsagePricingStatusBadgeContainer: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    var body: some View {
+        UsagePricingStatusBadge(
+            tone: viewModel.pricingBadgeTone,
+            text: viewModel.pricingStatusPillText(l10n: l10n),
+            isSpinnerVisible: viewModel.isPricingSpinnerVisible,
+            tooltip: viewModel.pricingStatusTooltip(l10n: l10n)
+        )
+    }
+}
+
+private struct UsageHeaderActionButtonsView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    var body: some View {
+        HStack(spacing: 6) {
+            HimalayaSecondaryButton(
+                l10n.usageRefreshPrices,
+                systemImage: "arrow.triangle.2.circlepath",
+                isLoading: viewModel.isRefreshingPrices,
+                isConfirmed: viewModel.isPricingRefreshConfirmed
+            ) {
+                viewModel.manualRefreshPrices()
+            }
+
+            HimalayaSecondaryButton(
+                l10n.rescan,
+                systemImage: "arrow.clockwise",
+                isLoading: viewModel.isScanning,
+                isConfirmed: viewModel.isScanConfirmed
+            ) {
+                viewModel.manualRescan()
             }
         }
     }
@@ -448,6 +296,15 @@ private struct UsageMethodologyItem: View {
 
 // MARK: - 4-Metric Flat Hairline Hero Strip
 
+private struct UsageHeroMetricStripSection: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    var body: some View {
+        UsageHeroMetricStripView(snapshot: viewModel.snapshot, l10n: l10n)
+    }
+}
+
 private struct UsageHeroMetricStripView: View {
     let snapshot: UsageAggregateSnapshot
     let l10n: L10n
@@ -606,137 +463,127 @@ private enum UsageTableColumns {
     static let spacing: CGFloat = 6
 }
 
-private struct UsageRateLineSnapshot: Sendable, Equatable {
-    let label: String
-    let value: String
+/// Narrowly scoped `@Observable` container for the models table:
+/// When populated, reads ONLY `rowSnapshots(l10n:)` (backed by `rowDataRevision`) and `sortKey`,
+/// shielding the table from spinner, confirmation, pricing status, and error-banner invalidations.
+private struct UsageModelsTableContainerView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let rows = viewModel.rowSnapshots(l10n: l10n)
+
+        VStack(alignment: .leading, spacing: 0) {
+            HimalayaSectionHeader(index: "01", title: l10n.usageSectionModels)
+
+            ConcentricCard {
+                if rows.isEmpty {
+                    UsageModelsEmptyStateView(
+                        viewModel: viewModel,
+                        l10n: l10n,
+                        isDark: isDark
+                    )
+                } else {
+                    UsageModelsTableSectionView(
+                        rows: rows,
+                        activeSortKey: viewModel.sortKey,
+                        l10n: l10n,
+                        isDark: isDark
+                    ) { key in
+                        viewModel.selectSortKey(key)
+                    }
+                }
+            }
+        }
+    }
 }
 
-private struct UsageModelDetailSnapshot: Sendable, Equatable {
-    let displayName: String
-    let canonicalFamilyID: String
-    let sourceLabel: String
-    let sourceValue: String
-    let unitRatesHeader: String
-    let rateLines: [UsageRateLineSnapshot]
-    let aboveTierLabel: String?
-    let aboveTierValue: String?
-    let unpricedHint: String?
-    let telemetryHeader: String
-    let requestsLabel: String
-    let requestsValue: String
-    let inputLabel: String
-    let inputValue: String
-    let outputLabel: String
-    let outputValue: String
-    let thinkingLabel: String?
-    let thinkingValue: String?
-    let cacheReadLabel: String
-    let cacheReadValue: String
-    let cacheWriteLabel: String?
-    let cacheWriteValue: String?
-    let decodeSpeedLabel: String
-    let decodeSpeedValue: String
-    let e2eSpeedLabel: String
-    let e2eSpeedValue: String
-    let ttftLabel: String
-    let ttftValue: String
-}
+private struct UsageModelsEmptyStateView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+    let isDark: Bool
 
-private struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
-    let id: String
-    let displayName: String
-    let requestsSubtitle: String
-    let isUnpriced: Bool
-    let unpricedShortLabel: String
-    let hasHistoricalRateBadge: Bool
-    let decodeSpeedText: String
-    let ttftText: String
-    let cacheHitText: String
-    let cacheFillFraction: Double?
-    let cacheTone: UsageCacheTone
-    let totalTokensText: String
-    let tokenBreakdownText: String
-    let costText: String
-    let provenanceShortText: String
-    let showTopDivider: Bool
-    let detail: UsageModelDetailSnapshot
+    var body: some View {
+        let isInitialScanning = viewModel.telemetryMachine.snapshotPresence == .none
+            && viewModel.isScanSpinnerVisible
+
+        if isInitialScanning {
+            VStack(spacing: 10) {
+                ProgressView()
+                    .controlSize(.small)
+                Text(l10n.usageScanning)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+            }
+            .frame(maxWidth: .infinity, minHeight: 148)
+        } else {
+            VStack(spacing: 12) {
+                UsageModuleMark(size: 28, isSelected: false)
+
+                Text(l10n.usageEmptyWindow)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+
+                HStack(spacing: 8) {
+                    if viewModel.selectedTimeRange != .all {
+                        HimalayaSecondaryButton(
+                            l10n.usageShowAllRange,
+                            systemImage: "calendar"
+                        ) {
+                            viewModel.selectedTimeRange = .all
+                        }
+                    }
+
+                    HimalayaSecondaryButton(
+                        l10n.rescan,
+                        systemImage: "arrow.clockwise",
+                        isLoading: viewModel.isScanning,
+                        isConfirmed: viewModel.isScanConfirmed
+                    ) {
+                        viewModel.manualRescan()
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .padding(.vertical, 28)
+        }
+    }
 }
 
 private struct UsageModelsTableSectionView: View {
     let rows: [UsageModelRowSnapshot]
     let activeSortKey: UsageModelSortKey
-    let selectedTimeRange: UsageTimeRange
-    let isInitialScanning: Bool
-    let isScanning: Bool
-    let isScanConfirmed: Bool
     let l10n: L10n
     let isDark: Bool
     let onSelectSort: @MainActor (UsageModelSortKey) -> Void
-    let onRescan: @MainActor () -> Void
-    let onShowAllRange: @MainActor () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "01", title: l10n.usageSectionModels)
+        UsageTableHeaderRowView(
+            activeSortKey: activeSortKey,
+            l10n: l10n,
+            isDark: isDark,
+            onSelectSort: onSelectSort
+        )
 
-            ConcentricCard {
-                if isInitialScanning {
-                    VStack(spacing: 10) {
-                        ProgressView()
-                            .controlSize(.small)
-                        Text(l10n.usageScanning)
-                            .font(.system(size: 12.5, weight: .medium))
-                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    }
-                    .frame(maxWidth: .infinity, minHeight: 148)
-                } else if rows.isEmpty {
-                    VStack(spacing: 12) {
-                        UsageModuleMark(size: 28, isSelected: false)
+        HimalayaRowDivider()
 
-                        Text(l10n.usageEmptyWindow)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
-
-                        HStack(spacing: 8) {
-                            if selectedTimeRange != .all {
-                                HimalayaSecondaryButton(
-                                    l10n.usageShowAllRange,
-                                    systemImage: "calendar"
-                                ) {
-                                    onShowAllRange()
-                                }
-                            }
-
-                            HimalayaSecondaryButton(
-                                l10n.rescan,
-                                systemImage: "arrow.clockwise",
-                                isLoading: isScanning,
-                                isConfirmed: isScanConfirmed
-                            ) {
-                                onRescan()
-                            }
-                        }
-                    }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 28)
-                } else {
-                    UsageTableHeaderRowView(
-                        activeSortKey: activeSortKey,
-                        l10n: l10n,
-                        isDark: isDark,
-                        onSelectSort: onSelectSort
-                    )
-
-                    HimalayaRowDivider()
-
-                    VStack(alignment: .leading, spacing: 0) {
-                        ForEach(rows) { @Sendable row in
-                            UsageModelRowView(row: row, isDark: isDark)
-                        }
-                    }
-                }
+        LazyVStack(alignment: .leading, spacing: 0) {
+            ForEach(rows) { @Sendable row in
+                UsageModelRowView(row: row, isDark: isDark)
             }
         }
+    }
+}
+
+private struct UsageScanErrorSlotView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    var body: some View {
+        ReservedErrorSlot(message: viewModel.localizedScanErrorBanner(l10n: l10n))
     }
 }
 

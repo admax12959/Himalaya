@@ -775,5 +775,38 @@ struct DesignSystemContractTests {
         #expect(!vmSource.contains("var isLoading"))
         #expect(!vmSource.contains("var hasError"))
         #expect(!vmSource.contains("var isReady"))
+
+        // Performance contracts: zero NumberFormatter allocations, memoized row snapshots, narrow @Observable scope, and LazyVStack virtualization
+        #expect(!vmSource.contains("NumberFormatter"), "UsageViewModel must use pure-Swift zero-ICU formatting without NumberFormatter allocations")
+        #expect(!viewSource.contains("NumberFormatter"), "UsageModuleView must not allocate NumberFormatter")
+        #expect(vmSource.contains("@ObservationIgnored private var rowSnapshotCache"), "UsageViewModel must memoize row snapshots in an @ObservationIgnored cache")
+        #expect(vmSource.contains("public private(set) var rowDataRevision: UInt64"), "UsageViewModel must expose a narrow rowDataRevision tracker")
+        #expect(vmSource.contains("public func rowSnapshots(l10n: L10n) -> [UsageModelRowSnapshot]"))
+
+        let rootBlock = try #require(structBlock(named: "public struct UsageModuleView", in: viewSource))
+        let forbiddenRootReads = [
+            "viewModel.snapshot",
+            "viewModel.sortedModels",
+            "viewModel.sortKey",
+            "viewModel.selectedTimeRange",
+            "viewModel.isScanSpinnerVisible",
+            "viewModel.isScanning",
+            "viewModel.isScanConfirmed",
+            "viewModel.localizedScanErrorBanner",
+            "buildRowSnapshots("
+        ]
+        for forbidden in forbiddenRootReads {
+            #expect(
+                !rootBlock.contains(forbidden),
+                "UsageModuleView root body must stay @Observable-isolated and never read `\(forbidden)`"
+            )
+        }
+        #expect(rootBlock.contains("UsageHeaderSectionView("))
+        #expect(rootBlock.contains("UsageHeroMetricStripSection("))
+        #expect(rootBlock.contains("UsageModelsTableContainerView("))
+        #expect(rootBlock.contains("UsageScanErrorSlotView("))
+
+        let tableBlock = try #require(structBlock(named: "private struct UsageModelsTableSectionView", in: viewSource))
+        #expect(tableBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageModelsTableSectionView must virtualize model rows with LazyVStack")
     }
 }

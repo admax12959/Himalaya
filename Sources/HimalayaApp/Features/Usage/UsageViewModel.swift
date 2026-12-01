@@ -146,6 +146,167 @@ private enum UsageTriggerOrigin: Sendable, Equatable {
     case manual
 }
 
+// MARK: - Pre-Formatted Pure-Value Row Snapshots (DisplayLink-Safe & Memoized)
+
+public struct UsageRateLineSnapshot: Sendable, Equatable {
+    public let label: String
+    public let value: String
+
+    public init(label: String, value: String) {
+        self.label = label
+        self.value = value
+    }
+}
+
+public struct UsageModelDetailSnapshot: Sendable, Equatable {
+    public let displayName: String
+    public let canonicalFamilyID: String
+    public let sourceLabel: String
+    public let sourceValue: String
+    public let unitRatesHeader: String
+    public let rateLines: [UsageRateLineSnapshot]
+    public let aboveTierLabel: String?
+    public let aboveTierValue: String?
+    public let unpricedHint: String?
+    public let telemetryHeader: String
+    public let requestsLabel: String
+    public let requestsValue: String
+    public let inputLabel: String
+    public let inputValue: String
+    public let outputLabel: String
+    public let outputValue: String
+    public let thinkingLabel: String?
+    public let thinkingValue: String?
+    public let cacheReadLabel: String
+    public let cacheReadValue: String
+    public let cacheWriteLabel: String?
+    public let cacheWriteValue: String?
+    public let decodeSpeedLabel: String
+    public let decodeSpeedValue: String
+    public let e2eSpeedLabel: String
+    public let e2eSpeedValue: String
+    public let ttftLabel: String
+    public let ttftValue: String
+
+    public init(
+        displayName: String,
+        canonicalFamilyID: String,
+        sourceLabel: String,
+        sourceValue: String,
+        unitRatesHeader: String,
+        rateLines: [UsageRateLineSnapshot],
+        aboveTierLabel: String?,
+        aboveTierValue: String?,
+        unpricedHint: String?,
+        telemetryHeader: String,
+        requestsLabel: String,
+        requestsValue: String,
+        inputLabel: String,
+        inputValue: String,
+        outputLabel: String,
+        outputValue: String,
+        thinkingLabel: String?,
+        thinkingValue: String?,
+        cacheReadLabel: String,
+        cacheReadValue: String,
+        cacheWriteLabel: String?,
+        cacheWriteValue: String?,
+        decodeSpeedLabel: String,
+        decodeSpeedValue: String,
+        e2eSpeedLabel: String,
+        e2eSpeedValue: String,
+        ttftLabel: String,
+        ttftValue: String
+    ) {
+        self.displayName = displayName
+        self.canonicalFamilyID = canonicalFamilyID
+        self.sourceLabel = sourceLabel
+        self.sourceValue = sourceValue
+        self.unitRatesHeader = unitRatesHeader
+        self.rateLines = rateLines
+        self.aboveTierLabel = aboveTierLabel
+        self.aboveTierValue = aboveTierValue
+        self.unpricedHint = unpricedHint
+        self.telemetryHeader = telemetryHeader
+        self.requestsLabel = requestsLabel
+        self.requestsValue = requestsValue
+        self.inputLabel = inputLabel
+        self.inputValue = inputValue
+        self.outputLabel = outputLabel
+        self.outputValue = outputValue
+        self.thinkingLabel = thinkingLabel
+        self.thinkingValue = thinkingValue
+        self.cacheReadLabel = cacheReadLabel
+        self.cacheReadValue = cacheReadValue
+        self.cacheWriteLabel = cacheWriteLabel
+        self.cacheWriteValue = cacheWriteValue
+        self.decodeSpeedLabel = decodeSpeedLabel
+        self.decodeSpeedValue = decodeSpeedValue
+        self.e2eSpeedLabel = e2eSpeedLabel
+        self.e2eSpeedValue = e2eSpeedValue
+        self.ttftLabel = ttftLabel
+        self.ttftValue = ttftValue
+    }
+}
+
+public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let displayName: String
+    public let requestsSubtitle: String
+    public let isUnpriced: Bool
+    public let unpricedShortLabel: String
+    public let hasHistoricalRateBadge: Bool
+    public let decodeSpeedText: String
+    public let ttftText: String
+    public let cacheHitText: String
+    public let cacheFillFraction: Double?
+    public let cacheTone: UsageCacheTone
+    public let totalTokensText: String
+    public let tokenBreakdownText: String
+    public let costText: String
+    public let provenanceShortText: String
+    public let showTopDivider: Bool
+    public let detail: UsageModelDetailSnapshot
+
+    public init(
+        id: String,
+        displayName: String,
+        requestsSubtitle: String,
+        isUnpriced: Bool,
+        unpricedShortLabel: String,
+        hasHistoricalRateBadge: Bool,
+        decodeSpeedText: String,
+        ttftText: String,
+        cacheHitText: String,
+        cacheFillFraction: Double?,
+        cacheTone: UsageCacheTone,
+        totalTokensText: String,
+        tokenBreakdownText: String,
+        costText: String,
+        provenanceShortText: String,
+        showTopDivider: Bool,
+        detail: UsageModelDetailSnapshot
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.requestsSubtitle = requestsSubtitle
+        self.isUnpriced = isUnpriced
+        self.unpricedShortLabel = unpricedShortLabel
+        self.hasHistoricalRateBadge = hasHistoricalRateBadge
+        self.decodeSpeedText = decodeSpeedText
+        self.ttftText = ttftText
+        self.cacheHitText = cacheHitText
+        self.cacheFillFraction = cacheFillFraction
+        self.cacheTone = cacheTone
+        self.totalTokensText = totalTokensText
+        self.tokenBreakdownText = tokenBreakdownText
+        self.costText = costText
+        self.provenanceShortText = provenanceShortText
+        self.showTopDivider = showTopDivider
+        self.detail = detail
+    }
+}
+
 // MARK: - UsageViewModel
 
 @MainActor
@@ -153,6 +314,8 @@ private enum UsageTriggerOrigin: Sendable, Equatable {
 public final class UsageViewModel {
     private nonisolated static let logger = Logger(subsystem: "dev.himalaya.app", category: "UsageViewModel")
     private nonisolated static let posixLocale = Locale(identifier: "en_US_POSIX")
+    private nonisolated static let usdSubMilliThreshold = Decimal(sign: .plus, exponent: -3, significand: 1)
+    private nonisolated static let usdCentThreshold = Decimal(sign: .plus, exponent: -2, significand: 1)
     private nonisolated static let spinnerDelayMs: Int = 150
     private nonisolated static let confirmationDurationMs: Int = 1_200
 
@@ -168,6 +331,7 @@ public final class UsageViewModel {
     public private(set) var snapshot: UsageAggregateSnapshot
     public private(set) var sortedModels: [ModelUsageSummary]
     public private(set) var catalog: PricingCatalog
+    public private(set) var rowDataRevision: UInt64 = 0
     public private(set) var lastPricingRefreshedAt: Date?
     public private(set) var backoffUntil: Date?
     public private(set) var lastScanErrorMessage: String?
@@ -197,6 +361,7 @@ public final class UsageViewModel {
     @ObservationIgnored private let overrideReferenceDate: Date?
 
     @ObservationIgnored private var rawTurns: [RawUsageTurn] = []
+    @ObservationIgnored private var rowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageModelRowSnapshot])?
     @ObservationIgnored private var scanTriggerOrigin: UsageTriggerOrigin = .none
     @ObservationIgnored private var pricingTriggerOrigin: UsageTriggerOrigin = .none
     @ObservationIgnored private var scanSpinnerGeneration: UInt64 = 0
@@ -414,6 +579,21 @@ public final class UsageViewModel {
         )
     }
 
+    /// Returns memoized, pre-formatted pure-value row snapshots for `UsageModelsTableSectionView`.
+    /// Tracks ONLY `rowDataRevision` (and rebuilds lazily on revision or `l10n.lang` change) without
+    /// mutating any `@Observable` property during SwiftUI `body` evaluation.
+    public func rowSnapshots(l10n: L10n) -> [UsageModelRowSnapshot] {
+        let revision = rowDataRevision
+        if let cached = rowSnapshotCache,
+           cached.revision == revision,
+           cached.language == l10n.lang {
+            return cached.rows
+        }
+        let built = buildRowSnapshots(models: sortedModels, l10n: l10n)
+        rowSnapshotCache = (revision: revision, language: l10n.lang, rows: built)
+        return built
+    }
+
     /// Localized error banner message (only scan failures disrupt the footer error slot;
     /// pricing backoff stays calmly in the pricing status pill so local telemetry remains uninterrupted).
     public func localizedScanErrorBanner(l10n: L10n) -> String? {
@@ -479,30 +659,20 @@ public final class UsageViewModel {
         guard let cost, !cost.isNaN else {
             return "—"
         }
-        let value = NSDecimalNumber(decimal: cost).doubleValue
-        if !value.isFinite {
-            return "—"
-        }
-        if value <= 0 {
+        if cost <= .zero {
             return "$0.00"
         }
-        if value < 0.001 {
+        if cost < usdSubMilliThreshold {
             return "<$0.001"
         }
-        if value < 0.01 {
-            return String(format: "$%.3f", locale: posixLocale, value)
+        var source = cost
+        var rounded = Decimal()
+        if cost < usdCentThreshold {
+            NSDecimalRound(&rounded, &source, 3, .bankers)
+            return formatGroupedDecimalUSD(rounded, fractionDigits: 3)
         }
-        if value < 1_000 {
-            return String(format: "$%.2f", locale: posixLocale, value)
-        }
-        let formatter = NumberFormatter()
-        formatter.locale = posixLocale
-        formatter.numberStyle = .decimal
-        formatter.minimumFractionDigits = 2
-        formatter.maximumFractionDigits = 2
-        let formatted = formatter.string(from: NSNumber(value: value))
-            ?? String(format: "%.2f", locale: posixLocale, value)
-        return "$\(formatted)"
+        NSDecimalRound(&rounded, &source, 2, .bankers)
+        return formatGroupedDecimalUSD(rounded, fractionDigits: 2)
     }
 
     public nonisolated static func formatRatePerMillion(_ rate: Decimal) -> String {
@@ -541,10 +711,97 @@ public final class UsageViewModel {
     }
 
     public nonisolated static func formatExactInteger(_ count: Int64) -> String {
-        let formatter = NumberFormatter()
-        formatter.locale = posixLocale
-        formatter.numberStyle = .decimal
-        return formatter.string(from: NSNumber(value: max(0, count))) ?? "\(max(0, count))"
+        let clamped = max(0, count)
+        if clamped == 0 {
+            return "0"
+        }
+        return formatGroupedUInt64(UInt64(clamped))
+    }
+
+    /// Pure-Swift zero-ICU ASCII thousand-separator formatter (`1,234,567`).
+    /// Uses inline SmallString storage with zero heap allocation for values up to `999,999,999,999`.
+    private nonisolated static func formatGroupedUInt64(_ value: UInt64) -> String {
+        var tmp = value
+        var digitCount = 0
+        while tmp > 0 {
+            tmp /= 10
+            digitCount += 1
+        }
+        let byteCount = digitCount + (digitCount - 1) / 3
+        return String(unsafeUninitializedCapacity: byteCount) { buffer in
+            var remaining = value
+            var writeIdx = byteCount
+            var groupDigits = 0
+            while remaining > 0 {
+                if groupDigits == 3 {
+                    writeIdx -= 1
+                    buffer[writeIdx] = 0x2C // ','
+                    groupDigits = 0
+                }
+                let digit = UInt8(remaining % 10)
+                remaining /= 10
+                writeIdx -= 1
+                buffer[writeIdx] = 0x30 &+ digit // '0' + digit
+                groupDigits += 1
+            }
+            return byteCount
+        }
+    }
+
+    /// Pure-Swift zero-ICU POSIX USD currency formatter with `,` grouping and exact fixed fractional digits.
+    private nonisolated static func formatGroupedDecimalUSD(_ rounded: Decimal, fractionDigits: Int) -> String {
+        var copy = rounded
+        let raw = NSDecimalString(&copy, nil)
+        let utf8 = raw.utf8
+
+        let dotIndex = utf8.firstIndex(of: 0x2E) // '.'
+        let intSlice = dotIndex.map { utf8[..<$0] } ?? utf8[...]
+        let fracSlice = dotIndex.map { utf8[utf8.index(after: $0)...] } ?? utf8[utf8.endIndex..<utf8.endIndex]
+
+        let hasIntDigits = !intSlice.isEmpty
+        let intCount = hasIntDigits ? intSlice.count : 1
+        let commaCount = intCount > 3 ? (intCount - 1) / 3 : 0
+        let totalBytes = 1 + intCount + commaCount + 1 + fractionDigits
+
+        return String(unsafeUninitializedCapacity: totalBytes) { buffer in
+            var writeIdx = 0
+            buffer[writeIdx] = 0x24 // '$'
+            writeIdx += 1
+
+            if hasIntDigits {
+                var digitOffset = 0
+                for byte in intSlice {
+                    if digitOffset > 0 && (intCount - digitOffset) % 3 == 0 {
+                        buffer[writeIdx] = 0x2C // ','
+                        writeIdx += 1
+                    }
+                    buffer[writeIdx] = byte
+                    writeIdx += 1
+                    digitOffset += 1
+                }
+            } else {
+                buffer[writeIdx] = 0x30 // '0'
+                writeIdx += 1
+            }
+
+            buffer[writeIdx] = 0x2E // '.'
+            writeIdx += 1
+
+            var fracWritten = 0
+            for byte in fracSlice {
+                if fracWritten >= fractionDigits { break }
+                buffer[writeIdx] = byte
+                writeIdx += 1
+                fracWritten += 1
+            }
+            while fracWritten < fractionDigits {
+                buffer[writeIdx] = 0x30 // '0'
+                writeIdx += 1
+                fracWritten += 1
+            }
+
+            return writeIdx
+        }
     }
 
     public nonisolated static func formatCacheHitRate(_ rate: Double?) -> String {
@@ -670,6 +927,8 @@ public final class UsageViewModel {
         }
         if !rawTurns.isEmpty {
             reaggregateInMemory()
+        } else {
+            bumpRowDataRevision()
         }
     }
 
@@ -864,6 +1123,7 @@ public final class UsageViewModel {
         if rawTurns.isEmpty, let overrideSnapshot {
             snapshot = overrideSnapshot
             sortedModels = overrideSnapshot.sortedModels(by: sortKey)
+            bumpRowDataRevision()
             return
         }
         let referenceDate = now ?? effectiveReferenceDate
@@ -875,10 +1135,166 @@ public final class UsageViewModel {
         )
         snapshot = updated
         sortedModels = updated.sortedModels(by: sortKey)
+        bumpRowDataRevision()
     }
 
     private func resortInMemory() {
         sortedModels = snapshot.sortedModels(by: sortKey)
+        bumpRowDataRevision()
+    }
+
+    private func bumpRowDataRevision() {
+        rowDataRevision &+= 1
+        rowSnapshotCache = nil
+    }
+
+    /// Pre-computes all formatted strings, fractions, tones, and hover-detail snapshots on `@MainActor`
+    /// once per `(rowDataRevision, l10n.lang)` before entering `ForEach`, guaranteeing zero per-body
+    /// string allocations and zero `@MainActor` executor checks on the DisplayLink thread.
+    private func buildRowSnapshots(models: [ModelUsageSummary], l10n: L10n) -> [UsageModelRowSnapshot] {
+        var result: [UsageModelRowSnapshot] = []
+        result.reserveCapacity(models.count)
+
+        for (index, model) in models.enumerated() {
+            let resolvedPricing = resolvedPricing(for: model)
+            let isUnpriced = !model.costProvenance.isPriced || model.totalCostUSD == nil
+            let provenanceShort: String = if let tier = model.costProvenance.sourceTier {
+                l10n.usageSourceTierShort(tier)
+            } else {
+                l10n.usageUnpricedShort
+            }
+            let provenanceFull: String = if let tier = model.costProvenance.sourceTier {
+                l10n.usageSourceTierLabel(tier)
+            } else {
+                l10n.usageUnpricedShort
+            }
+
+            let cacheTone = UsageCacheTone.classify(model.cacheHitRate)
+            let cacheFraction: Double? = model.cacheHitRate.map { min(max($0, 0.0), 1.0) }
+            let ttftFormatted = Self.formatLatencyMs(model.medianTTFTMs)
+            let ttftDisplay = model.medianTTFTMs != nil ? "TTFT \(ttftFormatted)" : "—"
+
+            let inCompact = Self.formatCompactTokens(model.inputTokens)
+            let outCompact = Self.formatCompactTokens(model.outputTokens)
+            let cacheRCompact = Self.formatCompactTokens(model.cacheReadTokens)
+
+            let rateItems = buildRateLines(resolvedPricing: resolvedPricing, l10n: l10n)
+            let aboveTierSummary = buildAboveTierSummary(resolvedPricing: resolvedPricing)
+
+            let detail = UsageModelDetailSnapshot(
+                displayName: model.displayName,
+                canonicalFamilyID: model.canonicalFamilyID,
+                sourceLabel: l10n.usageDetailSource,
+                sourceValue: provenanceFull,
+                unitRatesHeader: l10n.usageDetailUnitRates,
+                rateLines: rateItems,
+                aboveTierLabel: aboveTierSummary != nil ? l10n.usageDetailAboveTier : nil,
+                aboveTierValue: aboveTierSummary,
+                unpricedHint: isUnpriced ? l10n.usageDetailUnpricedHint : nil,
+                telemetryHeader: l10n.usageDetailTelemetry,
+                requestsLabel: l10n.usageColRequests,
+                requestsValue: Self.formatExactInteger(Int64(model.requestCount)),
+                inputLabel: l10n.usageDetailInput,
+                inputValue: Self.formatExactInteger(model.inputTokens),
+                outputLabel: l10n.usageDetailOutput,
+                outputValue: Self.formatExactInteger(model.outputTokens),
+                thinkingLabel: model.thinkingTokens > 0 ? l10n.usageDetailThinking : nil,
+                thinkingValue: model.thinkingTokens > 0
+                    ? Self.formatExactInteger(model.thinkingTokens)
+                    : nil,
+                cacheReadLabel: l10n.usageDetailCacheRead,
+                cacheReadValue: Self.formatExactInteger(model.cacheReadTokens),
+                cacheWriteLabel: model.cacheWriteTokens > 0 ? l10n.usageDetailCacheWrite5m : nil,
+                cacheWriteValue: model.cacheWriteTokens > 0
+                    ? Self.formatExactInteger(model.cacheWriteTokens)
+                    : nil,
+                decodeSpeedLabel: l10n.usageMethodologyDecodeTitle,
+                decodeSpeedValue: Self.formatSpeedWithUnit(model.decodeTokensPerSecond),
+                e2eSpeedLabel: l10n.usageDetailE2ESpeed,
+                e2eSpeedValue: Self.formatSpeedWithUnit(model.e2eTokensPerSecond),
+                ttftLabel: l10n.usageMethodologyTTFTTitle,
+                ttftValue: ttftFormatted
+            )
+
+            let row = UsageModelRowSnapshot(
+                id: model.canonicalFamilyID,
+                displayName: model.displayName,
+                requestsSubtitle: "\(model.requestCount) \(l10n.usageRequestsShort)",
+                isUnpriced: isUnpriced,
+                unpricedShortLabel: l10n.usageUnpricedShort,
+                hasHistoricalRateBadge: model.costProvenance.sourceTier == .rateSchedule,
+                decodeSpeedText: Self.formatSpeedWithUnit(model.decodeTokensPerSecond),
+                ttftText: ttftDisplay,
+                cacheHitText: Self.formatCacheHitRate(model.cacheHitRate),
+                cacheFillFraction: cacheFraction,
+                cacheTone: cacheTone,
+                totalTokensText: Self.formatCompactTokens(model.totalTokens),
+                tokenBreakdownText: "\(inCompact) / \(outCompact) / \(cacheRCompact)",
+                costText: Self.formatCostUSD(model.totalCostUSD),
+                provenanceShortText: provenanceShort,
+                showTopDivider: index > 0,
+                detail: detail
+            )
+            result.append(row)
+        }
+
+        return result
+    }
+
+    private func buildRateLines(
+        resolvedPricing: ResolvedModelPricing?,
+        l10n: L10n
+    ) -> [UsageRateLineSnapshot] {
+        guard let pricing = resolvedPricing else {
+            return []
+        }
+        let rates = pricing.baseRates
+        var lines: [UsageRateLineSnapshot] = [
+            UsageRateLineSnapshot(
+                label: l10n.usageDetailInput,
+                value: Self.formatRatePerMillion(rates.inputPerMillion)
+            ),
+            UsageRateLineSnapshot(
+                label: l10n.usageDetailOutput,
+                value: Self.formatRatePerMillion(rates.outputPerMillion)
+            )
+        ]
+        if let cacheRead = rates.cacheReadPerMillion {
+            lines.append(
+                UsageRateLineSnapshot(
+                    label: l10n.usageDetailCacheRead,
+                    value: Self.formatRatePerMillion(cacheRead)
+                )
+            )
+        }
+        if let cacheWrite5m = rates.cacheWrite5mPerMillion {
+            lines.append(
+                UsageRateLineSnapshot(
+                    label: l10n.usageDetailCacheWrite5m,
+                    value: Self.formatRatePerMillion(cacheWrite5m)
+                )
+            )
+        }
+        if let cacheWrite1h = rates.cacheWrite1hPerMillion {
+            lines.append(
+                UsageRateLineSnapshot(
+                    label: l10n.usageDetailCacheWrite1h,
+                    value: Self.formatRatePerMillion(cacheWrite1h)
+                )
+            )
+        }
+        return lines
+    }
+
+    private func buildAboveTierSummary(resolvedPricing: ResolvedModelPricing?) -> String? {
+        guard let pricing = resolvedPricing, let above = pricing.aboveThreshold else {
+            return nil
+        }
+        let threshold = pricing.contextThresholdTokens ?? UsageAggregator.defaultContextThresholdTokens
+        let thresholdLabel = Self.formatCompactTokens(threshold)
+        let inRate = Self.formatRatePerMillion(above.inputPerMillion)
+        let outRate = Self.formatRatePerMillion(above.outputPerMillion)
+        return ">\(thresholdLabel): \(inRate) / \(outRate)"
     }
 
     private func startScanSpinnerDelay() {
