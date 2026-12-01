@@ -4,6 +4,7 @@ import HimalayaDesign
 public enum WorkspaceModuleID: String, CaseIterable, Identifiable, Sendable, Hashable {
     case proxy
     case antigravity
+    case usage
     case logs
     case settings
 
@@ -25,6 +26,7 @@ public struct WorkspaceModuleDescriptor: Identifiable, Sendable, Equatable {
         switch id {
         case .proxy: return l10n.moduleProxy
         case .antigravity: return l10n.moduleAntigravity
+        case .usage: return l10n.moduleUsage
         case .logs: return l10n.moduleLogs
         case .settings: return l10n.moduleSettings
         }
@@ -38,6 +40,8 @@ public struct WorkspaceModuleDescriptor: Identifiable, Sendable, Equatable {
                 : "point.3.connected.trianglepath.dotted"
         case .antigravity:
             isSelected ? "paperplane.fill" : "paperplane"
+        case .usage:
+            isSelected ? "chart.bar.fill" : "chart.bar"
         case .logs:
             isSelected ? "apple.terminal.fill" : "apple.terminal"
         case .settings:
@@ -57,7 +61,8 @@ public enum WorkspaceModuleRegistry {
     public static let allModules: [WorkspaceModuleDescriptor] = [
         WorkspaceModuleDescriptor(id: .proxy, shortcutKey: "1", isPrimary: true),
         WorkspaceModuleDescriptor(id: .antigravity, shortcutKey: "2", isPrimary: true),
-        WorkspaceModuleDescriptor(id: .logs, shortcutKey: "3", isPrimary: true),
+        WorkspaceModuleDescriptor(id: .usage, shortcutKey: "3", isPrimary: true),
+        WorkspaceModuleDescriptor(id: .logs, shortcutKey: "4", isPrimary: true),
         WorkspaceModuleDescriptor(id: .settings, shortcutKey: ",", isPrimary: false)
     ]
 

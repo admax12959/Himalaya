@@ -234,6 +234,7 @@ struct HimalayaDesktopApp: App {
     @State private var preferencesController: AppPreferencesController
     @State private var proxyHubViewModel: ProxyHubViewModel
     @State private var antigravityViewModel: AntigravityViewModel
+    @State private var usageViewModel: UsageViewModel
     @State private var logsViewModel: LogsViewModel
     @State private var appUpdateViewModel: AppUpdateViewModel
     @State private var navigationState = WorkspaceNavigationState()
@@ -247,11 +248,13 @@ struct HimalayaDesktopApp: App {
         let l10nProvider: @MainActor () -> L10n = { prefs.l10n }
         let proxyVM = ProxyHubViewModel(paths: paths, l10nProvider: l10nProvider)
         let agVM = AntigravityViewModel(proxyHub: proxyVM, paths: paths, l10nProvider: l10nProvider)
+        let usageVM = UsageViewModel(proxyHub: proxyVM, paths: paths, enableIO: true)
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
         let updateVM = AppUpdateViewModel(proxyHub: proxyVM, enableIO: true)
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)
         _antigravityViewModel = State(initialValue: agVM)
+        _usageViewModel = State(initialValue: usageVM)
         _logsViewModel = State(initialValue: logsVM)
         _appUpdateViewModel = State(initialValue: updateVM)
     }
@@ -262,6 +265,7 @@ struct HimalayaDesktopApp: App {
                 preferencesController: preferencesController,
                 proxyHubViewModel: proxyHubViewModel,
                 antigravityViewModel: antigravityViewModel,
+                usageViewModel: usageViewModel,
                 logsViewModel: logsViewModel,
                 appUpdateViewModel: appUpdateViewModel,
                 navigationState: navigationState

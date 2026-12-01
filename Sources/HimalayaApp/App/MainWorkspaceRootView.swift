@@ -25,6 +25,7 @@ struct MainWorkspaceRootView: View {
     @Bindable var preferencesController: AppPreferencesController
     @Bindable var proxyHubViewModel: ProxyHubViewModel
     @Bindable var antigravityViewModel: AntigravityViewModel
+    @Bindable var usageViewModel: UsageViewModel
     @Bindable var logsViewModel: LogsViewModel
     @Bindable var appUpdateViewModel: AppUpdateViewModel
     @Bindable var navigationState: WorkspaceNavigationState
@@ -43,9 +44,16 @@ struct MainWorkspaceRootView: View {
             colorScheme: effectiveScheme
         )
         let l10n = preferencesController.l10n
-        let moduleBadges: [WorkspaceModuleID: StatusDotTone] = proxyHubViewModel.sidebarBadgeTone.map {
-            [.proxy: $0]
-        } ?? [:]
+        let moduleBadges: [WorkspaceModuleID: StatusDotTone] = {
+            var badges: [WorkspaceModuleID: StatusDotTone] = [:]
+            if let proxyBadge = proxyHubViewModel.sidebarBadgeTone {
+                badges[.proxy] = proxyBadge
+            }
+            if let usageBadge = usageViewModel.sidebarBadgeTone {
+                badges[.usage] = usageBadge
+            }
+            return badges
+        }()
 
         AppShellView(
             selectedModule: $navigationState.selectedModule,
@@ -65,6 +73,8 @@ struct MainWorkspaceRootView: View {
                 ) {
                     navigationState.selectModule(.logs)
                 }
+            case .usage:
+                UsageModuleView(viewModel: usageViewModel, l10n: l10n)
             case .logs:
                 LogsModuleView(viewModel: logsViewModel, l10n: l10n)
             case .settings:
@@ -83,6 +93,8 @@ struct MainWorkspaceRootView: View {
                 }
             case .antigravity:
                 antigravityViewModel.refreshDiskState()
+            case .usage:
+                usageViewModel.activateIfNeeded()
             case .logs, .settings:
                 break
             }

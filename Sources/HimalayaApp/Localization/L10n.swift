@@ -60,6 +60,7 @@ public struct L10n: Sendable, Equatable {
     public var menuWorkspace: String { t(en: "Workspace", zhHans: "工作区", zhHant: "工作區", ja: "ワークスペース", de: "Arbeitsbereich") }
     public var moduleProxy: String { t(en: "Proxy", zhHans: "代理", zhHant: "代理", ja: "プロキシ", de: "Proxy") }
     public var moduleAntigravity: String { "Antigravity" }
+    public var moduleUsage: String { t(en: "Usage", zhHans: "用量", zhHant: "用量", ja: "使用量", de: "Nutzung") }
     public var moduleLogs: String { t(en: "Logs", zhHans: "日志", zhHant: "日誌", ja: "ログ", de: "Protokolle") }
     public var moduleSettings: String { t(en: "Settings", zhHans: "设置", zhHant: "設定", ja: "設定", de: "Einstellungen") }
     public var toggleSidebar: String { t(en: "Toggle Sidebar", zhHans: "展开 / 收起侧边栏", zhHant: "展開 / 收合側邊欄", ja: "サイドバーを切替", de: "Seitenleiste umschalten") }
@@ -449,6 +450,185 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Storage", zhHans: "存储", zhHant: "儲存", ja: "ストレージ", de: "Speicher")
         case .system:
             return t(en: "System", zhHans: "系统", zhHant: "系統", ja: "システム", de: "System")
+        }
+    }
+
+    // MARK: - Usage & Dynamic Pricing
+    public var usageRange24H: String { "24H" }
+    public var usageRange7D: String { "7D" }
+    public var usageRange30D: String { "30D" }
+    public var usageRangeAll: String { t(en: "All", zhHans: "全部", zhHant: "全部", ja: "全期間", de: "Alle") }
+    public var usageRefreshPrices: String { t(en: "Refresh Prices", zhHans: "更新定价", zhHant: "更新定價", ja: "価格更新", de: "Preise laden") }
+    public var usagePricingOffline: String { t(en: "Offline", zhHans: "离线基准", zhHant: "離線基準", ja: "オフライン", de: "Offline") }
+    public var usagePricingFailClosed: String { "Fail-Closed" }
+    public var usageAgeJustNow: String { "<1m" }
+    public var usagePricingBundledTooltip: String {
+        t(
+            en: "Using bundled offline pricing snapshot",
+            zhHans: "当前使用内置离线定价快照",
+            zhHant: "目前使用內建離線定價快照",
+            ja: "内蔵オフライン価格スナップショットを使用中",
+            de: "Verwendet integrierten Offline-Preisschnappschuss"
+        )
+    }
+
+    public func usagePricingLiveTooltip(source: String, modelCount: Int) -> String {
+        t(
+            en: "Live pricing from \(source) (\(modelCount) models)",
+            zhHans: "实时定价来源：\(source)（\(modelCount) 个模型）",
+            zhHant: "即時定價來源：\(source)（\(modelCount) 個模型）",
+            ja: "ライブ価格ソース：\(source)（\(modelCount) モデル）",
+            de: "Live-Preise von \(source) (\(modelCount) Modelle)"
+        )
+    }
+
+    public func usagePricingStaleTooltip(source: String) -> String {
+        t(
+            en: "Cached pricing from \(source) (refresh due)",
+            zhHans: "已缓存 \(source) 定价（待刷新）",
+            zhHant: "已快取 \(source) 定價（待重新整理）",
+            ja: "\(source) のキャッシュ価格を使用中（更新予定）",
+            de: "Zwischengespeicherte Preise von \(source) (Aktualisierung fällig)"
+        )
+    }
+
+    public var usageMethodologyTitle: String { t(en: "Telemetry & Pricing", zhHans: "本地遥测与计费口径", zhHant: "本機遙測與計費口徑", ja: "計測と価格算出", de: "Telemetrie & Preise") }
+    public var usageMethodologyDecodeTitle: String { t(en: "Decode Speed", zhHans: "解码速率", zhHant: "解碼速率", ja: "デコード速度", de: "Decode-Tempo") }
+    public var usageMethodologyDecodeDetail: String {
+        t(
+            en: "Σ(Output + Thinking) / Σ(Streaming Time) on native timing steps (≥32 out, ≥400ms).",
+            zhHans: "基于原生流式耗时计算 Σ(输出 + 思考) / Σ(流式时长)，过滤短样本与缓冲尖峰。",
+            zhHant: "依據原生串流耗時計算 Σ(輸出 + 思考) / Σ(串流時長)，過濾短樣本與緩衝尖峰。",
+            ja: "ネイティブ計測ステップの Σ(出力+思考) / Σ(ストリーミング時間) で加重算出（≥32出力・≥400ms）。",
+            de: "Σ(Ausgabe + Denken) / Σ(Streaming-Zeit) für native Schritte (≥32 Tokens, ≥400ms)."
+        )
+    }
+    public var usageMethodologyTTFTTitle: String { t(en: "Median TTFT", zhHans: "中位首字延迟", zhHant: "中位首字延遲", ja: "中央値 TTFT", de: "Median-TTFT") }
+    public var usageMethodologyTTFTDetail: String {
+        t(
+            en: "Exact median time-to-first-token across native SQLite timing steps.",
+            zhHans: "取全部原生计时步骤首字延迟的精确中位数，避免长尾极值干扰。",
+            zhHant: "取全部原生計時步驟首字延遲的精確中位數，避免長尾極值干擾。",
+            ja: "SQLite 原生計測ステップの初回トークン到達時間（TTFT）の厳密な中央値。",
+            de: "Exakter Median der Zeit bis zum ersten Token über native SQLite-Schritte."
+        )
+    }
+    public var usageMethodologyCacheTitle: String { t(en: "Cache Hit Rate", zhHans: "缓存命中率", zhHant: "快取命中率", ja: "キャッシュ率", de: "Cache-Treffer") }
+    public var usageMethodologyCacheDetail: String {
+        t(
+            en: "Cache Read ÷ Total Prompt (Warm ≥70%, Partial 10–70%, Cold <10%).",
+            zhHans: "缓存读取 ÷ 总提示 Token（高效 ≥70%、部分 10–70%、冷启动 <10%）。",
+            zhHant: "快取讀取 ÷ 總提示 Token（高效 ≥70%、部分 10–70%、冷啟動 <10%）。",
+            ja: "キャッシュ読込 ÷ 総プロンプト（高効率 ≥70%、一部 10–70%、低 <10%）。",
+            de: "Cache-Lesen ÷ Gesamt-Prompt (Warm ≥70%, Teilweise 10–70%, Kalt <10%)."
+        )
+    }
+    public var usageMethodologyPrivacyDetail: String {
+        t(
+            en: "Read-only local SQLite WAL & JSONL scan. Zero writes to Antigravity files.",
+            zhHans: "纯只读扫描本机 Antigravity SQLite WAL 与 JSONL，对宿主目录零写入、零侵入。",
+            zhHant: "純唯讀掃描本機 Antigravity SQLite WAL 與 JSONL，對宿主目錄零寫入、零侵入。",
+            ja: "ローカルの Antigravity SQLite WAL と JSONL を読み取り専用で集計（書き込みゼロ）。",
+            de: "Nur-Lese-Scan lokaler Antigravity-SQLite-WAL- & JSONL-Dateien ohne Schreibzugriff."
+        )
+    }
+
+    public var usageMetricCost: String { t(en: "Est. Cost", zhHans: "预估费用", zhHant: "預估費用", ja: "推定コスト", de: "Gesch. Kosten") }
+    public var usageMetricTokens: String { t(en: "Total Tokens", zhHans: "总 Token", zhHant: "總 Token", ja: "総トークン", de: "Gesamt-Tokens") }
+    public var usageMetricCacheHit: String { t(en: "Cache Hit", zhHans: "缓存命中", zhHant: "快取命中", ja: "キャッシュ率", de: "Cache-Quote") }
+    public var usageMetricSpeed: String { t(en: "Decode Speed", zhHans: "解码速率", zhHant: "解碼速率", ja: "デコード速度", de: "Decode-Tempo") }
+    public var usageRequestsShort: String { t(en: "req", zhHans: "次", zhHant: "次", ja: "件", de: "Anfr.") }
+    public var usageUnpricedShort: String { t(en: "unpriced", zhHans: "未计价", zhHant: "未計價", ja: "未計算", de: "ohne Preis") }
+    public var usageCacheWarm: String { t(en: "Warm", zhHans: "高效", zhHant: "高效", ja: "高効率", de: "Warm") }
+    public var usageCachePartial: String { t(en: "Partial", zhHans: "部分", zhHant: "部分", ja: "一部", de: "Teilw.") }
+    public var usageCacheCold: String { t(en: "Cold", zhHans: "冷启动", zhHant: "冷啟動", ja: "低", de: "Kalt") }
+
+    public var usageSectionModels: String { t(en: "Models", zhHans: "模型明细", zhHant: "模型明細", ja: "モデル別", de: "Modelle") }
+    public var usageColModel: String { t(en: "Model", zhHans: "模型", zhHant: "模型", ja: "モデル", de: "Modell") }
+    public var usageColRequests: String { t(en: "Requests", zhHans: "次数", zhHant: "次數", ja: "回数", de: "Anfr.") }
+    public var usageColSpeed: String { t(en: "Speed", zhHans: "速率", zhHant: "速率", ja: "速度", de: "Tempo") }
+    public var usageColCache: String { t(en: "Cache", zhHans: "缓存", zhHant: "快取", ja: "キャッシュ", de: "Cache") }
+    public var usageColTokens: String { t(en: "Tokens", zhHans: "Tokens", zhHant: "Tokens", ja: "トークン", de: "Tokens") }
+    public var usageColCost: String { t(en: "Cost", zhHans: "费用", zhHant: "費用", ja: "コスト", de: "Kosten") }
+
+    public var usageDetailUnitRates: String { t(en: "Unit Rates ($/1M)", zhHans: "单价 ($/1M)", zhHant: "單價 ($/1M)", ja: "単価 ($/1M)", de: "Tarife ($/1M)") }
+    public var usageDetailInput: String { t(en: "Input", zhHans: "输入", zhHant: "輸入", ja: "入力", de: "Eingabe") }
+    public var usageDetailOutput: String { t(en: "Output", zhHans: "输出", zhHant: "輸出", ja: "出力", de: "Ausgabe") }
+    public var usageDetailCacheRead: String { t(en: "Cache Read", zhHans: "缓存读取", zhHant: "快取讀取", ja: "キャッシュ読込", de: "Cache-Lesen") }
+    public var usageDetailCacheWrite5m: String { t(en: "Cache Write 5m", zhHans: "缓存写入 5m", zhHant: "快取寫入 5m", ja: "キャッシュ書込 5m", de: "Cache-Schr. 5m") }
+    public var usageDetailCacheWrite1h: String { t(en: "Cache Write 1h", zhHans: "缓存写入 1h", zhHant: "快取寫入 1h", ja: "キャッシュ書込 1h", de: "Cache-Schr. 1h") }
+    public var usageDetailAboveTier: String { t(en: "Long-Context Tier", zhHans: "长上下文阶梯", zhHant: "長上下文階梯", ja: "長文コンテキスト枠", de: "Langkontext-Stufe") }
+    public var usageDetailTelemetry: String { t(en: "Telemetry", zhHans: "遥测详情", zhHant: "遙測詳情", ja: "計測詳細", de: "Telemetrie") }
+    public var usageDetailThinking: String { t(en: "Thinking", zhHans: "思考 Token", zhHant: "思考 Token", ja: "思考トークン", de: "Denken") }
+    public var usageDetailE2ESpeed: String { t(en: "E2E Speed", zhHans: "端到端速率", zhHant: "端到端速率", ja: "E2E 速度", de: "E2E-Tempo") }
+    public var usageDetailSource: String { t(en: "Source", zhHans: "定价来源", zhHant: "定價來源", ja: "ソース", de: "Quelle") }
+    public var usageDetailUnpricedHint: String {
+        t(
+            en: "No verified first-party rate matched this model.",
+            zhHans: "暂未匹配到该模型的一方官方费率。",
+            zhHant: "暫未符合到該模型的一方官方費率。",
+            ja: "このモデルに一致する公式単価が見つかりません。",
+            de: "Kein verifizierter Hersteller-Tarif für dieses Modell gefunden."
+        )
+    }
+
+    public var usageScanning: String { t(en: "Scanning local telemetry…", zhHans: "正在扫描本机遥测…", zhHant: "正在掃描本機遙測…", ja: "ローカル計測をスキャン中…", de: "Lokale Telemetrie wird gescannt…") }
+    public var usageEmptyWindow: String { t(en: "No usage records in this window", zhHans: "当前时间范围内暂无用量记录", zhHant: "目前時間範圍內尚無用量記錄", ja: "この期間の使用記録はありません", de: "Keine Nutzungsdaten in diesem Zeitraum") }
+    public var usageShowAllRange: String { t(en: "View All", zhHans: "查看全部", zhHant: "檢視全部", ja: "全期間を表示", de: "Alle anzeigen") }
+
+    public func usageSourceTierLabel(_ tier: PricingSourceTier) -> String {
+        switch tier {
+        case .modelsDev:
+            return "models.dev"
+        case .liteLLM:
+            return "LiteLLM"
+        case .bundled:
+            return t(en: "Offline Snapshot", zhHans: "离线快照", zhHant: "離線快照", ja: "オフライン基準", de: "Offline-Snapshot")
+        case .rateSchedule:
+            return t(en: "Effective-Date Rate", zhHans: "生效期费率", zhHant: "生效期費率", ja: "期間別レート", de: "Stichtagstarif")
+        }
+    }
+
+    public func usageSourceTierShort(_ tier: PricingSourceTier) -> String {
+        switch tier {
+        case .modelsDev:
+            return "models.dev"
+        case .liteLLM:
+            return "LiteLLM"
+        case .bundled:
+            return t(en: "Offline", zhHans: "离线", zhHant: "離線", ja: "オフライン", de: "Offline")
+        case .rateSchedule:
+            return t(en: "Schedule", zhHans: "历史价", zhHant: "歷史價", ja: "期間別", de: "Stichtag")
+        }
+    }
+
+    public func usageScanErrorTitle(_ kind: UsageScanErrorKind) -> String {
+        switch kind {
+        case .directoryUnavailable:
+            return t(en: "Antigravity data directory unavailable", zhHans: "未找到 Antigravity 本地数据目录", zhHant: "找不到 Antigravity 本機資料目錄", ja: "Antigravity データディレクトリが見つかりません", de: "Antigravity-Datenverzeichnis nicht verfügbar")
+        case .permissionDenied:
+            return t(en: "Permission denied reading telemetry", zhHans: "无权读取本地遥测文件", zhHant: "無權讀取本機遙測檔案", ja: "計測ファイルの読み取り権限がありません", de: "Zugriff auf Telemetriedaten verweigert")
+        case .storageCorrupted:
+            return t(en: "Local telemetry validation error", zhHans: "本地遥测数据校验异常", zhHant: "本機遙測資料驗證異常", ja: "ローカル計測データの検証エラー", de: "Lokale Telemetrie-Validierung fehlgeschlagen")
+        case .ioFailure:
+            return t(en: "Local telemetry scan failed", zhHans: "本地遥测扫描失败", zhHant: "本機遙測掃描失敗", ja: "ローカル計測のスキャンに失敗しました", de: "Lokaler Telemetrie-Scan fehlgeschlagen")
+        }
+    }
+
+    public func usagePricingFailureReason(_ reason: PricingRefreshFailureKind) -> String {
+        switch reason {
+        case .proxyBlockedFailClosed:
+            return t(en: "Blocked by Fail-Closed proxy policy (using offline rates)", zhHans: "Fail-Closed 代理未启动，已保持离线定价", zhHant: "Fail-Closed 代理未啟動，已保持離線定價", ja: "Fail-Closed ポリシーによりオフライン価格を維持中", de: "Durch Fail-Closed-Proxy blockiert (Offline-Preise aktiv)")
+        case .networkError:
+            return t(en: "Pricing refresh network error (retrying after backoff)", zhHans: "拉取远端定价网络异常（稍后重试）", zhHant: "拉取遠端定價網路異常（稍後重試）", ja: "価格取得のネットワークエラー（後で再試行）", de: "Netzwerkfehler beim Preisabruf (erneuter Versuch später)")
+        case .httpError:
+            return t(en: "Pricing feed returned an HTTP error", zhHans: "远端定价源返回 HTTP 异常", zhHant: "遠端定價來源回傳 HTTP 異常", ja: "価格フィードが HTTP エラーを返しました", de: "Preis-Feed meldete einen HTTP-Fehler")
+        case .responseTooLarge:
+            return t(en: "Pricing response exceeded 16 MiB safety limit", zhHans: "远端定价响应超出 16 MiB 安全上限", zhHant: "遠端定價回應超出 16 MiB 安全上限", ja: "価格レスポンスが 16 MiB 上限を超過しました", de: "Preisantwort überschritt das 16-MiB-Limit")
+        case .invalidPayload:
+            return t(en: "Pricing feed payload could not be decoded", zhHans: "远端定价数据格式无效", zhHant: "遠端定價資料格式無效", ja: "価格フィードの形式が無効です", de: "Preis-Feed konnte nicht dekodiert werden")
+        case .implausibleCatalog:
+            return t(en: "Pricing feed failed sanity validation (kept previous cache)", zhHans: "远端定价完整性校验未通过（已保留旧缓存）", zhHant: "遠端定價完整性驗證未通過（已保留舊快取）", ja: "価格データの妥当性検証に失敗（前回キャッシュを維持）", de: "Plausibilitätsprüfung fehlgeschlagen (alter Cache behalten)")
         }
     }
 }

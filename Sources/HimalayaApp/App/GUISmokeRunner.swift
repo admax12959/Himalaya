@@ -61,6 +61,7 @@ private final class GUISmokeState {
     let managedProxyViewModel: ProxyHubViewModel
     let externalProxyViewModel: ProxyHubViewModel
     let antigravityViewModel: AntigravityViewModel
+    let usageViewModel: UsageViewModel
     let logsViewModel: LogsViewModel
     let appUpdateViewModel: AppUpdateViewModel
     let navigation: WorkspaceNavigationState
@@ -178,6 +179,15 @@ private final class GUISmokeState {
             overrideRuntimeExists: true,
             overrideHomebrewAvailable: true
         )
+        let usageSample = UsageAggregateSnapshot.smokeSample
+        self.usageViewModel = UsageViewModel(
+            proxyHub: managedVM,
+            enableIO: false,
+            overrideSnapshot: usageSample,
+            overridePricingBaseline: .remoteCached(source: .modelsDev, isStale: false),
+            overridePricingRefreshedAt: usageSample.generatedAt.addingTimeInterval(-120),
+            overrideReferenceDate: usageSample.generatedAt
+        )
         self.logsViewModel = LogsViewModel(
             preferencesController: self.preferencesController,
             enableIO: false,
@@ -232,9 +242,16 @@ private struct GUISmokeRootView: View {
         case .dark: .dark
         }
         let theme = HimalayaTheme(palette: state.preferencesController.palette, colorScheme: effectiveScheme)
-        let moduleBadges: [WorkspaceModuleID: StatusDotTone] = proxyVM.sidebarBadgeTone.map {
-            [.proxy: $0]
-        } ?? [:]
+        let moduleBadges: [WorkspaceModuleID: StatusDotTone] = {
+            var badges: [WorkspaceModuleID: StatusDotTone] = [:]
+            if let proxyBadge = proxyVM.sidebarBadgeTone {
+                badges[.proxy] = proxyBadge
+            }
+            if let usageBadge = state.usageViewModel.sidebarBadgeTone {
+                badges[.usage] = usageBadge
+            }
+            return badges
+        }()
 
         AppShellView(
             selectedModule: $navigation.selectedModule,
@@ -249,6 +266,8 @@ private struct GUISmokeRootView: View {
                 ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
             case .antigravity:
                 AntigravityModuleView(viewModel: state.antigravityViewModel, l10n: l10n)
+            case .usage:
+                UsageModuleView(viewModel: state.usageViewModel, l10n: l10n)
             case .logs:
                 LogsModuleView(viewModel: state.logsViewModel, l10n: l10n)
             case .settings:
@@ -711,17 +730,26 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             self.window?.displayIfNeeded()
         }
 
-        // Step 3: Audit .antigravity scrollers, then switch to .logs
+        // Step 3: Audit .antigravity scrollers, then switch to .usage
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) { [weak self] in
             guard let self else { return }
             self.auditOverlayScrollers(context: "antigravity")
+            self.state.navigation.selectModule(.usage)
+            self.modulesVisited.append("usage")
+            self.window?.displayIfNeeded()
+        }
+
+        // Step 4: Audit .usage scrollers, then switch to .logs
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.88) { [weak self] in
+            guard let self else { return }
+            self.auditOverlayScrollers(context: "usage")
             self.state.navigation.selectModule(.logs)
             self.modulesVisited.append("logs")
             self.window?.displayIfNeeded()
         }
 
-        // Step 4: Audit .logs scrollers, then switch to .settings
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.88) { [weak self] in
+        // Step 5: Audit .logs scrollers, then switch to .settings
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.10) { [weak self] in
             guard let self else { return }
             self.auditOverlayScrollers(context: "logs")
             self.state.navigation.selectModule(.settings)
@@ -729,8 +757,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             self.window?.displayIfNeeded()
         }
 
-        // Step 5: Audit .settings scrollers, snapshot expanded icon centers, then switch back to .proxy (managed) and trigger manual collapse
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.10) { [weak self] in
+        // Step 6: Audit .settings scrollers, snapshot expanded icon centers, then switch back to .proxy (managed) and trigger manual collapse
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.32) { [weak self] in
             guard let self else { return }
             self.auditOverlayScrollers(context: "settings")
             self.expandedIconMidXs = self.layoutRecorder.navIconFrames.mapValues(\.midX)
@@ -742,22 +770,22 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             self.window?.displayIfNeeded()
         }
 
-        // Step 5b: Wait for 220ms collapse animation to settle, then audit persistent collapsed icon rail geometry & accessibility
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.46) { [weak self] in
+        // Step 6b: Wait for 220ms collapse animation to settle, then audit persistent collapsed icon rail geometry & accessibility
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.68) { [weak self] in
             guard let self else { return }
             self.auditCollapsedIconRail(context: "manual-collapse")
         }
 
-        // Step 6: Trigger SidebarMachine manual expand
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.56) { [weak self] in
+        // Step 7: Trigger SidebarMachine manual expand
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.78) { [weak self] in
             guard let self else { return }
             self.state.navigation.toggleSidebar()
             self.manualExpandOK = !self.state.navigation.sidebarMachine.isCollapsed
             self.window?.displayIfNeeded()
         }
 
-        // Step 7: Real window.setFrame 900x640 -> 640x560 (verifies hysteresis auto-collapse)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.88) { [weak self] in
+        // Step 8: Real window.setFrame 900x640 -> 640x560 (verifies hysteresis auto-collapse)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.10) { [weak self] in
             guard let self, let win = self.window else { return }
             let cur = win.frame
             let narrow = NSRect(x: cur.origin.x, y: cur.maxY - 560, width: 640, height: 560)
@@ -765,8 +793,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.contentView?.layoutSubtreeIfNeeded()
         }
 
-        // Step 8: Record 640x560 auto-collapse, audit collapsed icon rail, then resize back to 900x640 (verifies lockout-free auto-expand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.26) { [weak self] in
+        // Step 9: Record 640x560 auto-collapse, audit collapsed icon rail, then resize back to 900x640 (verifies lockout-free auto-expand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.48) { [weak self] in
             guard let self, let win = self.window else { return }
             self.autoCollapseAt640OK = self.state.navigation.sidebarMachine.isCollapsed
             self.auditCollapsedIconRail(context: "auto-collapse-640x560")
@@ -776,14 +804,14 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.contentView?.layoutSubtreeIfNeeded()
         }
 
-        // Step 9: Live SwiftUI + WindowChromeConfigurator appearance transition .dark -> .system -> .light
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.52) { [weak self] in
+        // Step 10: Live SwiftUI + WindowChromeConfigurator appearance transition .dark -> .system -> .light
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.74) { [weak self] in
             guard let self else { return }
             self.state.preferencesController.appearance = .dark
             self.window?.displayIfNeeded()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.70) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.92) { [weak self] in
             guard let self, let win = self.window else { return }
             self.appearanceDarkOK = win.appearance?.name == .darkAqua
             if !self.appearanceDarkOK {
@@ -795,7 +823,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.displayIfNeeded()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.88) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.10) { [weak self] in
             guard let self, let win = self.window else { return }
             self.appearanceSystemOK = win.appearance == nil
             if !self.appearanceSystemOK {
@@ -807,8 +835,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.displayIfNeeded()
         }
 
-        // Step 10: Validate .light restoration, traffic lights, scrollers, chrome invariants, emit JSON report, and exit cleanly
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.06) { [weak self] in
+        // Step 11: Validate .light restoration, traffic lights, scrollers, chrome invariants, emit JSON report, and exit cleanly
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.28) { [weak self] in
             self?.finishAndExit()
         }
     }

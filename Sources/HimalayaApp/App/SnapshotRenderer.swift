@@ -100,6 +100,30 @@ public enum SnapshotRenderer {
             sourceMode: .managedSingBox
         ),
         SnapshotSpec(
+            filename: "usage-light.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: false,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
+            filename: "usage-dark.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .dark,
+            module: .usage,
+            collapsed: false,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
+            filename: "usage-collapsed-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: true,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
             filename: "logs-light.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
@@ -242,6 +266,15 @@ public enum SnapshotRenderer {
             overrideRuntimeExists: true,
             overrideHomebrewAvailable: true
         )
+        let usageSample = UsageAggregateSnapshot.smokeSample
+        let usageVM = UsageViewModel(
+            proxyHub: proxyVM,
+            enableIO: false,
+            overrideSnapshot: usageSample,
+            overridePricingBaseline: .remoteCached(source: .modelsDev, isStale: false),
+            overridePricingRefreshedAt: usageSample.generatedAt.addingTimeInterval(-120),
+            overrideReferenceDate: usageSample.generatedAt
+        )
         let logsVM = LogsViewModel(
             preferencesController: prefsCtrl,
             enableIO: false,
@@ -258,9 +291,13 @@ public enum SnapshotRenderer {
         let sidebar = SidebarMachine(
             initialState: spec.collapsed ? .collapsed(origin: .userOverride) : .expanded(origin: .auto)
         )
-        let moduleBadges: [WorkspaceModuleID: StatusDotTone] = proxyVM.sidebarBadgeTone.map {
-            [.proxy: $0]
-        } ?? [:]
+        var moduleBadges: [WorkspaceModuleID: StatusDotTone] = [:]
+        if let proxyBadge = proxyVM.sidebarBadgeTone {
+            moduleBadges[.proxy] = proxyBadge
+        }
+        if let usageBadge = usageVM.sidebarBadgeTone {
+            moduleBadges[.usage] = usageBadge
+        }
 
         return AppShellView(
             selectedModule: .constant(spec.module),
@@ -275,6 +312,8 @@ public enum SnapshotRenderer {
                 ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
             case .antigravity:
                 AntigravityModuleView(viewModel: agVM, l10n: l10n)
+            case .usage:
+                UsageModuleView(viewModel: usageVM, l10n: l10n)
             case .logs:
                 LogsModuleView(viewModel: logsVM, l10n: l10n)
             case .settings:

@@ -95,6 +95,17 @@ struct DesignSystemContractTests {
         #expect(l1 != l3)
         let _: any Sendable = l1
 
+        let u1 = UsageModuleMark(size: 16, isSelected: true)
+        let u2 = UsageModuleMark(size: 16, isSelected: true)
+        let u3 = UsageModuleMark(size: 16, isSelected: false)
+        #expect(u1 == u2)
+        #expect(u1 != u3)
+        let _: any Sendable = u1
+        let us1 = UsageModuleMarkShape()
+        let us2 = UsageModuleMarkShape()
+        #expect(us1 == us2)
+        let _: any Sendable = us1
+
         let m1 = HimalayaPeakMark(style: .micro, size: 20)
         let m2 = HimalayaPeakMark(style: .micro, size: 20)
         let m3 = HimalayaPeakMark(style: .watermark, size: 20)
@@ -182,6 +193,7 @@ struct DesignSystemContractTests {
         #expect(names.contains("ProxyModuleMark.swift"))
         #expect(names.contains("AntigravityModuleMark.swift"))
         #expect(names.contains("LogsModuleMark.swift"))
+        #expect(names.contains("UsageModuleMark.swift"))
 
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
@@ -720,5 +732,48 @@ struct DesignSystemContractTests {
         #expect(singBoxSource.contains("SingBoxEngineConfigCardView("))
         #expect(!singBoxSource.contains("StatusPill("))
         #expect(singBoxSource.contains("ForEach(rowItems) { @Sendable"))
+    }
+
+    @Test("Usage module enforces HimalayaScrollView, DisplayLink safety, strict modifier ordering, and zero raw patterns")
+    func verifyUsageModuleDesignContract() throws {
+        let usageDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage")
+        let viewSource = try String(contentsOf: usageDir.appendingPathComponent("UsageModuleView.swift"), encoding: .utf8)
+        let vmSource = try String(contentsOf: usageDir.appendingPathComponent("UsageViewModel.swift"), encoding: .utf8)
+
+        #expect(viewSource.contains("HimalayaScrollView {"))
+        #expect(!viewSource.contains("Canvas {"))
+        #expect(!viewSource.contains("Canvas("))
+        #expect(!viewSource.contains("Group {"))
+        #expect(!viewSource.contains(".brightness("))
+        #expect(!viewSource.contains("Binding("))
+        #expect(viewSource.contains("ForEach(rows) { @Sendable"))
+        #expect(viewSource.contains("UsageModuleMark("))
+
+        let rowBlock = try #require(structBlock(named: "private struct UsageModelRowView", in: viewSource))
+        #expect(rowBlock.contains("nonisolated init("), "UsageModelRowView must declare nonisolated init for DisplayLink safety")
+
+        let interactiveTargets = [
+            "private struct UsageMethodologyTrigger",
+            "private struct UsageSortHeaderButton",
+            "private struct UsageModelCostDisclosureTrigger"
+        ]
+        for marker in interactiveTargets {
+            let block = try #require(structBlock(named: marker, in: viewSource))
+            let fh = try #require(block.range(of: "height: HimalayaControlHeight.standard")?.lowerBound)
+            let bg = try #require(block.range(of: ".background(")?.lowerBound)
+            let ov = try #require(block.range(of: ".overlay(")?.lowerBound)
+            let ht = try #require(block.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
+            #expect(fh < bg, "\(marker): 34pt visual height MUST precede .background")
+            #expect(bg < ov, "\(marker): .background MUST precede .overlay")
+            #expect(ov < ht, "\(marker): 44pt hit target MUST follow .overlay")
+            #expect(block.contains(".focusEffectDisabled()"), "\(marker): must disable default focus ring")
+        }
+
+        // ViewModel must drive lifecycles through explicit state machines (no loose isLoading/hasError/isReady flags)
+        #expect(vmSource.contains("UsageTelemetryMachine"))
+        #expect(vmSource.contains("PricingCatalogMachine"))
+        #expect(!vmSource.contains("var isLoading"))
+        #expect(!vmSource.contains("var hasError"))
+        #expect(!vmSource.contains("var isReady"))
     }
 }
