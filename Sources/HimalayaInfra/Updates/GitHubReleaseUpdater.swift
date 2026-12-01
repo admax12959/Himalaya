@@ -2,7 +2,6 @@ import CryptoKit
 import Darwin
 public import Foundation
 public import HimalayaCore
-import Network
 import os
 
 public enum AppUpdateCheckResult: Sendable, Equatable {
@@ -798,54 +797,20 @@ public enum GitHubReleaseUpdater {
         return trimmed
     }
 
-    private final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-        func urlSession(
-            _ session: URLSession,
-            task: URLSessionTask,
-            willPerformHTTPRedirection response: HTTPURLResponse,
-            newRequest request: URLRequest,
-            completionHandler: @escaping @Sendable (URLRequest?) -> Void
-        ) {
-            if request.url?.scheme?.lowercased() == "https" {
-                completionHandler(request)
-            } else {
-                completionHandler(nil)
-            }
-        }
-    }
-
     private static func makeEphemeralSession(
         proxyConfig: ProxyConfig?,
         requestTimeout: TimeInterval,
         resourceTimeout: TimeInterval
     ) throws -> URLSession {
-        let config = URLSessionConfiguration.ephemeral
-        config.timeoutIntervalForRequest = requestTimeout
-        config.timeoutIntervalForResource = resourceTimeout
-        config.connectionProxyDictionary = [:]
-
-        if let proxyConfig {
-            do {
-                try proxyConfig.validate()
-            } catch {
-                throw GitHubReleaseUpdaterError.networkFailed("Invalid proxy configuration: \(error)")
-            }
-            guard let port = NWEndpoint.Port(rawValue: UInt16(proxyConfig.effectiveSocksPort)) else {
-                throw GitHubReleaseUpdaterError.networkFailed(
-                    "Invalid SOCKS5 proxy port \(proxyConfig.effectiveSocksPort)"
-                )
-            }
-            let endpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host(proxyConfig.normalizedHost),
-                port: port
+        do {
+            return try ProxyAwareHTTPClient.makeEphemeralSession(
+                proxyConfig: proxyConfig,
+                requestTimeout: requestTimeout,
+                resourceTimeout: resourceTimeout
             )
-            var proxy = ProxyConfiguration(socksv5Proxy: endpoint)
-            proxy.excludedDomains = []
-            proxy.allowFailover = false
-            config.proxyConfigurations = [proxy]
+        } catch let error as HTTPClientError {
+            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
         }
-
-        return URLSession(configuration: config, delegate: HTTPSOnlyRedirectDelegate(), delegateQueue: nil)
     }
 
     private static func streamDownload(
