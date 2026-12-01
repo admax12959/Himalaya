@@ -1,9 +1,9 @@
 import HimalayaDesign
 import SwiftUI
 
-/// Full-height left sidebar column (`208pt` expanded, `0pt` collapsed).
-/// Top `40pt` band reserves native macOS traffic-light clearance, exposes an independent
-/// `WindowDragArea`, and right-aligns the sidebar collapse toggle flush with traffic lights.
+/// Full-height left sidebar column (`208pt` expanded, `76pt` persistent collapsed icon rail).
+/// Top `40pt` band reserves native macOS traffic-light clearance (`collapsedRailWidth >= trafficLightClearance`),
+/// exposes an independent `WindowDragArea`, and locks brand + module icon centers at `x = 38.0pt`.
 struct SidebarRailView: View {
     let primaryModules: [WorkspaceModuleDescriptor]
     let settingsModule: WorkspaceModuleDescriptor
@@ -16,47 +16,69 @@ struct SidebarRailView: View {
     let onToggleSidebar: @MainActor @Sendable () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.sidebarLayoutProbe) private var layoutProbe
 
     var body: some View {
         let isDark = colorScheme == .dark
         let activeModule = selectedModule
+        let collapsed = isCollapsed
         let currentL10n = l10n
         let badges = moduleBadges
         let selectAction = onSelectModule
+        let railWidth = collapsed
+            ? AppShellMetrics.collapsedRailWidth
+            : AppShellMetrics.expandedRailWidth
+        let wordmarkOpacity: Double = collapsed ? 0 : 1
 
         VStack(alignment: .leading, spacing: 0) {
-            // Top 40pt native chrome header: traffic-light clearance + drag handle + collapse toggle
+            // Top 40pt native chrome header:
+            // - Collapsed (76pt): full-width WindowDragArea (native traffic lights float cleanly inside 0..<76pt)
+            // - Expanded (208pt): traffic-light clearance + WindowDragArea + right-aligned collapse toggle
             HStack(spacing: 0) {
-                Color.clear
+                if collapsed {
+                    WindowDragArea()
+                        .frame(
+                            width: AppShellMetrics.collapsedRailWidth,
+                            height: AppShellMetrics.titlebarHeight
+                        )
+                } else {
+                    Color.clear
+                        .frame(
+                            width: isFullScreen
+                                ? AppShellMetrics.fullScreenLeadingInset
+                                : AppShellMetrics.trafficLightClearance,
+                            height: AppShellMetrics.titlebarHeight
+                        )
+
+                    WindowDragArea()
+                        .frame(maxWidth: .infinity)
+                        .frame(height: AppShellMetrics.titlebarHeight)
+
+                    SidebarToggleButton(
+                        helpText: currentL10n.toggleSidebar,
+                        onToggle: onToggleSidebar
+                    )
+                    .padding(.trailing, 4)
+                    .transition(.opacity)
+                }
+            }
+            .frame(width: railWidth, height: AppShellMetrics.titlebarHeight, alignment: .leading)
+
+            // Brand lockup: peak mark center locked at x = 38.0pt (26 + 24/2)
+            HStack(spacing: 8) {
+                HimalayaPeakMark(style: .micro, size: 22)
                     .frame(
-                        width: isFullScreen
-                            ? AppShellMetrics.fullScreenLeadingInset
-                            : AppShellMetrics.trafficLightClearance,
-                        height: AppShellMetrics.titlebarHeight
+                        width: AppShellMetrics.brandMarkSlotSize,
+                        height: AppShellMetrics.brandMarkSlotSize
                     )
 
-                WindowDragArea()
-                    .frame(maxWidth: .infinity)
-                    .frame(height: AppShellMetrics.titlebarHeight)
-
-                SidebarToggleButton(
-                    helpText: currentL10n.toggleSidebar,
-                    onToggle: onToggleSidebar
-                )
-                .padding(.trailing, 4)
-            }
-            .frame(height: AppShellMetrics.titlebarHeight)
-
-            // Brand lockup
-            HStack(spacing: 10) {
-                HimalayaPeakMark(style: .micro, size: 22)
-                    .frame(width: 24, height: 24)
-
                 HimalayaWordmark(fontSize: 15.5)
+                    .opacity(wordmarkOpacity)
 
                 Spacer(minLength: 0)
             }
-            .padding(.horizontal, 18)
+            .padding(.leading, AppShellMetrics.brandMarkLeadingPadding)
+            .padding(.trailing, AppShellMetrics.railOuterPadding)
             .padding(.top, 8)
             .padding(.bottom, 14)
 
@@ -67,6 +89,7 @@ struct SidebarRailView: View {
                         module: module,
                         title: module.title(l10n: currentL10n),
                         isSelected: activeModule == module.id,
+                        isCollapsed: collapsed,
                         badgeTone: badges[module.id],
                         onSelect: selectAction
                     )
@@ -80,6 +103,7 @@ struct SidebarRailView: View {
                 module: settingsModule,
                 title: settingsModule.title(l10n: currentL10n),
                 isSelected: activeModule == settingsModule.id,
+                isCollapsed: collapsed,
                 badgeTone: badges[settingsModule.id],
                 onSelect: selectAction
             )
@@ -88,10 +112,14 @@ struct SidebarRailView: View {
         .frame(width: AppShellMetrics.expandedRailWidth, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)
         .background(HimalayaColor.sidebarSurface(isDark))
-        .opacity(isCollapsed ? 0 : 1)
-        .frame(width: isCollapsed ? 0 : AppShellMetrics.expandedRailWidth, alignment: .leading)
+        .frame(width: railWidth, alignment: .leading)
         .clipped()
-        .allowsHitTesting(!isCollapsed)
-        .accessibilityHidden(isCollapsed)
+        .onGeometryChange(for: CGRect.self) { proxy in
+            proxy.frame(in: .named(AppShellMetrics.coordinateSpaceName))
+        } action: { frame in
+            layoutProbe?.report(.rail, frame: frame)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("sidebar.rail")
     }
 }

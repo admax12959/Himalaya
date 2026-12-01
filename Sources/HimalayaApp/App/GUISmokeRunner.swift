@@ -42,6 +42,8 @@ private struct GUISmokeReport: Codable, Sendable {
     let manualExpandOK: Bool
     let autoCollapseAt640OK: Bool
     let autoExpandAt900OK: Bool
+    let collapsedIconRailOK: Bool
+    let collapsedIconRailAudits: Int
     let windowBackgroundDragDisabled: Bool
     let unifiedCompactToolbarConfigured: Bool
     let appearanceSyncOK: Bool
@@ -190,9 +192,34 @@ private final class GUISmokeState {
     }
 }
 
+@MainActor
+private final class SidebarLayoutRecorder {
+    var railFrame: CGRect?
+    var dividerFrame: CGRect?
+    var toggleFrame: CGRect?
+    var navButtonFrames: [WorkspaceModuleID: CGRect] = [:]
+    var navIconFrames: [WorkspaceModuleID: CGRect] = [:]
+
+    func record(_ element: SidebarLayoutElement, frame: CGRect) {
+        switch element {
+        case .rail:
+            railFrame = frame
+        case .divider:
+            dividerFrame = frame
+        case .toggle:
+            toggleFrame = frame
+        case .navButton(let moduleID):
+            navButtonFrames[moduleID] = frame
+        case .navIcon(let moduleID):
+            navIconFrames[moduleID] = frame
+        }
+    }
+}
+
 private struct GUISmokeRootView: View {
     @Bindable var state: GUISmokeState
     @Bindable var navigation: WorkspaceNavigationState
+    let layoutProbe: SidebarLayoutProbe
     @Environment(\.colorScheme) private var systemScheme
     @State private var isFullScreen = false
 
@@ -241,6 +268,7 @@ private struct GUISmokeRootView: View {
         )
         .preferredColorScheme(state.preferencesController.preferredColorScheme)
         .environment(\.himalayaTheme, theme)
+        .environment(\.sidebarLayoutProbe, layoutProbe)
     }
 }
 
@@ -248,12 +276,17 @@ private struct GUISmokeRootView: View {
 private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
     private let startTime = Date()
     private let state = GUISmokeState()
+    private let layoutRecorder = SidebarLayoutRecorder()
+    private var expandedIconMidXs: [WorkspaceModuleID: CGFloat] = [:]
     private var window: NSWindow?
     private var modulesVisited: [String] = []
     private var manualCollapseOK = false
     private var manualExpandOK = false
     private var autoCollapseAt640OK = false
     private var autoExpandAt900OK = false
+    private var collapsedIconRailOK = true
+    private var collapsedIconRailAudits = 0
+    private var collapsedIconRailFailures: [String] = []
     private var scrollViewsChecked = 0
     private var allOverlayScrollersOK = true
     private var scrollerFailures: [String] = []
@@ -372,6 +405,241 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    private func captureContentBitmap(of contentView: NSView) -> NSBitmapImageRep? {
+        let bounds = contentView.bounds
+        guard bounds.width >= 64, bounds.height >= 64 else {
+            return nil
+        }
+        let scale: CGFloat = 2.0
+        let pixelW = Int(bounds.width * scale)
+        let pixelH = Int(bounds.height * scale)
+        guard let bitmap = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            return nil
+        }
+        bitmap.size = bounds.size
+        NSGraphicsContext.saveGraphicsState()
+        if let ctx = NSGraphicsContext(bitmapImageRep: bitmap) {
+            NSGraphicsContext.current = ctx
+            ctx.imageInterpolation = .high
+            contentView.displayIgnoringOpacity(bounds, in: ctx)
+        }
+        NSGraphicsContext.restoreGraphicsState()
+        return bitmap
+    }
+
+    private func countVisiblePixels(
+        in shellRect: CGRect,
+        contentView: NSView,
+        bitmap: NSBitmapImageRep,
+        backgroundColor: NSColor
+    ) -> Int {
+        let bounds = contentView.bounds
+        guard bounds.width > 0, bounds.height > 0,
+              let bg = backgroundColor.usingColorSpace(.sRGB) else {
+            return 0
+        }
+        let scaleX = CGFloat(bitmap.pixelsWide) / bounds.width
+        let scaleY = CGFloat(bitmap.pixelsHigh) / bounds.height
+
+        // NSBitmapImageRep pixel y=0 is at the top of the image; shellRect y=0 is also top-down.
+        let minPX = max(0, Int(floor(shellRect.minX * scaleX)))
+        let maxPX = min(bitmap.pixelsWide, Int(ceil(shellRect.maxX * scaleX)))
+        let minPY = max(0, Int(floor(shellRect.minY * scaleY)))
+        let maxPY = min(bitmap.pixelsHigh, Int(ceil(shellRect.maxY * scaleY)))
+        guard minPX < maxPX, minPY < maxPY else { return 0 }
+
+        var nonBackgroundPixels = 0
+        for py in minPY..<maxPY {
+            for px in minPX..<maxPX {
+                guard let pixel = bitmap.colorAt(x: px, y: py)?.usingColorSpace(.sRGB) else { continue }
+                let diff = max(
+                    abs(pixel.redComponent - bg.redComponent),
+                    max(
+                        abs(pixel.greenComponent - bg.greenComponent),
+                        abs(pixel.blueComponent - bg.blueComponent)
+                    )
+                )
+                if diff >= 0.08 {
+                    nonBackgroundPixels += 1
+                }
+            }
+        }
+        return nonBackgroundPixels
+    }
+
+    private func auditCollapsedIconRail(context label: String) {
+        collapsedIconRailAudits += 1
+        guard let win = window, let contentView = win.contentView else {
+            collapsedIconRailOK = false
+            collapsedIconRailFailures.append("[\(label)] Missing window/contentView during collapsed icon rail audit")
+            return
+        }
+
+        contentView.layoutSubtreeIfNeeded()
+        win.displayIfNeeded()
+
+        if AppShellMetrics.collapsedRailWidth < AppShellMetrics.trafficLightClearance {
+            collapsedIconRailOK = false
+            collapsedIconRailFailures.append(
+                "[\(label)] collapsedRailWidth (\(AppShellMetrics.collapsedRailWidth)) < trafficLightClearance (\(AppShellMetrics.trafficLightClearance))"
+            )
+        }
+
+        let expectedRailWidth = AppShellMetrics.collapsedRailWidth
+        let expectedCenterX = expectedRailWidth / 2.0
+
+        if let rail = layoutRecorder.railFrame {
+            if abs(rail.width - expectedRailWidth) > 1.5 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] sidebar.rail width (\(rail.width)) != expected \(expectedRailWidth)"
+                )
+            }
+            if rail.height < 200.0 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] sidebar.rail height (\(rail.height)) unexpectedly collapsed"
+                )
+            }
+            if abs(rail.minX) > 1.5 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] sidebar.rail minX (\(rail.minX)) not anchored at window leading edge"
+                )
+            }
+        } else {
+            collapsedIconRailOK = false
+            collapsedIconRailFailures.append("[\(label)] Missing sidebar.rail geometry while collapsed")
+        }
+
+        if let divider = layoutRecorder.dividerFrame {
+            if abs(divider.width - 1.0) > 0.5 || divider.height < 200.0 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Full-height 1px shell divider missing/collapsed (frame=\(divider))"
+                )
+            }
+            if abs(divider.minX - expectedRailWidth) > 1.5 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Shell divider minX (\(divider.minX)) misaligned with collapsedRailWidth (\(expectedRailWidth))"
+                )
+            }
+        } else {
+            collapsedIconRailOK = false
+            collapsedIconRailFailures.append("[\(label)] Missing 1px shell divider geometry while collapsed")
+        }
+
+        let isDark = state.preferencesController.appearance == .dark
+        let sidebarBG = NSColor(HimalayaColor.sidebarSurface(isDark))
+        let contentBitmap = captureContentBitmap(of: contentView)
+        if contentBitmap == nil {
+            collapsedIconRailOK = false
+            collapsedIconRailFailures.append("[\(label)] Failed to capture live contentView bitmap for pixel verification")
+        }
+        var buttonMidYs: [CGFloat] = []
+
+        for module in WorkspaceModuleRegistry.allModules {
+            let identifier = "sidebar.nav.\(module.id.rawValue)"
+            guard let buttonRect = layoutRecorder.navButtonFrames[module.id] else {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append("[\(label)] Missing collapsed nav button geometry for \(identifier)")
+                continue
+            }
+            if buttonRect.width < HimalayaControlHeight.standard - 1.0 || buttonRect.height < HimalayaControlHeight.standard - 1.0 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Collapsed nav button \(identifier) has invalid size \(buttonRect.size)"
+                )
+            }
+            if buttonRect.minX < -0.5 || buttonRect.maxX > expectedRailWidth + 0.5 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Collapsed nav button \(identifier) horizontal bounds (\(buttonRect.minX)...\(buttonRect.maxX)) outside 0...\(expectedRailWidth)"
+                )
+            }
+            if abs(buttonRect.midX - expectedCenterX) > 1.5 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Collapsed nav button \(identifier) midX (\(buttonRect.midX)) off-center from \(expectedCenterX)"
+                )
+            }
+            if buttonRect.minY < -1.0 || buttonRect.maxY > contentView.bounds.height + 1.0 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Collapsed nav button \(identifier) vertically outside window bounds (\(buttonRect))"
+                )
+            }
+            buttonMidYs.append(buttonRect.midY)
+
+            guard let iconRect = layoutRecorder.navIconFrames[module.id] else {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append("[\(label)] Missing collapsed icon geometry for \(identifier)")
+                continue
+            }
+            if abs(iconRect.midX - expectedCenterX) > 1.0 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Collapsed icon \(identifier) midX (\(iconRect.midX)) drifted from \(expectedCenterX)"
+                )
+            }
+            if let expandedMidX = expandedIconMidXs[module.id], abs(iconRect.midX - expandedMidX) > 0.5 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Icon \(identifier) jumped horizontally on collapse (expanded=\(expandedMidX), collapsed=\(iconRect.midX))"
+                )
+            }
+            if let contentBitmap {
+                let visiblePixels = countVisiblePixels(
+                    in: iconRect,
+                    contentView: contentView,
+                    bitmap: contentBitmap,
+                    backgroundColor: sidebarBG
+                )
+                if visiblePixels < 12 {
+                    collapsedIconRailOK = false
+                    collapsedIconRailFailures.append(
+                        "[\(label)] Collapsed icon \(identifier) rendered invisible/blank (visiblePixels=\(visiblePixels), rect=\(iconRect), bounds=\(contentView.bounds))"
+                    )
+                }
+            }
+        }
+
+        let sortedYs = buttonMidYs.sorted()
+        if sortedYs.count >= 2 {
+            for idx in 1..<sortedYs.count where sortedYs[idx] - sortedYs[idx - 1] < HimalayaControlHeight.standard - 1.0 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] Collapsed icon buttons overlap vertically (midYs=\(sortedYs))"
+                )
+                break
+            }
+        }
+
+        if let toggle = layoutRecorder.toggleFrame {
+            if toggle.minX < expectedRailWidth - 0.5 {
+                collapsedIconRailOK = false
+                collapsedIconRailFailures.append(
+                    "[\(label)] sidebar.toggle minX (\(toggle.minX)) overlaps collapsed rail / traffic lights (< \(expectedRailWidth))"
+                )
+            }
+        } else {
+            collapsedIconRailOK = false
+            collapsedIconRailFailures.append("[\(label)] Missing sidebar.toggle geometry while collapsed")
+        }
+    }
+
     private func collectScrollViews(in view: NSView) -> [NSScrollView] {
         var result: [NSScrollView] = []
         if let scrollView = view as? NSScrollView {
@@ -397,8 +665,16 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         win.minSize = NSSize(width: 640, height: 560)
         WindowChromeConfigurator.configure(window: win)
 
+        let recorder = self.layoutRecorder
+        let layoutProbe = SidebarLayoutProbe { element, frame in
+            recorder.record(element, frame: frame)
+        }
         let hostingView = NSHostingView(
-            rootView: GUISmokeRootView(state: state, navigation: state.navigation)
+            rootView: GUISmokeRootView(
+                state: state,
+                navigation: state.navigation,
+                layoutProbe: layoutProbe
+            )
         )
         hostingView.frame = NSRect(origin: .zero, size: initialRect.size)
         win.contentView = hostingView
@@ -453,10 +729,11 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             self.window?.displayIfNeeded()
         }
 
-        // Step 5: Audit .settings scrollers, then switch back to .proxy (managed) and trigger SidebarMachine manual collapse
+        // Step 5: Audit .settings scrollers, snapshot expanded icon centers, then switch back to .proxy (managed) and trigger manual collapse
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.10) { [weak self] in
             guard let self else { return }
             self.auditOverlayScrollers(context: "settings")
+            self.expandedIconMidXs = self.layoutRecorder.navIconFrames.mapValues(\.midX)
             self.state.useExternalProxy = false
             self.state.navigation.selectModule(.proxy)
             self.modulesVisited.append("proxy:managed")
@@ -465,8 +742,14 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             self.window?.displayIfNeeded()
         }
 
+        // Step 5b: Wait for 220ms collapse animation to settle, then audit persistent collapsed icon rail geometry & accessibility
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.46) { [weak self] in
+            guard let self else { return }
+            self.auditCollapsedIconRail(context: "manual-collapse")
+        }
+
         // Step 6: Trigger SidebarMachine manual expand
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.32) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.56) { [weak self] in
             guard let self else { return }
             self.state.navigation.toggleSidebar()
             self.manualExpandOK = !self.state.navigation.sidebarMachine.isCollapsed
@@ -474,7 +757,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Step 7: Real window.setFrame 900x640 -> 640x560 (verifies hysteresis auto-collapse)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.54) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.88) { [weak self] in
             guard let self, let win = self.window else { return }
             let cur = win.frame
             let narrow = NSRect(x: cur.origin.x, y: cur.maxY - 560, width: 640, height: 560)
@@ -482,10 +765,11 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.contentView?.layoutSubtreeIfNeeded()
         }
 
-        // Step 8: Record 640x560 auto-collapse, then resize back to 900x640 (verifies lockout-free auto-expand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.80) { [weak self] in
+        // Step 8: Record 640x560 auto-collapse, audit collapsed icon rail, then resize back to 900x640 (verifies lockout-free auto-expand)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.26) { [weak self] in
             guard let self, let win = self.window else { return }
             self.autoCollapseAt640OK = self.state.navigation.sidebarMachine.isCollapsed
+            self.auditCollapsedIconRail(context: "auto-collapse-640x560")
             let cur = win.frame
             let wide = NSRect(x: cur.origin.x, y: cur.maxY - 640, width: 900, height: 640)
             win.setFrame(wide, display: true, animate: false)
@@ -493,13 +777,13 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Step 9: Live SwiftUI + WindowChromeConfigurator appearance transition .dark -> .system -> .light
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.04) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.52) { [weak self] in
             guard let self else { return }
             self.state.preferencesController.appearance = .dark
             self.window?.displayIfNeeded()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.22) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.70) { [weak self] in
             guard let self, let win = self.window else { return }
             self.appearanceDarkOK = win.appearance?.name == .darkAqua
             if !self.appearanceDarkOK {
@@ -511,7 +795,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.displayIfNeeded()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.40) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.88) { [weak self] in
             guard let self, let win = self.window else { return }
             self.appearanceSystemOK = win.appearance == nil
             if !self.appearanceSystemOK {
@@ -524,7 +808,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // Step 10: Validate .light restoration, traffic lights, scrollers, chrome invariants, emit JSON report, and exit cleanly
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.58) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.06) { [weak self] in
             self?.finishAndExit()
         }
     }
@@ -576,6 +860,17 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !manualExpandOK { failures.append("SidebarMachine failed manual expand") }
         if !autoCollapseAt640OK { failures.append("SidebarMachine failed auto-collapse at 640x560") }
         if !autoExpandAt900OK { failures.append("SidebarMachine failed auto-expand recovery at 900x640") }
+        if collapsedIconRailAudits < 2 {
+            collapsedIconRailOK = false
+            failures.append("Expected >= 2 collapsed icon rail audits (manual + auto 640x560), got \(collapsedIconRailAudits)")
+        }
+        if !collapsedIconRailOK {
+            failures.append(contentsOf: collapsedIconRailFailures)
+        }
+        if zoomMaxX > Double(AppShellMetrics.collapsedRailWidth) {
+            collapsedIconRailOK = false
+            failures.append("Zoom button maxX (\(zoomMaxX)) exceeds collapsedRailWidth (\(AppShellMetrics.collapsedRailWidth))")
+        }
         if !backgroundDragDisabled { failures.append("window.isMovableByWindowBackground was not false") }
         if !unifiedCompactConfigured { failures.append("NSToolbar(.unifiedCompact) not configured") }
         if !appearanceSyncOK {
@@ -610,6 +905,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             manualExpandOK: manualExpandOK,
             autoCollapseAt640OK: autoCollapseAt640OK,
             autoExpandAt900OK: autoExpandAt900OK,
+            collapsedIconRailOK: collapsedIconRailOK,
+            collapsedIconRailAudits: collapsedIconRailAudits,
             windowBackgroundDragDisabled: backgroundDragDisabled,
             unifiedCompactToolbarConfigured: unifiedCompactConfigured,
             appearanceSyncOK: appearanceSyncOK,

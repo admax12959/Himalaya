@@ -16,9 +16,8 @@ public struct ProxyHubSingBoxCards: View {
             if !viewModel.singBoxStatus.isInstalled {
                 SingBoxNotInstalledCardView(viewModel: viewModel, l10n: l10n)
             } else {
-                SingBoxTemplateCardView(viewModel: viewModel, l10n: l10n)
                 SingBoxNodesCardView(viewModel: viewModel, l10n: l10n)
-                SingBoxRuntimeConfigCardView(viewModel: viewModel, l10n: l10n)
+                SingBoxEngineConfigCardView(viewModel: viewModel, l10n: l10n)
             }
 
             ReservedErrorSlot(message: viewModel.activeErrorMessage)
@@ -26,39 +25,7 @@ public struct ProxyHubSingBoxCards: View {
     }
 }
 
-// MARK: - Card 01 · Template
-
-private struct SingBoxTemplateCardView: View {
-    @Bindable var viewModel: ProxyHubViewModel
-    let l10n: L10n
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "01", title: l10n.sectionTemplate)
-            ConcentricCard {
-                LabeledRow(l10n.routingPolicy) {
-                    HimalayaSegmentedControl(
-                        options: [
-                            HimalayaSegmentedOption(.failClosed2081, title: l10n.routingFailClosed),
-                            HimalayaSegmentedOption(.smartRouting2081, title: l10n.routingSmart)
-                        ],
-                        selection: $viewModel.routingMode
-                    )
-                }
-
-                HimalayaRowDivider()
-
-                LabeledRow("JSON") {
-                    HimalayaSecondaryButton(l10n.editTemplateEllipsis, systemImage: "curlybraces") {
-                        viewModel.activeSheet = .templateEditor
-                    }
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Card 02 · Nodes / Subscription
+// MARK: - Card 01 · Nodes / Subscription
 
 private struct SingBoxNodeRowItem: Identifiable, Sendable, Equatable {
     let id: String
@@ -94,7 +61,7 @@ private struct SingBoxNodesCardView: View {
         let rowItems = SingBoxNodeRowItem.makeItems(from: viewModel.singBoxProfile.parsedNodes)
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "02", title: l10n.sectionNodes)
+            HimalayaSectionHeader(index: "01", title: l10n.sectionNodes)
             ConcentricCard {
                 HStack(spacing: 8) {
                     TextField(l10n.nodeInputPlaceholder, text: $viewModel.nodeInputText)
@@ -177,9 +144,9 @@ private struct SingBoxNodeRowView: View {
     }
 }
 
-// MARK: - Card 03 · Startup Config
+// MARK: - Card 02 · Routing & Startup Config (Consolidated Engine Settings)
 
-private struct SingBoxRuntimeConfigCardView: View {
+private struct SingBoxEngineConfigCardView: View {
     @Bindable var viewModel: ProxyHubViewModel
     let l10n: L10n
 
@@ -189,8 +156,28 @@ private struct SingBoxRuntimeConfigCardView: View {
         let isDark = colorScheme == .dark
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "03", title: l10n.sectionRuntimeConfig)
+            HimalayaSectionHeader(index: "02", title: l10n.sectionRoutingAndStartup)
             ConcentricCard {
+                LabeledRow(l10n.routingPolicy) {
+                    HimalayaSegmentedControl(
+                        options: [
+                            HimalayaSegmentedOption(.failClosed2081, title: l10n.routingFailClosed),
+                            HimalayaSegmentedOption(.smartRouting2081, title: l10n.routingSmart)
+                        ],
+                        selection: $viewModel.routingMode
+                    )
+                }
+
+                HimalayaRowDivider()
+
+                LabeledRow(l10n.templateJsonLabel) {
+                    HimalayaSecondaryButton(l10n.editTemplateEllipsis, systemImage: "curlybraces") {
+                        viewModel.activeSheet = .templateEditor
+                    }
+                }
+
+                HimalayaRowDivider()
+
                 LabeledRow("config.json") {
                     HStack(spacing: 8) {
                         Circle()

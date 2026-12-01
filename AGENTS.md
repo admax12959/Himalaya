@@ -35,6 +35,10 @@
   - macOS switches `NSScrollView` to `.legacy` (rendering an opaque 15pt scrollbar gutter) whenever an external mouse is connected or "Show scroll bars: Always" is enabled.
   - All scrollable containers in `Sources/HimalayaApp/**` MUST use `HimalayaScrollView` (and apply `.himalayaOverlayScrollers()` to native scroll-backed controls such as `TextEditor`); raw `ScrollView` is forbidden in app views.
   - Guarded by both `DesignSystemContractTests` and `--gui-smoke` anti-regression checks.
+- **Persistent Collapsed Icon Rail（禁止 0pt 隐藏侧边栏）**:
+  - 侧边栏收起态严禁将左栏设为 `0pt`、`.opacity(0)`、`.allowsHitTesting(false)` 或隐藏全高竖直分割线。
+  - 收起态必须保留宽度不小于红绿灯安全区（`AppShellMetrics.collapsedRailWidth >= AppShellMetrics.trafficLightClearance`）的紧凑 Icon Rail 与 1px 100% 不透明 `shellDivider`，所有工作区模块图标（含底部设置）及状态圆点必须保持可见、可点击、带 tooltip，且展开/收起切换时图标水平中心严格锁定无跳动。
+  - 受 `DesignSystemContractTests` 静态契约与 `--gui-smoke` 真窗口运行时门禁双重阻断保护。
 
 ## 3. Hard Host Safety Red Lines
 - **NEVER** kill, modify, re-sign, or launch the host machine's installed `/Applications/Antigravity.app`, `~/Applications/Antigravity.app`, or any existing user proxy service (e.g., `sb-1`).

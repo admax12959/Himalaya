@@ -5,16 +5,60 @@ import SwiftUI
 /// Shared layout constants for the full-height two-column desktop shell.
 public enum AppShellMetrics {
     public static let expandedRailWidth: CGFloat = 208
+    public static let collapsedRailWidth: CGFloat = 76
     public static let titlebarHeight: CGFloat = 40
     public static let trafficLightClearance: CGFloat = 76
     public static let fullScreenLeadingInset: CGFloat = 12
+    public static let railOuterPadding: CGFloat = 16
+    public static let navItemHorizontalPadding: CGFloat = 12
+    public static let navIconSlotSize: CGFloat = 20
+    public static let brandMarkSlotSize: CGFloat = 24
+    public static let brandMarkLeadingPadding: CGFloat = 26
+    public static let collapsedItemWidth: CGFloat = collapsedRailWidth - (railOuterPadding * 2)
+    public static let expandedItemWidth: CGFloat = expandedRailWidth - (railOuterPadding * 2)
+    public static let coordinateSpaceName = "HimalayaAppShellSpace"
+}
+
+/// Elements tracked by `SidebarLayoutProbe` during `--gui-smoke` runtime verification.
+public enum SidebarLayoutElement: Sendable, Equatable, Hashable {
+    case rail
+    case divider
+    case toggle
+    case navButton(WorkspaceModuleID)
+    case navIcon(WorkspaceModuleID)
+}
+
+/// Zero-overhead runtime geometry probe (`nil` in production; injected by `--gui-smoke`).
+public struct SidebarLayoutProbe: Sendable {
+    private let handler: @MainActor @Sendable (SidebarLayoutElement, CGRect) -> Void
+
+    public init(_ handler: @escaping @MainActor @Sendable (SidebarLayoutElement, CGRect) -> Void) {
+        self.handler = handler
+    }
+
+    @MainActor
+    public func report(_ element: SidebarLayoutElement, frame: CGRect) {
+        handler(element, frame)
+    }
+}
+
+private struct SidebarLayoutProbeKey: EnvironmentKey {
+    static let defaultValue: SidebarLayoutProbe? = nil
+}
+
+extension EnvironmentValues {
+    public var sidebarLayoutProbe: SidebarLayoutProbe? {
+        get { self[SidebarLayoutProbeKey.self] }
+        set { self[SidebarLayoutProbeKey.self] = newValue }
+    }
 }
 
 /// 100% module-agnostic full-height two-column macOS desktop shell:
-/// - Root `HStack(spacing: 0)` full-height split (no horizontal pseudo-top bar, divider runs `y = 0...H`)
-/// - Left column `SidebarRailView`: `208pt` expanded / `0pt` fully collapsed, governed by `HimalayaCore.SidebarMachine`
+/// - Root `HStack(spacing: 0)` full-height split (no horizontal pseudo-top bar, 1px opaque divider runs `y = 0...H`)
+/// - Left column `SidebarRailView`: `208pt` expanded / `76pt` persistent collapsed icon rail, governed by `HimalayaCore.SidebarMachine`
+/// - Collapsed rail width (`76pt`) matches `trafficLightClearance` (`76pt`) so native traffic lights sit cleanly inside the left column
 /// - Right column main stage (`HimalayaColor.canvas`): transparent `40pt` top drag bar; when collapsed,
-///   reserves `76pt` traffic-light clearance (`12pt` in full screen) + `44×44pt` expand button flush with traffic lights
+///   places the `44×44pt` expand button flush against the divider (`.padding(.leading, 4)`) without duplicating traffic-light clearance
 /// - Consumes pure value `[WorkspaceModuleID: StatusDotTone]` badges with zero business ViewModel coupling.
 public struct AppShellView<ModuleContent: View>: View {
     public let primaryModules: [WorkspaceModuleDescriptor]
@@ -29,9 +73,11 @@ public struct AppShellView<ModuleContent: View>: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.sidebarLayoutProbe) private var layoutProbe
     @State private var currentWidthZone: SidebarWidthZone = .above752
 
     public static var expandedRailWidth: CGFloat { AppShellMetrics.expandedRailWidth }
+    public static var collapsedRailWidth: CGFloat { AppShellMetrics.collapsedRailWidth }
 
     public init(
         primaryModules: [WorkspaceModuleDescriptor] = WorkspaceModuleRegistry.primaryModules,
@@ -76,24 +122,29 @@ public struct AppShellView<ModuleContent: View>: View {
 
             Rectangle()
                 .fill(HimalayaColor.shellDivider(isDark))
-                .frame(width: isCollapsed ? 0 : 1)
-                .opacity(isCollapsed ? 0 : 1)
+                .frame(width: 1)
+                .onGeometryChange(for: CGRect.self) { proxy in
+                    proxy.frame(in: .named(AppShellMetrics.coordinateSpaceName))
+                } action: { frame in
+                    layoutProbe?.report(.divider, frame: frame)
+                }
 
-            // Full-height right main stage
+            // Full-height right main stage (minWidth: 0 prevents wide module content from pushing the sidebar rail off-screen)
             VStack(spacing: 0) {
                 MainStageChromeBar(
                     isSidebarCollapsed: isCollapsed,
-                    isFullScreen: isFullScreen,
                     toggleHelpText: l10n.toggleSidebar,
                     onToggleSidebar: toggleAction
                 )
 
                 moduleContent(selectedModule)
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
             .background(HimalayaColor.canvas(isDark))
         }
+        .coordinateSpace(name: AppShellMetrics.coordinateSpaceName)
         .frame(minWidth: 640, minHeight: 560)
         .background(HimalayaColor.canvas(isDark))
         .ignoresSafeArea(.container, edges: .top)
@@ -132,28 +183,22 @@ public struct AppShellView<ModuleContent: View>: View {
 }
 
 /// Transparent 40pt titlebar drag strip at the top of the right main content column.
-/// Only renders the traffic-light clearance + expand button when the sidebar is collapsed (`width == 0`).
+/// When the sidebar is collapsed to its persistent 76pt icon rail, places the expand button flush
+/// against the 1px shell divider without duplicating traffic-light clearance.
 private struct MainStageChromeBar: View {
     let isSidebarCollapsed: Bool
-    let isFullScreen: Bool
     let toggleHelpText: String
     let onToggleSidebar: @MainActor @Sendable () -> Void
 
     var body: some View {
         HStack(spacing: 0) {
             if isSidebarCollapsed {
-                Color.clear
-                    .frame(
-                        width: isFullScreen
-                            ? AppShellMetrics.fullScreenLeadingInset
-                            : AppShellMetrics.trafficLightClearance,
-                        height: AppShellMetrics.titlebarHeight
-                    )
-
                 SidebarToggleButton(
                     helpText: toggleHelpText,
                     onToggle: onToggleSidebar
                 )
+                .padding(.leading, 4)
+                .transition(.opacity)
             }
 
             WindowDragArea()

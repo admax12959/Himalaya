@@ -36,6 +36,7 @@ struct DesignSystemContractTests {
         let candidateBoundaries = [
             searchTail.range(of: "\npublic struct ")?.lowerBound,
             searchTail.range(of: "\nprivate struct ")?.lowerBound,
+            searchTail.range(of: "\nstruct ")?.lowerBound,
             searchTail.range(of: "\npublic enum ")?.lowerBound,
             searchTail.range(of: "\nprivate enum ")?.lowerBound
         ].compactMap { $0 }
@@ -561,5 +562,163 @@ struct DesignSystemContractTests {
         let rootViewFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/App/MainWorkspaceRootView.swift")
         let rootViewSource = try String(contentsOf: rootViewFile, encoding: .utf8)
         #expect(rootViewSource.contains("appearance: preferencesController.appearance"))
+    }
+
+    private func extractShellMetric(_ name: String, in source: String) throws -> Double {
+        let pattern = #"public static let "# + NSRegularExpression.escapedPattern(for: name) + #":\s*CGFloat\s*=\s*([0-9]+(?:\.[0-9]+)?)"#
+        let regex = try NSRegularExpression(pattern: pattern)
+        let range = NSRange(source.startIndex..<source.endIndex, in: source)
+        let match = try #require(
+            regex.firstMatch(in: source, range: range),
+            "Missing AppShellMetrics.\(name) numeric constant in AppShellView.swift"
+        )
+        let valueRange = try #require(Range(match.range(at: 1), in: source))
+        return try #require(Double(source[valueRange]))
+    }
+
+    @Test("Persistent collapsed icon rail contract blocks 0pt hiding, divider erasure, and icon center drift")
+    func verifyPersistentCollapsedIconRailContract() throws {
+        let appShellFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Shell/AppShellView.swift")
+        let appShellSource = try String(contentsOf: appShellFile, encoding: .utf8)
+
+        let expandedRailWidth = try extractShellMetric("expandedRailWidth", in: appShellSource)
+        let collapsedRailWidth = try extractShellMetric("collapsedRailWidth", in: appShellSource)
+        let trafficLightClearance = try extractShellMetric("trafficLightClearance", in: appShellSource)
+        let railOuterPadding = try extractShellMetric("railOuterPadding", in: appShellSource)
+        let navItemHorizontalPadding = try extractShellMetric("navItemHorizontalPadding", in: appShellSource)
+        let navIconSlotSize = try extractShellMetric("navIconSlotSize", in: appShellSource)
+        let brandMarkLeadingPadding = try extractShellMetric("brandMarkLeadingPadding", in: appShellSource)
+        let brandMarkSlotSize = try extractShellMetric("brandMarkSlotSize", in: appShellSource)
+
+        // Collapsed rail must be strictly positive, >= traffic-light safe zone, and narrower than expanded rail
+        #expect(collapsedRailWidth > 0, "collapsedRailWidth must remain > 0 (persistent icon rail)")
+        #expect(
+            collapsedRailWidth >= trafficLightClearance,
+            "collapsedRailWidth (\(collapsedRailWidth)) must be >= trafficLightClearance (\(trafficLightClearance)) so the 1px divider never cuts across traffic lights"
+        )
+        #expect(
+            collapsedRailWidth < expandedRailWidth,
+            "collapsedRailWidth (\(collapsedRailWidth)) must be narrower than expandedRailWidth (\(expandedRailWidth))"
+        )
+
+        // Zero horizontal jump invariant: icon and brand mark centers locked to collapsedRailWidth / 2
+        let expectedCenter = collapsedRailWidth / 2.0
+        let navIconCenter = railOuterPadding + navItemHorizontalPadding + (navIconSlotSize / 2.0)
+        let brandMarkCenter = brandMarkLeadingPadding + (brandMarkSlotSize / 2.0)
+        #expect(
+            abs(navIconCenter - expectedCenter) < 0.01,
+            "Sidebar nav icon center (\(navIconCenter)) must lock to collapsed rail center (\(expectedCenter))"
+        )
+        #expect(
+            abs(brandMarkCenter - expectedCenter) < 0.01,
+            "Brand mark center (\(brandMarkCenter)) must lock to collapsed rail center (\(expectedCenter))"
+        )
+
+        // AppShellView must NEVER collapse or hide the 1px full-height shell divider
+        #expect(
+            !appShellSource.contains("width: isCollapsed ? 0"),
+            "AppShellView must never collapse the 1px shell divider to width 0"
+        )
+        #expect(
+            !appShellSource.contains(".opacity(isCollapsed ? 0 : 1)"),
+            "AppShellView must never hide the 1px shell divider when collapsed"
+        )
+        #expect(
+            appShellSource.contains(".frame(width: 1)"),
+            "AppShellView must render a persistent 1px full-height divider"
+        )
+
+        // SidebarRailView must NEVER hide or disable the rail when collapsed
+        let sidebarRailFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Shell/SidebarRailView.swift")
+        let sidebarRailSource = try String(contentsOf: sidebarRailFile, encoding: .utf8)
+
+        let forbiddenRailPatterns = [
+            "width: isCollapsed ? 0",
+            "width: collapsed ? 0",
+            ".opacity(isCollapsed ? 0 : 1)",
+            ".opacity(collapsed ? 0 : 1)",
+            ".allowsHitTesting(!isCollapsed)",
+            ".allowsHitTesting(!collapsed)",
+            ".accessibilityHidden(isCollapsed)",
+            ".accessibilityHidden(collapsed)"
+        ]
+        for pattern in forbiddenRailPatterns {
+            #expect(
+                !sidebarRailSource.contains(pattern),
+                "SidebarRailView must never hide/disable the collapsed icon rail with `\(pattern)`"
+            )
+        }
+        #expect(sidebarRailSource.contains("AppShellMetrics.collapsedRailWidth"))
+        #expect(sidebarRailSource.contains("ForEach(primaryModules) { @Sendable"))
+        #expect(sidebarRailSource.contains(#".accessibilityIdentifier("sidebar.rail")"#))
+
+        // SidebarNavItem must preserve DisplayLink nonisolated init, strict 34pt->bg->overlay->44pt order, and tooltip/a11y
+        let navItemFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Shell/SidebarNavItem.swift")
+        let navItemSource = try String(contentsOf: navItemFile, encoding: .utf8)
+        let navItemBlock = try #require(structBlock(named: "struct SidebarNavItem", in: navItemSource))
+
+        #expect(navItemBlock.contains("nonisolated init("), "SidebarNavItem must keep nonisolated init for DisplayLink safety")
+        #expect(navItemBlock.contains(".help(title)"), "SidebarNavItem must expose tooltip in collapsed icon rail")
+        #expect(navItemBlock.contains(#".accessibilityIdentifier("sidebar.nav.\(module.id.rawValue)")"#))
+
+        let fh = try #require(navItemBlock.range(of: "height: HimalayaControlHeight.standard")?.lowerBound)
+        let bg = try #require(navItemBlock.range(of: ".background(")?.lowerBound)
+        let ov = try #require(navItemBlock.range(of: ".overlay(")?.lowerBound)
+        let ht = try #require(navItemBlock.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
+        #expect(fh < bg, "SidebarNavItem: 34pt visual height MUST precede .background")
+        #expect(bg < ov, "SidebarNavItem: .background MUST precede .overlay")
+        #expect(ov < ht, "SidebarNavItem: 44pt hit target MUST follow .overlay")
+    }
+
+    @Test("Proxy Hub Plan A enforces pure header, 1:1 Source Deck, single telemetry truth, and zero duplicate status")
+    func verifyProxyHubPlanAContract() throws {
+        let proxyDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy")
+        let moduleSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubModuleView.swift"), encoding: .utf8)
+        let telemetrySource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyTelemetryCardView.swift"), encoding: .utf8)
+        let externalSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubExternalCard.swift"), encoding: .utf8)
+        let singBoxSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubSingBoxCards.swift"), encoding: .utf8)
+
+        // 1. Pure header: zero duplicate StatusPill and zero top-right segmented mode switcher
+        #expect(!moduleSource.contains("StatusPill("), "ProxyHubModuleView must not render StatusPill (breaks duplicate-status & Antigravity homogenization)")
+        #expect(!moduleSource.contains("HimalayaSegmentedControl("), "ProxyHubModuleView must use ProxySourceDeckView instead of top-right segmented control")
+        #expect(moduleSource.contains("ProxySourceDeckView("), "ProxyHubModuleView must render 1:1 ProxySourceDeckView")
+        #expect(moduleSource.contains("ProxyTelemetryCardView("), "ProxyHubModuleView must render unified ProxyTelemetryCardView")
+        #expect(moduleSource.contains("!viewModel.singBoxStatus.isInstalled"), "ProxyHubModuleView must hide telemetry card when sing-box is not installed")
+
+        // 2. ProxySourceCardButton: strict modifier ordering, tactile feedback, zero status/endpoint duplication
+        let sourceCardBlock = try #require(structBlock(named: "private struct ProxySourceCardButton", in: moduleSource))
+        #expect(sourceCardBlock.contains("HimalayaPressButtonStyle()"), "ProxySourceCardButton must use HimalayaPressButtonStyle")
+        #expect(sourceCardBlock.contains(".focusEffectDisabled()"), "ProxySourceCardButton must disable focus ring")
+        #expect(!sourceCardBlock.contains("endpointDisplayString"), "ProxySourceCardButton must not duplicate live endpoints")
+        #expect(!sourceCardBlock.contains("statusGreen(") && !sourceCardBlock.contains("statusRed("), "ProxySourceCardButton must not duplicate live status dots")
+
+        let fh = try #require(sourceCardBlock.range(of: ".frame(height:")?.lowerBound)
+        let bg = try #require(sourceCardBlock.range(of: ".background(HimalayaColor.cardSurface")?.lowerBound)
+        let ov = try #require(sourceCardBlock.range(of: ".overlay(")?.lowerBound)
+        let ht = try #require(sourceCardBlock.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
+        #expect(fh < bg, "ProxySourceCardButton: visual height MUST precede .background")
+        #expect(bg < ov, "ProxySourceCardButton: .background MUST precede .overlay")
+        #expect(ov < ht, "ProxySourceCardButton: 44pt hit target MUST follow .overlay")
+
+        // 3. Single Telemetry Card: explicit state machines, 150ms anti-flicker, narrow-window truncation, split-mode badge deduplication
+        #expect(telemetrySource.contains("enum ProbingRevealPhase"))
+        #expect(telemetrySource.contains("enum ProxyTelemetryVisualState"))
+        #expect(telemetrySource.contains(".milliseconds(150)"))
+        #expect(telemetrySource.contains(".truncationMode(.middle)"))
+        #expect(telemetrySource.contains("viewModel.portMode == .mixed"))
+        #expect(!telemetrySource.contains("Binding("), "ProxyTelemetryCardView must not construct inline Binding(get:set:)")
+
+        // 4. External card: zero duplicate status footer / protocol badges
+        #expect(!externalSource.contains("ExternalProbeFooterView"), "ProxyHubExternalCard must not render duplicate bottom probe status footer")
+        #expect(!externalSource.contains("ExternalProbeStatusStripView"), "ProxyHubExternalCard must not duplicate probe status strip")
+        #expect(!externalSource.contains("ExternalProtocolBadge"), "ProxyHubExternalCard must not duplicate protocol badges")
+        #expect(!externalSource.contains("StatusPill("), "ProxyHubExternalCard must not render StatusPill")
+        #expect(externalSource.contains("LabeledRow(l10n.probeModeLabel)"), "ProxyHubExternalCard must retain probeMode selector in config card")
+
+        // 5. SingBox cards: consolidated 2-card config flow (Nodes + Routing & Startup), zero duplicate power/status UI
+        #expect(singBoxSource.contains("SingBoxNodesCardView("))
+        #expect(singBoxSource.contains("SingBoxEngineConfigCardView("))
+        #expect(!singBoxSource.contains("StatusPill("))
+        #expect(singBoxSource.contains("ForEach(rowItems) { @Sendable"))
     }
 }

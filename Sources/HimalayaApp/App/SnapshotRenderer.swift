@@ -44,6 +44,46 @@ public enum SnapshotRenderer {
             sourceMode: .managedSingBox
         ),
         SnapshotSpec(
+            filename: "proxy-managed-dark.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .dark,
+            module: .proxy,
+            collapsed: false,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
+            filename: "proxy-external-collapsed-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .proxy,
+            collapsed: true,
+            sourceMode: .external
+        ),
+        SnapshotSpec(
+            filename: "proxy-managed-collapsed-dark-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .dark,
+            module: .proxy,
+            collapsed: true,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
+            filename: "proxy-collapsed-light.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .light,
+            module: .proxy,
+            collapsed: true,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
+            filename: "proxy-collapsed-dark.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .dark,
+            module: .proxy,
+            collapsed: true,
+            sourceMode: .managedSingBox
+        ),
+        SnapshotSpec(
             filename: "antigravity-light.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
@@ -129,14 +169,23 @@ public enum SnapshotRenderer {
 
         var cfg = ProxyConfig()
         cfg.sourceMode = spec.sourceMode
-        cfg.preset = .singBox
         cfg.portMode = .mixed
-        cfg.probeMode = .manual
-        cfg.host = "127.0.0.1"
-        cfg.mixedPort = 2081
-        cfg.socksPort = 2081
-        cfg.httpPort = 2081
-        cfg.httpsPort = 2081
+        cfg.probeMode = .auto
+        if spec.sourceMode == .external {
+            cfg.preset = .custom
+            cfg.host = "192.168.31.123"
+            cfg.mixedPort = 7893
+            cfg.socksPort = 7893
+            cfg.httpPort = 7893
+            cfg.httpsPort = 7893
+        } else {
+            cfg.preset = .singBox
+            cfg.host = "127.0.0.1"
+            cfg.mixedPort = 2081
+            cfg.socksPort = 2081
+            cfg.httpPort = 2081
+            cfg.httpsPort = 2081
+        }
         cfg.selectedSourceAppPath = "/Applications/Antigravity.app"
 
         let profile = SingBoxProfileConfig(

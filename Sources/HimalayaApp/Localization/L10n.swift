@@ -84,6 +84,8 @@ public struct L10n: Sendable, Equatable {
     public var installSingBox: String { t(en: "Install sing-box", zhHans: "安装 sing-box", zhHant: "安裝 sing-box", ja: "sing-box をインストール", de: "sing-box installieren") }
     public var importLocalSingBox: String { t(en: "Import Local sing-box", zhHans: "导入本机 sing-box", zhHant: "匯入本機 sing-box", ja: "ローカル sing-box を取込", de: "Lokales sing-box importieren") }
     public var sectionTemplate: String { t(en: "Template", zhHans: "模板", zhHant: "範本", ja: "テンプレート", de: "Vorlage") }
+    public var sectionRoutingAndStartup: String { t(en: "Routing & Startup", zhHans: "路由与启动", zhHant: "路由與啟動", ja: "ルーティングと起動", de: "Routing & Start") }
+    public var templateJsonLabel: String { t(en: "Template JSON", zhHans: "模板 JSON", zhHant: "範本 JSON", ja: "テンプレート JSON", de: "Vorlagen-JSON") }
     public var routingPolicy: String { t(en: "Routing", zhHans: "分流策略", zhHant: "分流策略", ja: "ルーティング", de: "Routing") }
     public var routingFailClosed: String { t(en: "2081 Fail-Closed", zhHans: "2081 Fail-Closed", zhHant: "2081 Fail-Closed", ja: "2081 Fail-Closed", de: "2081 Fail-Closed") }
     public var routingSmart: String { t(en: "2081 Smart Route", zhHans: "2081 智能分流", zhHant: "2081 智慧分流", ja: "2081 スマート", de: "2081 Smart-Routing") }
@@ -127,6 +129,8 @@ public struct L10n: Sendable, Equatable {
     public var probeFailedAuth: String { t(en: "Authentication required", zhHans: "需要鉴权", zhHant: "需要驗證", ja: "認証が必要", de: "Authentifizierung erforderlich") }
     public var probeFailedHttpOnly: String { t(en: "HTTP only, SOCKS5 required", zhHans: "仅支持 HTTP，需 SOCKS5", zhHant: "僅支援 HTTP，需 SOCKS5", ja: "HTTP 専用（SOCKS5 必須）", de: "Nur HTTP, SOCKS5 erforderlich") }
     public var probeFailedSplitHttp: String { t(en: "SOCKS5 OK, HTTP/HTTPS unreachable", zhHans: "SOCKS5 已通，HTTP/HTTPS 不可达", zhHant: "SOCKS5 已通，HTTP/HTTPS 無法連線", ja: "SOCKS5 可、HTTP/HTTPS 不可", de: "SOCKS5 OK, HTTP/HTTPS nicht erreichbar") }
+    public var probeSplitConnected: String { t(en: "Split ports connected", zhHans: "分协议已连通", zhHant: "分協定已連線", ja: "プロトコル別接続済み", de: "Getrennte Ports verbunden") }
+    public var probeSplitPending: String { t(en: "Split ports untested", zhHans: "分协议待检测", zhHant: "分協定待檢測", ja: "プロトコル別未確認", de: "Getrennte Ports ungeprüft") }
     public var probeInvalidHost: String { t(en: "Enter a valid proxy host address before testing.", zhHans: "请输入有效的代理主机地址后再测试。", zhHant: "請輸入有效的代理主機位址後再測試。", ja: "有効なプロキシホストを入力してからテストしてください。", de: "Bitte geben Sie vor dem Test eine gültige Proxy-Adresse ein.") }
     public var probeInvalidPort: String { t(en: "Enter a valid port number (1–65535) before testing.", zhHans: "请输入有效的端口号（1–65535）后再测试。", zhHant: "請輸入有效的連接埠號（1–65535）後再測試。", ja: "有効なポート番号（1–65535）を入力してからテストしてください。", de: "Bitte geben Sie vor dem Test einen gültigen Port (1–65535) ein.") }
 
