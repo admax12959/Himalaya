@@ -1,0 +1,1308 @@
+import Darwin
+import Foundation
+import HimalayaCore
+import HimalayaInfra
+import SQLite3
+import Testing
+
+@Suite("UsageInfra: AntigravityUsageCollector & ModelPricingService Tests")
+struct UsageInfraTests {
+
+    // MARK: - Isolated Temp Directory & Protobuf Wire Helpers
+
+    private static let sqliteTransient = unsafeBitCast(-1, to: sqlite3_destructor_type.self)
+
+    private static func makeTempDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-usage-infra-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private static func encodeVarint(_ value: UInt64) -> [UInt8] {
+        var v = value
+        var out: [UInt8] = []
+        repeat {
+            var byte = UInt8(v & 0x7F)
+            v >>= 7
+            if v != 0 {
+                byte |= 0x80
+            }
+            out.append(byte)
+        } while v != 0
+        return out
+    }
+
+    private static func encodeTag(fieldNumber: UInt32, wireType: UInt8) -> [UInt8] {
+        encodeVarint((UInt64(fieldNumber) << 3) | UInt64(wireType & 0x07))
+    }
+
+    private static func varintField(_ fieldNumber: UInt32, _ value: UInt64) -> [UInt8] {
+        encodeTag(fieldNumber: fieldNumber, wireType: 0) + encodeVarint(value)
+    }
+
+    private static func signedVarintField(_ fieldNumber: UInt32, _ value: Int64) -> [UInt8] {
+        varintField(fieldNumber, UInt64(bitPattern: value))
+    }
+
+    private static func lengthDelimitedField(_ fieldNumber: UInt32, _ payload: [UInt8]) -> [UInt8] {
+        encodeTag(fieldNumber: fieldNumber, wireType: 2) + encodeVarint(UInt64(payload.count)) + payload
+    }
+
+    private static func stringField(_ fieldNumber: UInt32, _ value: String) -> [UInt8] {
+        lengthDelimitedField(fieldNumber, Array(value.utf8))
+    }
+
+    private static func makeStepMetadataBlob(
+        epochSeconds: Int64,
+        nanos: Int64 = 0,
+        generationIndex: Int?,
+        omitZeroTag3: Bool = false
+    ) -> Data {
+        var bytes: [UInt8] = []
+        let tsMsg = signedVarintField(1, epochSeconds) + signedVarintField(2, nanos)
+        bytes += lengthDelimitedField(1, tsMsg)
+        if let generationIndex {
+            var tag20Msg: [UInt8] = varintField(1, 1) + varintField(2, 42) + varintField(4, 1)
+            if !(omitZeroTag3 && generationIndex == 0) {
+                tag20Msg += varintField(3, UInt64(generationIndex))
+            }
+            bytes += lengthDelimitedField(20, tag20Msg)
+        }
+        return Data(bytes)
+    }
+
+    private static func makeGenMetadataBlob(
+        canonicalModel: String? = "gemini-4-neon",
+        displayLabel: String? = "Gemini 4 Neon (High)",
+        ttftMs: Int64? = 1_250,
+        streamingMs: Int64? = 4_500,
+        modelEnum: Int64 = 532,
+        inputTokens: Int64 = 15_000,
+        outputTokens: Int64 = 1_200,
+        cacheWriteTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 85_000,
+        vendorEnumTag6: Int64? = 24,
+        thinkingTokens: Int64? = 500,
+        responseOutputTokens: Int64? = 700,
+        responseId: String? = "resp-0",
+        includeCacheFields: Bool = true
+    ) -> Data {
+        var usageMsg: [UInt8] = []
+        usageMsg += signedVarintField(1, modelEnum)
+        usageMsg += signedVarintField(2, inputTokens)
+        usageMsg += signedVarintField(3, outputTokens)
+        if includeCacheFields {
+            if cacheWriteTokens > 0 {
+                usageMsg += signedVarintField(4, cacheWriteTokens)
+            }
+            usageMsg += signedVarintField(5, cacheReadTokens)
+        }
+        if let vendorEnumTag6 {
+            usageMsg += signedVarintField(6, vendorEnumTag6)
+        }
+        if let thinkingTokens {
+            usageMsg += signedVarintField(9, thinkingTokens)
+        }
+        if let responseOutputTokens {
+            usageMsg += signedVarintField(10, responseOutputTokens)
+        }
+        if let responseId {
+            usageMsg += stringField(11, responseId)
+        }
+
+        var responseMsg: [UInt8] = []
+        if let canonicalModel {
+            responseMsg += stringField(19, canonicalModel)
+        }
+        if let displayLabel {
+            responseMsg += stringField(21, displayLabel)
+        }
+        if let ttftMs {
+            let dur = signedVarintField(1, ttftMs / 1_000)
+                + signedVarintField(2, (ttftMs % 1_000) * 1_000_000)
+            responseMsg += lengthDelimitedField(11, dur)
+        }
+        if let streamingMs {
+            let dur = signedVarintField(1, streamingMs / 1_000)
+                + signedVarintField(2, (streamingMs % 1_000) * 1_000_000)
+            responseMsg += lengthDelimitedField(12, dur)
+        }
+        responseMsg += lengthDelimitedField(4, usageMsg)
+
+        return Data(lengthDelimitedField(1, responseMsg))
+    }
+
+    // MARK: - SQLite Fixture Helpers (Strictly Inside Isolated Temp Directories)
+
+    private static func openWritableDB(at url: URL) throws -> OpaquePointer {
+        try FileManager.default.createDirectory(
+            at: url.deletingLastPathComponent(),
+            withIntermediateDirectories: true
+        )
+        var db: OpaquePointer?
+        let rc = sqlite3_open_v2(
+            url.path,
+            &db,
+            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE,
+            nil
+        )
+        guard rc == SQLITE_OK, let handle = db else {
+            if let db { _ = sqlite3_close(db) }
+            throw NSError(domain: "UsageInfraTests", code: Int(rc))
+        }
+        return handle
+    }
+
+    private static func execSQL(_ db: OpaquePointer, _ sql: String) throws {
+        var errMsg: UnsafeMutablePointer<CChar>?
+        let rc = sqlite3_exec(db, sql, nil, nil, &errMsg)
+        if rc != SQLITE_OK {
+            let detail = errMsg.map { String(cString: $0) } ?? "SQLite error \(rc)"
+            if let errMsg { sqlite3_free(errMsg) }
+            throw NSError(domain: "UsageInfraTests", code: Int(rc), userInfo: [NSLocalizedDescriptionKey: detail])
+        }
+    }
+
+    private static func createAntigravitySchema(_ db: OpaquePointer) throws {
+        try execSQL(
+            db,
+            """
+            CREATE TABLE steps (
+                idx INTEGER PRIMARY KEY,
+                step_type INTEGER NOT NULL DEFAULT 0,
+                status INTEGER NOT NULL DEFAULT 0,
+                metadata BLOB
+            );
+            CREATE TABLE gen_metadata (
+                idx INTEGER PRIMARY KEY,
+                data BLOB,
+                size INTEGER NOT NULL DEFAULT 0
+            );
+            """
+        )
+    }
+
+    private static func insertStep(
+        _ db: OpaquePointer,
+        idx: Int64,
+        stepType: Int64,
+        status: Int64,
+        metadata: Data
+    ) throws {
+        var stmt: OpaquePointer?
+        defer { _ = sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(
+            db,
+            "INSERT INTO steps (idx, step_type, status, metadata) VALUES (?1, ?2, ?3, ?4)",
+            -1,
+            &stmt,
+            nil
+        ) == SQLITE_OK, let stmt else {
+            throw NSError(domain: "UsageInfraTests", code: 1)
+        }
+        sqlite3_bind_int64(stmt, 1, idx)
+        sqlite3_bind_int64(stmt, 2, stepType)
+        sqlite3_bind_int64(stmt, 3, status)
+        let rc: Int32 = metadata.withUnsafeBytes { raw in
+            sqlite3_bind_blob(stmt, 4, raw.baseAddress, Int32(metadata.count), sqliteTransient)
+            return sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            throw NSError(domain: "UsageInfraTests", code: Int(rc))
+        }
+    }
+
+    private static func insertGenMetadata(
+        _ db: OpaquePointer,
+        idx: Int64,
+        data: Data
+    ) throws {
+        var stmt: OpaquePointer?
+        defer { _ = sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(
+            db,
+            "INSERT INTO gen_metadata (idx, data, size) VALUES (?1, ?2, ?3)",
+            -1,
+            &stmt,
+            nil
+        ) == SQLITE_OK, let stmt else {
+            throw NSError(domain: "UsageInfraTests", code: 2)
+        }
+        sqlite3_bind_int64(stmt, 1, idx)
+        let rc: Int32 = data.withUnsafeBytes { raw in
+            sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(data.count), sqliteTransient)
+            sqlite3_bind_int64(stmt, 3, Int64(data.count))
+            return sqlite3_step(stmt)
+        }
+        guard rc == SQLITE_DONE else {
+            throw NSError(domain: "UsageInfraTests", code: Int(rc))
+        }
+    }
+
+    private static func fileInodeAndMtimeNs(at url: URL) throws -> (inode: UInt64, mtimeNs: Int64, size: Int64) {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else {
+            throw NSError(domain: "UsageInfraTests", code: Int(errno))
+        }
+        let mtimeNs = Int64(st.st_mtimespec.tv_sec) * 1_000_000_000 + Int64(st.st_mtimespec.tv_nsec)
+        return (UInt64(st.st_ino), mtimeNs, Int64(st.st_size))
+    }
+
+    // MARK: - 1. Path A: SQLite WAL + Protobuf Fidelity & Disk Cache Persistence
+
+    @Test("AntigravityUsageCollector parses SQLite WAL Protobuf blobs, Proto3 zero omission, filters non-15/empty steps, and caches incrementally")
+    func sqliteWALCollectionAndProtobufFidelity() async throws {
+        let dir = try Self.makeTempDir("wal-proto")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let dbURL = root
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent("conv-wal.db", isDirectory: false)
+        let cacheURL = dir.appendingPathComponent("cache/usage-cache.json", isDirectory: false)
+
+        let db = try Self.openWritableDB(at: dbURL)
+        defer { _ = sqlite3_close(db) }
+        try Self.createAntigravitySchema(db)
+        try Self.execSQL(db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+
+        // Step 1: Proto3 omitted generation_index == 0, Google vendor enum #6=24
+        try Self.insertStep(
+            db,
+            idx: 1,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0, omitZeroTag3: true)
+        )
+        try Self.insertGenMetadata(
+            db,
+            idx: 0,
+            data: Self.makeGenMetadataBlob(
+                canonicalModel: "gemini-4-neon",
+                displayLabel: "Gemini 4 Neon (High)",
+                ttftMs: 1_250,
+                streamingMs: 4_500,
+                inputTokens: 15_000,
+                outputTokens: 1_200,
+                cacheWriteTokens: 0,
+                cacheReadTokens: 85_000,
+                vendorEnumTag6: 24,
+                thinkingTokens: 500,
+                responseOutputTokens: 700,
+                responseId: "resp-0"
+            )
+        )
+
+        // Non-15 steps (132 tool call, 23 checkpoint) reusing generation_index=0 MUST be ignored!
+        try Self.insertStep(
+            db,
+            idx: 2,
+            stepType: 132,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_010, generationIndex: 0, omitZeroTag3: true)
+        )
+        try Self.insertStep(
+            db,
+            idx: 3,
+            stepType: 23,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_020, generationIndex: 0, omitZeroTag3: true)
+        )
+
+        // Incomplete step (status != 3) MUST be ignored!
+        try Self.insertStep(
+            db,
+            idx: 4,
+            stepType: 15,
+            status: 2,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_030, generationIndex: 1)
+        )
+
+        // Empty-token step MUST be ignored!
+        try Self.insertStep(
+            db,
+            idx: 5,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_040, generationIndex: 2)
+        )
+        try Self.insertGenMetadata(
+            db,
+            idx: 2,
+            data: Self.makeGenMetadataBlob(
+                canonicalModel: "gemini-4-neon",
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheWriteTokens: 0,
+                cacheReadTokens: 0,
+                thinkingTokens: 0,
+                responseOutputTokens: 0
+            )
+        )
+
+        // Step 6: Explicit generation_index = 1, Anthropic vendor enum #6=26
+        try Self.insertStep(
+            db,
+            idx: 6,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_050, generationIndex: 1)
+        )
+        try Self.insertGenMetadata(
+            db,
+            idx: 1,
+            data: Self.makeGenMetadataBlob(
+                canonicalModel: "claude-opus-5-5-medium",
+                displayLabel: "Claude Opus 5.5 (Medium)",
+                ttftMs: 2_100,
+                streamingMs: 6_200,
+                inputTokens: 8_000,
+                outputTokens: 900,
+                cacheWriteTokens: 5_000,
+                cacheReadTokens: 40_000,
+                vendorEnumTag6: 26,
+                thinkingTokens: 400,
+                responseOutputTokens: 500,
+                responseId: "resp-1"
+            )
+        )
+
+        #expect(FileManager.default.fileExists(atPath: dbURL.path + "-wal"))
+
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let first = try await collector.collect(now: Date(timeIntervalSince1970: 1_796_126_400))
+
+        #expect(first.scannedDatabases == 1)
+        #expect(first.scannedTranscripts == 0)
+        #expect(first.skippedBusyDatabases == 0)
+        #expect(first.cacheHits == 0)
+        #expect(first.turns.count == 2)
+
+        let turn0 = first.turns[0]
+        #expect(turn0.conversationID == "conv-wal")
+        #expect(turn0.stepIndex == 1)
+        #expect(turn0.rawModelID == "gemini-4-neon")
+        #expect(turn0.displayLabel == "Gemini 4 Neon (High)")
+        #expect(turn0.inputTokens == 15_000)
+        #expect(turn0.outputTokens == 1_200)
+        #expect(turn0.thinkingTokens == 500)
+        #expect(turn0.cacheReadTokens == 85_000)
+        #expect(turn0.cacheWriteTokens == 0)
+        #expect(turn0.ttftMs == 1_250)
+        #expect(turn0.streamingMs == 4_500)
+        #expect(turn0.hasNativeTiming)
+        #expect(turn0.source == .sqliteProtobuf)
+
+        let turn1 = first.turns[1]
+        #expect(turn1.stepIndex == 6)
+        #expect(turn1.rawModelID == "claude-opus-5-5-medium")
+        #expect(turn1.inputTokens == 8_000)
+        #expect(turn1.outputTokens == 900)
+        #expect(turn1.thinkingTokens == 400)
+        #expect(turn1.cacheReadTokens == 40_000)
+        #expect(turn1.cacheWriteTokens == 5_000)
+        #expect(turn1.ttftMs == 2_100)
+        #expect(turn1.streamingMs == 6_200)
+
+        // Fresh collector instance hydrates from disk cache and gets a cache hit with zero rescans.
+        #expect(FileManager.default.fileExists(atPath: cacheURL.path))
+        let secondCollector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let second = try await secondCollector.collect(now: Date(timeIntervalSince1970: 1_796_126_500))
+        #expect(second.scannedDatabases == 0)
+        #expect(second.cacheHits == 1)
+        #expect(second.turns == first.turns)
+    }
+
+    // MARK: - 2. Archived Non-WAL & Sidecar-Less WAL DB Zero-Write Guarantee (+ URI Escaping)
+
+    @Test("Archived non-WAL and sidecar-less WAL SQLite DBs create ZERO -wal and ZERO -shm sidecars after collection (including %?# URI escaping)")
+    func archivedNonWALDatabaseCreatesZeroSidecars() async throws {
+        let dir = try Self.makeTempDir("archived-zero-write")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let walArchivedURL = root
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent("archived%20?conv#1.db", isDirectory: false)
+        let deleteArchivedURL = root
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent("archived-delete.db", isDirectory: false)
+
+        // DB 1: WAL-format header (bytes 18..19 == 0x02, 0x02) checkpointed cleanly with zero sidecars on disk.
+        do {
+            let db = try Self.openWritableDB(at: walArchivedURL)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            try Self.execSQL(db, "PRAGMA journal_mode=WAL;")
+            try Self.insertStep(
+                db,
+                idx: 1,
+                stepType: 15,
+                status: 3,
+                metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_100_000, generationIndex: 0, omitZeroTag3: true)
+            )
+            try Self.insertGenMetadata(
+                db,
+                idx: 0,
+                data: Self.makeGenMetadataBlob(
+                    canonicalModel: "gemini-4-argon",
+                    inputTokens: 4_000,
+                    outputTokens: 600,
+                    cacheReadTokens: 12_000
+                )
+            )
+            try Self.execSQL(db, "PRAGMA wal_checkpoint(TRUNCATE);")
+        }
+
+        // Apple libsqlite3 may persist 0-byte sidecars after TRUNCATE; remove them after close
+        // to simulate a cleanly archived sidecar-less WAL DB (header still has WAL version 2, 2).
+        let walPath = walArchivedURL.path + "-wal"
+        let shmPath = walArchivedURL.path + "-shm"
+        if FileManager.default.fileExists(atPath: walPath) {
+            try FileManager.default.removeItem(atPath: walPath)
+        }
+        if FileManager.default.fileExists(atPath: shmPath) {
+            try FileManager.default.removeItem(atPath: shmPath)
+        }
+        let header = try Data(contentsOf: walArchivedURL).prefix(20)
+        #expect(header.count == 20)
+        #expect(header[18] == 2 && header[19] == 2)
+
+        // DB 2: Classic non-WAL (journal_mode=DELETE) archived DB.
+        do {
+            let db = try Self.openWritableDB(at: deleteArchivedURL)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            try Self.execSQL(db, "PRAGMA journal_mode=DELETE;")
+            try Self.insertStep(
+                db,
+                idx: 1,
+                stepType: 15,
+                status: 3,
+                metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_100_100, generationIndex: 0, omitZeroTag3: true)
+            )
+            try Self.insertGenMetadata(
+                db,
+                idx: 0,
+                data: Self.makeGenMetadataBlob(
+                    canonicalModel: "gemini-3.8-flash",
+                    inputTokens: 1_500,
+                    outputTokens: 250,
+                    cacheReadTokens: 5_000
+                )
+            )
+        }
+
+        // Foreign DB (no steps/gen_metadata tables) should be skipped cleanly without errors.
+        let foreignURL = root
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent("foreign-other.db", isDirectory: false)
+        do {
+            let db = try Self.openWritableDB(at: foreignURL)
+            defer { _ = sqlite3_close(db) }
+            try Self.execSQL(db, "CREATE TABLE kv (k TEXT PRIMARY KEY, v TEXT); INSERT INTO kv VALUES ('a', 'b');")
+        }
+
+        let deleteWalPath = deleteArchivedURL.path + "-wal"
+        let deleteShmPath = deleteArchivedURL.path + "-shm"
+        #expect(!FileManager.default.fileExists(atPath: walPath))
+        #expect(!FileManager.default.fileExists(atPath: shmPath))
+        #expect(!FileManager.default.fileExists(atPath: deleteWalPath))
+        #expect(!FileManager.default.fileExists(atPath: deleteShmPath))
+
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: nil)
+        let result = try await collector.collect()
+
+        #expect(result.scannedDatabases == 3)
+        #expect(result.turns.count == 2)
+        let byConv = Dictionary(uniqueKeysWithValues: result.turns.map { ($0.conversationID, $0) })
+        let walTurn = try #require(byConv["archived%20?conv#1"])
+        #expect(walTurn.inputTokens == 4_000)
+        #expect(walTurn.outputTokens == 600)
+        let deleteTurn = try #require(byConv["archived-delete"])
+        #expect(deleteTurn.inputTokens == 1_500)
+        #expect(deleteTurn.outputTokens == 250)
+
+        // HARD HOST SAFETY ASSERTION: Zero -wal and zero -shm files created on either archived DB!
+        #expect(!FileManager.default.fileExists(atPath: walPath))
+        #expect(!FileManager.default.fileExists(atPath: shmPath))
+        #expect(!FileManager.default.fileExists(atPath: deleteWalPath))
+        #expect(!FileManager.default.fileExists(atPath: deleteShmPath))
+    }
+
+    // MARK: - 3. Composite WAL Fingerprint Invalidation
+
+    @Test("Composite WAL fingerprint invalidates cache when -wal changes even if main .db mtime and size are unchanged")
+    func compositeWALFingerprintInvalidatesOnWALWriteOnly() async throws {
+        let dir = try Self.makeTempDir("wal-fingerprint")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let dbURL = root
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent("live-wal.db", isDirectory: false)
+        let cacheURL = dir.appendingPathComponent("usage-cache.json", isDirectory: false)
+
+        let db = try Self.openWritableDB(at: dbURL)
+        defer { _ = sqlite3_close(db) }
+        try Self.createAntigravitySchema(db)
+        try Self.execSQL(db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+
+        try Self.insertStep(
+            db,
+            idx: 1,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0, omitZeroTag3: true)
+        )
+        try Self.insertGenMetadata(
+            db,
+            idx: 0,
+            data: Self.makeGenMetadataBlob(canonicalModel: "gemini-4-carbon", inputTokens: 1_000, outputTokens: 200)
+        )
+
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let pass1 = try await collector.collect()
+        #expect(pass1.scannedDatabases == 1)
+        #expect(pass1.cacheHits == 0)
+        #expect(pass1.turns.count == 1)
+
+        // Unchanged second pass hits cache.
+        let pass2 = try await collector.collect()
+        #expect(pass2.scannedDatabases == 0)
+        #expect(pass2.cacheHits == 1)
+        #expect(pass2.turns.count == 1)
+
+        let dbStatBefore = try Self.fileInodeAndMtimeNs(at: dbURL)
+
+        // Write a second turn into WAL without checkpointing: main .db stays identical while -wal grows.
+        try Self.insertStep(
+            db,
+            idx: 2,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_100, generationIndex: 1)
+        )
+        try Self.insertGenMetadata(
+            db,
+            idx: 1,
+            data: Self.makeGenMetadataBlob(canonicalModel: "gemini-4-carbon", inputTokens: 2_500, outputTokens: 450)
+        )
+
+        let dbStatAfter = try Self.fileInodeAndMtimeNs(at: dbURL)
+        #expect(dbStatBefore.mtimeNs == dbStatAfter.mtimeNs)
+        #expect(dbStatBefore.size == dbStatAfter.size)
+
+        // Third pass MUST detect WAL change and re-parse!
+        let pass3 = try await collector.collect()
+        #expect(pass3.scannedDatabases == 1)
+        #expect(pass3.cacheHits == 0)
+        #expect(pass3.turns.count == 2)
+        #expect(pass3.turns.map(\.stepIndex) == [1, 2])
+    }
+
+    // MARK: - 4. Busy WAL Database Skips Promptly & Preserves Prior Cache
+
+    @Test("Busy WAL SQLite DB never falls back to immutable=1, increments skippedBusyDatabases, and preserves cached turns")
+    func busyWALDatabaseSkipsAndPreservesCache() async throws {
+        let dir = try Self.makeTempDir("wal-busy")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let dbURL = root
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent("busy-conv.db", isDirectory: false)
+
+        let db = try Self.openWritableDB(at: dbURL)
+        defer { _ = sqlite3_close(db) }
+        try Self.createAntigravitySchema(db)
+        try Self.execSQL(db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        try Self.insertStep(
+            db,
+            idx: 1,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0, omitZeroTag3: true)
+        )
+        try Self.insertGenMetadata(
+            db,
+            idx: 0,
+            data: Self.makeGenMetadataBlob(canonicalModel: "gemini-4-hydrogen", inputTokens: 3_000, outputTokens: 500)
+        )
+
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: nil)
+        let initial = try await collector.collect()
+        #expect(initial.turns.count == 1)
+        #expect(initial.skippedBusyDatabases == 0)
+
+        // Acquire an EXCLUSIVE WAL lock and mutate WAL so fingerprint changes and reader hits SQLITE_BUSY.
+        try Self.execSQL(db, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        try Self.insertStep(
+            db,
+            idx: 2,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_060, generationIndex: 1)
+        )
+        try Self.insertGenMetadata(
+            db,
+            idx: 1,
+            data: Self.makeGenMetadataBlob(canonicalModel: "gemini-4-hydrogen", inputTokens: 6_000, outputTokens: 800)
+        )
+        try Self.execSQL(db, "COMMIT;") // Keeps EXCLUSIVE lock while locking_mode=EXCLUSIVE is active!
+
+        let start = Date()
+        let busyResult = try await collector.collect()
+        let elapsed = Date().timeIntervalSince(start)
+
+        #expect(elapsed < 2.0)
+        #expect(busyResult.skippedBusyDatabases == 1)
+        #expect(busyResult.turns.count == 1)
+        #expect(busyResult.turns[0].stepIndex == 1)
+
+        // Release exclusive lock and verify next collect recovers step 2 cleanly.
+        try Self.execSQL(db, "PRAGMA locking_mode=NORMAL; SELECT 1 FROM steps LIMIT 1;")
+        let recovered = try await collector.collect()
+        #expect(recovered.skippedBusyDatabases == 0)
+        #expect(recovered.turns.count == 2)
+    }
+
+    // MARK: - 5. Symlink & FIFO Rejection for `.db` and `.jsonl`
+
+    @Test("AntigravityUsageCollector rejects symlinks and FIFOs for .db, -wal, and .jsonl without hanging")
+    func symlinkAndFIFORejectionForDBAndJSONL() async throws {
+        let dir = try Self.makeTempDir("symlink-safety")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let outside = dir.appendingPathComponent("outside", isDirectory: true)
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let convDir = root.appendingPathComponent("conversations", isDirectory: true)
+        let symLogsDir = root.appendingPathComponent("brain/conv-sym/.system_generated/logs", isDirectory: true)
+        let fifoLogsDir = root.appendingPathComponent("brain/conv-fifo/.system_generated/logs", isDirectory: true)
+
+        try FileManager.default.createDirectory(at: outside, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: symLogsDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fifoLogsDir, withIntermediateDirectories: true)
+
+        // Real DB outside root
+        let outsideDB = outside.appendingPathComponent("secret.db", isDirectory: false)
+        do {
+            let db = try Self.openWritableDB(at: outsideDB)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            try Self.insertStep(
+                db,
+                idx: 1,
+                stepType: 15,
+                status: 3,
+                metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0, omitZeroTag3: true)
+            )
+            try Self.insertGenMetadata(db, idx: 0, data: Self.makeGenMetadataBlob())
+        }
+
+        // Symlinked .db inside conversations/
+        let symlinkDB = convDir.appendingPathComponent("symlinked.db", isDirectory: false)
+        try FileManager.default.createSymbolicLink(at: symlinkDB, withDestinationURL: outsideDB)
+
+        // Real DB inside conversations/ whose -wal sidecar is a symlink
+        let poisonedDB = convDir.appendingPathComponent("poisoned-wal.db", isDirectory: false)
+        do {
+            let db = try Self.openWritableDB(at: poisonedDB)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            try Self.insertStep(
+                db,
+                idx: 1,
+                stepType: 15,
+                status: 3,
+                metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0, omitZeroTag3: true)
+            )
+            try Self.insertGenMetadata(db, idx: 0, data: Self.makeGenMetadataBlob())
+        }
+        let fakeWALTarget = outside.appendingPathComponent("fake-wal", isDirectory: false)
+        try Data("not-a-wal".utf8).write(to: fakeWALTarget)
+        try FileManager.default.createSymbolicLink(
+            at: URL(fileURLWithPath: poisonedDB.path + "-wal"),
+            withDestinationURL: fakeWALTarget
+        )
+
+        // Symlinked transcript_full.jsonl
+        let outsideJSONL = outside.appendingPathComponent("secret.jsonl", isDirectory: false)
+        let validLine = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":500,"output_tokens":100}"# + "\n"
+        try Data(validLine.utf8).write(to: outsideJSONL)
+        try FileManager.default.createSymbolicLink(
+            at: symLogsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false),
+            withDestinationURL: outsideJSONL
+        )
+
+        // Named pipe (FIFO) at transcript_full.jsonl — MUST NOT block or hang!
+        let fifoPath = fifoLogsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false).path
+        #expect(mkfifo(fifoPath, 0o600) == 0)
+
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: nil)
+        let result = try await collector.collect()
+
+        #expect(result.turns.isEmpty)
+        #expect(result.scannedDatabases == 0)
+        #expect(result.scannedTranscripts == 0)
+    }
+
+    // MARK: - 6. Path B: 64 KiB Streaming Pre-Filter & Path A/B Dedup by TurnKey
+
+    @Test("JSONL 64 KiB streaming pre-filter skips heavy non-matching lines and deduplicates with Path A by TurnKey")
+    func jsonlStreamingPreFilterAndPathABDeduplication() async throws {
+        let dir = try Self.makeTempDir("jsonl-dedup")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+
+        // Path A DB covers (conv-shared, step 1) with native timing & display label.
+        let dbURL = root
+            .appendingPathComponent("conversations", isDirectory: true)
+            .appendingPathComponent("conv-shared.db", isDirectory: false)
+        do {
+            let db = try Self.openWritableDB(at: dbURL)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            try Self.insertStep(
+                db,
+                idx: 1,
+                stepType: 15,
+                status: 3,
+                metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0, omitZeroTag3: true)
+            )
+            try Self.insertGenMetadata(
+                db,
+                idx: 0,
+                data: Self.makeGenMetadataBlob(
+                    canonicalModel: "gemini-4-neon",
+                    displayLabel: "Gemini 4 Neon (High)",
+                    ttftMs: 950,
+                    streamingMs: 3_100,
+                    inputTokens: 10_000,
+                    outputTokens: 800,
+                    cacheReadTokens: 50_000
+                )
+            )
+        }
+
+        // Path B transcript_full.jsonl spanning >160 KiB (> 2x 64 KiB streaming chunks)
+        let sharedLogsDir = root.appendingPathComponent("brain/conv-shared/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: sharedLogsDir, withIntermediateDirectories: true)
+        let fullTranscriptURL = sharedLogsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false)
+
+        let heavyFiller = String(repeating: "x", count: 32_000)
+        let lines: [String] = [
+            // Heavy TOOL_CALL lines (>160 KiB total) including intentionally invalid JSON skipped by byte pre-filter
+            #"{"step_index":0,"type":"TOOL_CALL","status":"DONE","content":""# + heavyFiller + #"}"#,
+            #"NOT_VALID_JSON_TOOL_LINE "# + heavyFiller,
+            #"{"step_index":10,"type":"COMMAND_OUTPUT","status":"DONE","content":""# + heavyFiller + #"}"#,
+            #"{"step_index":11,"type":"TOOL_CALL","status":"DONE","content":""# + heavyFiller + #"}"#,
+            #"{"step_index":12,"type":"TOOL_CALL","status":"DONE","content":""# + heavyFiller + #"}"#,
+            // Overlapping step 1 (Path A MUST win over this Path B line!)
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:13:20Z","model":"gemini-4-neon-xhigh","input_tokens":10000,"output_tokens":800,"cache_read_tokens":50000}"#,
+            // In-progress PLANNER_RESPONSE (MUST be ignored!)
+            #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"RUNNING","model":"gemini-4-neon","input_tokens":500,"output_tokens":50}"#,
+            // Step 3 present ONLY in JSONL (Path B fills this in, testing 6-digit microsecond ISO-8601!)
+            #"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:15:00.123456Z","model":"claude-sonnet-4-6","input_tokens":4200,"output_tokens":350,"cache_read_tokens":18000,"cache_write_tokens":1200}"#,
+            // Step 4 missing `model` -> rawModelID == "unknown"
+            #"{"step_index":4,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:16:00Z","input_tokens":900,"output_tokens":120}"#,
+            // Step 5 empty usage -> filtered out
+            #"{"step_index":5,"type":"PLANNER_RESPONSE","status":"DONE","model":"gemini-4-neon","input_tokens":0,"output_tokens":0,"cache_read_tokens":0}"#
+        ]
+        let payload = (lines.joined(separator: "\n") + "\n").data(using: .utf8)!
+        #expect(payload.count > 160_000)
+        try payload.write(to: fullTranscriptURL)
+
+        // Second conversation with ONLY fallback `transcript.jsonl` (no `transcript_full.jsonl`)
+        let fallbackLogsDir = root.appendingPathComponent("brain/conv-compact/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: fallbackLogsDir, withIntermediateDirectories: true)
+        let compactURL = fallbackLogsDir.appendingPathComponent("transcript.jsonl", isDirectory: false)
+        let compactLine = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:20:00Z","model":"gemini-3.8-flash-high","input_tokens":2000,"output_tokens":250,"cache_read_tokens":6000}"# + "\n"
+        try Data(compactLine.utf8).write(to: compactURL)
+
+        let cacheURL = dir.appendingPathComponent("usage-cache.json", isDirectory: false)
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let result = try await collector.collect()
+
+        #expect(result.scannedDatabases == 1)
+        #expect(result.scannedTranscripts == 2)
+        #expect(result.turns.count == 4)
+
+        let byKey = Dictionary(uniqueKeysWithValues: result.turns.map { ($0.turnKey, $0) })
+
+        // Step (conv-shared, 1): Path A won over Path B!
+        let step1 = try #require(byKey[TurnKey(conversationID: "conv-shared", stepIndex: 1)])
+        #expect(step1.source == .sqliteProtobuf)
+        #expect(step1.hasNativeTiming)
+        #expect(step1.ttftMs == 950)
+        #expect(step1.streamingMs == 3_100)
+
+        // Step (conv-shared, 3): Path B filled in with explicit cache fields & fractional timestamp!
+        let step3 = try #require(byKey[TurnKey(conversationID: "conv-shared", stepIndex: 3)])
+        #expect(step3.source == .transcriptJSONL)
+        #expect(!step3.hasNativeTiming)
+        #expect(step3.hasExplicitCacheFields)
+        #expect(step3.rawModelID == "claude-sonnet-4-6")
+        #expect(step3.inputTokens == 4_200)
+        #expect(step3.outputTokens == 350)
+        #expect(step3.cacheReadTokens == 18_000)
+        #expect(step3.cacheWriteTokens == 1_200)
+        #expect(step3.timestamp != nil)
+
+        // Step (conv-shared, 4): Missing model becomes "unknown"
+        let step4 = try #require(byKey[TurnKey(conversationID: "conv-shared", stepIndex: 4)])
+        #expect(step4.rawModelID == "unknown")
+        #expect(!step4.hasExplicitCacheFields)
+
+        // Step (conv-compact, 1): Fallback transcript.jsonl parsed cleanly
+        let compactStep = try #require(byKey[TurnKey(conversationID: "conv-compact", stepIndex: 1)])
+        #expect(compactStep.rawModelID == "gemini-3.8-flash-high")
+        #expect(compactStep.inputTokens == 2_000)
+
+        // Deleting compact transcript prunes its cache entry on next collect.
+        try FileManager.default.removeItem(at: compactURL)
+        let afterPrune = try await collector.collect()
+        #expect(afterPrune.turns.count == 3)
+        #expect(afterPrune.cacheHits == 2) // conv-shared.db + conv-shared transcript_full.jsonl
+    }
+
+    // MARK: - ModelPricingService Fixtures
+
+    private static let sampleModelsDevJSON = Data(
+        """
+        {
+          "anthropic": {
+            "models": {
+              "claude-opus-4-6": {
+                "name": "Claude Opus 4.6",
+                "cost": { "input": 5, "output": 25, "cache_read": 0.5, "cache_write": 6.25 },
+                "limit": { "context": 1000000 }
+              },
+              "claude-retired-remote": {
+                "name": "Claude Retired Remote",
+                "cost": { "input": 7.5, "output": 37.5, "cache_read": 0.75, "cache_write": 9.375 }
+              }
+            }
+          },
+          "google": {
+            "models": {
+              "gemini-4-neon": {
+                "name": "Gemini 4 Neon",
+                "cost": { "input": 3.25, "output": 16.25, "cache_read": 0.1625 },
+                "limit": { "context": 1048576 }
+              }
+            }
+          },
+          "random-third-party": {
+            "models": {
+              "cheap-reseller-model": {
+                "name": "Should Be Skipped",
+                "cost": { "input": 0.01, "output": 0.02 }
+              }
+            }
+          }
+        }
+        """.utf8
+    )
+
+    private static let sampleLiteLLMJSON = Data(
+        """
+        {
+          "claude-sonnet-4-6": {
+            "litellm_provider": "anthropic",
+            "max_input_tokens": 1000000,
+            "input_cost_per_token": 0.000003,
+            "output_cost_per_token": 0.000015,
+            "cache_read_input_token_cost": 0.0000003,
+            "cache_creation_input_token_cost": 0.00000375,
+            "cache_creation_input_token_cost_above_1hr": 0.000006
+          },
+          "us.anthropic.claude-sonnet-4-6": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.0000033,
+            "output_cost_per_token": 0.0000165
+          },
+          "gemini/gemini-4-neon": {
+            "litellm_provider": "gemini",
+            "max_input_tokens": 1048576,
+            "input_cost_per_token": 0.0000035,
+            "output_cost_per_token": 0.0000175,
+            "cache_read_input_token_cost": 0.000000175
+          }
+        }
+        """.utf8
+    )
+
+    private static let implausibleMissingGoogleModelsDevJSON = Data(
+        """
+        {
+          "anthropic": {
+            "models": {
+              "claude-opus-4-6": {
+                "name": "Claude Opus 4.6",
+                "cost": { "input": 5, "output": 25 }
+              }
+            }
+          }
+        }
+        """.utf8
+    )
+
+    private static let implausibleMissingGoogleLiteLLMJSON = Data(
+        """
+        {
+          "claude-sonnet-4-6": {
+            "litellm_provider": "anthropic",
+            "input_cost_per_token": 0.000003,
+            "output_cost_per_token": 0.000015
+          }
+        }
+        """.utf8
+    )
+
+    private final class RecordedRequests: @unchecked Sendable {
+        private let lock = NSLock()
+        private var items: [(request: URLRequest, proxy: ProxyConfig?, maxBytes: Int64)] = []
+
+        func record(request: URLRequest, proxy: ProxyConfig?, maxBytes: Int64) {
+            lock.lock()
+            items.append((request, proxy, maxBytes))
+            lock.unlock()
+        }
+
+        func snapshot() -> [(request: URLRequest, proxy: ProxyConfig?, maxBytes: Int64)] {
+            lock.lock()
+            defer { lock.unlock() }
+            return items
+        }
+    }
+
+    // MARK: - 7. ModelPricingService: models.dev Success, Compact Cache & Bundled Floor
+
+    @Test("ModelPricingService fetches models.dev via proxy, persists compact JSON (<40KB), merges bundled floor, and hydrates across launches")
+    func pricingServiceModelsDevSuccessAndPersistence() async throws {
+        let dir = try Self.makeTempDir("pricing-modelsdev")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let recorder = RecordedRequests()
+        let t0 = Date(timeIntervalSince1970: 1_796_126_400)
+        let proxy = ProxyConfig(host: "127.0.0.1", mixedPort: 2081)
+
+        let service = ModelPricingService(
+            cacheDirectory: dir,
+            ttl: 24 * 60 * 60,
+            transport: { request, proxyConfig, maxBytes in
+                recorder.record(request: request, proxy: proxyConfig, maxBytes: maxBytes)
+                #expect(request.url == ModelPricingService.defaultPrimaryURL)
+                return HTTPByteResponse(statusCode: 200, etag: "\"md-etag-v1\"", data: Self.sampleModelsDevJSON)
+            }
+        )
+
+        // Before refresh: bundled-only floor is active and stale.
+        let before = await service.loadCachedState(now: t0)
+        #expect(before.source == nil)
+        #expect(before.isStale)
+        #expect(before.lastRefreshedAt == nil)
+        #expect(before.catalog.resolvePricing(for: "claude-sonnet-4-5") != nil)
+
+        let outcome = try await service.refreshRemote(policy: .useProxy(proxy), now: t0)
+        #expect(outcome.source == .modelsDev)
+        #expect(!outcome.wasNotModified)
+        #expect(outcome.refreshedAt == t0)
+
+        let recorded = recorder.snapshot()
+        #expect(recorded.count == 1)
+        #expect(recorded[0].proxy == proxy)
+        #expect(recorded[0].request.value(forHTTPHeaderField: "If-None-Match") == nil)
+
+        // Remote price overrides bundled rate for gemini-4-neon (3.25 vs bundled 3.0).
+        let neon = try #require(outcome.catalog.resolvePricing(for: "gemini-4-neon"))
+        #expect(neon.baseRates.inputPerMillion == Decimal(string: "3.25", locale: Locale(identifier: "en_US_POSIX")))
+        #expect(neon.provenance == .priced(.modelsDev))
+
+        // Bundled-only model (omitted by models.dev) remains available via bundled floor!
+        let sonnet45 = try #require(outcome.catalog.resolvePricing(for: "claude-sonnet-4-5"))
+        #expect(sonnet45.provenance == .priced(.bundled))
+
+        // Verify compact disk artifact (< 40 KB) and metadata file.
+        let catalogURL = ModelPricingService.catalogFileURL(in: dir)
+        let metaURL = ModelPricingService.metadataFileURL(in: dir)
+        let catalogData = try Data(contentsOf: catalogURL)
+        #expect(catalogData.count > 0 && catalogData.count < 40 * 1024)
+        #expect(FileManager.default.fileExists(atPath: metaURL.path))
+
+        // Brand-new service instance hydrates from disk cleanly.
+        let reloaded = ModelPricingService(cacheDirectory: dir, ttl: 24 * 60 * 60)
+        let fresh = await reloaded.loadCachedState(now: t0.addingTimeInterval(3_600))
+        #expect(fresh.source == .modelsDev)
+        #expect(!fresh.isStale)
+        #expect(fresh.lastRefreshedAt == t0)
+        #expect(fresh.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == Decimal(string: "3.25", locale: Locale(identifier: "en_US_POSIX")))
+        #expect(fresh.catalog.resolvePricing(for: "claude-sonnet-4-5") != nil)
+
+        let expired = await reloaded.loadCachedState(now: t0.addingTimeInterval(25 * 3_600))
+        #expect(expired.isStale)
+    }
+
+    // MARK: - 8. ModelPricingService: 304 Not Modified Preserves Catalog File Untouched
+
+    @Test("ModelPricingService 304 Not Modified updates ONLY pricing-meta.json without rewriting pricing-catalog.json")
+    func pricingServiceNotModifiedPreservesCatalogFile() async throws {
+        let dir = try Self.makeTempDir("pricing-304")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let t0 = Date(timeIntervalSince1970: 1_796_126_400)
+        let t1 = t0.addingTimeInterval(25 * 3_600)
+        let recorder = RecordedRequests()
+
+        final class PhaseBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var return304 = false
+            func set304(_ flag: Bool) { lock.lock(); return304 = flag; lock.unlock() }
+            func is304() -> Bool { lock.lock(); defer { lock.unlock() }; return return304 }
+        }
+        let phase = PhaseBox()
+
+        let service = ModelPricingService(
+            cacheDirectory: dir,
+            ttl: 24 * 60 * 60,
+            transport: { request, proxy, maxBytes in
+                recorder.record(request: request, proxy: proxy, maxBytes: maxBytes)
+                if phase.is304() {
+                    return HTTPByteResponse(statusCode: 304, etag: "\"etag-v1\"", data: Data())
+                }
+                return HTTPByteResponse(statusCode: 200, etag: "\"etag-v1\"", data: Self.sampleModelsDevJSON)
+            }
+        )
+
+        _ = try await service.refreshRemote(policy: .direct, now: t0)
+
+        let catalogURL = ModelPricingService.catalogFileURL(in: dir)
+        let catalogBefore = try Self.fileInodeAndMtimeNs(at: catalogURL)
+
+        phase.set304(true)
+        let notModified = try await service.refreshRemote(policy: .direct, now: t1)
+        #expect(notModified.wasNotModified)
+        #expect(notModified.source == .modelsDev)
+        #expect(notModified.refreshedAt == t1)
+        #expect(notModified.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == Decimal(string: "3.25", locale: Locale(identifier: "en_US_POSIX")))
+
+        let recorded = recorder.snapshot()
+        #expect(recorded.count == 2)
+        #expect(recorded[1].request.value(forHTTPHeaderField: "If-None-Match") == "\"etag-v1\"")
+
+        // CRITICAL: `pricing-catalog.json` inode & mtime MUST be completely untouched!
+        let catalogAfter = try Self.fileInodeAndMtimeNs(at: catalogURL)
+        #expect(catalogAfter.inode == catalogBefore.inode)
+        #expect(catalogAfter.mtimeNs == catalogBefore.mtimeNs)
+
+        // Fresh instance sees updated refresh timestamp from `pricing-meta.json`.
+        let reloaded = ModelPricingService(cacheDirectory: dir, ttl: 24 * 60 * 60)
+        let loaded = await reloaded.loadCachedState(now: t1.addingTimeInterval(60))
+        #expect(!loaded.isStale)
+        #expect(loaded.lastRefreshedAt == t1)
+    }
+
+    // MARK: - 9. ModelPricingService: Primary Failure -> LiteLLM Fallback + Separate Per-URL ETags
+
+    @Test("ModelPricingService falls back to LiteLLM on primary failure with strictly isolated per-URL ETags and preserves prior remote models")
+    func pricingServicePrimaryFailureFallsBackToLiteLLMWithIsolatedETags() async throws {
+        let dir = try Self.makeTempDir("pricing-fallback")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let t0 = Date(timeIntervalSince1970: 1_796_126_400)
+        let t1 = t0.addingTimeInterval(3_600)
+        let t2 = t1.addingTimeInterval(3_600)
+
+        final class StubRouter: @unchecked Sendable {
+            private let lock = NSLock()
+            var primaryShouldFail = false
+            var fallbackReturns304 = false
+            var seenIfNoneMatch: [(url: String, etag: String?)] = []
+
+            func record(url: String, etag: String?) {
+                lock.lock()
+                seenIfNoneMatch.append((url, etag))
+                lock.unlock()
+            }
+
+            func state() -> (primaryFail: Bool, fallback304: Bool) {
+                lock.lock()
+                defer { lock.unlock() }
+                return (primaryShouldFail, fallbackReturns304)
+            }
+
+            func update(primaryFail: Bool, fallback304: Bool) {
+                lock.lock()
+                primaryShouldFail = primaryFail
+                fallbackReturns304 = fallback304
+                lock.unlock()
+            }
+
+            func headers() -> [(url: String, etag: String?)] {
+                lock.lock()
+                defer { lock.unlock() }
+                return seenIfNoneMatch
+            }
+        }
+
+        let router = StubRouter()
+        let service = ModelPricingService(
+            cacheDirectory: dir,
+            transport: { request, _, _ in
+                let urlStr = request.url?.absoluteString ?? ""
+                router.record(url: urlStr, etag: request.value(forHTTPHeaderField: "If-None-Match"))
+                let flags = router.state()
+
+                if request.url == ModelPricingService.defaultPrimaryURL {
+                    if flags.primaryFail {
+                        return HTTPByteResponse(statusCode: 503, etag: nil, data: Data())
+                    }
+                    return HTTPByteResponse(statusCode: 200, etag: "\"models-dev-etag\"", data: Self.sampleModelsDevJSON)
+                }
+
+                if request.url == ModelPricingService.defaultFallbackURL {
+                    if flags.fallback304 {
+                        return HTTPByteResponse(statusCode: 304, etag: "\"litellm-etag-1\"", data: Data())
+                    }
+                    return HTTPByteResponse(statusCode: 200, etag: "\"litellm-etag-1\"", data: Self.sampleLiteLLMJSON)
+                }
+
+                throw HTTPClientError.networkFailed("Unexpected URL \(urlStr)")
+            }
+        )
+
+        // Pass 1: models.dev succeeds (stores `models-dev-etag` and `claude-retired-remote`).
+        let first = try await service.refreshRemote(policy: .direct, now: t0)
+        #expect(first.source == .modelsDev)
+        #expect(first.catalog.resolvePricing(for: "claude-retired-remote") != nil)
+
+        // Pass 2: primary returns 503 -> automatically falls back to LiteLLM WITHOUT leaking models.dev ETag!
+        router.update(primaryFail: true, fallback304: false)
+        let second = try await service.refreshRemote(policy: .direct, now: t1)
+        #expect(second.source == .liteLLM)
+        #expect(!second.wasNotModified)
+        // LiteLLM rate for gemini-4-neon is active (3.5), while retired remote model from models.dev survived!
+        #expect(second.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == Decimal(string: "3.5", locale: Locale(identifier: "en_US_POSIX")))
+        #expect(second.catalog.resolvePricing(for: "claude-retired-remote") != nil)
+
+        let persisted = try #require(await service.persistedStateSnapshot())
+        #expect(persisted.etagsByURL[ModelPricingService.defaultPrimaryURL.absoluteString] == "\"models-dev-etag\"")
+        #expect(persisted.etagsByURL[ModelPricingService.defaultFallbackURL.absoluteString] == "\"litellm-etag-1\"")
+
+        // Pass 3: primary still 503, fallback receives ITS OWN `litellm-etag-1` and returns 304!
+        router.update(primaryFail: true, fallback304: true)
+        let third = try await service.refreshRemote(policy: .direct, now: t2)
+        #expect(third.source == .liteLLM)
+        #expect(third.wasNotModified)
+
+        let seen = router.headers()
+        // Pass 2 fallback call (index 2) MUST have nil If-None-Match (never models.dev's ETag).
+        #expect(seen[2].url == ModelPricingService.defaultFallbackURL.absoluteString)
+        #expect(seen[2].etag == nil)
+        // Pass 3 primary call (index 3) sent models.dev's ETag; Pass 3 fallback call (index 4) sent LiteLLM's ETag!
+        #expect(seen[3].url == ModelPricingService.defaultPrimaryURL.absoluteString)
+        #expect(seen[3].etag == "\"models-dev-etag\"")
+        #expect(seen[4].url == ModelPricingService.defaultFallbackURL.absoluteString)
+        #expect(seen[4].etag == "\"litellm-etag-1\"")
+    }
+
+    // MARK: - 10. ModelPricingService: Implausible Catalog Rejected Without Downgrading Cache
+
+    @Test("ModelPricingService rejects implausible catalogs without downgrading previous verified remote cache or ETags")
+    func pricingServiceRejectsImplausibleCatalogWithoutDowngrade() async throws {
+        let dir = try Self.makeTempDir("pricing-implausible")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let t0 = Date(timeIntervalSince1970: 1_796_126_400)
+        let t1 = t0.addingTimeInterval(7_200)
+
+        final class ModeBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var serveImplausible = false
+            func setImplausible(_ value: Bool) { lock.lock(); serveImplausible = value; lock.unlock() }
+            func isImplausible() -> Bool { lock.lock(); defer { lock.unlock() }; return serveImplausible }
+        }
+        let mode = ModeBox()
+
+        let service = ModelPricingService(
+            cacheDirectory: dir,
+            transport: { request, _, _ in
+                if !mode.isImplausible() {
+                    return HTTPByteResponse(statusCode: 200, etag: "\"good-etag\"", data: Self.sampleModelsDevJSON)
+                }
+                if request.url == ModelPricingService.defaultPrimaryURL {
+                    return HTTPByteResponse(
+                        statusCode: 200,
+                        etag: "\"bad-primary-etag\"",
+                        data: Self.implausibleMissingGoogleModelsDevJSON
+                    )
+                }
+                return HTTPByteResponse(
+                    statusCode: 200,
+                    etag: "\"bad-fallback-etag\"",
+                    data: Self.implausibleMissingGoogleLiteLLMJSON
+                )
+            }
+        )
+
+        _ = try await service.refreshRemote(policy: .direct, now: t0)
+        mode.setImplausible(true)
+
+        do {
+            _ = try await service.refreshRemote(policy: .direct, now: t1)
+            Issue.record("Expected implausible catalog refresh to throw")
+        } catch let error as PricingRefreshError {
+            #expect(error == .implausibleCatalog(source: .liteLLM))
+            #expect(error.failureKind == .implausibleCatalog)
+        }
+
+        // Previous verified remote cache & ETag MUST remain intact in memory AND on disk!
+        let snapshot = try #require(await service.persistedStateSnapshot())
+        #expect(snapshot.lastSource == .modelsDev)
+        #expect(snapshot.lastSuccessfulRefreshAt == t0)
+        #expect(snapshot.etagsByURL[ModelPricingService.defaultPrimaryURL.absoluteString] == "\"good-etag\"")
+        #expect(snapshot.etagsByURL[ModelPricingService.defaultFallbackURL.absoluteString] == nil)
+
+        let reloaded = ModelPricingService(cacheDirectory: dir)
+        let loaded = await reloaded.loadCachedState(now: t0.addingTimeInterval(60))
+        #expect(loaded.source == .modelsDev)
+        #expect(loaded.catalog.resolvePricing(for: "claude-retired-remote") != nil)
+    }
+
+    // MARK: - 11. ModelPricingService: Fail-Closed Proxy Block & Response Too Large Mapping
+
+    @Test("ModelPricingService blockedFailClosed issues zero network requests and maps HTTPClientError.responseTooLarge cleanly")
+    func pricingServiceFailClosedBlocksAllNetworkCalls() async throws {
+        let recorder = RecordedRequests()
+        let service = ModelPricingService(
+            cacheDirectory: nil,
+            transport: { request, proxy, maxBytes in
+                recorder.record(request: request, proxy: proxy, maxBytes: maxBytes)
+                throw HTTPClientError.responseTooLarge(limit: maxBytes)
+            }
+        )
+
+        do {
+            _ = try await service.refreshRemote(policy: .blockedFailClosed)
+            Issue.record("Expected blockedFailClosed error")
+        } catch let error as PricingRefreshError {
+            #expect(error == .blockedFailClosed)
+            #expect(error.failureKind == .proxyBlockedFailClosed)
+        }
+        #expect(recorder.snapshot().isEmpty)
+
+        // Direct policy hits transport and maps responseTooLarge cleanly to PricingRefreshFailureKind.responseTooLarge.
+        do {
+            _ = try await service.refreshRemote(policy: .direct)
+            Issue.record("Expected responseTooLarge error")
+        } catch let error as PricingRefreshError {
+            #expect(error == .responseTooLarge(limit: ModelPricingService.defaultMaxResponseBytes))
+            #expect(error.failureKind == .responseTooLarge)
+        }
+        #expect(recorder.snapshot().count == 2) // Primary + Fallback attempted
+    }
+}

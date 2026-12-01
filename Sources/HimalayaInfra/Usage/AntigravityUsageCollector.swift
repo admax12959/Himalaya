@@ -1,0 +1,1611 @@
+public import Foundation
+public import HimalayaCore
+internal import Darwin
+internal import os
+internal import SQLite3
+
+/// Summary of a single local Antigravity usage telemetry collection pass.
+public struct UsageCollectionResult: Sendable, Equatable {
+    public let turns: [RawUsageTurn]
+    public let scannedDatabases: Int
+    public let scannedTranscripts: Int
+    public let skippedBusyDatabases: Int
+    public let cacheHits: Int
+    public let collectedAt: Date
+
+    public init(
+        turns: [RawUsageTurn],
+        scannedDatabases: Int,
+        scannedTranscripts: Int,
+        skippedBusyDatabases: Int,
+        cacheHits: Int,
+        collectedAt: Date
+    ) {
+        self.turns = turns
+        self.scannedDatabases = scannedDatabases
+        self.scannedTranscripts = scannedTranscripts
+        self.skippedBusyDatabases = skippedBusyDatabases
+        self.cacheHits = cacheHits
+        self.collectedAt = collectedAt
+    }
+}
+
+/// Typed error surface for `AntigravityUsageCollector`, mapped cleanly to `UsageScanErrorKind`.
+public enum AntigravityUsageCollectorError: LocalizedError, Sendable, Equatable {
+    case directoryUnavailable(String)
+    case permissionDenied(String)
+    case storageCorrupted(String)
+    case ioFailure(String)
+
+    public var scanErrorKind: UsageScanErrorKind {
+        switch self {
+        case .directoryUnavailable:
+            return .directoryUnavailable
+        case .permissionDenied:
+            return .permissionDenied
+        case .storageCorrupted:
+            return .storageCorrupted
+        case .ioFailure:
+            return .ioFailure
+        }
+    }
+
+    public var errorDescription: String? {
+        switch self {
+        case .directoryUnavailable(let detail):
+            return "Usage telemetry directory unavailable: \(detail)"
+        case .permissionDenied(let detail):
+            return "Permission denied accessing usage telemetry: \(detail)"
+        case .storageCorrupted(let detail):
+            return "Usage telemetry storage validation failed: \(detail)"
+        case .ioFailure(let detail):
+            return "Usage telemetry I/O failure: \(detail)"
+        }
+    }
+}
+
+/// Zero-write, host-safe local Antigravity telemetry collector.
+///
+/// Collects price-free `RawUsageTurn` records from two complementary sources:
+/// - **Path A (SQLite WAL + Protobuf)**: `<root>/conversations/*.db`.
+///   Enforces `lstat` symlink/non-regular rejection, `256 MiB` DB+WAL size budget, `4 MiB` BLOB budget,
+///   pre-`lstat` branching (`?mode=ro&immutable=1` ONLY when neither `-wal` nor `-shm` exists, verified
+///   before/after for host wakeup; normal `SQLITE_OPEN_READONLY` with `<2ms` copy-out + immediate
+///   `ROLLBACK`/`sqlite3_close_v2` when `-wal` or `-shm` exists), and Protobuf decoding strictly outside
+///   the SQLite lock.
+/// - **Path B (JSONL Streaming)**: `<root>/brain/<conv_id>/.system_generated/logs/transcript_full.jsonl`
+///   (fallback `transcript.jsonl`). Opens with `O_RDONLY | O_NOFOLLOW | O_NONBLOCK`, verifies `fstat`
+///   `S_IFREG`, streams in `64 KiB` chunks with UTF-8 byte pre-filtering (`"PLANNER_RESPONSE"` and `"DONE"`)
+///   before `JSONDecoder`, and deduplicates against Path A by `TurnKey(conversationID, stepIndex)`
+///   with Path A strictly winning.
+///
+/// Persists ONLY price-free raw turns in `usage-cache.json` (`schemaVersion = 1`) keyed by composite WAL
+/// fingerprint `(dbInode, dbMtimeNs, dbSize, walMtimeNs, walSize)` for DBs and `(inode, mtimeNs, size)`
+/// for JSONL transcripts.
+public actor AntigravityUsageCollector {
+    public static let cacheSchemaVersion: Int = 1
+    public static let maxDatabaseBudgetBytes: Int64 = 256 * 1024 * 1024
+    public static let maxTranscriptBudgetBytes: Int64 = 256 * 1024 * 1024
+    public static let maxBlobSizeBytes: Int = ProtobufWireReader.maxBlobSize
+    public static let streamingChunkSize: Int = 64 * 1024
+    private static let maxJSONLLineBytes: Int = 8 * 1024 * 1024
+    private static let sqliteBusyTimeoutMs: Int32 = 100
+
+    private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "AntigravityUsageCollector")
+    private static let plannerResponseBytes: [UInt8] = Array("PLANNER_RESPONSE".utf8)
+    private static let doneBytes: [UInt8] = Array("DONE".utf8)
+    private static let iso8601FractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
+    private static let iso8601WholeStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
+
+    public let roots: [URL]
+    public let cacheFileURL: URL?
+
+    private var inMemoryCache: UsageDiskCache?
+
+    public static func defaultRoots(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [URL] {
+        [
+            homeDirectory.appendingPathComponent(".gemini/antigravity", isDirectory: true),
+            homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+        ]
+    }
+
+    public static func defaultCacheFileURL(
+        paths: AppSupportPaths = AppSupportPaths()
+    ) -> URL {
+        paths.rootURL
+            .appendingPathComponent("usage", isDirectory: true)
+            .appendingPathComponent("usage-cache.json", isDirectory: false)
+    }
+
+    /// Creates a new usage collector.
+    ///
+    /// - Parameters:
+    ///   - roots: Antigravity data roots to inspect (defaults to `[~/.gemini/antigravity, ~/.gemini/antigravity-cli]`).
+    ///   - cacheFileURL: Optional path for incremental `usage-cache.json` persistence.
+    ///     Pass `nil` to disable all disk cache I/O (recommended for tests and `enableIO == false`).
+    public init(
+        roots: [URL] = AntigravityUsageCollector.defaultRoots(),
+        cacheFileURL: URL? = nil
+    ) {
+        self.roots = roots
+        self.cacheFileURL = cacheFileURL
+    }
+
+    /// Executes an incremental local telemetry collection pass across all configured roots.
+    public func collect(now: Date = Date()) async throws -> UsageCollectionResult {
+        try Task.checkCancellation()
+
+        var cache = try loadCacheIfNeeded()
+        var cacheDirty = false
+
+        var discoveredDBs: [DiscoveredDatabase] = []
+        var discoveredTranscripts: [DiscoveredTranscript] = []
+        var permissionDeniedPath: String?
+        var accessibleRootCount = 0
+
+        for root in roots {
+            try Task.checkCancellation()
+            let rootDiscovery = discoverSources(in: root)
+            if rootDiscovery.rootAccessible {
+                accessibleRootCount += 1
+            }
+            if let denied = rootDiscovery.permissionDeniedPath, permissionDeniedPath == nil {
+                permissionDeniedPath = denied
+            }
+            discoveredDBs.append(contentsOf: rootDiscovery.databases)
+            discoveredTranscripts.append(contentsOf: rootDiscovery.transcripts)
+        }
+
+        if accessibleRootCount == 0, let deniedPath = permissionDeniedPath {
+            throw AntigravityUsageCollectorError.permissionDenied(deniedPath)
+        }
+
+        discoveredDBs.sort { $0.url.path < $1.url.path }
+        discoveredTranscripts.sort { $0.url.path < $1.url.path }
+
+        var scannedDatabases = 0
+        var scannedTranscripts = 0
+        var skippedBusyDatabases = 0
+        var cacheHits = 0
+
+        var liveDBKeys: Set<String> = []
+        liveDBKeys.reserveCapacity(discoveredDBs.count)
+
+        var collectedTurns: [RawUsageTurn] = []
+
+        // MARK: Path A — SQLite WAL + Protobuf
+        for db in discoveredDBs {
+            try Task.checkCancellation()
+            guard let preflight = preflightDatabase(at: db.url) else {
+                continue
+            }
+            let pathKey = db.url.standardizedFileURL.path
+            liveDBKeys.insert(pathKey)
+
+            if let cached = cache.databases[pathKey], cached.fingerprint == preflight.fingerprint {
+                cacheHits += 1
+                collectedTurns.append(contentsOf: cached.turns)
+                continue
+            }
+
+            let readOutcome = readDatabaseTurns(
+                at: db.url,
+                conversationID: db.conversationID,
+                preflight: preflight
+            )
+
+            switch readOutcome {
+            case .success(let turns, let finalFingerprint):
+                scannedDatabases += 1
+                let entry = CachedDatabaseEntry(fingerprint: finalFingerprint, turns: turns)
+                cache.databases[pathKey] = entry
+                cacheDirty = true
+                collectedTurns.append(contentsOf: turns)
+
+            case .foreign(let finalFingerprint):
+                scannedDatabases += 1
+                let entry = CachedDatabaseEntry(fingerprint: finalFingerprint, turns: [])
+                cache.databases[pathKey] = entry
+                cacheDirty = true
+
+            case .busy:
+                skippedBusyDatabases += 1
+                Self.logger.warning(
+                    "Skipped busy SQLite conversation DB at \(db.url.lastPathComponent, privacy: .public); preserving cached snapshot"
+                )
+                if let cached = cache.databases[pathKey] {
+                    collectedTurns.append(contentsOf: cached.turns)
+                }
+
+            case .unreadable(let reason):
+                Self.logger.warning(
+                    "Failed reading SQLite conversation DB \(db.url.lastPathComponent, privacy: .public): \(reason, privacy: .public)"
+                )
+                if let cached = cache.databases[pathKey] {
+                    collectedTurns.append(contentsOf: cached.turns)
+                }
+            }
+        }
+
+        // MARK: Path B — JSONL Streaming 64 KiB Pre-Filter
+        var liveTranscriptKeys: Set<String> = []
+        liveTranscriptKeys.reserveCapacity(discoveredTranscripts.count)
+
+        for transcript in discoveredTranscripts {
+            try Task.checkCancellation()
+            guard let initialFingerprint = preflightTranscript(at: transcript.url) else {
+                continue
+            }
+            let pathKey = transcript.url.standardizedFileURL.path
+            liveTranscriptKeys.insert(pathKey)
+
+            if let cached = cache.transcripts[pathKey], cached.fingerprint == initialFingerprint {
+                cacheHits += 1
+                collectedTurns.append(contentsOf: cached.turns)
+                continue
+            }
+
+            switch readTranscriptTurnsStreaming(at: transcript.url, conversationID: transcript.conversationID) {
+            case .success(let turns, let actualFingerprint):
+                scannedTranscripts += 1
+                cache.transcripts[pathKey] = CachedTranscriptEntry(
+                    fingerprint: actualFingerprint,
+                    turns: turns
+                )
+                cacheDirty = true
+                collectedTurns.append(contentsOf: turns)
+
+            case .skipped(let reason):
+                Self.logger.warning(
+                    "Skipped transcript \(transcript.url.lastPathComponent, privacy: .public) for \(transcript.conversationID, privacy: .public): \(reason, privacy: .public)"
+                )
+                if let cached = cache.transcripts[pathKey] {
+                    collectedTurns.append(contentsOf: cached.turns)
+                }
+            }
+        }
+
+        // MARK: Prune Deleted Files from Incremental Cache
+        let staleDBKeys = cache.databases.keys.filter { !liveDBKeys.contains($0) }
+        if !staleDBKeys.isEmpty {
+            for key in staleDBKeys {
+                cache.databases.removeValue(forKey: key)
+            }
+            cacheDirty = true
+        }
+
+        let staleTranscriptKeys = cache.transcripts.keys.filter { !liveTranscriptKeys.contains($0) }
+        if !staleTranscriptKeys.isEmpty {
+            for key in staleTranscriptKeys {
+                cache.transcripts.removeValue(forKey: key)
+            }
+            cacheDirty = true
+        }
+
+        inMemoryCache = cache
+        if cacheDirty, let cacheURL = cacheFileURL {
+            try persistCache(cache, to: cacheURL)
+        }
+
+        let deduplicated = UsageAggregator.deduplicateTurns(collectedTurns)
+        return UsageCollectionResult(
+            turns: deduplicated,
+            scannedDatabases: scannedDatabases,
+            scannedTranscripts: scannedTranscripts,
+            skippedBusyDatabases: skippedBusyDatabases,
+            cacheHits: cacheHits,
+            collectedAt: now
+        )
+    }
+
+    /// Resets the in-memory incremental cache (does not delete on-disk cache).
+    public func resetInMemoryCache() {
+        inMemoryCache = nil
+    }
+
+    // MARK: - SQLite URI Escaping (Internal for Direct Testing)
+
+    internal static func makeImmutableReadOnlyURI(forPath path: String) -> String {
+        var escaped = ""
+        escaped.reserveCapacity(path.count + 16)
+        for ch in path {
+            switch ch {
+            case "%":
+                escaped.append("%25")
+            case "?":
+                escaped.append("%3f")
+            case "#":
+                escaped.append("%23")
+            default:
+                escaped.append(ch)
+            }
+        }
+        return "file:\(escaped)?mode=ro&immutable=1"
+    }
+
+    // MARK: - Discovery & POSIX Safety Guards
+
+    private struct DiscoveredDatabase: Sendable {
+        let url: URL
+        let conversationID: String
+    }
+
+    private struct DiscoveredTranscript: Sendable {
+        let url: URL
+        let conversationID: String
+    }
+
+    private struct RootDiscoveryResult: Sendable {
+        var rootAccessible: Bool = false
+        var permissionDeniedPath: String?
+        var databases: [DiscoveredDatabase] = []
+        var transcripts: [DiscoveredTranscript] = []
+    }
+
+    private enum LStatOutcome {
+        case missing
+        case regular(FileStatSnapshot)
+        case directory
+        case rejectedSymlink
+        case rejectedNonRegular(mode_t)
+        case error(Int32)
+    }
+
+    private struct FileStatSnapshot: Equatable, Sendable {
+        let inode: UInt64
+        let mtimeNs: Int64
+        let size: Int64
+    }
+
+    private struct DatabasePreflight: Sendable {
+        let dbStat: FileStatSnapshot
+        let walStat: FileStatSnapshot?
+        let shmExists: Bool
+
+        var fingerprint: DatabaseFingerprint {
+            DatabaseFingerprint(
+                dbInode: dbStat.inode,
+                dbMtimeNs: dbStat.mtimeNs,
+                dbSize: dbStat.size,
+                walMtimeNs: walStat?.mtimeNs,
+                walSize: walStat?.size
+            )
+        }
+
+        var isIdleWithoutSidecars: Bool {
+            walStat == nil && !shmExists
+        }
+    }
+
+    private struct IdleVerificationSnapshot: Equatable, Sendable {
+        let dbInode: UInt64
+        let dbMtimeNs: Int64
+        let dbSize: Int64
+        let walExists: Bool
+        let shmExists: Bool
+    }
+
+    private func discoverSources(in root: URL) -> RootDiscoveryResult {
+        var result = RootDiscoveryResult()
+
+        do {
+            try AtomicFileStore.rejectIfSymlink(at: root)
+        } catch {
+            Self.logger.warning(
+                "Rejected symlinked Antigravity root at \(root.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return result
+        }
+
+        switch Self.lstatPath(root.path) {
+        case .directory:
+            result.rootAccessible = true
+        case .missing:
+            return result
+        case .error(let code) where code == EACCES || code == EPERM:
+            result.permissionDeniedPath = root.path
+            Self.logger.warning("Permission denied inspecting Antigravity root at \(root.path, privacy: .public)")
+            return result
+        case .rejectedSymlink:
+            Self.logger.warning("Rejected symlink at Antigravity root \(root.path, privacy: .public)")
+            return result
+        default:
+            return result
+        }
+
+        // 1. Discover <root>/conversations/*.db
+        let conversationsDir = root.appendingPathComponent("conversations", isDirectory: true)
+        switch Self.lstatPath(conversationsDir.path) {
+        case .directory:
+            do {
+                let entries = try FileManager.default.contentsOfDirectory(
+                    at: conversationsDir,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                for entry in entries {
+                    let name = entry.lastPathComponent
+                    guard !name.hasPrefix("."), entry.pathExtension.lowercased() == "db" else {
+                        continue
+                    }
+                    let conversationID = entry.deletingPathExtension().lastPathComponent
+                    guard !conversationID.isEmpty else { continue }
+                    result.databases.append(DiscoveredDatabase(url: entry, conversationID: conversationID))
+                }
+            } catch {
+                let nsErr = error as NSError
+                if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoPermissionError {
+                    result.permissionDeniedPath = conversationsDir.path
+                }
+                Self.logger.warning(
+                    "Failed enumerating conversations directory \(conversationsDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        case .rejectedSymlink:
+            Self.logger.warning("Rejected symlinked conversations directory at \(conversationsDir.path, privacy: .public)")
+        case .error(let code) where code == EACCES || code == EPERM:
+            result.permissionDeniedPath = conversationsDir.path
+            Self.logger.warning("Permission denied inspecting \(conversationsDir.path, privacy: .public)")
+        default:
+            break
+        }
+
+        // 2. Discover <root>/brain/<conv_id>/.system_generated/logs/transcript_full.jsonl (fallback transcript.jsonl)
+        let brainDir = root.appendingPathComponent("brain", isDirectory: true)
+        switch Self.lstatPath(brainDir.path) {
+        case .directory:
+            do {
+                let convDirs = try FileManager.default.contentsOfDirectory(
+                    at: brainDir,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                for convDir in convDirs {
+                    let convID = convDir.lastPathComponent
+                    guard !convID.hasPrefix("."), !convID.isEmpty else { continue }
+                    guard case .directory = Self.lstatPath(convDir.path) else {
+                        if case .rejectedSymlink = Self.lstatPath(convDir.path) {
+                            Self.logger.warning("Rejected symlinked brain session directory \(convID, privacy: .public)")
+                        }
+                        continue
+                    }
+                    let sysGenDir = convDir.appendingPathComponent(".system_generated", isDirectory: true)
+                    guard case .directory = Self.lstatPath(sysGenDir.path) else {
+                        continue
+                    }
+                    let logsDir = sysGenDir.appendingPathComponent("logs", isDirectory: true)
+                    guard case .directory = Self.lstatPath(logsDir.path) else {
+                        continue
+                    }
+
+                    let fullURL = logsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false)
+                    let fullStat = Self.lstatPath(fullURL.path)
+                    switch fullStat {
+                    case .regular:
+                        result.transcripts.append(DiscoveredTranscript(url: fullURL, conversationID: convID))
+                    case .rejectedSymlink, .rejectedNonRegular:
+                        Self.logger.warning(
+                            "Rejected non-regular/symlink transcript_full.jsonl for \(convID, privacy: .public)"
+                        )
+                    case .missing:
+                        let compactURL = logsDir.appendingPathComponent("transcript.jsonl", isDirectory: false)
+                        switch Self.lstatPath(compactURL.path) {
+                        case .regular:
+                            result.transcripts.append(DiscoveredTranscript(url: compactURL, conversationID: convID))
+                        case .rejectedSymlink, .rejectedNonRegular:
+                            Self.logger.warning(
+                                "Rejected non-regular/symlink transcript.jsonl for \(convID, privacy: .public)"
+                            )
+                        default:
+                            break
+                        }
+                    default:
+                        break
+                    }
+                }
+            } catch {
+                let nsErr = error as NSError
+                if nsErr.domain == NSCocoaErrorDomain && nsErr.code == NSFileReadNoPermissionError {
+                    result.permissionDeniedPath = brainDir.path
+                }
+                Self.logger.warning(
+                    "Failed enumerating brain directory \(brainDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        case .rejectedSymlink:
+            Self.logger.warning("Rejected symlinked brain directory at \(brainDir.path, privacy: .public)")
+        case .error(let code) where code == EACCES || code == EPERM:
+            result.permissionDeniedPath = brainDir.path
+            Self.logger.warning("Permission denied inspecting \(brainDir.path, privacy: .public)")
+        default:
+            break
+        }
+
+        return result
+    }
+
+    private func preflightDatabase(at dbURL: URL) -> DatabasePreflight? {
+        do {
+            try AtomicFileStore.rejectIfSymlink(at: dbURL)
+        } catch {
+            Self.logger.warning(
+                "Rejected DB with symlink ancestor at \(dbURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
+
+        let dbStat: FileStatSnapshot
+        switch Self.lstatPath(dbURL.path) {
+        case .regular(let snap):
+            dbStat = snap
+        case .rejectedSymlink:
+            Self.logger.warning("Rejected symlinked SQLite DB at \(dbURL.lastPathComponent, privacy: .public)")
+            return nil
+        case .rejectedNonRegular(let mode):
+            Self.logger.warning(
+                "Rejected non-regular SQLite DB at \(dbURL.lastPathComponent, privacy: .public) (mode=\(mode, privacy: .public))"
+            )
+            return nil
+        case .missing:
+            return nil
+        case .directory:
+            return nil
+        case .error(let code):
+            Self.logger.warning(
+                "lstat failed on SQLite DB \(dbURL.lastPathComponent, privacy: .public): errno=\(code, privacy: .public)"
+            )
+            return nil
+        }
+
+        let walPath = dbURL.path + "-wal"
+        let walStat: FileStatSnapshot?
+        switch Self.lstatPath(walPath) {
+        case .missing:
+            walStat = nil
+        case .regular(let snap):
+            walStat = snap
+        case .rejectedSymlink:
+            Self.logger.warning("Rejected symlinked SQLite WAL sidecar for \(dbURL.lastPathComponent, privacy: .public)")
+            return nil
+        case .rejectedNonRegular(let mode):
+            Self.logger.warning(
+                "Rejected non-regular SQLite WAL sidecar for \(dbURL.lastPathComponent, privacy: .public) (mode=\(mode, privacy: .public))"
+            )
+            return nil
+        case .directory:
+            Self.logger.warning("Rejected directory SQLite WAL sidecar for \(dbURL.lastPathComponent, privacy: .public)")
+            return nil
+        case .error(let code):
+            Self.logger.warning(
+                "lstat failed on SQLite WAL sidecar for \(dbURL.lastPathComponent, privacy: .public): errno=\(code, privacy: .public)"
+            )
+            return nil
+        }
+
+        let shmPath = dbURL.path + "-shm"
+        let shmExists: Bool
+        switch Self.lstatPath(shmPath) {
+        case .missing:
+            shmExists = false
+        case .regular:
+            shmExists = true
+        case .rejectedSymlink:
+            Self.logger.warning("Rejected symlinked SQLite SHM sidecar for \(dbURL.lastPathComponent, privacy: .public)")
+            return nil
+        case .rejectedNonRegular(let mode):
+            Self.logger.warning(
+                "Rejected non-regular SQLite SHM sidecar for \(dbURL.lastPathComponent, privacy: .public) (mode=\(mode, privacy: .public))"
+            )
+            return nil
+        case .directory:
+            Self.logger.warning("Rejected directory SQLite SHM sidecar for \(dbURL.lastPathComponent, privacy: .public)")
+            return nil
+        case .error(let code):
+            Self.logger.warning(
+                "lstat failed on SQLite SHM sidecar for \(dbURL.lastPathComponent, privacy: .public): errno=\(code, privacy: .public)"
+            )
+            return nil
+        }
+
+        let walSize = walStat?.size ?? 0
+        let (combinedSize, overflow) = dbStat.size.addingReportingOverflow(walSize)
+        guard !overflow, combinedSize <= Self.maxDatabaseBudgetBytes else {
+            Self.logger.warning(
+                "Skipped oversized SQLite DB \(dbURL.lastPathComponent, privacy: .public): db+wal=\(combinedSize, privacy: .public) exceeds \(Self.maxDatabaseBudgetBytes, privacy: .public)"
+            )
+            return nil
+        }
+
+        return DatabasePreflight(dbStat: dbStat, walStat: walStat, shmExists: shmExists)
+    }
+
+    private func captureIdleVerification(at dbURL: URL) -> IdleVerificationSnapshot? {
+        guard case .regular(let dbStat) = Self.lstatPath(dbURL.path) else {
+            return nil
+        }
+        let walExists: Bool
+        switch Self.lstatPath(dbURL.path + "-wal") {
+        case .missing: walExists = false
+        default: walExists = true
+        }
+        let shmExists: Bool
+        switch Self.lstatPath(dbURL.path + "-shm") {
+        case .missing: shmExists = false
+        default: shmExists = true
+        }
+        return IdleVerificationSnapshot(
+            dbInode: dbStat.inode,
+            dbMtimeNs: dbStat.mtimeNs,
+            dbSize: dbStat.size,
+            walExists: walExists,
+            shmExists: shmExists
+        )
+    }
+
+    private func preflightTranscript(at url: URL) -> TranscriptFingerprint? {
+        do {
+            try AtomicFileStore.rejectIfSymlink(at: url)
+        } catch {
+            Self.logger.warning(
+                "Rejected transcript with symlink ancestor at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            return nil
+        }
+
+        switch Self.lstatPath(url.path) {
+        case .regular(let snap):
+            guard snap.size <= Self.maxTranscriptBudgetBytes else {
+                Self.logger.warning(
+                    "Skipped oversized transcript at \(url.path, privacy: .public): \(snap.size, privacy: .public) bytes"
+                )
+                return nil
+            }
+            return TranscriptFingerprint(inode: snap.inode, mtimeNs: snap.mtimeNs, size: snap.size)
+        case .rejectedSymlink:
+            Self.logger.warning("Rejected symlinked transcript at \(url.path, privacy: .public)")
+            return nil
+        case .rejectedNonRegular(let mode):
+            Self.logger.warning(
+                "Rejected non-regular transcript at \(url.path, privacy: .public) (mode=\(mode, privacy: .public))"
+            )
+            return nil
+        case .missing, .directory:
+            return nil
+        case .error(let code):
+            Self.logger.warning("lstat failed on transcript \(url.path, privacy: .public): errno=\(code, privacy: .public)")
+            return nil
+        }
+    }
+
+    private static func lstatPath(_ path: String) -> LStatOutcome {
+        var st = stat()
+        if lstat(path, &st) != 0 {
+            let err = errno
+            if err == ENOENT || err == ENOTDIR {
+                return .missing
+            }
+            return .error(err)
+        }
+        let fileType = st.st_mode & S_IFMT
+        switch fileType {
+        case S_IFREG:
+            return .regular(makeStatSnapshot(st))
+        case S_IFDIR:
+            return .directory
+        case S_IFLNK:
+            return .rejectedSymlink
+        default:
+            return .rejectedNonRegular(fileType)
+        }
+    }
+
+    private static func makeStatSnapshot(_ st: stat) -> FileStatSnapshot {
+        let sec = Int64(st.st_mtimespec.tv_sec)
+        let nsec = Int64(st.st_mtimespec.tv_nsec)
+        let (secNs, mulOverflow) = sec.multipliedReportingOverflow(by: 1_000_000_000)
+        let mtimeNs: Int64
+        if mulOverflow {
+            mtimeNs = sec >= 0 ? Int64.max : Int64.min
+        } else {
+            let (sum, addOverflow) = secNs.addingReportingOverflow(nsec)
+            mtimeNs = addOverflow ? (sec >= 0 ? Int64.max : Int64.min) : sum
+        }
+        return FileStatSnapshot(
+            inode: UInt64(st.st_ino),
+            mtimeNs: mtimeNs,
+            size: Int64(st.st_size)
+        )
+    }
+
+    // MARK: - Path A: SQLite Copy-Out & Lock-Free Protobuf Decoding
+
+    private struct RawStepBlobRow: Sendable {
+        let stepIndex: Int
+        let metadataBlob: Data
+    }
+
+    private struct RawSQLiteSnapshot: Sendable {
+        let steps: [RawStepBlobRow]
+        let genMetadata: [Int: Data]
+    }
+
+    private enum SQLiteCopyOutOutcome {
+        case snapshot(RawSQLiteSnapshot)
+        case foreign
+        case busy
+        case error(String)
+    }
+
+    private enum DatabaseReadOutcome {
+        case success(turns: [RawUsageTurn], fingerprint: DatabaseFingerprint)
+        case foreign(fingerprint: DatabaseFingerprint)
+        case busy
+        case unreadable(String)
+    }
+
+    private func readDatabaseTurns(
+        at dbURL: URL,
+        conversationID: String,
+        preflight: DatabasePreflight
+    ) -> DatabaseReadOutcome {
+        if preflight.isIdleWithoutSidecars {
+            // Neither -wal nor -shm exists: open via ?mode=ro&immutable=1 so SQLite creates ZERO sidecar files.
+            let before = IdleVerificationSnapshot(
+                dbInode: preflight.dbStat.inode,
+                dbMtimeNs: preflight.dbStat.mtimeNs,
+                dbSize: preflight.dbStat.size,
+                walExists: false,
+                shmExists: false
+            )
+            let immutableOutcome = copyOutSQLiteBlobs(at: dbURL, immutable: true)
+            let after = captureIdleVerification(at: dbURL)
+
+            if after == before {
+                switch immutableOutcome {
+                case .snapshot(let raw):
+                    let turns = decodeSQLiteSnapshot(raw, conversationID: conversationID)
+                    return .success(turns: turns, fingerprint: preflight.fingerprint)
+                case .foreign:
+                    return .foreign(fingerprint: preflight.fingerprint)
+                case .busy:
+                    return .busy
+                case .error(let detail):
+                    return .unreadable(detail)
+                }
+            }
+
+            // Host woke up the DB mid-read (e.g., created -wal/-shm or modified .db): discard immutable snapshot
+            // and retry ONCE via normal read-only mode after re-validating symlinks & budget.
+            Self.logger.info(
+                "Idle DB \(dbURL.lastPathComponent, privacy: .public) changed during immutable read; retrying via normal read-only mode"
+            )
+            guard let refreshedPreflight = preflightDatabase(at: dbURL) else {
+                return .unreadable("Database disappeared or failed safety check during retry")
+            }
+            return readDatabaseNormalReadOnly(
+                at: dbURL,
+                conversationID: conversationID,
+                fingerprint: refreshedPreflight.fingerprint
+            )
+        }
+
+        // -wal or -shm exists: strictly normal read-only mode; NEVER fall back to immutable=1.
+        return readDatabaseNormalReadOnly(
+            at: dbURL,
+            conversationID: conversationID,
+            fingerprint: preflight.fingerprint
+        )
+    }
+
+    private func readDatabaseNormalReadOnly(
+        at dbURL: URL,
+        conversationID: String,
+        fingerprint: DatabaseFingerprint
+    ) -> DatabaseReadOutcome {
+        switch copyOutSQLiteBlobs(at: dbURL, immutable: false) {
+        case .snapshot(let raw):
+            // SQLite handle is already closed; decode all Protobuf blobs strictly outside any SQLite lock.
+            let turns = decodeSQLiteSnapshot(raw, conversationID: conversationID)
+            return .success(turns: turns, fingerprint: fingerprint)
+        case .foreign:
+            return .foreign(fingerprint: fingerprint)
+        case .busy:
+            return .busy
+        case .error(let detail):
+            return .unreadable(detail)
+        }
+    }
+
+    private func copyOutSQLiteBlobs(at dbURL: URL, immutable: Bool) -> SQLiteCopyOutOutcome {
+        var db: OpaquePointer?
+        let openStatus: Int32
+        if immutable {
+            let uri = Self.makeImmutableReadOnlyURI(forPath: dbURL.path)
+            openStatus = sqlite3_open_v2(
+                uri,
+                &db,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
+                nil
+            )
+        } else {
+            openStatus = sqlite3_open_v2(
+                dbURL.path,
+                &db,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+                nil
+            )
+        }
+
+        guard openStatus == SQLITE_OK, let handle = db else {
+            let detail = db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "sqlite_open_v2(\(openStatus))"
+            if let db {
+                _ = sqlite3_close_v2(db)
+            }
+            if Self.isBusyOrLocked(openStatus) {
+                return .busy
+            }
+            return .error(detail)
+        }
+
+        defer {
+            _ = sqlite3_close_v2(handle)
+        }
+
+        if !immutable {
+            _ = sqlite3_busy_timeout(handle, Self.sqliteBusyTimeoutMs)
+        }
+
+        // Bound SQLite's own internal value allocation strictly above maxBlobSizeBytes.
+        let sqlLengthLimit = Int32(min(Self.maxBlobSizeBytes + 4096, Int(Int32.max)))
+        _ = sqlite3_limit(handle, SQLITE_LIMIT_LENGTH, sqlLengthLimit)
+
+        let beginStatus = sqlite3_exec(handle, "BEGIN DEFERRED", nil, nil, nil)
+        guard beginStatus == SQLITE_OK else {
+            if Self.isBusyOrLocked(beginStatus) {
+                return .busy
+            }
+            return .error(Self.sqliteErrorString(handle, code: beginStatus))
+        }
+        defer {
+            _ = sqlite3_exec(handle, "ROLLBACK", nil, nil, nil)
+        }
+
+        // Inspect `steps` and `gen_metadata` columns inside the deferred read snapshot.
+        let stepsSchema = inspectTableColumns(handle, tableName: "steps")
+        let stepsColumns: Set<String>
+        switch stepsSchema {
+        case .columns(let cols):
+            stepsColumns = cols
+        case .busy:
+            return .busy
+        case .error(let msg):
+            return .error(msg)
+        }
+
+        let genSchema = inspectTableColumns(handle, tableName: "gen_metadata")
+        let genColumns: Set<String>
+        switch genSchema {
+        case .columns(let cols):
+            genColumns = cols
+        case .busy:
+            return .busy
+        case .error(let msg):
+            return .error(msg)
+        }
+
+        guard stepsColumns.isSuperset(of: ["idx", "step_type", "metadata"]),
+              genColumns.isSuperset(of: ["idx", "data"]) else {
+            return .foreign
+        }
+
+        let hasStatusColumn = stepsColumns.contains("status")
+        let stepsSQL: String
+        if hasStatusColumn {
+            stepsSQL = """
+            SELECT idx, length(metadata),
+                   CASE WHEN typeof(metadata) = 'blob' AND length(metadata) <= ?1 THEN metadata END
+            FROM main.steps
+            WHERE step_type = 15 AND status = 3 AND metadata IS NOT NULL
+            """
+        } else {
+            stepsSQL = """
+            SELECT idx, length(metadata),
+                   CASE WHEN typeof(metadata) = 'blob' AND length(metadata) <= ?1 THEN metadata END
+            FROM main.steps
+            WHERE step_type = 15 AND metadata IS NOT NULL
+            """
+        }
+
+        // 1. Copy out raw `steps` rows (idx, metadata BLOB).
+        var rawSteps: [RawStepBlobRow] = []
+        do {
+            var stmt: OpaquePointer?
+            defer {
+                if let stmt {
+                    _ = sqlite3_finalize(stmt)
+                }
+            }
+            let prepStatus = sqlite3_prepare_v2(handle, stepsSQL, -1, &stmt, nil)
+            guard prepStatus == SQLITE_OK, let stepStmt = stmt else {
+                if Self.isBusyOrLocked(prepStatus) {
+                    return .busy
+                }
+                return .error(Self.sqliteErrorString(handle, code: prepStatus))
+            }
+            sqlite3_bind_int64(stepStmt, 1, Int64(Self.maxBlobSizeBytes))
+
+            while true {
+                let rc = sqlite3_step(stepStmt)
+                if rc == SQLITE_DONE {
+                    break
+                }
+                if rc != SQLITE_ROW {
+                    if Self.isBusyOrLocked(rc) {
+                        return .busy
+                    }
+                    return .error(Self.sqliteErrorString(handle, code: rc))
+                }
+
+                guard sqlite3_column_type(stepStmt, 0) == SQLITE_INTEGER else {
+                    continue
+                }
+                let rawIdx = sqlite3_column_int64(stepStmt, 0)
+                guard rawIdx >= 0, let stepIndex = Int(exactly: rawIdx) else {
+                    continue
+                }
+
+                let declaredLen = sqlite3_column_int64(stepStmt, 1)
+                if declaredLen > Int64(Self.maxBlobSizeBytes) {
+                    Self.logger.warning(
+                        "Skipped oversized steps.metadata BLOB (\(declaredLen, privacy: .public) bytes) at idx=\(stepIndex, privacy: .public)"
+                    )
+                    continue
+                }
+
+                guard sqlite3_column_type(stepStmt, 2) == SQLITE_BLOB else {
+                    continue
+                }
+                let actualLen = Int(sqlite3_column_bytes(stepStmt, 2))
+                guard actualLen >= 0, actualLen <= Self.maxBlobSizeBytes else {
+                    continue
+                }
+                let blob: Data
+                if actualLen == 0 {
+                    blob = Data()
+                } else if let ptr = sqlite3_column_blob(stepStmt, 2) {
+                    blob = Data(bytes: ptr, count: actualLen)
+                } else {
+                    continue
+                }
+                rawSteps.append(RawStepBlobRow(stepIndex: stepIndex, metadataBlob: blob))
+            }
+        }
+
+        if rawSteps.isEmpty {
+            return .snapshot(RawSQLiteSnapshot(steps: [], genMetadata: [:]))
+        }
+
+        // 2. Copy out raw `gen_metadata` rows (idx -> data BLOB).
+        let genSQL = """
+        SELECT idx, length(data),
+               CASE WHEN typeof(data) = 'blob' AND length(data) <= ?1 THEN data END
+        FROM main.gen_metadata
+        WHERE data IS NOT NULL
+        """
+        var genMap: [Int: Data] = [:]
+        genMap.reserveCapacity(rawSteps.count)
+        do {
+            var stmt: OpaquePointer?
+            defer {
+                if let stmt {
+                    _ = sqlite3_finalize(stmt)
+                }
+            }
+            let prepStatus = sqlite3_prepare_v2(handle, genSQL, -1, &stmt, nil)
+            guard prepStatus == SQLITE_OK, let genStmt = stmt else {
+                if Self.isBusyOrLocked(prepStatus) {
+                    return .busy
+                }
+                return .error(Self.sqliteErrorString(handle, code: prepStatus))
+            }
+            sqlite3_bind_int64(genStmt, 1, Int64(Self.maxBlobSizeBytes))
+
+            while true {
+                let rc = sqlite3_step(genStmt)
+                if rc == SQLITE_DONE {
+                    break
+                }
+                if rc != SQLITE_ROW {
+                    if Self.isBusyOrLocked(rc) {
+                        return .busy
+                    }
+                    return .error(Self.sqliteErrorString(handle, code: rc))
+                }
+
+                guard sqlite3_column_type(genStmt, 0) == SQLITE_INTEGER else {
+                    continue
+                }
+                let rawIdx = sqlite3_column_int64(genStmt, 0)
+                guard rawIdx >= 0, let genIndex = Int(exactly: rawIdx) else {
+                    continue
+                }
+
+                let declaredLen = sqlite3_column_int64(genStmt, 1)
+                if declaredLen > Int64(Self.maxBlobSizeBytes) {
+                    Self.logger.warning(
+                        "Skipped oversized gen_metadata.data BLOB (\(declaredLen, privacy: .public) bytes) at idx=\(genIndex, privacy: .public)"
+                    )
+                    continue
+                }
+
+                guard sqlite3_column_type(genStmt, 2) == SQLITE_BLOB else {
+                    continue
+                }
+                let actualLen = Int(sqlite3_column_bytes(genStmt, 2))
+                guard actualLen > 0, actualLen <= Self.maxBlobSizeBytes else {
+                    continue
+                }
+                if let ptr = sqlite3_column_blob(genStmt, 2) {
+                    genMap[genIndex] = Data(bytes: ptr, count: actualLen)
+                }
+            }
+        }
+
+        return .snapshot(RawSQLiteSnapshot(steps: rawSteps, genMetadata: genMap))
+    }
+
+    private enum TableColumnsOutcome {
+        case columns(Set<String>)
+        case busy
+        case error(String)
+    }
+
+    private func inspectTableColumns(
+        _ handle: OpaquePointer,
+        tableName: String
+    ) -> TableColumnsOutcome {
+        var stmt: OpaquePointer?
+        defer {
+            if let stmt {
+                _ = sqlite3_finalize(stmt)
+            }
+        }
+        let sql = "PRAGMA main.table_info('\(tableName)')"
+        let prep = sqlite3_prepare_v2(handle, sql, -1, &stmt, nil)
+        guard prep == SQLITE_OK, let active = stmt else {
+            if Self.isBusyOrLocked(prep) {
+                return .busy
+            }
+            return .error(Self.sqliteErrorString(handle, code: prep))
+        }
+
+        var columns: Set<String> = []
+        while true {
+            let rc = sqlite3_step(active)
+            if rc == SQLITE_DONE {
+                return .columns(columns)
+            }
+            if rc != SQLITE_ROW {
+                if Self.isBusyOrLocked(rc) {
+                    return .busy
+                }
+                return .error(Self.sqliteErrorString(handle, code: rc))
+            }
+            if sqlite3_column_type(active, 1) == SQLITE_TEXT,
+               let textPtr = sqlite3_column_text(active, 1) {
+                columns.insert(String(cString: textPtr).lowercased())
+            }
+        }
+    }
+
+    private func decodeSQLiteSnapshot(
+        _ snapshot: RawSQLiteSnapshot,
+        conversationID: String
+    ) -> [RawUsageTurn] {
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(snapshot.steps.count)
+
+        for row in snapshot.steps {
+            let stepMeta: AntigravityStepMetadataPayload
+            do {
+                stepMeta = try ProtobufWireReader.parseStepMetadata(
+                    from: row.metadataBlob,
+                    maxBlobSize: Self.maxBlobSizeBytes
+                )
+            } catch {
+                Self.logger.warning(
+                    "Failed decoding steps.metadata protobuf (\(conversationID, privacy: .public) step=\(row.stepIndex, privacy: .public)): \(String(describing: error), privacy: .public)"
+                )
+                continue
+            }
+
+            guard let generationIndex = stepMeta.generationIndex,
+                  let genBlob = snapshot.genMetadata[generationIndex] else {
+                continue
+            }
+
+            let genMeta: AntigravityGenMetadataPayload
+            do {
+                genMeta = try ProtobufWireReader.parseGenMetadata(
+                    from: genBlob,
+                    maxBlobSize: Self.maxBlobSizeBytes
+                )
+            } catch {
+                Self.logger.warning(
+                    "Failed decoding gen_metadata.data protobuf (\(conversationID, privacy: .public) gen=\(generationIndex, privacy: .public)): \(String(describing: error), privacy: .public)"
+                )
+                continue
+            }
+
+            guard genMeta.hasUsageField else {
+                continue
+            }
+
+            let effectiveOutput: Int64
+            if genMeta.outputTokens > 0 {
+                effectiveOutput = genMeta.outputTokens
+            } else {
+                effectiveOutput = (genMeta.thinkingTokens ?? 0) + (genMeta.responseOutputTokens ?? 0)
+            }
+
+            let canonicalModel = Self.trimmedNonEmpty(genMeta.canonicalModel)
+            let displayLabel = Self.trimmedNonEmpty(genMeta.displayLabel)
+            let rawModelID = canonicalModel ?? displayLabel ?? "unknown"
+            let hasNativeTiming = (genMeta.ttftMs != nil || genMeta.streamingMs != nil)
+
+            let turn = RawUsageTurn(
+                conversationID: conversationID,
+                stepIndex: row.stepIndex,
+                timestamp: stepMeta.timestamp,
+                rawModelID: rawModelID,
+                displayLabel: displayLabel,
+                inputTokens: genMeta.inputTokens,
+                outputTokens: effectiveOutput,
+                thinkingTokens: genMeta.thinkingTokens,
+                cacheReadTokens: genMeta.cacheReadTokens,
+                cacheWriteTokens: genMeta.cacheWriteTokens,
+                cacheWrite1hTokens: 0,
+                ttftMs: genMeta.ttftMs,
+                streamingMs: genMeta.streamingMs,
+                hasNativeTiming: hasNativeTiming,
+                hasExplicitCacheFields: genMeta.hasExplicitCacheFields,
+                source: .sqliteProtobuf,
+                responseID: genMeta.responseId
+            )
+
+            guard !turn.isEmptyUsage else {
+                continue
+            }
+            turns.append(turn)
+        }
+
+        return turns
+    }
+
+    private static func isBusyOrLocked(_ code: Int32) -> Bool {
+        let primary = code & 0xFF
+        return primary == SQLITE_BUSY || primary == SQLITE_LOCKED
+    }
+
+    private static func sqliteErrorString(_ handle: OpaquePointer, code: Int32) -> String {
+        if let msg = sqlite3_errmsg(handle) {
+            return "SQLite(\(code)): \(String(cString: msg))"
+        }
+        return "SQLite(\(code))"
+    }
+
+    // MARK: - Path B: JSONL 64 KiB Streaming Pre-Filter
+
+    private enum TranscriptReadOutcome {
+        case success(turns: [RawUsageTurn], fingerprint: TranscriptFingerprint)
+        case skipped(String)
+    }
+
+    private func readTranscriptTurnsStreaming(
+        at url: URL,
+        conversationID: String
+    ) -> TranscriptReadOutcome {
+        do {
+            try AtomicFileStore.rejectIfSymlink(at: url)
+        } catch {
+            return .skipped(error.localizedDescription)
+        }
+
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            let err = errno
+            if err == ELOOP {
+                return .skipped("Refused symlink (ELOOP)")
+            }
+            return .skipped("open failed (errno=\(err))")
+        }
+        defer { _ = close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            return .skipped("fstat failed (errno=\(errno))")
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            return .skipped("Refused non-regular file")
+        }
+        let statSnap = Self.makeStatSnapshot(st)
+        guard statSnap.size <= Self.maxTranscriptBudgetBytes else {
+            return .skipped("Transcript exceeds 256 MiB budget (\(statSnap.size) bytes)")
+        }
+
+        let fingerprint = TranscriptFingerprint(
+            inode: statSnap.inode,
+            mtimeNs: statSnap.mtimeNs,
+            size: statSnap.size
+        )
+
+        var chunk = [UInt8](repeating: 0, count: Self.streamingChunkSize)
+        var lineBuffer: [UInt8] = []
+        lineBuffer.reserveCapacity(8 * 1024)
+        var discardingOversizedLine = false
+        var turns: [RawUsageTurn] = []
+        let decoder = JSONDecoder()
+
+        func flushLine() {
+            defer {
+                lineBuffer.removeAll(keepingCapacity: true)
+                discardingOversizedLine = false
+            }
+            guard !discardingOversizedLine, !lineBuffer.isEmpty else {
+                return
+            }
+            if lineBuffer.last == 0x0D {
+                lineBuffer.removeLast()
+            }
+            guard !lineBuffer.isEmpty else {
+                return
+            }
+            // Fast UTF-8 byte pre-filter BEFORE invoking JSONDecoder.
+            guard Self.containsByteSubsequence(lineBuffer, needle: Self.plannerResponseBytes),
+                  Self.containsByteSubsequence(lineBuffer, needle: Self.doneBytes) else {
+                return
+            }
+
+            let lineData = Data(lineBuffer)
+            let dto: TranscriptLineDTO
+            do {
+                dto = try decoder.decode(TranscriptLineDTO.self, from: lineData)
+            } catch {
+                Self.logger.warning(
+                    "Failed decoding matched PLANNER_RESPONSE JSONL line (\(conversationID, privacy: .public)): \(error.localizedDescription, privacy: .public)"
+                )
+                return
+            }
+
+            guard dto.type == "PLANNER_RESPONSE",
+                  dto.status == "DONE",
+                  let stepIndex = dto.stepIndex,
+                  stepIndex >= 0 else {
+                return
+            }
+
+            let rawModelID = Self.trimmedNonEmpty(dto.model) ?? "unknown"
+            let cacheWrite5m = dto.cacheWriteTokens ?? dto.cacheCreationTokens ?? 0
+            let turn = RawUsageTurn(
+                conversationID: conversationID,
+                stepIndex: stepIndex,
+                timestamp: dto.parsedTimestamp,
+                rawModelID: rawModelID,
+                displayLabel: nil,
+                inputTokens: dto.inputTokens ?? 0,
+                outputTokens: dto.outputTokens ?? 0,
+                thinkingTokens: dto.thinkingTokens,
+                cacheReadTokens: dto.cacheReadTokens ?? 0,
+                cacheWriteTokens: cacheWrite5m,
+                cacheWrite1hTokens: dto.cacheWrite1hTokens ?? 0,
+                ttftMs: nil,
+                streamingMs: nil,
+                hasNativeTiming: false,
+                hasExplicitCacheFields: dto.hasExplicitCacheFields,
+                source: .transcriptJSONL,
+                responseID: nil
+            )
+            guard !turn.isEmptyUsage else {
+                return
+            }
+            turns.append(turn)
+        }
+
+        while true {
+            let bytesRead = read(fd, &chunk, chunk.count)
+            if bytesRead < 0 {
+                if errno == EINTR {
+                    continue
+                }
+                return .skipped("read failed (errno=\(errno))")
+            }
+            if bytesRead == 0 {
+                break
+            }
+
+            var sliceStart = 0
+            for idx in 0..<bytesRead {
+                if chunk[idx] == 0x0A { // '\n'
+                    if !discardingOversizedLine && idx > sliceStart {
+                        let segmentLen = idx - sliceStart
+                        if lineBuffer.count + segmentLen <= Self.maxJSONLLineBytes {
+                            lineBuffer.append(contentsOf: chunk[sliceStart..<idx])
+                        } else {
+                            discardingOversizedLine = true
+                            lineBuffer.removeAll(keepingCapacity: false)
+                        }
+                    }
+                    flushLine()
+                    sliceStart = idx + 1
+                }
+            }
+
+            if sliceStart < bytesRead && !discardingOversizedLine {
+                let segmentLen = bytesRead - sliceStart
+                if lineBuffer.count + segmentLen <= Self.maxJSONLLineBytes {
+                    lineBuffer.append(contentsOf: chunk[sliceStart..<bytesRead])
+                } else {
+                    discardingOversizedLine = true
+                    lineBuffer.removeAll(keepingCapacity: false)
+                }
+            }
+        }
+
+        if !lineBuffer.isEmpty {
+            flushLine()
+        }
+
+        return .success(turns: turns, fingerprint: fingerprint)
+    }
+
+    private static func containsByteSubsequence(_ haystack: [UInt8], needle: [UInt8]) -> Bool {
+        let needleCount = needle.count
+        guard needleCount > 0, haystack.count >= needleCount else {
+            return false
+        }
+        let firstByte = needle[0]
+        let lastStart = haystack.count - needleCount
+        var i = 0
+        while i <= lastStart {
+            if haystack[i] == firstByte {
+                var matched = true
+                var j = 1
+                while j < needleCount {
+                    if haystack[i + j] != needle[j] {
+                        matched = false
+                        break
+                    }
+                    j += 1
+                }
+                if matched {
+                    return true
+                }
+            }
+            i += 1
+        }
+        return false
+    }
+
+    private struct TranscriptLineDTO: Decodable {
+        let type: String?
+        let status: String?
+        let stepIndex: Int?
+        let parsedTimestamp: Date?
+        let model: String?
+        let inputTokens: Int64?
+        let outputTokens: Int64?
+        let cacheReadTokens: Int64?
+        let cacheWriteTokens: Int64?
+        let cacheCreationTokens: Int64?
+        let cacheWrite1hTokens: Int64?
+        let thinkingTokens: Int64?
+        let hasExplicitCacheFields: Bool
+
+        private enum CodingKeys: String, CodingKey {
+            case type
+            case status
+            case stepIndex = "step_index"
+            case createdAt = "created_at"
+            case model
+            case inputTokens = "input_tokens"
+            case outputTokens = "output_tokens"
+            case cacheReadTokens = "cache_read_tokens"
+            case cacheWriteTokens = "cache_write_tokens"
+            case cacheCreationTokens = "cache_creation_tokens"
+            case cacheWrite1hTokens = "cache_write_1h_tokens"
+            case thinkingTokens = "thinking_tokens"
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.type = try container.decodeIfPresent(String.self, forKey: .type)
+            self.status = try container.decodeIfPresent(String.self, forKey: .status)
+            self.stepIndex = try container.decodeIfPresent(Int.self, forKey: .stepIndex)
+            self.model = try container.decodeIfPresent(String.self, forKey: .model)
+            self.inputTokens = try container.decodeIfPresent(Int64.self, forKey: .inputTokens)
+            self.outputTokens = try container.decodeIfPresent(Int64.self, forKey: .outputTokens)
+            self.cacheReadTokens = try container.decodeIfPresent(Int64.self, forKey: .cacheReadTokens)
+            self.cacheWriteTokens = try container.decodeIfPresent(Int64.self, forKey: .cacheWriteTokens)
+            self.cacheCreationTokens = try container.decodeIfPresent(Int64.self, forKey: .cacheCreationTokens)
+            self.cacheWrite1hTokens = try container.decodeIfPresent(Int64.self, forKey: .cacheWrite1hTokens)
+            self.thinkingTokens = try container.decodeIfPresent(Int64.self, forKey: .thinkingTokens)
+
+            self.hasExplicitCacheFields = (self.cacheReadTokens != nil)
+                || (self.cacheWriteTokens != nil)
+                || (self.cacheCreationTokens != nil)
+                || (self.cacheWrite1hTokens != nil)
+
+            if let createdStr = try? container.decodeIfPresent(String.self, forKey: .createdAt) {
+                self.parsedTimestamp = AntigravityUsageCollector.parseISO8601Date(createdStr)
+            } else if let epochNum = try? container.decodeIfPresent(Double.self, forKey: .createdAt) {
+                // Treat values > 1e12 as milliseconds since 1970, otherwise seconds.
+                let seconds = epochNum > 1_000_000_000_000 ? (epochNum / 1_000.0) : epochNum
+                self.parsedTimestamp = Date(timeIntervalSince1970: seconds)
+            } else {
+                self.parsedTimestamp = nil
+            }
+        }
+    }
+
+    private static func parseISO8601Date(_ raw: String) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        if let parsed = try? iso8601FractionalStyle.parse(trimmed) {
+            return parsed
+        }
+        if let parsed = try? iso8601WholeStyle.parse(trimmed) {
+            return parsed
+        }
+        return nil
+    }
+
+    private static func trimmedNonEmpty(_ value: String?) -> String? {
+        guard let trimmed = value?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+
+    // MARK: - Incremental Price-Free Disk Cache (`usage-cache.json`)
+
+    private struct DatabaseFingerprint: Codable, Equatable, Hashable, Sendable {
+        let dbInode: UInt64
+        let dbMtimeNs: Int64
+        let dbSize: Int64
+        let walMtimeNs: Int64?
+        let walSize: Int64?
+    }
+
+    private struct TranscriptFingerprint: Codable, Equatable, Hashable, Sendable {
+        let inode: UInt64
+        let mtimeNs: Int64
+        let size: Int64
+    }
+
+    private struct CachedDatabaseEntry: Codable, Equatable, Sendable {
+        let fingerprint: DatabaseFingerprint
+        let turns: [RawUsageTurn]
+    }
+
+    private struct CachedTranscriptEntry: Codable, Equatable, Sendable {
+        let fingerprint: TranscriptFingerprint
+        let turns: [RawUsageTurn]
+    }
+
+    private struct UsageDiskCache: Codable, Equatable, Sendable {
+        let schemaVersion: Int
+        var databases: [String: CachedDatabaseEntry]
+        var transcripts: [String: CachedTranscriptEntry]
+
+        static var empty: UsageDiskCache {
+            UsageDiskCache(
+                schemaVersion: AntigravityUsageCollector.cacheSchemaVersion,
+                databases: [:],
+                transcripts: [:]
+            )
+        }
+    }
+
+    private func loadCacheIfNeeded() throws -> UsageDiskCache {
+        if let cached = inMemoryCache {
+            return cached
+        }
+        guard let cacheURL = cacheFileURL else {
+            let empty = UsageDiskCache.empty
+            inMemoryCache = empty
+            return empty
+        }
+
+        let rawData: Data
+        do {
+            rawData = try AtomicFileStore.readData(at: cacheURL)
+        } catch let error as AtomicFileStoreError {
+            switch error {
+            case .openFailed(let code, _) where code == ENOENT:
+                let empty = UsageDiskCache.empty
+                inMemoryCache = empty
+                return empty
+            case .symlinkRejected(let path):
+                Self.logger.error("Rejected symlink at usage cache path \(path, privacy: .public)")
+                throw AntigravityUsageCollectorError.storageCorrupted("Symlink rejected at cache path \(path)")
+            case .nonRegularFileRejected(let path):
+                Self.logger.error("Rejected non-regular file at usage cache path \(path, privacy: .public)")
+                throw AntigravityUsageCollectorError.storageCorrupted("Non-regular file at cache path \(path)")
+            case .openFailed(let code, let path) where code == EACCES || code == EPERM:
+                Self.logger.error("Permission denied reading usage cache at \(path, privacy: .public)")
+                throw AntigravityUsageCollectorError.permissionDenied(path)
+            default:
+                Self.logger.warning(
+                    "Failed reading usage cache at \(cacheURL.path, privacy: .public): \(error.localizedDescription, privacy: .public); rebuilding cache"
+                )
+                let empty = UsageDiskCache.empty
+                inMemoryCache = empty
+                return empty
+            }
+        } catch {
+            Self.logger.warning(
+                "Unexpected error reading usage cache at \(cacheURL.path, privacy: .public): \(error.localizedDescription, privacy: .public); rebuilding cache"
+            )
+            let empty = UsageDiskCache.empty
+            inMemoryCache = empty
+            return empty
+        }
+
+        do {
+            let decoded = try JSONDecoder().decode(UsageDiskCache.self, from: rawData)
+            guard decoded.schemaVersion == Self.cacheSchemaVersion else {
+                Self.logger.info(
+                    "Usage cache schema version \(decoded.schemaVersion, privacy: .public) != \(Self.cacheSchemaVersion, privacy: .public); rebuilding cache"
+                )
+                let empty = UsageDiskCache.empty
+                inMemoryCache = empty
+                return empty
+            }
+            inMemoryCache = decoded
+            return decoded
+        } catch {
+            Self.logger.warning(
+                "Corrupted usage cache JSON at \(cacheURL.path, privacy: .public): \(error.localizedDescription, privacy: .public); rebuilding cache"
+            )
+            let empty = UsageDiskCache.empty
+            inMemoryCache = empty
+            return empty
+        }
+    }
+
+    private func persistCache(_ cache: UsageDiskCache, to url: URL) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+        let payload: Data
+        do {
+            payload = try encoder.encode(cache)
+        } catch {
+            Self.logger.error("Failed encoding usage cache: \(error.localizedDescription, privacy: .public)")
+            throw AntigravityUsageCollectorError.ioFailure("Failed encoding usage cache: \(error.localizedDescription)")
+        }
+
+        do {
+            try AtomicFileStore.writeAtomically(payload, to: url, permissions: 0o600)
+        } catch let error as AtomicFileStoreError {
+            Self.logger.error(
+                "Failed persisting usage cache at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            switch error {
+            case .symlinkRejected, .nonRegularFileRejected:
+                throw AntigravityUsageCollectorError.storageCorrupted(error.localizedDescription)
+            case .openFailed(let code, let path) where code == EACCES || code == EPERM:
+                throw AntigravityUsageCollectorError.permissionDenied(path)
+            default:
+                throw AntigravityUsageCollectorError.ioFailure(error.localizedDescription)
+            }
+        } catch {
+            Self.logger.error(
+                "Failed persisting usage cache at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+            )
+            throw AntigravityUsageCollectorError.ioFailure(error.localizedDescription)
+        }
+    }
+}
