@@ -10,11 +10,49 @@ public enum ProbeOrigin: String, Equatable, Sendable {
     case auto
 }
 
+public enum ProbeBaselineState: Equatable, Sendable {
+    case unprobed
+    case stale
+    case completed(ProxyHealthReport, checkedAt: Date)
+
+    public var report: ProxyHealthReport? {
+        if case .completed(let report, _) = self {
+            return report
+        }
+        return nil
+    }
+
+    public var checkedAt: Date? {
+        if case .completed(_, let checkedAt) = self {
+            return checkedAt
+        }
+        return nil
+    }
+}
+
 public enum ProbeMachineState: Equatable, Sendable {
     case unprobed
     case stale(previous: ProxyHealthReport?)
-    case probing(origin: ProbeOrigin, endpoint: String, previous: ProxyHealthReport? = nil)
+    case probing(
+        origin: ProbeOrigin,
+        endpoint: String,
+        baseline: ProbeBaselineState = .unprobed
+    )
     case completed(ProxyHealthReport, checkedAt: Date)
+
+    /// Explicit baseline state preserved during the 150ms anti-flicker window before showing `.probing`.
+    public var probingBaseline: ProbeBaselineState {
+        switch self {
+        case .unprobed:
+            return .unprobed
+        case .stale:
+            return .stale
+        case .completed(let report, let checkedAt):
+            return .completed(report, checkedAt: checkedAt)
+        case .probing(_, _, let baseline):
+            return baseline
+        }
+    }
 
     /// Returns the verified health report ONLY when the current endpoint has completed probing.
     /// Never leaks stale latency/reachability from a previously edited host or port.
@@ -25,13 +63,49 @@ public enum ProbeMachineState: Equatable, Sendable {
         return nil
     }
 
+    /// Returns the stable health report for UI display without flickering during in-flight retests.
+    /// Clears on `.stale` and `.unprobed` so edited endpoints never display outdated health.
+    public var displayReport: ProxyHealthReport? {
+        switch self {
+        case .completed(let report, _):
+            return report
+        case .probing(_, _, let baseline):
+            return baseline.report
+        case .stale, .unprobed:
+            return nil
+        }
+    }
+
+    /// Returns the stable check timestamp for UI display without flickering during in-flight retests.
+    public var displayCheckedAt: Date? {
+        switch self {
+        case .completed(_, let checkedAt):
+            return checkedAt
+        case .probing(_, _, let baseline):
+            return baseline.checkedAt
+        case .stale, .unprobed:
+            return nil
+        }
+    }
+
+    /// Indicates whether the current in-flight probe has a valid previous result for the same endpoint
+    /// and is eligible for the 150ms silent retest window.
+    public var isSilentRetestWindowCandidate: Bool {
+        if case .probing(_, _, .completed) = self {
+            return true
+        }
+        return false
+    }
+
     /// Returns the most recent report associated with this state (completed, prior stale snapshot, or in-flight probing).
     public var previousReport: ProxyHealthReport? {
         switch self {
         case .unprobed:
             return nil
-        case .stale(let previous), .probing(_, _, let previous):
+        case .stale(let previous):
             return previous
+        case .probing(_, _, let baseline):
+            return baseline.report
         case .completed(let report, _):
             return report
         }
@@ -446,6 +520,10 @@ public final class ProxyHubViewModel {
         probeState.isProbing
     }
 
+    public var activeProbeTaskID: UInt64 {
+        isProbing ? probeGeneration : 0
+    }
+
     public var isManualProbing: Bool {
         probeState.isManualProbing
     }
@@ -529,14 +607,31 @@ public final class ProxyHubViewModel {
         workflowState.activeJob
     }
 
+    private static func statusTone(for report: ProxyHealthReport) -> StatusDotTone {
+        if report.isHealthy { return .green }
+        if report.httpOnlyDetected { return .amber }
+        return .red
+    }
+
+    private static func statusPillSummary(port: Int, report: ProxyHealthReport, l10n: L10n) -> String {
+        if report.isHealthy {
+            if let ms = report.latencyMs {
+                return "\(port) · \(ms) ms"
+            }
+            return "\(port) · \(l10n.probeConnected(latencyMs: nil))"
+        }
+        if report.httpOnlyDetected {
+            return "\(port) · \(l10n.statusHTTPOnly)"
+        }
+        return "\(port) · \(l10n.statusOffline)"
+    }
+
     public var sidebarBadgeTone: StatusDotTone? {
         if config.sourceMode == .managedSingBox && !singBoxStatus.isRunning {
             return nil
         }
-        guard let report = probeState.report else { return nil }
-        if report.isHealthy { return .green }
-        if report.httpOnlyDetected { return .amber }
-        return .red
+        guard let report = probeState.displayReport else { return nil }
+        return Self.statusTone(for: report)
     }
 
     public func sidebarBadgeColor(isDark: Bool) -> Color? {
@@ -554,10 +649,13 @@ public final class ProxyHubViewModel {
         }
         switch probeState {
         case .completed(let report, _):
-            if report.isHealthy { return .green }
-            if report.httpOnlyDetected { return .amber }
-            return .red
-        case .probing, .stale:
+            return Self.statusTone(for: report)
+        case .probing(_, _, let baseline):
+            if let previous = baseline.report {
+                return Self.statusTone(for: previous)
+            }
+            return .amber
+        case .stale:
             return .amber
         case .unprobed:
             return .neutral
@@ -571,17 +669,11 @@ public final class ProxyHubViewModel {
         }
         switch probeState {
         case .completed(let report, _):
-            if report.isHealthy {
-                if let ms = report.latencyMs {
-                    return "\(port) · \(ms) ms"
-                }
-                return "\(port) · \(l10n.probeConnected(latencyMs: nil))"
+            return Self.statusPillSummary(port: port, report: report, l10n: l10n)
+        case .probing(_, _, let baseline):
+            if let previous = baseline.report {
+                return Self.statusPillSummary(port: port, report: previous, l10n: l10n)
             }
-            if report.httpOnlyDetected {
-                return "\(port) · \(l10n.statusHTTPOnly)"
-            }
-            return "\(port) · \(l10n.statusOffline)"
-        case .probing:
             return "\(port) · \(l10n.statusProbing)"
         case .stale, .unprobed:
             return "\(port) · \(l10n.statusPendingProbe)"
@@ -631,10 +723,19 @@ public final class ProxyHubViewModel {
             markProbeStale()
             scheduleAutoProbe(delayMs: 180)
         } else {
-            config.sourceMode = .external
+            config.restoreExternalProfile()
+            syncTextFieldsFromConfig()
             logApp(.info, category: .proxy, "Switched proxy source mode to \(mode.rawValue) (\(config.normalizedHost):\(config.effectiveSocksPort))")
             handleExternalConfigEdited()
         }
+    }
+
+    private func nextProbeGeneration() -> UInt64 {
+        probeGeneration &+= 1
+        if probeGeneration == 0 {
+            probeGeneration = 1
+        }
+        return probeGeneration
     }
 
     public func cancelProbe() {
@@ -643,10 +744,13 @@ public final class ProxyHubViewModel {
         scheduledProbeTask = nil
         activeProbeTask?.cancel()
         activeProbeTask = nil
-        probeGeneration &+= 1
-        if let previous = probeState.previousReport {
+        _ = nextProbeGeneration()
+        switch probeState.probingBaseline {
+        case .completed(let previous, _):
             probeState = .stale(previous: previous)
-        } else {
+        case .stale:
+            probeState = .stale(previous: nil)
+        case .unprobed:
             probeState = .unprobed
         }
         logApp(.info, category: .proxy, "Cancelled in-flight proxy probe (\(Self.endpointDisplayString(for: config)))")
@@ -657,7 +761,7 @@ public final class ProxyHubViewModel {
         scheduledProbeTask = nil
         activeProbeTask?.cancel()
         activeProbeTask = nil
-        probeGeneration &+= 1
+        _ = nextProbeGeneration()
         let previous = probeState.report ?? probeState.previousReport
         probeState = .stale(previous: previous)
     }
@@ -715,12 +819,15 @@ public final class ProxyHubViewModel {
         scheduledProbeTask = nil
         activeProbeTask?.cancel()
 
-        probeGeneration &+= 1
-        let generation = probeGeneration
+        let generation = nextProbeGeneration()
         let snapshot = config
         let endpoint = Self.endpointDisplayString(for: snapshot)
-        let previous = probeState.report ?? probeState.previousReport
-        probeState = .probing(origin: .manual, endpoint: endpoint, previous: previous)
+        let baseline = probeState.probingBaseline
+        probeState = .probing(
+            origin: .manual,
+            endpoint: endpoint,
+            baseline: baseline
+        )
         logApp(.info, category: .proxy, "Manual proxy probe started (\(endpoint))")
 
         activeProbeTask = Task { [weak self] in
@@ -775,12 +882,15 @@ public final class ProxyHubViewModel {
         scheduledProbeTask = nil
         activeProbeTask?.cancel()
 
-        probeGeneration &+= 1
-        let generation = probeGeneration
+        let generation = nextProbeGeneration()
         let snapshot = config
         let endpoint = Self.endpointDisplayString(for: snapshot)
-        let previous = probeState.report ?? probeState.previousReport
-        probeState = .probing(origin: .auto, endpoint: endpoint, previous: previous)
+        let baseline = probeState.probingBaseline
+        probeState = .probing(
+            origin: .auto,
+            endpoint: endpoint,
+            baseline: baseline
+        )
         logApp(.debug, category: .proxy, "Auto proxy probe started (\(endpoint))")
 
         let task = Task { [weak self] in
@@ -811,7 +921,7 @@ public final class ProxyHubViewModel {
         scheduledProbeTask = nil
         activeProbeTask?.cancel()
         activeProbeTask = nil
-        probeGeneration &+= 1
+        _ = nextProbeGeneration()
         probeState = .unprobed
     }
 
@@ -883,7 +993,9 @@ public final class ProxyHubViewModel {
     func clearFeedbackBannerIfIdle() {
         guard workflowState.isIdle else { return }
         confirmationTask?.cancel()
-        workflowState = .idle(banner: nil)
+        if workflowState != .idle(banner: nil) {
+            workflowState = .idle(banner: nil)
+        }
     }
 
     public func flashConfirmation(_ badge: ConfirmationBadge) {

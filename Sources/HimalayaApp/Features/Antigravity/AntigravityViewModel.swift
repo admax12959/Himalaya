@@ -102,6 +102,13 @@ public struct AntigravityOperationRun: Equatable, Sendable {
     }
 }
 
+public enum OperationAutoDismissState: Equatable, Sendable {
+    case inactive
+    case hoveredWhileRunning
+    case countdown
+    case pausedByHover
+}
+
 public enum AntigravityActivityState: Equatable, Sendable {
     case idle(feedback: AntigravityFeedback?)
     case installingHomebrew
@@ -163,6 +170,7 @@ public final class AntigravityViewModel {
     public private(set) var activityState: AntigravityActivityState = .idle(feedback: nil)
     public private(set) var runtimeCopyStatus: RuntimeCopyStatus
     public private(set) var activeOperation: AntigravityOperationRun? = nil
+    public private(set) var operationAutoDismissState: OperationAutoDismissState = .inactive
     public let homebrewAvailable: Bool
 
     public let proxyHub: ProxyHubViewModel
@@ -172,6 +180,7 @@ public final class AntigravityViewModel {
     private let l10nProvider: (@MainActor () -> L10n)?
     private var confirmationTask: Task<Void, Never>?
     private var freshnessCheckTask: Task<Void, Never>?
+    private var autoDismissTask: Task<Void, Never>?
     private var operationStartInstant: ContinuousClock.Instant?
     private var stepStartInstant: ContinuousClock.Instant?
     private var activeBuildStageIndex: Int = 0
@@ -314,7 +323,44 @@ public final class AntigravityViewModel {
 
     public func dismissActiveOperation() {
         guard activeOperation?.isFinished == true else { return }
+        cancelOperationAutoDismiss()
         activeOperation = nil
+    }
+
+    public func setOperationCardHovered(_ hovered: Bool) {
+        guard enableIO else {
+            cancelOperationAutoDismiss()
+            return
+        }
+        guard let operation = activeOperation else {
+            cancelOperationAutoDismiss()
+            return
+        }
+
+        if !operation.isFinished {
+            autoDismissTask?.cancel()
+            autoDismissTask = nil
+            operationAutoDismissState = hovered ? .hoveredWhileRunning : .inactive
+            return
+        }
+
+        guard operation.succeeded else {
+            cancelOperationAutoDismiss()
+            return
+        }
+
+        if hovered {
+            autoDismissTask?.cancel()
+            autoDismissTask = nil
+            operationAutoDismissState = .pausedByHover
+        } else {
+            switch operationAutoDismissState {
+            case .pausedByHover, .hoveredWhileRunning:
+                scheduleOperationAutoDismiss(after: .milliseconds(1600), forceStart: true)
+            case .inactive, .countdown:
+                break
+            }
+        }
     }
 
     public func revealRuntimeCopyInFinder() {
@@ -971,6 +1017,7 @@ public final class AntigravityViewModel {
     }
 
     private func beginBuildOperation(l10n: L10n) {
+        prepareOperationAutoDismissForNewRun()
         let now = ContinuousClock.now
         operationStartInstant = now
         stepStartInstant = now
@@ -1051,6 +1098,7 @@ public final class AntigravityViewModel {
             totalDurationMs: totalMs,
             failureSummary: nil
         )
+        scheduleOperationAutoDismiss(after: .milliseconds(3200))
     }
 
     private func failBuildOperation(at index: Int, message: String) {
@@ -1077,9 +1125,11 @@ public final class AntigravityViewModel {
             totalDurationMs: totalMs,
             failureSummary: message
         )
+        cancelOperationAutoDismiss()
     }
 
     private func beginLaunchOperation(l10n: L10n) {
+        prepareOperationAutoDismissForNewRun()
         let now = ContinuousClock.now
         operationStartInstant = now
         stepStartInstant = now
@@ -1133,6 +1183,74 @@ public final class AntigravityViewModel {
             totalDurationMs: totalMs,
             failureSummary: failureSummary
         )
+        if succeeded {
+            scheduleOperationAutoDismiss(after: .milliseconds(3200))
+        } else {
+            cancelOperationAutoDismiss()
+        }
+    }
+
+    private func prepareOperationAutoDismissForNewRun() {
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+        guard enableIO else {
+            operationAutoDismissState = .inactive
+            return
+        }
+        if activeOperation != nil,
+           operationAutoDismissState == .pausedByHover || operationAutoDismissState == .hoveredWhileRunning {
+            operationAutoDismissState = .hoveredWhileRunning
+        } else {
+            operationAutoDismissState = .inactive
+        }
+    }
+
+    private func scheduleOperationAutoDismiss(after delay: Duration, forceStart: Bool = false) {
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+
+        guard enableIO else {
+            operationAutoDismissState = .inactive
+            return
+        }
+        guard let operation = activeOperation, operation.isFinished, operation.succeeded else {
+            operationAutoDismissState = .inactive
+            return
+        }
+
+        if !forceStart {
+            switch operationAutoDismissState {
+            case .hoveredWhileRunning, .pausedByHover:
+                operationAutoDismissState = .pausedByHover
+                return
+            case .inactive, .countdown:
+                break
+            }
+        }
+
+        operationAutoDismissState = .countdown
+        autoDismissTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: delay)
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.operationAutoDismissState == .countdown else { return }
+            guard let current = self.activeOperation, current.isFinished, current.succeeded else {
+                self.cancelOperationAutoDismiss()
+                return
+            }
+            self.autoDismissTask = nil
+            self.operationAutoDismissState = .inactive
+            self.activeOperation = nil
+        }
+    }
+
+    private func cancelOperationAutoDismiss() {
+        autoDismissTask?.cancel()
+        autoDismissTask = nil
+        operationAutoDismissState = .inactive
     }
 
     private static func elapsedMilliseconds(

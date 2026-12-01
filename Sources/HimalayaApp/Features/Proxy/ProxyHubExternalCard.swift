@@ -44,7 +44,7 @@ public struct ProxyHubExternalCard: View {
 
                 HimalayaRowDivider()
 
-                ExternalProbeDiagnosticsSectionView(viewModel: viewModel, l10n: l10n)
+                ExternalProbeFooterView(viewModel: viewModel, l10n: l10n)
             }
 
             ReservedErrorSlot(message: viewModel.externalErrorMessage)
@@ -246,14 +246,32 @@ private enum ProbeProtocolIndicatorState: Equatable, Sendable {
     case reachable
     case unreachable
 
-    static func resolve(probeState: ProbeMachineState, extract: (ProxyHealthReport) -> Bool) -> ProbeProtocolIndicatorState {
-        switch probeState {
+    static func resolve(
+        visualState: ExternalProbeVisualState,
+        extract: (ProxyHealthReport) -> Bool
+    ) -> ProbeProtocolIndicatorState {
+        switch visualState {
         case .unprobed, .stale:
             return .untested
         case .probing:
             return .probing
         case .completed(let report, _):
             return extract(report) ? .reachable : .unreachable
+        }
+    }
+
+    static func resolveStable(
+        probeState: ProbeMachineState,
+        extract: (ProxyHealthReport) -> Bool
+    ) -> ProbeProtocolIndicatorState {
+        if let report = probeState.displayReport {
+            return extract(report) ? .reachable : .unreachable
+        }
+        switch probeState {
+        case .probing:
+            return .probing
+        case .unprobed, .stale, .completed:
+            return .untested
         }
     }
 }
@@ -283,7 +301,7 @@ private struct ExternalPortSectionView: View {
     let l10n: L10n
 
     var body: some View {
-        let report = viewModel.lastHealthReport
+        let report = viewModel.probeState.displayReport
         let probeState = viewModel.probeState
 
         if viewModel.portMode == .mixed {
@@ -305,7 +323,7 @@ private struct ExternalPortSectionView: View {
             SplitPortRowView(
                 label: "SOCKS5",
                 text: $viewModel.socksPortText,
-                indicatorState: ProbeProtocolIndicatorState.resolve(probeState: probeState, extract: \.socksReachable),
+                indicatorState: ProbeProtocolIndicatorState.resolveStable(probeState: probeState, extract: \.socksReachable),
                 isError: !viewModel.isSocksPortValid || report?.httpOnlyDetected == true,
                 onCommit: { newVal in
                     viewModel.commitSplitPort(socks: newVal)
@@ -320,7 +338,7 @@ private struct ExternalPortSectionView: View {
             SplitPortRowView(
                 label: "HTTP",
                 text: $viewModel.httpPortText,
-                indicatorState: ProbeProtocolIndicatorState.resolve(probeState: probeState, extract: \.httpReachable),
+                indicatorState: ProbeProtocolIndicatorState.resolveStable(probeState: probeState, extract: \.httpReachable),
                 isError: !viewModel.isHttpPortValid,
                 onCommit: { newVal in
                     viewModel.commitSplitPort(http: newVal)
@@ -335,7 +353,7 @@ private struct ExternalPortSectionView: View {
             SplitPortRowView(
                 label: "HTTPS",
                 text: $viewModel.httpsPortText,
-                indicatorState: ProbeProtocolIndicatorState.resolve(probeState: probeState, extract: \.httpsReachable),
+                indicatorState: ProbeProtocolIndicatorState.resolveStable(probeState: probeState, extract: \.httpsReachable),
                 isError: !viewModel.isHttpsPortValid,
                 onCommit: { newVal in
                     viewModel.commitSplitPort(https: newVal)
@@ -385,25 +403,102 @@ private struct SplitPortRowView: View {
     }
 }
 
-private struct ExternalProbeDiagnosticsSectionView: View {
+private enum ProbingRevealPhase: Equatable, Sendable {
+    case hidden
+    case waiting(taskID: UInt64)
+    case revealed(taskID: UInt64)
+
+    func isRevealed(for taskID: UInt64) -> Bool {
+        taskID != 0 && self == .revealed(taskID: taskID)
+    }
+}
+
+private enum ExternalProbeVisualState: Equatable, Sendable {
+    case unprobed
+    case stale
+    case probing(endpoint: String)
+    case completed(ProxyHealthReport, checkedAt: Date)
+
+    static func resolve(
+        probeState: ProbeMachineState,
+        revealPhase: ProbingRevealPhase,
+        activeProbeTaskID: UInt64
+    ) -> ExternalProbeVisualState {
+        switch probeState {
+        case .unprobed:
+            return .unprobed
+        case .stale:
+            return .stale
+        case .completed(let report, let checkedAt):
+            return .completed(report, checkedAt: checkedAt)
+        case .probing(_, let endpoint, let baseline):
+            if revealPhase.isRevealed(for: activeProbeTaskID) {
+                return .probing(endpoint: endpoint)
+            }
+            switch baseline {
+            case .unprobed:
+                return .unprobed
+            case .stale:
+                return .stale
+            case .completed(let previous, let previousCheckedAt):
+                return .completed(previous, checkedAt: previousCheckedAt)
+            }
+        }
+    }
+}
+
+private struct ExternalProbeFooterView: View {
     @Bindable var viewModel: ProxyHubViewModel
     let l10n: L10n
 
+    @State private var revealPhase: ProbingRevealPhase = .hidden
+
     var body: some View {
+        let activeTaskID = viewModel.activeProbeTaskID
+        let visualState = ExternalProbeVisualState.resolve(
+            probeState: viewModel.probeState,
+            revealPhase: revealPhase,
+            activeProbeTaskID: activeTaskID
+        )
+
         VStack(alignment: .leading, spacing: 0) {
             ExternalProbeStatusStripView(
-                probeState: viewModel.probeState,
+                visualState: visualState,
                 showProtocolBadges: viewModel.portMode == .mixed,
                 l10n: l10n
             )
 
-            ExternalProbeControlStripView(viewModel: viewModel, l10n: l10n)
+            ExternalProbeControlStripView(
+                viewModel: viewModel,
+                visualState: visualState,
+                revealPhase: revealPhase,
+                l10n: l10n
+            )
+        }
+        .task(id: activeTaskID) {
+            await updateRevealPhase(for: activeTaskID)
+        }
+    }
+
+    private func updateRevealPhase(for taskID: UInt64) async {
+        guard taskID != 0 else {
+            revealPhase = .hidden
+            return
+        }
+        revealPhase = .waiting(taskID: taskID)
+        do {
+            try await Task.sleep(for: .milliseconds(150))
+        } catch {
+            return
+        }
+        if !Task.isCancelled && viewModel.activeProbeTaskID == taskID {
+            revealPhase = .revealed(taskID: taskID)
         }
     }
 }
 
 private struct ExternalProbeStatusStripView: View {
-    let probeState: ProbeMachineState
+    let visualState: ExternalProbeVisualState
     let showProtocolBadges: Bool
     let l10n: L10n
 
@@ -413,7 +508,7 @@ private struct ExternalProbeStatusStripView: View {
         let isDark = colorScheme == .dark
 
         HStack(spacing: 10) {
-            ExternalProbeStatusHeadlineView(probeState: probeState, l10n: l10n, isDark: isDark)
+            ExternalProbeStatusHeadlineView(visualState: visualState, l10n: l10n, isDark: isDark)
 
             Spacer(minLength: 8)
 
@@ -421,15 +516,15 @@ private struct ExternalProbeStatusStripView: View {
                 HStack(spacing: 6) {
                     ExternalProtocolBadge(
                         "SOCKS5",
-                        state: ProbeProtocolIndicatorState.resolve(probeState: probeState, extract: \.socksReachable)
+                        state: ProbeProtocolIndicatorState.resolve(visualState: visualState, extract: \.socksReachable)
                     )
                     ExternalProtocolBadge(
                         "HTTP",
-                        state: ProbeProtocolIndicatorState.resolve(probeState: probeState, extract: \.httpReachable)
+                        state: ProbeProtocolIndicatorState.resolve(visualState: visualState, extract: \.httpReachable)
                     )
                     ExternalProtocolBadge(
                         "HTTPS",
-                        state: ProbeProtocolIndicatorState.resolve(probeState: probeState, extract: \.httpsReachable)
+                        state: ProbeProtocolIndicatorState.resolve(visualState: visualState, extract: \.httpsReachable)
                     )
                 }
                 .fixedSize(horizontal: true, vertical: false)
@@ -443,12 +538,12 @@ private struct ExternalProbeStatusStripView: View {
 }
 
 private struct ExternalProbeStatusHeadlineView: View {
-    let probeState: ProbeMachineState
+    let visualState: ExternalProbeVisualState
     let l10n: L10n
     let isDark: Bool
 
     var body: some View {
-        switch probeState {
+        switch visualState {
         case .unprobed:
             HStack(spacing: 7) {
                 Circle()
@@ -475,14 +570,12 @@ private struct ExternalProbeStatusHeadlineView: View {
                     .truncationMode(.tail)
             }
 
-        case .probing(_, let endpoint, _):
+        case .probing(let endpoint):
             HStack(spacing: 7) {
-                LeadingIndicatorSlot(
-                    idleContent: .dot(color: HimalayaColor.statusAmber(isDark), diameter: 7),
-                    isLoading: true,
-                    isConfirmed: false,
-                    checkmarkColor: HimalayaColor.statusGreen(isDark)
-                )
+                ProgressView()
+                    .controlSize(.mini)
+                    .scaleEffect(0.85)
+                    .frame(width: LeadingIndicatorSlot.slotSize, height: LeadingIndicatorSlot.slotSize)
                 Text(verbatim: l10n.probingEndpoint(endpoint))
                     .font(.system(size: 12.5, weight: .medium))
                     .monospacedDigit()
@@ -600,24 +693,22 @@ private struct ExternalProtocolBadge: View {
     }
 }
 
-private enum ProbingCancelRevealPhase: Equatable, Sendable {
-    case hidden
-    case waiting
-    case revealed
-}
-
 private struct ExternalProbeControlStripView: View {
     @Bindable var viewModel: ProxyHubViewModel
+    let visualState: ExternalProbeVisualState
+    let revealPhase: ProbingRevealPhase
     let l10n: L10n
 
     @Environment(\.colorScheme) private var colorScheme
-    @State private var cancelRevealPhase: ProbingCancelRevealPhase = .hidden
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let showCancelButton = viewModel.isProbing && cancelRevealPhase == .revealed
-        let showRetestButton = viewModel.isHealthy
-            || (viewModel.isProbing && viewModel.probeState.previousReport?.isHealthy == true)
+        let showCancelButton = revealPhase.isRevealed(for: viewModel.activeProbeTaskID)
+        let showRetestButton: Bool = if case .completed(let report, _) = visualState {
+            report.isHealthy
+        } else {
+            false
+        }
 
         HStack(spacing: 12) {
             HStack(spacing: 10) {
@@ -667,24 +758,5 @@ private struct ExternalProbeControlStripView: View {
         }
         .padding(.horizontal, 4)
         .frame(minHeight: HimalayaControlHeight.rowMin)
-        .task(id: viewModel.isProbing) {
-            await updateCancelRevealPhase()
-        }
-    }
-
-    private func updateCancelRevealPhase() async {
-        guard viewModel.isProbing else {
-            cancelRevealPhase = .hidden
-            return
-        }
-        cancelRevealPhase = .waiting
-        do {
-            try await Task.sleep(for: .milliseconds(150))
-        } catch {
-            return
-        }
-        if !Task.isCancelled && viewModel.isProbing {
-            cancelRevealPhase = .revealed
-        }
     }
 }

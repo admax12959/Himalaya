@@ -7,6 +7,7 @@ extension ProxyHubViewModel {
         clearFeedbackBannerIfIdle()
         config.apply(preset: preset)
         config.sourceMode = .external
+        config.saveCurrentExternalProfile()
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Applied external preset \(preset.displayName) (\(config.normalizedHost):\(config.effectiveSocksPort))")
         handleExternalConfigEdited()
@@ -28,6 +29,9 @@ extension ProxyHubViewModel {
             socksPort: config.effectiveSocksPort,
             httpPort: config.effectiveHttpPort
         )
+        if config.sourceMode == .external {
+            config.saveCurrentExternalProfile()
+        }
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Changed port mode to \(mode.rawValue) (socks=\(config.effectiveSocksPort), http=\(config.effectiveHttpPort))")
         handleExternalConfigEdited()
@@ -44,20 +48,23 @@ extension ProxyHubViewModel {
             return
         }
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard Self.isValidHostText(trimmed) else {
+            invalidateProbeForInvalidPort()
+            return
+        }
         if trimmed == config.host {
-            if !Self.isValidHostText(trimmed) {
-                invalidateProbeForInvalidPort()
-            } else if probeState == .unprobed {
+            if probeState == .unprobed {
                 handleExternalConfigEdited()
             }
             return
         }
         clearFeedbackBannerIfIdle()
-        config.host = trimmed
-        guard Self.isValidHostText(trimmed) else {
-            invalidateProbeForInvalidPort()
-            return
+        var updated = config
+        updated.host = trimmed
+        if updated.sourceMode == .external {
+            updated.saveCurrentExternalProfile()
         }
+        config = updated
         handleExternalConfigEdited()
     }
 
@@ -92,6 +99,9 @@ extension ProxyHubViewModel {
             socksPort: config.effectiveSocksPort,
             httpPort: config.effectiveHttpPort
         )
+        if config.sourceMode == .external {
+            config.saveCurrentExternalProfile()
+        }
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Applied pasted proxy endpoint \(parsed.host):\(parsed.port)")
         markProbeStale()
@@ -138,64 +148,60 @@ extension ProxyHubViewModel {
         config.httpPort = port
         config.httpsPort = port
         config.preset = ProxyPreset.detectPreset(portMode: .mixed, socksPort: port, httpPort: port)
+        if config.sourceMode == .external {
+            config.saveCurrentExternalProfile()
+        }
         handleExternalConfigEdited()
     }
 
     public func commitSplitPort(socks: String? = nil, http: String? = nil, https: String? = nil) {
-        var mutatedValidPort = false
-        var sawInvalidPort = false
         if let socks {
             let digits = socks.filter(\.isNumber)
             if digits != socksPortText { socksPortText = digits }
-            if let port = Int(digits), (1...65535).contains(port) {
-                if config.socksPort != port {
-                    config.socksPort = port
-                    mutatedValidPort = true
-                }
-            } else {
-                sawInvalidPort = true
-            }
         }
         if let http {
             let digits = http.filter(\.isNumber)
             if digits != httpPortText { httpPortText = digits }
-            if let port = Int(digits), (1...65535).contains(port) {
-                if config.httpPort != port {
-                    config.httpPort = port
-                    mutatedValidPort = true
-                }
-            } else {
-                sawInvalidPort = true
-            }
         }
         if let https {
             let digits = https.filter(\.isNumber)
             if digits != httpsPortText { httpsPortText = digits }
-            if let port = Int(digits), (1...65535).contains(port) {
-                if config.httpsPort != port {
-                    config.httpsPort = port
-                    mutatedValidPort = true
-                }
-            } else {
-                sawInvalidPort = true
-            }
         }
-        if sawInvalidPort || !isSocksPortValid || !isHttpPortValid || !isHttpsPortValid {
+
+        let trimmedSocks = socksPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHttp = httpPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHttps = httpsPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let parsedSocks = Int(trimmedSocks), (1...65535).contains(parsedSocks),
+              let parsedHttp = Int(trimmedHttp), (1...65535).contains(parsedHttp),
+              let parsedHttps = Int(trimmedHttps), (1...65535).contains(parsedHttps) else {
             invalidateProbeForInvalidPort()
             return
         }
-        guard mutatedValidPort else {
+
+        if config.socksPort == parsedSocks &&
+            config.httpPort == parsedHttp &&
+            config.httpsPort == parsedHttps {
             if probeState == .unprobed {
                 handleExternalConfigEdited()
             }
             return
         }
+
         clearFeedbackBannerIfIdle()
-        config.preset = ProxyPreset.detectPreset(
+        var updated = config
+        updated.socksPort = parsedSocks
+        updated.httpPort = parsedHttp
+        updated.httpsPort = parsedHttps
+        updated.preset = ProxyPreset.detectPreset(
             portMode: .split,
-            socksPort: config.socksPort,
-            httpPort: config.httpPort
+            socksPort: parsedSocks,
+            httpPort: parsedHttp
         )
+        if updated.sourceMode == .external {
+            updated.saveCurrentExternalProfile()
+        }
+        config = updated
         handleExternalConfigEdited()
     }
 
@@ -232,17 +238,26 @@ extension ProxyHubViewModel {
                     socksPort: self.config.effectiveSocksPort,
                     httpPort: self.config.effectiveHttpPort
                 )
+                self.config.saveCurrentExternalProfile()
                 self.syncTextFieldsFromConfig()
                 self.markProbeStale()
                 self.logApp(.info, category: .proxy, "Imported macOS system proxy \(snapshot.host):\(socks) (mode=\(snapshot.portMode.rawValue))")
                 self.finishWorkflowJob(banner: .confirmed(.systemProxy(port: socks)))
                 await self.runAutoProbe()
             } else if let http = snapshot.httpPort ?? snapshot.httpsPort {
-                self.config.portMode = .mixed
-                self.config.mixedPort = http
-                self.config.socksPort = http
-                self.config.httpPort = http
-                self.config.httpsPort = snapshot.httpsPort ?? http
+                var updated = self.config
+                updated.portMode = .mixed
+                updated.mixedPort = http
+                updated.socksPort = http
+                updated.httpPort = http
+                updated.httpsPort = snapshot.httpsPort ?? http
+                updated.preset = ProxyPreset.detectPreset(
+                    portMode: .mixed,
+                    socksPort: http,
+                    httpPort: http
+                )
+                updated.saveCurrentExternalProfile()
+                self.config = updated
                 self.syncTextFieldsFromConfig()
                 self.markProbeStale()
                 let probedGen = await self.executeAutoProbe()
@@ -315,6 +330,7 @@ extension ProxyHubViewModel {
         config.socksPort = candidate.socksPort
         config.httpPort = candidate.httpPort
         config.httpsPort = candidate.httpsPort
+        config.saveCurrentExternalProfile()
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Applied scanned proxy candidate \(candidate.preset.displayName) at \(candidate.host):\(candidate.socksPort) (latency=\(candidate.latencyMs)ms)")
         flashConfirmation(.autoScan(port: candidate.socksPort))

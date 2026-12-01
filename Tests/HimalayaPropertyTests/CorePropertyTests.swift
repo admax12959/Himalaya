@@ -77,6 +77,125 @@ struct CorePropertyTests {
         }
     }
 
+    @Test("ProxyConfig preserves external profile across managedSingBox switches and JSON persistence")
+    func proxyConfigExternalProfilePreservation() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1. Canonical scenario: external custom split-port config -> syncManagedSingBox(2081) -> JSON -> restore
+        var cfg = ProxyConfig(
+            sourceMode: .external,
+            preset: .custom,
+            portMode: .split,
+            host: "192.168.31.123",
+            mixedPort: 7890,
+            socksPort: 7891,
+            httpPort: 7892,
+            httpsPort: 7893
+        )
+        let expectedSnapshot = ExternalProxyProfile(
+            preset: .custom,
+            portMode: .split,
+            host: "192.168.31.123",
+            mixedPort: 7890,
+            socksPort: 7891,
+            httpPort: 7892,
+            httpsPort: 7893
+        )
+
+        cfg.syncManagedSingBox(port: 2081)
+        #expect(cfg.sourceMode == .managedSingBox)
+        #expect(cfg.preset == .singBox)
+        #expect(cfg.portMode == .mixed)
+        #expect(cfg.host == "127.0.0.1")
+        #expect(cfg.mixedPort == 2081)
+        #expect(cfg.socksPort == 2081)
+        #expect(cfg.httpPort == 2081)
+        #expect(cfg.httpsPort == 2081)
+        #expect(cfg.savedExternalProfile == expectedSnapshot)
+
+        // Repeated syncManagedSingBox while already in .managedSingBox MUST NOT clobber savedExternalProfile
+        cfg.syncManagedSingBox(port: 2082)
+        #expect(cfg.mixedPort == 2082)
+        #expect(cfg.savedExternalProfile == expectedSnapshot)
+
+        // Survives JSON encode/decode (app restart while in managedSingBox mode)
+        let encoded = try encoder.encode(cfg)
+        var decoded = try decoder.decode(ProxyConfig.self, from: encoded)
+        #expect(decoded == cfg)
+        #expect(decoded.savedExternalProfile == expectedSnapshot)
+
+        // Restore brings back 100% of external fields losslessly
+        decoded.restoreExternalProfile()
+        #expect(decoded.sourceMode == .external)
+        #expect(decoded.preset == .custom)
+        #expect(decoded.portMode == .split)
+        #expect(decoded.host == "192.168.31.123")
+        #expect(decoded.mixedPort == 7890)
+        #expect(decoded.socksPort == 7891)
+        #expect(decoded.httpPort == 7892)
+        #expect(decoded.httpsPort == 7893)
+
+        // Invalid intermediate external state MUST NOT clobber an existing valid savedExternalProfile
+        decoded.host = ""
+        decoded.syncManagedSingBox(port: 2081)
+        #expect(decoded.sourceMode == .managedSingBox)
+        #expect(decoded.savedExternalProfile == expectedSnapshot)
+        decoded.restoreExternalProfile()
+        #expect(decoded.sourceMode == .external)
+        #expect(decoded.currentExternalProfileSnapshot() == expectedSnapshot)
+
+        decoded.host = "bad host/path"
+        decoded.socksPort = 0
+        decoded.syncManagedSingBox(port: 2081)
+        #expect(decoded.savedExternalProfile == expectedSnapshot)
+        decoded.restoreExternalProfile()
+        #expect(decoded.currentExternalProfileSnapshot() == expectedSnapshot)
+
+        // 2. Backward compatibility: legacy JSON without savedExternalProfile decodes nil and keeps fields on restore
+        let legacyJSON = Data(#"{"sourceMode":"managedSingBox","host":"127.0.0.1","mixedPort":2081}"#.utf8)
+        var legacyDecoded = try decoder.decode(ProxyConfig.self, from: legacyJSON)
+        #expect(legacyDecoded.savedExternalProfile == nil)
+        legacyDecoded.restoreExternalProfile()
+        #expect(legacyDecoded.sourceMode == .external)
+        #expect(legacyDecoded.host == "127.0.0.1")
+        #expect(legacyDecoded.mixedPort == 2081)
+
+        // 3. Property-based lossless round-trip across 200 randomized external profiles
+        var rng = SplitMix64(seed: 0xC0DE_0010)
+        for _ in 0..<200 {
+            let preset = rng.pick(from: ProxyPreset.allCases)
+            let portMode: ProxyPortMode = rng.nextBool() ? .mixed : .split
+            let host = rng.nextBool() ? "192.168.\(rng.nextInt(in: 0...255)).\(rng.nextInt(in: 1...254))" : "::1"
+            let mixed = rng.nextInt(in: 1024...65535)
+            let socks = rng.nextInt(in: 1024...65535)
+            let http = rng.nextInt(in: 1024...65535)
+            let https = rng.nextInt(in: 1024...65535)
+            let managedPort = rng.nextInt(in: 2000...2099)
+
+            var original = ProxyConfig(
+                sourceMode: .external,
+                preset: preset,
+                portMode: portMode,
+                host: host,
+                mixedPort: mixed,
+                socksPort: socks,
+                httpPort: http,
+                httpsPort: https
+            )
+            let expected = original.currentExternalProfileSnapshot()
+
+            original.syncManagedSingBox(port: managedPort)
+            original.syncManagedSingBox(port: managedPort + 1)
+            let data = try encoder.encode(original)
+            var restored = try decoder.decode(ProxyConfig.self, from: data)
+            restored.restoreExternalProfile()
+
+            #expect(restored.sourceMode == .external)
+            #expect(restored.currentExternalProfileSnapshot() == expected)
+        }
+    }
+
     @Test("ProxyURLParser round-trip, IPv6, and rejection invariants (2,000 cases)")
     func proxyURLParserProperties() {
         var rng = SplitMix64(seed: 0xC0DE_0002)

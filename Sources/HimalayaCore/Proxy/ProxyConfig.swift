@@ -28,6 +28,34 @@ public enum ProxyConfigValidationError: Error, Sendable, Equatable {
     case invalidHttpsPort(Int)
 }
 
+public struct ExternalProxyProfile: Codable, Sendable, Equatable {
+    public var preset: ProxyPreset
+    public var portMode: ProxyPortMode
+    public var host: String
+    public var mixedPort: Int
+    public var socksPort: Int
+    public var httpPort: Int
+    public var httpsPort: Int
+
+    public init(
+        preset: ProxyPreset = .singBox,
+        portMode: ProxyPortMode = .mixed,
+        host: String = "127.0.0.1",
+        mixedPort: Int = 2081,
+        socksPort: Int = 2081,
+        httpPort: Int = 2081,
+        httpsPort: Int = 2081
+    ) {
+        self.preset = preset
+        self.portMode = portMode
+        self.host = host
+        self.mixedPort = mixedPort
+        self.socksPort = socksPort
+        self.httpPort = httpPort
+        self.httpsPort = httpsPort
+    }
+}
+
 public struct ProxyConfig: Codable, Sendable, Equatable {
     public var sourceMode: ProxySourceMode
     public var preset: ProxyPreset
@@ -39,6 +67,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
     public var httpsPort: Int
     public var noProxy: String
     public var probeMode: ProxyProbeMode
+    public var savedExternalProfile: ExternalProxyProfile?
 
     // Antigravity runtime settings persisted alongside proxy config
     public var engineMode: AntigravityEngineMode
@@ -64,7 +93,8 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         selectedSourceAppPath: String? = nil,
         preLaunchGateEnabled: Bool = true,
         blockUDP: Bool = true,
-        guardOriginalApp: Bool = false
+        guardOriginalApp: Bool = false,
+        savedExternalProfile: ExternalProxyProfile? = nil
     ) {
         self.sourceMode = sourceMode
         self.preset = preset
@@ -76,6 +106,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         self.httpsPort = httpsPort
         self.noProxy = noProxy
         self.probeMode = probeMode
+        self.savedExternalProfile = savedExternalProfile
         self.engineMode = engineMode
         self.selectedSourceAppPath = selectedSourceAppPath
         self.preLaunchGateEnabled = preLaunchGateEnabled
@@ -141,7 +172,38 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         self.httpsPort = spec.httpsPort
     }
 
+    public func currentExternalProfileSnapshot() -> ExternalProxyProfile {
+        ExternalProxyProfile(
+            preset: preset,
+            portMode: portMode,
+            host: host,
+            mixedPort: mixedPort,
+            socksPort: socksPort,
+            httpPort: httpPort,
+            httpsPort: httpsPort
+        )
+    }
+
+    public mutating func saveCurrentExternalProfile() {
+        self.savedExternalProfile = currentExternalProfileSnapshot()
+    }
+
+    public mutating func restoreExternalProfile() {
+        self.sourceMode = .external
+        guard let saved = self.savedExternalProfile else { return }
+        self.preset = saved.preset
+        self.portMode = saved.portMode
+        self.host = saved.host
+        self.mixedPort = saved.mixedPort
+        self.socksPort = saved.socksPort
+        self.httpPort = saved.httpPort
+        self.httpsPort = saved.httpsPort
+    }
+
     public mutating func syncManagedSingBox(port: Int) {
+        if self.sourceMode == .external, (try? validate()) != nil || savedExternalProfile == nil {
+            self.saveCurrentExternalProfile()
+        }
         self.sourceMode = .managedSingBox
         self.preset = .singBox
         self.portMode = .mixed
@@ -164,6 +226,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         case port // Legacy single-port field backward compatibility
         case noProxy
         case probeMode
+        case savedExternalProfile
         case engineMode
         case selectedSourceAppPath
         case preLaunchGateEnabled
@@ -185,6 +248,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         self.httpsPort = try c.decodeIfPresent(Int.self, forKey: .httpsPort) ?? decodedMixed
         self.noProxy = try c.decodeIfPresent(String.self, forKey: .noProxy) ?? ProxyConfig.defaultNoProxy
         self.probeMode = try c.decodeIfPresent(ProxyProbeMode.self, forKey: .probeMode) ?? .manual
+        self.savedExternalProfile = try c.decodeIfPresent(ExternalProxyProfile.self, forKey: .savedExternalProfile)
         self.engineMode = try c.decodeIfPresent(AntigravityEngineMode.self, forKey: .engineMode) ?? .isolatedCopy
         self.selectedSourceAppPath = try c.decodeIfPresent(String.self, forKey: .selectedSourceAppPath)
         self.preLaunchGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .preLaunchGateEnabled) ?? true
@@ -204,6 +268,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         try c.encode(httpsPort, forKey: .httpsPort)
         try c.encode(noProxy, forKey: .noProxy)
         try c.encode(probeMode, forKey: .probeMode)
+        try c.encodeIfPresent(savedExternalProfile, forKey: .savedExternalProfile)
         try c.encode(engineMode, forKey: .engineMode)
         try c.encodeIfPresent(selectedSourceAppPath, forKey: .selectedSourceAppPath)
         try c.encode(preLaunchGateEnabled, forKey: .preLaunchGateEnabled)

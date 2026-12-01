@@ -24,7 +24,7 @@ public struct AntigravityModuleView: View {
         let shouldShowErrorSlot = viewModel.activeOperation?.failureSummary == nil
 
         HimalayaScrollView {
-            VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 18) {
                 if viewModel.discoveredApps.isEmpty {
                     AntigravityEmptyInstallCardView(viewModel: viewModel, l10n: l10n)
                 } else {
@@ -38,6 +38,9 @@ public struct AntigravityModuleView: View {
                         ) {
                             viewModel.dismissActiveOperation()
                         }
+                        .onHover { viewModel.setOperationCardHovered($0) }
+                        .onDisappear { viewModel.setOperationCardHovered(false) }
+                        .padding(.bottom, 4)
                         .transition(.opacity.combined(with: .move(edge: .top)))
                     }
 
@@ -46,7 +49,7 @@ public struct AntigravityModuleView: View {
                 }
                 ReservedErrorSlot(message: shouldShowErrorSlot ? viewModel.errorMessage : nil)
             }
-            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: viewModel.activeOperation != nil)
+            .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.activeOperation != nil)
             .padding(.horizontal, 28)
             .padding(.vertical, 18)
             .frame(maxWidth: 640, alignment: .leading)
@@ -182,7 +185,7 @@ private struct AntigravityOperationStepperCardView: View {
 
     nonisolated static func formatDuration(_ ms: Int) -> String {
         if ms >= 1000 {
-            return String(format: "%.1fs", Double(ms) / 1000.0)
+            return String(format: "%.1f s", locale: Locale(identifier: "en_US_POSIX"), Double(ms) / 1000.0)
         }
         return "\(ms) ms"
     }
@@ -237,6 +240,7 @@ private struct OperationStepRowView: View, Equatable {
                         .monospacedDigit()
                         .foregroundStyle(HimalayaColor.textTertiary(isDark))
                         .lineLimit(1)
+                        .frame(minWidth: 58, alignment: .trailing)
                 }
             }
             .frame(minHeight: 22)

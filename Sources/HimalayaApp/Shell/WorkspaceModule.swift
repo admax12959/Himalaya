@@ -30,19 +30,26 @@ public struct WorkspaceModuleDescriptor: Identifiable, Sendable, Equatable {
         }
     }
 
-    @MainActor
-    @ViewBuilder
-    public func iconView(isSelected: Bool) -> some View {
+    public func symbolName(isSelected: Bool) -> String {
         switch id {
         case .proxy:
-            ProxyModuleMark(size: 16, isSelected: isSelected)
+            isSelected
+                ? "point.3.filled.connected.trianglepath.dotted"
+                : "point.3.connected.trianglepath.dotted"
         case .antigravity:
-            AntigravityModuleMark(size: 16, isSelected: isSelected)
+            isSelected ? "paperplane.fill" : "paperplane"
         case .logs:
-            LogsModuleMark(size: 16, isSelected: isSelected)
+            isSelected ? "apple.terminal.fill" : "apple.terminal"
         case .settings:
-            HimalayaIcon("gearshape", size: 15)
+            isSelected ? "gearshape.fill" : "gearshape"
         }
+    }
+
+    @MainActor
+    public func iconView(isSelected: Bool) -> some View {
+        Image(systemName: symbolName(isSelected: isSelected))
+            .font(.system(size: 14.5, weight: isSelected ? .semibold : .medium))
+            .symbolRenderingMode(.hierarchical)
     }
 }
 

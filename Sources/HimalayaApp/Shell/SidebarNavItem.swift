@@ -11,6 +11,7 @@ struct SidebarNavItem: View {
     let onSelect: @MainActor @Sendable (WorkspaceModuleID) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
     @State private var isHovered = false
 
     nonisolated init(
@@ -38,15 +39,18 @@ struct SidebarNavItem: View {
             Color.clear
         }
         let borderColor: Color = isSelected ? HimalayaColor.borderSubtle(isDark) : Color.clear
+        let iconColor: Color = if isSelected {
+            theme.accent
+        } else if isHovered {
+            HimalayaColor.textPrimary(isDark)
+        } else {
+            HimalayaColor.textSecondary(isDark)
+        }
 
         Button(action: triggerSelection) {
             HStack(spacing: 10) {
                 module.iconView(isSelected: isSelected)
-                    .foregroundStyle(
-                        isSelected
-                            ? HimalayaColor.textPrimary(isDark)
-                            : HimalayaColor.textSecondary(isDark)
-                    )
+                    .foregroundStyle(iconColor)
                     .frame(width: 20, height: 20)
 
                 Text(title)
