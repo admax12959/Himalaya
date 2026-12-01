@@ -7,49 +7,39 @@ public struct LogsModuleView: View {
     @Bindable public var viewModel: LogsViewModel
     public let l10n: L10n
 
-    private static let maxDisplayedEntries = 300
-
     public init(viewModel: LogsViewModel, l10n: L10n) {
         self.viewModel = viewModel
         self.l10n = l10n
     }
 
     public var body: some View {
-        let filtered = viewModel.filteredEntries
-        let displayedSlice = Array(filtered.prefix(Self.maxDisplayedEntries))
-        let rows = LogRowItem.makeItems(
-            from: displayedSlice,
-            formattedTimeFor: { entry in viewModel.formattedTimestamp(for: entry) },
-            l10n: l10n
-        )
+        let entries = viewModel.cachedFilteredEntries
 
-        HimalayaScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                LogsHeaderCardView(
-                    viewModel: viewModel,
-                    visibleEntryCount: filtered.count,
-                    l10n: l10n
-                )
+        VStack(alignment: .leading, spacing: 14) {
+            LogsHeaderCardView(
+                viewModel: viewModel,
+                visibleEntryCount: entries.count,
+                l10n: l10n
+            )
 
-                LogsFilterCardView(
-                    viewModel: viewModel,
-                    l10n: l10n
-                )
+            LogsFilterCardView(
+                viewModel: viewModel,
+                l10n: l10n
+            )
 
-                LogsStreamCardView(
-                    rows: rows,
-                    totalFilteredCount: filtered.count,
-                    copiedEntryID: viewModel.copiedEntryID,
-                    l10n: l10n
-                ) { entry in
-                    viewModel.copySingleEntry(entry)
-                }
-            }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 20)
-            .frame(maxWidth: 680, alignment: .leading)
-            .frame(maxWidth: .infinity)
+            LogsStreamCardView(
+                entries: entries,
+                filterRevision: viewModel.filterRevision,
+                copiedEntryID: viewModel.copiedEntryID,
+                l10n: l10n,
+                formattedTimeFor: { entry in viewModel.formattedTimestamp(for: entry) },
+                onCopyEntry: { entry in viewModel.copySingleEntry(entry) }
+            )
         }
+        .padding(.horizontal, 28)
+        .padding(.vertical, 20)
+        .frame(maxWidth: 680, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
         .onAppear {
             viewModel.setVisible(true)
         }
@@ -289,243 +279,55 @@ private struct LevelFilterMenuItemButton: View {
     }
 }
 
-// MARK: - Card 02 · Flattened DisplayLink-Safe Log Stream
-
-private struct LogRowItem: Identifiable, Sendable, Equatable {
-    let id: UInt64
-    let entry: AppLogEntry
-    let formattedTime: String
-    let levelCode: String
-    let level: AppLogLevel
-    let categoryLabel: String
-    let sourceLabel: String
-    let message: String
-    let showTopDivider: Bool
-
-    @MainActor
-    static func makeItems(
-        from entries: [AppLogEntry],
-        formattedTimeFor: (AppLogEntry) -> String,
-        l10n: L10n
-    ) -> [LogRowItem] {
-        var result: [LogRowItem] = []
-        result.reserveCapacity(entries.count)
-
-        for (index, entry) in entries.enumerated() {
-            result.append(
-                LogRowItem(
-                    id: entry.id,
-                    entry: entry,
-                    formattedTime: formattedTimeFor(entry),
-                    levelCode: entry.level.shortCode,
-                    level: entry.level,
-                    categoryLabel: l10n.logCategoryName(entry.category),
-                    sourceLabel: entry.source,
-                    message: entry.message,
-                    showTopDivider: index > 0
-                )
-            )
-        }
-        return result
-    }
-}
+// MARK: - Card 02 · Fixed-Viewport Virtualized Native Log Stream
 
 private struct LogsStreamCardView: View {
-    let rows: [LogRowItem]
-    let totalFilteredCount: Int
+    let entries: [AppLogEntry]
+    let filterRevision: UInt64
     let copiedEntryID: UInt64?
     let l10n: L10n
-    let onCopyEntry: @MainActor @Sendable (AppLogEntry) -> Void
+    let formattedTimeFor: @MainActor (AppLogEntry) -> String
+    let onCopyEntry: @MainActor (AppLogEntry) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let activeCopiedID = copiedEntryID
-        let copyHelp = l10n.logsCopyEntry
-        let copyHandler = onCopyEntry
 
         VStack(alignment: .leading, spacing: 0) {
             HimalayaSectionHeader(index: "02", title: l10n.logsSectionStream)
             ConcentricCard {
-                if rows.isEmpty {
-                    HStack(spacing: 8) {
-                        Spacer()
-                        HimalayaIcon("text.alignleft", size: 13)
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        Text(l10n.logsEmpty)
-                            .font(.system(size: 13, weight: .medium))
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        Spacer()
+                if entries.isEmpty {
+                    VStack {
+                        Spacer(minLength: 0)
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            HimalayaIcon("text.alignleft", size: 13)
+                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            Text(l10n.logsEmpty)
+                                .font(.system(size: 13, weight: .medium))
+                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            Spacer(minLength: 0)
+                        }
+                        Spacer(minLength: 0)
                     }
-                    .frame(minHeight: 72)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
-                    LazyVStack(alignment: .leading, spacing: 0) {
-                        ForEach(rows) { @Sendable row in
-                            LogEntryRowView(
-                                row: row,
-                                isDark: isDark,
-                                isCopied: activeCopiedID == row.id,
-                                copyHelpText: copyHelp,
-                                onCopy: copyHandler
-                            )
-                        }
-                    }
-
-                    if totalFilteredCount > rows.count {
-                        HimalayaRowDivider()
-                            .padding(.top, 4)
-
-                        HStack {
-                            Spacer()
-                            Text(verbatim: l10n.logsShowingLatest(rows.count, total: totalFilteredCount))
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .monospacedDigit()
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                            Spacer()
-                        }
-                        .padding(.top, 8)
-                        .padding(.bottom, 2)
-                    }
+                    LogStreamTableView(
+                        entries: entries,
+                        filterRevision: filterRevision,
+                        isDark: isDark,
+                        copiedEntryID: copiedEntryID,
+                        l10n: l10n,
+                        formattedTimeFor: formattedTimeFor,
+                        onCopyEntry: onCopyEntry
+                    )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .clipShape(RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous))
                 }
             }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-    }
-}
-
-private struct LogEntryRowView: View, Equatable {
-    let row: LogRowItem
-    let isDark: Bool
-    let isCopied: Bool
-    let copyHelpText: String
-    let onCopy: @MainActor @Sendable (AppLogEntry) -> Void
-
-    @State private var isHovered = false
-
-    nonisolated init(
-        row: LogRowItem,
-        isDark: Bool,
-        isCopied: Bool,
-        copyHelpText: String,
-        onCopy: @escaping @MainActor @Sendable (AppLogEntry) -> Void
-    ) {
-        self.row = row
-        self.isDark = isDark
-        self.isCopied = isCopied
-        self.copyHelpText = copyHelpText
-        self.onCopy = onCopy
-    }
-
-    nonisolated static func == (lhs: LogEntryRowView, rhs: LogEntryRowView) -> Bool {
-        lhs.row == rhs.row
-            && lhs.isDark == rhs.isDark
-            && lhs.isCopied == rhs.isCopied
-            && lhs.copyHelpText == rhs.copyHelpText
-    }
-
-    var body: some View {
-        let rowShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
-        let badgeStyle = Self.levelBadgeStyle(for: row.level, isDark: isDark)
-
-        VStack(alignment: .leading, spacing: 0) {
-            if row.showTopDivider {
-                HimalayaRowDivider()
-            }
-
-            Button(action: triggerCopy) {
-                HStack(alignment: .top, spacing: 8) {
-                    Text(verbatim: row.formattedTime)
-                        .font(.system(size: 11, weight: .regular, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        .frame(width: 82, alignment: .leading)
-                        .padding(.top, 2)
-
-                    Text(verbatim: row.levelCode)
-                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                        .foregroundStyle(badgeStyle.foreground)
-                        .frame(width: 34, height: 18)
-                        .background(
-                            badgeStyle.background,
-                            in: RoundedRectangle(cornerRadius: 5, style: .continuous)
-                        )
-                        .padding(.top, 1)
-
-                    VStack(alignment: .leading, spacing: 2) {
-                        HStack(spacing: 6) {
-                            Text(row.categoryLabel)
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-
-                            Text(verbatim: "·")
-                                .font(.system(size: 11, weight: .semibold))
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-
-                            Text(verbatim: row.sourceLabel)
-                                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                        }
-
-                        Text(verbatim: row.message)
-                            .font(.system(size: 12, weight: .regular, design: .monospaced))
-                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            .fixedSize(horizontal: false, vertical: true)
-                            .multilineTextAlignment(.leading)
-                    }
-
-                    Spacer(minLength: 6)
-
-                    HimalayaIcon(isCopied ? "checkmark" : "doc.on.doc", size: 11)
-                        .foregroundStyle(
-                            isCopied
-                                ? HimalayaColor.statusGreen(isDark)
-                                : HimalayaColor.textTertiary(isDark)
-                        )
-                        .opacity(isCopied || isHovered ? 1 : 0)
-                        .padding(.top, 3)
-                }
-                .padding(.horizontal, 8)
-                .padding(.vertical, 8)
-                .frame(maxWidth: .infinity, minHeight: 40, alignment: .leading)
-                .background(
-                    isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear,
-                    in: rowShape
-                )
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(HimalayaPressButtonStyle())
-            .focusEffectDisabled()
-            .help(copyHelpText)
-            .onHover { isHovered = $0 }
-        }
-    }
-
-    private func triggerCopy() {
-        HimalayaHaptics.tap()
-        onCopy(row.entry)
-    }
-
-    private static func levelBadgeStyle(
-        for level: AppLogLevel,
-        isDark: Bool
-    ) -> (foreground: Color, background: Color) {
-        switch level {
-        case .debug:
-            return (
-                HimalayaColor.textTertiary(isDark),
-                HimalayaColor.segmentedTrack(isDark)
-            )
-        case .info:
-            let tint = HimalayaTheme.accentColor(for: .glacier, isDark: isDark)
-            return (tint, tint.opacity(isDark ? 0.18 : 0.11))
-        case .warning:
-            let tint = HimalayaColor.statusAmber(isDark)
-            return (tint, tint.opacity(isDark ? 0.20 : 0.13))
-        case .error:
-            let tint = HimalayaColor.statusRed(isDark)
-            return (tint, tint.opacity(isDark ? 0.22 : 0.13))
-        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
     }
 }

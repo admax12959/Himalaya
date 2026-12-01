@@ -27,6 +27,7 @@ struct CorePropertyTests {
                 socksPort: p1,
                 httpPort: p2,
                 httpsPort: p3,
+                probeMode: rng.pick(from: ProxyProbeMode.allCases),
                 preLaunchGateEnabled: rng.nextBool(),
                 blockUDP: rng.nextBool(),
                 guardOriginalApp: rng.nextBool()
@@ -37,14 +38,34 @@ struct CorePropertyTests {
             let decoded = try decoder.decode(ProxyConfig.self, from: data)
             #expect(decoded == cfg)
 
-            // Backward compatibility: legacy JSON with only `"port"` decodes cleanly
+            // Backward compatibility: legacy JSON with only `"port"` and no `"probeMode"` decodes cleanly
             if i < 200 {
                 let legacy = Data("{\"host\":\"127.0.0.1\",\"port\":\(p1)}".utf8)
                 let legacyDecoded = try decoder.decode(ProxyConfig.self, from: legacy)
                 #expect(legacyDecoded.mixedPort == p1)
                 #expect(legacyDecoded.effectiveSocksPort == p1)
+                #expect(legacyDecoded.probeMode == .manual)
             }
         }
+
+        // Explicit ProxyProbeMode Codable round-trip & missing-key default (.manual)
+        for mode in ProxyProbeMode.allCases {
+            let modeData = try encoder.encode(mode)
+            let decodedMode = try decoder.decode(ProxyProbeMode.self, from: modeData)
+            #expect(decodedMode == mode)
+
+            var cfg = ProxyConfig(sourceMode: .external, probeMode: mode)
+            cfg.mixedPort = 7897
+            let cfgData = try encoder.encode(cfg)
+            let decodedCfg = try decoder.decode(ProxyConfig.self, from: cfgData)
+            #expect(decodedCfg.probeMode == mode)
+            #expect(decodedCfg == cfg)
+        }
+        let missingProbeModeJSON = Data(#"{"sourceMode":"external","host":"127.0.0.1","mixedPort":7897}"#.utf8)
+        let missingProbeModeDecoded = try decoder.decode(ProxyConfig.self, from: missingProbeModeJSON)
+        #expect(missingProbeModeDecoded.sourceMode == .external)
+        #expect(missingProbeModeDecoded.mixedPort == 7897)
+        #expect(missingProbeModeDecoded.probeMode == .manual)
 
         // Invalid ports must always throw
         for badPort in [0, -1, 65536, 99999] {

@@ -75,7 +75,7 @@ public struct AppShellView<ModuleContent: View>: View {
             )
 
             Rectangle()
-                .fill(HimalayaColor.borderSubtle(isDark))
+                .fill(HimalayaColor.shellDivider(isDark))
                 .frame(width: isCollapsed ? 0 : 1)
                 .opacity(isCollapsed ? 0 : 1)
 
@@ -95,6 +95,7 @@ public struct AppShellView<ModuleContent: View>: View {
             .background(HimalayaColor.canvas(isDark))
         }
         .frame(minWidth: 640, minHeight: 560)
+        .background(HimalayaColor.canvas(isDark))
         .ignoresSafeArea(.container, edges: .top)
         .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: isCollapsed)
         .onGeometryChange(for: SidebarWidthZone.self) { proxy in

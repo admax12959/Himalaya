@@ -24,13 +24,35 @@ public final class LogsViewModel {
     public private(set) var snapshot: AppLogSnapshot
     public private(set) var actionFeedback: LogsActionFeedback = .idle
     public private(set) var entryCopyFeedback: LogEntryCopyFeedback = .idle
+    /// Cached filtered entries ordered newest-first (zero allocation during scrolling).
+    public private(set) var cachedFilteredEntries: [AppLogEntry] = []
+    /// Monotonic revision incremented whenever `cachedFilteredEntries` changes for O(1) table diffing.
+    public private(set) var filterRevision: UInt64 = 0
 
     /// Display-side minimum level filter (`nil` displays all captured levels).
-    public var filterLevel: AppLogLevel? = nil
+    public var filterLevel: AppLogLevel? = nil {
+        didSet {
+            if oldValue != filterLevel {
+                recomputeFilteredEntries()
+            }
+        }
+    }
     /// Display-side module category filter (`nil` displays all categories).
-    public var selectedCategory: AppLogCategory? = nil
+    public var selectedCategory: AppLogCategory? = nil {
+        didSet {
+            if oldValue != selectedCategory {
+                recomputeFilteredEntries()
+            }
+        }
+    }
     /// Case-insensitive substring search across message, source, category, and level.
-    public var searchQuery: String = ""
+    public var searchQuery: String = "" {
+        didSet {
+            if oldValue != searchQuery {
+                recomputeFilteredEntries()
+            }
+        }
+    }
 
     @ObservationIgnored private let preferencesController: AppPreferencesController
     @ObservationIgnored private let logCenter: AppLogCenter
@@ -65,6 +87,7 @@ public final class LogsViewModel {
             )
         }
         self.rebuildTimestampCache(for: self.snapshot.entries)
+        self.recomputeFilteredEntries()
 
         if enableIO {
             startObserving()
@@ -137,37 +160,9 @@ public final class LogsViewModel {
         return nil
     }
 
-    /// Filtered entries ordered newest-first for live operational debugging.
+    /// Filtered entries ordered newest-first for live operational debugging (backed by cache).
     public var filteredEntries: [AppLogEntry] {
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
-        let minDisplayLevel = filterLevel
-        let categoryFilter = selectedCategory
-
-        var result: [AppLogEntry] = []
-        result.reserveCapacity(snapshot.entries.count)
-
-        for entry in snapshot.entries.reversed() {
-            if let minDisplayLevel, entry.level < minDisplayLevel {
-                continue
-            }
-            if let categoryFilter, entry.category != categoryFilter {
-                continue
-            }
-            if !trimmedQuery.isEmpty {
-                let matches = entry.message.localizedCaseInsensitiveContains(trimmedQuery)
-                    || entry.source.localizedCaseInsensitiveContains(trimmedQuery)
-                    || entry.category.rawValue.localizedCaseInsensitiveContains(trimmedQuery)
-                    || entry.category.displayName.localizedCaseInsensitiveContains(trimmedQuery)
-                    || entry.level.shortCode.localizedCaseInsensitiveContains(trimmedQuery)
-                    || entry.level.displayName.localizedCaseInsensitiveContains(trimmedQuery)
-                if !matches {
-                    continue
-                }
-            }
-            result.append(entry)
-        }
-
-        return result
+        cachedFilteredEntries
     }
 
     // MARK: - Actions & Visibility-Gated Throttled Refresh
@@ -205,6 +200,7 @@ public final class LogsViewModel {
         }
         rebuildTimestampCache(for: latest.entries)
         snapshot = latest
+        recomputeFilteredEntries()
     }
 
     public func clearLogs() {
@@ -223,8 +219,64 @@ public final class LogsViewModel {
                 logFileURL: snapshot.logFileURL
             )
             formattedTimestampCache.removeAll(keepingCapacity: true)
+            recomputeFilteredEntries()
         }
         flashActionFeedback(.cleared)
+    }
+
+    private func recomputeFilteredEntries() {
+        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let minDisplayLevel = filterLevel
+        let categoryFilter = selectedCategory
+
+        let nextEntries: [AppLogEntry]
+        if minDisplayLevel == nil && categoryFilter == nil && trimmedQuery.isEmpty {
+            nextEntries = Array(snapshot.entries.reversed())
+        } else {
+            var result: [AppLogEntry] = []
+            result.reserveCapacity(snapshot.entries.count)
+
+            for entry in snapshot.entries.reversed() {
+                if let minDisplayLevel, entry.level < minDisplayLevel {
+                    continue
+                }
+                if let categoryFilter, entry.category != categoryFilter {
+                    continue
+                }
+                if !trimmedQuery.isEmpty {
+                    let matches = entry.message.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.source.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.category.rawValue.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.category.displayName.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.level.shortCode.localizedCaseInsensitiveContains(trimmedQuery)
+                        || entry.level.displayName.localizedCaseInsensitiveContains(trimmedQuery)
+                    if !matches {
+                        continue
+                    }
+                }
+                result.append(entry)
+            }
+            nextEntries = result
+        }
+
+        if Self.areEntryListsEquivalent(cachedFilteredEntries, nextEntries) {
+            return
+        }
+        cachedFilteredEntries = nextEntries
+        filterRevision &+= 1
+    }
+
+    private static func areEntryListsEquivalent(
+        _ lhs: [AppLogEntry],
+        _ rhs: [AppLogEntry]
+    ) -> Bool {
+        guard lhs.count == rhs.count else { return false }
+        for index in lhs.indices {
+            if lhs[index].id != rhs[index].id || lhs[index] != rhs[index] {
+                return false
+            }
+        }
+        return true
     }
 
     public func copyVisibleLogs() {

@@ -77,6 +77,8 @@ public struct L10n: Sendable, Equatable {
     public var statusOffline: String { t(en: "Offline", zhHans: "未连通", zhHant: "未連線", ja: "オフライン", de: "Offline") }
     public var statusStopped: String { t(en: "Stopped", zhHans: "已停止", zhHant: "已停止", ja: "停止中", de: "Gestoppt") }
     public var statusHTTPOnly: String { t(en: "HTTP Only", zhHans: "仅 HTTP", zhHant: "僅 HTTP", ja: "HTTP のみ", de: "Nur HTTP") }
+    public var statusProbing: String { t(en: "Testing…", zhHans: "检测中…", zhHant: "檢測中…", ja: "確認中…", de: "Prüfe…") }
+    public var statusPendingProbe: String { t(en: "Untested", zhHans: "待检测", zhHant: "待檢測", ja: "未確認", de: "Ungeprüft") }
 
     // MARK: - Managed sing-box
     public var installSingBox: String { t(en: "Install sing-box", zhHans: "安装 sing-box", zhHant: "安裝 sing-box", ja: "sing-box をインストール", de: "sing-box installieren") }
@@ -115,6 +117,47 @@ public struct L10n: Sendable, Equatable {
     public var httpOnlyWarning: String { t(en: "Port is HTTP-only; configure a SOCKS5 or mixed port", zhHans: "当前端口为纯 HTTP，请使用 SOCKS5 或混合端口", zhHant: "目前連接埠為純 HTTP，請使用 SOCKS5 或混合連接埠", ja: "HTTP 専用ポートです。SOCKS5 または混合ポートを設定してください", de: "Nur-HTTP-Port erkannt; SOCKS5- oder gemischter Port erforderlich") }
     public var probeAuthRequired: String { t(en: "SOCKS5 proxy requires authentication, which is not supported", zhHans: "SOCKS5 代理要求鉴权，当前模式暂不支持", zhHant: "SOCKS5 代理要求驗證，目前模式暫不支援", ja: "SOCKS5 プロキシが認証を要求しています（未対応）", de: "SOCKS5-Proxy erfordert Authentifizierung (nicht unterstützt)") }
     public var chooseDetectedProxy: String { t(en: "Choose Proxy", zhHans: "选择代理", zhHant: "選擇代理", ja: "プロキシを選択", de: "Proxy wählen") }
+    public var probeModeLabel: String { t(en: "Check Mode", zhHans: "检测模式", zhHant: "檢測模式", ja: "確認モード", de: "Prüfmodus") }
+    public var probeModeManual: String { t(en: "Manual", zhHans: "手动", zhHant: "手動", ja: "手動", de: "Manuell") }
+    public var probeModeAuto: String { t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto") }
+    public var testConnection: String { t(en: "Test Connection", zhHans: "测试连接", zhHant: "測試連線", ja: "接続テスト", de: "Verbindung testen") }
+    public var retestConnection: String { t(en: "Retest", zhHans: "重新测试", zhHant: "重新測試", ja: "再テスト", de: "Erneut testen") }
+    public var probePendingHint: String { t(en: "Not tested · Click Test or press ↵", zhHans: "待检测 · 点击测试或按 ↵", zhHant: "待檢測 · 點擊測試或按 ↵", ja: "未確認 · テストまたは ↵ で確認", de: "Ungeprüft · Testen oder ↵ drücken") }
+    public var probeFailedUnreachable: String { t(en: "Connection refused / unreachable", zhHans: "连接被拒绝 / 不可达", zhHant: "連線被拒絕 / 無法連線", ja: "接続拒否 / 到達不可", de: "Verbindung abgelehnt / nicht erreichbar") }
+    public var probeFailedAuth: String { t(en: "Authentication required", zhHans: "需要鉴权", zhHant: "需要驗證", ja: "認証が必要", de: "Authentifizierung erforderlich") }
+    public var probeFailedHttpOnly: String { t(en: "HTTP only, SOCKS5 required", zhHans: "仅支持 HTTP，需 SOCKS5", zhHant: "僅支援 HTTP，需 SOCKS5", ja: "HTTP 専用（SOCKS5 必須）", de: "Nur HTTP, SOCKS5 erforderlich") }
+    public var probeFailedSplitHttp: String { t(en: "SOCKS5 OK, HTTP/HTTPS unreachable", zhHans: "SOCKS5 已通，HTTP/HTTPS 不可达", zhHant: "SOCKS5 已通，HTTP/HTTPS 無法連線", ja: "SOCKS5 可、HTTP/HTTPS 不可", de: "SOCKS5 OK, HTTP/HTTPS nicht erreichbar") }
+    public var probeInvalidHost: String { t(en: "Enter a valid proxy host address before testing.", zhHans: "请输入有效的代理主机地址后再测试。", zhHant: "請輸入有效的代理主機位址後再測試。", ja: "有効なプロキシホストを入力してからテストしてください。", de: "Bitte geben Sie vor dem Test eine gültige Proxy-Adresse ein.") }
+    public var probeInvalidPort: String { t(en: "Enter a valid port number (1–65535) before testing.", zhHans: "请输入有效的端口号（1–65535）后再测试。", zhHant: "請輸入有效的連接埠號（1–65535）後再測試。", ja: "有効なポート番号（1–65535）を入力してからテストしてください。", de: "Bitte geben Sie vor dem Test einen gültigen Port (1–65535) ein.") }
+
+    public func probingEndpoint(_ endpoint: String) -> String {
+        t(
+            en: "Testing \(endpoint)…",
+            zhHans: "正在检测 \(endpoint)…",
+            zhHant: "正在檢測 \(endpoint)…",
+            ja: "\(endpoint) を確認中…",
+            de: "Prüfe \(endpoint)…"
+        )
+    }
+
+    public func probeConnected(latencyMs: Int?) -> String {
+        if let latencyMs {
+            return t(
+                en: "Connected · \(latencyMs) ms",
+                zhHans: "已连通 · \(latencyMs) ms",
+                zhHant: "已連線 · \(latencyMs) ms",
+                ja: "接続済み · \(latencyMs) ms",
+                de: "Verbunden · \(latencyMs) ms"
+            )
+        }
+        return t(
+            en: "Connected",
+            zhHans: "已连通",
+            zhHant: "已連線",
+            ja: "接続済み",
+            de: "Verbunden"
+        )
+    }
 
     public func probeUnreachable(host: String, port: Int) -> String {
         t(

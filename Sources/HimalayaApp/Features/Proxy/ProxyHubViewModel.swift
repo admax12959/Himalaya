@@ -5,25 +5,50 @@ import HimalayaInfra
 import os
 import SwiftUI
 
-public enum ProbeTrigger: Equatable, Sendable {
-    case auto
+public enum ProbeOrigin: String, Equatable, Sendable {
     case manual
+    case auto
 }
 
 public enum ProbeMachineState: Equatable, Sendable {
     case unprobed
-    case probing(trigger: ProbeTrigger, generation: UInt64, lastKnown: ProxyHealthReport?)
-    case evaluated(report: ProxyHealthReport, generation: UInt64)
+    case stale(previous: ProxyHealthReport?)
+    case probing(origin: ProbeOrigin, endpoint: String, previous: ProxyHealthReport? = nil)
+    case completed(ProxyHealthReport, checkedAt: Date)
 
+    /// Returns the verified health report ONLY when the current endpoint has completed probing.
+    /// Never leaks stale latency/reachability from a previously edited host or port.
     public var report: ProxyHealthReport? {
+        if case .completed(let report, _) = self {
+            return report
+        }
+        return nil
+    }
+
+    /// Returns the most recent report associated with this state (completed, prior stale snapshot, or in-flight probing).
+    public var previousReport: ProxyHealthReport? {
         switch self {
         case .unprobed:
             return nil
-        case .probing(_, _, let lastKnown):
-            return lastKnown
-        case .evaluated(let report, _):
+        case .stale(let previous), .probing(_, _, let previous):
+            return previous
+        case .completed(let report, _):
             return report
         }
+    }
+
+    public var checkedAt: Date? {
+        if case .completed(_, let checkedAt) = self {
+            return checkedAt
+        }
+        return nil
+    }
+
+    public var isProbing: Bool {
+        if case .probing = self {
+            return true
+        }
+        return false
     }
 
     public var isManualProbing: Bool {
@@ -35,6 +60,20 @@ public enum ProbeMachineState: Equatable, Sendable {
 
     public var isAutoProbing: Bool {
         if case .probing(.auto, _, _) = self {
+            return true
+        }
+        return false
+    }
+
+    public var probingEndpoint: String? {
+        if case .probing(_, let endpoint, _) = self {
+            return endpoint
+        }
+        return nil
+    }
+
+    public var isStale: Bool {
+        if case .stale = self {
             return true
         }
         return false
@@ -182,7 +221,7 @@ public final class ProxyHubViewModel {
     private var scheduledProbeTask: Task<Void, Never>?
     private var activeProbeTask: Task<Void, Never>?
     var externalDiscoveryTask: Task<Void, Never>?
-    private var probeGeneration: UInt64 = 0
+    var probeGeneration: UInt64 = 0
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -264,7 +303,7 @@ public final class ProxyHubViewModel {
 
         if let overrideHealth {
             self.probeGeneration = 1
-            self.probeState = .evaluated(report: overrideHealth, generation: 1)
+            self.probeState = .completed(overrideHealth, checkedAt: overrideHealth.checkedAt)
         } else {
             self.probeState = .unprobed
         }
@@ -274,9 +313,11 @@ public final class ProxyHubViewModel {
 
     public func bootstrap() async {
         guard enableIO else { return }
-        logApp(.debug, category: .proxy, "Bootstrapping proxy hub (mode=\(config.sourceMode.rawValue), endpoint=\(config.normalizedHost):\(config.effectiveSocksPort))")
+        logApp(.debug, category: .proxy, "Bootstrapping proxy hub (mode=\(config.sourceMode.rawValue), endpoint=\(config.normalizedHost):\(config.effectiveSocksPort), probeMode=\(config.probeMode.rawValue))")
         await refreshSingBoxStatus()
-        await runAutoProbe()
+        if config.sourceMode == .managedSingBox || config.probeMode == .auto {
+            await runAutoProbe()
+        }
     }
 
     func logApp(_ level: AppLogLevel, category: AppLogCategory = .proxy, _ message: String) {
@@ -318,7 +359,15 @@ public final class ProxyHubViewModel {
         }
     }
 
-    // MARK: - Explicit Port Validation
+    public var probeMode: ProxyProbeMode {
+        get { config.probeMode }
+        set {
+            guard config.probeMode != newValue else { return }
+            setProbeMode(newValue)
+        }
+    }
+
+    // MARK: - Explicit Port & Endpoint Validation
 
     public static func isValidPortText(_ raw: String) -> Bool {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -329,6 +378,32 @@ public final class ProxyHubViewModel {
             return false
         }
         return true
+    }
+
+    public static func isValidHostText(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let unwrapped: String
+        if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count > 2 {
+            unwrapped = String(trimmed.dropFirst().dropLast())
+        } else {
+            unwrapped = trimmed
+        }
+        guard !unwrapped.isEmpty else { return false }
+        return !unwrapped.contains(where: { $0.isWhitespace || $0 == "/" || $0 == "@" || $0 == "\n" || $0 == "\r" })
+    }
+
+    public static func endpointDisplayString(for config: ProxyConfig) -> String {
+        let host = config.formattedHostForURL.isEmpty ? config.host : config.formattedHostForURL
+        return "\(host):\(config.effectiveSocksPort)"
+    }
+
+    public static func formatProbeTimestamp(_ date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.hour, .minute, .second], from: date)
+        return String(format: "%02d:%02d:%02d", comps.hour ?? 0, comps.minute ?? 0, comps.second ?? 0)
+    }
+
+    public var isHostValid: Bool {
+        Self.isValidHostText(hostText)
     }
 
     public var isMixedPortValid: Bool {
@@ -347,6 +422,16 @@ public final class ProxyHubViewModel {
         Self.isValidPortText(httpsPortText)
     }
 
+    public var isExternalEndpointValid: Bool {
+        guard isHostValid else { return false }
+        switch config.portMode {
+        case .mixed:
+            return isMixedPortValid
+        case .split:
+            return isSocksPortValid && isHttpPortValid && isHttpsPortValid
+        }
+    }
+
     // MARK: - Derived State Projections
 
     public var lastHealthReport: ProxyHealthReport? {
@@ -357,12 +442,24 @@ public final class ProxyHubViewModel {
         probeState.report?.isHealthy == true
     }
 
+    public var isProbing: Bool {
+        probeState.isProbing
+    }
+
     public var isManualProbing: Bool {
         probeState.isManualProbing
     }
 
     public var isAutoProbing: Bool {
         probeState.isAutoProbing
+    }
+
+    public var probingEndpoint: String? {
+        probeState.probingEndpoint
+    }
+
+    public var lastProbeCheckedAt: Date? {
+        probeState.checkedAt
     }
 
     public var isStatusProbeConfirmed: Bool {
@@ -455,12 +552,16 @@ public final class ProxyHubViewModel {
         if config.sourceMode == .managedSingBox && !singBoxStatus.isRunning {
             return .neutral
         }
-        if let report = probeState.report {
+        switch probeState {
+        case .completed(let report, _):
             if report.isHealthy { return .green }
             if report.httpOnlyDetected { return .amber }
             return .red
+        case .probing, .stale:
+            return .amber
+        case .unprobed:
+            return .neutral
         }
-        return .neutral
     }
 
     public func statusPillText(l10n: L10n) -> String {
@@ -468,19 +569,50 @@ public final class ProxyHubViewModel {
         if config.sourceMode == .managedSingBox && !singBoxStatus.isRunning {
             return "\(port) · \(l10n.statusStopped)"
         }
-        if let report = probeState.report {
-            if report.isHealthy, let ms = report.latencyMs {
-                return "\(port) · \(ms) ms"
+        switch probeState {
+        case .completed(let report, _):
+            if report.isHealthy {
+                if let ms = report.latencyMs {
+                    return "\(port) · \(ms) ms"
+                }
+                return "\(port) · \(l10n.probeConnected(latencyMs: nil))"
             }
             if report.httpOnlyDetected {
                 return "\(port) · \(l10n.statusHTTPOnly)"
             }
             return "\(port) · \(l10n.statusOffline)"
+        case .probing:
+            return "\(port) · \(l10n.statusProbing)"
+        case .stale, .unprobed:
+            return "\(port) · \(l10n.statusPendingProbe)"
         }
-        return "\(port) · \(l10n.statusOffline)"
     }
 
     // MARK: - Actions & Transitions
+
+    public func setProbeMode(_ mode: ProxyProbeMode) {
+        guard config.probeMode != mode else { return }
+        let previous = config.probeMode
+        config.probeMode = mode
+        logApp(.info, category: .proxy, "Switched external probe mode from \(previous.rawValue) to \(mode.rawValue)")
+
+        if mode == .manual {
+            scheduledProbeTask?.cancel()
+            scheduledProbeTask = nil
+            if probeState.isAutoProbing {
+                cancelProbe()
+            }
+        } else if previous == .manual && mode == .auto {
+            switch probeState {
+            case .unprobed, .stale:
+                if config.sourceMode == .external && isExternalEndpointValid {
+                    scheduleAutoProbe(delayMs: 0)
+                }
+            case .probing, .completed:
+                break
+            }
+        }
+    }
 
     public func switchSourceMode(to mode: ProxySourceMode) {
         guard config.sourceMode != mode else { return }
@@ -495,43 +627,117 @@ public final class ProxyHubViewModel {
         if mode == .managedSingBox {
             config.syncManagedSingBox(port: singBoxProfile.listenPort)
             syncTextFieldsFromConfig()
+            logApp(.info, category: .proxy, "Switched proxy source mode to \(mode.rawValue) (\(config.normalizedHost):\(config.effectiveSocksPort))")
+            markProbeStale()
+            scheduleAutoProbe(delayMs: 180)
         } else {
             config.sourceMode = .external
+            logApp(.info, category: .proxy, "Switched proxy source mode to \(mode.rawValue) (\(config.normalizedHost):\(config.effectiveSocksPort))")
+            handleExternalConfigEdited()
         }
-        logApp(.info, category: .proxy, "Switched proxy source mode to \(mode.rawValue) (\(config.normalizedHost):\(config.effectiveSocksPort))")
-        scheduleAutoProbe()
+    }
+
+    public func cancelProbe() {
+        guard probeState.isProbing else { return }
+        scheduledProbeTask?.cancel()
+        scheduledProbeTask = nil
+        activeProbeTask?.cancel()
+        activeProbeTask = nil
+        probeGeneration &+= 1
+        if let previous = probeState.previousReport {
+            probeState = .stale(previous: previous)
+        } else {
+            probeState = .unprobed
+        }
+        logApp(.info, category: .proxy, "Cancelled in-flight proxy probe (\(Self.endpointDisplayString(for: config)))")
+    }
+
+    func markProbeStale() {
+        scheduledProbeTask?.cancel()
+        scheduledProbeTask = nil
+        activeProbeTask?.cancel()
+        activeProbeTask = nil
+        probeGeneration &+= 1
+        let previous = probeState.report ?? probeState.previousReport
+        probeState = .stale(previous: previous)
+    }
+
+    func handleExternalConfigEdited() {
+        markProbeStale()
+        guard config.sourceMode == .external else {
+            scheduleAutoProbe(delayMs: 220)
+            return
+        }
+        if config.probeMode == .auto && isExternalEndpointValid {
+            scheduleAutoProbe(delayMs: 220)
+        }
+    }
+
+    private func externalEndpointValidationError(l10n: L10n) -> String? {
+        guard isHostValid else {
+            return l10n.probeInvalidHost
+        }
+        switch config.portMode {
+        case .mixed:
+            guard isMixedPortValid else { return l10n.probeInvalidPort }
+        case .split:
+            guard isSocksPortValid && isHttpPortValid && isHttpsPortValid else {
+                return l10n.probeInvalidPort
+            }
+        }
+        do {
+            try config.validate()
+        } catch {
+            switch error {
+            case .emptyHost, .invalidHostCharacters:
+                return l10n.probeInvalidHost
+            case .invalidSocksPort, .invalidHttpPort, .invalidHttpsPort:
+                return l10n.probeInvalidPort
+            }
+        }
+        return nil
     }
 
     public func testProxy(l10n: L10n? = nil) {
+        let activeL10n = l10n ?? l10nProvider?() ?? L10n(.system)
+        if config.sourceMode == .external, let validationError = externalEndpointValidationError(l10n: activeL10n) {
+            invalidateProbeForInvalidPort()
+            setFeedbackBannerIfIdle(.externalError(validationError))
+            logApp(.warning, category: .proxy, "Rejected manual proxy probe due to invalid endpoint: \(validationError)")
+            return
+        }
         guard enableIO else {
             flashConfirmation(.statusProbe)
             return
         }
-        let activeL10n = l10n ?? l10nProvider?() ?? L10n(.system)
+        clearFeedbackBannerIfIdle()
         scheduledProbeTask?.cancel()
+        scheduledProbeTask = nil
         activeProbeTask?.cancel()
 
         probeGeneration &+= 1
         let generation = probeGeneration
         let snapshot = config
-        probeState = .probing(trigger: .manual, generation: generation, lastKnown: probeState.report)
-        logApp(.info, category: .proxy, "Manual proxy probe started (\(snapshot.normalizedHost):\(snapshot.effectiveSocksPort))")
+        let endpoint = Self.endpointDisplayString(for: snapshot)
+        let previous = probeState.report ?? probeState.previousReport
+        probeState = .probing(origin: .manual, endpoint: endpoint, previous: previous)
+        logApp(.info, category: .proxy, "Manual proxy probe started (\(endpoint))")
 
         activeProbeTask = Task { [weak self] in
             let report = await ProxyHealthProbe.probe(config: snapshot)
             guard !Task.isCancelled, let self, self.probeGeneration == generation else { return }
-            self.probeState = .evaluated(report: report, generation: generation)
+            self.probeState = .completed(report, checkedAt: report.checkedAt)
             let makeErrorBanner: (String) -> ProxyFeedbackBanner = { message in
                 snapshot.sourceMode == .managedSingBox ? .singBoxError(message) : .externalError(message)
             }
             if report.isHealthy {
-                self.logApp(.info, category: .proxy, "Manual proxy probe healthy: \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (latency=\(report.latencyMs ?? 0)ms, socks5=\(report.socksReachable), http=\(report.httpReachable))")
+                self.logApp(.info, category: .proxy, "Manual proxy probe healthy: \(endpoint) (latency=\(report.latencyMs ?? 0)ms, socks5=\(report.socksReachable), http=\(report.httpReachable))")
                 self.flashConfirmation(.statusProbe)
             } else if report.httpOnlyDetected {
-                self.logApp(.warning, category: .proxy, "Manual proxy probe detected HTTP-only port on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort)")
+                self.logApp(.warning, category: .proxy, "Manual proxy probe detected HTTP-only port on \(endpoint)")
                 self.setFeedbackBannerIfIdle(makeErrorBanner(activeL10n.httpOnlyWarning))
             } else if report.authRequired {
-                self.logApp(.warning, category: .proxy, "Manual proxy probe detected SOCKS5 auth required on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort)")
+                self.logApp(.warning, category: .proxy, "Manual proxy probe detected SOCKS5 auth required on \(endpoint)")
                 self.setFeedbackBannerIfIdle(makeErrorBanner(activeL10n.probeAuthRequired))
             } else if report.socksReachable && (!report.httpReachable || !report.httpsReachable) {
                 let msg = activeL10n.probeSplitHttpUnreachable(
@@ -546,49 +752,79 @@ public final class ProxyHubViewModel {
                     host: snapshot.normalizedHost,
                     port: snapshot.effectiveSocksPort
                 )
-                self.logApp(.warning, category: .proxy, "Manual proxy probe offline on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (socks5=\(report.socksReachable), http=\(report.httpReachable))")
+                self.logApp(.warning, category: .proxy, "Manual proxy probe offline on \(endpoint) (socks5=\(report.socksReachable), http=\(report.httpReachable))")
                 self.setFeedbackBannerIfIdle(makeErrorBanner(msg))
             }
         }
     }
 
     public func runAutoProbe() async {
-        guard enableIO else { return }
+        _ = await executeAutoProbe()
+    }
+
+    @discardableResult
+    func executeAutoProbe() async -> UInt64? {
+        guard enableIO else { return nil }
         if probeState.isManualProbing {
-            return
+            return nil
         }
+        if config.sourceMode == .external && !isExternalEndpointValid {
+            return nil
+        }
+        scheduledProbeTask?.cancel()
+        scheduledProbeTask = nil
         activeProbeTask?.cancel()
 
         probeGeneration &+= 1
         let generation = probeGeneration
         let snapshot = config
-        probeState = .probing(trigger: .auto, generation: generation, lastKnown: probeState.report)
+        let endpoint = Self.endpointDisplayString(for: snapshot)
+        let previous = probeState.report ?? probeState.previousReport
+        probeState = .probing(origin: .auto, endpoint: endpoint, previous: previous)
+        logApp(.debug, category: .proxy, "Auto proxy probe started (\(endpoint))")
 
         let task = Task { [weak self] in
             let report = await ProxyHealthProbe.probe(config: snapshot)
             guard !Task.isCancelled, let self, self.probeGeneration == generation else { return }
-            self.probeState = .evaluated(report: report, generation: generation)
-            self.logApp(.debug, category: .proxy, "Auto proxy probe finished: \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (healthy=\(report.isHealthy), latency=\(report.latencyMs ?? -1)ms, httpOnly=\(report.httpOnlyDetected))")
+            self.probeState = .completed(report, checkedAt: report.checkedAt)
+            if report.isHealthy {
+                // Flash 1.2s confirmation without clobbering active quick-fill or sing-box confirmations
+                switch self.workflowState {
+                case .idle(banner: .none),
+                     .idle(banner: .confirmed(.statusProbe)),
+                     .idle(banner: .externalError),
+                     .idle(banner: .singBoxError):
+                    self.flashConfirmation(.statusProbe)
+                default:
+                    break
+                }
+            }
+            self.logApp(.debug, category: .proxy, "Auto proxy probe finished: \(endpoint) (healthy=\(report.isHealthy), latency=\(report.latencyMs ?? -1)ms, httpOnly=\(report.httpOnlyDetected))")
         }
         activeProbeTask = task
         await task.value
+        return generation
     }
 
     func invalidateProbeForInvalidPort() {
         scheduledProbeTask?.cancel()
+        scheduledProbeTask = nil
         activeProbeTask?.cancel()
+        activeProbeTask = nil
         probeGeneration &+= 1
         probeState = .unprobed
     }
 
-    public func scheduleAutoProbe() {
+    public func scheduleAutoProbe(delayMs: Int = 220) {
         guard enableIO else { return }
         scheduledProbeTask?.cancel()
         scheduledProbeTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(180))
-            } catch {
-                return
+            if delayMs > 0 {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
             }
             guard !Task.isCancelled, let self else { return }
             await self.runAutoProbe()

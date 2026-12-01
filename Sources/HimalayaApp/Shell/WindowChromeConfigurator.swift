@@ -1,23 +1,37 @@
 import AppKit
+import HimalayaCore
+import HimalayaDesign
 import SwiftUI
 
-/// Configures native macOS full-size unified compact toolbar chrome once per `NSWindow`
+/// Configures native macOS full-size unified compact toolbar chrome once per `NSWindow`,
+/// synchronizes `NSWindow.appearance` and `NSWindow.backgroundColor` with the active theme,
 /// and tracks full-screen transitions so traffic-light clearance collapses cleanly in full screen.
 ///
 /// Key invariants:
 /// - Mounts an empty `NSToolbar` with `.unifiedCompact` so macOS centers traffic lights inside the 40pt top chrome band.
 /// - Disables `window.isMovableByWindowBackground` so cards, scroll views, inputs, and buttons are never hijacked by window drag.
+/// - Explicitly resets `window.appearance` and `window.backgroundColor` on appearance changes so switching `.dark -> .system/.light`
+///   never leaves stale dark window backing behind SwiftUI layers.
 public struct WindowChromeConfigurator: NSViewRepresentable {
     @Binding public var isFullScreen: Bool
+    public let appearance: AppAppearance
+    public let isDark: Bool
 
     public static let toolbarIdentifier = NSToolbar.Identifier("HimalayaUnifiedToolbar")
 
-    public init(isFullScreen: Binding<Bool>) {
+    public init(
+        isFullScreen: Binding<Bool>,
+        appearance: AppAppearance = .system,
+        isDark: Bool = false
+    ) {
         self._isFullScreen = isFullScreen
+        self.appearance = appearance
+        self.isDark = isDark
     }
 
     public func makeNSView(context: Context) -> NSView {
         let view = WindowChromeObserverView()
+        view.updateAppearance(appearance, isDark: isDark)
         view.onFullScreenChanged = { [weak coordinator = context.coordinator] fullScreen in
             coordinator?.updateFullScreen(fullScreen)
         }
@@ -26,6 +40,9 @@ public struct WindowChromeConfigurator: NSViewRepresentable {
 
     public func updateNSView(_ nsView: NSView, context: Context) {
         context.coordinator.isFullScreenBinding = $isFullScreen
+        if let observerView = nsView as? WindowChromeObserverView {
+            observerView.updateAppearance(appearance, isDark: isDark)
+        }
     }
 
     public func makeCoordinator() -> Coordinator {
@@ -53,6 +70,29 @@ public struct WindowChromeConfigurator: NSViewRepresentable {
         window.toolbarStyle = .unifiedCompact
     }
 
+    /// Authoritative `NSWindow` appearance & opaque background synchronization shared between production scenes and `--gui-smoke`.
+    @MainActor
+    public static func syncAppearance(
+        window: NSWindow,
+        appearance: AppAppearance,
+        isDark: Bool
+    ) {
+        switch appearance {
+        case .system:
+            window.appearance = nil
+            window.backgroundColor = NSColor(name: nil) { effectiveAppearance in
+                let isDarkEffective = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                return NSColor(HimalayaColor.canvas(isDarkEffective))
+            }
+        case .light:
+            window.appearance = NSAppearance(named: .aqua)
+            window.backgroundColor = NSColor(HimalayaColor.canvas(false))
+        case .dark:
+            window.appearance = NSAppearance(named: .darkAqua)
+            window.backgroundColor = NSColor(HimalayaColor.canvas(true))
+        }
+    }
+
     @MainActor
     public final class Coordinator {
         var isFullScreenBinding: Binding<Bool>
@@ -68,9 +108,22 @@ public struct WindowChromeConfigurator: NSViewRepresentable {
     }
 }
 
+private struct WindowAppearanceSyncState: Equatable {
+    let appearance: AppAppearance
+    let isDark: Bool
+}
+
 private final class WindowChromeObserverView: NSView {
     private weak var configuredWindow: NSWindow?
+    private var desiredState = WindowAppearanceSyncState(appearance: .system, isDark: false)
+    private var lastSyncedState: WindowAppearanceSyncState?
     var onFullScreenChanged: ((Bool) -> Void)?
+
+    func updateAppearance(_ appearance: AppAppearance, isDark: Bool) {
+        desiredState = WindowAppearanceSyncState(appearance: appearance, isDark: isDark)
+        guard let window = configuredWindow ?? self.window else { return }
+        syncAppearanceIfNeeded(for: window)
+    }
 
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         if newWindow !== configuredWindow {
@@ -83,14 +136,30 @@ private final class WindowChromeObserverView: NSView {
         super.viewDidMoveToWindow()
         guard let window else {
             configuredWindow = nil
+            lastSyncedState = nil
             return
         }
-        guard configuredWindow !== window else { return }
+        guard configuredWindow !== window else {
+            syncAppearanceIfNeeded(for: window)
+            return
+        }
 
         configuredWindow = window
+        lastSyncedState = nil
         WindowChromeConfigurator.configure(window: window)
+        syncAppearanceIfNeeded(for: window)
         registerFullScreenObservers(for: window)
         syncFullScreenState(for: window)
+    }
+
+    private func syncAppearanceIfNeeded(for window: NSWindow) {
+        guard lastSyncedState != desiredState else { return }
+        lastSyncedState = desiredState
+        WindowChromeConfigurator.syncAppearance(
+            window: window,
+            appearance: desiredState.appearance,
+            isDark: desiredState.isDark
+        )
     }
 
     private func registerFullScreenObservers(for window: NSWindow) {

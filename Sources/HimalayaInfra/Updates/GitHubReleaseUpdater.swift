@@ -65,7 +65,8 @@ public enum GitHubReleaseUpdaterError: LocalizedError, Sendable, Equatable {
 /// Fail-closed GitHub Release self-updater for Himalaya.
 ///
 /// Enforces HTTPS-only downloads, bounded streaming, SHA-256 verification, read-only DMG mount
-/// with guaranteed detach, strict `codesign --verify --deep --strict`, `ditto` staging, and
+/// with guaranteed detach, strict `codesign --verify --deep --strict` with same-origin
+/// Bundle/Team identity verification, `ditto` staging with Gatekeeper pre-warm, and
 /// rollback-safe atomic app replacement.
 public enum GitHubReleaseUpdater {
     public static let defaultRepository = "admax12959/Himalaya"
@@ -448,7 +449,7 @@ public enum GitHubReleaseUpdater {
         let stagedAppURL = stagedDir.appendingPathComponent("Himalaya.app", isDirectory: true)
 
         do {
-            // Stage 4: Locate Himalaya.app and verify strict code signature
+            // Stage 4: Locate Himalaya.app and verify strict code signature + signing identity
             onStage(.verifyingSignature, 0.0)
             let mountedAppURL = try locateAppBundle(in: mountPoint)
             AppLogCenter.shared.info(
@@ -456,7 +457,7 @@ public enum GitHubReleaseUpdater {
                 source: logSource,
                 "Verifying code signature of \(mountedAppURL.lastPathComponent)"
             )
-            try await verifyCodeSignature(of: mountedAppURL)
+            try await verifyCodeSignature(of: mountedAppURL, currentBundleURL: currentBundleURL)
             onStage(.verifyingSignature, 1.0)
 
             // Stage 5: Stage via ditto and strip quarantine attribute
@@ -626,6 +627,45 @@ public enum GitHubReleaseUpdater {
         return false
     }
 
+    /// Validates that a candidate update bundle matches the running app's signing origin.
+    ///
+    /// - Enforces a non-empty candidate `CFBundleIdentifier`, matching `currentBundleIdentifier` when known.
+    /// - When the currently running app has a non-ad-hoc `TeamIdentifier` (non-empty and not `"not set"`),
+    ///   strictly requires the candidate's `TeamIdentifier` to match, blocking arbitrary third-party
+    ///   valid-signature replacement and downgrade-to-ad-hoc attacks.
+    /// - Preserves compatibility for local/CI ad-hoc builds paired with fail-closed `.sha256` verification.
+    public static func validateUpdateSigningIdentity(
+        currentBundleIdentifier: String?,
+        candidateBundleIdentifier: String?,
+        currentTeamIdentifier: String?,
+        candidateTeamIdentifier: String?
+    ) throws {
+        guard let normalizedCandidateBundleID = normalizedIdentifier(candidateBundleIdentifier) else {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Candidate app bundle is missing CFBundleIdentifier"
+            )
+        }
+
+        if let normalizedCurrentBundleID = normalizedIdentifier(currentBundleIdentifier),
+           normalizedCandidateBundleID != normalizedCurrentBundleID
+        {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Bundle identifier mismatch: expected \(normalizedCurrentBundleID), got \(normalizedCandidateBundleID)"
+            )
+        }
+
+        if let expectedTeam = normalizedTeamIdentifier(currentTeamIdentifier) {
+            guard let actualTeam = normalizedTeamIdentifier(candidateTeamIdentifier),
+                  actualTeam == expectedTeam
+            else {
+                let actualDescription = normalizedTeamIdentifier(candidateTeamIdentifier) ?? "not set"
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                    "Team identifier mismatch: expected \(expectedTeam), got \(actualDescription)"
+                )
+            }
+        }
+    }
+
     /// Parses the first mounted volume path from `hdiutil attach -plist` stdout.
     public static func parseMountPoint(fromHdiutilPlist stdout: String) -> URL? {
         let xmlSlice: String
@@ -725,6 +765,7 @@ public enum GitHubReleaseUpdater {
         fi
 
         /usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+        /usr/bin/touch "$APP" 2>/dev/null || true
         /usr/bin/open -n "$APP" >/dev/null 2>&1 || true
 
         rm -rf "$BACKUP" "$WORKDIR" 2>/dev/null || true
@@ -1012,7 +1053,67 @@ public enum GitHubReleaseUpdater {
         return (st.st_mode & S_IFMT) == S_IFDIR
     }
 
-    private static func verifyCodeSignature(of appURL: URL) async throws {
+    private static func extractSigningMetadata(
+        of bundleURL: URL
+    ) async -> (bundleIdentifier: String?, teamIdentifier: String?) {
+        let standardizedURL = bundleURL.standardizedFileURL
+        let bundleIdentifier = normalizedIdentifier(Bundle(url: standardizedURL)?.bundleIdentifier)
+
+        guard FileManager.default.fileExists(atPath: standardizedURL.path) else {
+            return (bundleIdentifier, nil)
+        }
+
+        let result = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["-dvv", standardizedURL.path],
+            timeout: .seconds(15)
+        )
+        guard result.exitCode == 0 else {
+            logger.debug(
+                "codesign -dvv exited \(result.exitCode) for \(standardizedURL.lastPathComponent, privacy: .public)"
+            )
+            return (bundleIdentifier, nil)
+        }
+
+        let combinedOutput = result.stderr + "\n" + result.stdout
+        let teamIdentifier = parseTeamIdentifier(fromCodesignOutput: combinedOutput)
+        return (bundleIdentifier, teamIdentifier)
+    }
+
+    private static func parseTeamIdentifier(fromCodesignOutput output: String) -> String? {
+        for line in output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("TeamIdentifier=") {
+                let rawValue = String(trimmed.dropFirst("TeamIdentifier=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return rawValue.isEmpty ? nil : rawValue
+            }
+        }
+        return nil
+    }
+
+    private static func normalizedIdentifier(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !trimmed.isEmpty
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func normalizedTeamIdentifier(_ raw: String?) -> String? {
+        guard let trimmed = normalizedIdentifier(raw),
+              trimmed.lowercased() != "not set"
+        else {
+            return nil
+        }
+        return trimmed
+    }
+
+    private static func verifyCodeSignature(
+        of appURL: URL,
+        currentBundleURL: URL
+    ) async throws {
         let result = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: "/usr/bin/codesign"),
             arguments: ["--verify", "--deep", "--strict", appURL.path],
@@ -1022,6 +1123,24 @@ public enum GitHubReleaseUpdater {
             let detail = result.timedOut ? "codesign verify timed out" : (result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
             AppLogCenter.shared.error(category: .app, source: logSource, "Code signature verification failed: \(detail)")
             throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
+        }
+
+        let currentMetadata = await extractSigningMetadata(of: currentBundleURL)
+        let candidateMetadata = await extractSigningMetadata(of: appURL)
+        do {
+            try validateUpdateSigningIdentity(
+                currentBundleIdentifier: currentMetadata.bundleIdentifier,
+                candidateBundleIdentifier: candidateMetadata.bundleIdentifier,
+                currentTeamIdentifier: currentMetadata.teamIdentifier,
+                candidateTeamIdentifier: candidateMetadata.teamIdentifier
+            )
+        } catch let error as GitHubReleaseUpdaterError {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "Update signing identity verification failed: \(error.localizedDescription)"
+            )
+            throw error
         }
     }
 
@@ -1044,6 +1163,23 @@ public enum GitHubReleaseUpdater {
         )
         if xattrResult.exitCode != 0 {
             logger.debug("xattr quarantine clear exited \(xattrResult.exitCode): \(xattrResult.stderr, privacy: .public)")
+        }
+
+        let gktoolPath = "/usr/bin/gktool"
+        if FileManager.default.isExecutableFile(atPath: gktoolPath) {
+            let gktoolResult = await AsyncProcessRunner.run(
+                executable: URL(fileURLWithPath: gktoolPath),
+                arguments: ["scan", stagedAppURL.path],
+                timeout: .seconds(15)
+            )
+            if gktoolResult.exitCode == 0 {
+                logger.debug("gktool scan pre-warmed Gatekeeper for \(stagedAppURL.lastPathComponent, privacy: .public)")
+            } else {
+                let detail = gktoolResult.timedOut
+                    ? "timed out"
+                    : gktoolResult.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                logger.debug("gktool scan exited \(gktoolResult.exitCode): \(detail, privacy: .public)")
+            }
         }
     }
 

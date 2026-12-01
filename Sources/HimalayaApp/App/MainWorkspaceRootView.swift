@@ -87,7 +87,13 @@ struct MainWorkspaceRootView: View {
                 break
             }
         }
-        .background(WindowChromeConfigurator(isFullScreen: $isFullScreen))
+        .background(
+            WindowChromeConfigurator(
+                isFullScreen: $isFullScreen,
+                appearance: preferencesController.appearance,
+                isDark: effectiveScheme == .dark
+            )
+        )
         .preferredColorScheme(preferencesController.preferredColorScheme)
         .environment(\.himalayaTheme, theme)
     }

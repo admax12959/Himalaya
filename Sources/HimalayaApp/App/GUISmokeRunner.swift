@@ -44,6 +44,7 @@ private struct GUISmokeReport: Codable, Sendable {
     let autoExpandAt900OK: Bool
     let windowBackgroundDragDisabled: Bool
     let unifiedCompactToolbarConfigured: Bool
+    let appearanceSyncOK: Bool
     let scrollViewsChecked: Int
     let allOverlayScrollersOK: Bool
     let trafficLights: TrafficLightMetrics
@@ -192,12 +193,18 @@ private final class GUISmokeState {
 private struct GUISmokeRootView: View {
     @Bindable var state: GUISmokeState
     @Bindable var navigation: WorkspaceNavigationState
+    @Environment(\.colorScheme) private var systemScheme
     @State private var isFullScreen = false
 
     var body: some View {
         let proxyVM = state.activeProxyViewModel
         let l10n = state.preferencesController.l10n
-        let theme = HimalayaTheme(palette: state.preferencesController.palette, colorScheme: .light)
+        let effectiveScheme: ColorScheme = switch state.preferencesController.appearance {
+        case .system: systemScheme
+        case .light: .light
+        case .dark: .dark
+        }
+        let theme = HimalayaTheme(palette: state.preferencesController.palette, colorScheme: effectiveScheme)
         let moduleBadges: [WorkspaceModuleID: StatusDotTone] = proxyVM.sidebarBadgeTone.map {
             [.proxy: $0]
         } ?? [:]
@@ -225,8 +232,14 @@ private struct GUISmokeRootView: View {
                 )
             }
         }
-        .background(WindowChromeConfigurator(isFullScreen: $isFullScreen))
-        .preferredColorScheme(.light)
+        .background(
+            WindowChromeConfigurator(
+                isFullScreen: $isFullScreen,
+                appearance: state.preferencesController.appearance,
+                isDark: effectiveScheme == .dark
+            )
+        )
+        .preferredColorScheme(state.preferencesController.preferredColorScheme)
         .environment(\.himalayaTheme, theme)
     }
 }
@@ -244,7 +257,96 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
     private var scrollViewsChecked = 0
     private var allOverlayScrollersOK = true
     private var scrollerFailures: [String] = []
+    private var appearanceDarkOK = false
+    private var appearanceSystemOK = false
+    private var appearanceLightOK = false
+    private var appearanceSyncOK = false
+    private var appearanceSyncFailures: [String] = []
     private var completed = false
+
+    private func verifyDirectSyncAppearance(for win: NSWindow) -> Bool {
+        let originalAppearance = win.appearance
+        let originalBackgroundColor = win.backgroundColor
+        var ok = true
+
+        WindowChromeConfigurator.syncAppearance(window: win, appearance: .dark, isDark: true)
+        if win.appearance?.name != .darkAqua {
+            ok = false
+            appearanceSyncFailures.append(
+                "Direct syncAppearance(.dark) expected .darkAqua, got \(String(describing: win.appearance?.name))"
+            )
+        }
+        if let darkBG = win.backgroundColor.usingColorSpace(.sRGB), darkBG.redComponent >= 0.25 {
+            ok = false
+            appearanceSyncFailures.append(
+                "Direct syncAppearance(.dark) expected dark canvas backgroundColor, got red=\(darkBG.redComponent)"
+            )
+        }
+
+        WindowChromeConfigurator.syncAppearance(window: win, appearance: .system, isDark: false)
+        if win.appearance != nil {
+            ok = false
+            appearanceSyncFailures.append(
+                "Direct syncAppearance(.system) expected nil appearance, got \(String(describing: win.appearance?.name))"
+            )
+        }
+        let systemEffectiveAppearance = win.effectiveAppearance
+        let expectedSystemIsDark = systemEffectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        var resolvedSystemBG: NSColor?
+        systemEffectiveAppearance.performAsCurrentDrawingAppearance {
+            resolvedSystemBG = win.backgroundColor.usingColorSpace(.sRGB)
+        }
+        let expectedSystemCanvas = NSColor(HimalayaColor.canvas(expectedSystemIsDark)).usingColorSpace(.sRGB)
+        if let resolvedSystemBG, let expectedSystemCanvas {
+            let matchesExpected =
+                abs(resolvedSystemBG.redComponent - expectedSystemCanvas.redComponent) < 0.02 &&
+                abs(resolvedSystemBG.greenComponent - expectedSystemCanvas.greenComponent) < 0.02 &&
+                abs(resolvedSystemBG.blueComponent - expectedSystemCanvas.blueComponent) < 0.02
+            if !matchesExpected {
+                ok = false
+                appearanceSyncFailures.append(
+                    "Direct syncAppearance(.system) expected \(expectedSystemIsDark ? "dark" : "light") canvas matching window.effectiveAppearance, got red=\(resolvedSystemBG.redComponent)"
+                )
+            }
+        } else {
+            ok = false
+            appearanceSyncFailures.append("Direct syncAppearance(.system) failed to resolve dynamic backgroundColor in sRGB")
+        }
+        if let darkApp = NSAppearance(named: .darkAqua), let lightApp = NSAppearance(named: .aqua) {
+            var dynamicDarkBG: NSColor?
+            var dynamicLightBG: NSColor?
+            darkApp.performAsCurrentDrawingAppearance {
+                dynamicDarkBG = win.backgroundColor.usingColorSpace(.sRGB)
+            }
+            lightApp.performAsCurrentDrawingAppearance {
+                dynamicLightBG = win.backgroundColor.usingColorSpace(.sRGB)
+            }
+            if let dynamicDarkBG, dynamicDarkBG.redComponent >= 0.25 {
+                ok = false
+                appearanceSyncFailures.append(
+                    "Direct syncAppearance(.system) dynamic provider under .darkAqua expected dark canvas, got red=\(dynamicDarkBG.redComponent)"
+                )
+            }
+            if let dynamicLightBG, dynamicLightBG.redComponent <= 0.85 {
+                ok = false
+                appearanceSyncFailures.append(
+                    "Direct syncAppearance(.system) dynamic provider under .aqua expected light canvas, got red=\(dynamicLightBG.redComponent)"
+                )
+            }
+        }
+
+        WindowChromeConfigurator.syncAppearance(window: win, appearance: .light, isDark: false)
+        if win.appearance?.name != .aqua {
+            ok = false
+            appearanceSyncFailures.append(
+                "Direct syncAppearance(.light) expected .aqua, got \(String(describing: win.appearance?.name))"
+            )
+        }
+
+        win.appearance = originalAppearance
+        win.backgroundColor = originalBackgroundColor
+        return ok
+    }
 
     private func auditOverlayScrollers(context label: String) {
         guard let rootView = window?.contentView else {
@@ -390,8 +492,39 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             win.contentView?.layoutSubtreeIfNeeded()
         }
 
-        // Step 9: Validate traffic lights, scrollers, chrome invariants, emit JSON report, and exit cleanly
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.06) { [weak self] in
+        // Step 9: Live SwiftUI + WindowChromeConfigurator appearance transition .dark -> .system -> .light
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.04) { [weak self] in
+            guard let self else { return }
+            self.state.preferencesController.appearance = .dark
+            self.window?.displayIfNeeded()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.22) { [weak self] in
+            guard let self, let win = self.window else { return }
+            self.appearanceDarkOK = win.appearance?.name == .darkAqua
+            if !self.appearanceDarkOK {
+                self.appearanceSyncFailures.append(
+                    "Live .dark transition expected window.appearance?.name == .darkAqua, got \(String(describing: win.appearance?.name))"
+                )
+            }
+            self.state.preferencesController.appearance = .system
+            win.displayIfNeeded()
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.40) { [weak self] in
+            guard let self, let win = self.window else { return }
+            self.appearanceSystemOK = win.appearance == nil
+            if !self.appearanceSystemOK {
+                self.appearanceSyncFailures.append(
+                    "Live .dark -> .system transition expected window.appearance == nil, got \(String(describing: win.appearance?.name))"
+                )
+            }
+            self.state.preferencesController.appearance = .light
+            win.displayIfNeeded()
+        }
+
+        // Step 10: Validate .light restoration, traffic lights, scrollers, chrome invariants, emit JSON report, and exit cleanly
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.58) { [weak self] in
             self?.finishAndExit()
         }
     }
@@ -408,6 +541,15 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             fflush(stderr)
             exit(1)
         }
+
+        self.appearanceLightOK = win.appearance?.name == .aqua
+        if !self.appearanceLightOK {
+            appearanceSyncFailures.append(
+                "Live .system -> .light transition expected window.appearance?.name == .aqua, got \(String(describing: win.appearance?.name))"
+            )
+        }
+        let directSyncOK = verifyDirectSyncAppearance(for: win)
+        self.appearanceSyncOK = appearanceDarkOK && appearanceSystemOK && appearanceLightOK && directSyncOK
 
         let closeBtn = win.standardWindowButton(.closeButton)
         let miniBtn = win.standardWindowButton(.miniaturizeButton)
@@ -436,6 +578,13 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !autoExpandAt900OK { failures.append("SidebarMachine failed auto-expand recovery at 900x640") }
         if !backgroundDragDisabled { failures.append("window.isMovableByWindowBackground was not false") }
         if !unifiedCompactConfigured { failures.append("NSToolbar(.unifiedCompact) not configured") }
+        if !appearanceSyncOK {
+            if appearanceSyncFailures.isEmpty {
+                failures.append("WindowChromeConfigurator.syncAppearance verification failed")
+            } else {
+                failures.append(contentsOf: appearanceSyncFailures)
+            }
+        }
         if scrollViewsChecked == 0 {
             allOverlayScrollersOK = false
             failures.append("No NSScrollViews checked during GUI smoke run")
@@ -463,6 +612,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             autoExpandAt900OK: autoExpandAt900OK,
             windowBackgroundDragDisabled: backgroundDragDisabled,
             unifiedCompactToolbarConfigured: unifiedCompactConfigured,
+            appearanceSyncOK: appearanceSyncOK,
             scrollViewsChecked: scrollViewsChecked,
             allOverlayScrollersOK: allOverlayScrollersOK,
             trafficLights: GUISmokeReport.TrafficLightMetrics(

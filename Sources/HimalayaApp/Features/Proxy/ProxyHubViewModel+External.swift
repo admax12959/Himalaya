@@ -9,7 +9,7 @@ extension ProxyHubViewModel {
         config.sourceMode = .external
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Applied external preset \(preset.displayName) (\(config.normalizedHost):\(config.effectiveSocksPort))")
-        scheduleAutoProbe()
+        handleExternalConfigEdited()
     }
 
     public func setPortMode(_ mode: ProxyPortMode) {
@@ -30,21 +30,35 @@ extension ProxyHubViewModel {
         )
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Changed port mode to \(mode.rawValue) (socks=\(config.effectiveSocksPort), http=\(config.effectiveHttpPort))")
-        scheduleAutoProbe()
+        handleExternalConfigEdited()
     }
 
     /// Handles edits to the Address field.
     /// Triggers invisible smart-paste parsing ONLY on multi-character paste (`newValue.count - oldValue.count > 1`)
     /// so manual typing of `127.0.0.1:7890` or `http://...` is never hijacked mid-keystroke.
     public func handleHostFieldChange(oldValue: String, newValue: String, l10n: L10n) {
-        clearFeedbackBannerIfIdle()
         let isLikelyPaste = (newValue.count - oldValue.count) > 1
         if isLikelyPaste, let parsed = ProxyURLParser.parse(newValue) {
+            clearFeedbackBannerIfIdle()
             applyParsedEndpoint(parsed, l10n: l10n)
             return
         }
-        config.host = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
-        scheduleAutoProbe()
+        let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed == config.host {
+            if !Self.isValidHostText(trimmed) {
+                invalidateProbeForInvalidPort()
+            } else if probeState == .unprobed {
+                handleExternalConfigEdited()
+            }
+            return
+        }
+        clearFeedbackBannerIfIdle()
+        config.host = trimmed
+        guard Self.isValidHostText(trimmed) else {
+            invalidateProbeForInvalidPort()
+            return
+        }
+        handleExternalConfigEdited()
     }
 
     public func applyParsedEndpoint(_ parsed: ParsedProxyEndpoint, l10n: L10n) {
@@ -80,11 +94,24 @@ extension ProxyHubViewModel {
         )
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Applied pasted proxy endpoint \(parsed.host):\(parsed.port)")
-        Task { [weak self] in
-            guard let self else { return }
-            await self.runAutoProbe()
-            if self.lastHealthReport?.httpOnlyDetected == true {
-                self.setFeedbackBannerIfIdle(.externalError(l10n.httpOnlyWarning))
+        markProbeStale()
+        let gen = probeGeneration
+        if config.probeMode == .auto {
+            Task { [weak self] in
+                guard let self,
+                      self.probeGeneration == gen,
+                      self.config.sourceMode == .external,
+                      self.config.probeMode == .auto else {
+                    return
+                }
+                guard let probedGen = await self.executeAutoProbe() else { return }
+                guard self.probeGeneration == probedGen,
+                      self.config.sourceMode == .external else {
+                    return
+                }
+                if self.lastHealthReport?.httpOnlyDetected == true {
+                    self.setFeedbackBannerIfIdle(.externalError(l10n.httpOnlyWarning))
+                }
             }
         }
     }
@@ -96,13 +123,22 @@ extension ProxyHubViewModel {
             invalidateProbeForInvalidPort()
             return
         }
+        if config.mixedPort == port &&
+            config.socksPort == port &&
+            config.httpPort == port &&
+            config.httpsPort == port {
+            if probeState == .unprobed {
+                handleExternalConfigEdited()
+            }
+            return
+        }
         clearFeedbackBannerIfIdle()
         config.mixedPort = port
         config.socksPort = port
         config.httpPort = port
         config.httpsPort = port
         config.preset = ProxyPreset.detectPreset(portMode: .mixed, socksPort: port, httpPort: port)
-        scheduleAutoProbe()
+        handleExternalConfigEdited()
     }
 
     public func commitSplitPort(socks: String? = nil, http: String? = nil, https: String? = nil) {
@@ -112,8 +148,10 @@ extension ProxyHubViewModel {
             let digits = socks.filter(\.isNumber)
             if digits != socksPortText { socksPortText = digits }
             if let port = Int(digits), (1...65535).contains(port) {
-                config.socksPort = port
-                mutatedValidPort = true
+                if config.socksPort != port {
+                    config.socksPort = port
+                    mutatedValidPort = true
+                }
             } else {
                 sawInvalidPort = true
             }
@@ -122,8 +160,10 @@ extension ProxyHubViewModel {
             let digits = http.filter(\.isNumber)
             if digits != httpPortText { httpPortText = digits }
             if let port = Int(digits), (1...65535).contains(port) {
-                config.httpPort = port
-                mutatedValidPort = true
+                if config.httpPort != port {
+                    config.httpPort = port
+                    mutatedValidPort = true
+                }
             } else {
                 sawInvalidPort = true
             }
@@ -132,8 +172,10 @@ extension ProxyHubViewModel {
             let digits = https.filter(\.isNumber)
             if digits != httpsPortText { httpsPortText = digits }
             if let port = Int(digits), (1...65535).contains(port) {
-                config.httpsPort = port
-                mutatedValidPort = true
+                if config.httpsPort != port {
+                    config.httpsPort = port
+                    mutatedValidPort = true
+                }
             } else {
                 sawInvalidPort = true
             }
@@ -142,14 +184,19 @@ extension ProxyHubViewModel {
             invalidateProbeForInvalidPort()
             return
         }
-        guard mutatedValidPort else { return }
+        guard mutatedValidPort else {
+            if probeState == .unprobed {
+                handleExternalConfigEdited()
+            }
+            return
+        }
         clearFeedbackBannerIfIdle()
         config.preset = ProxyPreset.detectPreset(
             portMode: .split,
             socksPort: config.socksPort,
             httpPort: config.httpPort
         )
-        scheduleAutoProbe()
+        handleExternalConfigEdited()
     }
 
     public func importFromSystemProxy(l10n: L10n) {
@@ -186,6 +233,7 @@ extension ProxyHubViewModel {
                     httpPort: self.config.effectiveHttpPort
                 )
                 self.syncTextFieldsFromConfig()
+                self.markProbeStale()
                 self.logApp(.info, category: .proxy, "Imported macOS system proxy \(snapshot.host):\(socks) (mode=\(snapshot.portMode.rawValue))")
                 self.finishWorkflowJob(banner: .confirmed(.systemProxy(port: socks)))
                 await self.runAutoProbe()
@@ -196,8 +244,15 @@ extension ProxyHubViewModel {
                 self.config.httpPort = http
                 self.config.httpsPort = snapshot.httpsPort ?? http
                 self.syncTextFieldsFromConfig()
-                await self.runAutoProbe()
+                self.markProbeStale()
+                let probedGen = await self.executeAutoProbe()
                 guard !Task.isCancelled, self.config.sourceMode == .external else {
+                    if self.workflowState.activeJob == .readingSystemProxy {
+                        self.finishWorkflowJob(banner: nil, drainQueuedRecompile: false)
+                    }
+                    return
+                }
+                if let probedGen, self.probeGeneration != probedGen {
                     if self.workflowState.activeJob == .readingSystemProxy {
                         self.finishWorkflowJob(banner: nil, drainQueuedRecompile: false)
                     }
@@ -263,6 +318,7 @@ extension ProxyHubViewModel {
         syncTextFieldsFromConfig()
         logApp(.info, category: .proxy, "Applied scanned proxy candidate \(candidate.preset.displayName) at \(candidate.host):\(candidate.socksPort) (latency=\(candidate.latencyMs)ms)")
         flashConfirmation(.autoScan(port: candidate.socksPort))
-        scheduleAutoProbe()
+        markProbeStale()
+        scheduleAutoProbe(delayMs: 0)
     }
 }

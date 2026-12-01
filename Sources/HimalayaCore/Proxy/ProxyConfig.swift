@@ -10,6 +10,11 @@ public enum ProxyPortMode: String, Codable, CaseIterable, Sendable, Equatable, H
     case split
 }
 
+public enum ProxyProbeMode: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
+    case manual
+    case auto
+}
+
 public enum AntigravityEngineMode: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
     case isolatedCopy
     case directOriginal
@@ -33,6 +38,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
     public var httpPort: Int
     public var httpsPort: Int
     public var noProxy: String
+    public var probeMode: ProxyProbeMode
 
     // Antigravity runtime settings persisted alongside proxy config
     public var engineMode: AntigravityEngineMode
@@ -53,6 +59,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         httpPort: Int = 2081,
         httpsPort: Int = 2081,
         noProxy: String = ProxyConfig.defaultNoProxy,
+        probeMode: ProxyProbeMode = .manual,
         engineMode: AntigravityEngineMode = .isolatedCopy,
         selectedSourceAppPath: String? = nil,
         preLaunchGateEnabled: Bool = true,
@@ -68,6 +75,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         self.httpPort = httpPort
         self.httpsPort = httpsPort
         self.noProxy = noProxy
+        self.probeMode = probeMode
         self.engineMode = engineMode
         self.selectedSourceAppPath = selectedSourceAppPath
         self.preLaunchGateEnabled = preLaunchGateEnabled
@@ -155,6 +163,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         case httpsPort
         case port // Legacy single-port field backward compatibility
         case noProxy
+        case probeMode
         case engineMode
         case selectedSourceAppPath
         case preLaunchGateEnabled
@@ -175,6 +184,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         self.httpPort = try c.decodeIfPresent(Int.self, forKey: .httpPort) ?? decodedMixed
         self.httpsPort = try c.decodeIfPresent(Int.self, forKey: .httpsPort) ?? decodedMixed
         self.noProxy = try c.decodeIfPresent(String.self, forKey: .noProxy) ?? ProxyConfig.defaultNoProxy
+        self.probeMode = try c.decodeIfPresent(ProxyProbeMode.self, forKey: .probeMode) ?? .manual
         self.engineMode = try c.decodeIfPresent(AntigravityEngineMode.self, forKey: .engineMode) ?? .isolatedCopy
         self.selectedSourceAppPath = try c.decodeIfPresent(String.self, forKey: .selectedSourceAppPath)
         self.preLaunchGateEnabled = try c.decodeIfPresent(Bool.self, forKey: .preLaunchGateEnabled) ?? true
@@ -193,6 +203,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable {
         try c.encode(httpPort, forKey: .httpPort)
         try c.encode(httpsPort, forKey: .httpsPort)
         try c.encode(noProxy, forKey: .noProxy)
+        try c.encode(probeMode, forKey: .probeMode)
         try c.encode(engineMode, forKey: .engineMode)
         try c.encodeIfPresent(selectedSourceAppPath, forKey: .selectedSourceAppPath)
         try c.encode(preLaunchGateEnabled, forKey: .preLaunchGateEnabled)

@@ -514,4 +514,52 @@ struct DesignSystemContractTests {
             "Raw SwiftUI ScrollView is forbidden in Sources/HimalayaApp/** (use HimalayaScrollView): \(violations.joined(separator: "; "))"
         )
     }
+
+    @Test("AppShellView uses opaque shellDivider and backs root HStack with opaque canvas")
+    func verifyShellDividerIsOpaqueAndBacked() throws {
+        let lightDivider = NSColor(HimalayaColor.shellDivider(false))
+        let darkDivider = NSColor(HimalayaColor.shellDivider(true))
+        #expect(lightDivider.alphaComponent == 1.0)
+        #expect(darkDivider.alphaComponent == 1.0)
+
+        let appShellFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Shell/AppShellView.swift")
+        let source = try String(contentsOf: appShellFile, encoding: .utf8)
+
+        #expect(
+            source.contains("HimalayaColor.shellDivider("),
+            "AppShellView must use opaque HimalayaColor.shellDivider(_:) for the sidebar/canvas divider"
+        )
+        #expect(
+            !source.contains("HimalayaColor.borderSubtle("),
+            "AppShellView must not use translucent HimalayaColor.borderSubtle(_:) for bare dividers"
+        )
+
+        let bodyMarker = "public var body: some View {"
+        let bodyStart = try #require(source.range(of: bodyMarker)?.upperBound)
+        let bodyTail = String(source[bodyStart...])
+
+        let canvasMatches = bodyTail.components(separatedBy: ".background(HimalayaColor.canvas(isDark))").count - 1
+        #expect(
+            canvasMatches >= 2,
+            "AppShellView must back both the right stage and the root HStack with .background(HimalayaColor.canvas(isDark))"
+        )
+
+        let frameMarker = ".frame(minWidth: 640, minHeight: 560)"
+        let frameRange = try #require(bodyTail.range(of: frameMarker))
+        let windowStart = bodyTail.index(frameRange.lowerBound, offsetBy: -80, limitedBy: bodyTail.startIndex) ?? bodyTail.startIndex
+        let windowEnd = bodyTail.index(frameRange.upperBound, offsetBy: 120, limitedBy: bodyTail.endIndex) ?? bodyTail.endIndex
+        let aroundRootModifiers = String(bodyTail[windowStart..<windowEnd])
+        #expect(
+            aroundRootModifiers.contains(".background(HimalayaColor.canvas(isDark))"),
+            "Root HStack in AppShellView must have .background(HimalayaColor.canvas(isDark))"
+        )
+
+        let chromeFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Shell/WindowChromeConfigurator.swift")
+        let chromeSource = try String(contentsOf: chromeFile, encoding: .utf8)
+        #expect(chromeSource.contains("public static func syncAppearance("))
+
+        let rootViewFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/App/MainWorkspaceRootView.swift")
+        let rootViewSource = try String(contentsOf: rootViewFile, encoding: .utf8)
+        #expect(rootViewSource.contains("appearance: preferencesController.appearance"))
+    }
 }

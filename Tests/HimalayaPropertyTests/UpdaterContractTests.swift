@@ -426,6 +426,111 @@ struct UpdaterContractTests {
         ))
     }
 
+    // MARK: - Same-Origin Code Signing Identity Verification
+
+    @Test("validateUpdateSigningIdentity enforces BundleID and TeamID origin parity while preserving ad-hoc compatibility")
+    func signingIdentityValidationContracts() throws {
+        // 1. Matching BundleID + matching TeamID passes (including trimmed whitespace)
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: "dev.himalaya.app",
+            candidateBundleIdentifier: "dev.himalaya.app",
+            currentTeamIdentifier: "TEAM123456",
+            candidateTeamIdentifier: "TEAM123456"
+        )
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: " dev.himalaya.app ",
+            candidateBundleIdentifier: "dev.himalaya.app\n",
+            currentTeamIdentifier: " TEAM123456 ",
+            candidateTeamIdentifier: "TEAM123456"
+        )
+
+        // 2. Different TeamID is rejected fail-closed (blocks third-party signed replacement)
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Team identifier mismatch: expected TEAM123456, got EVIL999999"
+        )) {
+            try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                currentBundleIdentifier: "dev.himalaya.app",
+                candidateBundleIdentifier: "dev.himalaya.app",
+                currentTeamIdentifier: "TEAM123456",
+                candidateTeamIdentifier: "EVIL999999"
+            )
+        }
+
+        // 3. Downgrade from Team-signed app to ad-hoc / unsigned candidate is rejected fail-closed
+        for adHocTeam in [nil, "", "   ", "not set", "NOT SET"] as [String?] {
+            #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Team identifier mismatch: expected TEAM123456, got not set"
+            )) {
+                try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                    currentBundleIdentifier: "dev.himalaya.app",
+                    candidateBundleIdentifier: "dev.himalaya.app",
+                    currentTeamIdentifier: "TEAM123456",
+                    candidateTeamIdentifier: adHocTeam
+                )
+            }
+        }
+
+        // 4. BundleID mismatch or missing candidate BundleID is rejected fail-closed
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Bundle identifier mismatch: expected dev.himalaya.app, got com.attacker.app"
+        )) {
+            try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                currentBundleIdentifier: "dev.himalaya.app",
+                candidateBundleIdentifier: "com.attacker.app",
+                currentTeamIdentifier: "TEAM123456",
+                candidateTeamIdentifier: "TEAM123456"
+            )
+        }
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Bundle identifier mismatch: expected dev.himalaya.app, got com.attacker.app"
+        )) {
+            try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                currentBundleIdentifier: "dev.himalaya.app",
+                candidateBundleIdentifier: "com.attacker.app",
+                currentTeamIdentifier: "not set",
+                candidateTeamIdentifier: "not set"
+            )
+        }
+        for missingBundleID in [nil, "", "   "] as [String?] {
+            #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Candidate app bundle is missing CFBundleIdentifier"
+            )) {
+                try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                    currentBundleIdentifier: "dev.himalaya.app",
+                    candidateBundleIdentifier: missingBundleID,
+                    currentTeamIdentifier: "not set",
+                    candidateTeamIdentifier: "not set"
+                )
+            }
+        }
+
+        // 5. Ad-hoc local/CI builds with matching BundleID remain compatible (paired with .sha256)
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: "dev.himalaya.app",
+            candidateBundleIdentifier: "dev.himalaya.app",
+            currentTeamIdentifier: "not set",
+            candidateTeamIdentifier: "not set"
+        )
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: "dev.himalaya.app",
+            candidateBundleIdentifier: "dev.himalaya.app",
+            currentTeamIdentifier: nil,
+            candidateTeamIdentifier: nil
+        )
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: "dev.himalaya.app",
+            candidateBundleIdentifier: "dev.himalaya.app",
+            currentTeamIdentifier: "not set",
+            candidateTeamIdentifier: "TEAM123456"
+        )
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: nil,
+            candidateBundleIdentifier: "dev.himalaya.app",
+            currentTeamIdentifier: nil,
+            candidateTeamIdentifier: "not set"
+        )
+    }
+
     // MARK: - DMG Plist Parsing & Atomic Swap Script Contract
 
     @Test("hdiutil plist parser, swap eligibility, and POSIX rollback script syntax")
@@ -483,7 +588,17 @@ struct UpdaterContractTests {
         )
         #expect(script.contains("mv \"$BACKUP\" \"$APP\""))
         #expect(script.contains("/usr/bin/xattr -dr com.apple.quarantine \"$APP\""))
+        #expect(script.contains("touch \"$APP\""))
         #expect(script.contains("/usr/bin/open -n \"$APP\""))
+        if let moveRange = script.range(of: "mv \"$STAGED\" \"$APP\""),
+           let touchRange = script.range(of: "touch \"$APP\""),
+           let openRange = script.range(of: "/usr/bin/open -n \"$APP\"")
+        {
+            #expect(moveRange.upperBound < touchRange.lowerBound)
+            #expect(touchRange.upperBound < openRange.lowerBound)
+        } else {
+            Issue.record("Expected mv, touch, and open commands in swap script")
+        }
         #expect(script.contains("Max'\\''s Apps"))
         #expect(script.contains("if kill -0 \"$PID\" 2>/dev/null; then\n    rm -rf \"$WORKDIR\" 2>/dev/null || true\n    exit 1\nfi"))
 

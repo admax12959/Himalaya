@@ -131,6 +131,7 @@ public enum SnapshotRenderer {
         cfg.sourceMode = spec.sourceMode
         cfg.preset = .singBox
         cfg.portMode = .mixed
+        cfg.probeMode = .manual
         cfg.host = "127.0.0.1"
         cfg.mixedPort = 2081
         cfg.socksPort = 2081
@@ -156,12 +157,17 @@ public enum SnapshotRenderer {
             localImportCandidatePath: nil
         )
 
+        let snapshotCheckedAt = Calendar.current.date(
+            from: DateComponents(year: 2026, month: 5, day: 1, hour: 14, minute: 20, second: 8)
+        ) ?? Date(timeIntervalSince1970: 1_777_645_208)
+
         let health = ProxyHealthReport(
             isHealthy: true,
             latencyMs: 14,
             socksReachable: true,
             httpReachable: true,
-            httpsReachable: true
+            httpsReachable: true,
+            checkedAt: snapshotCheckedAt
         )
 
         let proxyVM = ProxyHubViewModel(

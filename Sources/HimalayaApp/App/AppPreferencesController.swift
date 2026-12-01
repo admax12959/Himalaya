@@ -226,13 +226,21 @@ public final class AppPreferencesController {
 
     public func applyAppearanceIfNeeded() {
         guard enableDiskPersistence else { return }
-        switch appearance {
+        let targetAppearance: NSAppearance? = switch appearance {
         case .system:
-            NSApp?.appearance = nil
+            nil
         case .light:
-            NSApp?.appearance = NSAppearance(named: .aqua)
+            NSAppearance(named: .aqua)
         case .dark:
-            NSApp?.appearance = NSAppearance(named: .darkAqua)
+            NSAppearance(named: .darkAqua)
+        }
+        NSApp?.appearance = targetAppearance
+        if let windows = NSApp?.windows {
+            for window in windows where !(window is NSPanel) && window.styleMask.contains(.titled) {
+                if window.appearance?.name != targetAppearance?.name {
+                    window.appearance = targetAppearance
+                }
+            }
         }
     }
 

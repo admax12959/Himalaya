@@ -217,7 +217,10 @@ extension ProxyHubViewModel {
                 if autoRestartIfRunning && wasRunning {
                     _ = try await self.singBoxController.restart()
                     await self.refreshSingBoxStatus()
-                    await self.runAutoProbe()
+                    if self.config.sourceMode == .managedSingBox {
+                        self.markProbeStale()
+                        await self.runAutoProbe()
+                    }
                 }
                 self.logApp(.info, category: .singBox, "Compiled and verified sing-box config (restarted=\(autoRestartIfRunning && wasRunning))")
                 self.finishWorkflowJob(banner: .confirmed(.compileConfig), drainQueuedRecompile: true)
@@ -252,7 +255,10 @@ extension ProxyHubViewModel {
                 await self.refreshSingBoxStatus()
                 self.logApp(.info, category: .singBox, "Managed sing-box state updated: running=\(self.singBoxStatus.isRunning), pid=\(self.singBoxStatus.runningPID ?? 0)")
                 self.finishWorkflowJob(banner: nil, drainQueuedRecompile: true)
-                await self.runAutoProbe()
+                if self.config.sourceMode == .managedSingBox {
+                    self.markProbeStale()
+                    await self.runAutoProbe()
+                }
             } catch {
                 Self.logger.error("Failed toggling sing-box state: \(error.localizedDescription, privacy: .public)")
                 self.logApp(.error, category: .singBox, "Failed toggling sing-box state: \(error.localizedDescription)")

@@ -102,6 +102,14 @@ public enum HimalayaColor {
             : Color.black.opacity(0.075)
     }
 
+    /// 100% opaque hairline divider between the sidebar rail and main canvas.
+    /// Avoids translucent bleed-through of the underlying `NSWindow.backgroundColor` across theme transitions.
+    public static func shellDivider(_ isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.157, green: 0.173, blue: 0.204)
+            : Color(red: 0.875, green: 0.886, blue: 0.902)
+    }
+
     public static func borderControl(_ isDark: Bool) -> Color {
         isDark
             ? Color.white.opacity(0.13)
