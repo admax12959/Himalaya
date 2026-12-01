@@ -2,13 +2,15 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 (*
-  Formal specification of Himalaya's 6 explicit finite state machines:
+  Formal specification of Himalaya's 8 explicit finite state machines:
     1. LaunchGateMachine
     2. RuntimeBuildMachine
     3. OriginalAppGuardMachine
     4. ManagedSingBoxMachine
     5. SidebarMachine
     6. AppPresentationPolicyMachine
+    7. UsageTelemetryMachine
+    8. PricingCatalogMachine
 
   Mirrored exhaustively in Swift by Tests/HimalayaFormalTests/ExhaustiveBFSModelCheckerTests.swift.
 *)
@@ -157,5 +159,116 @@ PresentationSafetyInvariant ==
     (* 3. Disabling Menu Bar always enforces dockOnly with regular activation policy *)
     /\ (~MenuBarVisible(presentationState)
         => (presentationState = "dockOnly" /\ DockVisible(presentationState) /\ presentationPolicyEffect = "regular"))
+
+(***************************************************************************)
+(* 7. UsageTelemetryMachine                                                *)
+(***************************************************************************)
+UsageSnapshotPresences == {"none", "empty", "populated"}
+UsageScanErrorKinds == {"directoryUnavailable", "storageCorrupted", "permissionDenied", "ioFailure"}
+UsageTelemetryModes == {"idle", "scanning", "ready", "failed"}
+
+VARIABLES
+    usageMode,
+    usagePresence,
+    usagePendingRescan,
+    usageErrorKind,
+    usageLastEffect,
+    usagePrevMode,
+    usagePrevPresence,
+    usageLastEvent
+
+UsageTelemetryInit ==
+    /\ usageMode = "idle"
+    /\ usagePresence = "none"
+    /\ usagePendingRescan = FALSE
+    /\ usageErrorKind = "none"
+    /\ usageLastEffect = "none"
+    /\ usagePrevMode = "idle"
+    /\ usagePrevPresence = "none"
+    /\ usageLastEvent = "init"
+
+UsageTelemetrySafetyInvariant ==
+    (* 1. Finite non-recursive state domain *)
+    /\ usageMode \in UsageTelemetryModes
+    /\ usagePresence \in UsageSnapshotPresences
+    /\ usagePendingRescan \in BOOLEAN
+    (* 2. Ready state NEVER carries presence = "none" *)
+    /\ (usageMode = "ready" => usagePresence \in {"empty", "populated"})
+    (* 3. Single-flight scan exclusion: scanRequested while scanning NEVER emits startScan *)
+    /\ ((usagePrevMode = "scanning" /\ usageLastEvent = "scanRequested")
+        => (usageLastEffect = "none" /\ usageMode = "scanning" /\ usagePendingRescan = TRUE /\ usagePresence = usagePrevPresence))
+    (* 4. Snapshot preservation on failure: scanFailed NEVER wipes a prior snapshot *)
+    /\ (usageLastEvent = "scanFailed"
+        => usagePresence = usagePrevPresence)
+    (* 5. Effect soundness: startScan is ONLY emitted when entering scanning with pendingRescan = FALSE *)
+    /\ (usageLastEffect = "startScan"
+        => (usageMode = "scanning" /\ usagePendingRescan = FALSE))
+
+(***************************************************************************)
+(* 8. PricingCatalogMachine                                                *)
+(***************************************************************************)
+PricingRemoteSources == {"modelsDev", "liteLLM"}
+PricingFailureKinds == {
+    "proxyBlockedFailClosed",
+    "networkError",
+    "httpError",
+    "responseTooLarge",
+    "invalidPayload",
+    "implausibleCatalog"
+}
+PricingBaselines == {
+    "bundledOnly",
+    "remoteCached_modelsDev_fresh",
+    "remoteCached_modelsDev_stale",
+    "remoteCached_liteLLM_fresh",
+    "remoteCached_liteLLM_stale"
+}
+PricingCatalogModes == {"idle", "refreshing", "backoff"}
+
+IsRemoteBaseline(b) == b /= "bundledOnly"
+IsFreshRemoteBaseline(b) == b \in {"remoteCached_modelsDev_fresh", "remoteCached_liteLLM_fresh"}
+
+VARIABLES
+    pricingMode,
+    pricingBaseline,
+    pricingPendingForce,
+    pricingBackoffReason,
+    pricingLastEffect,
+    pricingPrevMode,
+    pricingPrevBaseline,
+    pricingLastEvent
+
+PricingCatalogInit ==
+    /\ pricingMode = "idle"
+    /\ pricingBaseline = "bundledOnly"
+    /\ pricingPendingForce = FALSE
+    /\ pricingBackoffReason = "none"
+    /\ pricingLastEffect = "none"
+    /\ pricingPrevMode = "idle"
+    /\ pricingPrevBaseline = "bundledOnly"
+    /\ pricingLastEvent = "init"
+
+PricingCatalogSafetyInvariant ==
+    (* 1. Finite non-recursive state domain (5 baselines x {idle, refreshing[2], backoff[6]} = 45 states) *)
+    /\ pricingMode \in PricingCatalogModes
+    /\ pricingBaseline \in PricingBaselines
+    /\ pricingPendingForce \in BOOLEAN
+    (* 2. Non-degradation: once remoteCached, NO event EVER downgrades baseline back to bundledOnly *)
+    /\ (IsRemoteBaseline(pricingPrevBaseline) => IsRemoteBaseline(pricingBaseline))
+    (* 3. Single-flight exclusion: refresh requests while already refreshing NEVER emit fetchRemote *)
+    /\ ((pricingPrevMode = "refreshing" /\ pricingLastEvent \in {"autoRefreshRequested", "forceRefreshRequested"})
+        => pricingLastEffect = "none")
+    (* 4. Backoff compliance: autoRefreshRequested in backoff NEVER fetches *)
+    /\ ((pricingPrevMode = "backoff" /\ pricingLastEvent = "autoRefreshRequested")
+        => (pricingMode = "backoff" /\ pricingLastEffect = "none"))
+    (* 5. Fresh cache short-circuit: autoRefreshRequested on fresh remote cache is a no-op *)
+    /\ ((pricingPrevMode = "idle" /\ IsFreshRemoteBaseline(pricingPrevBaseline) /\ pricingLastEvent = "autoRefreshRequested")
+        => (pricingMode = "idle" /\ pricingLastEffect = "none"))
+    (* 6. 304 Not Modified honesty: bundledOnly baseline NEVER becomes remoteCached via 304 *)
+    /\ ((pricingPrevMode = "refreshing" /\ pricingPrevBaseline = "bundledOnly" /\ pricingLastEvent = "refreshNotModified")
+        => pricingBaseline = "bundledOnly")
+    (* 7. Effect soundness: fetchRemote is ONLY emitted when entering refreshing with pendingForce = FALSE *)
+    /\ (pricingLastEffect \in {"fetchRemote_auto", "fetchRemote_force"}
+        => (pricingMode = "refreshing" /\ pricingPendingForce = FALSE))
 
 =============================================================================
