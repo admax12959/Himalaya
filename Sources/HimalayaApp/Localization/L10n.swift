@@ -57,6 +57,7 @@ public struct L10n: Sendable, Equatable {
     }
 
     // MARK: - Modules & Shell
+    public var menuWorkspace: String { t(en: "Workspace", zhHans: "工作区", zhHant: "工作區", ja: "ワークスペース", de: "Arbeitsbereich") }
     public var moduleProxy: String { t(en: "Proxy", zhHans: "代理", zhHant: "代理", ja: "プロキシ", de: "Proxy") }
     public var moduleAntigravity: String { "Antigravity" }
     public var moduleLogs: String { t(en: "Logs", zhHans: "日志", zhHant: "日誌", ja: "ログ", de: "Protokolle") }
@@ -112,7 +113,28 @@ public struct L10n: Sendable, Equatable {
     public var noSystemProxyFound: String { t(en: "No active macOS system proxy found", zhHans: "未检测到开启的 macOS 系统代理", zhHant: "未偵測到啟用的 macOS 系統代理", ja: "有効な macOS システムプロキシが見つかりません", de: "Kein aktiver macOS-Systemproxy gefunden") }
     public var noLocalProxyFound: String { t(en: "No local SOCKS5 proxy detected", zhHans: "未扫描到本机 SOCKS5 代理端口", zhHant: "未掃描到本機 SOCKS5 代理連接埠", ja: "ローカル SOCKS5 プロキシが見つかりません", de: "Kein lokaler SOCKS5-Proxy gefunden") }
     public var httpOnlyWarning: String { t(en: "Port is HTTP-only; configure a SOCKS5 or mixed port", zhHans: "当前端口为纯 HTTP，请使用 SOCKS5 或混合端口", zhHant: "目前連接埠為純 HTTP，請使用 SOCKS5 或混合連接埠", ja: "HTTP 専用ポートです。SOCKS5 または混合ポートを設定してください", de: "Nur-HTTP-Port erkannt; SOCKS5- oder gemischter Port erforderlich") }
+    public var probeAuthRequired: String { t(en: "SOCKS5 proxy requires authentication, which is not supported", zhHans: "SOCKS5 代理要求鉴权，当前模式暂不支持", zhHant: "SOCKS5 代理要求驗證，目前模式暫不支援", ja: "SOCKS5 プロキシが認証を要求しています（未対応）", de: "SOCKS5-Proxy erfordert Authentifizierung (nicht unterstützt)") }
     public var chooseDetectedProxy: String { t(en: "Choose Proxy", zhHans: "选择代理", zhHant: "選擇代理", ja: "プロキシを選択", de: "Proxy wählen") }
+
+    public func probeUnreachable(host: String, port: Int) -> String {
+        t(
+            en: "Proxy unreachable at \(host):\(port). Check that your proxy service is running.",
+            zhHans: "无法连接代理 \(host):\(port)，请确认代理服务已启动。",
+            zhHant: "無法連線代理 \(host):\(port)，請確認代理服務已啟動。",
+            ja: "プロキシ \(host):\(port) に接続できません。プロキシが起動中か確認してください。",
+            de: "Proxy unter \(host):\(port) nicht erreichbar. Prüfen Sie, ob der Dienst läuft."
+        )
+    }
+
+    public func probeSplitHttpUnreachable(host: String, httpPort: Int, httpsPort: Int) -> String {
+        t(
+            en: "SOCKS5 reachable, but HTTP (\(httpPort)) / HTTPS (\(httpsPort)) port on \(host) is unreachable.",
+            zhHans: "SOCKS5 已连通，但 \(host) 的 HTTP (\(httpPort)) / HTTPS (\(httpsPort)) 端口未连通。",
+            zhHant: "SOCKS5 已連線，但 \(host) 的 HTTP (\(httpPort)) / HTTPS (\(httpsPort)) 連接埠未連線。",
+            ja: "SOCKS5 は接続可能ですが、\(host) の HTTP (\(httpPort)) / HTTPS (\(httpsPort)) ポートに到達できません。",
+            de: "SOCKS5 erreichbar, aber HTTP (\(httpPort)) / HTTPS (\(httpsPort)) auf \(host) ist nicht erreichbar."
+        )
+    }
 
     // MARK: - Antigravity
     public var launch: String { t(en: "Launch", zhHans: "启动", zhHant: "啟動", ja: "起動", de: "Starten") }
@@ -124,8 +146,14 @@ public struct L10n: Sendable, Equatable {
     public var engineDirectOriginal: String { t(en: "Direct Original", zhHans: "原版直启", zhHant: "原版直啟", ja: "オリジナル直起動", de: "Direktstart") }
     public var sourceAppLabel: String { t(en: "Source App", zhHans: "源应用", zhHant: "來源應用", ja: "ソースアプリ", de: "Quell-App") }
     public var runtimeCopyLabel: String { t(en: "Runtime Copy", zhHans: "隔离副本", zhHant: "隔離副本", ja: "ランタイムコピー", de: "Laufzeitkopie") }
+    public var buildCopy: String { t(en: "Build Copy", zhHans: "构建副本", zhHant: "建置副本", ja: "コピーを構築", de: "Kopie erstellen") }
     public var rebuildCopy: String { t(en: "Rebuild Copy", zhHans: "重建副本", zhHant: "重建副本", ja: "コピーを再構築", de: "Kopie neu bauen") }
-    public var notBuiltYet: String { t(en: "Not built", zhHans: "尚未构建", zhHant: "尚未建置", ja: "未構築", de: "Nicht erstellt") }
+    public var notBuiltYet: String { t(en: "Not built", zhHans: "未构建", zhHant: "未建置", ja: "未構築", de: "Nicht erstellt") }
+    public var runtimeCopyReady: String { t(en: "Ready", zhHans: "已就绪", zhHant: "已就緒", ja: "準備完了", de: "Bereit") }
+    public var runtimeCopyNeedsUpdate: String { t(en: "Update Needed", zhHans: "需更新", zhHant: "需更新", ja: "更新が必要", de: "Update nötig") }
+    public var revealInFinder: String { t(en: "Reveal in Finder", zhHans: "在 Finder 中显示", zhHant: "在 Finder 中顯示", ja: "Finder で表示", de: "Im Finder zeigen") }
+    public var viewLogs: String { t(en: "View Logs", zhHans: "查看日志", zhHant: "檢視日誌", ja: "ログを表示", de: "Protokolle") }
+    public var dismiss: String { t(en: "Dismiss", zhHans: "关闭", zhHant: "關閉", ja: "閉じる", de: "Schließen") }
     public var sectionSecurity: String { t(en: "Protection", zhHans: "安全防护", zhHant: "安全防護", ja: "セキュリティ保護", de: "Schutz") }
     public var preLaunchGate: String { t(en: "Pre-Launch Gate", zhHans: "启动前门禁", zhHant: "啟動前門禁", ja: "起動前ゲート", de: "Start-Gate") }
     public var preLaunchGateDemo: String { t(en: "Verifies SOCKS5 proxy handshake before exec. Fails closed if proxy is unreachable.", zhHans: "启动前校验 SOCKS5 代理握手；不通时自动拒启，杜绝裸连泄漏。", zhHant: "啟動前驗證 SOCKS5 代理握手；不通時自動拒啟，杜絕直連外洩。", ja: "起動前に SOCKS5 ハンドシェイクを検証し、未接続時はフェイルクローズで遮断します。", de: "Prüft den SOCKS5-Handshake vor dem Start und blockiert bei Ausfall Fail-Closed.") }
@@ -133,6 +161,148 @@ public struct L10n: Sendable, Equatable {
     public var blockUDPDemo: String { t(en: "Returns EACCES on non-loopback UDP and disables Chromium QUIC / WebRTC UDP.", zhHans: "对外部 UDP 硬返回 EACCES，并自动关闭 Chromium QUIC 与非代理 WebRTC UDP。", zhHant: "對外部 UDP 硬回傳 EACCES，並自動關閉 Chromium QUIC 與非代理 WebRTC UDP。", ja: "外部 UDP に EACCES を返し、Chromium の QUIC と非プロキシ WebRTC UDP を無効化します。", de: "Blockiert externes UDP mit EACCES und deaktiviert Chromium QUIC & WebRTC-UDP.") }
     public var guardOriginalApp: String { t(en: "Guard Original Launch", zhHans: "守护原版误启", zhHant: "守護原版誤啟", ja: "原本の誤起動をガード", de: "Original-App schützen") }
     public var guardOriginalDemo: String { t(en: "Detects accidental direct launch of the unproxied original app and redirects to the isolated copy.", zhHans: "检测到直接误启原版应用时自动拦截并改由隔离副本安全拉起。", zhHant: "偵測到直接誤啟原版應用時自動攔截並改由隔離副本安全啟動。", ja: "未プロキシの原本アプリの誤起動を検知し、隔離コピーへ安全に切り替えます。", de: "Erkennt versehentlichen Direktstart der Original-App und leitet auf die isolierte Kopie um.") }
+
+    // MARK: - Antigravity Launch Diagnostics & Stepper
+    public var originalAppRunningConflict: String {
+        t(
+            en: "Original Antigravity is running. Electron's single-instance lock will hijack the launch and exit immediately. Quit the original app first, then launch from Himalaya.",
+            zhHans: "检测到原版 Antigravity 正在运行，Electron 单实例锁会接管请求导致隔离副本秒退。请先退出原版应用，再从 Himalaya 启动。",
+            zhHant: "偵測到原版 Antigravity 正在執行，Electron 單實例鎖會接管請求導致隔離副本秒退。請先結束原版應用，再從 Himalaya 啟動。",
+            ja: "原本の Antigravity が起動中です。Electron の単一インスタンスロックにより隔離コピーが即終了します。先に原本を終了してから Himalaya から起動してください。",
+            de: "Die Original-App Antigravity läuft bereits. Die Electron-Einzelinstanzsperre übernimmt den Start und beendet die isolierte Kopie sofort. Beenden Sie zuerst das Original."
+        )
+    }
+
+    public var isolatedCopyEarlyExit: String {
+        t(
+            en: "Isolated Antigravity exited unexpectedly right after launch. Check Logs or rebuild the isolated copy.",
+            zhHans: "隔离副本启动后异常提前退出，请查看日志排查原因或尝试重建隔离副本。",
+            zhHant: "隔離副本啟動後異常提前結束，請檢視日誌排查原因或嘗試重建隔離副本。",
+            ja: "隔離コピーが起動直後に予期せず終了しました。ログを確認するかコピーを再構築してください。",
+            de: "Die isolierte Kopie wurde direkt nach dem Start unerwartet beendet. Prüfen Sie die Protokolle oder bauen Sie die Kopie neu."
+        )
+    }
+
+    public var operationBuildCopyTitle: String { t(en: "Building Isolated Copy", zhHans: "正在构建隔离副本", zhHant: "正在建置隔離副本", ja: "隔離コピーを構築中", de: "Isolierte Kopie wird erstellt") }
+    public var operationBuildCopyDoneTitle: String { t(en: "Isolated Copy Ready", zhHans: "隔离副本已就绪", zhHant: "隔離副本已就緒", ja: "隔離コピー構築完了", de: "Isolierte Kopie bereit") }
+    public var operationBuildCopyFailedTitle: String { t(en: "Copy Build Failed", zhHans: "隔离副本构建失败", zhHant: "隔離副本建置失敗", ja: "コピー構築に失敗", de: "Erstellung fehlgeschlagen") }
+    public var operationLaunchTitle: String { t(en: "Launching Antigravity", zhHans: "正在启动 Antigravity", zhHant: "正在啟動 Antigravity", ja: "Antigravity を起動中", de: "Antigravity wird gestartet") }
+    public var operationLaunchDoneTitle: String { t(en: "Antigravity Running", zhHans: "Antigravity 已启动", zhHant: "Antigravity 已啟動", ja: "Antigravity 起動完了", de: "Antigravity gestartet") }
+    public var operationLaunchFailedTitle: String { t(en: "Launch Stopped", zhHans: "启动未完成", zhHant: "啟動未完成", ja: "起動が中断されました", de: "Start abgebrochen") }
+
+    public var stepBuildStagingCopy: String { t(en: "Copy source app to staging", zhHans: "拷贝源应用至暂存区", zhHant: "拷貝來源應用至暫存區", ja: "ソースアプリを一時領域へコピー", de: "Quell-App in Staging kopieren") }
+    public var stepBuildInstallingPayloads: String { t(en: "Inject proxy library & gate launcher", zhHans: "注入代理库与门禁启动器", zhHant: "注入代理程式庫與門禁啟動器", ja: "プロキシとゲート起動器を注入", de: "Proxy-Bibliothek & Gate injizieren") }
+    public var stepBuildRewritingPlists: String { t(en: "Write manifest & disable auto-update", zhHans: "写入版本清单并移除自更新", zhHant: "寫入版本清單並移除自動更新", ja: "マニフェスト書込・自動更新無効化", de: "Manifest schreiben & Auto-Update aus") }
+    public var stepBuildSigning: String { t(en: "Re-sign binaries & entitlements", zhHans: "重签二进制与权限", zhHant: "重簽二進位檔與權限", ja: "バイナリと権限を再署名", de: "Binärdateien & Rechte signieren") }
+    public var stepBuildVerifying: String { t(en: "Verify signature & entitlements", zhHans: "校验签名与权限完整性", zhHant: "驗證簽章與權限完整性", ja: "署名と権限の整合性を検証", de: "Signatur & Rechte prüfen") }
+    public var stepBuildSwapping: String { t(en: "Atomically swap isolated copy", zhHans: "原子切换隔离副本", zhHant: "原子切換隔離副本", ja: "隔離コピーをアトミック切替", de: "Isolierte Kopie atomar aktivieren") }
+
+    public var stepLaunchConflictCheck: String { t(en: "Check original instance lock", zhHans: "检查原版单实例冲突", zhHant: "檢查原版單實例衝突", ja: "原本の単一インスタンス確認", de: "Original-Instanzsperre prüfen") }
+    public var stepLaunchGateProbe: String { t(en: "Pre-launch SOCKS5 gate probe", zhHans: "启动前 SOCKS5 门禁探测", zhHant: "啟動前 SOCKS5 門禁探測", ja: "起動前 SOCKS5 ゲート検証", de: "SOCKS5-Start-Gate prüfen") }
+    public var stepLaunchRuntimeCheck: String { t(en: "Verify copy freshness & signature", zhHans: "校验隔离副本新鲜度与签名", zhHant: "驗證隔離副本新鮮度與簽章", ja: "隔離コピーの鮮度と署名を確認", de: "Kopie & Signatur prüfen") }
+    public var stepLaunchSpawn: String { t(en: "Write hot config & launch app", zhHans: "写入热配置并拉起应用", zhHant: "寫入熱設定並啟動應用", ja: "設定書込とアプリ起動", de: "Konfiguration schreiben & starten") }
+    public var stepLaunchLiveness: String { t(en: "Verify process liveness & gate", zhHans: "进程存活与门禁复核", zhHant: "行程存活與門禁複核", ja: "プロセス生存とゲート再確認", de: "Prozessstatus & Gate prüfen") }
+
+    public var stepDetailNoConflict: String { t(en: "No conflict", zhHans: "无冲突", zhHant: "無衝突", ja: "競合なし", de: "Kein Konflikt") }
+    public var stepDetailGateDisabled: String { t(en: "Gate off", zhHans: "门禁关闭", zhHant: "門禁關閉", ja: "ゲート無効", de: "Gate aus") }
+    public var stepDetailDirectMode: String { t(en: "Direct mode", zhHans: "原版直启", zhHant: "原版直啟", ja: "直起動モード", de: "Direktmodus") }
+    public var stepDetailUpToDate: String { t(en: "Up to date", zhHans: "已最新", zhHant: "已最新", ja: "最新", de: "Aktuell") }
+    public var stepDetailAutoRebuilding: String { t(en: "Auto-rebuilding…", zhHans: "自动重建中…", zhHant: "自動重建中…", ja: "自動再構築中…", de: "Wird neu gebaut…") }
+    public var stepDetailRebuilt: String { t(en: "Rebuilt", zhHans: "已重建", zhHant: "已重建", ja: "再構築完了", de: "Neu gebaut") }
+    public var stepDetailAlive: String { t(en: "Running", zhHans: "运行正常", zhHant: "執行正常", ja: "正常稼働", de: "Läuft") }
+
+    public func buildStageTitle(_ stage: RuntimeBuildStage) -> String {
+        switch stage {
+        case .stagingCopy: return stepBuildStagingCopy
+        case .installingPayloads: return stepBuildInstallingPayloads
+        case .rewritingPlists: return stepBuildRewritingPlists
+        case .signing: return stepBuildSigning
+        case .verifying: return stepBuildVerifying
+        case .swapping: return stepBuildSwapping
+        }
+    }
+
+    public func gateBlockedReason(_ reason: LaunchBlockReason, host: String, port: Int) -> String {
+        switch reason {
+        case .unreachable:
+            return t(
+                en: "Pre-launch gate blocked: SOCKS5 proxy at \(host):\(port) is unreachable.",
+                zhHans: "启动前门禁已拦截：无法连接 SOCKS5 代理 \(host):\(port)。",
+                zhHant: "啟動前門禁已攔截：無法連線 SOCKS5 代理 \(host):\(port)。",
+                ja: "起動前ゲートが遮断しました：SOCKS5 プロキシ \(host):\(port) に到達できません。",
+                de: "Start-Gate blockiert: SOCKS5-Proxy unter \(host):\(port) nicht erreichbar."
+            )
+        case .httpOnlyPort:
+            return t(
+                en: "Pre-launch gate blocked: \(host):\(port) is HTTP-only; configure a SOCKS5 or mixed port.",
+                zhHans: "启动前门禁已拦截：\(host):\(port) 为纯 HTTP 端口，请配置 SOCKS5 或混合端口。",
+                zhHant: "啟動前門禁已攔截：\(host):\(port) 為純 HTTP 連接埠，請設定 SOCKS5 或混合連接埠。",
+                ja: "起動前ゲートが遮断しました：\(host):\(port) は HTTP 専用ポートです。SOCKS5 または混合ポートを設定してください。",
+                de: "Start-Gate blockiert: \(host):\(port) ist ein reiner HTTP-Port; SOCKS5- oder gemischter Port erforderlich."
+            )
+        case .authRequired:
+            return t(
+                en: "Pre-launch gate blocked: SOCKS5 proxy at \(host):\(port) requires authentication.",
+                zhHans: "启动前门禁已拦截：SOCKS5 代理 \(host):\(port) 要求鉴权，当前模式不支持。",
+                zhHant: "啟動前門禁已攔截：SOCKS5 代理 \(host):\(port) 要求驗證，目前模式不支援。",
+                ja: "起動前ゲートが遮断しました：SOCKS5 プロキシ \(host):\(port) が認証を要求しています。",
+                de: "Start-Gate blockiert: SOCKS5-Proxy unter \(host):\(port) erfordert Authentifizierung."
+            )
+        case .internetFailed:
+            return t(
+                en: "Pre-launch gate blocked: proxy internet connectivity check failed.",
+                zhHans: "启动前门禁已拦截：代理出口连通性检查未通过。",
+                zhHant: "啟動前門禁已攔截：代理出口連線檢查未通過。",
+                ja: "起動前ゲートが遮断しました：プロキシ経由の接続確認に失敗しました。",
+                de: "Start-Gate blockiert: Internet-Konnektivitätsprüfung über Proxy fehlgeschlagen."
+            )
+        case .cancelled:
+            return t(
+                en: "Launch cancelled during pre-launch gate check.",
+                zhHans: "启动前门禁校验已取消。",
+                zhHant: "啟動前門禁驗證已取消。",
+                ja: "起動前ゲートの確認がキャンセルされました。",
+                de: "Start während der Gate-Prüfung abgebrochen."
+            )
+        }
+    }
+
+    public func gateLastErrorLocalized(reason: String, host: String, port: Int, fallback: String) -> String {
+        switch reason {
+        case "no_socks_port":
+            return t(
+                en: "Gate blocked: no SOCKS5 port configured in proxy.env.",
+                zhHans: "门禁拦截：未配置有效的 SOCKS5 端口。",
+                zhHant: "門禁攔截：未設定有效的 SOCKS5 連接埠。",
+                ja: "ゲート遮断：有効な SOCKS5 ポートが設定されていません。",
+                de: "Gate blockiert: Kein gültiger SOCKS5-Port konfiguriert."
+            )
+        case "unreachable":
+            return gateBlockedReason(.unreachable, host: host, port: port)
+        case "http_only":
+            return gateBlockedReason(.httpOnlyPort, host: host, port: port)
+        case "auth_required":
+            return gateBlockedReason(.authRequired, host: host, port: port)
+        case "target_missing":
+            return t(
+                en: "Isolated runtime executable is missing. Rebuild the isolated copy.",
+                zhHans: "隔离副本缺少真实可执行文件，请点击「重建副本」修复。",
+                zhHant: "隔離副本缺少真實可執行檔，請點擊「重建副本」修復。",
+                ja: "隔離コピーの実行ファイルが見つかりません。コピーを再構築してください。",
+                de: "Ausführbare Datei der isolierten Kopie fehlt. Bitte Kopie neu bauen."
+            )
+        case "exec_failed":
+            return t(
+                en: "Failed to execute isolated Antigravity binary. Rebuild the isolated copy.",
+                zhHans: "拉起隔离副本真实二进制失败，请检查日志或重建副本。",
+                zhHant: "啟動隔離副本真實二進位檔失敗，請檢視日誌或重建副本。",
+                ja: "隔離コピーのバイナリ実行に失敗しました。ログを確認するか再構築してください。",
+                de: "Start der isolierten Binärdatei fehlgeschlagen. Prüfen Sie die Protokolle oder bauen Sie die Kopie neu."
+            )
+        default:
+            return fallback.isEmpty ? isolatedCopyEarlyExit : fallback
+        }
+    }
 
     // MARK: - Settings
     public var sectionAppearance: String { t(en: "Appearance", zhHans: "外观", zhHant: "外觀", ja: "外観", de: "Erscheinungsbild") }
@@ -147,6 +317,41 @@ public struct L10n: Sendable, Equatable {
     public var autoCollapseSidebar: String { t(en: "Auto-Collapse Sidebar", zhHans: "自动收起侧边栏", zhHant: "自動收合側邊欄", ja: "サイドバーを自動収納", de: "Seitenleiste auto-einklappen") }
     public var menuBarIcon: String { t(en: "Menu Bar Icon", zhHans: "菜单栏图标", zhHant: "選單列圖示", ja: "メニューバーアイコン", de: "Menüleisten-Symbol") }
     public var launchAtLogin: String { t(en: "Launch at Login", zhHans: "登录时启动", zhHant: "登入時啟動", ja: "ログイン時に開く", de: "Bei Anmeldung öffnen") }
+    public var sectionUpdates: String { t(en: "Updates", zhHans: "应用更新", zhHant: "應用更新", ja: "アップデート", de: "Updates") }
+    public var checkForUpdates: String { t(en: "Check for Updates", zhHans: "检查更新", zhHant: "檢查更新", ja: "アップデートを確認", de: "Nach Updates suchen") }
+    public var downloadAndUpdate: String { t(en: "Download & Update", zhHans: "下载并更新", zhHant: "下載並更新", ja: "ダウンロードして更新", de: "Laden & Aktualisieren") }
+    public var updateChecking: String { t(en: "Checking…", zhHans: "正在检查…", zhHant: "正在檢查…", ja: "確認中…", de: "Prüfe…") }
+    public var updateUpToDate: String { t(en: "Up to date", zhHans: "已是最新", zhHant: "已是最新", ja: "最新です", de: "Aktuell") }
+    public var updateReadyToRelaunch: String { t(en: "Relaunching…", zhHans: "即将重启更新…", zhHant: "即將重啟更新…", ja: "再起動しています…", de: "Neustart…") }
+    public var updateInstallerOpened: String { t(en: "Verified DMG revealed in Finder", zhHans: "已在 Finder 中定位校验后的安装包", zhHant: "已在 Finder 中定位驗證後的安裝包", ja: "検証済み DMG を Finder で表示しました", de: "Geprüfte DMG im Finder angezeigt") }
+    public var openReleaseNotes: String { t(en: "Open GitHub Releases", zhHans: "打开 GitHub 发布页", zhHant: "開啟 GitHub 發佈頁", ja: "GitHub リリースを開く", de: "GitHub-Releases öffnen") }
+
+    public func updateAvailable(_ tag: String) -> String {
+        t(
+            en: "Update available: \(tag)",
+            zhHans: "发现新版本 \(tag)",
+            zhHant: "發現新版本 \(tag)",
+            ja: "新バージョン \(tag)",
+            de: "Update verfügbar: \(tag)"
+        )
+    }
+
+    public func updateStageTitle(_ stage: AppUpdateInstallStage) -> String {
+        switch stage {
+        case .downloading:
+            return t(en: "Downloading", zhHans: "正在下载", zhHant: "正在下載", ja: "ダウンロード中", de: "Herunterladen")
+        case .verifyingChecksum:
+            return t(en: "Verifying SHA-256", zhHans: "校验 SHA-256", zhHant: "驗證 SHA-256", ja: "SHA-256 を検証中", de: "SHA-256 prüfen")
+        case .mountingDMG:
+            return t(en: "Mounting image", zhHans: "挂载镜像", zhHant: "掛載映像檔", ja: "イメージをマウント中", de: "Image einbinden")
+        case .verifyingSignature:
+            return t(en: "Verifying signature", zhHans: "校验签名", zhHant: "驗證簽章", ja: "署名を検証中", de: "Signatur prüfen")
+        case .stagingApp:
+            return t(en: "Preparing replacement", zhHans: "准备替换", zhHant: "準備替換", ja: "置換を準備中", de: "Austausch vorbereiten")
+        case .schedulingSwap:
+            return t(en: "Preparing relaunch", zhHans: "即将重启", zhHant: "即將重啟", ja: "再起動を準備中", de: "Neustart vorbereiten")
+        }
+    }
 
     // MARK: - Logs
     public var logsCopy: String { t(en: "Copy", zhHans: "复制", zhHant: "複製", ja: "コピー", de: "Kopieren") }

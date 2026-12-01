@@ -25,8 +25,9 @@ public struct NoProxyMatcher: Sendable, Equatable {
             return true
         }
 
-        let targetV4 = Self.parseIPv4(normalized)
-        let targetV6 = targetV4 == nil ? Self.parseIPv6(normalized) : nil
+        let directV4 = Self.parseIPv4(normalized)
+        let targetV6 = directV4 == nil ? Self.parseIPv6(normalized) : nil
+        let targetV4 = directV4 ?? targetV6.flatMap(Self.unwrapIPv4MappedIPv6)
 
         for rule in rules {
             if rule == "*" {
@@ -85,6 +86,19 @@ public struct NoProxyMatcher: Sendable, Equatable {
             return nil
         }
         return withUnsafeBytes(of: &addr) { Array($0) }
+    }
+
+    /// Extracts the embedded IPv4 address from an RFC 4291 IPv4-mapped IPv6 address (`::ffff:0:0/96`).
+    public static func unwrapIPv4MappedIPv6(_ bytes: [UInt8]) -> UInt32? {
+        guard bytes.count == 16 else { return nil }
+        for i in 0..<10 {
+            if bytes[i] != 0 { return nil }
+        }
+        guard bytes[10] == 0xFF, bytes[11] == 0xFF else { return nil }
+        return (UInt32(bytes[12]) << 24)
+            | (UInt32(bytes[13]) << 16)
+            | (UInt32(bytes[14]) << 8)
+            | UInt32(bytes[15])
     }
 
     private static func matchIPv4Rule(_ rule: String, ip: UInt32) -> Bool {

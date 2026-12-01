@@ -1,4 +1,5 @@
 public import Foundation
+import Darwin
 
 public struct AppSupportPaths: Sendable, Equatable {
     public let rootURL: URL
@@ -121,11 +122,16 @@ public struct AppSupportPaths: Sendable, Equatable {
             singBoxRunDirectoryURL
         ]
         for dir in dirs {
+            try AtomicFileStore.rejectIfSymlink(at: dir)
             try fm.createDirectory(
                 at: dir,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: 0o700]
             )
+            try AtomicFileStore.rejectIfSymlink(at: dir)
+            if chmod(dir.path, 0o700) != 0 {
+                throw AtomicFileStoreError.writeFailed(errno, dir.path)
+            }
         }
     }
 }

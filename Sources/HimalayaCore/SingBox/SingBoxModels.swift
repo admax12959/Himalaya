@@ -196,6 +196,7 @@ public struct SingBoxProfileConfig: Codable, Sendable, Equatable {
     public var listenPort: Int
     public var routingMode: SingBoxRoutingMode
     public var outboundPolicy: SingBoxOutboundPolicy
+    public var selectedNodeTag: String?
     public var customTemplateJSON: String?
     public var subscriptionURL: String?
     public var rawNodeInput: String
@@ -206,6 +207,7 @@ public struct SingBoxProfileConfig: Codable, Sendable, Equatable {
         listenPort: Int = 2081,
         routingMode: SingBoxRoutingMode = .failClosed2081,
         outboundPolicy: SingBoxOutboundPolicy = .autoTCPFirst,
+        selectedNodeTag: String? = nil,
         customTemplateJSON: String? = nil,
         subscriptionURL: String? = nil,
         rawNodeInput: String = "",
@@ -215,6 +217,7 @@ public struct SingBoxProfileConfig: Codable, Sendable, Equatable {
         self.listenPort = listenPort
         self.routingMode = routingMode
         self.outboundPolicy = outboundPolicy
+        self.selectedNodeTag = selectedNodeTag
         self.customTemplateJSON = customTemplateJSON
         self.subscriptionURL = subscriptionURL
         self.rawNodeInput = rawNodeInput
@@ -226,6 +229,7 @@ public struct SingBoxProfileConfig: Codable, Sendable, Equatable {
         case listenPort
         case routingMode
         case outboundPolicy
+        case selectedNodeTag
         case customTemplateJSON
         case subscriptionURL
         case rawNodeInput
@@ -238,6 +242,7 @@ public struct SingBoxProfileConfig: Codable, Sendable, Equatable {
         self.listenPort = try c.decodeIfPresent(Int.self, forKey: .listenPort) ?? 2081
         self.routingMode = try c.decodeIfPresent(SingBoxRoutingMode.self, forKey: .routingMode) ?? .failClosed2081
         self.outboundPolicy = try c.decodeIfPresent(SingBoxOutboundPolicy.self, forKey: .outboundPolicy) ?? .autoTCPFirst
+        self.selectedNodeTag = try c.decodeIfPresent(String.self, forKey: .selectedNodeTag)
         self.customTemplateJSON = try c.decodeIfPresent(String.self, forKey: .customTemplateJSON)
         self.subscriptionURL = try c.decodeIfPresent(String.self, forKey: .subscriptionURL)
         self.rawNodeInput = try c.decodeIfPresent(String.self, forKey: .rawNodeInput) ?? ""

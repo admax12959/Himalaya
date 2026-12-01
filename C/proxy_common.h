@@ -17,6 +17,7 @@
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/types.h>
+#include <time.h>
 #include <unistd.h>
 
 /* FakeIP range: 198.18.0.0/15 (RFC 2544 benchmark space) */
@@ -35,6 +36,7 @@
 #define HIMALAYA_ENV_TARGET_BIN "HIMALAYA_TARGET_BIN"
 #define HIMALAYA_ENV_DYLIB_PATH "HIMALAYA_DYLIB_PATH"
 #define HIMALAYA_ENV_SKIP_CHROMIUM_FLAGS "HIMALAYA_SKIP_CHROMIUM_FLAGS"
+#define HIMALAYA_ENV_LAUNCH_ID "HIMALAYA_LAUNCH_ID"
 
 /* SOCKS5 probe failure reasons */
 enum {
@@ -55,6 +57,75 @@ static inline void himalaya_set_nosigpipe(int fd) {
 #else
     (void)fd;
 #endif
+}
+
+static inline bool himalaya_extract_v4(const struct sockaddr *sa, uint32_t *out_host_order) {
+    if (sa == NULL) {
+        return false;
+    }
+    if (sa->sa_family == AF_INET) {
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)sa;
+        if (out_host_order != NULL) {
+            *out_host_order = ntohl(sin->sin_addr.s_addr);
+        }
+        return true;
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        if (IN6_IS_ADDR_V4MAPPED(&sin6->sin6_addr)) {
+            uint32_t v4_net = 0;
+            memcpy(&v4_net, &sin6->sin6_addr.s6_addr[12], 4);
+            if (out_host_order != NULL) {
+                *out_host_order = ntohl(v4_net);
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+static inline uint16_t himalaya_sockaddr_port(const struct sockaddr *sa) {
+    if (sa == NULL) {
+        return 0;
+    }
+    if (sa->sa_family == AF_INET) {
+        return ntohs(((const struct sockaddr_in *)sa)->sin_port);
+    }
+    if (sa->sa_family == AF_INET6) {
+        return ntohs(((const struct sockaddr_in6 *)sa)->sin6_port);
+    }
+    return 0;
+}
+
+static inline bool himalaya_sockaddr_same_ip(const struct sockaddr *a, const struct sockaddr *b) {
+    if (a == NULL || b == NULL) {
+        return false;
+    }
+    uint32_t v4a = 0;
+    uint32_t v4b = 0;
+    bool is_v4a = himalaya_extract_v4(a, &v4a);
+    bool is_v4b = himalaya_extract_v4(b, &v4b);
+    if (is_v4a && is_v4b) {
+        return v4a == v4b;
+    }
+    if (is_v4a != is_v4b) {
+        return false;
+    }
+    if (a->sa_family == AF_INET6 && b->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sa6 = (const struct sockaddr_in6 *)a;
+        const struct sockaddr_in6 *sb6 = (const struct sockaddr_in6 *)b;
+        return memcmp(&sa6->sin6_addr, &sb6->sin6_addr, sizeof(struct in6_addr)) == 0;
+    }
+    return false;
+}
+
+static inline bool himalaya_sockaddr_same_endpoint(const struct sockaddr *a, const struct sockaddr *b) {
+    uint16_t pa = himalaya_sockaddr_port(a);
+    uint16_t pb = himalaya_sockaddr_port(b);
+    if (pa == 0 || pa != pb) {
+        return false;
+    }
+    return himalaya_sockaddr_same_ip(a, b);
 }
 
 static inline bool himalaya_is_loopback_v4(uint32_t host_order_ip) {
@@ -108,10 +179,19 @@ static inline uint16_t himalaya_parse_port(const char *s) {
     return (uint16_t)val;
 }
 
+static inline int64_t himalaya_monotonic_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) {
+        return 0;
+    }
+    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+}
+
 /*
  * Poll helper:
  * - Only treats POLLHUP as ready when POLLIN was requested (never for POLLOUT).
  * - Fails on POLLERR / POLLNVAL or timeout.
+ * - Enforces monotonic deadline across EINTR retries.
  */
 static inline int himalaya_poll_wait(int fd, short events, int timeout_ms) {
     struct pollfd pfd;
@@ -119,8 +199,20 @@ static inline int himalaya_poll_wait(int fd, short events, int timeout_ms) {
     pfd.events = events;
     pfd.revents = 0;
 
+    int64_t deadline = (timeout_ms >= 0) ? (himalaya_monotonic_ms() + (int64_t)timeout_ms) : -1;
+
     for (;;) {
-        int rc = poll(&pfd, 1, timeout_ms);
+        int wait_ms = timeout_ms;
+        if (deadline >= 0) {
+            int64_t rem = deadline - himalaya_monotonic_ms();
+            if (rem <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            wait_ms = (rem > 2147483647LL) ? 2147483647 : (int)rem;
+        }
+
+        int rc = poll(&pfd, 1, wait_ms);
         if (rc < 0) {
             if (errno == EINTR) {
                 continue;
@@ -155,17 +247,24 @@ static inline int himalaya_poll_wait(int fd, short events, int timeout_ms) {
 }
 
 static inline int himalaya_send_all(int fd, const uint8_t *buf, size_t len, int timeout_ms) {
+    int64_t deadline = (timeout_ms >= 0) ? (himalaya_monotonic_ms() + (int64_t)timeout_ms) : -1;
     size_t sent = 0;
     while (sent < len) {
-        if (himalaya_poll_wait(fd, POLLOUT, timeout_ms) != 0) {
+        int rem_ms = timeout_ms;
+        if (deadline >= 0) {
+            int64_t rem = deadline - himalaya_monotonic_ms();
+            if (rem <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            rem_ms = (rem > 2147483647LL) ? 2147483647 : (int)rem;
+        }
+        if (himalaya_poll_wait(fd, POLLOUT, rem_ms) != 0) {
             return -1;
         }
         ssize_t n = send(fd, buf + sent, len - sent, 0);
         if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             return -1;
@@ -180,17 +279,24 @@ static inline int himalaya_send_all(int fd, const uint8_t *buf, size_t len, int 
 }
 
 static inline int himalaya_recv_all(int fd, uint8_t *buf, size_t len, int timeout_ms) {
+    int64_t deadline = (timeout_ms >= 0) ? (himalaya_monotonic_ms() + (int64_t)timeout_ms) : -1;
     size_t got = 0;
     while (got < len) {
-        if (himalaya_poll_wait(fd, POLLIN, timeout_ms) != 0) {
+        int rem_ms = timeout_ms;
+        if (deadline >= 0) {
+            int64_t rem = deadline - himalaya_monotonic_ms();
+            if (rem <= 0) {
+                errno = ETIMEDOUT;
+                return -1;
+            }
+            rem_ms = (rem > 2147483647LL) ? 2147483647 : (int)rem;
+        }
+        if (himalaya_poll_wait(fd, POLLIN, rem_ms) != 0) {
             return -1;
         }
         ssize_t n = recv(fd, buf + got, len - got, 0);
         if (n < 0) {
-            if (errno == EINTR) {
-                continue;
-            }
-            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            if (errno == EINTR || errno == EAGAIN || errno == EWOULDBLOCK) {
                 continue;
             }
             return -1;
@@ -414,6 +520,10 @@ static inline bool himalaya_no_proxy_match_addr(const char *no_proxy, const stru
                 if (himalaya_cidr_match_v6(tok, &sin6->sin6_addr)) {
                     return true;
                 }
+                uint32_t mapped_v4 = 0;
+                if (himalaya_extract_v4(sa, &mapped_v4) && himalaya_cidr_match_v4(tok, mapped_v4)) {
+                    return true;
+                }
             }
         }
         p = (*sep == '\0') ? sep : (sep + 1);
@@ -476,19 +586,43 @@ static inline int himalaya_fill_proxy_sockaddr(
     return -1;
 }
 
+static inline int himalaya_remaining_ms(int64_t deadline, int fallback_ms) {
+    if (deadline < 0) {
+        return fallback_ms;
+    }
+    int64_t rem = deadline - himalaya_monotonic_ms();
+    if (rem <= 0) {
+        return 0;
+    }
+    return (rem > 2147483647LL) ? 2147483647 : (int)rem;
+}
+
 static inline int himalaya_socks5_connect_on_fd(
     int fd,
     const struct sockaddr *dest,
     const char *fake_host,
     int timeout_ms
 ) {
+    int64_t deadline = (timeout_ms >= 0) ? (himalaya_monotonic_ms() + (int64_t)timeout_ms) : -1;
+
     /* 1. Greeting: VER=5, NMETHODS=1, METHOD=NOAUTH(0) */
     uint8_t greet[3] = {0x05, 0x01, 0x00};
-    if (himalaya_send_all(fd, greet, sizeof(greet), timeout_ms) != 0) {
+    int rem = himalaya_remaining_ms(deadline, timeout_ms);
+    if (rem <= 0 && deadline >= 0) {
+        errno = ETIMEDOUT;
         return -1;
     }
+    if (himalaya_send_all(fd, greet, sizeof(greet), rem) != 0) {
+        return -1;
+    }
+
     uint8_t greet_rep[2] = {0, 0};
-    if (himalaya_recv_all(fd, greet_rep, sizeof(greet_rep), timeout_ms) != 0) {
+    rem = himalaya_remaining_ms(deadline, timeout_ms);
+    if (rem <= 0 && deadline >= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    if (himalaya_recv_all(fd, greet_rep, sizeof(greet_rep), rem) != 0) {
         return -1;
     }
     if (greet_rep[0] != 0x05 || greet_rep[1] != 0x00) {
@@ -528,6 +662,12 @@ static inline int himalaya_socks5_connect_on_fd(
         req[req_len++] = 0x01; /* IPv4 */
         memcpy(req + req_len, &sin->sin_addr.s_addr, 4);
         req_len += 4;
+    } else if (dest->sa_family == AF_INET6 &&
+               IN6_IS_ADDR_V4MAPPED(&((const struct sockaddr_in6 *)dest)->sin6_addr)) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)dest;
+        req[req_len++] = 0x01; /* IPv4 unpacked from IPv4-mapped IPv6 */
+        memcpy(req + req_len, &sin6->sin6_addr.s6_addr[12], 4);
+        req_len += 4;
     } else {
         const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)dest;
         req[req_len++] = 0x04; /* IPv6 */
@@ -538,13 +678,23 @@ static inline int himalaya_socks5_connect_on_fd(
     memcpy(req + req_len, &port_net, 2);
     req_len += 2;
 
-    if (himalaya_send_all(fd, req, req_len, timeout_ms) != 0) {
+    rem = himalaya_remaining_ms(deadline, timeout_ms);
+    if (rem <= 0 && deadline >= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    if (himalaya_send_all(fd, req, req_len, rem) != 0) {
         return -1;
     }
 
     /* 3. Reply header */
     uint8_t rep_hdr[4] = {0};
-    if (himalaya_recv_all(fd, rep_hdr, sizeof(rep_hdr), timeout_ms) != 0) {
+    rem = himalaya_remaining_ms(deadline, timeout_ms);
+    if (rem <= 0 && deadline >= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
+    if (himalaya_recv_all(fd, rep_hdr, sizeof(rep_hdr), rem) != 0) {
         return -1;
     }
     if (rep_hdr[0] != 0x05 || rep_hdr[1] != 0x00) {
@@ -554,20 +704,30 @@ static inline int himalaya_socks5_connect_on_fd(
 
     /* Consume BND.ADDR + BND.PORT */
     uint8_t discard[260];
+    rem = himalaya_remaining_ms(deadline, timeout_ms);
+    if (rem <= 0 && deadline >= 0) {
+        errno = ETIMEDOUT;
+        return -1;
+    }
     if (rep_hdr[3] == 0x01) {
-        if (himalaya_recv_all(fd, discard, 4 + 2, timeout_ms) != 0) {
+        if (himalaya_recv_all(fd, discard, 4 + 2, rem) != 0) {
             return -1;
         }
     } else if (rep_hdr[3] == 0x04) {
-        if (himalaya_recv_all(fd, discard, 16 + 2, timeout_ms) != 0) {
+        if (himalaya_recv_all(fd, discard, 16 + 2, rem) != 0) {
             return -1;
         }
     } else if (rep_hdr[3] == 0x03) {
         uint8_t dlen = 0;
-        if (himalaya_recv_all(fd, &dlen, 1, timeout_ms) != 0) {
+        if (himalaya_recv_all(fd, &dlen, 1, rem) != 0) {
             return -1;
         }
-        if (himalaya_recv_all(fd, discard, (size_t)dlen + 2, timeout_ms) != 0) {
+        rem = himalaya_remaining_ms(deadline, timeout_ms);
+        if (rem <= 0 && deadline >= 0) {
+            errno = ETIMEDOUT;
+            return -1;
+        }
+        if (himalaya_recv_all(fd, discard, (size_t)dlen + 2, rem) != 0) {
             return -1;
         }
     } else {

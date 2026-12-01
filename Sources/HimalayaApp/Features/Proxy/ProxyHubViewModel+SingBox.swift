@@ -15,11 +15,12 @@ extension ProxyHubViewModel {
 
     public func installSingBoxFromGitHub() {
         guard beginWorkflowJob(.installingSingBox) else { return }
-        logApp(.info, category: .singBox, "Installing official sing-box release")
+        let downloadProxy: ProxyConfig? = (config.sourceMode == .external) ? config : nil
+        logApp(.info, category: .singBox, "Installing official sing-box release (viaProxy=\(downloadProxy != nil))")
         Task { [weak self] in
             guard let self else { return }
             do {
-                _ = try await self.singBoxController.installLatestOfficialRelease()
+                _ = try await self.singBoxController.installLatestOfficialRelease(proxyConfig: downloadProxy)
                 await self.refreshSingBoxStatus()
                 self.logApp(.info, category: .singBox, "Installed sing-box binary successfully")
                 self.finishWorkflowJob(banner: nil, drainQueuedRecompile: true)
@@ -264,7 +265,7 @@ extension ProxyHubViewModel {
     }
 
     public func setSingBoxAutoStart(_ enabled: Bool) {
-        clearFeedbackBannerIfIdle()
+        guard beginWorkflowJob(.updatingAutoStart) else { return }
         singBoxProfile.autoStartOnLogin = enabled
         logApp(.info, category: .singBox, "Updating sing-box start-on-login: enabled=\(enabled)")
         Task { [weak self] in
@@ -272,11 +273,15 @@ extension ProxyHubViewModel {
             do {
                 try await self.singBoxController.setAutoStartOnLogin(enabled)
                 await self.refreshSingBoxStatus()
+                self.finishWorkflowJob(banner: nil, drainQueuedRecompile: true)
             } catch {
                 Self.logger.error("Failed updating sing-box auto-start: \(error.localizedDescription, privacy: .public)")
                 self.logApp(.error, category: .singBox, "Failed updating sing-box start-on-login: \(error.localizedDescription)")
-                self.setFeedbackBannerIfIdle(.singBoxError(error.localizedDescription))
                 await self.refreshSingBoxStatus()
+                self.finishWorkflowJob(
+                    banner: .singBoxError(error.localizedDescription),
+                    drainQueuedRecompile: true
+                )
             }
         }
     }

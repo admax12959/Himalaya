@@ -47,6 +47,7 @@ public enum ProxyJob: Equatable, Sendable {
     case importingNodes
     case compilingConfig
     case togglingSingBox
+    case updatingAutoStart
     case scanningExternal
     case readingSystemProxy
 }
@@ -175,10 +176,12 @@ public final class ProxyHubViewModel {
     public let paths: AppSupportPaths
     public let singBoxController: ManagedSingBoxController
     private let enableIO: Bool
+    private let l10nProvider: (@MainActor () -> L10n)?
     private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.proxy.fifo")
     private var confirmationTask: Task<Void, Never>?
     private var scheduledProbeTask: Task<Void, Never>?
     private var activeProbeTask: Task<Void, Never>?
+    var externalDiscoveryTask: Task<Void, Never>?
     private var probeGeneration: UInt64 = 0
 
     public init(
@@ -187,11 +190,13 @@ public final class ProxyHubViewModel {
         overrideConfig: ProxyConfig? = nil,
         overrideProfile: SingBoxProfileConfig? = nil,
         overrideSingBoxStatus: ManagedSingBoxStatus? = nil,
-        overrideHealth: ProxyHealthReport? = nil
+        overrideHealth: ProxyHealthReport? = nil,
+        l10nProvider: (@MainActor () -> L10n)? = nil
     ) {
         self.paths = paths
         self.singBoxController = ManagedSingBoxController(paths: paths)
         self.enableIO = enableIO
+        self.l10nProvider = l10nProvider
 
         var initialBanner: ProxyFeedbackBanner? = nil
 
@@ -414,6 +419,15 @@ public final class ProxyHubViewModel {
         return nil
     }
 
+    public var activeErrorMessage: String? {
+        switch workflowState.banner {
+        case .externalError(let message), .singBoxError(let message):
+            return message
+        case .confirmed, .none:
+            return nil
+        }
+    }
+
     public var activeJob: ProxyJob? {
         workflowState.activeJob
     }
@@ -470,7 +484,13 @@ public final class ProxyHubViewModel {
 
     public func switchSourceMode(to mode: ProxySourceMode) {
         guard config.sourceMode != mode else { return }
-        clearFeedbackBannerIfIdle()
+        externalDiscoveryTask?.cancel()
+        externalDiscoveryTask = nil
+        if workflowState.activeJob == .scanningExternal || workflowState.activeJob == .readingSystemProxy {
+            finishWorkflowJob(banner: nil, drainQueuedRecompile: false)
+        } else {
+            clearFeedbackBannerIfIdle()
+        }
         candidatePickerState = .closed
         if mode == .managedSingBox {
             config.syncManagedSingBox(port: singBoxProfile.listenPort)
@@ -482,11 +502,12 @@ public final class ProxyHubViewModel {
         scheduleAutoProbe()
     }
 
-    public func testProxy() {
+    public func testProxy(l10n: L10n? = nil) {
         guard enableIO else {
             flashConfirmation(.statusProbe)
             return
         }
+        let activeL10n = l10n ?? l10nProvider?() ?? L10n(.system)
         scheduledProbeTask?.cancel()
         activeProbeTask?.cancel()
 
@@ -498,22 +519,44 @@ public final class ProxyHubViewModel {
 
         activeProbeTask = Task { [weak self] in
             let report = await ProxyHealthProbe.probe(config: snapshot)
-            guard let self, self.probeGeneration == generation else { return }
+            guard !Task.isCancelled, let self, self.probeGeneration == generation else { return }
             self.probeState = .evaluated(report: report, generation: generation)
+            let makeErrorBanner: (String) -> ProxyFeedbackBanner = { message in
+                snapshot.sourceMode == .managedSingBox ? .singBoxError(message) : .externalError(message)
+            }
             if report.isHealthy {
                 self.logApp(.info, category: .proxy, "Manual proxy probe healthy: \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (latency=\(report.latencyMs ?? 0)ms, socks5=\(report.socksReachable), http=\(report.httpReachable))")
                 self.flashConfirmation(.statusProbe)
-            } else if report.httpOnlyDetected, let summary = report.errorSummary {
-                self.logApp(.warning, category: .proxy, "Manual proxy probe detected HTTP-only port on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort): \(summary)")
-                self.setFeedbackBannerIfIdle(.externalError(summary))
+            } else if report.httpOnlyDetected {
+                self.logApp(.warning, category: .proxy, "Manual proxy probe detected HTTP-only port on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort)")
+                self.setFeedbackBannerIfIdle(makeErrorBanner(activeL10n.httpOnlyWarning))
+            } else if report.authRequired {
+                self.logApp(.warning, category: .proxy, "Manual proxy probe detected SOCKS5 auth required on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort)")
+                self.setFeedbackBannerIfIdle(makeErrorBanner(activeL10n.probeAuthRequired))
+            } else if report.socksReachable && (!report.httpReachable || !report.httpsReachable) {
+                let msg = activeL10n.probeSplitHttpUnreachable(
+                    host: snapshot.normalizedHost,
+                    httpPort: snapshot.effectiveHttpPort,
+                    httpsPort: snapshot.effectiveHttpsPort
+                )
+                self.logApp(.warning, category: .proxy, "Manual proxy probe split HTTP/HTTPS unreachable on \(snapshot.normalizedHost) (http=\(report.httpReachable), https=\(report.httpsReachable))")
+                self.setFeedbackBannerIfIdle(makeErrorBanner(msg))
             } else {
+                let msg = activeL10n.probeUnreachable(
+                    host: snapshot.normalizedHost,
+                    port: snapshot.effectiveSocksPort
+                )
                 self.logApp(.warning, category: .proxy, "Manual proxy probe offline on \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (socks5=\(report.socksReachable), http=\(report.httpReachable))")
+                self.setFeedbackBannerIfIdle(makeErrorBanner(msg))
             }
         }
     }
 
     public func runAutoProbe() async {
         guard enableIO else { return }
+        if probeState.isManualProbing {
+            return
+        }
         activeProbeTask?.cancel()
 
         probeGeneration &+= 1
@@ -521,10 +564,21 @@ public final class ProxyHubViewModel {
         let snapshot = config
         probeState = .probing(trigger: .auto, generation: generation, lastKnown: probeState.report)
 
-        let report = await ProxyHealthProbe.probe(config: snapshot)
-        guard probeGeneration == generation else { return }
-        probeState = .evaluated(report: report, generation: generation)
-        logApp(.debug, category: .proxy, "Auto proxy probe finished: \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (healthy=\(report.isHealthy), latency=\(report.latencyMs ?? -1)ms, httpOnly=\(report.httpOnlyDetected))")
+        let task = Task { [weak self] in
+            let report = await ProxyHealthProbe.probe(config: snapshot)
+            guard !Task.isCancelled, let self, self.probeGeneration == generation else { return }
+            self.probeState = .evaluated(report: report, generation: generation)
+            self.logApp(.debug, category: .proxy, "Auto proxy probe finished: \(snapshot.normalizedHost):\(snapshot.effectiveSocksPort) (healthy=\(report.isHealthy), latency=\(report.latencyMs ?? -1)ms, httpOnly=\(report.httpOnlyDetected))")
+        }
+        activeProbeTask = task
+        await task.value
+    }
+
+    func invalidateProbeForInvalidPort() {
+        scheduledProbeTask?.cancel()
+        activeProbeTask?.cancel()
+        probeGeneration &+= 1
+        probeState = .unprobed
     }
 
     public func scheduleAutoProbe() {

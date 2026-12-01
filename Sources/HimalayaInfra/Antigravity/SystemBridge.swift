@@ -12,7 +12,8 @@ public final class SystemBridge {
     private var guardMachine = OriginalAppGuardMachine(safeMode: true)
     private var guardedOriginalPaths: Set<String> = []
     private var runtimeCopyPath: String?
-    private var onInterceptOriginal: (() -> Void)?
+    private var onInterceptOriginal: (@MainActor () async -> Void)?
+    private var activeInterceptionTask: Task<Void, Never>?
 
     public init() {}
 
@@ -61,7 +62,7 @@ public final class SystemBridge {
         enabled: Bool,
         originalAppPaths: [String],
         runtimeAppPath: String,
-        onIntercept: @escaping () -> Void
+        onIntercept: @escaping @MainActor () async -> Void
     ) {
         self.guardedOriginalPaths = Set(originalAppPaths.map { URL(fileURLWithPath: $0).standardizedFileURL.path })
         self.runtimeCopyPath = URL(fileURLWithPath: runtimeAppPath).standardizedFileURL.path
@@ -76,6 +77,8 @@ public final class SystemBridge {
                 "Enabled original app guard (targets=\(guardedOriginalPaths.count))"
             )
         } else {
+            activeInterceptionTask?.cancel()
+            activeInterceptionTask = nil
             _ = guardMachine.transition(event: .disable)
             stopObservingWorkspaceLaunches()
             AppLogCenter.shared.info(
@@ -140,8 +143,39 @@ public final class SystemBridge {
                     "Failed requesting termination of intercepted original app (pid=\(pid))"
                 )
             }
-            onInterceptOriginal?()
-            _ = guardMachine.transition(event: .interceptionCompleted)
+
+            let handler = onInterceptOriginal
+            activeInterceptionTask = Task { @MainActor [weak self] in
+                defer {
+                    if let self {
+                        self.activeInterceptionTask = nil
+                        _ = self.guardMachine.transition(event: .interceptionCompleted)
+                    }
+                }
+
+                // Wait up to 2.0s for the original Electron app to exit and release its SingletonLock.
+                let deadline = ContinuousClock.now + .seconds(2)
+                while !runningApp.isTerminated && ContinuousClock.now < deadline {
+                    if Task.isCancelled { return }
+                    do {
+                        try await Task.sleep(for: .milliseconds(50))
+                    } catch {
+                        return
+                    }
+                }
+
+                if !runningApp.isTerminated {
+                    Self.logger.warning("Intercepted original app pid=\(pid) did not terminate within 2.0s; proceeding with isolated relaunch")
+                    AppLogCenter.shared.warning(
+                        category: .antigravity,
+                        source: "SystemBridge",
+                        "Intercepted original app (pid=\(pid)) still running after 2.0s wait"
+                    )
+                }
+
+                if Task.isCancelled { return }
+                await handler?()
+            }
         }
     }
 }

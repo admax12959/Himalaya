@@ -60,7 +60,7 @@ private struct ProxyHubHeaderView: View {
                     isLoading: viewModel.isManualProbing,
                     isConfirmed: viewModel.isStatusProbeConfirmed
                 ) {
-                    viewModel.testProxy()
+                    viewModel.testProxy(l10n: l10n)
                 }
             }
 

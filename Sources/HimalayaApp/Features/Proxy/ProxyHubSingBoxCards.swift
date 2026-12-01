@@ -21,7 +21,7 @@ public struct ProxyHubSingBoxCards: View {
                 SingBoxRuntimeConfigCardView(viewModel: viewModel, l10n: l10n)
             }
 
-            ReservedErrorSlot(message: viewModel.singBoxErrorMessage)
+            ReservedErrorSlot(message: viewModel.activeErrorMessage)
         }
     }
 }

@@ -298,12 +298,39 @@ struct CorePropertyTests {
                 Issue.record("Missing route object")
             }
             if case .object(let dnsObj) = root["dns"] {
-                #expect(dnsObj["final"] == .string("dns-local"))
+                #expect(dnsObj["final"] == .string("dns-remote"))
+                if case .array(let servers) = dnsObj["servers"] {
+                    let hasRemote = servers.contains { srv in
+                        guard case .object(let s) = srv else { return false }
+                        return s["tag"] == .string("dns-remote")
+                            && s["type"] == .string("https")
+                            && s["server"] == .string("1.1.1.1")
+                            && s["server_port"] == .int(443)
+                            && s["path"] == .string("/dns-query")
+                            && s["detour"] == .string("proxy")
+                    }
+                    let hasLocal = servers.contains { srv in
+                        guard case .object(let s) = srv else { return false }
+                        return s["tag"] == .string("dns-local") && s["type"] == .string("local")
+                    }
+                    #expect(hasRemote)
+                    #expect(hasLocal)
+                } else {
+                    Issue.record("Missing dns.servers array")
+                }
                 if case .array(let dnsRules) = dnsObj["rules"],
                    case .object(let firstRule) = dnsRules.first,
                    case .array(let domains) = firstRule["domain"] {
                     #expect(firstRule["server"] == .string("node-hosts"))
                     #expect(domains.contains(.string("a\(i).example.com")))
+                    if mode == .smartRouting2081 {
+                        let hasCNRule = dnsRules.contains { rule in
+                            guard case .object(let r) = rule,
+                                  case .array(let rs) = r["rule_set"] else { return false }
+                            return rs.contains(.string("geosite-cn")) && r["server"] == .string("dns-local")
+                        }
+                        #expect(hasCNRule)
+                    }
                 } else {
                     Issue.record("Missing node-hosts DNS rule when resolvedNodeHosts is non-empty")
                 }
@@ -311,27 +338,54 @@ struct CorePropertyTests {
                 Issue.record("Missing dns object")
             }
 
+            let proxyOutbound = outbounds.first { item in
+                if case .object(let o) = item, case .string("proxy") = o["tag"] { return true }
+                return false
+            }
             let autoTCP = outbounds.first { item in
                 if case .object(let o) = item, case .string("auto-tcp") = o["tag"] { return true }
                 return false
             }
-            guard case .object(let autoObj) = autoTCP,
-                  case .array(let memberTags) = autoObj["outbounds"]
+            let autoAll = outbounds.first { item in
+                if case .object(let o) = item, case .string("auto-all") = o["tag"] { return true }
+                return false
+            }
+
+            guard case .object(let proxyObj) = proxyOutbound,
+                  case .array(let proxyMembers) = proxyObj["outbounds"],
+                  case .object(let autoAllObj) = autoAll,
+                  case .array(let autoAllMembers) = autoAllObj["outbounds"]
             else {
-                Issue.record("Missing auto-tcp outbound")
+                Issue.record("Missing proxy or auto-all outbound")
                 return
             }
 
+            #expect(autoAllObj["type"] == .string("urltest"))
+            #expect(autoAllMembers.contains(.string("HY-\(i)")))
+            #expect(proxyMembers.contains(.string("auto-all")))
+
             if allUDP {
-                // Degraded urltest -> selector when no TCP nodes exist
-                #expect(autoObj["type"] == .string("selector"))
-                #expect(memberTags == [.string("HY-\(i)")])
+                // Empty TCP urltest is pruned; proxy defaults to auto-all covering all UDP nodes
+                #expect(autoTCP == nil)
+                #expect(!proxyMembers.contains(.string("auto-tcp")))
+                #expect(autoAllMembers == [.string("HY-\(i)")])
+                #expect(proxyObj["default"] == .string("auto-all"))
             } else {
-                // Strictly TCP-only in urltest (NEVER contains HY-i)
+                guard case .object(let autoObj) = autoTCP,
+                      case .array(let memberTags) = autoObj["outbounds"]
+                else {
+                    Issue.record("Missing auto-tcp outbound for mixed subscription")
+                    return
+                }
+                // Strictly TCP-only in auto-tcp urltest (NEVER contains HY-i), while auto-all has all nodes
                 #expect(autoObj["type"] == .string("urltest"))
                 #expect(!memberTags.contains(.string("HY-\(i)")))
                 #expect(memberTags.contains(.string("AT-\(i)")))
                 #expect(memberTags.contains(.string("VL-\(i)")))
+                #expect(autoAllMembers.contains(.string("AT-\(i)")))
+                #expect(autoAllMembers.contains(.string("VL-\(i)")))
+                #expect(proxyMembers.contains(.string("auto-tcp")))
+                #expect(proxyObj["default"] == .string("auto-tcp"))
             }
         }
     }
@@ -440,5 +494,341 @@ struct CorePropertyTests {
         let encodedPrefs = try JSONEncoder().encode(customPrefs)
         let decodedPrefs = try JSONDecoder().decode(AppPreferences.self, from: encodedPrefs)
         #expect(decodedPrefs == customPrefs)
+    }
+
+    @Test("NoProxyMatcher unwraps IPv4-mapped IPv6 against IPv4 literals & CIDRs")
+    func noProxyMatcherIPv4MappedIPv6() {
+        let matcher = NoProxyMatcher(raw: "127.0.0.1,10.0.0.0/8,192.168.0.0/16,[::1]/128")
+
+        // Dotted-quad and pure-hex IPv4-mapped IPv6 forms
+        #expect(matcher.matches(host: "::ffff:192.168.1.5"))
+        #expect(matcher.matches(host: "::ffff:192.168.1.1"))
+        #expect(matcher.matches(host: "::ffff:127.0.0.1"))
+        #expect(matcher.matches(host: "::ffff:c0a8:0101"))
+        #expect(matcher.matches(host: "[::FFFF:10.24.0.9]"))
+        #expect(matcher.matches(host: "0:0:0:0:0:ffff:192.168.99.2"))
+
+        // Non-matching public IPv4-mapped IPv6 must NOT match private IPv4 rules
+        #expect(!matcher.matches(host: "::ffff:8.8.8.8"))
+        #expect(!matcher.matches(host: "::ffff:0101:0101"))
+
+        // Regular IPv6 ::1 still matches [::1]/128 and does NOT unwrap as IPv4
+        #expect(matcher.matches(host: "::1"))
+        let ipv4OnlyMatcher = NoProxyMatcher(raw: "127.0.0.1,0.0.0.0/8")
+        #expect(!ipv4OnlyMatcher.matches(host: "::1"))
+        #expect(ipv4OnlyMatcher.matches(host: "::ffff:127.0.0.1"))
+    }
+
+    @Test("ProxyEnvCodec pure SOCKS5 zero HTTP/HTTPS port compatibility & sanitization")
+    func proxyEnvCodecPureSocks5AndSanitization() {
+        let pureSocks = ProxyConfig(
+            portMode: .split,
+            host: "127.0.0.1",
+            mixedPort: 2081,
+            socksPort: 1080,
+            httpPort: 0,
+            httpsPort: 0,
+            noProxy: "localhost,\"bad\"\n127.0.0.1"
+        )
+        let encoded = ProxyEnvCodec.encode(config: pureSocks)
+        let decoded = ProxyEnvCodec.decode(encoded)
+
+        #expect(decoded["HIMALAYA_PROXY_PORT"] == "1080")
+        #expect(decoded["HIMALAYA_HTTP_PORT"] == "0")
+        #expect(decoded["HIMALAYA_HTTPS_PORT"] == "0")
+        #expect(decoded["ALL_PROXY"] == "socks5h://127.0.0.1:1080")
+        #expect(decoded["HTTP_PROXY"] == nil)
+        #expect(decoded["HTTPS_PROXY"] == nil)
+        #expect(decoded["HIMALAYA_NO_PROXY"] == "localhost,bad127.0.0.1")
+    }
+
+    @Test("SingBoxSubscriptionParser colon passwords, SS /?plugin, WS ?ed=2048 & reserved tag avoidance")
+    func subscriptionParserHardeningCases() {
+        // 1. Passwords containing colons in AnyTLS / Hysteria2 / Trojan
+        let colonURIs = """
+        anytls://user:sec:ret@anytls.example.com:443?sni=anytls.example.com#AT-Colon
+        hysteria2://hy2user:p:a:s:s@hy2.example.com:8443?sni=hy2.example.com#HY-Colon
+        trojan://tr%3Auser:tr:pass@trojan.example.com:443?sni=trojan.example.com#TR-Colon
+        """
+        let colonNodes = SingBoxSubscriptionParser.parse(colonURIs, singBoxVersion: .v1_14)
+        #expect(colonNodes.count == 3)
+        #expect(colonNodes[0].outboundJSON["password"] == .string("user:sec:ret"))
+        #expect(colonNodes[1].outboundJSON["password"] == .string("hy2user:p:a:s:s"))
+        #expect(colonNodes[2].outboundJSON["password"] == .string("tr:user:tr:pass"))
+
+        // 2. SIP002 Shadowsocks with trailing / before ?plugin= (including Base64 containing '/' and IPv6 host)
+        // "aes-256-gcm:a?b/c" base64 = "YWVzLTI1Ni1nY206YT9iL2M="
+        let ssURIs = """
+        ss://YWVzLTI1Ni1nY206c3NwYXNz@ss.example.com:8388/?plugin=v2ray-plugin%3Btls#SS-Plugin
+        ss://YWVzLTI1Ni1nY206YT9iL2M=@[2001:db8::1]:8388/?plugin=obfs-local#SS-IPv6-Plugin
+        """
+        let ssNodes = SingBoxSubscriptionParser.parse(ssURIs)
+        #expect(ssNodes.count == 2)
+        #expect(ssNodes[0].server == "ss.example.com")
+        #expect(ssNodes[0].serverPort == 8388)
+        #expect(ssNodes[0].outboundJSON["method"] == .string("aes-256-gcm"))
+        #expect(ssNodes[0].outboundJSON["password"] == .string("sspass"))
+        #expect(ssNodes[1].server == "2001:db8::1")
+        #expect(ssNodes[1].serverPort == 8388)
+        #expect(ssNodes[1].outboundJSON["password"] == .string("a?b/c"))
+
+        // 3. WebSocket Early Data (?ed=2048) on VLESS & Trojan
+        let wsURIs = """
+        vless://11111111-2222-3333-4444-555555555555@ws1.example.com:443?security=tls&type=ws&host=ws1.example.com&path=%2Fws%3Fed%3D2048#VL-WS-ED
+        trojan://pw@ws2.example.com:443?type=ws&host=ws2.example.com&path=%2Fchat%3Ffoo%3Dbar%26ed%3D2560#TR-WS-ED
+        """
+        let wsNodes = SingBoxSubscriptionParser.parse(wsURIs)
+        #expect(wsNodes.count == 2)
+        if case .object(let t1) = wsNodes[0].outboundJSON["transport"] {
+            #expect(t1["type"] == .string("ws"))
+            #expect(t1["path"] == .string("/ws"))
+            #expect(t1["max_early_data"] == .int(2048))
+            #expect(t1["early_data_header_name"] == .string("Sec-WebSocket-Protocol"))
+        } else {
+            Issue.record("Missing VLESS ws transport")
+        }
+        if case .object(let t2) = wsNodes[1].outboundJSON["transport"] {
+            #expect(t2["type"] == .string("ws"))
+            #expect(t2["path"] == .string("/chat?foo=bar"))
+            #expect(t2["max_early_data"] == .int(2560))
+            #expect(t2["early_data_header_name"] == .string("Sec-WebSocket-Protocol"))
+        } else {
+            Issue.record("Missing Trojan ws transport")
+        }
+
+        // 4. Reserved template tag collision avoidance (URI & native JSON, case-insensitive)
+        let reservedURIs = """
+        anytls://p1@n1.example.com:443#proxy
+        anytls://p2@n2.example.com:443#PROXY
+        anytls://p3@n3.example.com:443#direct
+        anytls://p4@n4.example.com:443#auto-tcp
+        anytls://p5@n5.example.com:443#auto-all
+        anytls://p6@n6.example.com:443#block
+        anytls://p7@n7.example.com:443#dns-out
+        """
+        let reservedNodes = SingBoxSubscriptionParser.parse(reservedURIs)
+        #expect(reservedNodes.map(\.tag) == [
+            "proxy-2",
+            "PROXY-3",
+            "direct-2",
+            "auto-tcp-2",
+            "auto-all-2",
+            "block-2",
+            "dns-out-2"
+        ])
+        for node in reservedNodes {
+            #expect(node.outboundJSON["tag"] == .string(node.tag))
+            #expect(!SingBoxSubscriptionParser.reservedOutboundTags.contains(node.tag.lowercased()))
+        }
+
+        let nativeJSON = """
+        {
+          "outbounds": [
+            { "type": "vless", "tag": "proxy", "server": "a.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555" },
+            { "type": "trojan", "tag": "direct", "server": "b.example.com", "server_port": 443, "password": "secret" }
+          ]
+        }
+        """
+        let jsonNodes = SingBoxSubscriptionParser.parse(nativeJSON)
+        #expect(jsonNodes.map(\.tag) == ["proxy-2", "direct-2"])
+        #expect(jsonNodes[0].outboundJSON["tag"] == .string("proxy-2"))
+        #expect(jsonNodes[1].outboundJSON["tag"] == .string("direct-2"))
+    }
+
+    @Test("SingBoxTemplateCompiler dns-remote, smartRouting2081 DNS rule & outboundPolicy")
+    func templateCompilerDNSAndOutboundPolicy() throws {
+        let raw = """
+        anytls://a:b@anytls.example.com:443?sni=anytls.example.com#AnyTLS-1
+        vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&sni=vless.example.com#VLESS-1
+        hysteria2://u:p@hy2.example.com:8443?sni=hy2.example.com#Hy2-1
+        """
+        let nodes = SingBoxSubscriptionParser.parse(raw, singBoxVersion: .v1_14)
+        #expect(nodes.count == 3)
+
+        // 1. autoTCPFirst on mixed subscription -> proxy.default == "auto-tcp", auto-all contains all 3
+        let autoProfile = SingBoxProfileConfig(
+            listenPort: 2081,
+            routingMode: .smartRouting2081,
+            outboundPolicy: .autoTCPFirst,
+            parsedNodes: nodes
+        )
+        let autoAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: autoProfile, singBoxVersion: .v1_14))
+        guard case .object(let autoRoot) = autoAST,
+              case .object(let dnsObj) = autoRoot["dns"],
+              case .array(let dnsRules) = dnsObj["rules"],
+              case .array(let outbounds) = autoRoot["outbounds"]
+        else {
+            Issue.record("Invalid compiled AST")
+            return
+        }
+        #expect(dnsObj["final"] == .string("dns-remote"))
+        #expect(dnsRules.contains { rule in
+            guard case .object(let r) = rule, case .array(let rs) = r["rule_set"] else { return false }
+            return rs == [.string("geosite-cn")] && r["server"] == .string("dns-local")
+        })
+        if case .object(let proxy) = outbounds.first(where: {
+            if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
+            return false
+        }) {
+            #expect(proxy["default"] == .string("auto-tcp"))
+            #expect(proxy["outbounds"] == .array([
+                .string("auto-tcp"),
+                .string("auto-all"),
+                .string("AnyTLS-1"),
+                .string("VLESS-1"),
+                .string("Hy2-1")
+            ]))
+        } else {
+            Issue.record("Missing proxy selector")
+        }
+
+        // 2. manualSelector with valid selectedNodeTag (UDP node Hy2-1) -> proxy.default == "Hy2-1"
+        let manualProfile = SingBoxProfileConfig(
+            listenPort: 2081,
+            routingMode: .failClosed2081,
+            outboundPolicy: .manualSelector,
+            selectedNodeTag: "Hy2-1",
+            parsedNodes: nodes
+        )
+        let manualAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: manualProfile, singBoxVersion: .v1_14))
+        if case .object(let manualRoot) = manualAST,
+           case .array(let manualOutbounds) = manualRoot["outbounds"],
+           case .object(let proxy) = manualOutbounds.first(where: {
+               if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
+               return false
+           }) {
+            #expect(proxy["default"] == .string("Hy2-1"))
+        } else {
+            Issue.record("Missing proxy selector in manualSelector mode")
+        }
+
+        // 3. manualSelector with stale/nonexistent selectedNodeTag -> falls back to preferred TCP node (AnyTLS-1)
+        let staleManualProfile = SingBoxProfileConfig(
+            listenPort: 2081,
+            routingMode: .failClosed2081,
+            outboundPolicy: .manualSelector,
+            selectedNodeTag: "Deleted-Node",
+            parsedNodes: nodes
+        )
+        let staleAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: staleManualProfile, singBoxVersion: .v1_14))
+        if case .object(let staleRoot) = staleAST,
+           case .array(let staleOutbounds) = staleRoot["outbounds"],
+           case .object(let proxy) = staleOutbounds.first(where: {
+               if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
+               return false
+           }) {
+            #expect(proxy["default"] == .string("AnyTLS-1"))
+        } else {
+            Issue.record("Missing proxy selector in stale manualSelector mode")
+        }
+
+        // 4. All-UDP subscription with autoTCPFirst -> proxy.default == "auto-all" and auto-tcp omitted
+        let udpOnlyNodes = SingBoxSubscriptionParser.parse(
+            "hysteria2://u:p@hy2.example.com:8443?sni=hy2.example.com#Hy2-Only\ntuic://11111111-2222-3333-4444-555555555555:pw@tuic.example.com:8443?sni=tuic.example.com#TUIC-Only"
+        )
+        let udpProfile = SingBoxProfileConfig(
+            listenPort: 2081,
+            routingMode: .failClosed2081,
+            outboundPolicy: .autoTCPFirst,
+            parsedNodes: udpOnlyNodes
+        )
+        let udpAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: udpProfile, singBoxVersion: .v1_14))
+        if case .object(let udpRoot) = udpAST,
+           case .array(let udpOutbounds) = udpRoot["outbounds"],
+           case .object(let proxy) = udpOutbounds.first(where: {
+               if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
+               return false
+           }) {
+            #expect(proxy["default"] == .string("auto-all"))
+            #expect(proxy["outbounds"] == .array([
+                .string("auto-all"),
+                .string("Hy2-Only"),
+                .string("TUIC-Only")
+            ]))
+            #expect(!udpOutbounds.contains {
+                if case .object(let o) = $0, o["tag"] == .string("auto-tcp") { return true }
+                return false
+            })
+        } else {
+            Issue.record("Missing proxy selector in UDP-only mode")
+        }
+
+        // 5. SingBoxProfileConfig JSON round-trip & backward compatibility for selectedNodeTag
+        let encoded = try JSONEncoder().encode(manualProfile)
+        let decoded = try JSONDecoder().decode(SingBoxProfileConfig.self, from: encoded)
+        #expect(decoded == manualProfile)
+        #expect(decoded.selectedNodeTag == "Hy2-1")
+
+        let legacyProfileJSON = Data(#"{"listenPort":2081,"routingMode":"failClosed2081"}"#.utf8)
+        let legacyDecoded = try JSONDecoder().decode(SingBoxProfileConfig.self, from: legacyProfileJSON)
+        #expect(legacyDecoded.selectedNodeTag == nil)
+        #expect(legacyDecoded.outboundPolicy == .autoTCPFirst)
+    }
+
+    @Test("Real sing-box check validates compiled failClosed2081 & smartRouting2081 across all 6 protocols")
+    func realSingBoxBinaryCheckCompiledTemplates() throws {
+        let singBoxPath = "/opt/homebrew/bin/sing-box"
+        guard FileManager.default.isExecutableFile(atPath: singBoxPath) else {
+            return
+        }
+
+        // Detect installed sing-box version
+        let versionProc = Process()
+        versionProc.executableURL = URL(fileURLWithPath: singBoxPath)
+        versionProc.arguments = ["version"]
+        let verPipe = Pipe()
+        versionProc.standardOutput = verPipe
+        versionProc.standardError = verPipe
+        try versionProc.run()
+        versionProc.waitUntilExit()
+        #expect(versionProc.terminationStatus == 0)
+        let versionText = String(data: verPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        let detectedVersion = SingBoxVersion.parse(from: versionText) ?? .v1_13
+
+        // All 6 protocols mixed, exercising colon passwords, SS /?plugin, WS ?ed=2048, and #proxy reserved tag collision
+        let rawSubscription = """
+        anytls://user:sec:ret@anytls.example.com:443?sni=anytls.example.com&fp=chrome#proxy
+        vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=tls&type=ws&host=vless.example.com&path=%2Fws%3Fed%3D2048&sni=vless.example.com&fp=chrome#VLESS-WS-ED
+        hysteria2://hy2user:pass:word@hy2.example.com:8443?sni=hy2.example.com&mport=20000-30000&obfs=salamander&obfs-password=obfpass&pinSHA256=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef#Hy2-Full
+        trojan://tr:pass:1@trojan.example.com:443?sni=trojan.example.com&type=ws&host=trojan.example.com&path=%2Ftr%3Fed%3D2048&fp=chrome#Trojan-WS
+        ss://YWVzLTI1Ni1nY206c3NwYXNz@ss.example.com:8388/?plugin=v2ray-plugin%3Btls#SS-Plugin
+        tuic://11111111-2222-3333-4444-555555555555:tuic:pass@tuic.example.com:8443?sni=tuic.example.com&congestion_control=bbr&alpn=h3#TUIC-Node
+        """
+
+        let allNodes = SingBoxSubscriptionParser.parse(rawSubscription, singBoxVersion: detectedVersion)
+        #expect(allNodes.count == 6)
+        #expect(allNodes[0].tag == "proxy-2")
+
+        let udpOnlyNodes = allNodes.filter(\.isUDPOnly)
+        #expect(udpOnlyNodes.count == 2)
+
+        let scenarios: [(String, SingBoxProfileConfig)] = [
+            ("failClosed-autoTCPFirst", SingBoxProfileConfig(listenPort: 2081, routingMode: .failClosed2081, outboundPolicy: .autoTCPFirst, parsedNodes: allNodes)),
+            ("smartRouting-autoTCPFirst", SingBoxProfileConfig(listenPort: 2081, routingMode: .smartRouting2081, outboundPolicy: .autoTCPFirst, parsedNodes: allNodes)),
+            ("failClosed-manualSelector", SingBoxProfileConfig(listenPort: 2081, routingMode: .failClosed2081, outboundPolicy: .manualSelector, selectedNodeTag: "Hy2-Full", parsedNodes: allNodes)),
+            ("smartRouting-manualSelector", SingBoxProfileConfig(listenPort: 2081, routingMode: .smartRouting2081, outboundPolicy: .manualSelector, selectedNodeTag: "SS-Plugin", parsedNodes: allNodes)),
+            ("failClosed-allUDP", SingBoxProfileConfig(listenPort: 2081, routingMode: .failClosed2081, outboundPolicy: .autoTCPFirst, parsedNodes: udpOnlyNodes)),
+            ("smartRouting-allUDP", SingBoxProfileConfig(listenPort: 2081, routingMode: .smartRouting2081, outboundPolicy: .autoTCPFirst, parsedNodes: udpOnlyNodes))
+        ]
+
+        for (label, profile) in scenarios {
+            let compiled = try SingBoxTemplateCompiler.compile(profile: profile, singBoxVersion: detectedVersion)
+            let proc = Process()
+            proc.executableURL = URL(fileURLWithPath: singBoxPath)
+            proc.arguments = ["check", "-c", "/dev/stdin"]
+            let inPipe = Pipe()
+            let errPipe = Pipe()
+            proc.standardInput = inPipe
+            proc.standardOutput = Pipe()
+            proc.standardError = errPipe
+            try proc.run()
+            inPipe.fileHandleForWriting.write(Data(compiled.utf8))
+            inPipe.fileHandleForWriting.closeFile()
+            proc.waitUntilExit()
+
+            let stderrStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            #expect(proc.terminationStatus == 0, "sing-box check failed for \(label): \(stderrStr)")
+            #expect(stderrStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Unexpected stderr for \(label): \(stderrStr)")
+        }
     }
 }

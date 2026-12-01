@@ -4,12 +4,18 @@ import HimalayaDesign
 
 public struct SettingsModuleView: View {
     @Bindable public var preferencesController: AppPreferencesController
+    @Bindable public var appUpdateViewModel: AppUpdateViewModel
     public let l10n: L10n
 
     @Environment(\.colorScheme) private var colorScheme
 
-    public init(preferencesController: AppPreferencesController, l10n: L10n) {
+    public init(
+        preferencesController: AppPreferencesController,
+        appUpdateViewModel: AppUpdateViewModel,
+        l10n: L10n
+    ) {
         self.preferencesController = preferencesController
+        self.appUpdateViewModel = appUpdateViewModel
         self.l10n = l10n
     }
 
@@ -28,6 +34,10 @@ public struct SettingsModuleView: View {
                 )
                 SettingsWorkspaceCardView(
                     preferencesController: preferencesController,
+                    l10n: l10n
+                )
+                SettingsUpdatesCardView(
+                    viewModel: appUpdateViewModel,
                     l10n: l10n
                 )
             }
@@ -207,6 +217,133 @@ private struct SettingsWorkspaceCardView: View {
 
             ReservedErrorSlot(message: preferencesController.launchAtLoginError)
                 .padding(.top, 8)
+        }
+    }
+}
+
+// MARK: - Card 03 · App Updates
+
+private struct SettingsUpdatesCardView: View {
+    let viewModel: AppUpdateViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let statusPresentation = Self.statusLine(for: viewModel.state, l10n: l10n, isDark: isDark, accent: theme.accent)
+        let showInstallCTA: Bool = switch viewModel.state {
+        case .updateAvailable, .installing, .readyToRelaunch:
+            true
+        case .idle, .checking, .upToDate, .openedInstaller, .failed:
+            false
+        }
+        let showProgressBar = viewModel.isInstalling || viewModel.isReadyToRelaunch
+
+        VStack(alignment: .leading, spacing: 0) {
+            HimalayaSectionHeader(index: "03", title: l10n.sectionUpdates)
+            ConcentricCard {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 12) {
+                        VStack(alignment: .leading, spacing: 3) {
+                            Text(verbatim: viewModel.versionDisplayText)
+                                .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
+                                .monospacedDigit()
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                .lineLimit(1)
+
+                            if let statusPresentation {
+                                Text(verbatim: statusPresentation.text)
+                                    .font(.system(size: 11.5, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(statusPresentation.color)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+
+                        Spacer(minLength: 12)
+
+                        HStack(spacing: 6) {
+                            if showInstallCTA {
+                                HimalayaPrimaryButton(
+                                    l10n.downloadAndUpdate,
+                                    systemImage: "arrow.down.circle",
+                                    size: .standard,
+                                    isLoading: viewModel.isInstalling || viewModel.isReadyToRelaunch,
+                                    isDisabled: viewModel.isBusy || viewModel.isReadyToRelaunch
+                                ) {
+                                    viewModel.installAvailableUpdate()
+                                }
+                            } else {
+                                HimalayaSecondaryButton(
+                                    l10n.checkForUpdates,
+                                    systemImage: "arrow.triangle.2.circlepath",
+                                    isLoading: viewModel.isChecking,
+                                    isConfirmed: viewModel.isUpToDate,
+                                    isDisabled: viewModel.isBusy
+                                ) {
+                                    viewModel.checkForUpdates()
+                                }
+                            }
+
+                            HimalayaIconButton(
+                                systemImage: "arrow.up.right.square",
+                                helpText: l10n.openReleaseNotes
+                            ) {
+                                viewModel.openReleasePage()
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(minHeight: HimalayaControlHeight.rowMin)
+
+                    if showProgressBar {
+                        GeometryReader { proxy in
+                            let barWidth = max(0, proxy.size.width * viewModel.overallProgressFraction)
+                            ZStack(alignment: .leading) {
+                                Capsule(style: .circular)
+                                    .fill(HimalayaColor.segmentedTrack(isDark))
+                                Capsule(style: .circular)
+                                    .fill(viewModel.isReadyToRelaunch ? HimalayaColor.statusGreen(isDark) : theme.accent)
+                                    .frame(width: barWidth)
+                            }
+                        }
+                        .frame(height: 2)
+                        .padding(.horizontal, 6)
+                        .padding(.bottom, 6)
+                    }
+                }
+            }
+
+            ReservedErrorSlot(message: viewModel.errorMessage)
+                .padding(.top, 8)
+        }
+    }
+
+    private static func statusLine(
+        for state: AppUpdateMachine.State,
+        l10n: L10n,
+        isDark: Bool,
+        accent: Color
+    ) -> (text: String, color: Color)? {
+        switch state {
+        case .idle, .failed:
+            return nil
+        case .checking:
+            return (l10n.updateChecking, HimalayaColor.textSecondary(isDark))
+        case .upToDate:
+            return (l10n.updateUpToDate, HimalayaColor.statusGreen(isDark))
+        case .updateAvailable(let release):
+            return (l10n.updateAvailable(release.tagName), accent)
+        case .installing(_, let stage, let progress):
+            let pct = Int((min(max(progress, 0.0), 1.0) * 100.0).rounded())
+            return ("\(l10n.updateStageTitle(stage)) · \(pct)%", HimalayaColor.textSecondary(isDark))
+        case .readyToRelaunch:
+            return (l10n.updateReadyToRelaunch, HimalayaColor.statusGreen(isDark))
+        case .openedInstaller:
+            return (l10n.updateInstallerOpened, HimalayaColor.statusGreen(isDark))
         }
     }
 }

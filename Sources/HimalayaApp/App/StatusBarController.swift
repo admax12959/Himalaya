@@ -19,20 +19,33 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private var outsideClickMonitor: Any?
 
     private static let cachedTemplateImage: NSImage = {
-        if let url = Bundle.main.url(forResource: "menubar-36", withExtension: "png"),
-           let image = NSImage(contentsOf: url)
-        {
-            image.size = NSSize(width: 18, height: 18)
-            image.isTemplate = true
-            return image
+        let pointSize = NSSize(width: 18, height: 18)
+        let resourceNames = ["menubar-18", "menubar-36", "menubar-54"]
+        let composite = NSImage(size: pointSize)
+        var loadedReps = 0
+
+        for name in resourceNames {
+            guard let url = Bundle.main.url(forResource: name, withExtension: "png"),
+                  let data = try? Data(contentsOf: url),
+                  let rep = NSBitmapImageRep(data: data)
+            else {
+                continue
+            }
+            rep.size = pointSize
+            composite.addRepresentation(rep)
+            loadedReps += 1
+        }
+
+        if loadedReps > 0 {
+            composite.isTemplate = true
+            return composite
         }
         if let fallback = NSImage(systemSymbolName: "mountain.2.fill", accessibilityDescription: "Himalaya") {
             fallback.isTemplate = true
             return fallback
         }
-        let empty = NSImage(size: NSSize(width: 18, height: 18))
-        empty.isTemplate = true
-        return empty
+        composite.isTemplate = true
+        return composite
     }()
 
     init(
@@ -90,7 +103,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             button.toolTip = "Himalaya"
             button.target = self
             button.action = #selector(togglePopover(_:))
-            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.sendAction(on: [.leftMouseDown, .rightMouseUp])
         }
         statusItem = item
     }
@@ -209,7 +222,7 @@ private struct MenuBarPopoverView: View {
                             "Menu bar quick action: probe proxy"
                         )
                     }
-                    proxyHubViewModel.testProxy()
+                    proxyHubViewModel.testProxy(l10n: l10n)
                 }
             }
 
@@ -230,7 +243,7 @@ private struct MenuBarPopoverView: View {
                         "Menu bar quick action: launch Antigravity"
                     )
                 }
-                antigravityViewModel.launchAntigravity()
+                antigravityViewModel.launchAntigravity(l10n: l10n)
             }
 
             HStack(spacing: 8) {

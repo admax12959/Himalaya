@@ -400,6 +400,79 @@ struct DesignSystemContractTests {
         #expect(!textEditorScrollView.drawsBackground)
     }
 
+    @Test("HimalayaOverlayScroller .siblingFirst crosses nested PlatformViewHost wrappers and rescans deferred layout")
+    @MainActor
+    func verifySiblingFirstAcrossNestedPlatformHostsAndDeferredRescan() async throws {
+        // 1. Nested PlatformViewHost-style wrapper hierarchy with an unrelated sibling NSScrollView
+        let root = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 360))
+
+        let unrelatedScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 100))
+        unrelatedScrollView.hasVerticalScroller = true
+        unrelatedScrollView.scrollerStyle = .legacy
+        unrelatedScrollView.autohidesScrollers = false
+        unrelatedScrollView.drawsBackground = true
+        root.addSubview(unrelatedScrollView)
+
+        let pairHost = NSView(frame: NSRect(x: 0, y: 120, width: 420, height: 220))
+        root.addSubview(pairHost)
+
+        // TextEditor branch nested two PlatformViewHost-like wrappers deep
+        let editorOuterHost = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 220))
+        let editorInnerHost = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 220))
+        let targetScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 420, height: 220))
+        targetScrollView.hasVerticalScroller = true
+        targetScrollView.scrollerStyle = .legacy
+        targetScrollView.autohidesScrollers = false
+        targetScrollView.drawsBackground = true
+        editorInnerHost.addSubview(targetScrollView)
+        editorOuterHost.addSubview(editorInnerHost)
+        pairHost.addSubview(editorOuterHost)
+
+        // Enforcer branch also nested two PlatformViewHost-like wrappers deep
+        let enforcerOuterHost = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 220))
+        let enforcerInnerHost = NSView(frame: NSRect(x: 0, y: 0, width: 420, height: 220))
+        let nestedEnforcer = HimalayaOverlayScroller.makeEnforcerView(hidden: false, strategy: .siblingFirst)
+        nestedEnforcer.frame = NSRect(x: 0, y: 0, width: 420, height: 220)
+        enforcerInnerHost.addSubview(nestedEnforcer)
+        enforcerOuterHost.addSubview(enforcerInnerHost)
+        pairHost.addSubview(enforcerOuterHost)
+
+        // Trigger enforcement now that both branches are attached
+        nestedEnforcer.layout()
+
+        #expect(targetScrollView.scrollerStyle == .overlay)
+        #expect(targetScrollView.autohidesScrollers)
+        #expect(!targetScrollView.drawsBackground)
+        #expect(unrelatedScrollView.scrollerStyle == .legacy)
+
+        // 2. Deferred attachment & .zero initial container size -> 50ms idempotent rescan enforces overlay
+        let deferredPair = NSView(frame: .zero)
+        let deferredEnforcerHost = NSView(frame: .zero)
+        let deferredEnforcer = HimalayaOverlayScroller.makeEnforcerView(hidden: false, strategy: .siblingFirst)
+        deferredEnforcerHost.addSubview(deferredEnforcer)
+        deferredPair.addSubview(deferredEnforcerHost)
+
+        // Simulate SwiftUI laying out frames and mounting the TextEditor PlatformViewHost asynchronously
+        let deferredEditorHost = NSView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        let deferredScrollView = NSScrollView(frame: NSRect(x: 0, y: 0, width: 320, height: 180))
+        deferredScrollView.hasVerticalScroller = true
+        deferredScrollView.scrollerStyle = .legacy
+        deferredScrollView.autohidesScrollers = false
+        deferredScrollView.drawsBackground = true
+        deferredEditorHost.addSubview(deferredScrollView)
+
+        deferredPair.frame = NSRect(x: 0, y: 0, width: 320, height: 180)
+        deferredEnforcerHost.frame = NSRect(x: 0, y: 0, width: 320, height: 180)
+        deferredEnforcer.frame = NSRect(x: 0, y: 0, width: 320, height: 180)
+        deferredPair.addSubview(deferredEditorHost)
+
+        try await Task.sleep(for: .milliseconds(100))
+
+        #expect(deferredScrollView.scrollerStyle == .overlay)
+        #expect(deferredScrollView.autohidesScrollers)
+        #expect(!deferredScrollView.drawsBackground)
+    }
+
     @Test("Sources/HimalayaApp contains zero raw SwiftUI ScrollView usages")
     func verifyAppContainsZeroRawScrollViews() throws {
         let appRoot = repoRoot.appendingPathComponent("Sources/HimalayaApp")

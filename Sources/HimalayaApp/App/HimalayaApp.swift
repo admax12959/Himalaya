@@ -42,6 +42,8 @@ struct HimalayaEntry {
 final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     private var policyMachine = AppPresentationPolicyMachine(initialState: .dockAndMenuBar)
     private var statusBarController: StatusBarController?
+    private weak var proxyHubViewModel: ProxyHubViewModel?
+    private weak var antigravityViewModel: AntigravityViewModel?
     private var onReopenMainWindow: (() -> Void)?
     private var isConfigured = false
 
@@ -97,6 +99,8 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         onReopenMainWindow: @escaping () -> Void
     ) {
         self.onReopenMainWindow = onReopenMainWindow
+        self.proxyHubViewModel = proxyHubViewModel
+        self.antigravityViewModel = antigravityViewModel
         guard !isConfigured else { return }
         isConfigured = true
 
@@ -149,8 +153,9 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         guard !hasVisibleMainWindow(excluding: closingWindow) else { return }
+        let wasFullScreen = closingWindow.styleMask.contains(.fullScreen)
         let effects = policyMachine.transition(event: .mainWindowVisibilityChanged(isVisible: false))
-        applyPresentation(effects: effects)
+        applyPresentation(effects: effects, deferAccessoryPolicy: wasFullScreen)
     }
 
     @objc private func handleWindowDidBecomeMain(_ notification: Notification) {
@@ -161,6 +166,12 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         handleMainWindowShown()
+        antigravityViewModel?.refreshDiskState()
+        if let proxyHubViewModel {
+            Task { @MainActor in
+                await proxyHubViewModel.refreshSingBoxStatus()
+            }
+        }
     }
 
     private func syncPresentationImmediately() {
@@ -168,20 +179,38 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.setActivationPolicy(policyMachine.isDockVisible ? .regular : .accessory)
     }
 
-    private func applyPresentation(effects: [AppPresentationPolicyMachine.Effect]) {
+    private func applyPresentation(
+        effects: [AppPresentationPolicyMachine.Effect],
+        deferAccessoryPolicy: Bool = false
+    ) {
         statusBarController?.setVisible(policyMachine.isMenuBarVisible)
         for effect in effects {
             switch effect {
             case .setActivationPolicyRegular:
                 NSApp.setActivationPolicy(.regular)
             case .setActivationPolicyAccessory:
-                NSApp.setActivationPolicy(.accessory)
+                if deferAccessoryPolicy {
+                    DispatchQueue.main.async { [weak self] in
+                        guard let self,
+                              !self.policyMachine.isDockVisible,
+                              !self.hasVisibleMainWindow()
+                        else {
+                            return
+                        }
+                        NSApp.setActivationPolicy(.accessory)
+                    }
+                } else {
+                    NSApp.setActivationPolicy(.accessory)
+                }
             case .activateAndOpenMainWindow:
                 for window in NSApp.windows where isMainWorkspaceWindow(window) && window.isMiniaturized {
                     window.deminiaturize(nil)
                 }
-                NSApp.activate(ignoringOtherApps: true)
                 onReopenMainWindow?()
+                NSApp.activate()
+                DispatchQueue.main.async {
+                    NSApp.activate()
+                }
             }
         }
     }
@@ -206,6 +235,7 @@ struct HimalayaDesktopApp: App {
     @State private var proxyHubViewModel: ProxyHubViewModel
     @State private var antigravityViewModel: AntigravityViewModel
     @State private var logsViewModel: LogsViewModel
+    @State private var appUpdateViewModel: AppUpdateViewModel
     @State private var navigationState = WorkspaceNavigationState()
     @State private var hasBootstrapped = false
 
@@ -214,13 +244,16 @@ struct HimalayaDesktopApp: App {
     init() {
         let paths = AppSupportPaths()
         let prefs = AppPreferencesController(paths: paths)
-        let proxyVM = ProxyHubViewModel(paths: paths)
-        let agVM = AntigravityViewModel(proxyHub: proxyVM, paths: paths)
+        let l10nProvider: @MainActor () -> L10n = { prefs.l10n }
+        let proxyVM = ProxyHubViewModel(paths: paths, l10nProvider: l10nProvider)
+        let agVM = AntigravityViewModel(proxyHub: proxyVM, paths: paths, l10nProvider: l10nProvider)
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
+        let updateVM = AppUpdateViewModel(proxyHub: proxyVM, enableIO: true)
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)
         _antigravityViewModel = State(initialValue: agVM)
         _logsViewModel = State(initialValue: logsVM)
+        _appUpdateViewModel = State(initialValue: updateVM)
     }
 
     var body: some Scene {
@@ -230,6 +263,7 @@ struct HimalayaDesktopApp: App {
                 proxyHubViewModel: proxyHubViewModel,
                 antigravityViewModel: antigravityViewModel,
                 logsViewModel: logsViewModel,
+                appUpdateViewModel: appUpdateViewModel,
                 navigationState: navigationState
             )
             .onAppear {
@@ -281,7 +315,7 @@ private struct WorkspaceCommands: Commands {
             .keyboardShortcut("s", modifiers: [.option, .command])
         }
 
-        CommandMenu("Workspace") {
+        CommandMenu(currentL10n.menuWorkspace) {
             ForEach(WorkspaceModuleRegistry.primaryModules) { @Sendable module in
                 WorkspaceModuleCommandButton(
                     moduleID: module.id,

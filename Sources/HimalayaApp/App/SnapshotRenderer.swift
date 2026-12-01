@@ -192,6 +192,11 @@ public enum SnapshotRenderer {
             enableIO: false,
             overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
         )
+        let updateVM = AppUpdateViewModel(
+            enableIO: false,
+            overrideVersion: "0.5.1",
+            overrideBuild: "51"
+        )
 
         let l10n = prefsCtrl.l10n
         let theme = HimalayaTheme(palette: prefs.palette, colorScheme: spec.colorScheme)
@@ -218,7 +223,11 @@ public enum SnapshotRenderer {
             case .logs:
                 LogsModuleView(viewModel: logsVM, l10n: l10n)
             case .settings:
-                SettingsModuleView(preferencesController: prefsCtrl, l10n: l10n)
+                SettingsModuleView(
+                    preferencesController: prefsCtrl,
+                    appUpdateViewModel: updateVM,
+                    l10n: l10n
+                )
             }
         }
         .frame(width: spec.size.width, height: spec.size.height)

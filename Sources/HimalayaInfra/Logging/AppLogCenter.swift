@@ -31,11 +31,74 @@ public struct AppLogSnapshot: Sendable, Equatable {
     }
 }
 
+/// Redacts sensitive credentials, query tokens, and Bearer headers before logging or persistence.
+public enum AppLogRedactor {
+    private static let urlCredentialsRegex: NSRegularExpression = {
+        // Matches scheme://userinfo@ (including scheme://user:pass@ and proxy URI credentials)
+        try! NSRegularExpression(
+            pattern: #"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@?#]+)@"#,
+            options: []
+        )
+    }()
+
+    private static let sensitiveQueryRegex: NSRegularExpression = {
+        // Matches ?token=..., &password=..., &api_key=..., &obfs-password=..., &secret=..., &auth=...
+        try! NSRegularExpression(
+            pattern: #"([?&](?:[A-Za-z0-9._-]*[_-])?(?:token|password|key|secret|auth)=)([^&#\s"'<>]+)"#,
+            options: [.caseInsensitive]
+        )
+    }()
+
+    private static let bearerTokenRegex: NSRegularExpression = {
+        try! NSRegularExpression(
+            pattern: #"\b(Bearer\s+)([^\s"';,]+)"#,
+            options: [.caseInsensitive]
+        )
+    }()
+
+    public static func redact(_ message: String) -> String {
+        guard !message.isEmpty else { return message }
+        var output = message
+        output = replace(in: output, using: urlCredentialsRegex, template: "$1***@")
+        output = replace(in: output, using: sensitiveQueryRegex, template: "$1***")
+        output = replace(in: output, using: bearerTokenRegex, template: "$1***")
+        return output
+    }
+
+    private static func replace(
+        in input: String,
+        using regex: NSRegularExpression,
+        template: String
+    ) -> String {
+        let range = NSRange(input.startIndex..<input.endIndex, in: input)
+        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: template)
+    }
+}
+
 /// Global thread-safe logging engine backed by an in-memory `CircularLogBuffer`,
 /// synchronous `os.Logger` forwarding, and serial FIFO JSONL disk persistence with
 /// automatic circular overwrite (`0600`, `O_NOFOLLOW`, atomic rename).
 public final class AppLogCenter: Sendable {
-    public static let shared = AppLogCenter()
+    /// Detects test runners and non-interactive CLI/smoke modes so `AppLogCenter.shared`
+    /// never pollutes or overwrites the host user's `himalaya.log`.
+    public static var isNonInteractiveOrTestEnvironment: Bool {
+        let processInfo = ProcessInfo.processInfo
+        let env = processInfo.environment
+        let args = processInfo.arguments
+        let procName = processInfo.processName
+        return NSClassFromString("XCTestCase") != nil
+            || env["XCTestConfigurationFilePath"] != nil
+            || procName.hasSuffix("PackageTests")
+            || procName.contains("xctest")
+            || procName.contains("swiftpm-testing")
+            || args.contains("--cli-status")
+            || args.contains("--dump-ui-snapshots")
+            || args.contains("--gui-smoke")
+    }
+
+    public static let shared = AppLogCenter(
+        enableDiskPersistence: !AppLogCenter.isNonInteractiveOrTestEnvironment
+    )
 
     public let paths: AppSupportPaths
     public let capacity: Int
@@ -55,9 +118,36 @@ public final class AppLogCenter: Sendable {
         var totalBytes: Int = 0
     }
 
+    /// Reused JSONEncoder exclusively owned and invoked on the serial `persistenceQueue`.
+    private final class SerialJSONLineEncoder: @unchecked Sendable {
+        private let encoder: JSONEncoder
+
+        init() {
+            let enc = JSONEncoder()
+            enc.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+            enc.dateEncodingStrategy = .custom { date, encoder in
+                var container = encoder.singleValueContainer()
+                try container.encode(AppLogCenter.formatTimestamp(date))
+            }
+            self.encoder = enc
+        }
+
+        func encodeLine(_ entry: AppLogEntry) -> Data? {
+            do {
+                var data = try encoder.encode(entry)
+                data.append(0x0A)
+                return data
+            } catch {
+                AppLogCenter.internalLogger.error("Failed encoding app log entry: \(error.localizedDescription, privacy: .private)")
+                return nil
+            }
+        }
+    }
+
     private let state: OSAllocatedUnfairLock<CoreState>
     private let diskState: OSAllocatedUnfairLock<DiskState>
     private let persistenceQueue: FIFOPersistenceQueue
+    private let persistenceEncoder: SerialJSONLineEncoder
     private let osLoggers: [AppLogCategory: Logger]
     private static let internalLogger = Logger(subsystem: "dev.himalaya.infra", category: "AppLogCenter")
 
@@ -76,6 +166,7 @@ public final class AppLogCenter: Sendable {
         self.maxDiskBytes = clampedMaxBytes
         self.enableDiskPersistence = enableDiskPersistence
         self.persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.logging.fifo")
+        self.persistenceEncoder = SerialJSONLineEncoder()
 
         var loggers: [AppLogCategory: Logger] = [:]
         for cat in AppLogCategory.allCases {
@@ -146,6 +237,7 @@ public final class AppLogCenter: Sendable {
         _ message: String
     ) {
         let now = Date()
+        let redactedMessage = AppLogRedactor.redact(message)
         let result = state.withLock { core -> (entry: AppLogEntry, observers: [@Sendable () -> Void])? in
             guard level >= core.minimumLevel else { return nil }
             let entry = AppLogEntry(
@@ -154,7 +246,7 @@ public final class AppLogCenter: Sendable {
                 level: level,
                 category: category,
                 source: source,
-                message: message
+                message: redactedMessage
             )
             core.nextEntryID &+= 1
             core.buffer.append(entry)
@@ -168,14 +260,18 @@ public final class AppLogCenter: Sendable {
 
         forwardToOSLogger(entry)
 
-        if enableDiskPersistence, let lineData = Self.encodeEntryLine(entry) {
+        if enableDiskPersistence {
             let logURL = paths.appLogURL
             let pathsRef = paths
             let maxLines = capacity
             let maxBytes = maxDiskBytes
             let diskBox = diskState
+            let encoderBox = persistenceEncoder
 
             persistenceQueue.enqueue {
+                guard let lineData = encoderBox.encodeLine(entry) else {
+                    return
+                }
                 Self.persistAppendedLine(
                     lineData,
                     to: logURL,
@@ -286,13 +382,13 @@ public final class AppLogCenter: Sendable {
         let logger = osLoggers[entry.category] ?? Self.internalLogger
         switch entry.level {
         case .debug:
-            logger.debug("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+            logger.debug("[\(entry.source, privacy: .public)] \(entry.message, privacy: .private)")
         case .info:
-            logger.info("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+            logger.info("[\(entry.source, privacy: .public)] \(entry.message, privacy: .private)")
         case .warning:
-            logger.warning("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+            logger.warning("[\(entry.source, privacy: .public)] \(entry.message, privacy: .private)")
         case .error:
-            logger.error("[\(entry.source, privacy: .public)] \(entry.message, privacy: .public)")
+            logger.error("[\(entry.source, privacy: .public)] \(entry.message, privacy: .private)")
         }
     }
 
@@ -301,23 +397,6 @@ public final class AppLogCenter: Sendable {
 
     private static func formatTimestamp(_ date: Date) -> String {
         iso8601FractionalStyle.format(date)
-    }
-
-    private static func encodeEntryLine(_ entry: AppLogEntry) -> Data? {
-        let encoder = JSONEncoder()
-        encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
-        encoder.dateEncodingStrategy = .custom { date, encoder in
-            var container = encoder.singleValueContainer()
-            try container.encode(Self.formatTimestamp(date))
-        }
-        do {
-            var data = try encoder.encode(entry)
-            data.append(0x0A)
-            return data
-        } catch {
-            internalLogger.error("Failed encoding app log entry: \(error.localizedDescription, privacy: .public)")
-            return nil
-        }
     }
 
     private static func decodeEntryLine(_ data: Data) -> AppLogEntry? {

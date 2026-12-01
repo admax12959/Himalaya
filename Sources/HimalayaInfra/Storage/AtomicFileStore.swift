@@ -3,6 +3,7 @@ import Darwin
 
 public enum AtomicFileStoreError: Error, Sendable, Equatable, LocalizedError {
     case symlinkRejected(String)
+    case nonRegularFileRejected(String)
     case openFailed(Int32, String)
     case writeFailed(Int32, String)
     case renameFailed(Int32, String)
@@ -10,6 +11,7 @@ public enum AtomicFileStoreError: Error, Sendable, Equatable, LocalizedError {
     public var errorDescription: String? {
         switch self {
         case .symlinkRejected(let path): return "Refused symlink at \(path)"
+        case .nonRegularFileRejected(let path): return "Refused non-regular file at \(path)"
         case .openFailed(let code, let path): return "Open failed (\(code)) at \(path)"
         case .writeFailed(let code, let path): return "Write failed (\(code)) at \(path)"
         case .renameFailed(let code, let path): return "Rename failed (\(code)) at \(path)"
@@ -17,20 +19,60 @@ public enum AtomicFileStoreError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
-/// Hardened file I/O with O_NOFOLLOW symlink rejection, 0600 permissions, fsync, and atomic rename.
+/// Hardened file I/O with recursive ancestor symlink rejection, FIFO/special-file rejection,
+/// 0600 permissions, fsync, and atomic rename.
 public enum AtomicFileStore {
+    /// Immutable macOS root-volume system symlinks (`/var -> private/var`, `/tmp -> private/tmp`, `/etc -> private/etc`).
+    private static let allowedRootSystemSymlinks: [String: String] = [
+        "/var": "private/var",
+        "/tmp": "private/tmp",
+        "/etc": "private/etc"
+    ]
+
     public static func rejectIfSymlink(at url: URL) throws {
-        var st = stat()
-        if lstat(url.path, &st) == 0 {
-            if (st.st_mode & S_IFMT) == S_IFLNK {
-                throw AtomicFileStoreError.symlinkRejected(url.path)
+        let homePath = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        var current = url.standardizedFileURL
+
+        while true {
+            let path = current.path
+            var st = stat()
+            if lstat(path, &st) == 0 {
+                if (st.st_mode & S_IFMT) == S_IFLNK {
+                    if isAllowedRootSystemSymlink(path: path, statInfo: st) {
+                        break
+                    }
+                    throw AtomicFileStoreError.symlinkRejected(path)
+                }
             }
+
+            if path == "/" || path == homePath || path.isEmpty {
+                break
+            }
+            let parent = current.deletingLastPathComponent().standardizedFileURL
+            if parent.path == path {
+                break
+            }
+            current = parent
         }
+    }
+
+    private static func isAllowedRootSystemSymlink(path: String, statInfo: stat) -> Bool {
+        guard statInfo.st_uid == 0,
+              let expectedTarget = allowedRootSystemSymlinks[path]
+        else {
+            return false
+        }
+        var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let len = readlink(path, &buf, buf.count - 1)
+        guard len > 0 else { return false }
+        let bytes = buf.prefix(len).map { UInt8(bitPattern: $0) }
+        guard let target = String(bytes: bytes, encoding: .utf8) else { return false }
+        return target == expectedTarget
     }
 
     public static func readData(at url: URL) throws -> Data {
         try rejectIfSymlink(at: url)
-        let fd = open(url.path, O_RDONLY | O_NOFOLLOW)
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else {
             let err = errno
             if err == ELOOP {
@@ -39,6 +81,14 @@ public enum AtomicFileStore {
             throw AtomicFileStoreError.openFailed(err, url.path)
         }
         defer { _ = close(fd) }
+
+        var st = stat()
+        guard fstat(fd, &st) == 0 else {
+            throw AtomicFileStoreError.openFailed(errno, url.path)
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw AtomicFileStoreError.nonRegularFileRejected(url.path)
+        }
 
         var data = Data()
         var buffer = [UInt8](repeating: 0, count: 16_384)
@@ -59,6 +109,7 @@ public enum AtomicFileStore {
         to url: URL,
         permissions: mode_t = 0o600
     ) throws {
+        try rejectIfSymlink(at: url)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(
             at: dir,

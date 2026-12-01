@@ -63,7 +63,17 @@ echo "${CLI_JSON}" | python3 -m json.tool > /dev/null
 echo "${CLI_JSON}"
 
 if [[ "${RUN_GUI_SMOKE}" -eq 1 ]]; then
-    echo "=== Optional GUI Liveness Smoke (compile_and_run.sh --auto-stop) ==="
+    echo "=== Optional GUI Smoke (--gui-smoke JSON contract & compile_and_run.sh --auto-stop) ==="
+    GUI_SMOKE_JSON="$("${APP_EXEC}" --gui-smoke)"
+    echo "${GUI_SMOKE_JSON}"
+    echo "${GUI_SMOKE_JSON}" | python3 -c '
+import json, sys
+report = json.load(sys.stdin)
+assert report.get("guiSmoke") == "ok", f"guiSmoke != ok: {report}"
+failures = report.get("failures")
+assert not failures, f"guiSmoke failures: {failures}"
+assert report.get("allOverlayScrollersOK") is True, f"allOverlayScrollersOK != True: {report}"
+'
     bash "${ROOT_DIR}/scripts/compile_and_run.sh" --auto-stop
 fi
 

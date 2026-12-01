@@ -1,0 +1,350 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.5.2). Leave empty to use v<MARKETING_VERSION> from version.env.'
+        required: false
+        type: string
+        default: ''
+      prerelease:
+        description: 'Mark GitHub Release as a prerelease'
+        required: false
+        type: boolean
+        default: false
+      draft:
+        description: 'Create GitHub Release as a draft'
+        required: false
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}-${{ inputs.tag || 'auto' }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build, Verify & Publish macOS Release
+    runs-on: macos-15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Resolve and validate release metadata
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+
+          if [[ ! -f version.env ]]; then
+            echo "::error::Missing version.env in repository root."
+            exit 1
+          fi
+          # shellcheck disable=SC1091
+          source version.env
+
+          APP_NAME="${APP_NAME:-Himalaya}"
+          MARKETING_VERSION="${MARKETING_VERSION:?MARKETING_VERSION is required in version.env}"
+          BUILD_NUMBER="${BUILD_NUMBER:-0}"
+          MACOS_MIN_VERSION="${MACOS_MIN_VERSION:-14.0}"
+
+          TRIMMED_TAG="${INPUT_TAG#"${INPUT_TAG%%[![:space:]]*}"}"
+          TRIMMED_TAG="${TRIMMED_TAG%"${TRIMMED_TAG##*[![:space:]]}"}"
+
+          if [[ -n "${TRIMMED_TAG}" ]]; then
+            RELEASE_TAG="${TRIMMED_TAG}"
+          elif [[ "${EVENT_NAME}" == "push" && "${REF_TYPE}" == "tag" ]]; then
+            RELEASE_TAG="${REF_NAME}"
+          else
+            RELEASE_TAG="v${MARKETING_VERSION}"
+          fi
+
+          TAG_REGEX='^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+          if [[ ! "${RELEASE_TAG}" =~ ${TAG_REGEX} ]]; then
+            echo "::error::Invalid release tag '${RELEASE_TAG}'. Expected format matching ${TAG_REGEX} (e.g. v0.5.2 or v0.5.2-rc.1)."
+            exit 1
+          fi
+
+          if [[ "${RELEASE_TAG}" != "v${MARKETING_VERSION}" && "${RELEASE_TAG}" != "v${MARKETING_VERSION}-"* ]]; then
+            echo "::error::Release tag (${RELEASE_TAG}) does not match version.env (v${MARKETING_VERSION}); refusing to publish to prevent an infinite client update loop."
+            exit 1
+          fi
+
+          if [[ "${EVENT_NAME}" == "workflow_dispatch" ]]; then
+            if [[ "${INPUT_PRERELEASE:-false}" == "true" ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+            if [[ "${INPUT_DRAFT:-false}" == "true" ]]; then
+              IS_DRAFT="true"
+            else
+              IS_DRAFT="false"
+            fi
+          else
+            IS_DRAFT="false"
+            if [[ "${RELEASE_TAG}" == *-* ]]; then
+              IS_PRERELEASE="true"
+            else
+              IS_PRERELEASE="false"
+            fi
+          fi
+
+          {
+            echo "release_tag=${RELEASE_TAG}"
+            echo "app_name=${APP_NAME}"
+            echo "marketing_version=${MARKETING_VERSION}"
+            echo "build_number=${BUILD_NUMBER}"
+            echo "macos_min_version=${MACOS_MIN_VERSION}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "is_draft=${IS_DRAFT}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Resolved release metadata:"
+          echo "  Tag:         ${RELEASE_TAG}"
+          echo "  App:         ${APP_NAME} ${MARKETING_VERSION} (build ${BUILD_NUMBER}, macOS ${MACOS_MIN_VERSION}+)"
+          echo "  Prerelease:  ${IS_PRERELEASE}"
+          echo "  Draft:       ${IS_DRAFT}"
+
+      - name: Run 6-stage verification pipeline and build DMG
+        run: bash scripts/verify_all.sh --dmg
+
+      - name: Stage versioned release artifacts
+        id: package
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+        run: |
+          set -euo pipefail
+
+          ARCH="$(uname -m)"
+          DMG_NAME="${APP_NAME}-${RELEASE_TAG}-macos-${ARCH}.dmg"
+          SHA_NAME="${DMG_NAME}.sha256"
+
+          rm -rf build/release
+          mkdir -p build/release
+          cp "build/${APP_NAME}.dmg" "build/release/${DMG_NAME}"
+
+          (
+            cd build/release
+            shasum -a 256 "${DMG_NAME}" > "${SHA_NAME}"
+            shasum -a 256 -c "${SHA_NAME}"
+          )
+
+          DMG_SHA256="$(awk '{print $1}' "build/release/${SHA_NAME}")"
+          DMG_SIZE="$(du -h "build/release/${DMG_NAME}" | awk '{print $1}')"
+          GIT_SHA_SHORT="$(git rev-parse --short HEAD)"
+
+          {
+            echo "arch=${ARCH}"
+            echo "dmg_name=${DMG_NAME}"
+            echo "sha_name=${SHA_NAME}"
+            echo "dmg_sha256=${DMG_SHA256}"
+            echo "dmg_size=${DMG_SIZE}"
+            echo "git_sha_short=${GIT_SHA_SHORT}"
+          } >> "${GITHUB_OUTPUT}"
+
+          ls -lh build/release
+          cat "build/release/${SHA_NAME}"
+
+      - name: Upload workflow release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: himalaya-release-${{ steps.meta.outputs.release_tag }}
+          path: build/release/*
+          retention-days: 30
+          if-no-files-found: error
+
+      - name: Generate bilingual release notes
+        env:
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          MARKETING_VERSION: ${{ steps.meta.outputs.marketing_version }}
+          BUILD_NUMBER: ${{ steps.meta.outputs.build_number }}
+          MACOS_MIN_VERSION: ${{ steps.meta.outputs.macos_min_version }}
+          ARCH: ${{ steps.package.outputs.arch }}
+          DMG_NAME: ${{ steps.package.outputs.dmg_name }}
+          SHA_NAME: ${{ steps.package.outputs.sha_name }}
+          DMG_SHA256: ${{ steps.package.outputs.dmg_sha256 }}
+          DMG_SIZE: ${{ steps.package.outputs.dmg_size }}
+          GIT_SHA_SHORT: ${{ steps.package.outputs.git_sha_short }}
+          GIT_SHA_FULL: ${{ github.sha }}
+          REPO_URL: ${{ github.server_url }}/${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY' > build/release-notes.md
+          import os
+          import textwrap
+
+          app = os.environ["APP_NAME"]
+          tag = os.environ["RELEASE_TAG"]
+          ver = os.environ["MARKETING_VERSION"]
+          build_num = os.environ["BUILD_NUMBER"]
+          min_os = os.environ["MACOS_MIN_VERSION"]
+          arch = os.environ["ARCH"]
+          dmg = os.environ["DMG_NAME"]
+          sha_file = os.environ["SHA_NAME"]
+          sha256 = os.environ["DMG_SHA256"]
+          dmg_size = os.environ["DMG_SIZE"]
+          git_short = os.environ["GIT_SHA_SHORT"]
+          git_full = os.environ["GIT_SHA_FULL"]
+          repo_url = os.environ["REPO_URL"]
+          run_id = os.environ["RUN_ID"]
+          run_attempt = os.environ["RUN_ATTEMPT"]
+
+          run_url = f"{repo_url}/actions/runs/{run_id}"
+          commit_url = f"{repo_url}/commit/{git_full}"
+
+          notes = textwrap.dedent(f"""\
+          ## {app} {tag}
+
+          | Item / 项目 | Value / 详情 |
+          | --- | --- |
+          | **Release Tag / 发布标签** | `{tag}` |
+          | **App Version / 应用版本** | `{ver}` (Build `{build_num}`) |
+          | **Architecture / 架构** | `macos-{arch}` (macOS {min_os}+) |
+          | **Artifact / 安装包** | `{dmg}` ({dmg_size}) |
+          | **Commit / 提交** | [`{git_short}`]({commit_url}) |
+          | **Workflow Run / 构建溯源** | [Actions Run #{run_id} (attempt {run_attempt})]({run_url}) |
+
+          ---
+
+          ### SHA-256 校验 / Checksum Verification
+
+          ```text
+          {sha256}  {dmg}
+          ```
+
+          将 `{dmg}` 与 `{sha_file}` 下载到同一目录后，在终端执行校验 / Download both files to the same directory and verify:
+
+          ```bash
+          shasum -a 256 -c {sha_file}
+          ```
+
+          或单独计算 DMG 摘要核对 / Or compute the DMG checksum directly:
+
+          ```bash
+          shasum -a 256 {dmg}
+          ```
+
+          ---
+
+          ### 安装与 macOS 隔离放行步骤（简体中文）
+
+          > **说明**：本发行版采用 Apple TN2206 由内向外 Ad-Hoc 签名（未使用付费 Apple Developer ID 公证）。从浏览器下载后，macOS Gatekeeper 会自动附加 `com.apple.quarantine` 隔离属性，直接打开可能提示「无法验证开发者」或「已损坏」。请按以下步骤安全放行：
+
+          1. **（若打开 DMG 被拦截）移除 DMG 隔离属性**：
+             ```bash
+             xattr -dr com.apple.quarantine ~/Downloads/{dmg}
+             ```
+          2. **安装应用**：双击打开 `{dmg}`，将 `{app}.app` 拖入 `Applications`（应用程序）目录。
+          3. **移除应用程序隔离属性（必需）**：
+             ```bash
+             xattr -dr com.apple.quarantine /Applications/{app}.app
+             ```
+          4. **启动应用**：打开 `/Applications/{app}.app`。若系统仍弹出安全提示，请前往 **系统设置 → 隐私与安全性**，在页面底部点击 **仍要打开**。
+
+          ---
+
+          ### Installation & macOS Quarantine Clearance (English)
+
+          > **Note**: This release is inside-out ad-hoc signed per Apple TN2206 without paid Apple Developer ID notarization. macOS Gatekeeper attaches `com.apple.quarantine` to downloaded files and may warn that the app cannot be verified or is damaged. Follow these steps to clear quarantine safely:
+
+          1. **(Optional, if opening the DMG is blocked)** Clear quarantine from the downloaded DMG:
+             ```bash
+             xattr -dr com.apple.quarantine ~/Downloads/{dmg}
+             ```
+          2. **Install the app**: Open `{dmg}` and drag `{app}.app` into `/Applications`.
+          3. **Clear quarantine from the installed app (required)**:
+             ```bash
+             xattr -dr com.apple.quarantine /Applications/{app}.app
+             ```
+          4. **Launch**: Open `/Applications/{app}.app`. If macOS still prompts, go to **System Settings → Privacy & Security** and click **Open Anyway**.
+
+          ---
+
+          ### 构建与验证门禁 / Verification Gate
+
+          此发行包已通过 `bash scripts/verify_all.sh --dmg` 全部 6 阶段验证（C11 `-Wall -Wextra -Werror`、Swift 6 `-warnings-as-errors`、Formal/Property/Contract/E2E 测试、DisplayLink 静态安全门禁、Apple TN2206 由内向外签名与 `hdiutil verify` 镜像校验）。构建日志详见 [Workflow Run #{run_id}]({run_url})。
+
+          Built and verified via all 6 stages of `bash scripts/verify_all.sh --dmg` (C11 `-Wall -Wextra -Werror`, Swift 6 `-warnings-as-errors`, Formal/Property/Contract/E2E tests, DisplayLink static safety gate, Apple TN2206 inside-out signing, and `hdiutil verify`). Full build log: [Workflow Run #{run_id}]({run_url}).
+          """)
+
+          print(notes.strip())
+          PY
+          cat build/release-notes.md
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          APP_NAME: ${{ steps.meta.outputs.app_name }}
+          RELEASE_TAG: ${{ steps.meta.outputs.release_tag }}
+          DMG_NAME: ${{ steps.package.outputs.dmg_name }}
+          SHA_NAME: ${{ steps.package.outputs.sha_name }}
+          DMG_SHA256: ${{ steps.package.outputs.dmg_sha256 }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          IS_DRAFT: ${{ steps.meta.outputs.is_draft }}
+          TARGET_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          RELEASE_TITLE="${APP_NAME} ${RELEASE_TAG}"
+          DMG_PATH="build/release/${DMG_NAME}"
+          SHA_PATH="build/release/${SHA_NAME}"
+
+          if gh release view "${RELEASE_TAG}" >/dev/null 2>&1; then
+            echo "Release ${RELEASE_TAG} already exists; uploading assets (--clobber) and updating metadata..."
+            gh release upload "${RELEASE_TAG}" "${DMG_PATH}" "${SHA_PATH}" --clobber
+            gh release edit "${RELEASE_TAG}" \
+              --title "${RELEASE_TITLE}" \
+              --notes-file build/release-notes.md \
+              --prerelease="${IS_PRERELEASE}" \
+              --draft="${IS_DRAFT}"
+          else
+            echo "Creating new GitHub Release ${RELEASE_TAG}..."
+            CREATE_ARGS=(
+              "${RELEASE_TAG}"
+              "${DMG_PATH}"
+              "${SHA_PATH}"
+              --title "${RELEASE_TITLE}"
+              --notes-file build/release-notes.md
+              --target "${TARGET_SHA}"
+            )
+            if [[ "${IS_PRERELEASE}" == "true" ]]; then
+              CREATE_ARGS+=(--prerelease)
+            fi
+            if [[ "${IS_DRAFT}" == "true" ]]; then
+              CREATE_ARGS+=(--draft)
+            fi
+            gh release create "${CREATE_ARGS[@]}"
+          fi
+
+          RELEASE_URL="$(gh release view "${RELEASE_TAG}" --json url -q .url)"
+          echo "Published GitHub Release: ${RELEASE_URL}"
+
+          {
+            echo "### ${RELEASE_TITLE} Published"
+            echo ""
+            echo "- **Release URL**: ${RELEASE_URL}"
+            echo "- **DMG**: \`${DMG_NAME}\`"
+            echo "- **SHA-256**: \`${DMG_SHA256}\`"
+            echo "- **Prerelease**: \`${IS_PRERELEASE}\`"
+            echo "- **Draft**: \`${IS_DRAFT}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"

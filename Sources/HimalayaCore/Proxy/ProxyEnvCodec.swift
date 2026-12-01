@@ -2,27 +2,33 @@ import Foundation
 
 public enum ProxyEnvCodec {
     public static func encode(config: ProxyConfig) -> String {
-        let host = config.normalizedHost.isEmpty ? "127.0.0.1" : config.normalizedHost
-        let formattedHost = config.formattedHostForURL
-        let socks = config.effectiveSocksPort
-        let http = config.effectiveHttpPort
-        let https = config.effectiveHttpsPort
+        let host = sanitizeValue(config.normalizedHost.isEmpty ? "127.0.0.1" : config.normalizedHost)
+        let formattedHost = sanitizeValue(config.formattedHostForURL.isEmpty ? "127.0.0.1" : config.formattedHostForURL)
+        let socks = max(0, config.effectiveSocksPort)
+        let http = max(0, config.effectiveHttpPort)
+        let https = max(0, config.effectiveHttpsPort)
         let noProxy = sanitizeValue(config.noProxy)
 
-        let lines: [String] = [
+        var lines: [String] = [
             "# Himalaya managed proxy.env — hot-reloaded by HimalayaGateLauncher",
-            "HIMALAYA_PROXY_HOST=\(quote(sanitizeValue(host)))",
+            "HIMALAYA_PROXY_HOST=\(quote(host))",
             "HIMALAYA_PROXY_PORT=\(socks)",
             "HIMALAYA_HTTP_PORT=\(http)",
             "HIMALAYA_HTTPS_PORT=\(https)",
             "HIMALAYA_NO_PROXY=\(quote(noProxy))",
             "HIMALAYA_GATE_ENABLED=\(config.preLaunchGateEnabled ? "1" : "0")",
-            "HIMALAYA_BLOCK_UDP=\(config.blockUDP ? "1" : "0")",
-            "ALL_PROXY=\(quote("socks5h://\(formattedHost):\(socks)"))",
-            "HTTP_PROXY=\(quote("http://\(formattedHost):\(http)"))",
-            "HTTPS_PROXY=\(quote("http://\(formattedHost):\(https)"))",
-            "NO_PROXY=\(quote(noProxy))"
+            "HIMALAYA_BLOCK_UDP=\(config.blockUDP ? "1" : "0")"
         ]
+        if socks > 0 {
+            lines.append("ALL_PROXY=\(quote("socks5h://\(formattedHost):\(socks)"))")
+        }
+        if http > 0 {
+            lines.append("HTTP_PROXY=\(quote("http://\(formattedHost):\(http)"))")
+        }
+        if https > 0 {
+            lines.append("HTTPS_PROXY=\(quote("http://\(formattedHost):\(https)"))")
+        }
+        lines.append("NO_PROXY=\(quote(noProxy))")
         return lines.joined(separator: "\n") + "\n"
     }
 

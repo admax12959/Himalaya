@@ -381,7 +381,7 @@ struct InfraContractTests {
         let nodes = SingBoxSubscriptionParser.parse("anytls://pw@1.1.1.1:443#N1")
         let goodProfile = SingBoxProfileConfig(listenPort: 2081, parsedNodes: nodes)
 
-        let firstJSON = try await ctrl.compileValidateAndInstallConfig(profile: goodProfile, resolvePublicIPv4: false)
+        let firstJSON = try await ctrl.compileValidateAndInstallConfig(profile: goodProfile)
         #expect(firstJSON.contains("N1"))
         #expect(await ctrl.readCurrentConfigText() == firstJSON)
 
@@ -389,7 +389,7 @@ struct InfraContractTests {
         var badProfile = goodProfile
         badProfile.customTemplateJSON = "{\"inbounds\":[],\"outbounds\":[\"REJECT_ME\",\"{{SUBSCRIPTION_OUTBOUNDS}}\"]}"
         await #expect(throws: ManagedSingBoxError.self) {
-            _ = try await ctrl.compileValidateAndInstallConfig(profile: badProfile, resolvePublicIPv4: false)
+            _ = try await ctrl.compileValidateAndInstallConfig(profile: badProfile)
         }
         #expect(await ctrl.readCurrentConfigText() == firstJSON)
     }
@@ -488,7 +488,7 @@ struct InfraContractTests {
         #expect(!directPlanUDPOff.arguments.contains("--disable-quic"))
     }
 
-    @Test("19. Real sing-box binary validates failClosed2081 & smartRouting2081 across all 6 protocols + node-hosts")
+    @Test("19. Real sing-box binary validates failClosed2081 & smartRouting2081 across all 6 protocols with dns-remote DoH")
     func realSingBoxCheckContract() async throws {
         let fm = FileManager.default
         let candidatePaths = [
@@ -537,12 +537,6 @@ struct InfraContractTests {
         let nodes = SingBoxSubscriptionParser.parse(rawSubscription, singBoxVersion: version)
         #expect(nodes.count == 6)
 
-        let resolvedNodeHosts: [String: [String]] = [
-            "anytls.example.com": ["1.1.1.1"],
-            "vless.example.com": ["8.8.8.8", "8.8.4.4"],
-            "hy2.example.com": ["9.9.9.9"]
-        ]
-
         for mode in [SingBoxRoutingMode.failClosed2081, SingBoxRoutingMode.smartRouting2081] {
             let profile = SingBoxProfileConfig(
                 listenPort: 2081,
@@ -551,9 +545,11 @@ struct InfraContractTests {
             )
             let compiled = try SingBoxTemplateCompiler.compile(
                 profile: profile,
-                resolvedNodeHosts: resolvedNodeHosts,
                 singBoxVersion: version
             )
+            #expect(compiled.contains("\"dns-remote\""))
+            #expect(!compiled.contains("\"node-hosts\""))
+
             let cfgURL = dir.appendingPathComponent("config-\(mode.rawValue).json")
             try AtomicFileStore.writeAtomically(Data(compiled.utf8), to: cfgURL, permissions: 0o600)
 
@@ -690,5 +686,427 @@ struct InfraContractTests {
             enableDiskPersistence: true
         )
         #expect(reloadedAfterClear.snapshot().entries.isEmpty)
+    }
+
+    @Test("21. AtomicFileStore rejects FIFO named pipe without hanging, rejects ancestor symlinks, and AppSupportPaths tightens 0700")
+    func atomicFileStoreFIFOAndAncestorSymlinkContract() throws {
+        let dir = try makeTempDir("fifo-ancestor")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Named pipe (FIFO) MUST be rejected immediately without blocking on O_RDONLY
+        let fifoURL = dir.appendingPathComponent("trap.fifo")
+        #expect(mkfifo(fifoURL.path, 0o600) == 0)
+        let t0 = CFAbsoluteTimeGetCurrent()
+        do {
+            _ = try AtomicFileStore.readData(at: fifoURL)
+            Issue.record("Expected nonRegularFileRejected when reading FIFO")
+        } catch let err as AtomicFileStoreError {
+            #expect(err == .nonRegularFileRejected(fifoURL.path))
+        }
+        #expect((CFAbsoluteTimeGetCurrent() - t0) < 0.5)
+
+        // 2. Ancestor directory symlink MUST be rejected on both write and read
+        let realDir = dir.appendingPathComponent("real-dir", isDirectory: true)
+        let linkDir = dir.appendingPathComponent("link-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: linkDir, withDestinationURL: realDir)
+
+        let existingFile = realDir.appendingPathComponent("secret.txt")
+        try Data("keep".utf8).write(to: existingFile)
+
+        let viaSymlinkNested = linkDir.appendingPathComponent("sub/new.txt")
+        #expect(throws: AtomicFileStoreError.self) {
+            try AtomicFileStore.writeAtomically(Data("bad".utf8), to: viaSymlinkNested)
+        }
+        let viaSymlinkExisting = linkDir.appendingPathComponent("secret.txt")
+        #expect(throws: AtomicFileStoreError.self) {
+            _ = try AtomicFileStore.readData(at: viaSymlinkExisting)
+        }
+
+        // 3. AppSupportPaths.ensureBaseDirectories tightens pre-existing 0755 directories to 0700
+        let rootDir = dir.appendingPathComponent("tighten-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: rootDir, withIntermediateDirectories: true)
+        #expect(chmod(rootDir.path, 0o755) == 0)
+
+        let paths = AppSupportPaths(rootURL: rootDir)
+        try paths.ensureBaseDirectories()
+
+        var st = stat()
+        #expect(lstat(paths.rootURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o700)
+        #expect(lstat(paths.logsDirectoryURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o700)
+    }
+
+    @Test("22. AppLogRedactor scrubs credentials/query secrets/Bearer and AppLogCenter.shared disables disk persistence in tests")
+    func appLogRedactorAndSharedTestIsolationContract() async throws {
+        // Test environment isolation: AppLogCenter.shared MUST NOT write to host himalaya.log
+        #expect(AppLogCenter.isNonInteractiveOrTestEnvironment == true)
+        #expect(AppLogCenter.shared.enableDiskPersistence == false)
+
+        // URL credentials + query parameters + Bearer token redaction
+        let sensitive = "GET https://alice:s3cr3t@sub.example.com/feed?token=tok123&password=pw99&api_key=k_abc&secret=s_xyz&auth=a_777&port=2081 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
+        let redacted = AppLogRedactor.redact(sensitive)
+        #expect(!redacted.contains("alice:s3cr3t"))
+        #expect(!redacted.contains("tok123"))
+        #expect(!redacted.contains("pw99"))
+        #expect(!redacted.contains("k_abc"))
+        #expect(!redacted.contains("s_xyz"))
+        #expect(!redacted.contains("a_777"))
+        #expect(!redacted.contains("eyJhbGciOiJIUzI1NiJ9"))
+        #expect(redacted.contains("https://***@sub.example.com/feed"))
+        #expect(redacted.contains("token=***"))
+        #expect(redacted.contains("password=***"))
+        #expect(redacted.contains("api_key=***"))
+        #expect(redacted.contains("secret=***"))
+        #expect(redacted.contains("auth=***"))
+        #expect(redacted.contains("port=2081"))
+        #expect(redacted.contains("Bearer ***"))
+
+        let proxyURI = "Imported anytls://my:colon:pass@node.example.com:443?obfs-password=obfsecret#HK"
+        let redactedURI = AppLogRedactor.redact(proxyURI)
+        #expect(!redactedURI.contains("my:colon:pass"))
+        #expect(!redactedURI.contains("obfsecret"))
+        #expect(redactedURI.contains("anytls://***@node.example.com:443"))
+        #expect(redactedURI.contains("obfs-password=***"))
+
+        let benign = "Connected to 127.0.0.1:2081 (contact ops@example.com)"
+        #expect(AppLogRedactor.redact(benign) == benign)
+
+        // AppLogCenter.log applies redaction to both memory and background-encoded JSONL disk persistence
+        let dir = try makeTempDir("applog-redact")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let center = AppLogCenter(
+            paths: AppSupportPaths(rootURL: dir),
+            capacity: 10,
+            maxDiskBytes: 4096,
+            minimumLevel: .debug,
+            enableDiskPersistence: true
+        )
+        center.info(category: .singBox, source: "Sub", "Fetching https://u:p@host.test/s?token=topsecret Bearer xyz987")
+        await center.flushPersistence()
+
+        let entry = try #require(center.snapshot().entries.first)
+        #expect(!entry.message.contains("u:p"))
+        #expect(!entry.message.contains("topsecret"))
+        #expect(!entry.message.contains("xyz987"))
+
+        let diskText = String(data: try AtomicFileStore.readData(at: center.paths.appLogURL), encoding: .utf8) ?? ""
+        #expect(!diskText.contains("topsecret"))
+        #expect(!diskText.contains("xyz987"))
+        #expect(diskText.contains("token=***"))
+        #expect(diskText.contains("Bearer ***"))
+    }
+
+    @Test("23. RuntimeBuilder Mach-O classification, manifest freshness, app-update.yml deletion, stale staging sweep & bundled payload guard")
+    func runtimeBuilderManifestAndMachOContract() async throws {
+        let dir = try makeTempDir("runtime-manifest")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+
+        // 1. Packaged .app MUST NEVER fall back to CWD ./build/c
+        let emptyResources = dir.appendingPathComponent("empty-res", isDirectory: true)
+        try fm.createDirectory(at: emptyResources, withIntermediateDirectories: true)
+        let fakeCwd = dir.appendingPathComponent("fake-cwd", isDirectory: true)
+        let fakeBuildC = fakeCwd.appendingPathComponent("build/c", isDirectory: true)
+        try fm.createDirectory(at: fakeBuildC, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("dylib".utf8), to: fakeBuildC.appendingPathComponent("libhimalaya_proxy.dylib"), permissions: 0o755)
+        try AtomicFileStore.writeAtomically(Data("#!/bin/sh\n".utf8), to: fakeBuildC.appendingPathComponent("HimalayaGateLauncher"), permissions: 0o755)
+
+        #expect(
+            RuntimePayloads.locateDefault(
+                bundlePath: "/Applications/Himalaya.app",
+                resourceURL: emptyResources,
+                currentDirectoryPath: fakeCwd.path
+            ) == nil
+        )
+        #expect(
+            RuntimePayloads.locateDefault(
+                bundlePath: "/tmp/himalaya-cli",
+                resourceURL: emptyResources,
+                currentDirectoryPath: fakeCwd.path
+            ) != nil
+        )
+
+        // 2. Locate real built C11 payloads from repo root (built by scripts/build_c.sh)
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let buildCDir = repoRoot.appendingPathComponent("build/c", isDirectory: true)
+        let dylibURL = buildCDir.appendingPathComponent("libhimalaya_proxy.dylib")
+        let launcherURL = buildCDir.appendingPathComponent("HimalayaGateLauncher")
+        let testTargetURL = buildCDir.appendingPathComponent("himalaya_test_target")
+        guard fm.fileExists(atPath: dylibURL.path),
+              fm.isExecutableFile(atPath: launcherURL.path),
+              fm.isExecutableFile(atPath: testTargetURL.path)
+        else {
+            Issue.record("Missing C11 payloads in build/c; run bash scripts/build_c.sh first")
+            return
+        }
+
+        // Verify Mach-O classifier distinguishes MH_EXECUTE, MH_DYLIB, JS script (+x), and symlinks
+        #expect(RuntimeBuilder.classifyMachO(at: launcherURL) == .execute)
+        #expect(RuntimeBuilder.classifyMachO(at: testTargetURL) == .execute)
+        #expect(RuntimeBuilder.classifyMachO(at: dylibURL) == .dylibOrBundle)
+
+        let jsScript = dir.appendingPathComponent("chrome-devtools.js")
+        try AtomicFileStore.writeAtomically(Data("#!/usr/bin/env node\nconsole.log('ok');\n".utf8), to: jsScript, permissions: 0o755)
+        #expect(RuntimeBuilder.classifyMachO(at: jsScript) == .nonMachO)
+
+        let symExec = dir.appendingPathComponent("symlink-exec")
+        try fm.createSymbolicLink(at: symExec, withDestinationURL: launcherURL)
+        #expect(RuntimeBuilder.classifyMachO(at: symExec) == .nonMachO)
+
+        // 3. Build an isolated mock .app with Resources/app-update.yml + Resources/bin/* (exec + js)
+        let sourceApp = dir.appendingPathComponent("MockTarget.app", isDirectory: true)
+        let macOSDir = sourceApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let resourcesBinDir = sourceApp.appendingPathComponent("Contents/Resources/bin", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resourcesBinDir, withIntermediateDirectories: true)
+
+        let sourceExec = macOSDir.appendingPathComponent("MockTarget")
+        try fm.copyItem(at: testTargetURL, to: sourceExec)
+        try fm.copyItem(at: testTargetURL, to: resourcesBinDir.appendingPathComponent("helper-bin"))
+        try fm.copyItem(at: jsScript, to: resourcesBinDir.appendingPathComponent("chrome-devtools.js"))
+        try Data("provider: generic\nurl: https://example.com\n".utf8)
+            .write(to: sourceApp.appendingPathComponent("Contents/Resources/app-update.yml"))
+
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>MockTarget</string>
+            <key>CFBundleIdentifier</key><string>dev.himalaya.mock.runtime</string>
+            <key>CFBundleName</key><string>MockTarget</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>1.2.3</string>
+            <key>CFBundleVersion</key><string>42</string>
+        </dict></plist>
+        """
+        try Data(infoPlist.utf8).write(to: sourceApp.appendingPathComponent("Contents/Info.plist"))
+
+        let supportPaths = AppSupportPaths(rootURL: dir.appendingPathComponent("support", isDirectory: true))
+        try supportPaths.ensureBaseDirectories()
+
+        // Plant a stale .staging-* orphan directory to confirm prepareStaging sweeps it
+        let staleStaging = supportPaths.runtimeDirectoryURL.appendingPathComponent(".staging-orphan-old", isDirectory: true)
+        try fm.createDirectory(at: staleStaging, withIntermediateDirectories: true)
+
+        let builder = RuntimeBuilder(paths: supportPaths)
+        let payloads = RuntimePayloads(interposeDylibURL: dylibURL, gateLauncherURL: launcherURL)
+        let runtimeApp = try await builder.buildIsolatedCopyAsync(sourceAppURL: sourceApp, payloads: payloads)
+
+        // Stale staging swept
+        #expect(!fm.fileExists(atPath: staleStaging.path))
+        // app-update.yml completely deleted (not 0-byte)
+        #expect(!fm.fileExists(atPath: runtimeApp.appendingPathComponent("Contents/Resources/app-update.yml").path))
+        // JS script untouched
+        let copiedJS = try String(contentsOf: runtimeApp.appendingPathComponent("Contents/Resources/bin/chrome-devtools.js"), encoding: .utf8)
+        #expect(copiedJS.contains("console.log('ok')"))
+
+        // Manifest written with schemaVersion == 2
+        let manifestURL = runtimeApp.appendingPathComponent("Contents/Resources/\(RuntimeBuilder.runtimeManifestFileName)")
+        let manifest = try AtomicFileStore.readJSON(RuntimeManifest.self, from: manifestURL)
+        #expect(manifest.schemaVersion == RuntimeBuilder.runtimeManifestSchemaVersion)
+        #expect(manifest.schemaVersion == 2)
+        #expect(manifest.sourceShortVersion == "1.2.3")
+        #expect(manifest.sourceBundleVersion == "42")
+
+        // Real executable bound to original CFBundleIdentifier
+        let realExecURL = runtimeApp.appendingPathComponent("Contents/MacOS/MockTarget.real")
+        let codesignInfo = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["-dvv", realExecURL.path],
+            timeout: .seconds(10)
+        )
+        #expect(codesignInfo.exitCode == 0)
+        #expect((codesignInfo.stderr + codesignInfo.stdout).contains("Identifier=dev.himalaya.mock.runtime"))
+
+        // Freshness check returns true while source is unchanged
+        #expect(await builder.isRuntimeUpToDate(sourceAppURL: sourceApp, runtimeAppURL: runtimeApp) == true)
+
+        // Updating source executable mtime invalidates freshness check
+        let futureDate = Date().addingTimeInterval(10)
+        try fm.setAttributes([.modificationDate: futureDate], ofItemAtPath: sourceExec.path)
+        #expect(await builder.isRuntimeUpToDate(sourceAppURL: sourceApp, runtimeAppURL: runtimeApp) == false)
+    }
+
+    @Test("24. ManagedSingBoxController enforces HTTPS/loopback, streaming 2MB cap, fail-closed proxy, SHA-256 & exact argv0 matching")
+    func singBoxDownloadSecurityAndProcessMatchingContract() async throws {
+        // 1. URL scheme validation
+        #expect(throws: ManagedSingBoxError.self) {
+            _ = try ManagedSingBoxController.validateSubscriptionURL("http://example.com/sub")
+        }
+        #expect(throws: ManagedSingBoxError.self) {
+            _ = try ManagedSingBoxController.validateSubscriptionURL("file:///etc/passwd")
+        }
+        #expect(try ManagedSingBoxController.validateSubscriptionURL("https://sub.example.com/feed").scheme == "https")
+        #expect(try ManagedSingBoxController.validateSubscriptionURL("http://127.0.0.1:8080/sub").host == "127.0.0.1")
+        #expect(try ManagedSingBoxController.validateSubscriptionURL("http://localhost:8080/sub").host == "localhost")
+        #expect(try ManagedSingBoxController.validateSubscriptionURL("http://[::1]:8080/sub").scheme == "http")
+
+        // 2. SHA-256 verification (known SHA-256 of empty Data)
+        let sample = Data("sing-box-archive-payload".utf8)
+        let expectedHex = "229e5a972404fd48215c2905dc77df9699194213191d179b0b12a216736026fd"
+        let emptySHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        #expect(
+            ManagedSingBoxController.verifySHA256Checksum(
+                data: Data(),
+                checksumFileText: "\(emptySHA)  sing-box-1.13.0-darwin-arm64.tar.gz\n",
+                expectedFilename: "sing-box-1.13.0-darwin-arm64.tar.gz"
+            )
+        )
+        #expect(
+            !ManagedSingBoxController.verifySHA256Checksum(
+                data: sample,
+                checksumFileText: "\(emptySHA)  sing-box-1.13.0-darwin-arm64.tar.gz\n",
+                expectedFilename: "sing-box-1.13.0-darwin-arm64.tar.gz"
+            )
+        )
+        #expect(
+            !ManagedSingBoxController.verifySHA256Checksum(
+                data: Data(),
+                checksumFileText: "\(expectedHex)  other-file.tar.gz\n",
+                expectedFilename: "sing-box-1.13.0-darwin-arm64.tar.gz"
+            )
+        )
+
+        // 3. Exact argv[0]/comm matching (supports spaces in Application Support, rejects substring matches)
+        let bin = "/Users/max/Library/Application Support/Himalaya/sing-box/bin/sing-box"
+        let cfg = "/Users/max/Library/Application Support/Himalaya/sing-box/config/config.json"
+        #expect(
+            ManagedSingBoxController.matchesManagedSingBoxCommand(
+                comm: bin,
+                args: "\(bin) run -c \(cfg)",
+                binaryPath: bin,
+                configPath: cfg
+            )
+        )
+        #expect(
+            !ManagedSingBoxController.matchesManagedSingBoxCommand(
+                comm: "/usr/bin/grep",
+                args: "grep \(bin) -c \(cfg)",
+                binaryPath: bin,
+                configPath: cfg
+            )
+        )
+        #expect(
+            !ManagedSingBoxController.matchesManagedSingBoxCommand(
+                comm: "\(bin)-other",
+                args: "\(bin)-other run -c \(cfg)",
+                binaryPath: bin,
+                configPath: cfg
+            )
+        )
+        #expect(
+            !ManagedSingBoxController.matchesManagedSingBoxCommand(
+                comm: bin,
+                args: "\(bin) run -c \(cfg).bak",
+                binaryPath: bin,
+                configPath: cfg
+            )
+        )
+
+        // 4. Local HTTP server for Fail-Closed proxy test + streaming >2MB rejection
+        final class OneShotHTTPServer: @unchecked Sendable {
+            let port: Int
+            private let listenFD: Int32
+            private let payload: Data
+
+            init(payload: Data) throws {
+                self.payload = payload
+                let fd = socket(AF_INET, SOCK_STREAM, 0)
+                guard fd >= 0 else { throw NSError(domain: "HTTPMock", code: 1) }
+                var one: Int32 = 1
+                _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+                var sin = sockaddr_in()
+                sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+                sin.sin_family = sa_family_t(AF_INET)
+                sin.sin_port = 0
+                sin.sin_addr.s_addr = inet_addr("127.0.0.1")
+                let rc = withUnsafePointer(to: &sin) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                    }
+                }
+                guard rc == 0, listen(fd, 8) == 0 else {
+                    _ = close(fd)
+                    throw NSError(domain: "HTTPMock", code: 2)
+                }
+                var bound = sockaddr_in()
+                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+                _ = withUnsafeMutablePointer(to: &bound) {
+                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                        getsockname(fd, $0, &len)
+                    }
+                }
+                self.listenFD = fd
+                self.port = Int(UInt16(bigEndian: bound.sin_port))
+
+                let ready = DispatchSemaphore(value: 0)
+                Thread { [fd, payload] in
+                    ready.signal()
+                    while true {
+                        let client = accept(fd, nil, nil)
+                        if client < 0 { break }
+                        var noSigPipe: Int32 = 1
+                        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                        var reqBuf = [UInt8](repeating: 0, count: 1024)
+                        _ = recv(client, &reqBuf, reqBuf.count, 0)
+                        // Deliberately omit Content-Length (Transfer-Encoding: chunked or EOF-delimited) to test streaming cap
+                        let header = Data("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".utf8)
+                        let full = header + payload
+                        full.withUnsafeBytes { raw in
+                            guard let base = raw.baseAddress else { return }
+                            var off = 0
+                            while off < raw.count {
+                                let n = send(client, base.advanced(by: off), raw.count - off, 0)
+                                if n <= 0 { break }
+                                off += n
+                            }
+                        }
+                        _ = close(client)
+                    }
+                }.start()
+                ready.wait()
+            }
+
+            func stop() {
+                _ = shutdown(listenFD, SHUT_RDWR)
+                _ = close(listenFD)
+            }
+        }
+
+        let dir = try makeTempDir("sub-sec")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let ctrl = ManagedSingBoxController(paths: AppSupportPaths(rootURL: dir))
+
+        // 4a. Small loopback subscription succeeds directly, but MUST fail-closed when dead proxy is configured
+        let smallServer = try OneShotHTTPServer(payload: Data("anytls://pw@1.1.1.1:443#OK\n".utf8))
+        defer { smallServer.stop() }
+        let directText = try await ctrl.fetchRemoteSubscription(
+            urlString: "http://127.0.0.1:\(smallServer.port)/sub",
+            proxyConfig: nil
+        )
+        #expect(directText.contains("anytls://"))
+
+        let deadProxy = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: 65439, socksPort: 65439, httpPort: 65439, httpsPort: 65439)
+        await #expect(throws: ManagedSingBoxError.self) {
+            _ = try await ctrl.fetchRemoteSubscription(
+                urlString: "http://127.0.0.1:\(smallServer.port)/sub",
+                proxyConfig: deadProxy
+            )
+        }
+
+        // 4b. Oversized (> 2 MB) streaming response is aborted immediately
+        let oversizedServer = try OneShotHTTPServer(payload: Data(repeating: 0x41, count: ManagedSingBoxController.maxSubscriptionBytes + 8192))
+        defer { oversizedServer.stop() }
+        await #expect(throws: ManagedSingBoxError.self) {
+            _ = try await ctrl.fetchRemoteSubscription(
+                urlString: "http://127.0.0.1:\(oversizedServer.port)/big",
+                proxyConfig: nil
+            )
+        }
     }
 }

@@ -1,5 +1,6 @@
 public import Foundation
 public import HimalayaCore
+import Darwin
 import os
 
 public struct RuntimePayloads: Sendable, Equatable {
@@ -12,15 +13,32 @@ public struct RuntimePayloads: Sendable, Equatable {
     }
 
     public static func locateDefault() -> RuntimePayloads? {
+        locateDefault(
+            bundlePath: Bundle.main.bundlePath,
+            resourceURL: Bundle.main.resourceURL,
+            currentDirectoryPath: FileManager.default.currentDirectoryPath
+        )
+    }
+
+    /// Resolves C11 runtime payloads. When running from a packaged `.app` bundle,
+    /// ONLY searches inside the app bundle's `Resources` directory and NEVER falls back
+    /// to CWD `./build/c` (preventing untrusted working-directory payload hijacking).
+    public static func locateDefault(
+        bundlePath: String,
+        resourceURL: URL?,
+        currentDirectoryPath: String
+    ) -> RuntimePayloads? {
         let fm = FileManager.default
         var candidateRoots: [URL] = []
 
-        if let resURL = Bundle.main.resourceURL {
+        if let resURL = resourceURL {
             candidateRoots.append(resURL)
         }
-        let cwd = URL(fileURLWithPath: fm.currentDirectoryPath, isDirectory: true)
-        candidateRoots.append(cwd.appendingPathComponent("build/c", isDirectory: true))
-        candidateRoots.append(cwd.appendingPathComponent("build/Himalaya.app/Contents/Resources", isDirectory: true))
+        if !bundlePath.hasSuffix(".app") {
+            let cwd = URL(fileURLWithPath: currentDirectoryPath, isDirectory: true)
+            candidateRoots.append(cwd.appendingPathComponent("build/c", isDirectory: true))
+            candidateRoots.append(cwd.appendingPathComponent("build/Himalaya.app/Contents/Resources", isDirectory: true))
+        }
 
         for dir in candidateRoots {
             let dylib = dir.appendingPathComponent("libhimalaya_proxy.dylib")
@@ -30,6 +48,34 @@ public struct RuntimePayloads: Sendable, Equatable {
             }
         }
         return nil
+    }
+}
+
+public enum MachOFileKind: Sendable, Equatable {
+    case execute
+    case dylibOrBundle
+    case nonMachO
+}
+
+public struct RuntimeManifest: Codable, Sendable, Equatable {
+    public let schemaVersion: Int
+    public let sourcePath: String
+    public let sourceShortVersion: String
+    public let sourceBundleVersion: String
+    public let sourceExecutableMtime: Double
+
+    public init(
+        schemaVersion: Int,
+        sourcePath: String,
+        sourceShortVersion: String,
+        sourceBundleVersion: String,
+        sourceExecutableMtime: Double
+    ) {
+        self.schemaVersion = schemaVersion
+        self.sourcePath = sourcePath
+        self.sourceShortVersion = sourceShortVersion
+        self.sourceBundleVersion = sourceBundleVersion
+        self.sourceExecutableMtime = sourceExecutableMtime
     }
 }
 
@@ -55,6 +101,9 @@ public enum RuntimeBuilderError: Error, Sendable, Equatable, LocalizedError {
 /// 64 KB pipe deadlocks. Hot proxy updates write only external `proxy.env`, keeping
 /// `codesign --verify --deep --strict` permanently valid.
 public struct RuntimeBuilder: Sendable {
+    public static let runtimeManifestSchemaVersion = 2
+    public static let runtimeManifestFileName = "himalaya-runtime-manifest.json"
+
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "RuntimeBuilder")
     public let paths: AppSupportPaths
 
@@ -90,6 +139,73 @@ public struct RuntimeBuilder: Sendable {
             targetAppName: targetAppName,
             onStage: onStage
         )
+    }
+
+    /// Checks whether the isolated runtime copy is fresh, carries valid merged entitlements
+    /// (preserving `allow-jit` whenever the source app requires it), and passes strict signature verification.
+    public func isRuntimeUpToDate(sourceAppURL: URL, runtimeAppURL: URL) async -> Bool {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: sourceAppURL.path),
+              fm.fileExists(atPath: runtimeAppURL.path)
+        else {
+            return false
+        }
+
+        let manifestURL = runtimeAppURL
+            .appendingPathComponent("Contents/Resources", isDirectory: true)
+            .appendingPathComponent(Self.runtimeManifestFileName, isDirectory: false)
+
+        guard let manifest = try? AtomicFileStore.readJSON(RuntimeManifest.self, from: manifestURL),
+              manifest.schemaVersion == Self.runtimeManifestSchemaVersion,
+              let expected = buildManifest(for: sourceAppURL)
+        else {
+            return false
+        }
+
+        guard manifest.sourcePath == expected.sourcePath,
+              manifest.sourceShortVersion == expected.sourceShortVersion,
+              manifest.sourceBundleVersion == expected.sourceBundleVersion,
+              abs(manifest.sourceExecutableMtime - expected.sourceExecutableMtime) < 0.001
+        else {
+            return false
+        }
+
+        guard let execName = readInfoPlistMetadata(at: sourceAppURL)?.executableName else {
+            return false
+        }
+
+        let sourceExecURL = sourceAppURL
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent(execName, isDirectory: false)
+        let realExecURL = runtimeAppURL
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent("\(execName).real", isDirectory: false)
+
+        guard fm.isExecutableFile(atPath: realExecURL.path) else {
+            return false
+        }
+
+        let realEntData = parseEntitlementsOutput(
+            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", realExecURL.path])
+        )
+        guard let realEntData,
+              let realKeys = try? EntitlementsMerger.extractKeys(from: realEntData),
+              realKeys["com.apple.security.cs.allow-dyld-environment-variables"] == true
+        else {
+            return false
+        }
+
+        if let sourceEntData = parseEntitlementsOutput(
+            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", sourceExecURL.path])
+        ),
+           let sourceKeys = try? EntitlementsMerger.extractKeys(from: sourceEntData),
+           sourceKeys["com.apple.security.cs.allow-jit"] == true {
+            guard realKeys["com.apple.security.cs.allow-jit"] == true else {
+                return false
+            }
+        }
+
+        return await verifySignatureAsync(at: runtimeAppURL)
     }
 
     public func verifySignature(at appURL: URL) -> Bool {
@@ -128,6 +244,134 @@ public struct RuntimeBuilder: Sendable {
         return false
     }
 
+    // MARK: - Pure Swift Mach-O Header Classification
+
+    /// Inspects Mach-O / Universal (Fat) binary headers without following symlinks so scripts
+    /// (`.js`, shell) are never touched and `MH_DYLIB`/`MH_BUNDLE` never receive executable entitlements.
+    public static func classifyMachO(at url: URL) -> MachOFileKind {
+        var st = stat()
+        guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFREG else {
+            return .nonMachO
+        }
+
+        let fd = open(url.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else { return .nonMachO }
+        defer { _ = close(fd) }
+
+        var header = [UInt8](repeating: 0, count: 40)
+        let bytesRead = readExact(fd: fd, buffer: &header, count: header.count, offset: 0)
+        guard bytesRead >= 16 else { return .nonMachO }
+
+        if let directKind = classifySingleArchHeader(header) {
+            return directKind
+        }
+
+        // Handle Universal / Fat binaries (FAT_MAGIC / FAT_CIGAM / FAT_MAGIC_64 / FAT_CIGAM_64)
+        let magicBE = readUInt32BE(header, offset: 0)
+        let magicLE = readUInt32LE(header, offset: 0)
+
+        let isFat32BE = (magicBE == 0xCAFE_BABE)
+        let isFat32LE = (magicLE == 0xCAFE_BABE)
+        let isFat64BE = (magicBE == 0xCAFE_BABF)
+        let isFat64LE = (magicLE == 0xCAFE_BABF)
+
+        guard isFat32BE || isFat32LE || isFat64BE || isFat64LE else {
+            return .nonMachO
+        }
+
+        let bigEndianFat = isFat32BE || isFat64BE
+        let nfatArch = bigEndianFat ? readUInt32BE(header, offset: 4) : readUInt32LE(header, offset: 4)
+        // Guard against Java .class files which share 0xCAFEBABE magic but have major version >= 45 in bytes 4..7.
+        guard nfatArch >= 1 && nfatArch <= 16 else {
+            return .nonMachO
+        }
+
+        let sliceOffset: UInt64
+        if isFat32BE || isFat32LE {
+            guard bytesRead >= 28 else { return .nonMachO }
+            sliceOffset = UInt64(bigEndianFat ? readUInt32BE(header, offset: 16) : readUInt32LE(header, offset: 16))
+        } else {
+            guard bytesRead >= 40 else { return .nonMachO }
+            sliceOffset = bigEndianFat ? readUInt64BE(header, offset: 16) : readUInt64LE(header, offset: 16)
+        }
+
+        guard sliceOffset <= UInt64(st.st_size) else {
+            return .nonMachO
+        }
+
+        var sliceHeader = [UInt8](repeating: 0, count: 16)
+        let sliceRead = readExact(fd: fd, buffer: &sliceHeader, count: 16, offset: off_t(sliceOffset))
+        guard sliceRead >= 16 else { return .nonMachO }
+        return classifySingleArchHeader(sliceHeader) ?? .nonMachO
+    }
+
+    private static func classifySingleArchHeader(_ bytes: [UInt8]) -> MachOFileKind? {
+        guard bytes.count >= 16 else { return nil }
+        let magicLE = readUInt32LE(bytes, offset: 0)
+        let magicBE = readUInt32BE(bytes, offset: 0)
+
+        let fileType: UInt32
+        if magicLE == 0xFEED_FACF || magicLE == 0xFEED_FACE {
+            fileType = readUInt32LE(bytes, offset: 12)
+        } else if magicBE == 0xFEED_FACF || magicBE == 0xFEED_FACE {
+            fileType = readUInt32BE(bytes, offset: 12)
+        } else {
+            return nil
+        }
+
+        switch fileType {
+        case 2: // MH_EXECUTE
+            return .execute
+        case 6, 8: // MH_DYLIB, MH_BUNDLE
+            return .dylibOrBundle
+        default:
+            return .nonMachO
+        }
+    }
+
+    private static func readExact(fd: Int32, buffer: inout [UInt8], count: Int, offset: off_t) -> Int {
+        var total = 0
+        while total < count {
+            let n = buffer.withUnsafeMutableBytes { raw -> Int in
+                guard let base = raw.baseAddress else { return 0 }
+                return pread(fd, base.advanced(by: total), count - total, offset + off_t(total))
+            }
+            if n < 0 {
+                if errno == EINTR { continue }
+                break
+            }
+            if n == 0 { break }
+            total += n
+        }
+        return total
+    }
+
+    private static func readUInt32LE(_ bytes: [UInt8], offset: Int) -> UInt32 {
+        UInt32(bytes[offset])
+            | (UInt32(bytes[offset + 1]) << 8)
+            | (UInt32(bytes[offset + 2]) << 16)
+            | (UInt32(bytes[offset + 3]) << 24)
+    }
+
+    private static func readUInt32BE(_ bytes: [UInt8], offset: Int) -> UInt32 {
+        (UInt32(bytes[offset]) << 24)
+            | (UInt32(bytes[offset + 1]) << 16)
+            | (UInt32(bytes[offset + 2]) << 8)
+            | UInt32(bytes[offset + 3])
+    }
+
+    private static func readUInt64LE(_ bytes: [UInt8], offset: Int) -> UInt64 {
+        let lo = UInt64(readUInt32LE(bytes, offset: offset))
+        let hi = UInt64(readUInt32LE(bytes, offset: offset + 4))
+        return lo | (hi << 32)
+    }
+
+    private static func readUInt64BE(_ bytes: [UInt8], offset: Int) -> UInt64 {
+        let hi = UInt64(readUInt32BE(bytes, offset: offset))
+        let lo = UInt64(readUInt32BE(bytes, offset: offset + 4))
+        return (hi << 32) | lo
+    }
+
     // MARK: - Synchronous Build Execution
 
     private func executeBuild(
@@ -136,7 +380,6 @@ public struct RuntimeBuilder: Sendable {
         targetAppName: String?,
         onStage: (@Sendable (RuntimeBuildStage) -> Void)?
     ) throws -> URL {
-        let fm = FileManager.default
         let prep = try prepareStaging(sourceAppURL: sourceAppURL, payloads: payloads, targetAppName: targetAppName)
         var machine = RuntimeBuildMachine(initialState: prep.hadPreviousValid ? .hotReady : .notBuilt)
         _ = machine.transition(event: .forceRebuild)
@@ -165,39 +408,28 @@ public struct RuntimeBuilder: Sendable {
             let installed = try installPayloads(stagedAppURL: prep.stagedAppURL, payloads: payloads)
             _ = machine.transition(event: .stageSucceeded)
 
-            // Stage 3: rewritingPlists / entitlements preparation
+            // Stage 3: rewritingPlists / manifest & app-update cleanup
             onStage?(.rewritingPlists)
             AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 3/6: rewritingPlists")
-            let entTempDir = prep.stagingDir.appendingPathComponent("entitlements", isDirectory: true)
-            try fm.createDirectory(at: entTempDir, withIntermediateDirectories: true)
+            let entTempDir = try prepareStage3Artifacts(
+                sourceAppURL: sourceAppURL,
+                stagedAppURL: prep.stagedAppURL,
+                stagingDir: prep.stagingDir
+            )
             _ = machine.transition(event: .stageSucceeded)
 
-            // Stage 4: signing (strip xattrs, then bottom-up: dylib -> nested helper apps -> real exec -> main exec -> app)
+            // Stage 4: signing (strip xattrs, then bottom-up Mach-O & bundles)
             onStage?(.signing)
             AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 4/6: signing")
             let xattrRes = runToolSync("/usr/bin/xattr", ["-cr", prep.stagedAppURL.path])
             if xattrRes.exitCode != 0 {
                 Self.logger.debug("xattr -cr on staged app returned \(xattrRes.exitCode): \(xattrRes.stderr, privacy: .public)")
             }
-            try adHocSignSync(target: installed.destDylibURL, entitlementsURL: nil)
-
-            let frameworksDir = prep.stagedAppURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
-            if fm.fileExists(atPath: frameworksDir.path) {
-                let nestedApps = findNestedAppBundles(in: frameworksDir)
-                for (idx, nestedApp) in nestedApps.enumerated() {
-                    let entURL = try writeMergedEntitlementsSync(for: nestedApp, index: idx, in: entTempDir)
-                    try adHocSignSync(target: nestedApp, entitlementsURL: entURL)
-                }
-            }
-
-            // IMPORTANT: Stage 2 already moved the original executable to `installed.realExecURL`
-            // and placed `HimalayaGateLauncher` at `installed.origExecURL`. Reading entitlements from
-            // `prep.stagedAppURL` would read the unsigned/entitlement-free launcher and wipe
-            // Electron's `com.apple.security.cs.allow-jit`, causing V8 SIGTRAP on Apple Silicon.
-            let mainEntURL = try writeMergedEntitlementsSync(for: installed.realExecURL, index: 9999, in: entTempDir)
-            try adHocSignSync(target: installed.realExecURL, entitlementsURL: mainEntURL)
-            try adHocSignSync(target: installed.origExecURL, entitlementsURL: mainEntURL)
-            try adHocSignSync(target: prep.stagedAppURL, entitlementsURL: mainEntURL)
+            try signStagedAppSync(
+                stagedAppURL: prep.stagedAppURL,
+                installed: installed,
+                entTempDir: entTempDir
+            )
             _ = machine.transition(event: .stageSucceeded)
 
             // Stage 5: verifying (`codesign --verify --deep --strict`)
@@ -271,37 +503,28 @@ public struct RuntimeBuilder: Sendable {
             let installed = try installPayloads(stagedAppURL: prep.stagedAppURL, payloads: payloads)
             _ = machine.transition(event: .stageSucceeded)
 
-            // Stage 3: rewritingPlists / entitlements preparation
+            // Stage 3: rewritingPlists / manifest & app-update cleanup
             onStage?(.rewritingPlists)
             AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 3/6: rewritingPlists")
-            let entTempDir = prep.stagingDir.appendingPathComponent("entitlements", isDirectory: true)
-            try FileManager.default.createDirectory(at: entTempDir, withIntermediateDirectories: true)
+            let entTempDir = try prepareStage3Artifacts(
+                sourceAppURL: sourceAppURL,
+                stagedAppURL: prep.stagedAppURL,
+                stagingDir: prep.stagingDir
+            )
             _ = machine.transition(event: .stageSucceeded)
 
-            // Stage 4: signing (strip xattrs, then bottom-up)
+            // Stage 4: signing (strip xattrs, then bottom-up Mach-O & bundles)
             onStage?(.signing)
             AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 4/6: signing")
             let xattrRes = await runToolAsync("/usr/bin/xattr", ["-cr", prep.stagedAppURL.path])
             if xattrRes.exitCode != 0 {
                 Self.logger.debug("xattr -cr on staged app returned \(xattrRes.exitCode): \(xattrRes.stderr, privacy: .public)")
             }
-            try await adHocSignAsync(target: installed.destDylibURL, entitlementsURL: nil)
-
-            let frameworksDir = prep.stagedAppURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
-            if FileManager.default.fileExists(atPath: frameworksDir.path) {
-                let nestedApps = findNestedAppBundles(in: frameworksDir)
-                for (idx, nestedApp) in nestedApps.enumerated() {
-                    let entURL = try await writeMergedEntitlementsAsync(for: nestedApp, index: idx, in: entTempDir)
-                    try await adHocSignAsync(target: nestedApp, entitlementsURL: entURL)
-                }
-            }
-
-            // IMPORTANT: Extract entitlements from `installed.realExecURL` (original binary before re-sign),
-            // never `prep.stagedAppURL` (whose main executable was already swapped to HimalayaGateLauncher).
-            let mainEntURL = try await writeMergedEntitlementsAsync(for: installed.realExecURL, index: 9999, in: entTempDir)
-            try await adHocSignAsync(target: installed.realExecURL, entitlementsURL: mainEntURL)
-            try await adHocSignAsync(target: installed.origExecURL, entitlementsURL: mainEntURL)
-            try await adHocSignAsync(target: prep.stagedAppURL, entitlementsURL: mainEntURL)
+            try await signStagedAppAsync(
+                stagedAppURL: prep.stagedAppURL,
+                installed: installed,
+                entTempDir: entTempDir
+            )
             _ = machine.transition(event: .stageSucceeded)
 
             // Stage 5: verifying (`codesign --verify --deep --strict`)
@@ -339,6 +562,177 @@ public struct RuntimeBuilder: Sendable {
         }
     }
 
+    // MARK: - Bottom-Up Signing Orchestration
+
+    private struct SigningPlan {
+        let resourceBinItems: [(url: URL, kind: MachOFileKind)]
+        let frameworkBinaryItems: [(url: URL, kind: MachOFileKind)]
+        let frameworkBundles: [URL]
+        let nestedAppBundles: [URL]
+        let bundleIdentifier: String?
+    }
+
+    private func buildSigningPlan(stagedAppURL: URL) -> SigningPlan {
+        let fm = FileManager.default
+        let resourcesBinDir = stagedAppURL.appendingPathComponent("Contents/Resources/bin", isDirectory: true)
+        let frameworksDir = stagedAppURL.appendingPathComponent("Contents/Frameworks", isDirectory: true)
+
+        let resourceBinItems: [(url: URL, kind: MachOFileKind)]
+        if fm.fileExists(atPath: resourcesBinDir.path) {
+            resourceBinItems = enumerateRegularMachOFiles(in: resourcesBinDir, excludingPaths: [])
+        } else {
+            resourceBinItems = []
+        }
+
+        let frameworkBundles: [URL]
+        let nestedAppBundles: [URL]
+        let frameworkBinaryItems: [(url: URL, kind: MachOFileKind)]
+
+        if fm.fileExists(atPath: frameworksDir.path) {
+            nestedAppBundles = findNestedBundles(withExtension: "app", in: frameworksDir)
+            frameworkBundles = findNestedBundles(withExtension: "framework", in: frameworksDir)
+
+            var nestedAppMainExecPaths = Set<String>()
+            for nestedApp in nestedAppBundles {
+                if let execName = readInfoPlistMetadata(at: nestedApp)?.executableName {
+                    let execPath = nestedApp
+                        .appendingPathComponent("Contents/MacOS", isDirectory: true)
+                        .appendingPathComponent(execName, isDirectory: false)
+                        .standardizedFileURL.path
+                    nestedAppMainExecPaths.insert(execPath)
+                }
+            }
+            frameworkBinaryItems = enumerateRegularMachOFiles(
+                in: frameworksDir,
+                excludingPaths: nestedAppMainExecPaths
+            )
+        } else {
+            frameworkBundles = []
+            nestedAppBundles = []
+            frameworkBinaryItems = []
+        }
+
+        let bundleIdentifier = readInfoPlistMetadata(at: stagedAppURL)?.bundleIdentifier
+        return SigningPlan(
+            resourceBinItems: resourceBinItems,
+            frameworkBinaryItems: frameworkBinaryItems,
+            frameworkBundles: frameworkBundles,
+            nestedAppBundles: nestedAppBundles,
+            bundleIdentifier: bundleIdentifier
+        )
+    }
+
+    private func signStagedAppSync(
+        stagedAppURL: URL,
+        installed: InstalledPayloads,
+        entTempDir: URL
+    ) throws {
+        let plan = buildSigningPlan(stagedAppURL: stagedAppURL)
+        var entIndex = 0
+
+        try adHocSignSync(target: installed.destDylibURL, entitlementsURL: nil, identifier: nil)
+
+        for item in plan.resourceBinItems {
+            switch item.kind {
+            case .execute:
+                entIndex += 1
+                let entURL = try writeMergedEntitlementsSync(for: item.url, index: entIndex, in: entTempDir)
+                try adHocSignSync(target: item.url, entitlementsURL: entURL, identifier: nil)
+            case .dylibOrBundle:
+                try adHocSignSync(target: item.url, entitlementsURL: nil, identifier: nil)
+            case .nonMachO:
+                break
+            }
+        }
+
+        for item in plan.frameworkBinaryItems {
+            switch item.kind {
+            case .execute:
+                entIndex += 1
+                let entURL = try writeMergedEntitlementsSync(for: item.url, index: entIndex, in: entTempDir)
+                try adHocSignSync(target: item.url, entitlementsURL: entURL, identifier: nil)
+            case .dylibOrBundle:
+                try adHocSignSync(target: item.url, entitlementsURL: nil, identifier: nil)
+            case .nonMachO:
+                break
+            }
+        }
+
+        for framework in plan.frameworkBundles {
+            try adHocSignSync(target: framework, entitlementsURL: nil, identifier: nil)
+        }
+
+        for nestedApp in plan.nestedAppBundles {
+            entIndex += 1
+            let entURL = try writeMergedEntitlementsSync(for: nestedApp, index: entIndex, in: entTempDir)
+            try adHocSignSync(target: nestedApp, entitlementsURL: entURL, identifier: nil)
+        }
+
+        // IMPORTANT: Stage 2 already moved the original executable to `installed.realExecURL`
+        // and placed `HimalayaGateLauncher` at `installed.origExecURL`. Reading entitlements from
+        // `stagedAppURL` would read the unsigned/entitlement-free launcher and wipe Electron's
+        // `com.apple.security.cs.allow-jit`, causing V8 SIGTRAP on Apple Silicon.
+        // Passing `--identifier <CFBundleIdentifier>` binds the real binary to the app identity for TCC.
+        let mainEntURL = try writeMergedEntitlementsSync(for: installed.realExecURL, index: 999_999, in: entTempDir)
+        try adHocSignSync(target: installed.realExecURL, entitlementsURL: mainEntURL, identifier: plan.bundleIdentifier)
+        try adHocSignSync(target: installed.origExecURL, entitlementsURL: mainEntURL, identifier: nil)
+        try adHocSignSync(target: stagedAppURL, entitlementsURL: mainEntURL, identifier: nil)
+    }
+
+    private func signStagedAppAsync(
+        stagedAppURL: URL,
+        installed: InstalledPayloads,
+        entTempDir: URL
+    ) async throws {
+        let plan = buildSigningPlan(stagedAppURL: stagedAppURL)
+        var entIndex = 0
+
+        try await adHocSignAsync(target: installed.destDylibURL, entitlementsURL: nil, identifier: nil)
+
+        for item in plan.resourceBinItems {
+            switch item.kind {
+            case .execute:
+                entIndex += 1
+                let entURL = try await writeMergedEntitlementsAsync(for: item.url, index: entIndex, in: entTempDir)
+                try await adHocSignAsync(target: item.url, entitlementsURL: entURL, identifier: nil)
+            case .dylibOrBundle:
+                try await adHocSignAsync(target: item.url, entitlementsURL: nil, identifier: nil)
+            case .nonMachO:
+                break
+            }
+        }
+
+        for item in plan.frameworkBinaryItems {
+            switch item.kind {
+            case .execute:
+                entIndex += 1
+                let entURL = try await writeMergedEntitlementsAsync(for: item.url, index: entIndex, in: entTempDir)
+                try await adHocSignAsync(target: item.url, entitlementsURL: entURL, identifier: nil)
+            case .dylibOrBundle:
+                try await adHocSignAsync(target: item.url, entitlementsURL: nil, identifier: nil)
+            case .nonMachO:
+                break
+            }
+        }
+
+        for framework in plan.frameworkBundles {
+            try await adHocSignAsync(target: framework, entitlementsURL: nil, identifier: nil)
+        }
+
+        for nestedApp in plan.nestedAppBundles {
+            entIndex += 1
+            let entURL = try await writeMergedEntitlementsAsync(for: nestedApp, index: entIndex, in: entTempDir)
+            try await adHocSignAsync(target: nestedApp, entitlementsURL: entURL, identifier: nil)
+        }
+
+        // IMPORTANT: Extract entitlements from `installed.realExecURL` (original binary before re-sign)
+        // and pass `--identifier <CFBundleIdentifier>` so execv'd csblob preserves app identity for TCC.
+        let mainEntURL = try await writeMergedEntitlementsAsync(for: installed.realExecURL, index: 999_999, in: entTempDir)
+        try await adHocSignAsync(target: installed.realExecURL, entitlementsURL: mainEntURL, identifier: plan.bundleIdentifier)
+        try await adHocSignAsync(target: installed.origExecURL, entitlementsURL: mainEntURL, identifier: nil)
+        try await adHocSignAsync(target: stagedAppURL, entitlementsURL: mainEntURL, identifier: nil)
+    }
+
     // MARK: - Shared Helpers
 
     private struct StagingPrep {
@@ -352,6 +746,13 @@ public struct RuntimeBuilder: Sendable {
         let origExecURL: URL
         let realExecURL: URL
         let destDylibURL: URL
+    }
+
+    private struct InfoPlistMetadata {
+        let executableName: String
+        let bundleIdentifier: String?
+        let shortVersion: String
+        let bundleVersion: String
     }
 
     private func prepareStaging(
@@ -370,6 +771,7 @@ public struct RuntimeBuilder: Sendable {
         }
 
         try paths.ensureBaseDirectories()
+        sweepStaleStagingDirectories()
 
         let appName = targetAppName ?? sourceAppURL.lastPathComponent
         let finalAppURL = paths.runtimeAppURL(appName: appName)
@@ -387,9 +789,84 @@ public struct RuntimeBuilder: Sendable {
         )
     }
 
+    private func sweepStaleStagingDirectories() {
+        let fm = FileManager.default
+        guard let entries = try? fm.contentsOfDirectory(
+            at: paths.runtimeDirectoryURL,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries where entry.lastPathComponent.hasPrefix(".staging-") {
+            do {
+                try fm.removeItem(at: entry)
+                AppLogCenter.shared.debug(
+                    category: .runtime,
+                    source: "RuntimeBuilder",
+                    "Removed stale runtime staging directory \(entry.lastPathComponent)"
+                )
+            } catch {
+                Self.logger.warning("Failed removing stale staging directory \(entry.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            }
+        }
+    }
+
+    private func prepareStage3Artifacts(
+        sourceAppURL: URL,
+        stagedAppURL: URL,
+        stagingDir: URL
+    ) throws -> URL {
+        let fm = FileManager.default
+        let entTempDir = stagingDir.appendingPathComponent("entitlements", isDirectory: true)
+        try fm.createDirectory(at: entTempDir, withIntermediateDirectories: true)
+
+        let resourcesDir = stagedAppURL.appendingPathComponent("Contents/Resources", isDirectory: true)
+        try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+
+        // Remove electron-updater config completely (never truncate to 0 bytes, which causes YAML null crashes).
+        let appUpdateURL = resourcesDir.appendingPathComponent("app-update.yml", isDirectory: false)
+        if fm.fileExists(atPath: appUpdateURL.path) {
+            try fm.removeItem(at: appUpdateURL)
+            AppLogCenter.shared.debug(
+                category: .runtime,
+                source: "RuntimeBuilder",
+                "Removed app-update.yml from isolated runtime copy"
+            )
+        }
+
+        if let manifest = buildManifest(for: sourceAppURL) {
+            let manifestURL = resourcesDir.appendingPathComponent(Self.runtimeManifestFileName, isDirectory: false)
+            try AtomicFileStore.writeJSON(manifest, to: manifestURL, permissions: 0o644)
+        }
+
+        return entTempDir
+    }
+
+    private func buildManifest(for sourceAppURL: URL) -> RuntimeManifest? {
+        guard let meta = readInfoPlistMetadata(at: sourceAppURL) else {
+            return nil
+        }
+        let sourceExecURL = sourceAppURL
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent(meta.executableName, isDirectory: false)
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: sourceExecURL.path),
+              let mtime = attrs[.modificationDate] as? Date
+        else {
+            return nil
+        }
+        return RuntimeManifest(
+            schemaVersion: Self.runtimeManifestSchemaVersion,
+            sourcePath: sourceAppURL.standardizedFileURL.path,
+            sourceShortVersion: meta.shortVersion,
+            sourceBundleVersion: meta.bundleVersion,
+            sourceExecutableMtime: mtime.timeIntervalSince1970
+        )
+    }
+
     private func installPayloads(stagedAppURL: URL, payloads: RuntimePayloads) throws -> InstalledPayloads {
         let fm = FileManager.default
-        guard let execName = readCFBundleExecutable(at: stagedAppURL) else {
+        guard let execName = readInfoPlistMetadata(at: stagedAppURL)?.executableName else {
             throw RuntimeBuilderError.missingBundleExecutable(stagedAppURL.path)
         }
         let macOSDir = stagedAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
@@ -439,31 +916,78 @@ public struct RuntimeBuilder: Sendable {
         }
     }
 
-    private func readCFBundleExecutable(at appURL: URL) -> String? {
+    private func readInfoPlistMetadata(at appURL: URL) -> InfoPlistMetadata? {
         let plistURL = appURL.appendingPathComponent("Contents/Info.plist")
         do {
             let data = try Data(contentsOf: plistURL)
-            guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any] else {
-                Self.logger.error("Info.plist root is not a dictionary at \(plistURL.path, privacy: .public)")
+            guard let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+                  let execName = dict["CFBundleExecutable"] as? String,
+                  !execName.isEmpty
+            else {
+                Self.logger.error("Info.plist missing CFBundleExecutable at \(plistURL.path, privacy: .public)")
                 return nil
             }
-            return dict["CFBundleExecutable"] as? String
+            let rawBundleID = (dict["CFBundleIdentifier"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let bundleID = (rawBundleID?.isEmpty == false) ? rawBundleID : nil
+            let shortVersion = (dict["CFBundleShortVersionString"] as? String) ?? ""
+            let bundleVersion = (dict["CFBundleVersion"] as? String) ?? ""
+            return InfoPlistMetadata(
+                executableName: execName,
+                bundleIdentifier: bundleID,
+                shortVersion: shortVersion,
+                bundleVersion: bundleVersion
+            )
         } catch {
             Self.logger.error("Failed reading Info.plist at \(plistURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
             return nil
         }
     }
 
-    private func findNestedAppBundles(in frameworksDir: URL) -> [URL] {
-        do {
-            let items = try FileManager.default.contentsOfDirectory(at: frameworksDir, includingPropertiesForKeys: nil)
-            return items
-                .filter { $0.pathExtension == "app" }
-                .sorted { $0.path.count > $1.path.count }
-        } catch {
-            Self.logger.error("Failed enumerating Frameworks directory at \(frameworksDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+    private func enumerateRegularMachOFiles(
+        in directory: URL,
+        excludingPaths: Set<String>
+    ) -> [(url: URL, kind: MachOFileKind)] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
             return []
         }
+
+        var collected: [(url: URL, kind: MachOFileKind)] = []
+        for case let fileURL as URL in enumerator {
+            let standardizedPath = fileURL.standardizedFileURL.path
+            if excludingPaths.contains(standardizedPath) {
+                continue
+            }
+            let kind = Self.classifyMachO(at: fileURL)
+            if kind != .nonMachO {
+                collected.append((fileURL, kind))
+            }
+        }
+        return collected.sorted { $0.url.path.count > $1.url.path.count }
+    }
+
+    private func findNestedBundles(withExtension ext: String, in directory: URL) -> [URL] {
+        guard let enumerator = FileManager.default.enumerator(
+            at: directory,
+            includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return []
+        }
+
+        var found: [URL] = []
+        for case let url as URL in enumerator {
+            guard url.pathExtension == ext else { continue }
+            var st = stat()
+            guard lstat(url.path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+                continue
+            }
+            found.append(url)
+        }
+        return found.sorted { $0.path.count > $1.path.count }
     }
 
     private func writeMergedEntitlementsSync(for targetURL: URL, index: Int, in dir: URL) throws -> URL {
@@ -493,22 +1017,31 @@ public struct RuntimeBuilder: Sendable {
         return Data(trimmed.utf8)
     }
 
-    private func adHocSignSync(target: URL, entitlementsURL: URL?) throws {
-        let res = runToolSync("/usr/bin/codesign", signingArguments(for: target, entitlementsURL: entitlementsURL))
+    private func adHocSignSync(target: URL, entitlementsURL: URL?, identifier: String?) throws {
+        let res = runToolSync(
+            "/usr/bin/codesign",
+            signingArguments(for: target, entitlementsURL: entitlementsURL, identifier: identifier)
+        )
         guard res.exitCode == 0 else {
             throw RuntimeBuilderError.stageFailed(.signing, "\(target.lastPathComponent): \(res.stderr)")
         }
     }
 
-    private func adHocSignAsync(target: URL, entitlementsURL: URL?) async throws {
-        let res = await runToolAsync("/usr/bin/codesign", signingArguments(for: target, entitlementsURL: entitlementsURL))
+    private func adHocSignAsync(target: URL, entitlementsURL: URL?, identifier: String?) async throws {
+        let res = await runToolAsync(
+            "/usr/bin/codesign",
+            signingArguments(for: target, entitlementsURL: entitlementsURL, identifier: identifier)
+        )
         guard res.exitCode == 0 else {
             throw RuntimeBuilderError.stageFailed(.signing, "\(target.lastPathComponent): \(res.stderr)")
         }
     }
 
-    private func signingArguments(for target: URL, entitlementsURL: URL?) -> [String] {
+    private func signingArguments(for target: URL, entitlementsURL: URL?, identifier: String?) -> [String] {
         var args = ["--force", "--sign", "-", "--options", "runtime"]
+        if let identifier, !identifier.isEmpty {
+            args.append(contentsOf: ["--identifier", identifier])
+        }
         if let entitlementsURL {
             args.append(contentsOf: ["--entitlements", entitlementsURL.path])
         }

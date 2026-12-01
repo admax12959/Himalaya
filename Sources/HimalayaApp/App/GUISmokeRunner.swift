@@ -59,6 +59,7 @@ private final class GUISmokeState {
     let externalProxyViewModel: ProxyHubViewModel
     let antigravityViewModel: AntigravityViewModel
     let logsViewModel: LogsViewModel
+    let appUpdateViewModel: AppUpdateViewModel
     let navigation: WorkspaceNavigationState
     var useExternalProxy: Bool = false
 
@@ -179,6 +180,11 @@ private final class GUISmokeState {
             enableIO: false,
             overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
         )
+        self.appUpdateViewModel = AppUpdateViewModel(
+            enableIO: false,
+            overrideVersion: "0.5.1",
+            overrideBuild: "51"
+        )
         self.navigation = WorkspaceNavigationState()
     }
 }
@@ -212,7 +218,11 @@ private struct GUISmokeRootView: View {
             case .logs:
                 LogsModuleView(viewModel: state.logsViewModel, l10n: l10n)
             case .settings:
-                SettingsModuleView(preferencesController: state.preferencesController, l10n: l10n)
+                SettingsModuleView(
+                    preferencesController: state.preferencesController,
+                    appUpdateViewModel: state.appUpdateViewModel,
+                    l10n: l10n
+                )
             }
         }
         .background(WindowChromeConfigurator(isFullScreen: $isFullScreen))

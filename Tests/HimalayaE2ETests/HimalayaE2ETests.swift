@@ -167,6 +167,137 @@ final class E2ESocks5MockServer: @unchecked Sendable {
     deinit { stop() }
 }
 
+/// Minimal TCP server that immediately replies with a fixed payload (used for HTTP-only gate 72 & proxy self-exemption tests).
+final class E2EFixedReplyTCPServer: @unchecked Sendable {
+    private struct LifecycleState: Sendable {
+        var listenFD: Int32?
+    }
+
+    let bindHost: String
+    let port: Int
+    private let waitForClientByte: Bool
+    private let replyBytes: [UInt8]
+    private let lifecycleLock: OSAllocatedUnfairLock<LifecycleState>
+
+    init(bindHost: String = "127.0.0.1", reply: String, waitForClientByte: Bool) throws {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw NSError(domain: "E2EFixedTCP", code: 1) }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var sin = sockaddr_in()
+        sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        sin.sin_family = sa_family_t(AF_INET)
+        sin.sin_port = 0
+        guard inet_pton(AF_INET, bindHost, &sin.sin_addr) == 1 else {
+            _ = close(fd)
+            throw NSError(domain: "E2EFixedTCP", code: 2)
+        }
+
+        let rc = withUnsafePointer(to: &sin) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard rc == 0, listen(fd, 32) == 0 else {
+            _ = close(fd)
+            throw NSError(domain: "E2EFixedTCP", code: 3)
+        }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+
+        self.bindHost = bindHost
+        self.port = Int(UInt16(bigEndian: bound.sin_port))
+        self.waitForClientByte = waitForClientByte
+        self.replyBytes = Array(reply.utf8)
+        self.lifecycleLock = OSAllocatedUnfairLock(initialState: LifecycleState(listenFD: fd))
+        startAcceptLoop()
+    }
+
+    private func activeListenFD() -> Int32? {
+        lifecycleLock.withLock { $0.listenFD }
+    }
+
+    private func startAcceptLoop() {
+        let ready = DispatchSemaphore(value: 0)
+        let acceptThread = Thread { [weak self] in
+            ready.signal()
+            guard let self else { return }
+            while let fd = self.activeListenFD() {
+                let c = accept(fd, nil, nil)
+                if c < 0 {
+                    if errno == EINTR && self.activeListenFD() != nil { continue }
+                    break
+                }
+                let clientThread = Thread { [weak self] in
+                    defer { _ = close(c) }
+                    guard let self else { return }
+                    var noSigPipe: Int32 = 1
+                    _ = setsockopt(c, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+                    if self.waitForClientByte {
+                        var buf = [UInt8](repeating: 0, count: 256)
+                        _ = recv(c, &buf, buf.count, 0)
+                    }
+                    _ = self.replyBytes.withUnsafeBytes { send(c, $0.baseAddress!, self.replyBytes.count, 0) }
+                }
+                clientThread.qualityOfService = .userInitiated
+                clientThread.start()
+            }
+        }
+        acceptThread.qualityOfService = .userInitiated
+        acceptThread.start()
+        ready.wait()
+    }
+
+    func stop() {
+        let fdToClose: Int32? = lifecycleLock.withLock { state in
+            let fd = state.listenFD
+            state.listenFD = nil
+            return fd
+        }
+        if let fd = fdToClose {
+            _ = shutdown(fd, SHUT_RDWR)
+            _ = close(fd)
+        }
+    }
+
+    deinit { stop() }
+}
+
+private func findNonLoopbackLocalIPv4() -> String? {
+    var ifaddrPtr: UnsafeMutablePointer<ifaddrs>?
+    guard getifaddrs(&ifaddrPtr) == 0, let first = ifaddrPtr else { return nil }
+    defer { freeifaddrs(first) }
+
+    var cur: UnsafeMutablePointer<ifaddrs>? = first
+    while let ifa = cur {
+        defer { cur = ifa.pointee.ifa_next }
+        let flags = Int32(ifa.pointee.ifa_flags)
+        guard (flags & IFF_UP) != 0, (flags & IFF_LOOPBACK) == 0,
+              let sa = ifa.pointee.ifa_addr, sa.pointee.sa_family == sa_family_t(AF_INET)
+        else { continue }
+
+        var addr = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee.sin_addr }
+        let ipHost = UInt32(bigEndian: addr.s_addr)
+        // Skip 127.0.0.0/8, 0.0.0.0, and link-local 169.254.0.0/16
+        if (ipHost >> 24) == 127 || ipHost == 0 || (ipHost >> 16) == 0xA9FE { continue }
+        var buf = [CChar](repeating: 0, count: Int(INET_ADDRSTRLEN))
+        if inet_ntop(AF_INET, &addr, &buf, socklen_t(buf.count)) != nil {
+            let bytes = buf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
+            if let ip = String(bytes: bytes, encoding: .utf8), !ip.isEmpty {
+                return ip
+            }
+        }
+    }
+    return nil
+}
+
 @Suite("Sandboxed E2E Tests (MockTarget.app ONLY — never touches host Antigravity.app)", .serialized)
 struct HimalayaE2ETests {
 
@@ -462,5 +593,281 @@ struct HimalayaE2ETests {
         let (rcDump2, dumpOut2, _) = try runProcess(planNoUDP.executableURL, args: ["--dump-args"], env: planNoUDP.environment)
         #expect(rcDump2 == 0)
         #expect(!dumpOut2.contains("ARG:--disable-quic"))
+    }
+
+    @Test("E2E 5: Dual-stack AF_INET6 + kqueue + IPv4-mapped FakeIP preserves kqueue knote (zero dup2) and tunnels domain")
+    func e2eV4MappedFakeIPPreservesKqueue() throws {
+        let server = try E2ESocks5MockServer()
+        defer { server.stop() }
+
+        let dylib = cArtifact("libhimalaya_proxy.dylib")
+        let target = cArtifact("himalaya_test_target")
+        let env = [
+            "DYLD_INSERT_LIBRARIES": dylib.path,
+            "HIMALAYA_PROXY_HOST": "127.0.0.1",
+            "HIMALAYA_PROXY_PORT": String(server.port),
+            "HIMALAYA_NO_PROXY": "localhost,127.0.0.1"
+        ]
+
+        // Trailing dot in FQDN tests normalization + AI_CANONNAME + ::ffff:<fakeip> reverse lookup + zero-dup2 kqueue survival
+        let (rc, out, err) = try runProcess(target, args: ["--v4mapped-fakeip", "v4mapped.himalaya.test.", "8443"], env: env)
+        #expect(rc == 0, "v4mapped-fakeip failed (rc=\(rc)): \(err)")
+        #expect(out.contains("CANONNAME:v4mapped.himalaya.test"))
+        #expect(out.contains("KQUEUE_ALIVE=1"))
+        #expect(out.contains("PROXIED_OK:v4mapped.himalaya.test:8443"))
+        #expect(server.snapshotTargets().contains("v4mapped.himalaya.test:8443"))
+    }
+
+    @Test("E2E 6: Darwin connectx() with initial iov tunnels through SOCKS5 and transmits initial payload")
+    func e2eConnectxWithIovThroughSocks5() throws {
+        let server = try E2ESocks5MockServer()
+        defer { server.stop() }
+
+        let dylib = cArtifact("libhimalaya_proxy.dylib")
+        let target = cArtifact("himalaya_test_target")
+        let env = [
+            "DYLD_INSERT_LIBRARIES": dylib.path,
+            "HIMALAYA_PROXY_HOST": "127.0.0.1",
+            "HIMALAYA_PROXY_PORT": String(server.port),
+            "HIMALAYA_NO_PROXY": "localhost,127.0.0.1"
+        ]
+
+        let (rc, out, err) = try runProcess(target, args: ["--connectx", "203.0.113.55", "443"], env: env)
+        #expect(rc == 0, "connectx failed (rc=\(rc)): \(err)")
+        #expect(out.contains("CONNECTX_SENT=23"))
+        #expect(out.contains("PROXIED_OK:203.0.113.55:443"))
+        #expect(server.snapshotTargets().contains("203.0.113.55:443"))
+    }
+
+    @Test("E2E 7: Non-loopback UDP 53 (LAN gateway DNS) is hard-blocked even when IP matches NO_PROXY")
+    func e2eUDPLanDNSBlockedEvenInNoProxy() throws {
+        let dylib = cArtifact("libhimalaya_proxy.dylib")
+        let target = cArtifact("himalaya_test_target")
+
+        let (rc, out, err) = try runProcess(
+            target,
+            args: ["--udp-lan-dns", "192.168.31.1", "53"],
+            env: [
+                "DYLD_INSERT_LIBRARIES": dylib.path,
+                "HIMALAYA_BLOCK_UDP": "1",
+                "HIMALAYA_NO_PROXY": "localhost,127.0.0.1,192.168.0.0/16,10.0.0.0/8"
+            ]
+        )
+        #expect(rc == 42, "LAN UDP 53 was not blocked (rc=\(rc)): out=\(out) err=\(err)")
+        #expect(out.contains("UDP_LAN_DNS_BLOCKED sendto=\(EACCES) connect=\(EACCES) connectx=\(EACCES)"))
+    }
+
+    @Test("E2E 8: getaddrinfo AI_CANONNAME strips FQDN trailing dot and AF_INET6 returns EAI_NONAME to prevent AAAA leak")
+    func e2eGetaddrinfoCanonnameAndIPv6Block() throws {
+        let server = try E2ESocks5MockServer()
+        defer { server.stop() }
+
+        let dylib = cArtifact("libhimalaya_proxy.dylib")
+        let target = cArtifact("himalaya_test_target")
+
+        let (rc, out, err) = try runProcess(
+            target,
+            args: ["--check-gai", "canon.himalaya.test.", "443"],
+            env: [
+                "DYLD_INSERT_LIBRARIES": dylib.path,
+                "HIMALAYA_PROXY_HOST": "127.0.0.1",
+                "HIMALAYA_PROXY_PORT": String(server.port),
+                "HIMALAYA_NO_PROXY": "localhost,127.0.0.1"
+            ]
+        )
+        #expect(rc == 0, "check-gai failed: \(err)")
+        #expect(out.contains("CANONNAME:canon.himalaya.test\n"))
+        #expect(out.contains("FAKEIP:198.18."))
+        #expect(out.contains("V6_EAI_NONAME:1"))
+    }
+
+    @Test("E2E 9: GateLauncher prepends Chromium flags before --, respects ELECTRON_RUN_AS_NODE=1, pure SOCKS5 omits HTTP_PROXY, and deduplicates realpath dylib")
+    func e2eGateLauncherFlagsNodePureSocksAndDylibDedup() throws {
+        let server = try E2ESocks5MockServer()
+        defer { server.stop() }
+
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-e2e-launcher-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let envFile = dir.appendingPathComponent("proxy.env")
+        let pureSocksEnv = """
+        HIMALAYA_PROXY_HOST="127.0.0.1"
+        HIMALAYA_PROXY_PORT=\(server.port)
+        HIMALAYA_HTTP_PORT=0
+        HIMALAYA_HTTPS_PORT=0
+        HIMALAYA_NO_PROXY="localhost,127.0.0.1"
+        HIMALAYA_GATE_ENABLED=1
+        HIMALAYA_BLOCK_UDP=1
+        """
+        try AtomicFileStore.writeAtomically(Data(pureSocksEnv.utf8), to: envFile)
+
+        // Create a symlink to dylib to test realpath() canonicalization + deduplication
+        let dylibReal = cArtifact("libhimalaya_proxy.dylib").resolvingSymlinksInPath()
+        let dylibSymlink = dir.appendingPathComponent("alias_proxy.dylib")
+        try FileManager.default.createSymbolicLink(at: dylibSymlink, withDestinationURL: dylibReal)
+
+        // 1. Normal mode: flags MUST precede "--dump-args" and "--"; HTTP_PROXY/HTTPS_PROXY MUST be empty; dylib deduplicated
+        let (rc1, out1, err1) = try runProcess(
+            cArtifact("HimalayaGateLauncher"),
+            args: ["--dump-args", "--", "user-file.txt"],
+            env: [
+                "HIMALAYA_ENV_FILE": envFile.path,
+                "HIMALAYA_TARGET_BIN": cArtifact("himalaya_test_target").path,
+                "HIMALAYA_DYLIB_PATH": dylibSymlink.path,
+                "DYLD_INSERT_LIBRARIES": dylibReal.path,
+                "HTTP_PROXY": "http://stale-proxy:9999",
+                "HTTPS_PROXY": "http://stale-proxy:9999"
+            ]
+        )
+        #expect(rc1 == 0, "GateLauncher failed: \(err1)")
+        let argLines = out1.split(separator: "\n").filter { $0.hasPrefix("ARG:") }
+        let proxyFlagIdx = argLines.firstIndex { $0 == "ARG:--proxy-server=socks5://127.0.0.1:\(server.port)" }
+        let quicFlagIdx = argLines.firstIndex { $0 == "ARG:--disable-quic" }
+        let dumpArgIdx = argLines.firstIndex { $0 == "ARG:--dump-args" }
+        let sepIdx = argLines.firstIndex { $0 == "ARG:--" }
+        #expect(proxyFlagIdx != nil && quicFlagIdx != nil && dumpArgIdx != nil && sepIdx != nil)
+        if let p = proxyFlagIdx, let q = quicFlagIdx, let d = dumpArgIdx, let s = sepIdx {
+            #expect(p < d && q < d && d < s, "Chromium flags must be prepended before user args and --")
+        }
+        #expect(out1.contains("ENV:ALL_PROXY=socks5h://127.0.0.1:\(server.port)\n"))
+        #expect(out1.contains("ENV:HTTP_PROXY=\n"), "Pure SOCKS5 must never export HTTP_PROXY")
+        #expect(out1.contains("ENV:HTTPS_PROXY=\n"), "Pure SOCKS5 must never export HTTPS_PROXY")
+        let dyldLine = out1.split(separator: "\n").first { $0.hasPrefix("ENV:DYLD_INSERT_LIBRARIES=") }
+        #expect(dyldLine == "ENV:DYLD_INSERT_LIBRARIES=\(dylibReal.path)")
+
+        // 2. ELECTRON_RUN_AS_NODE=1: MUST skip all Chromium flags while keeping ALL_PROXY and DYLD_INSERT_LIBRARIES
+        let (rc2, out2, err2) = try runProcess(
+            cArtifact("HimalayaGateLauncher"),
+            args: ["--dump-args", "worker.js"],
+            env: [
+                "HIMALAYA_ENV_FILE": envFile.path,
+                "HIMALAYA_TARGET_BIN": cArtifact("himalaya_test_target").path,
+                "HIMALAYA_DYLIB_PATH": dylibReal.path,
+                "ELECTRON_RUN_AS_NODE": "1"
+            ]
+        )
+        #expect(rc2 == 0, "ELECTRON_RUN_AS_NODE launch failed: \(err2)")
+        #expect(!out2.contains("ARG:--proxy-server="))
+        #expect(!out2.contains("ARG:--proxy-bypass-list="))
+        #expect(!out2.contains("ARG:--disable-quic"))
+        #expect(!out2.contains("ARG:--force-webrtc-ip-handling-policy="))
+        #expect(out2.contains("ENV:ALL_PROXY=socks5h://127.0.0.1:\(server.port)\n"))
+        #expect(out2.contains("ENV:DYLD_INSERT_LIBRARIES=\(dylibReal.path)\n"))
+    }
+
+    @Test("E2E 10: GateLauncher writes atomic 0600 logs/gate-last-error.json on failure codes 71, 72, and 74")
+    func e2eGateLastErrorDiagnosticsJSON() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-e2e-diag-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let envFile = dir.appendingPathComponent("proxy.env")
+        let diagFile = dir.appendingPathComponent("logs/gate-last-error.json")
+
+        struct GateLastErrorPayload: Decodable {
+            let launchId: String
+            let code: Int
+            let reason: String
+            let host: String
+            let port: Int
+            let message: String
+            let timestamp: Int64
+        }
+
+        // 1. Code 71: unreachable proxy
+        let cfg71 = ProxyConfig(host: "127.0.0.1", mixedPort: 65429, socksPort: 65429, httpPort: 65429, httpsPort: 65429, preLaunchGateEnabled: true, blockUDP: true)
+        try AtomicFileStore.writeAtomically(Data(ProxyEnvCodec.encode(config: cfg71).utf8), to: envFile)
+        let (rc71, _, _) = try runProcess(
+            cArtifact("HimalayaGateLauncher"),
+            args: ["--dump-args"],
+            env: [
+                "HIMALAYA_ENV_FILE": envFile.path,
+                "HIMALAYA_LAUNCH_ID": "launch-e2e-71",
+                "HIMALAYA_TARGET_BIN": cArtifact("himalaya_test_target").path
+            ]
+        )
+        #expect(rc71 == 71)
+        #expect(FileManager.default.fileExists(atPath: diagFile.path))
+        let attrs71 = try FileManager.default.attributesOfItem(atPath: diagFile.path)
+        let perms71 = (attrs71[.posixPermissions] as? NSNumber)?.intValue
+        #expect(perms71 == 0o600)
+        let payload71 = try JSONDecoder().decode(GateLastErrorPayload.self, from: Data(contentsOf: diagFile))
+        #expect(payload71.launchId == "launch-e2e-71")
+        #expect(payload71.code == 71)
+        #expect(payload71.reason == "unreachable")
+        #expect(payload71.host == "127.0.0.1")
+        #expect(payload71.port == 65429)
+        #expect(!payload71.message.isEmpty)
+        #expect(payload71.timestamp > 0)
+
+        // 2. Code 72: HTTP-only proxy
+        let httpOnlyServer = try E2EFixedReplyTCPServer(reply: "HTTP/1.1 400 Bad Request\r\n\r\n", waitForClientByte: true)
+        defer { httpOnlyServer.stop() }
+        let cfg72 = ProxyConfig(host: "127.0.0.1", mixedPort: httpOnlyServer.port, socksPort: httpOnlyServer.port, httpPort: httpOnlyServer.port, httpsPort: httpOnlyServer.port, preLaunchGateEnabled: true, blockUDP: true)
+        try AtomicFileStore.writeAtomically(Data(ProxyEnvCodec.encode(config: cfg72).utf8), to: envFile)
+        let (rc72, _, _) = try runProcess(
+            cArtifact("HimalayaGateLauncher"),
+            args: ["--dump-args"],
+            env: [
+                "HIMALAYA_ENV_FILE": envFile.path,
+                "HIMALAYA_LAUNCH_ID": "launch-e2e-72",
+                "HIMALAYA_TARGET_BIN": cArtifact("himalaya_test_target").path
+            ]
+        )
+        #expect(rc72 == 72)
+        let payload72 = try JSONDecoder().decode(GateLastErrorPayload.self, from: Data(contentsOf: diagFile))
+        #expect(payload72.launchId == "launch-e2e-72")
+        #expect(payload72.code == 72)
+        #expect(payload72.reason == "http_only")
+        #expect(payload72.port == httpOnlyServer.port)
+
+        // 3. Code 74: missing target binary
+        let cfg74 = ProxyConfig(host: "127.0.0.1", mixedPort: 65429, socksPort: 65429, httpPort: 65429, httpsPort: 65429, preLaunchGateEnabled: false, blockUDP: false)
+        try AtomicFileStore.writeAtomically(Data(ProxyEnvCodec.encode(config: cfg74).utf8), to: envFile)
+        let missingBin = dir.appendingPathComponent("does-not-exist-bin").path
+        let (rc74, _, _) = try runProcess(
+            cArtifact("HimalayaGateLauncher"),
+            args: ["--dump-args"],
+            env: [
+                "HIMALAYA_ENV_FILE": envFile.path,
+                "HIMALAYA_LAUNCH_ID": "launch-e2e-74",
+                "HIMALAYA_TARGET_BIN": missingBin
+            ]
+        )
+        #expect(rc74 == 74)
+        let payload74 = try JSONDecoder().decode(GateLastErrorPayload.self, from: Data(contentsOf: diagFile))
+        #expect(payload74.launchId == "launch-e2e-74")
+        #expect(payload74.code == 74)
+        #expect(payload74.reason == "target_missing")
+        #expect(payload74.message.contains("does-not-exist-bin"))
+    }
+
+    @Test("E2E 11: Proxy self-address exemption bypasses SOCKS5 self-loop for both IPv4 and IPv4-mapped IPv6")
+    func e2eProxySelfAddressExemption() throws {
+        guard let nonLoopbackIP = findNonLoopbackLocalIPv4() else {
+            return
+        }
+        // Plain TCP server (NOT SOCKS5!) bound to non-loopback IP.
+        // If interpose tried to SOCKS5-proxy connections to the proxy's own IP:port, handshake would fail.
+        let directServer = try E2EFixedReplyTCPServer(bindHost: nonLoopbackIP, reply: "DIRECT_SELF_OK\n", waitForClientByte: true)
+        defer { directServer.stop() }
+
+        let dylib = cArtifact("libhimalaya_proxy.dylib")
+        let target = cArtifact("himalaya_test_target")
+        let env = [
+            "DYLD_INSERT_LIBRARIES": dylib.path,
+            "HIMALAYA_PROXY_HOST": nonLoopbackIP,
+            "HIMALAYA_PROXY_PORT": String(directServer.port),
+            "HIMALAYA_NO_PROXY": ""
+        ]
+
+        let (rc1, out1, err1) = try runProcess(target, args: ["--tcp", nonLoopbackIP, String(directServer.port)], env: env)
+        #expect(rc1 == 0, "Direct IPv4 proxy self-exemption failed: \(err1)")
+        #expect(out1.contains("DIRECT_SELF_OK"))
+
+        let (rc2, out2, err2) = try runProcess(target, args: ["--tcp-v4mapped", nonLoopbackIP, String(directServer.port)], env: env)
+        #expect(rc2 == 0, "IPv4-mapped IPv6 proxy self-exemption failed: \(err2)")
+        #expect(out2.contains("DIRECT_SELF_OK"))
     }
 }

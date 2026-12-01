@@ -1,5 +1,6 @@
 public import AppKit
 public import SwiftUI
+import os
 
 // MARK: - Scroll Indicator Mode
 
@@ -16,6 +17,11 @@ public enum HimalayaScrollIndicatorMode: Sendable, Equatable {
 /// Deterministic AppKit utility that forces an `NSScrollView` into `.overlay` mode
 /// regardless of external mouse presence or the macOS "Show scroll bars: Always" setting.
 public enum HimalayaOverlayScroller {
+    public enum LookupStrategy: Sendable, Equatable {
+        case enclosingFirst
+        case siblingFirst
+    }
+
     @MainActor
     public static func enforce(on scrollView: NSScrollView, hidden: Bool = false) {
         var didChange = false
@@ -58,11 +64,14 @@ public enum HimalayaOverlayScroller {
         }
     }
 
-    /// Creates a lightweight hit-test-transparent `NSView` that keeps its enclosing
+    /// Creates a lightweight hit-test-transparent `NSView` that keeps its associated
     /// `NSScrollView` locked to `.overlay` across layout passes and system mouse changes.
     @MainActor
-    public static func makeEnforcerView(hidden: Bool = false) -> NSView {
-        OverlayScrollerEnforcerNSView(hidden: hidden, strategy: .enclosingFirst)
+    public static func makeEnforcerView(
+        hidden: Bool = false,
+        strategy: LookupStrategy = .enclosingFirst
+    ) -> NSView {
+        OverlayScrollerEnforcerNSView(hidden: hidden, strategy: strategy)
     }
 }
 
@@ -117,14 +126,9 @@ public extension View {
 
 // MARK: - Private Representable & Enforcer NSView
 
-private enum OverlayScrollerLookupStrategy: Sendable, Equatable {
-    case enclosingFirst
-    case siblingFirst
-}
-
 private struct OverlayScrollerEnforcerView: NSViewRepresentable {
     let hidden: Bool
-    let strategy: OverlayScrollerLookupStrategy
+    let strategy: HimalayaOverlayScroller.LookupStrategy
 
     func makeNSView(context: Context) -> OverlayScrollerEnforcerNSView {
         OverlayScrollerEnforcerNSView(hidden: hidden, strategy: strategy)
@@ -135,12 +139,34 @@ private struct OverlayScrollerEnforcerView: NSViewRepresentable {
     }
 }
 
+/// Thread-safe cancellable handle for deferred main-queue rescan work items so `nonisolated deinit`
+/// and `viewWillMove(toWindow: nil)` can cancel pending rescans cleanly under Swift 6 strict concurrency.
+private final class RescanWorkBag: @unchecked Sendable {
+    private let lock = OSAllocatedUnfairLock<[DispatchWorkItem]>(uncheckedState: [])
+
+    func replace(with items: [DispatchWorkItem]) {
+        let previous = lock.withLockUnchecked { current -> [DispatchWorkItem] in
+            let old = current
+            current = items
+            return old
+        }
+        for item in previous {
+            item.cancel()
+        }
+    }
+
+    func cancelAll() {
+        replace(with: [])
+    }
+}
+
 private final class OverlayScrollerEnforcerNSView: NSView {
     private var hidesScrollers: Bool
-    private var strategy: OverlayScrollerLookupStrategy
+    private var strategy: HimalayaOverlayScroller.LookupStrategy
     private var isObservingStyleChanges = false
+    private let pendingRescans = RescanWorkBag()
 
-    init(hidden: Bool, strategy: OverlayScrollerLookupStrategy) {
+    init(hidden: Bool, strategy: HimalayaOverlayScroller.LookupStrategy) {
         self.hidesScrollers = hidden
         self.strategy = strategy
         super.init(frame: .zero)
@@ -152,6 +178,7 @@ private final class OverlayScrollerEnforcerNSView: NSView {
     }
 
     deinit {
+        pendingRescans.cancelAll()
         NotificationCenter.default.removeObserver(self)
     }
 
@@ -166,6 +193,7 @@ private final class OverlayScrollerEnforcerNSView: NSView {
     override func viewWillMove(toSuperview newSuperview: NSView?) {
         super.viewWillMove(toSuperview: newSuperview)
         if newSuperview == nil {
+            pendingRescans.cancelAll()
             stopObservingStyleChanges()
         }
     }
@@ -173,6 +201,7 @@ private final class OverlayScrollerEnforcerNSView: NSView {
     override func viewWillMove(toWindow newWindow: NSWindow?) {
         super.viewWillMove(toWindow: newWindow)
         if newWindow == nil {
+            pendingRescans.cancelAll()
             stopObservingStyleChanges()
         }
     }
@@ -181,7 +210,7 @@ private final class OverlayScrollerEnforcerNSView: NSView {
         super.viewDidMoveToSuperview()
         if superview != nil {
             startObservingStyleChanges()
-            enforceIfPossible()
+            enforceIfPossible(allowDeferredRescan: true)
         }
     }
 
@@ -189,22 +218,22 @@ private final class OverlayScrollerEnforcerNSView: NSView {
         super.viewDidMoveToWindow()
         if window != nil {
             startObservingStyleChanges()
-            enforceIfPossible()
+            enforceIfPossible(allowDeferredRescan: true)
         }
     }
 
     override func layout() {
         super.layout()
-        enforceIfPossible()
+        enforceIfPossible(allowDeferredRescan: true)
     }
 
-    func update(hidden: Bool, strategy: OverlayScrollerLookupStrategy) {
+    func update(hidden: Bool, strategy: HimalayaOverlayScroller.LookupStrategy) {
         self.hidesScrollers = hidden
         self.strategy = strategy
         if superview != nil || window != nil {
             startObservingStyleChanges()
         }
-        enforceIfPossible()
+        enforceIfPossible(allowDeferredRescan: true)
     }
 
     private func startObservingStyleChanges() {
@@ -232,19 +261,46 @@ private final class OverlayScrollerEnforcerNSView: NSView {
     private nonisolated func handlePreferredScrollerStyleDidChange(_ notification: Notification) {
         if Thread.isMainThread {
             MainActor.assumeIsolated {
-                enforceIfPossible()
+                enforceIfPossible(allowDeferredRescan: true)
             }
         }
         DispatchQueue.main.async { [weak self] in
             MainActor.assumeIsolated {
-                self?.enforceIfPossible()
+                self?.enforceIfPossible(allowDeferredRescan: false)
             }
         }
     }
 
-    private func enforceIfPossible() {
-        guard let scrollView = resolveScrollView() else { return }
-        HimalayaOverlayScroller.enforce(on: scrollView, hidden: hidesScrollers)
+    private func enforceIfPossible(allowDeferredRescan: Bool) {
+        let resolved = resolveScrollView()
+        if let scrollView = resolved {
+            HimalayaOverlayScroller.enforce(on: scrollView, hidden: hidesScrollers)
+        }
+
+        let parentHasZeroSize = (superview?.bounds.size ?? .zero) == .zero
+        if strategy == .siblingFirst && allowDeferredRescan && (resolved == nil || parentHasZeroSize) {
+            scheduleDeferredSiblingRescan()
+        } else if resolved != nil && !parentHasZeroSize {
+            pendingRescans.cancelAll()
+        }
+    }
+
+    private func scheduleDeferredSiblingRescan() {
+        let immediateItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.superview != nil else { return }
+                self.enforceIfPossible(allowDeferredRescan: false)
+            }
+        }
+        let delayedItem = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, self.superview != nil else { return }
+                self.enforceIfPossible(allowDeferredRescan: false)
+            }
+        }
+        pendingRescans.replace(with: [immediateItem, delayedItem])
+        DispatchQueue.main.async(execute: immediateItem)
+        DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(50), execute: delayedItem)
     }
 
     private func resolveScrollView() -> NSScrollView? {
@@ -271,30 +327,79 @@ private final class OverlayScrollerEnforcerNSView: NSView {
     }
 
     private func siblingSubtreeScrollView() -> NSScrollView? {
-        guard let container = superview else { return nil }
-        if let direct = findScrollView(in: container, maxDepth: 3, matchingFrameIn: nil) {
+        guard let directContainer = superview else { return nil }
+        if let direct = findScrollView(
+            in: directContainer,
+            excluding: self,
+            maxDepth: 4,
+            matchingFrameIn: nil
+        ) {
             return direct
         }
-        if container.subviews.count == 1, let parent = container.superview {
-            return findScrollView(in: parent, maxDepth: 3, matchingFrameIn: (parent, container.frame))
+
+        // Climb across SwiftUI PlatformViewHost / wrapper layers to reach sibling TextEditor NSScrollView.
+        var childBranch: NSView = directContainer
+        var ancestor = directContainer.superview
+        var hops = 0
+        while let current = ancestor, hops < 4 {
+            if current is NSScrollView {
+                break
+            }
+
+            let targetFrame = childBranch.convert(childBranch.bounds, to: current)
+            let frameFilter: (coordinateSpace: NSView, frame: NSRect)?
+            if !targetFrame.isEmpty {
+                frameFilter = (current, targetFrame)
+            } else if current.subviews.count <= 2 {
+                // Dedicated background/content pair before first layout pass: safe to match sole sibling branch.
+                frameFilter = nil
+            } else {
+                // Multiple siblings with unlaid-out .zero frames: wait for deferred rescan after layout.
+                childBranch = current
+                ancestor = current.superview
+                hops += 1
+                continue
+            }
+
+            if let matched = findScrollView(
+                in: current,
+                excluding: childBranch,
+                maxDepth: 6,
+                matchingFrameIn: frameFilter
+            ) {
+                return matched
+            }
+
+            if hops >= 2 && current.subviews.count > 4 {
+                break
+            }
+            childBranch = current
+            ancestor = current.superview
+            hops += 1
         }
         return nil
     }
 
     private func findScrollView(
         in root: NSView,
+        excluding excludedBranch: NSView,
         maxDepth: Int,
         matchingFrameIn target: (coordinateSpace: NSView, frame: NSRect)?
     ) -> NSScrollView? {
-        for child in root.subviews where child !== self && child !== superview {
+        for child in root.subviews where child !== self && child !== excludedBranch {
             if let scrollView = child as? NSScrollView,
                matchesTargetFrame(scrollView, target: target) {
                 return scrollView
             }
         }
         guard maxDepth > 0 else { return nil }
-        for child in root.subviews where child !== self && child !== superview {
-            if let nested = findScrollView(in: child, maxDepth: maxDepth - 1, matchingFrameIn: target) {
+        for child in root.subviews where child !== self && child !== excludedBranch {
+            if let nested = findScrollView(
+                in: child,
+                excluding: excludedBranch,
+                maxDepth: maxDepth - 1,
+                matchingFrameIn: target
+            ) {
                 return nested
             }
         }
@@ -307,6 +412,7 @@ private final class OverlayScrollerEnforcerNSView: NSView {
     ) -> Bool {
         guard let target else { return true }
         let scrollFrame = scrollView.convert(scrollView.bounds, to: target.coordinateSpace)
+        guard !scrollFrame.isEmpty else { return false }
         return scrollFrame.intersects(target.frame)
     }
 }

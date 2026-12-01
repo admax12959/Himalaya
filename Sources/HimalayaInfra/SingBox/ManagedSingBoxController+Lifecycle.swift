@@ -4,7 +4,59 @@ import Darwin
 import os
 
 extension ManagedSingBoxController {
-    /// Checks `sing-box.pid` first, then falls back to `ps -axo pid=,command=` matching the exact isolated binary path.
+    /// Strict `argv[0]` / `comm` matcher that handles spaces in `binaryPath` (e.g. `Application Support`)
+    /// without ever falling back to substring `contains(binaryPath)` matching.
+    public static func matchesManagedSingBoxCommand(
+        comm: String,
+        args: String,
+        binaryPath: String,
+        configPath: String? = nil
+    ) -> Bool {
+        let trimmedComm = comm.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedArgs = args.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !binaryPath.isEmpty else { return false }
+
+        let commExactMatch = !trimmedComm.isEmpty && trimmedComm == binaryPath
+        let argv0ExactMatch = trimmedArgs == binaryPath
+            || trimmedArgs.hasPrefix(binaryPath + " ")
+            || trimmedArgs.hasPrefix(binaryPath + "\t")
+
+        guard commExactMatch || argv0ExactMatch else {
+            return false
+        }
+
+        if let configPath, !configPath.isEmpty {
+            let marker = " -c \(configPath)"
+            guard trimmedArgs.hasSuffix(marker)
+                || trimmedArgs.contains(marker + " ")
+                || trimmedArgs.contains(marker + "\t")
+            else {
+                return false
+            }
+        }
+        return true
+    }
+
+    private static func parsePIDAndValueLines(_ output: String) -> [(pid: Int32, value: String)] {
+        var rows: [(pid: Int32, value: String)] = []
+        for rawLine in output.components(separatedBy: .newlines) {
+            let trimmed = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty else { continue }
+            let parts = trimmed.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
+            guard parts.count == 2,
+                  let pid = Int32(parts[0]),
+                  pid > 0
+            else {
+                continue
+            }
+            let value = String(parts[1]).trimmingCharacters(in: .whitespaces)
+            rows.append((pid: pid, value: value))
+        }
+        return rows
+    }
+
+    /// Checks `sing-box.pid` first, then falls back to `ps -eo pid=,comm=` + `ps -eo pid=,args=`
+    /// matching exact `argv[0] == binaryPath` and `-c <configPath>`.
     public func verifiedRunningPID() async -> Int32? {
         let binaryPath = paths.singBoxBinaryURL.path
         let configPath = paths.singBoxConfigURL.path
@@ -23,35 +75,62 @@ extension ManagedSingBoxController {
             }
         }
 
-        let ps = await AsyncProcessRunner.run(
+        let psComm = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: "/bin/ps"),
-            arguments: ["-axo", "pid=,command="],
+            arguments: ["-eo", "pid=,comm="],
             timeout: .seconds(5)
         )
-        guard ps.exitCode == 0 else {
-            Self.logger.warning("Process table scan failed (exit \(ps.exitCode)): \(ps.stderr, privacy: .public)")
+        let psArgs = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/bin/ps"),
+            arguments: ["-eo", "pid=,args="],
+            timeout: .seconds(5)
+        )
+        guard psArgs.exitCode == 0 else {
+            Self.logger.warning("Process table scan failed (exit \(psArgs.exitCode)): \(psArgs.stderr, privacy: .public)")
             return nil
         }
-        for rawLine in ps.stdout.components(separatedBy: .newlines) {
-            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !line.isEmpty else { continue }
-            guard line.contains(binaryPath) && line.contains(configPath) else { continue }
-            let parts = line.split(maxSplits: 1, whereSeparator: { $0.isWhitespace })
-            if let first = parts.first, let pid = Int32(first), pid > 0 {
-                return pid
+
+        var commByPID: [Int32: String] = [:]
+        if psComm.exitCode == 0 {
+            for row in Self.parsePIDAndValueLines(psComm.stdout) {
+                commByPID[row.pid] = row.value
+            }
+        }
+
+        for row in Self.parsePIDAndValueLines(psArgs.stdout) {
+            let comm = commByPID[row.pid] ?? ""
+            if Self.matchesManagedSingBoxCommand(
+                comm: comm,
+                args: row.value,
+                binaryPath: binaryPath,
+                configPath: configPath
+            ) {
+                return row.pid
             }
         }
         return nil
     }
 
     private func isProcessAliveMatchingBinary(pid: Int32, binaryPath: String) async -> Bool {
-        guard kill(pid, 0) == 0 else { return false }
-        let ps = await AsyncProcessRunner.run(
+        guard pid > 0, kill(pid, 0) == 0 else { return false }
+        let psComm = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: "/bin/ps"),
-            arguments: ["-p", String(pid), "-o", "command="],
+            arguments: ["-p", String(pid), "-o", "comm="],
             timeout: .seconds(5)
         )
-        return ps.exitCode == 0 && ps.stdout.contains(binaryPath)
+        let psArgs = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/bin/ps"),
+            arguments: ["-p", String(pid), "-o", "args="],
+            timeout: .seconds(5)
+        )
+        guard psComm.exitCode == 0 || psArgs.exitCode == 0 else {
+            return false
+        }
+        return Self.matchesManagedSingBoxCommand(
+            comm: psComm.exitCode == 0 ? psComm.stdout : "",
+            args: psArgs.exitCode == 0 ? psArgs.stdout : "",
+            binaryPath: binaryPath
+        )
     }
 
     public func start() async throws -> Int32 {
@@ -104,22 +183,36 @@ extension ManagedSingBoxController {
                 timeout: .seconds(10)
             )
             if boot.exitCode == 0 {
-                try await Task.sleep(for: .milliseconds(250))
-                if let pid = await verifiedRunningPID() {
-                    writePIDFile(pid)
-                    _ = machine.transition(event: .startRequested(pid: pid, port: activeListenPort))
-                    AppLogCenter.shared.info(
-                        category: .singBox,
-                        source: "ManagedSingBoxController",
-                        "Started sing-box via LaunchAgent (pid=\(pid), port=\(activeListenPort))"
-                    )
-                    return pid
+                for _ in 0..<5 {
+                    try await Task.sleep(for: .milliseconds(100))
+                    if let pid = await verifiedRunningPID() {
+                        writePIDFile(pid)
+                        _ = machine.transition(event: .startRequested(pid: pid, port: activeListenPort))
+                        AppLogCenter.shared.info(
+                            category: .singBox,
+                            source: "ManagedSingBoxController",
+                            "Started sing-box via LaunchAgent (pid=\(pid), port=\(activeListenPort))"
+                        )
+                        return pid
+                    }
                 }
-                Self.logger.warning("launchctl bootstrap succeeded but sing-box PID not observed; falling back to direct spawn")
+
+                // Clean up loaded LaunchAgent before falling back to direct spawn so launchd
+                // does not spin in a 10-second KeepAlive crash loop alongside the direct child.
+                let cleanupBootout = await AsyncProcessRunner.run(
+                    executable: URL(fileURLWithPath: "/bin/launchctl"),
+                    arguments: ["bootout", "\(domain)/\(AppSupportPaths.singBoxLaunchAgentLabel)"],
+                    timeout: .seconds(10)
+                )
+                if cleanupBootout.exitCode != 0 {
+                    Self.logger.debug("launchctl bootout cleanup after unobserved PID returned \(cleanupBootout.exitCode): \(cleanupBootout.stderr, privacy: .public)")
+                }
+
+                Self.logger.warning("launchctl bootstrap succeeded but sing-box PID not observed; unloaded LaunchAgent and falling back to direct spawn")
                 AppLogCenter.shared.warning(
                     category: .singBox,
                     source: "ManagedSingBoxController",
-                    "launchctl bootstrap succeeded but sing-box PID not observed; falling back to direct spawn"
+                    "launchctl bootstrap succeeded but sing-box PID not observed; unloaded LaunchAgent and falling back to direct spawn"
                 )
             } else {
                 Self.logger.warning("launchctl bootstrap failed (exit \(boot.exitCode)): \(boot.stderr, privacy: .public)")
@@ -210,7 +303,8 @@ extension ManagedSingBoxController {
             Self.logger.error("Failed recording autostart-paused marker: \(error.localizedDescription, privacy: .public)")
         }
 
-        if paths.isSystemLaunchAgentsScope && FileManager.default.fileExists(atPath: paths.singBoxLaunchAgentPlistURL.path) {
+        // Unload any active LaunchAgent first so KeepAlive never respawns the process during stop.
+        if paths.isSystemLaunchAgentsScope {
             let uid = getuid()
             let bootout = await AsyncProcessRunner.run(
                 executable: URL(fileURLWithPath: "/bin/launchctl"),
@@ -222,7 +316,19 @@ extension ManagedSingBoxController {
             }
         }
 
-        if let pid = runningPID {
+        let binaryPath = paths.singBoxBinaryURL.path
+        let pidToStop: Int32?
+        if let remainingPID = await verifiedRunningPID() {
+            pidToStop = remainingPID
+        } else if let priorPID = runningPID,
+                  await isProcessAliveMatchingBinary(pid: priorPID, binaryPath: binaryPath) {
+            pidToStop = priorPID
+        } else {
+            pidToStop = nil
+        }
+
+        if let pid = pidToStop,
+           await isProcessAliveMatchingBinary(pid: pid, binaryPath: binaryPath) {
             AppLogCenter.shared.info(
                 category: .singBox,
                 source: "ManagedSingBoxController",
@@ -238,7 +344,8 @@ extension ManagedSingBoxController {
                 }
                 if kill(pid, 0) != 0 { break }
             }
-            if kill(pid, 0) == 0 {
+            // Re-verify process identity before escalating to SIGKILL to eliminate recycled-PID hazards.
+            if await isProcessAliveMatchingBinary(pid: pid, binaryPath: binaryPath) {
                 AppLogCenter.shared.warning(
                     category: .singBox,
                     source: "ManagedSingBoxController",

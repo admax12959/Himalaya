@@ -17,7 +17,11 @@ public struct LogsModuleView: View {
     public var body: some View {
         let filtered = viewModel.filteredEntries
         let displayedSlice = Array(filtered.prefix(Self.maxDisplayedEntries))
-        let rows = LogRowItem.makeItems(from: displayedSlice, l10n: l10n)
+        let rows = LogRowItem.makeItems(
+            from: displayedSlice,
+            formattedTimeFor: { entry in viewModel.formattedTimestamp(for: entry) },
+            l10n: l10n
+        )
 
         HimalayaScrollView {
             VStack(alignment: .leading, spacing: 18) {
@@ -45,6 +49,12 @@ public struct LogsModuleView: View {
             .padding(.vertical, 20)
             .frame(maxWidth: 680, alignment: .leading)
             .frame(maxWidth: .infinity)
+        }
+        .onAppear {
+            viewModel.setVisible(true)
+        }
+        .onDisappear {
+            viewModel.setVisible(false)
         }
     }
 }
@@ -77,15 +87,19 @@ private struct LogsHeaderCardView: View {
                             .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
                             .monospacedDigit()
                             .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(1)
 
                         if viewModel.evictedCount > 0 {
                             Text(verbatim: "·")
                                 .font(.system(size: 11, weight: .semibold))
                                 .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                .lineLimit(1)
                             Text(verbatim: l10n.logsOverwritten(viewModel.evictedCount))
                                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .monospacedDigit()
                                 .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
                         }
                     }
                     .padding(.horizontal, 9)
@@ -288,24 +302,21 @@ private struct LogRowItem: Identifiable, Sendable, Equatable {
     let message: String
     let showTopDivider: Bool
 
-    nonisolated static func makeItems(from entries: [AppLogEntry], l10n: L10n) -> [LogRowItem] {
+    @MainActor
+    static func makeItems(
+        from entries: [AppLogEntry],
+        formattedTimeFor: (AppLogEntry) -> String,
+        l10n: L10n
+    ) -> [LogRowItem] {
         var result: [LogRowItem] = []
         result.reserveCapacity(entries.count)
-        let calendar = Calendar.current
 
         for (index, entry) in entries.enumerated() {
-            let comps = calendar.dateComponents([.hour, .minute, .second, .nanosecond], from: entry.timestamp)
-            let hour = comps.hour ?? 0
-            let minute = comps.minute ?? 0
-            let second = comps.second ?? 0
-            let millis = max(0, min(999, (comps.nanosecond ?? 0) / 1_000_000))
-            let timeStr = String(format: "%02d:%02d:%02d.%03d", hour, minute, second, millis)
-
             result.append(
                 LogRowItem(
                     id: entry.id,
                     entry: entry,
-                    formattedTime: timeStr,
+                    formattedTime: formattedTimeFor(entry),
                     levelCode: entry.level.shortCode,
                     level: entry.level,
                     categoryLabel: l10n.logCategoryName(entry.category),

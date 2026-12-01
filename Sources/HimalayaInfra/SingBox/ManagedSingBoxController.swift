@@ -86,11 +86,6 @@ public enum ManagedSingBoxError: Error, Sendable, Equatable, LocalizedError {
 /// Internally drives `HimalayaCore.ManagedSingBoxMachine` for explicit finite-state lifecycle management.
 public actor ManagedSingBoxController {
     internal static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ManagedSingBoxController")
-    internal static let dnsQueue = DispatchQueue(
-        label: "dev.himalaya.infra.singbox.dns",
-        qos: .userInitiated,
-        attributes: .concurrent
-    )
 
     public let paths: AppSupportPaths
     public let localCandidatePaths: [String]
@@ -177,10 +172,11 @@ public actor ManagedSingBoxController {
     }
 
     /// Compiles, validates with `sing-box check -c <staged>`, backs up last-good config, and atomically replaces `config.json`.
+    /// Deliberately omits compile-time system DNS pre-resolution (`node-hosts`) so poisoned host DNS responses
+    /// are never baked into `config.json`.
     /// On failure, preserves any existing `config.json` untouched and records `.failed(..., reason: .validationFailed)`.
     public func compileValidateAndInstallConfig(
-        profile: SingBoxProfileConfig,
-        resolvePublicIPv4: Bool = true
+        profile: SingBoxProfileConfig
     ) async throws -> String {
         try paths.ensureBaseDirectories()
         guard FileManager.default.isExecutableFile(atPath: paths.singBoxBinaryURL.path) else {
@@ -210,44 +206,11 @@ public actor ManagedSingBoxController {
         )
 
         let version = await probeBinaryVersion(at: paths.singBoxBinaryURL) ?? .v1_14
-        var resolvedHosts: [String: [String]] = [:]
-        if resolvePublicIPv4 {
-            let uniqueDomains = Array(
-                Set(
-                    profile.parsedNodes
-                        .map(\.server)
-                        .filter { NoProxyMatcher.parseIPv4($0) == nil && NoProxyMatcher.parseIPv6($0) == nil }
-                )
-            )
-            if !uniqueDomains.isEmpty {
-                resolvedHosts = await withTaskGroup(of: (String, [String]).self) { group in
-                    for server in uniqueDomains {
-                        group.addTask {
-                            let ips = await Self.resolvePublicIPv4AddressesAsync(for: server, timeout: .seconds(3))
-                            return (server, ips)
-                        }
-                    }
-                    var collected: [String: [String]] = [:]
-                    for await (server, ips) in group {
-                        if !ips.isEmpty {
-                            collected[server] = ips
-                        }
-                    }
-                    return collected
-                }
-                AppLogCenter.shared.debug(
-                    category: .singBox,
-                    source: "ManagedSingBoxController",
-                    "Resolved public IPv4 node-hosts for \(resolvedHosts.count)/\(uniqueDomains.count) domains"
-                )
-            }
-        }
 
         let compiledJSON: String
         do {
             compiledJSON = try SingBoxTemplateCompiler.compile(
                 profile: profile,
-                resolvedNodeHosts: resolvedHosts,
                 singBoxVersion: version
             )
         } catch {
@@ -436,7 +399,7 @@ public actor ManagedSingBoxController {
         }
     }
 
-    // MARK: - Public IPv4 Resolution (filters loopback/private/link-local/CGNAT/FakeIP)
+    // MARK: - Public IPv4 Filter (excludes loopback/private/link-local/CGNAT/FakeIP)
 
     public static func isPublicIPv4(_ ipHostOrder: UInt32) -> Bool {
         let a = (ipHostOrder >> 24) & 0xFF
@@ -449,72 +412,6 @@ public actor ManagedSingBoxController {
         if FakeIPTable.isFakeIP(ipHostOrder) { return false } // 198.18.0.0/15 FakeIP
         if a >= 224 { return false } // multicast / reserved
         return true
-    }
-
-    /// Resolves public IPv4 addresses off the Swift Cooperative Thread Pool with a bounded wall-clock timeout.
-    public static func resolvePublicIPv4AddressesAsync(
-        for host: String,
-        timeout: Duration = .seconds(3)
-    ) async -> [String] {
-        let clampedSeconds = min(max(timeout.components.seconds, 0), 60)
-        let subsecMs = max(timeout.components.attoseconds, 0) / 1_000_000_000_000_000
-        let timeoutMs = max(50, Int(clampedSeconds) * 1_000 + Int(subsecMs))
-
-        return await withCheckedContinuation { continuation in
-            let pending = OSAllocatedUnfairLock<CheckedContinuation<[String], Never>?>(
-                initialState: continuation
-            )
-
-            dnsQueue.asyncAfter(deadline: .now() + .milliseconds(timeoutMs)) {
-                let timedOutCont = pending.withLock { cont -> CheckedContinuation<[String], Never>? in
-                    let current = cont
-                    cont = nil
-                    return current
-                }
-                if let timedOutCont {
-                    logger.warning("Public IPv4 DNS resolution timed out (\(timeoutMs)ms) for host: \(host, privacy: .public)")
-                    timedOutCont.resume(returning: [])
-                }
-            }
-
-            dnsQueue.async {
-                let ips = resolvePublicIPv4Addresses(for: host)
-                let readyCont = pending.withLock { cont -> CheckedContinuation<[String], Never>? in
-                    let current = cont
-                    cont = nil
-                    return current
-                }
-                readyCont?.resume(returning: ips)
-            }
-        }
-    }
-
-    public static func resolvePublicIPv4Addresses(for host: String) -> [String] {
-        var hints = addrinfo()
-        hints.ai_family = AF_INET
-        hints.ai_socktype = SOCK_STREAM
-
-        var res: UnsafeMutablePointer<addrinfo>?
-        let status = host.withCString { getaddrinfo($0, nil, &hints, &res) }
-        guard status == 0, let first = res else { return [] }
-        defer { freeaddrinfo(first) }
-
-        var ips: [String] = []
-        var cur: UnsafeMutablePointer<addrinfo>? = first
-        while let info = cur {
-            if info.pointee.ai_family == AF_INET, let sa = info.pointee.ai_addr {
-                let sin = sa.withMemoryRebound(to: sockaddr_in.self, capacity: 1) { $0.pointee }
-                let hostIP = UInt32(bigEndian: sin.sin_addr.s_addr)
-                if isPublicIPv4(hostIP) {
-                    let formatted = FakeIPTable.formatIPv4(hostIP)
-                    if !ips.contains(formatted) {
-                        ips.append(formatted)
-                    }
-                }
-            }
-            cur = info.pointee.ai_next
-        }
-        return ips
     }
 
     // MARK: - Subprocess Helper

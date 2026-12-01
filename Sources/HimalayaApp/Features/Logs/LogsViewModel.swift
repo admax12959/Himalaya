@@ -36,6 +36,10 @@ public final class LogsViewModel {
     @ObservationIgnored private let logCenter: AppLogCenter
     @ObservationIgnored private let enableIO: Bool
     @ObservationIgnored private let observerTokenLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    @ObservationIgnored private var isVisible: Bool = false
+    @ObservationIgnored private var hasPendingRefresh: Bool = false
+    @ObservationIgnored private var throttleRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var formattedTimestampCache: [UInt64: String] = [:]
     @ObservationIgnored private var actionFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private var entryCopyFeedbackTask: Task<Void, Never>?
 
@@ -60,6 +64,7 @@ public final class LogsViewModel {
                 evictedCount: 0
             )
         }
+        self.rebuildTimestampCache(for: self.snapshot.entries)
 
         if enableIO {
             startObserving()
@@ -165,7 +170,32 @@ public final class LogsViewModel {
         return result
     }
 
-    // MARK: - Actions
+    // MARK: - Actions & Visibility-Gated Throttled Refresh
+
+    public func setVisible(_ visible: Bool) {
+        guard isVisible != visible else { return }
+        isVisible = visible
+        if visible {
+            if hasPendingRefresh {
+                hasPendingRefresh = false
+                throttleRefreshTask?.cancel()
+                throttleRefreshTask = nil
+                refreshSnapshot()
+            }
+        } else {
+            throttleRefreshTask?.cancel()
+            throttleRefreshTask = nil
+        }
+    }
+
+    public func formattedTimestamp(for entry: AppLogEntry) -> String {
+        if let cached = formattedTimestampCache[entry.id] {
+            return cached
+        }
+        let formatted = Self.formatTimestamp(entry.timestamp, calendar: Calendar.current)
+        formattedTimestampCache[entry.id] = formatted
+        return formatted
+    }
 
     public func refreshSnapshot() {
         guard enableIO else { return }
@@ -173,12 +203,14 @@ public final class LogsViewModel {
         guard latest.revision != snapshot.revision || latest.entries.count != snapshot.entries.count else {
             return
         }
+        rebuildTimestampCache(for: latest.entries)
         snapshot = latest
     }
 
     public func clearLogs() {
         if enableIO {
             logCenter.clear()
+            hasPendingRefresh = false
             refreshSnapshot()
         } else {
             snapshot = AppLogSnapshot(
@@ -190,6 +222,7 @@ public final class LogsViewModel {
                 revision: snapshot.revision &+ 1,
                 logFileURL: snapshot.logFileURL
             )
+            formattedTimestampCache.removeAll(keepingCapacity: true)
         }
         flashActionFeedback(.cleared)
     }
@@ -234,10 +267,62 @@ public final class LogsViewModel {
 
         let token = logCenter.addObserver { [weak self] in
             Task { @MainActor [weak self] in
-                self?.refreshSnapshot()
+                self?.handleLogCenterDidChange()
             }
         }
         observerTokenLock.withLock { $0 = token }
+    }
+
+    private func handleLogCenterDidChange() {
+        guard enableIO else { return }
+        guard isVisible else {
+            hasPendingRefresh = true
+            return
+        }
+        hasPendingRefresh = true
+        guard throttleRefreshTask == nil else { return }
+
+        throttleRefreshTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(80))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.throttleRefreshTask = nil
+            guard self.isVisible else { return }
+            if self.hasPendingRefresh {
+                self.hasPendingRefresh = false
+                self.refreshSnapshot()
+            }
+        }
+    }
+
+    private func rebuildTimestampCache(for entries: [AppLogEntry]) {
+        if entries.isEmpty {
+            formattedTimestampCache.removeAll(keepingCapacity: true)
+            return
+        }
+        var nextCache: [UInt64: String] = [:]
+        nextCache.reserveCapacity(entries.count)
+        let calendar = Calendar.current
+        for entry in entries {
+            if let existing = formattedTimestampCache[entry.id] {
+                nextCache[entry.id] = existing
+            } else {
+                nextCache[entry.id] = Self.formatTimestamp(entry.timestamp, calendar: calendar)
+            }
+        }
+        formattedTimestampCache = nextCache
+    }
+
+    private static func formatTimestamp(_ date: Date, calendar: Calendar) -> String {
+        let comps = calendar.dateComponents([.hour, .minute, .second, .nanosecond], from: date)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        let second = comps.second ?? 0
+        let millis = max(0, min(999, (comps.nanosecond ?? 0) / 1_000_000))
+        return String(format: "%02d:%02d:%02d.%03d", hour, minute, second, millis)
     }
 
     public nonisolated func stopObserving() {

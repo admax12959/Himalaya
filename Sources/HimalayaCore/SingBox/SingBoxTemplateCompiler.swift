@@ -8,8 +8,9 @@ public enum SingBoxTemplateCompiler {
 
     /// Returns the hardened default JSON template for the selected routing mode and listen port.
     /// - Disables `experimental.clash_api` and `cache_file`
-    /// - Uses modern sing-box 1.14 rule actions (`sniff`, `hijack-dns`, reject DoT/STUN/QUIC/BT/SSRF/IPv6)
-    /// - Deliberately omits trailing local DoH for proxy domains so remote nodes resolve locally
+    /// - Uses modern sing-box 1.13/1.14 rule actions (`sniff`, `hijack-dns`, reject DoT/STUN/QUIC/BT/SSRF/IPv6)
+    /// - Routes default DNS over remote DoH (`dns-remote` via `proxy`) while keeping `route.default_domain_resolver = "dns-local"`
+    ///   for outbound server bootstrap resolution without loops
     public static func defaultTemplateJSON(for profile: SingBoxProfileConfig) -> String {
         let port = (1...65535).contains(profile.listenPort) ? profile.listenPort : 2081
         let root = defaultTemplateAST(port: port, routingMode: profile.routingMode)
@@ -19,9 +20,12 @@ public enum SingBoxTemplateCompiler {
     public static func defaultTemplateAST(port: Int, routingMode: SingBoxRoutingMode) -> JSONValue {
         let dnsServers: [JSONValue] = [
             .object([
-                "type": .string("hosts"),
-                "tag": .string("node-hosts"),
-                "predefined": .object([:])
+                "type": .string("https"),
+                "tag": .string("dns-remote"),
+                "server": .string("1.1.1.1"),
+                "server_port": .int(443),
+                "path": .string("/dns-query"),
+                "detour": .string("proxy")
             ]),
             .object([
                 "type": .string("local"),
@@ -45,6 +49,7 @@ public enum SingBoxTemplateCompiler {
                 "tag": .string("proxy"),
                 "outbounds": .array([
                     .string("auto-tcp"),
+                    .string("auto-all"),
                     .string(placeholderAllTags)
                 ]),
                 "default": .string("auto-tcp")
@@ -54,6 +59,16 @@ public enum SingBoxTemplateCompiler {
                 "tag": .string("auto-tcp"),
                 "outbounds": .array([
                     .string(placeholderTCPTags)
+                ]),
+                "url": .string("https://www.gstatic.com/generate_204"),
+                "interval": .string("5m"),
+                "tolerance": .int(80)
+            ]),
+            .object([
+                "type": .string("urltest"),
+                "tag": .string("auto-all"),
+                "outbounds": .array([
+                    .string(placeholderAllTags)
                 ]),
                 "url": .string("https://www.gstatic.com/generate_204"),
                 "interval": .string("5m"),
@@ -106,7 +121,19 @@ public enum SingBoxTemplateCompiler {
             "final": .string("proxy")
         ]
 
+        var dnsObj: [String: JSONValue] = [
+            "servers": .array(dnsServers),
+            "final": .string("dns-remote"),
+            "strategy": .string("ipv4_only")
+        ]
+
         if routingMode == .smartRouting2081 {
+            dnsObj["rules"] = .array([
+                .object([
+                    "rule_set": .array([.string("geosite-cn")]),
+                    "server": .string("dns-local")
+                ])
+            ])
             rules.append(
                 .object([
                     "rule_set": .array([
@@ -141,19 +168,15 @@ public enum SingBoxTemplateCompiler {
                 "level": .string("warn"),
                 "timestamp": .bool(true)
             ]),
-            "dns": .object([
-                "servers": .array(dnsServers),
-                "final": .string("dns-local"),
-                "strategy": .string("ipv4_only")
-            ]),
+            "dns": .object(dnsObj),
             "inbounds": .array(inbounds),
             "outbounds": .array(outbounds),
             "route": .object(routeObj)
         ])
     }
 
-    /// Compiles the template (custom or default) with parsed nodes, resolved node-hosts IPv4 entries,
-    /// version compatibility gating, TCP-only urltest safety, and recursive `tls.insecure` stripping.
+    /// Compiles the template (custom or default) with parsed nodes, outboundPolicy resolution,
+    /// version compatibility gating, `auto-tcp`/`auto-all` safety, and recursive `tls.insecure` stripping.
     public static func compile(
         profile: SingBoxProfileConfig,
         resolvedNodeHosts: [String: [String]] = [:],
@@ -162,6 +185,9 @@ public enum SingBoxTemplateCompiler {
         guard !profile.parsedNodes.isEmpty else {
             throw SingBoxConfigError.noNodesAvailable
         }
+
+        // Defense-in-depth: guarantee no persisted or hand-constructed node collides with reserved template tags
+        let normalizedNodes = SingBoxSubscriptionParser.deduplicateTags(profile.parsedNodes)
 
         let rawTemplate = (profile.customTemplateJSON?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
             ? profile.customTemplateJSON!
@@ -175,8 +201,8 @@ public enum SingBoxTemplateCompiler {
             throw SingBoxConfigError.invalidTemplateJSON(error.localizedDescription)
         }
 
-        let allTags = profile.parsedNodes.map(\.tag)
-        let tcpNodes = profile.parsedNodes.filter { !$0.isUDPOnly }
+        let allTags = normalizedNodes.map(\.tag)
+        let tcpNodes = normalizedNodes.filter { !$0.isUDPOnly }
         let tcpTags = tcpNodes.map(\.tag)
         let preferredFirstTCP: String = {
             if let anytls = tcpNodes.first(where: { $0.protocolType == "anytls" }) {
@@ -188,7 +214,7 @@ public enum SingBoxTemplateCompiler {
             return allTags[0]
         }()
 
-        let outboundObjects: [JSONValue] = profile.parsedNodes.map { node in
+        let outboundObjects: [JSONValue] = normalizedNodes.map { node in
             var obj = node.outboundJSON
             if node.protocolType == "hysteria2" && singBoxVersion < .v1_14 {
                 obj.removeValue(forKey: "bbr_profile")
@@ -204,8 +230,14 @@ public enum SingBoxTemplateCompiler {
             outboundObjects: outboundObjects
         )
 
-        // Degrade urltest referencing empty TCP tags -> selector with allTags (prevents all-UDP blackhole / empty outbounds)
-        compiled = degradeEmptyTCPUrltests(in: compiled, allTags: allTags, hasTCPNodes: !tcpTags.isEmpty)
+        // Reconcile empty TCP urltest groups (`auto-tcp`) and apply `profile.outboundPolicy` / `selectedNodeTag`
+        compiled = reconcileOutboundGroups(
+            in: compiled,
+            profile: profile,
+            allTags: allTags,
+            tcpTags: tcpTags,
+            preferredFirstTCP: preferredFirstTCP
+        )
 
         // Inject resolved public IPv4 node-hosts into dns.servers[tag == "node-hosts"].predefined
         if !resolvedNodeHosts.isEmpty {
@@ -291,34 +323,138 @@ public enum SingBoxTemplateCompiler {
         }
     }
 
-    private static func degradeEmptyTCPUrltests(
+    private static func reconcileOutboundGroups(
         in root: JSONValue,
+        profile: SingBoxProfileConfig,
         allTags: [String],
-        hasTCPNodes: Bool
+        tcpTags: [String],
+        preferredFirstTCP: String
     ) -> JSONValue {
-        guard !hasTCPNodes,
-              case .object(var rootDict) = root,
-              case .array(let outbounds) = rootDict["outbounds"]
+        guard case .object(var rootDict) = root,
+              case .array(var outbounds) = rootDict["outbounds"]
         else {
             return root
         }
 
-        let updatedOutbounds: [JSONValue] = outbounds.map { item in
+        let hasTCPNodes = !tcpTags.isEmpty
+        let hasAutoAll = outbounds.contains { item in
+            if case .object(let obj) = item, case .string("auto-all") = obj["tag"] {
+                return true
+            }
+            return false
+        }
+
+        var removedTags: Set<String> = []
+        if !hasTCPNodes {
+            if hasAutoAll {
+                // Remove empty TCP-only urltest groups (e.g. "auto-tcp") when "auto-all" covers all UDP nodes
+                outbounds = outbounds.filter { item in
+                    guard case .object(let obj) = item,
+                          case .string("urltest") = obj["type"],
+                          case .array(let list) = obj["outbounds"],
+                          list.isEmpty
+                    else {
+                        return true
+                    }
+                    if case .string(let tag) = obj["tag"] {
+                        removedTags.insert(tag)
+                    }
+                    return false
+                }
+            } else {
+                // Legacy custom template without "auto-all": degrade empty urltest -> selector with allTags
+                outbounds = outbounds.map { item in
+                    guard case .object(var obj) = item,
+                          case .string("urltest") = obj["type"],
+                          case .array(let list) = obj["outbounds"],
+                          list.isEmpty
+                    else {
+                        return item
+                    }
+                    obj["type"] = .string("selector")
+                    obj["outbounds"] = .array(allTags.map { .string($0) })
+                    obj.removeValue(forKey: "url")
+                    obj.removeValue(forKey: "interval")
+                    obj.removeValue(forKey: "tolerance")
+                    return .object(obj)
+                }
+            }
+        }
+
+        // Remove references to pruned empty urltest tags from selectors and apply `profile.outboundPolicy` to "proxy"
+        let trimmedSelected = profile.selectedNodeTag?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let validSelectedTag: String? = {
+            guard let trimmedSelected, !trimmedSelected.isEmpty, allTags.contains(trimmedSelected) else {
+                return nil
+            }
+            return trimmedSelected
+        }()
+
+        outbounds = outbounds.map { item in
             guard case .object(var obj) = item,
-                  case .string("urltest") = obj["type"],
-                  case .array(let list) = obj["outbounds"],
-                  list.isEmpty
+                  case .string("selector") = obj["type"],
+                  case .array(let rawMembers) = obj["outbounds"]
             else {
                 return item
             }
-            obj["type"] = .string("selector")
-            obj["outbounds"] = .array(allTags.map { .string($0) })
-            obj.removeValue(forKey: "url")
-            obj.removeValue(forKey: "interval")
-            obj.removeValue(forKey: "tolerance")
+
+            let filteredMembers: [JSONValue]
+            if removedTags.isEmpty {
+                filteredMembers = rawMembers
+            } else {
+                filteredMembers = rawMembers.filter { member in
+                    if case .string(let tag) = member {
+                        return !removedTags.contains(tag)
+                    }
+                    return true
+                }
+                obj["outbounds"] = .array(filteredMembers)
+            }
+
+            let memberStrings: [String] = filteredMembers.compactMap { member in
+                if case .string(let s) = member { return s }
+                return nil
+            }
+
+            if case .string("proxy") = obj["tag"] {
+                let resolvedDefault: String?
+                switch profile.outboundPolicy {
+                case .manualSelector:
+                    if let validSelectedTag, memberStrings.contains(validSelectedTag) {
+                        resolvedDefault = validSelectedTag
+                    } else if memberStrings.contains(preferredFirstTCP) {
+                        resolvedDefault = preferredFirstTCP
+                    } else {
+                        resolvedDefault = memberStrings.first
+                    }
+                case .autoTCPFirst:
+                    if hasTCPNodes, memberStrings.contains("auto-tcp") {
+                        resolvedDefault = "auto-tcp"
+                    } else if memberStrings.contains("auto-all") {
+                        resolvedDefault = "auto-all"
+                    } else if memberStrings.contains("auto-tcp") {
+                        resolvedDefault = "auto-tcp"
+                    } else if memberStrings.contains(preferredFirstTCP) {
+                        resolvedDefault = preferredFirstTCP
+                    } else {
+                        resolvedDefault = memberStrings.first
+                    }
+                }
+                if let resolvedDefault {
+                    obj["default"] = .string(resolvedDefault)
+                }
+            } else if case .string(let currentDefault) = obj["default"], removedTags.contains(currentDefault) {
+                if let fallback = memberStrings.first {
+                    obj["default"] = .string(fallback)
+                } else {
+                    obj.removeValue(forKey: "default")
+                }
+            }
+
             return .object(obj)
         }
-        rootDict["outbounds"] = .array(updatedOutbounds)
+
+        rootDict["outbounds"] = .array(outbounds)
         return .object(rootDict)
     }
 

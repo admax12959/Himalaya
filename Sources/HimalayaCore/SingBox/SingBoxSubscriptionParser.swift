@@ -1,6 +1,16 @@
 import Foundation
 
 public enum SingBoxSubscriptionParser {
+    /// Reserved outbound tags used by the sing-box template (matched case-insensitively).
+    public static let reservedOutboundTags: Set<String> = [
+        "proxy",
+        "auto-tcp",
+        "auto-all",
+        "direct",
+        "block",
+        "dns-out"
+    ]
+
     private static let supportedSchemes = [
         "vless://",
         "anytls://",
@@ -249,6 +259,7 @@ public enum SingBoxSubscriptionParser {
     }
 
     private struct ParsedURIParts {
+        let rawUserInfo: String
         let user: String
         let password: String?
         let host: String
@@ -290,6 +301,7 @@ public enum SingBoxSubscriptionParser {
         guard let atIdx = rest.lastIndex(of: "@") else { return nil }
         let userInfo = String(rest[..<atIdx])
         let hostPort = String(rest[rest.index(after: atIdx)...])
+        let rawUserInfo = userInfo.removingPercentEncoding ?? userInfo
 
         let user: String
         let password: String?
@@ -298,12 +310,13 @@ public enum SingBoxSubscriptionParser {
             let pwRaw = String(userInfo[userInfo.index(after: colon)...])
             password = pwRaw.removingPercentEncoding ?? pwRaw
         } else {
-            user = userInfo.removingPercentEncoding ?? userInfo
+            user = rawUserInfo
             password = nil
         }
 
         guard let (host, port) = splitHostPort(hostPort) else { return nil }
         return ParsedURIParts(
+            rawUserInfo: rawUserInfo,
             user: user,
             password: password,
             host: host,
@@ -435,8 +448,15 @@ public enum SingBoxSubscriptionParser {
         switch type {
         case "ws":
             var obj: [String: JSONValue] = ["type": .string("ws")]
-            if let path = query["path"], !path.isEmpty {
-                obj["path"] = .string(path)
+            if let rawPath = query["path"], !rawPath.isEmpty {
+                let (cleanPath, maxEarlyData) = parseWebSocketPathAndEarlyData(rawPath)
+                if !cleanPath.isEmpty {
+                    obj["path"] = .string(cleanPath)
+                }
+                if let maxEarlyData {
+                    obj["max_early_data"] = .int(maxEarlyData)
+                    obj["early_data_header_name"] = .string("Sec-WebSocket-Protocol")
+                }
             }
             let hostHeader = query["host"] ?? ""
             if !hostHeader.isEmpty {
@@ -465,10 +485,36 @@ public enum SingBoxSubscriptionParser {
         }
     }
 
+    private static func parseWebSocketPathAndEarlyData(_ rawPath: String) -> (path: String, maxEarlyData: Int?) {
+        guard let qIdx = rawPath.firstIndex(of: "?") else {
+            return (rawPath, nil)
+        }
+        let basePath = String(rawPath[..<qIdx])
+        let queryPart = String(rawPath[rawPath.index(after: qIdx)...])
+        var remainingPairs: [String] = []
+        var maxEarlyData: Int?
+
+        for pair in queryPart.split(separator: "&", omittingEmptySubsequences: true) {
+            let kv = pair.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let key = String(kv[0]).lowercased()
+            if key == "ed", kv.count == 2, let n = Int(kv[1]), n > 0 {
+                maxEarlyData = n
+            } else {
+                remainingPairs.append(String(pair))
+            }
+        }
+
+        let normalizedBase = basePath.isEmpty ? "/" : basePath
+        if remainingPairs.isEmpty {
+            return (normalizedBase, maxEarlyData)
+        }
+        return ("\(normalizedBase)?\(remainingPairs.joined(separator: "&"))", maxEarlyData)
+    }
+
     // MARK: AnyTLS
 
     private static func parseAnyTLS(_ uri: String, fallbackIndex: Int) -> SingBoxParsedNode? {
-        guard let parts = splitURI(uri), !parts.user.isEmpty else { return nil }
+        guard let parts = splitURI(uri), !parts.rawUserInfo.isEmpty else { return nil }
         let tag = cleanTag(parts.fragment, fallback: "anytls-\(fallbackIndex)")
         let sni = (parts.query["sni"]?.isEmpty == false ? parts.query["sni"]! : parts.host)
         let fp = parts.query["fp"] ?? ""
@@ -490,7 +536,7 @@ public enum SingBoxSubscriptionParser {
             "tag": .string(tag),
             "server": .string(parts.host),
             "server_port": .int(parts.port),
-            "password": .string(parts.user),
+            "password": .string(parts.rawUserInfo),
             "min_idle_session": .int(8),
             "idle_session_timeout": .string("5m"),
             "idle_session_check_interval": .string("30s"),
@@ -520,7 +566,7 @@ public enum SingBoxSubscriptionParser {
         fallbackIndex: Int,
         singBoxVersion: SingBoxVersion
     ) -> SingBoxParsedNode? {
-        guard let parts = splitURI(uri), !parts.user.isEmpty else { return nil }
+        guard let parts = splitURI(uri), !parts.rawUserInfo.isEmpty else { return nil }
         let tag = cleanTag(parts.fragment, fallback: "hy2-\(fallbackIndex)")
         let sni = (parts.query["sni"]?.isEmpty == false ? parts.query["sni"]! : parts.host)
 
@@ -538,7 +584,7 @@ public enum SingBoxSubscriptionParser {
             "tag": .string(tag),
             "server": .string(parts.host),
             "server_port": .int(parts.port),
-            "password": .string(parts.user),
+            "password": .string(parts.rawUserInfo),
             "tls": .object(tlsObj)
         ]
 
@@ -582,7 +628,7 @@ public enum SingBoxSubscriptionParser {
     // MARK: Trojan
 
     private static func parseTrojan(_ uri: String, fallbackIndex: Int) -> SingBoxParsedNode? {
-        guard let parts = splitURI(uri), !parts.user.isEmpty else { return nil }
+        guard let parts = splitURI(uri), !parts.rawUserInfo.isEmpty else { return nil }
         let tag = cleanTag(parts.fragment, fallback: "trojan-\(fallbackIndex)")
         let sni = (parts.query["sni"]?.isEmpty == false ? parts.query["sni"]! : parts.host)
         let fp = parts.query["fp"] ?? ""
@@ -603,7 +649,7 @@ public enum SingBoxSubscriptionParser {
             "tag": .string(tag),
             "server": .string(parts.host),
             "server_port": .int(parts.port),
-            "password": .string(parts.user),
+            "password": .string(parts.rawUserInfo),
             "tls": .object(tlsObj)
         ]
 
@@ -648,7 +694,10 @@ public enum SingBoxSubscriptionParser {
 
         if let atIdx = rest.lastIndex(of: "@") {
             let userPart = String(rest[..<atIdx])
-            let hostPort = String(rest[rest.index(after: atIdx)...])
+            var hostPort = String(rest[rest.index(after: atIdx)...])
+            if let slashIdx = hostPort.firstIndex(of: "/") {
+                hostPort = String(hostPort[..<slashIdx])
+            }
             guard let (h, p) = splitHostPort(hostPort) else { return nil }
             host = h
             port = p
@@ -658,13 +707,18 @@ public enum SingBoxSubscriptionParser {
             method = String(credStr[..<colon])
             password = String(credStr[credStr.index(after: colon)...])
         } else {
-            guard let decoded = decodeFlexibleBase64(rest),
+            let decodedOpt = decodeFlexibleBase64(rest)
+                ?? (rest.hasSuffix("/") ? decodeFlexibleBase64(String(rest.dropLast())) : nil)
+            guard let decoded = decodedOpt,
                   let atIdx = decoded.lastIndex(of: "@")
             else {
                 return nil
             }
             let credStr = String(decoded[..<atIdx])
-            let hostPort = String(decoded[decoded.index(after: atIdx)...])
+            var hostPort = String(decoded[decoded.index(after: atIdx)...])
+            if let slashIdx = hostPort.firstIndex(of: "/") {
+                hostPort = String(hostPort[..<slashIdx])
+            }
             guard let colon = credStr.firstIndex(of: ":"),
                   let (h, p) = splitHostPort(hostPort)
             else {
@@ -746,17 +800,26 @@ public enum SingBoxSubscriptionParser {
 
     // MARK: - Helpers
 
-    private static func deduplicateTags(_ nodes: [SingBoxParsedNode]) -> [SingBoxParsedNode] {
-        var counts: [String: Int] = [:]
+    internal static func deduplicateTags(_ nodes: [SingBoxParsedNode]) -> [SingBoxParsedNode] {
+        var usedLowerTags: Set<String> = Self.reservedOutboundTags
         var result: [SingBoxParsedNode] = []
+        result.reserveCapacity(nodes.count)
+
         for node in nodes {
             let base = node.tag
-            let seen = counts[base, default: 0]
-            counts[base] = seen + 1
-            if seen == 0 {
+            let baseLower = base.lowercased()
+            if !usedLowerTags.contains(baseLower) {
+                usedLowerTags.insert(baseLower)
                 result.append(node)
             } else {
-                let uniqueTag = "\(base)-\(seen + 1)"
+                var suffix = 2
+                var uniqueTag = "\(base)-\(suffix)"
+                while usedLowerTags.contains(uniqueTag.lowercased()) {
+                    suffix += 1
+                    uniqueTag = "\(base)-\(suffix)"
+                }
+                usedLowerTags.insert(uniqueTag.lowercased())
+
                 var obj = node.outboundJSON
                 obj["tag"] = .string(uniqueTag)
                 result.append(

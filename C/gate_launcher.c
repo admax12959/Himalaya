@@ -10,8 +10,11 @@
  * - Ignores SIGPIPE.
  * - Loads external ~/Library/Application Support/Himalaya/proxy.env first
  *   (so hot updates never modify signed bundle contents).
- * - When pre-launch gate is enabled, runs SOCKS5 handshake probe and fails closed.
- * - Injects DYLD_INSERT_LIBRARIES + proxy env + Chromium flags (UDP flags only when HIMALAYA_BLOCK_UDP=1).
+ * - When pre-launch gate is enabled, runs SOCKS5 handshake probe and fails closed,
+ *   persisting atomic 0600 diagnostics to logs/gate-last-error.json.
+ * - Exports ALL_PROXY and (only when > 0) HTTP_PROXY / HTTPS_PROXY.
+ * - Injects canonicalized DYLD_INSERT_LIBRARIES + prepended Chromium flags
+ *   (skipped automatically when ELECTRON_RUN_AS_NODE is enabled).
  * - execv() real target binary.
  */
 
@@ -38,7 +41,7 @@ static bool load_env_file(const char *path) {
         return false;
     }
 
-    char line[4096];
+    char line[16384];
     while (fgets(line, (int)sizeof(line), fp) != NULL) {
         trim_inplace(line);
         if (line[0] == '\0' || line[0] == '#') {
@@ -67,6 +70,148 @@ static bool load_env_file(const char *path) {
 
     (void)fclose(fp);
     return true;
+}
+
+static size_t json_escape_string(const char *src, char *dst, size_t dst_cap) {
+    if (dst == NULL || dst_cap == 0) {
+        return 0;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t out = 0;
+    for (size_t i = 0; src[i] != '\0'; i++) {
+        unsigned char c = (unsigned char)src[i];
+        const char *esc = NULL;
+        char ubuf[8];
+        if (c == '"') {
+            esc = "\\\"";
+        } else if (c == '\\') {
+            esc = "\\\\";
+        } else if (c == '\b') {
+            esc = "\\b";
+        } else if (c == '\f') {
+            esc = "\\f";
+        } else if (c == '\n') {
+            esc = "\\n";
+        } else if (c == '\r') {
+            esc = "\\r";
+        } else if (c == '\t') {
+            esc = "\\t";
+        } else if (c < 0x20u) {
+            snprintf(ubuf, sizeof(ubuf), "\\u%04x", (unsigned)c);
+            esc = ubuf;
+        }
+        if (esc != NULL) {
+            size_t elen = strlen(esc);
+            if (out + elen >= dst_cap) {
+                break;
+            }
+            memcpy(dst + out, esc, elen);
+            out += elen;
+        } else {
+            if (out + 1 >= dst_cap) {
+                break;
+            }
+            dst[out++] = (char)c;
+        }
+    }
+    dst[out] = '\0';
+    return out;
+}
+
+static bool write_all_fd(int fd, const char *buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        off += (size_t)n;
+    }
+    return true;
+}
+
+static void write_gate_last_error(
+    const char *env_dir,
+    const char *launch_id,
+    int code,
+    const char *reason,
+    const char *host,
+    uint16_t port,
+    const char *message
+) {
+    if (env_dir == NULL || env_dir[0] == '\0') {
+        return;
+    }
+
+    char logs_dir[4096];
+    int n_dir = snprintf(logs_dir, sizeof(logs_dir), "%s/logs", env_dir);
+    if (n_dir <= 0 || (size_t)n_dir >= sizeof(logs_dir)) {
+        return;
+    }
+    if (mkdir(logs_dir, 0700) != 0 && errno != EEXIST) {
+        return;
+    }
+    (void)chmod(logs_dir, 0700);
+
+    char esc_launch_id[512];
+    char esc_reason[128];
+    char esc_host[512];
+    char esc_message[2048];
+    (void)json_escape_string(launch_id != NULL ? launch_id : "", esc_launch_id, sizeof(esc_launch_id));
+    (void)json_escape_string(reason != NULL ? reason : "", esc_reason, sizeof(esc_reason));
+    (void)json_escape_string(host != NULL ? host : "", esc_host, sizeof(esc_host));
+    (void)json_escape_string(message != NULL ? message : "", esc_message, sizeof(esc_message));
+
+    char payload[4096];
+    long long ts = (long long)time(NULL);
+    int plen = snprintf(
+        payload,
+        sizeof(payload),
+        "{\"launchId\":\"%s\",\"code\":%d,\"reason\":\"%s\",\"host\":\"%s\",\"port\":%u,\"message\":\"%s\",\"timestamp\":%lld}\n",
+        esc_launch_id,
+        code,
+        esc_reason,
+        esc_host,
+        (unsigned)port,
+        esc_message,
+        ts
+    );
+    if (plen <= 0 || (size_t)plen >= sizeof(payload)) {
+        return;
+    }
+
+    char tmp_path[4096];
+    char final_path[4096];
+    int n_tmp = snprintf(tmp_path, sizeof(tmp_path), "%s/.gate-last-error.%ld.tmp", logs_dir, (long)getpid());
+    int n_fin = snprintf(final_path, sizeof(final_path), "%s/gate-last-error.json", logs_dir);
+    if (n_tmp <= 0 || (size_t)n_tmp >= sizeof(tmp_path) || n_fin <= 0 || (size_t)n_fin >= sizeof(final_path)) {
+        return;
+    }
+
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW, 0600);
+    if (fd < 0) {
+        return;
+    }
+    (void)fchmod(fd, 0600);
+
+    bool ok = write_all_fd(fd, payload, (size_t)plen);
+    if (ok) {
+        (void)fsync(fd);
+    }
+    (void)close(fd);
+
+    if (!ok || rename(tmp_path, final_path) != 0) {
+        (void)unlink(tmp_path);
+    }
 }
 
 static int probe_socks5_gate(const char *host, uint16_t port, int timeout_ms, int *out_reason) {
@@ -109,10 +254,6 @@ static int probe_socks5_gate(const char *host, uint16_t port, int timeout_ms, in
             *out_reason = HIMALAYA_PROBE_UNREACHABLE;
             return -1;
         }
-    }
-
-    if (orig_fl >= 0) {
-        (void)fcntl(fd, F_SETFL, orig_fl & ~O_NONBLOCK);
     }
 
     uint8_t greet[3] = {0x05, 0x01, 0x00};
@@ -169,6 +310,49 @@ static bool file_exists(const char *path) {
     return path != NULL && path[0] != '\0' && stat(path, &st) == 0;
 }
 
+static bool dyld_list_contains(const char *list, const char *canonical_target) {
+    if (list == NULL || list[0] == '\0' || canonical_target == NULL || canonical_target[0] == '\0') {
+        return false;
+    }
+    const char *p = list;
+    while (*p != '\0') {
+        const char *sep = strchr(p, ':');
+        size_t len = (sep != NULL) ? (size_t)(sep - p) : strlen(p);
+        if (len > 0 && len < 4096) {
+            char tok[4096];
+            memcpy(tok, p, len);
+            tok[len] = '\0';
+            if (strcmp(tok, canonical_target) == 0) {
+                return true;
+            }
+            char tok_real[4096];
+            if (realpath(tok, tok_real) != NULL && strcmp(tok_real, canonical_target) == 0) {
+                return true;
+            }
+        }
+        if (sep == NULL) {
+            break;
+        }
+        p = sep + 1;
+    }
+    return false;
+}
+
+static void copy_env_string(const char *key, const char *fallback, char *out, size_t cap) {
+    const char *v = getenv(key);
+    const char *src = (v != NULL && v[0] != '\0') ? v : fallback;
+    if (src == NULL) {
+        out[0] = '\0';
+        return;
+    }
+    size_t len = strlen(src);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(out, src, len);
+    out[len] = '\0';
+}
+
 int main(int argc, char **argv) {
     signal(SIGPIPE, SIG_IGN);
 
@@ -188,12 +372,39 @@ int main(int argc, char **argv) {
     char exec_dir_buf[4096];
     strncpy(exec_dir_buf, real_exec, sizeof(exec_dir_buf) - 1);
     exec_dir_buf[sizeof(exec_dir_buf) - 1] = '\0';
-    char *exec_dir = dirname(exec_dir_buf);
+    char exec_dir[4096];
+    const char *exec_dir_ptr = dirname(exec_dir_buf);
+    if (exec_dir_ptr != NULL) {
+        strncpy(exec_dir, exec_dir_ptr, sizeof(exec_dir) - 1);
+        exec_dir[sizeof(exec_dir) - 1] = '\0';
+    } else {
+        exec_dir[0] = '\0';
+    }
 
-    /* 1. Load external proxy.env first (hot update without touching signed bundle) */
-    const char *explicit_env_file = getenv(HIMALAYA_ENV_FILE);
+    /* 1. Determine external env dir & load proxy.env first (hot update without touching signed bundle) */
+    char explicit_env_file[4096];
+    copy_env_string(HIMALAYA_ENV_FILE, "", explicit_env_file, sizeof(explicit_env_file));
+
+    char env_dir[4096];
+    env_dir[0] = '\0';
+    if (explicit_env_file[0] != '\0') {
+        char tmp_dir_buf[4096];
+        strncpy(tmp_dir_buf, explicit_env_file, sizeof(tmp_dir_buf) - 1);
+        tmp_dir_buf[sizeof(tmp_dir_buf) - 1] = '\0';
+        const char *d = dirname(tmp_dir_buf);
+        if (d != NULL) {
+            strncpy(env_dir, d, sizeof(env_dir) - 1);
+            env_dir[sizeof(env_dir) - 1] = '\0';
+        }
+    } else {
+        const char *home = getenv("HOME");
+        if (home != NULL && home[0] != '\0') {
+            snprintf(env_dir, sizeof(env_dir), "%s/Library/Application Support/Himalaya", home);
+        }
+    }
+
     bool loaded_env = false;
-    if (explicit_env_file != NULL && explicit_env_file[0] != '\0') {
+    if (explicit_env_file[0] != '\0') {
         loaded_env = load_env_file(explicit_env_file);
     }
     if (!loaded_env) {
@@ -215,24 +426,22 @@ int main(int argc, char **argv) {
         (void)load_env_file(bundled_env);
     }
 
-    const char *proxy_host = getenv(HIMALAYA_ENV_PROXY_HOST);
-    if (proxy_host == NULL || proxy_host[0] == '\0') {
-        proxy_host = "127.0.0.1";
-    }
+    char launch_id[256];
+    copy_env_string(HIMALAYA_ENV_LAUNCH_ID, "", launch_id, sizeof(launch_id));
+
+    char proxy_host[256];
+    copy_env_string(HIMALAYA_ENV_PROXY_HOST, "127.0.0.1", proxy_host, sizeof(proxy_host));
+
     uint16_t socks_port = himalaya_parse_port(getenv(HIMALAYA_ENV_PROXY_PORT));
     uint16_t http_port = himalaya_parse_port(getenv(HIMALAYA_ENV_HTTP_PORT));
     uint16_t https_port = himalaya_parse_port(getenv(HIMALAYA_ENV_HTTPS_PORT));
-    if (http_port == 0) {
-        http_port = socks_port;
-    }
-    if (https_port == 0) {
-        https_port = http_port;
-    }
 
     /* 2. Pre-launch fail-closed gate */
     if (himalaya_env_flag_enabled(HIMALAYA_ENV_GATE_ENABLED)) {
         if (socks_port == 0) {
-            fprintf(stderr, "[HimalayaGateLauncher] Gate blocked: no SOCKS5 port configured\n");
+            const char *msg = "Gate blocked: no SOCKS5 port configured";
+            fprintf(stderr, "[HimalayaGateLauncher] %s\n", msg);
+            write_gate_last_error(env_dir, launch_id, 71, "no_socks_port", proxy_host, 0, msg);
             return 71;
         }
         int reason = HIMALAYA_PROBE_UNREACHABLE;
@@ -248,53 +457,79 @@ int main(int argc, char **argv) {
             usleep(120000);
         }
         if (!ok) {
-            fprintf(
-                stderr,
-                "[HimalayaGateLauncher] Pre-launch gate blocked launch (host=%s port=%u reason=%d)\n",
+            int exit_code = 71;
+            const char *reason_str = "unreachable";
+            if (reason == HIMALAYA_PROBE_HTTP_ONLY) {
+                exit_code = 72;
+                reason_str = "http_only";
+            } else if (reason == HIMALAYA_PROBE_AUTH_REQUIRED) {
+                exit_code = 73;
+                reason_str = "auth_required";
+            }
+            char msg[512];
+            snprintf(
+                msg,
+                sizeof(msg),
+                "Pre-launch gate blocked launch (host=%s port=%u reason=%s)",
                 proxy_host,
                 (unsigned)socks_port,
-                reason
+                reason_str
             );
-            if (reason == HIMALAYA_PROBE_HTTP_ONLY) {
-                return 72;
-            }
-            if (reason == HIMALAYA_PROBE_AUTH_REQUIRED) {
-                return 73;
-            }
-            return 71;
+            fprintf(stderr, "[HimalayaGateLauncher] %s\n", msg);
+            write_gate_last_error(env_dir, launch_id, exit_code, reason_str, proxy_host, socks_port, msg);
+            return exit_code;
         }
     }
 
-    /* 3. Export standard proxy environment variables */
+    /* 3. Export standard proxy environment variables (pure SOCKS5 never exports HTTP_PROXY) */
+    bool is_v6 = strchr(proxy_host, ':') != NULL && proxy_host[0] != '[';
     if (socks_port > 0) {
-        char socks_url[256];
-        char http_url[256];
-        char https_url[256];
-        bool is_v6 = strchr(proxy_host, ':') != NULL && proxy_host[0] != '[';
+        char socks_url[300];
         if (is_v6) {
             snprintf(socks_url, sizeof(socks_url), "socks5h://[%s]:%u", proxy_host, (unsigned)socks_port);
-            snprintf(http_url, sizeof(http_url), "http://[%s]:%u", proxy_host, (unsigned)http_port);
-            snprintf(https_url, sizeof(https_url), "http://[%s]:%u", proxy_host, (unsigned)https_port);
         } else {
             snprintf(socks_url, sizeof(socks_url), "socks5h://%s:%u", proxy_host, (unsigned)socks_port);
-            snprintf(http_url, sizeof(http_url), "http://%s:%u", proxy_host, (unsigned)http_port);
-            snprintf(https_url, sizeof(https_url), "http://%s:%u", proxy_host, (unsigned)https_port);
         }
         (void)setenv("ALL_PROXY", socks_url, 1);
         (void)setenv("all_proxy", socks_url, 1);
-        (void)setenv("HTTP_PROXY", http_url, 1);
-        (void)setenv("http_proxy", http_url, 1);
-        (void)setenv("HTTPS_PROXY", https_url, 1);
-        (void)setenv("https_proxy", https_url, 1);
     }
 
-    const char *no_proxy = getenv(HIMALAYA_ENV_NO_PROXY);
-    if (no_proxy != NULL && no_proxy[0] != '\0') {
+    if (http_port > 0) {
+        char http_url[300];
+        if (is_v6) {
+            snprintf(http_url, sizeof(http_url), "http://[%s]:%u", proxy_host, (unsigned)http_port);
+        } else {
+            snprintf(http_url, sizeof(http_url), "http://%s:%u", proxy_host, (unsigned)http_port);
+        }
+        (void)setenv("HTTP_PROXY", http_url, 1);
+        (void)setenv("http_proxy", http_url, 1);
+    } else if (socks_port > 0) {
+        (void)unsetenv("HTTP_PROXY");
+        (void)unsetenv("http_proxy");
+    }
+
+    if (https_port > 0) {
+        char https_url[300];
+        if (is_v6) {
+            snprintf(https_url, sizeof(https_url), "http://[%s]:%u", proxy_host, (unsigned)https_port);
+        } else {
+            snprintf(https_url, sizeof(https_url), "http://%s:%u", proxy_host, (unsigned)https_port);
+        }
+        (void)setenv("HTTPS_PROXY", https_url, 1);
+        (void)setenv("https_proxy", https_url, 1);
+    } else if (socks_port > 0) {
+        (void)unsetenv("HTTPS_PROXY");
+        (void)unsetenv("https_proxy");
+    }
+
+    char no_proxy[4096];
+    copy_env_string(HIMALAYA_ENV_NO_PROXY, "", no_proxy, sizeof(no_proxy));
+    if (no_proxy[0] != '\0') {
         (void)setenv("NO_PROXY", no_proxy, 1);
         (void)setenv("no_proxy", no_proxy, 1);
     }
 
-    /* 4. Locate & inject libhimalaya_proxy.dylib */
+    /* 4. Locate, canonicalize via realpath(), deduplicate & inject libhimalaya_proxy.dylib */
     char dylib_path[4096];
     dylib_path[0] = '\0';
     const char *env_dylib = getenv(HIMALAYA_ENV_DYLIB_PATH);
@@ -315,9 +550,14 @@ int main(int argc, char **argv) {
     }
 
     if (dylib_path[0] != '\0') {
+        char real_dylib[4096];
+        if (realpath(dylib_path, real_dylib) != NULL) {
+            strncpy(dylib_path, real_dylib, sizeof(dylib_path) - 1);
+            dylib_path[sizeof(dylib_path) - 1] = '\0';
+        }
         const char *existing_dyld = getenv("DYLD_INSERT_LIBRARIES");
         if (existing_dyld != NULL && existing_dyld[0] != '\0') {
-            if (strstr(existing_dyld, dylib_path) == NULL) {
+            if (!dyld_list_contains(existing_dyld, dylib_path)) {
                 char merged[8192];
                 snprintf(merged, sizeof(merged), "%s:%s", dylib_path, existing_dyld);
                 (void)setenv("DYLD_INSERT_LIBRARIES", merged, 1);
@@ -338,22 +578,25 @@ int main(int argc, char **argv) {
     }
 
     if (!file_exists(target_bin)) {
-        fprintf(stderr, "[HimalayaGateLauncher] Target binary missing: %s\n", target_bin);
+        char msg[4608];
+        snprintf(msg, sizeof(msg), "Target binary missing: %s", target_bin);
+        fprintf(stderr, "[HimalayaGateLauncher] %s\n", msg);
+        write_gate_last_error(env_dir, launch_id, 74, "target_missing", proxy_host, socks_port, msg);
         return 74;
     }
 
-    /* 6. Assemble argv (inject Chromium flags unless explicitly skipped) */
-    bool skip_chromium = himalaya_env_flag_enabled(HIMALAYA_ENV_SKIP_CHROMIUM_FLAGS);
+    /* 6. Assemble argv (prepend Chromium flags before argv[1], unless skipped or ELECTRON_RUN_AS_NODE) */
+    bool skip_chromium = himalaya_env_flag_enabled(HIMALAYA_ENV_SKIP_CHROMIUM_FLAGS) ||
+                         himalaya_env_flag_enabled("ELECTRON_RUN_AS_NODE");
     bool block_udp = himalaya_env_flag_enabled(HIMALAYA_ENV_BLOCK_UDP);
 
-    char flag_proxy[300];
-    char flag_bypass[2048];
-    char bypass_list[1900];
+    char flag_proxy[320];
+    char bypass_list[4096];
+    char flag_bypass[4200];
     flag_proxy[0] = '\0';
     flag_bypass[0] = '\0';
 
     if (!skip_chromium && socks_port > 0) {
-        bool is_v6 = strchr(proxy_host, ':') != NULL && proxy_host[0] != '[';
         if (is_v6) {
             snprintf(flag_proxy, sizeof(flag_proxy), "--proxy-server=socks5://[%s]:%u", proxy_host, (unsigned)socks_port);
         } else {
@@ -371,9 +614,6 @@ int main(int argc, char **argv) {
 
     size_t idx = 0;
     new_argv[idx++] = target_bin;
-    for (int i = 1; i < argc; i++) {
-        new_argv[idx++] = argv[i];
-    }
     if (flag_proxy[0] != '\0') {
         new_argv[idx++] = flag_proxy;
         new_argv[idx++] = flag_bypass;
@@ -383,10 +623,17 @@ int main(int argc, char **argv) {
         new_argv[idx++] = (char *)"--disable-quic";
         new_argv[idx++] = (char *)"--force-webrtc-ip-handling-policy=disable_non_proxied_udp";
     }
+    for (int i = 1; i < argc; i++) {
+        new_argv[idx++] = argv[i];
+    }
     new_argv[idx] = NULL;
 
     execv(target_bin, new_argv);
-    fprintf(stderr, "[HimalayaGateLauncher] execv(%s) failed: %s\n", target_bin, strerror(errno));
+    int exec_err = errno;
+    char msg[4608];
+    snprintf(msg, sizeof(msg), "execv(%s) failed: %s", target_bin, strerror(exec_err));
+    fprintf(stderr, "[HimalayaGateLauncher] %s\n", msg);
+    write_gate_last_error(env_dir, launch_id, 76, "exec_failed", proxy_host, socks_port, msg);
     free(new_argv);
     return 76;
 }

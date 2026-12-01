@@ -6,28 +6,272 @@ import HimalayaInfra
 public struct AntigravityModuleView: View {
     @Bindable public var viewModel: AntigravityViewModel
     public let l10n: L10n
+    public let onOpenLogs: (() -> Void)?
 
-    public init(viewModel: AntigravityViewModel, l10n: L10n) {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    public init(
+        viewModel: AntigravityViewModel,
+        l10n: L10n,
+        onOpenLogs: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
         self.l10n = l10n
+        self.onOpenLogs = onOpenLogs
     }
 
     public var body: some View {
+        let shouldShowErrorSlot = viewModel.activeOperation?.failureSummary == nil
+
         HimalayaScrollView {
             VStack(alignment: .leading, spacing: 14) {
                 if viewModel.discoveredApps.isEmpty {
                     AntigravityEmptyInstallCardView(viewModel: viewModel, l10n: l10n)
                 } else {
                     AntigravityHeroStageCardView(viewModel: viewModel, l10n: l10n)
+
+                    if let operation = viewModel.activeOperation {
+                        AntigravityOperationStepperCardView(
+                            operation: operation,
+                            l10n: l10n,
+                            onOpenLogs: onOpenLogs
+                        ) {
+                            viewModel.dismissActiveOperation()
+                        }
+                        .transition(.opacity.combined(with: .move(edge: .top)))
+                    }
+
                     AntigravityRuntimeModeCardView(viewModel: viewModel, l10n: l10n)
                     AntigravitySecurityCardView(viewModel: viewModel, l10n: l10n)
                 }
-                ReservedErrorSlot(message: viewModel.errorMessage)
+                ReservedErrorSlot(message: shouldShowErrorSlot ? viewModel.errorMessage : nil)
             }
+            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: viewModel.activeOperation != nil)
             .padding(.horizontal, 28)
             .padding(.vertical, 18)
             .frame(maxWidth: 640, alignment: .leading)
             .frame(maxWidth: .infinity)
+        }
+    }
+}
+
+// MARK: - Live Multi-Step Operation Stepper Card
+
+private struct AntigravityOperationStepperCardView: View {
+    let operation: AntigravityOperationRun
+    let l10n: L10n
+    let onOpenLogs: (() -> Void)?
+    let onDismiss: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let titleText = Self.headerTitle(for: operation, l10n: l10n)
+        let progressColor: Color = if operation.isFinished {
+            operation.succeeded ? HimalayaColor.statusGreen(isDark) : HimalayaColor.statusRed(isDark)
+        } else {
+            theme.accent
+        }
+
+        ConcentricCard {
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    headerStatusIndicator(isDark: isDark)
+
+                    Text(titleText)
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Spacer(minLength: 8)
+
+                    if operation.isFinished, let totalMs = operation.totalDurationMs {
+                        Text(verbatim: Self.formatDuration(totalMs))
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(1)
+                    } else {
+                        Text(verbatim: "\(operation.completedStepCount) / \(operation.steps.count)")
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(1)
+                    }
+
+                    if operation.isFinished {
+                        if let onOpenLogs {
+                            HimalayaSecondaryButton(
+                                l10n.viewLogs,
+                                systemImage: "doc.text.magnifyingglass",
+                                action: onOpenLogs
+                            )
+                        }
+
+                        HimalayaIconButton(
+                            systemImage: "xmark",
+                            helpText: l10n.dismiss,
+                            action: onDismiss
+                        )
+                    }
+                }
+                .padding(.horizontal, 4)
+
+                GeometryReader { proxy in
+                    let barWidth = max(0, proxy.size.width * operation.progressFraction)
+                    ZStack(alignment: .leading) {
+                        Capsule(style: .circular)
+                            .fill(HimalayaColor.segmentedTrack(isDark))
+                        Capsule(style: .circular)
+                            .fill(progressColor)
+                            .frame(width: barWidth)
+                    }
+                }
+                .frame(height: 2)
+                .padding(.horizontal, 4)
+
+                VStack(alignment: .leading, spacing: 4) {
+                    ForEach(operation.steps) { @Sendable step in
+                        OperationStepRowView(step: step, isDark: isDark)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.top, 2)
+            }
+            .padding(.vertical, 2)
+        }
+    }
+
+    @ViewBuilder
+    private func headerStatusIndicator(isDark: Bool) -> some View {
+        if !operation.isFinished {
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.68)
+                .frame(width: 14, height: 14)
+        } else if operation.succeeded {
+            HimalayaIcon("checkmark.circle.fill", size: 14)
+                .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                .frame(width: 14, height: 14)
+        } else {
+            HimalayaIcon("xmark.circle.fill", size: 14)
+                .foregroundStyle(HimalayaColor.statusRed(isDark))
+                .frame(width: 14, height: 14)
+        }
+    }
+
+    private static func headerTitle(for operation: AntigravityOperationRun, l10n: L10n) -> String {
+        switch (operation.kind, operation.isFinished, operation.succeeded) {
+        case (.buildCopy, false, _):
+            return l10n.operationBuildCopyTitle
+        case (.buildCopy, true, true):
+            return l10n.operationBuildCopyDoneTitle
+        case (.buildCopy, true, false):
+            return l10n.operationBuildCopyFailedTitle
+        case (.launch, false, _):
+            return l10n.operationLaunchTitle
+        case (.launch, true, true):
+            return l10n.operationLaunchDoneTitle
+        case (.launch, true, false):
+            return l10n.operationLaunchFailedTitle
+        }
+    }
+
+    nonisolated static func formatDuration(_ ms: Int) -> String {
+        if ms >= 1000 {
+            return String(format: "%.1fs", Double(ms) / 1000.0)
+        }
+        return "\(ms) ms"
+    }
+}
+
+private struct OperationStepRowView: View, Equatable {
+    let step: OperationStepItem
+    let isDark: Bool
+
+    nonisolated init(step: OperationStepItem, isDark: Bool) {
+        self.step = step
+        self.isDark = isDark
+    }
+
+    var body: some View {
+        let titleColor: Color = switch step.status {
+        case .running, .succeeded:
+            HimalayaColor.textPrimary(isDark)
+        case .failed:
+            HimalayaColor.statusRed(isDark)
+        case .pending, .skipped:
+            HimalayaColor.textTertiary(isDark)
+        }
+        let titleWeight: Font.Weight = (step.status == .running || step.status == .failed) ? .medium : .regular
+
+        VStack(alignment: .leading, spacing: 3) {
+            HStack(spacing: 8) {
+                stepIcon
+                    .frame(width: 14, height: 14)
+
+                Text(step.title)
+                    .font(.system(size: 12.5, weight: titleWeight))
+                    .foregroundStyle(titleColor)
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+
+                Spacer(minLength: 8)
+
+                if step.status != .failed, let detail = step.detail, !detail.isEmpty {
+                    Text(verbatim: detail)
+                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
+
+                if let durationMs = step.durationMs, step.status != .pending && step.status != .running {
+                    Text(verbatim: AntigravityOperationStepperCardView.formatDuration(durationMs))
+                        .font(.system(size: 11, weight: .regular, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .lineLimit(1)
+                }
+            }
+            .frame(minHeight: 22)
+
+            if step.status == .failed, let detail = step.detail, !detail.isEmpty {
+                Text(verbatim: detail)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.statusRed(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+                    .multilineTextAlignment(.leading)
+                    .padding(.leading, 22)
+                    .padding(.bottom, 2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private var stepIcon: some View {
+        switch step.status {
+        case .pending:
+            HimalayaIcon("circle", size: 11)
+                .foregroundStyle(HimalayaColor.textTertiary(isDark).opacity(0.65))
+        case .running:
+            ProgressView()
+                .controlSize(.small)
+                .scaleEffect(0.58)
+        case .succeeded:
+            HimalayaIcon("checkmark.circle.fill", size: 12.5)
+                .foregroundStyle(HimalayaColor.statusGreen(isDark))
+        case .skipped:
+            HimalayaIcon("minus.circle", size: 12)
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+        case .failed:
+            HimalayaIcon("xmark.circle.fill", size: 12.5)
+                .foregroundStyle(HimalayaColor.statusRed(isDark))
         }
     }
 }
@@ -129,7 +373,7 @@ private struct AntigravityHeroStageCardView: View {
                             isLoading: proxyHub.isManualProbing,
                             isConfirmed: proxyHub.isStatusProbeConfirmed
                         ) {
-                            proxyHub.testProxy()
+                            proxyHub.testProxy(l10n: l10n)
                         }
                     }
 
@@ -142,7 +386,7 @@ private struct AntigravityHeroStageCardView: View {
                         isLoading: viewModel.isLaunching,
                         isDisabled: viewModel.isBusy && !viewModel.isLaunching
                     ) {
-                        viewModel.launchAntigravity()
+                        viewModel.launchAntigravity(l10n: l10n)
                     }
                 }
                 .padding(.horizontal, 6)
@@ -208,28 +452,72 @@ private struct AntigravityRuntimeModeCardView: View {
                     HimalayaRowDivider()
 
                     LabeledRow(l10n.runtimeCopyLabel) {
-                        HStack(spacing: 10) {
-                            Text(verbatim: viewModel.runtimeCopyExists ? viewModel.runtimeCopyPath : l10n.notBuiltYet)
-                                .font(.system(size: 12, design: .monospaced))
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                                .lineLimit(1)
-                                .truncationMode(.middle)
-                                .frame(maxWidth: 220, alignment: .trailing)
+                        HStack(spacing: 8) {
+                            RuntimeCopyStatusBadge(
+                                status: viewModel.runtimeCopyStatus,
+                                pathTooltip: viewModel.runtimeCopyPath,
+                                l10n: l10n,
+                                isDark: isDark
+                            )
+
+                            if viewModel.runtimeCopyStatus != .notBuilt {
+                                HimalayaIconButton(
+                                    systemImage: "folder",
+                                    helpText: l10n.revealInFinder
+                                ) {
+                                    viewModel.revealRuntimeCopyInFinder()
+                                }
+                            }
 
                             HimalayaSecondaryButton(
-                                l10n.rebuildCopy,
+                                viewModel.runtimeCopyStatus == .notBuilt ? l10n.buildCopy : l10n.rebuildCopy,
                                 systemImage: "hammer",
                                 isLoading: viewModel.isRebuilding,
                                 isConfirmed: viewModel.isRebuildCopyConfirmed,
                                 isDisabled: viewModel.isBusy && !viewModel.isRebuilding
                             ) {
-                                viewModel.rebuildRuntimeCopy()
+                                viewModel.rebuildRuntimeCopy(l10n: l10n)
                             }
                         }
                     }
                 }
             }
         }
+    }
+}
+
+private struct RuntimeCopyStatusBadge: View {
+    let status: RuntimeCopyStatus
+    let pathTooltip: String
+    let l10n: L10n
+    let isDark: Bool
+
+    var body: some View {
+        let shape = Capsule(style: .circular)
+        let (dotColor, title): (Color, String) = switch status {
+        case .ready:
+            (HimalayaColor.statusGreen(isDark), l10n.runtimeCopyReady)
+        case .needsUpdate:
+            (HimalayaColor.statusAmber(isDark), l10n.runtimeCopyNeedsUpdate)
+        case .notBuilt:
+            (HimalayaColor.textTertiary(isDark), l10n.notBuiltYet)
+        }
+
+        HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 10)
+        .frame(height: HimalayaControlHeight.badge)
+        .background(HimalayaColor.segmentedTrack(isDark), in: shape)
+        .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+        .help(pathTooltip)
     }
 }
 

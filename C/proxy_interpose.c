@@ -1,36 +1,76 @@
 #include "proxy_common.h"
 
 #include <pthread.h>
+#include <sys/uio.h>
 
 /*
  * libhimalaya_proxy.dylib
  * Mach-O __DATA,__interpose zero-TUN proxy & UDP/QUIC blocker for macOS 14+.
  */
 
-#define FAKEIP_TABLE_SIZE 4096
+#define FAKEIP_TABLE_SIZE 16384
 #define FAKEIP_HOST_MAX 256
-#define SYNTH_AI_SLOTS 4096
-#define SOCKS5_TIMEOUT_MS 8000
+#define SYNTH_AI_SLOTS 8192
+#define SOCKS5_CONNECT_TIMEOUT_MS 3000
+#define SOCKS5_TIMEOUT_MS 5000
 
 typedef struct {
     uint32_t ip_host_order;
     char host[FAKEIP_HOST_MAX];
 } FakeIPEntry;
 
+typedef struct {
+    struct addrinfo ai;
+    struct sockaddr_in sin;
+    char canonname[FAKEIP_HOST_MAX];
+    bool in_use;
+} SynthAddrInfoSlot;
+
 static pthread_mutex_t g_fakeip_mu = PTHREAD_MUTEX_INITIALIZER;
 static FakeIPEntry g_fakeip_table[FAKEIP_TABLE_SIZE];
 static uint32_t g_fakeip_cursor = 1;
+static size_t g_fakeip_used = 0;
 
 static pthread_mutex_t g_synth_mu = PTHREAD_MUTEX_INITIALIZER;
-static struct addrinfo *g_synth_ptrs[SYNTH_AI_SLOTS];
+static SynthAddrInfoSlot g_synth_slots[SYNTH_AI_SLOTS];
+static size_t g_synth_cursor = 0;
 
 static _Thread_local int g_in_interpose = 0;
 
-static uint32_t fakeip_alloc_or_lookup(const char *hostname) {
+static bool normalize_fqdn(const char *hostname, char *out, size_t cap) {
+    if (hostname == NULL || out == NULL || cap < 2) {
+        return false;
+    }
+    size_t len = strlen(hostname);
+    if (len >= cap) {
+        len = cap - 1;
+    }
+    memcpy(out, hostname, len);
+    out[len] = '\0';
+    while (len > 0 && out[len - 1] == '.') {
+        out[--len] = '\0';
+    }
+    return len > 0;
+}
+
+static uint32_t fakeip_alloc_or_lookup(const char *hostname, char *out_norm, size_t out_norm_cap) {
+    char norm[FAKEIP_HOST_MAX];
+    if (!normalize_fqdn(hostname, norm, sizeof(norm))) {
+        return 0;
+    }
+    if (out_norm != NULL && out_norm_cap > 0) {
+        size_t nlen = strlen(norm);
+        if (nlen >= out_norm_cap) {
+            nlen = out_norm_cap - 1;
+        }
+        memcpy(out_norm, norm, nlen);
+        out_norm[nlen] = '\0';
+    }
+
     pthread_mutex_lock(&g_fakeip_mu);
-    for (size_t i = 0; i < FAKEIP_TABLE_SIZE; i++) {
+    for (size_t i = 0; i < g_fakeip_used; i++) {
         if (g_fakeip_table[i].ip_host_order != 0 &&
-            strcasecmp(g_fakeip_table[i].host, hostname) == 0) {
+            strcasecmp(g_fakeip_table[i].host, norm) == 0) {
             uint32_t existing = g_fakeip_table[i].ip_host_order;
             pthread_mutex_unlock(&g_fakeip_mu);
             return existing;
@@ -43,14 +83,13 @@ static uint32_t fakeip_alloc_or_lookup(const char *hostname) {
     if (g_fakeip_cursor > FAKEIP_TABLE_SIZE) {
         g_fakeip_cursor = 1;
     }
+    if ((size_t)slot + 1u > g_fakeip_used) {
+        g_fakeip_used = (size_t)slot + 1u;
+    }
 
     g_fakeip_table[slot].ip_host_order = ip;
-    size_t len = strlen(hostname);
-    if (len >= FAKEIP_HOST_MAX) {
-        len = FAKEIP_HOST_MAX - 1;
-    }
-    memcpy(g_fakeip_table[slot].host, hostname, len);
-    g_fakeip_table[slot].host[len] = '\0';
+    size_t len = strlen(norm);
+    memcpy(g_fakeip_table[slot].host, norm, len + 1);
 
     pthread_mutex_unlock(&g_fakeip_mu);
     return ip;
@@ -81,30 +120,37 @@ static bool fakeip_reverse_lookup(uint32_t ip_host_order, char *out_host, size_t
     return found;
 }
 
-static bool synth_track_add(struct addrinfo *ai) {
+static SynthAddrInfoSlot *synth_slot_alloc(void) {
     pthread_mutex_lock(&g_synth_mu);
     for (size_t i = 0; i < SYNTH_AI_SLOTS; i++) {
-        if (g_synth_ptrs[i] == NULL) {
-            g_synth_ptrs[i] = ai;
+        size_t idx = (g_synth_cursor + i) % SYNTH_AI_SLOTS;
+        if (!g_synth_slots[idx].in_use) {
+            memset(&g_synth_slots[idx], 0, sizeof(SynthAddrInfoSlot));
+            g_synth_slots[idx].in_use = true;
+            g_synth_cursor = (idx + 1u) % SYNTH_AI_SLOTS;
             pthread_mutex_unlock(&g_synth_mu);
-            return true;
+            return &g_synth_slots[idx];
         }
     }
     pthread_mutex_unlock(&g_synth_mu);
-    return false;
+    return NULL;
 }
 
-static bool synth_track_remove(struct addrinfo *ai) {
-    pthread_mutex_lock(&g_synth_mu);
-    for (size_t i = 0; i < SYNTH_AI_SLOTS; i++) {
-        if (g_synth_ptrs[i] == ai) {
-            g_synth_ptrs[i] = NULL;
-            pthread_mutex_unlock(&g_synth_mu);
-            return true;
-        }
+static bool synth_slot_free(struct addrinfo *ai) {
+    uintptr_t p = (uintptr_t)ai;
+    uintptr_t base = (uintptr_t)&g_synth_slots[0];
+    uintptr_t end = (uintptr_t)&g_synth_slots[SYNTH_AI_SLOTS];
+    if (p < base || p >= end) {
+        return false;
     }
+    if (((p - base) % sizeof(SynthAddrInfoSlot)) != 0) {
+        return false;
+    }
+    size_t idx = (p - base) / sizeof(SynthAddrInfoSlot);
+    pthread_mutex_lock(&g_synth_mu);
+    g_synth_slots[idx].in_use = false;
     pthread_mutex_unlock(&g_synth_mu);
-    return false;
+    return true;
 }
 
 static bool is_numeric_ip(const char *host) {
@@ -174,11 +220,38 @@ static bool should_block_udp_dest(int fd, const struct sockaddr *dest) {
     if (himalaya_is_loopback_addr(target)) {
         return false;
     }
+    /* Always block non-loopback UDP DNS (port 53), even when destination is in NO_PROXY (e.g., LAN gateway) */
+    if (himalaya_sockaddr_port(target) == 53u) {
+        return true;
+    }
     const char *no_proxy = getenv(HIMALAYA_ENV_NO_PROXY);
     if (himalaya_no_proxy_match_addr(no_proxy, target)) {
         return false;
     }
     return true;
+}
+
+static bool is_proxy_self_addr(
+    const struct sockaddr *addr,
+    const struct sockaddr *proxy_sa,
+    uint16_t proxy_port
+) {
+    if (himalaya_sockaddr_same_endpoint(addr, proxy_sa)) {
+        return true;
+    }
+    uint16_t dest_port = himalaya_sockaddr_port(addr);
+    if (dest_port == 0 || !himalaya_sockaddr_same_ip(addr, proxy_sa)) {
+        return false;
+    }
+    uint16_t http_port = himalaya_parse_port(getenv(HIMALAYA_ENV_HTTP_PORT));
+    if (http_port > 0 && http_port != proxy_port && dest_port == http_port) {
+        return true;
+    }
+    uint16_t https_port = himalaya_parse_port(getenv(HIMALAYA_ENV_HTTPS_PORT));
+    if (https_port > 0 && https_port != proxy_port && dest_port == https_port) {
+        return true;
+    }
+    return false;
 }
 
 /*
@@ -226,7 +299,7 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
         return connect(fd, addr, addrlen);
     }
 
-    /* Block external UDP/QUIC when requested */
+    /* Block external UDP/QUIC and non-loopback UDP DNS when requested */
     if (socktype == SOCK_DGRAM) {
         if (should_block_udp_dest(fd, addr)) {
             g_in_interpose--;
@@ -257,13 +330,24 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
         return rc;
     }
 
-    /* Check FakeIP mapping first */
+    struct sockaddr_storage proxy_ss;
+    socklen_t proxy_len = 0;
+    const char *proxy_host = getenv(HIMALAYA_ENV_PROXY_HOST);
+    bool proxy_resolved = (himalaya_fill_proxy_sockaddr(proxy_host, proxy_port, &proxy_ss, &proxy_len) == 0);
+
+    /* Exempt connections targeting the proxy itself (prevents Tailscale/LAN self-loop deadlock) */
+    if (proxy_resolved && is_proxy_self_addr(addr, (const struct sockaddr *)&proxy_ss, proxy_port)) {
+        int rc = connect(fd, addr, addrlen);
+        g_in_interpose--;
+        return rc;
+    }
+
+    /* Check FakeIP mapping (unpacking IPv4-mapped IPv6 ::ffff:198.18.x.x as well) */
     char fake_host[FAKEIP_HOST_MAX];
     const char *domain_ptr = NULL;
-    if (addr->sa_family == AF_INET) {
-        const struct sockaddr_in *sin = (const struct sockaddr_in *)addr;
-        uint32_t ip_h = ntohl(sin->sin_addr.s_addr);
-        if (fakeip_reverse_lookup(ip_h, fake_host, sizeof(fake_host))) {
+    uint32_t target_v4 = 0;
+    if (himalaya_extract_v4(addr, &target_v4)) {
+        if (fakeip_reverse_lookup(target_v4, fake_host, sizeof(fake_host))) {
             domain_ptr = fake_host;
         }
     }
@@ -275,10 +359,7 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
         return rc;
     }
 
-    struct sockaddr_storage proxy_ss;
-    socklen_t proxy_len = 0;
-    const char *proxy_host = getenv(HIMALAYA_ENV_PROXY_HOST);
-    if (himalaya_fill_proxy_sockaddr(proxy_host, proxy_port, &proxy_ss, &proxy_len) != 0) {
+    if (!proxy_resolved) {
         g_in_interpose--;
         errno = ECONNREFUSED;
         return -1;
@@ -286,12 +367,44 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
 
     int orig_fl = fcntl(fd, F_GETFL, 0);
     int orig_fd_flags = fcntl(fd, F_GETFD, 0);
-    bool was_nonblock = (orig_fl >= 0 && (orig_fl & O_NONBLOCK) != 0);
 
-    /* If caller socket is AF_INET6 but proxy is AF_INET (or vice-versa), replace fd family */
+    /*
+     * Prefer connecting directly on the caller's original fd to preserve XNU kqueue knotes
+     * and socket options (Go netpoll / libuv). When caller fd is AF_INET6 and proxy is AF_INET,
+     * enable dual-stack (IPV6_V6ONLY=0) and connect to ::ffff:<proxy_v4>:proxy_port without dup2.
+     */
+    struct sockaddr_storage connect_ss;
+    socklen_t connect_len = proxy_len;
+    memcpy(&connect_ss, &proxy_ss, sizeof(proxy_ss));
+
     int proxy_fd = fd;
     bool swapped_family = false;
-    if (addr->sa_family != proxy_ss.ss_family) {
+    if (addr->sa_family == AF_INET6 && proxy_ss.ss_family == AF_INET) {
+        int zero = 0;
+        if (setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &zero, (socklen_t)sizeof(zero)) == 0) {
+            struct sockaddr_in6 *mapped = (struct sockaddr_in6 *)&connect_ss;
+            memset(mapped, 0, sizeof(*mapped));
+            mapped->sin6_len = (uint8_t)sizeof(*mapped);
+            mapped->sin6_family = AF_INET6;
+            mapped->sin6_port = ((const struct sockaddr_in *)&proxy_ss)->sin_port;
+            mapped->sin6_addr.s6_addr[10] = 0xFF;
+            mapped->sin6_addr.s6_addr[11] = 0xFF;
+            memcpy(
+                &mapped->sin6_addr.s6_addr[12],
+                &((const struct sockaddr_in *)&proxy_ss)->sin_addr.s_addr,
+                4
+            );
+            connect_len = (socklen_t)sizeof(*mapped);
+        } else {
+            proxy_fd = socket(proxy_ss.ss_family, SOCK_STREAM, 0);
+            if (proxy_fd < 0) {
+                g_in_interpose--;
+                errno = ECONNREFUSED;
+                return -1;
+            }
+            swapped_family = true;
+        }
+    } else if (addr->sa_family != proxy_ss.ss_family) {
         proxy_fd = socket(proxy_ss.ss_family, SOCK_STREAM, 0);
         if (proxy_fd < 0) {
             g_in_interpose--;
@@ -299,18 +412,45 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
             return -1;
         }
         swapped_family = true;
-    } else if (was_nonblock) {
-        (void)fcntl(fd, F_SETFL, orig_fl & ~O_NONBLOCK);
     }
 
     himalaya_set_nosigpipe(proxy_fd);
 
-    int rc = connect(proxy_fd, (const struct sockaddr *)&proxy_ss, proxy_len);
+    /* Ensure O_NONBLOCK is enabled during proxy connect & bounded SOCKS5 handshake */
+    bool changed_orig_fl = false;
+    if (swapped_family) {
+        int p_fl = fcntl(proxy_fd, F_GETFL, 0);
+        if (p_fl >= 0 && (p_fl & O_NONBLOCK) == 0) {
+            (void)fcntl(proxy_fd, F_SETFL, p_fl | O_NONBLOCK);
+        }
+    } else if (orig_fl >= 0 && (orig_fl & O_NONBLOCK) == 0) {
+        if (fcntl(fd, F_SETFL, orig_fl | O_NONBLOCK) == 0) {
+            changed_orig_fl = true;
+        }
+    }
+
+    int rc = connect(proxy_fd, (const struct sockaddr *)&connect_ss, connect_len);
+    if (rc < 0 && (errno == EINPROGRESS || errno == EINTR)) {
+        int poll_rc = himalaya_poll_wait(proxy_fd, POLLOUT, SOCKS5_CONNECT_TIMEOUT_MS);
+        int poll_errno = errno;
+        int so_err = 0;
+        socklen_t so_len = (socklen_t)sizeof(so_err);
+        if (getsockopt(proxy_fd, SOL_SOCKET, SO_ERROR, &so_err, &so_len) == 0 && so_err != 0) {
+            rc = -1;
+            errno = so_err;
+        } else if (poll_rc != 0) {
+            rc = -1;
+            errno = poll_errno;
+        } else {
+            rc = 0;
+        }
+    }
+
     if (rc != 0) {
         int saved_errno = errno;
         if (swapped_family) {
             (void)close(proxy_fd);
-        } else if (was_nonblock) {
+        } else if (changed_orig_fl) {
             (void)fcntl(fd, F_SETFL, orig_fl);
         }
         g_in_interpose--;
@@ -319,6 +459,7 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
     }
 
     if (himalaya_socks5_connect_on_fd(proxy_fd, addr, domain_ptr, SOCKS5_TIMEOUT_MS) != 0) {
+        int hs_errno = (errno == ETIMEDOUT) ? ETIMEDOUT : ECONNREFUSED;
         /* Handshake failed AFTER TCP connect -> NEVER leak raw proxy socket to caller */
         if (swapped_family) {
             (void)close(proxy_fd);
@@ -326,7 +467,7 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
             reset_socket_after_handshake_failure(fd, addr->sa_family, SOCK_STREAM, orig_fl, orig_fd_flags);
         }
         g_in_interpose--;
-        errno = ECONNREFUSED;
+        errno = hs_errno;
         return -1;
     }
 
@@ -344,11 +485,89 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
             return -1;
         }
         (void)close(proxy_fd);
-    } else if (was_nonblock) {
+    } else if (changed_orig_fl) {
         (void)fcntl(fd, F_SETFL, orig_fl);
     }
 
     g_in_interpose--;
+    return 0;
+}
+
+static int himalaya_connectx(
+    int s,
+    const sa_endpoints_t *endpoints,
+    sae_associd_t associd,
+    unsigned int flags,
+    const struct iovec *iov,
+    unsigned int iovcnt,
+    size_t *len,
+    sae_connid_t *connid
+) {
+    if (g_in_interpose > 0 || endpoints == NULL || endpoints->sae_dstaddr == NULL) {
+        return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    const struct sockaddr *dst = endpoints->sae_dstaddr;
+    socklen_t dstlen = endpoints->sae_dstaddrlen;
+    if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6) {
+        return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    int socktype = 0;
+    socklen_t st_len = (socklen_t)sizeof(socktype);
+    if (getsockopt(s, SOL_SOCKET, SO_TYPE, &socktype, &st_len) != 0) {
+        return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    if (socktype == SOCK_DGRAM) {
+        if (should_block_udp_dest(s, dst)) {
+            errno = EACCES;
+            return -1;
+        }
+        return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    if (socktype != SOCK_STREAM) {
+        return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    uint16_t proxy_port = himalaya_parse_port(getenv(HIMALAYA_ENV_PROXY_PORT));
+    if (proxy_port == 0) {
+        return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
+    }
+
+    int rc = himalaya_connect(s, dst, dstlen);
+    if (rc != 0) {
+        return rc;
+    }
+
+    if (connid != NULL) {
+        *connid = 1;
+    }
+    if (len != NULL) {
+        *len = 0;
+    }
+
+    if (iov != NULL && iovcnt > 0) {
+        int cnt = (iovcnt > 1024u) ? 1024 : (int)iovcnt;
+        ssize_t written = -1;
+        do {
+            written = writev(s, iov, cnt);
+        } while (written < 0 && errno == EINTR);
+
+        if (written < 0) {
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                if (len != NULL) {
+                    *len = 0;
+                }
+                return 0;
+            }
+            return -1;
+        }
+        if (len != NULL) {
+            *len = (size_t)written;
+        }
+    }
     return 0;
 }
 
@@ -369,9 +588,12 @@ static int himalaya_getaddrinfo(
 
     if (hints != NULL) {
         if ((hints->ai_flags & AI_NUMERICHOST) != 0 ||
-            (hints->ai_flags & AI_PASSIVE) != 0 ||
-            hints->ai_family == AF_INET6 ||
-            hints->ai_socktype == SOCK_DGRAM) {
+            (hints->ai_flags & AI_PASSIVE) != 0) {
+            return getaddrinfo(node, service, hints, res);
+        }
+        if (hints->ai_family != AF_UNSPEC &&
+            hints->ai_family != AF_INET &&
+            hints->ai_family != AF_INET6) {
             return getaddrinfo(node, service, hints, res);
         }
     }
@@ -385,39 +607,58 @@ static int himalaya_getaddrinfo(
         return getaddrinfo(node, service, hints, res);
     }
 
-    g_in_interpose++;
-    uint32_t fake_ip = fakeip_alloc_or_lookup(node);
-    uint16_t port = parse_service_port(service);
-
-    struct addrinfo *ai = (struct addrinfo *)calloc(1, sizeof(struct addrinfo));
-    struct sockaddr_in *sin = (struct sockaddr_in *)calloc(1, sizeof(struct sockaddr_in));
-    if (ai == NULL || sin == NULL) {
-        free(ai);
-        free(sin);
-        g_in_interpose--;
-        return EAI_MEMORY;
+    /* Block explicit AF_INET6 DNS resolution for proxied hosts to prevent AAAA leak & ::/0 reject */
+    if (hints != NULL && hints->ai_family == AF_INET6) {
+        return EAI_NONAME;
     }
 
-    sin->sin_len = (uint8_t)sizeof(*sin);
-    sin->sin_family = AF_INET;
-    sin->sin_port = htons(port);
-    sin->sin_addr.s_addr = htonl(fake_ip);
-
-    ai->ai_family = AF_INET;
-    ai->ai_socktype = (hints != NULL && hints->ai_socktype != 0) ? hints->ai_socktype : SOCK_STREAM;
-    ai->ai_protocol = (hints != NULL && hints->ai_protocol != 0) ? hints->ai_protocol : IPPROTO_TCP;
-    ai->ai_addrlen = (socklen_t)sizeof(*sin);
-    ai->ai_addr = (struct sockaddr *)sin;
-    ai->ai_next = NULL;
-
-    if (!synth_track_add(ai)) {
-        free(sin);
-        free(ai);
-        g_in_interpose--;
+    if (hints != NULL && hints->ai_socktype == SOCK_DGRAM) {
         return getaddrinfo(node, service, hints, res);
     }
 
-    *res = ai;
+    g_in_interpose++;
+
+    char norm_host[FAKEIP_HOST_MAX];
+    uint32_t fake_ip = fakeip_alloc_or_lookup(node, norm_host, sizeof(norm_host));
+    if (fake_ip == 0) {
+        g_in_interpose--;
+        return EAI_NONAME;
+    }
+
+    uint16_t port = parse_service_port(service);
+
+    SynthAddrInfoSlot *slot = synth_slot_alloc();
+    if (slot == NULL) {
+        /* Fail-Closed: NEVER fall back to system DNS when synthetic slots are exhausted */
+        g_in_interpose--;
+        return EAI_AGAIN;
+    }
+
+    slot->sin.sin_len = (uint8_t)sizeof(slot->sin);
+    slot->sin.sin_family = AF_INET;
+    slot->sin.sin_port = htons(port);
+    slot->sin.sin_addr.s_addr = htonl(fake_ip);
+
+    slot->ai.ai_family = AF_INET;
+    slot->ai.ai_socktype = (hints != NULL && hints->ai_socktype != 0) ? hints->ai_socktype : SOCK_STREAM;
+    slot->ai.ai_protocol = (hints != NULL && hints->ai_protocol != 0) ? hints->ai_protocol : IPPROTO_TCP;
+    slot->ai.ai_addrlen = (socklen_t)sizeof(slot->sin);
+    slot->ai.ai_addr = (struct sockaddr *)&slot->sin;
+    slot->ai.ai_next = NULL;
+
+    if (hints != NULL && (hints->ai_flags & AI_CANONNAME) != 0) {
+        size_t nlen = strlen(norm_host);
+        if (nlen >= sizeof(slot->canonname)) {
+            nlen = sizeof(slot->canonname) - 1;
+        }
+        memcpy(slot->canonname, norm_host, nlen);
+        slot->canonname[nlen] = '\0';
+        slot->ai.ai_canonname = slot->canonname;
+    } else {
+        slot->ai.ai_canonname = NULL;
+    }
+
+    *res = &slot->ai;
     g_in_interpose--;
     return 0;
 }
@@ -426,10 +667,7 @@ static void himalaya_freeaddrinfo(struct addrinfo *ai) {
     if (ai == NULL) {
         return;
     }
-    if (synth_track_remove(ai)) {
-        free(ai->ai_addr);
-        free(ai->ai_canonname);
-        free(ai);
+    if (synth_slot_free(ai)) {
         return;
     }
     freeaddrinfo(ai);
@@ -496,6 +734,7 @@ typedef struct {
 __attribute__((used, section("__DATA,__interpose")))
 static const HimalayaInterposeEntry g_himalaya_interpose_table[] = {
     { (const void *)himalaya_connect, (const void *)connect },
+    { (const void *)himalaya_connectx, (const void *)connectx },
     { (const void *)himalaya_getaddrinfo, (const void *)getaddrinfo },
     { (const void *)himalaya_freeaddrinfo, (const void *)freeaddrinfo },
     { (const void *)himalaya_sendto, (const void *)sendto },

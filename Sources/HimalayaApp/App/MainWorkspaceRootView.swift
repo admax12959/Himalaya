@@ -26,6 +26,7 @@ struct MainWorkspaceRootView: View {
     @Bindable var proxyHubViewModel: ProxyHubViewModel
     @Bindable var antigravityViewModel: AntigravityViewModel
     @Bindable var logsViewModel: LogsViewModel
+    @Bindable var appUpdateViewModel: AppUpdateViewModel
     @Bindable var navigationState: WorkspaceNavigationState
 
     @Environment(\.colorScheme) private var systemScheme
@@ -58,11 +59,32 @@ struct MainWorkspaceRootView: View {
             case .proxy:
                 ProxyHubModuleView(viewModel: proxyHubViewModel, l10n: l10n)
             case .antigravity:
-                AntigravityModuleView(viewModel: antigravityViewModel, l10n: l10n)
+                AntigravityModuleView(
+                    viewModel: antigravityViewModel,
+                    l10n: l10n
+                ) {
+                    navigationState.selectModule(.logs)
+                }
             case .logs:
                 LogsModuleView(viewModel: logsViewModel, l10n: l10n)
             case .settings:
-                SettingsModuleView(preferencesController: preferencesController, l10n: l10n)
+                SettingsModuleView(
+                    preferencesController: preferencesController,
+                    appUpdateViewModel: appUpdateViewModel,
+                    l10n: l10n
+                )
+            }
+        }
+        .onChange(of: navigationState.selectedModule) { _, newModule in
+            switch newModule {
+            case .proxy:
+                Task { @MainActor in
+                    await proxyHubViewModel.refreshSingBoxStatus()
+                }
+            case .antigravity:
+                antigravityViewModel.refreshDiskState()
+            case .logs, .settings:
+                break
             }
         }
         .background(WindowChromeConfigurator(isFullScreen: $isFullScreen))
