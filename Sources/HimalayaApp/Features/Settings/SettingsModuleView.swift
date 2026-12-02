@@ -7,8 +7,6 @@ public struct SettingsModuleView: View {
     public let appUpdateViewModel: AppUpdateViewModel
     public let l10n: L10n
 
-    @Environment(\.colorScheme) private var colorScheme
-
     public init(
         preferencesController: AppPreferencesController,
         appUpdateViewModel: AppUpdateViewModel,
@@ -20,32 +18,25 @@ public struct SettingsModuleView: View {
     }
 
     public var body: some View {
-        let isDark = colorScheme == .dark
-
-        HimalayaScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                Text(l10n.moduleSettings)
-                    .font(.system(size: 22, weight: .bold))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-
-                SettingsAppearanceCardView(
-                    preferencesController: preferencesController,
-                    l10n: l10n
-                )
-                SettingsWorkspaceCardView(
-                    preferencesController: preferencesController,
-                    l10n: l10n
-                )
-                SettingsUpdatesCardView(
-                    preferencesController: preferencesController,
-                    viewModel: appUpdateViewModel,
-                    l10n: l10n
-                )
-            }
-            .padding(.horizontal, 28)
-            .padding(.vertical, 24)
-            .frame(maxWidth: 640, alignment: .leading)
-            .frame(maxWidth: .infinity)
+        HimalayaPageScaffold(
+            moduleKey: WorkspaceModuleID.settings.rawValue,
+            title: l10n.moduleSettings
+        ) {
+            WorkspaceModuleIconView(moduleID: .settings, size: 20)
+        } content: {
+            SettingsAppearanceCardView(
+                preferencesController: preferencesController,
+                l10n: l10n
+            )
+            SettingsWorkspaceCardView(
+                preferencesController: preferencesController,
+                l10n: l10n
+            )
+            SettingsUpdatesCardView(
+                preferencesController: preferencesController,
+                viewModel: appUpdateViewModel,
+                l10n: l10n
+            )
         }
     }
 }
@@ -70,6 +61,17 @@ private struct LanguageMenuOption: Identifiable, Sendable, Equatable {
     }
 }
 
+private struct AccentSwatchOption: Identifiable, Sendable, Equatable {
+    let id: AccentPalette
+    let name: String
+
+    nonisolated static func allOptions(l10n: L10n) -> [AccentSwatchOption] {
+        AccentPalette.allCases.map { palette in
+            AccentSwatchOption(id: palette, name: l10n.accentPaletteName(palette))
+        }
+    }
+}
+
 private struct SettingsAppearanceCardView: View {
     @Bindable var preferencesController: AppPreferencesController
     let l10n: L10n
@@ -79,6 +81,7 @@ private struct SettingsAppearanceCardView: View {
     var body: some View {
         let isDark = colorScheme == .dark
         let selectedPalette = preferencesController.palette
+        let swatchOptions = AccentSwatchOption.allOptions(l10n: l10n)
         let currentLanguageTitle = LanguageMenuOption.title(for: preferencesController.language, l10n: l10n)
         let languageOptions = LanguageMenuOption.allOptions(l10n: l10n)
         let onSelectPalette: @MainActor @Sendable (AccentPalette) -> Void = { palette in
@@ -108,10 +111,11 @@ private struct SettingsAppearanceCardView: View {
 
                 LabeledRow(l10n.accentLabel) {
                     HStack(spacing: 4) {
-                        ForEach(AccentPalette.allCases, id: \.self) { @Sendable palette in
+                        ForEach(swatchOptions) { @Sendable option in
                             AccentSwatchButton(
-                                palette: palette,
-                                isSelected: selectedPalette == palette,
+                                palette: option.id,
+                                label: option.name,
+                                isSelected: selectedPalette == option.id,
                                 isDark: isDark,
                                 onSelect: onSelectPalette
                             )
@@ -127,7 +131,7 @@ private struct SettingsAppearanceCardView: View {
                             LanguageMenuItemButton(option: option, onSelect: onSelectLanguage)
                         }
                     }
-                    .frame(width: 196)
+                    .frame(minWidth: 168)
                 }
             }
         }
@@ -136,17 +140,25 @@ private struct SettingsAppearanceCardView: View {
 
 private struct AccentSwatchButton: View {
     let palette: AccentPalette
+    let label: String
     let isSelected: Bool
     let isDark: Bool
     let onSelect: @MainActor @Sendable (AccentPalette) -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
     nonisolated init(
         palette: AccentPalette,
+        label: String,
         isSelected: Bool,
         isDark: Bool,
         onSelect: @escaping @MainActor @Sendable (AccentPalette) -> Void
     ) {
         self.palette = palette
+        self.label = label
         self.isSelected = isSelected
         self.isDark = isDark
         self.onSelect = onSelect
@@ -154,24 +166,43 @@ private struct AccentSwatchButton: View {
 
     var body: some View {
         let color = HimalayaTheme.accentColor(for: palette, isDark: isDark)
+        let ringShape = Circle()
 
         Button(action: triggerSelection) {
             ZStack {
                 if isSelected {
-                    Circle()
+                    ringShape
                         .strokeBorder(color, lineWidth: 2)
                         .frame(width: 24, height: 24)
+                } else if isHovered {
+                    ringShape
+                        .strokeBorder(color.opacity(0.55), lineWidth: 1.5)
+                        .frame(width: 24, height: 24)
                 }
+
                 Circle()
                     .fill(color)
                     .frame(width: 16, height: 16)
+                    .scaleEffect(isHovered && !isSelected && !reduceMotion ? 1.08 : 1.0)
             }
+            .frame(width: 28, height: 28)
+            .overlay(
+                HimalayaFocusRing(shape: ringShape, isVisible: isKeyboardFocused)
+            )
             .frame(width: HimalayaHitTarget.minimum, height: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
-        .accessibilityLabel(palette.rawValue)
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .accessibilityLabel(label)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .help(label)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerSelection() {
@@ -216,13 +247,22 @@ private struct SettingsWorkspaceCardView: View {
                 HimalayaToggleRow(l10n.launchAtLogin, isOn: $preferencesController.launchAtLogin)
             }
 
-            ReservedErrorSlot(message: preferencesController.launchAtLoginError)
+            if let loginError = preferencesController.launchAtLoginError, !loginError.isEmpty {
+                HimalayaErrorCardView(
+                    title: l10n.launchAtLoginRevertedTitle,
+                    summary: loginError,
+                    details: loginError,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError
+                )
                 .padding(.top, 8)
+            }
         }
     }
 }
 
-// MARK: - Card 03 · App Updates
+// MARK: - Card 03 · App Updates (Constant Single-Line Zero-Jump Status Row, P0-2)
 
 private struct SettingsUpdatesCardView: View {
     @Bindable var preferencesController: AppPreferencesController
@@ -246,7 +286,6 @@ private struct SettingsUpdatesCardView: View {
 
                 HimalayaToggleRow(l10n.updateAutoDownload, isOn: $preferencesController.autoDownloadUpdates)
                     .disabled(!preferencesController.autoCheckForUpdates)
-                    .opacity(preferencesController.autoCheckForUpdates ? 1.0 : 0.5)
 
                 HimalayaRowDivider()
 
@@ -261,21 +300,16 @@ private struct SettingsUpdatesCardView: View {
                     )
                 }
             }
-
-            SettingsUpdateErrorSlotView(viewModel: viewModel)
         }
     }
 }
 
-private struct SettingsUpdateErrorSlotView: View {
-    let viewModel: AppUpdateViewModel
-
-    var body: some View {
-        ReservedErrorSlot(message: viewModel.errorMessage)
-            .padding(.top, 8)
-    }
-}
-
+/// Strictly zero-displacement single-line update status row (`DESIGN.md` §6.3, P0-2):
+/// - Left: constant `Version` label (`13pt medium`, `rowMin = 48pt` homogeneous with sibling setting rows).
+/// - Right: monospaced status text (`height: 18`, `.settingsUpdateVersion`) + `minWidth: 112` action slot
+///   (`.settingsUpdateAction`, Retry on failure, `isDisabled: viewModel.isBusy` across non-cancel branches).
+/// - Bottom inner rail: `2pt` progress track overlaid via `.overlay(alignment: .bottom)` toggled exclusively
+///   by `.opacity(isDownloading ? 1 : 0)` for `0.0pt` vertical displacement across all 7 FSM states.
 private struct SettingsUpdateStatusRowView: View {
     let viewModel: AppUpdateViewModel
     let l10n: L10n
@@ -283,110 +317,131 @@ private struct SettingsUpdateStatusRowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
+
+    private struct StatusPresentation {
+        let text: String
+        let color: Color
+        let helpText: String?
+    }
 
     var body: some View {
         let isDark = colorScheme == .dark
         let statusPresentation = Self.statusLine(for: viewModel, l10n: l10n, isDark: isDark, accent: theme.accent)
-        let showProgressBar = viewModel.isDownloading
+        let isDownloading = viewModel.isDownloading
             || viewModel.isLaunchingRelaunchSwap
             || viewModel.isRelaunchScheduled
         let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
+        let isFailedOrBackoff: Bool = {
+            switch viewModel.state {
+            case .failed, .backoff: return true
+            default: return false
+            }
+        }()
 
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 12) {
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: viewModel.versionDisplayText)
-                        .font(.system(size: 13.5, weight: .semibold, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .lineLimit(1)
+        HStack(alignment: .center, spacing: 12) {
+            Text(l10n.settingsVersionLabel)
+                .font(.system(size: 13, weight: .medium))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1)
+                .layoutPriority(1)
 
-                    if let statusPresentation {
-                        Text(verbatim: statusPresentation.text)
-                            .font(.system(size: 11.5, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(statusPresentation.color)
-                            .lineLimit(1)
-                            .truncationMode(.tail)
-                    }
-                }
+            Spacer(minLength: 8)
 
-                Spacer(minLength: 12)
+            HStack(alignment: .center, spacing: 10) {
+                statusTextView(presentation: statusPresentation)
+                    .accessibilityIdentifier("settings.updates.versionText")
+                    .smokeLayoutReport(.settingsUpdateVersion, using: smokeLayoutProbe)
 
                 HStack(spacing: 6) {
-                    if viewModel.isDownloading {
-                        HimalayaSecondaryButton(
-                            l10n.cancel,
-                            systemImage: "xmark"
-                        ) {
-                            viewModel.cancelActiveUpdate()
-                        }
-                        .accessibilityLabel(l10n.cancelUpdate)
-                    } else if viewModel.isLaunchingRelaunchSwap || viewModel.isRelaunchScheduled {
-                        HimalayaPrimaryButton(
-                            l10n.restartToUpdate,
+                    if viewModel.hasSupersedingUpdate, let stagedTag = viewModel.stagedManifest?.release.tagName {
+                        HimalayaIconButton(
                             systemImage: "arrow.clockwise.circle",
-                            size: .standard,
-                            isLoading: true,
-                            isDisabled: true
-                        ) {}
-                    } else if viewModel.hasSupersedingUpdate {
-                        HimalayaPrimaryButton(
-                            l10n.downloadAndUpdate,
-                            systemImage: "arrow.down.circle",
-                            size: .standard,
-                            isDisabled: viewModel.isBusy
-                        ) {
-                            viewModel.installAvailableUpdate()
-                        }
-
-                        if let stagedTag = viewModel.stagedManifest?.release.tagName {
-                            HimalayaIconButton(
-                                systemImage: "arrow.clockwise.circle",
-                                helpText: l10n.restartToUpdateVersion(stagedTag)
-                            ) {
-                                viewModel.relaunchToApplyStagedUpdate()
-                            }
-                        }
-                    } else if hasStagedBundle {
-                        HimalayaPrimaryButton(
-                            l10n.restartToUpdate,
-                            systemImage: "arrow.clockwise.circle",
-                            size: .standard,
+                            helpText: l10n.restartToUpdateVersion(stagedTag),
                             isDisabled: viewModel.isBusy
                         ) {
                             viewModel.relaunchToApplyStagedUpdate()
                         }
-
+                    } else if hasStagedBundle && !isDownloading {
                         HimalayaIconButton(
                             systemImage: "arrow.triangle.2.circlepath",
                             helpText: l10n.checkForUpdates,
                             isLoading: viewModel.isChecking,
-                            isConfirmed: viewModel.isUpToDateConfirmed,
-                            isDisabled: viewModel.isBusy
-                        ) {
-                            viewModel.checkForUpdates()
-                        }
-                    } else if viewModel.machine.baseline == .available {
-                        HimalayaPrimaryButton(
-                            l10n.downloadAndUpdate,
-                            systemImage: "arrow.down.circle",
-                            size: .standard,
-                            isDisabled: viewModel.isBusy
-                        ) {
-                            viewModel.installAvailableUpdate()
-                        }
-                    } else {
-                        HimalayaSecondaryButton(
-                            l10n.checkForUpdates,
-                            systemImage: "arrow.triangle.2.circlepath",
-                            isLoading: viewModel.isChecking,
-                            isConfirmed: viewModel.isUpToDateConfirmed,
                             isDisabled: viewModel.isBusy
                         ) {
                             viewModel.checkForUpdates()
                         }
                     }
+
+                    // Right action slot locked to minWidth: 112pt, alignment: .trailing (P0-2).
+                    ZStack(alignment: .trailing) {
+                        if viewModel.isDownloading {
+                            HimalayaSecondaryButton(
+                                l10n.cancel,
+                                systemImage: "xmark",
+                                isDisabled: false
+                            ) {
+                                viewModel.cancelActiveUpdate()
+                            }
+                            .accessibilityLabel(l10n.cancelUpdate)
+                        } else if viewModel.isLaunchingRelaunchSwap || viewModel.isRelaunchScheduled {
+                            HimalayaPrimaryButton(
+                                l10n.restartToUpdate,
+                                systemImage: "arrow.clockwise.circle",
+                                size: .standard,
+                                isLoading: true,
+                                isDisabled: viewModel.isBusy || viewModel.isRelaunchScheduled
+                            ) {}
+                        } else if viewModel.hasSupersedingUpdate {
+                            HimalayaPrimaryButton(
+                                l10n.downloadAndUpdate,
+                                systemImage: "arrow.down.circle",
+                                size: .standard,
+                                isDisabled: viewModel.isBusy
+                            ) {
+                                viewModel.installAvailableUpdate()
+                            }
+                        } else if hasStagedBundle {
+                            HimalayaPrimaryButton(
+                                l10n.restartToUpdate,
+                                systemImage: "arrow.clockwise.circle",
+                                size: .standard,
+                                isDisabled: viewModel.isBusy
+                            ) {
+                                viewModel.relaunchToApplyStagedUpdate()
+                            }
+                        } else if viewModel.machine.baseline == .available {
+                            HimalayaPrimaryButton(
+                                l10n.downloadAndUpdate,
+                                systemImage: "arrow.down.circle",
+                                size: .standard,
+                                isDisabled: viewModel.isBusy
+                            ) {
+                                viewModel.installAvailableUpdate()
+                            }
+                        } else if isFailedOrBackoff {
+                            HimalayaSecondaryButton(
+                                l10n.retry,
+                                systemImage: "arrow.clockwise",
+                                isLoading: viewModel.isChecking,
+                                isDisabled: viewModel.isBusy
+                            ) {
+                                viewModel.checkForUpdates()
+                            }
+                        } else {
+                            HimalayaSecondaryButton(
+                                l10n.checkForUpdates,
+                                systemImage: "arrow.triangle.2.circlepath",
+                                isLoading: viewModel.isChecking,
+                                isDisabled: viewModel.isBusy
+                            ) {
+                                viewModel.checkForUpdates()
+                            }
+                        }
+                    }
+                    .frame(minWidth: 112, alignment: .trailing)
+                    .accessibilityIdentifier("settings.updates.actionButton")
+                    .smokeLayoutReport(.settingsUpdateAction, using: smokeLayoutProbe)
 
                     HimalayaIconButton(
                         systemImage: "arrow.up.right.square",
@@ -395,24 +450,46 @@ private struct SettingsUpdateStatusRowView: View {
                         viewModel.openReleasePage()
                     }
                 }
-            }
-            .padding(.horizontal, 4)
-            .frame(minHeight: HimalayaControlHeight.rowMin)
-
-            if showProgressBar {
-                SettingsUpdateProgressBarView(
-                    fraction: viewModel.overallProgressFraction,
-                    isIndeterminate: viewModel.isProgressIndeterminate,
-                    isRelaunchScheduled: viewModel.isRelaunchScheduled,
-                    accessibilityLabel: l10n.updateProgressAccessibilityLabel,
-                    accessibilityValue: statusPresentation?.text ?? "\(viewModel.displayProgressPercent)%"
-                )
-                .padding(.horizontal, 4)
-                .padding(.bottom, 6)
-                .transition(.opacity)
+                .fixedSize(horizontal: true, vertical: false)
             }
         }
-        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: showProgressBar)
+        .padding(.horizontal, 4)
+        .frame(height: HimalayaControlHeight.rowMin)
+        .overlay(alignment: .bottom) {
+            SettingsUpdateProgressBarView(
+                fraction: viewModel.overallProgressFraction,
+                isIndeterminate: viewModel.isProgressIndeterminate,
+                isRelaunchScheduled: viewModel.isRelaunchScheduled,
+                accessibilityLabel: l10n.updateProgressAccessibilityLabel,
+                accessibilityValue: "\(viewModel.displayProgressPercent)%"
+            )
+            .padding(.horizontal, 4)
+            .opacity(isDownloading ? 1 : 0)
+            .allowsHitTesting(false)
+            .accessibilityHidden(!isDownloading)
+            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isDownloading)
+        }
+        .accessibilityIdentifier("settings.updates.statusRow")
+        .smokeLayoutReport(.settingsUpdateRow, using: smokeLayoutProbe)
+    }
+
+    @ViewBuilder
+    private func statusTextView(presentation: StatusPresentation) -> some View {
+        let label = Text(verbatim: presentation.text)
+            .font(.system(size: 12, weight: .medium, design: .monospaced))
+            .monospacedDigit()
+            .contentTransition(reduceMotion ? .identity : .numericText())
+            .foregroundStyle(presentation.color)
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .frame(height: 18, alignment: .trailing)
+            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: presentation.text)
+
+        if let helpText = presentation.helpText, !helpText.isEmpty {
+            label.help(helpText)
+        } else {
+            label
+        }
     }
 
     private static func statusLine(
@@ -420,81 +497,106 @@ private struct SettingsUpdateStatusRowView: View {
         l10n: L10n,
         isDark: Bool,
         accent: Color
-    ) -> (text: String, color: Color)? {
+    ) -> StatusPresentation {
+        let ver = viewModel.currentVersion
         if viewModel.isRelaunchScheduled {
-            let text: String
-            if let tag = viewModel.targetVersionTag {
-                text = l10n.updateReadyToRelaunchVersion(tag)
-            } else {
-                text = l10n.updateReadyToRelaunch
-            }
-            return (text, HimalayaColor.statusGreen(isDark))
+            let text = viewModel.targetVersionTag.map { l10n.updateReadyToRelaunchVersion($0) }
+                ?? l10n.updateReadyToRelaunch
+            return StatusPresentation(text: text, color: HimalayaColor.statusGreen(isDark), helpText: nil)
         }
         if viewModel.isLaunchingRelaunchSwap {
-            let versionSuffix = viewModel.targetVersionTag.map { " \($0)" } ?? ""
-            let text = "\(l10n.updateStageTitle(.schedulingSwap))\(versionSuffix) · \(viewModel.displayProgressPercent)%"
-            return (text, HimalayaColor.textSecondary(isDark))
+            return StatusPresentation(
+                text: l10n.updateStageTitle(.schedulingSwap),
+                color: HimalayaColor.textSecondary(isDark),
+                helpText: nil
+            )
         }
-        if case .downloading(_, _, let stage) = viewModel.state {
-            let versionSuffix = viewModel.targetVersionTag.map { " \($0)" } ?? ""
-            let stageTitle = l10n.updateStageTitle(stage)
-            if stage == .downloading {
-                if viewModel.isProgressIndeterminate {
-                    if viewModel.downloadReceivedBytes > 0 {
-                        let received = formatSingleBytes(viewModel.downloadReceivedBytes)
-                        return ("\(stageTitle)\(versionSuffix) · \(received)", HimalayaColor.textSecondary(isDark))
-                    }
-                    return ("\(stageTitle)\(versionSuffix)", HimalayaColor.textSecondary(isDark))
-                }
-                if let expected = viewModel.downloadExpectedBytes, expected > 0 {
-                    let bytes = formatBytePair(received: viewModel.downloadReceivedBytes, expected: expected)
-                    return ("\(stageTitle)\(versionSuffix) · \(bytes) · \(viewModel.displayProgressPercent)%", HimalayaColor.textSecondary(isDark))
-                }
-            }
-            return ("\(stageTitle)\(versionSuffix) · \(viewModel.displayProgressPercent)%", HimalayaColor.textSecondary(isDark))
+        if viewModel.isDownloading {
+            return StatusPresentation(
+                text: l10n.updateDownloadingPercent(viewModel.displayProgressPercent),
+                color: HimalayaColor.textSecondary(isDark),
+                helpText: viewModel.targetVersionTag.map { l10n.updateAvailable($0) }
+            )
+        }
+        if viewModel.isChecking {
+            return StatusPresentation(
+                text: "\(ver) · \(l10n.updateCheckingShort)",
+                color: HimalayaColor.textSecondary(isDark),
+                helpText: l10n.updateChecking
+            )
         }
         if viewModel.hasSupersedingUpdate, let latestTag = viewModel.availableRelease?.tagName {
-            if let stagedTag = viewModel.stagedManifest?.release.tagName {
-                return (l10n.updateNewerAvailable(stagedTag: stagedTag, latestTag: latestTag), accent)
-            }
-            return (l10n.updateAvailable(latestTag), accent)
+            let help = viewModel.stagedManifest.map {
+                l10n.updateNewerAvailable(stagedTag: $0.release.tagName, latestTag: latestTag)
+            } ?? l10n.updateAvailable(latestTag)
+            return StatusPresentation(
+                text: "\(ver) → \(latestTag)",
+                color: accent,
+                helpText: help
+            )
         }
         let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
         if hasStagedBundle, let tag = viewModel.stagedManifest?.release.tagName {
-            return (l10n.updateStagedReady(tag), HimalayaColor.statusGreen(isDark))
+            return StatusPresentation(
+                text: "\(ver) → \(tag) · \(l10n.updateStagedShort)",
+                color: HimalayaColor.statusGreen(isDark),
+                helpText: l10n.updateStagedReady(tag)
+            )
         }
-        if case .upToDate = viewModel.state {
-            return (l10n.updateUpToDate, HimalayaColor.statusGreen(isDark))
+        if case .upToDate = viewModel.state, viewModel.upToDateStatusPhase == .showingUpToDate {
+            return StatusPresentation(
+                text: "\(ver) · \(l10n.updateUpToDateShort)",
+                color: HimalayaColor.statusGreen(isDark),
+                helpText: l10n.updateUpToDate
+            )
         }
         if viewModel.machine.baseline == .available, let tag = viewModel.availableRelease?.tagName {
-            return (l10n.updateAvailable(tag), accent)
+            return StatusPresentation(
+                text: "\(ver) → \(tag)",
+                color: accent,
+                helpText: l10n.updateAvailable(tag)
+            )
+        }
+        if case .failed = viewModel.state {
+            return StatusPresentation(
+                text: "\(ver) · \(l10n.updateCheckFailedShort)",
+                color: HimalayaColor.statusRed(isDark),
+                helpText: viewModel.errorMessage ?? l10n.updateCheckFailedShort
+            )
+        }
+        if case .backoff = viewModel.state {
+            return StatusPresentation(
+                text: "\(ver) · \(l10n.updateCheckFailedShort)",
+                color: HimalayaColor.statusAmber(isDark),
+                helpText: viewModel.errorMessage ?? l10n.updateCheckFailedShort
+            )
         }
         if viewModel.isOpenedInstaller {
-            return (l10n.updateInstallerOpened, HimalayaColor.statusGreen(isDark))
+            return StatusPresentation(
+                text: "\(ver) · \(l10n.updateInstallerOpened)",
+                color: HimalayaColor.statusGreen(isDark),
+                helpText: nil
+            )
         }
-        return nil
-    }
-
-    private static func formatSingleBytes(_ bytes: Int64) -> String {
-        let clamped = max(0, bytes)
-        if clamped >= 1_000_000 {
-            let mb = Double(clamped) / 1_000_000.0
-            return String(format: "%.1f MB", mb)
+        if let error = viewModel.errorMessage, !error.isEmpty {
+            return StatusPresentation(
+                text: "\(ver) · \(l10n.updateCheckFailedShort)",
+                color: HimalayaColor.statusRed(isDark),
+                helpText: error
+            )
         }
-        let kb = max(1, Int((Double(clamped) / 1_000.0).rounded()))
-        return "\(kb) KB"
-    }
-
-    private static func formatBytePair(received: Int64, expected: Int64) -> String {
-        let clampedReceived = max(0, min(received, expected))
-        if expected >= 1_000_000 {
-            let recvMB = Double(clampedReceived) / 1_000_000.0
-            let expMB = Double(expected) / 1_000_000.0
-            return String(format: "%.1f / %.1f MB", recvMB, expMB)
+        if let checkedTime = viewModel.lastCheckedTimeText {
+            return StatusPresentation(
+                text: "\(ver) · \(checkedTime)",
+                color: HimalayaColor.textTertiary(isDark),
+                helpText: l10n.updateLastCheckedAt(checkedTime)
+            )
         }
-        let recvKB = Int((Double(clampedReceived) / 1_000.0).rounded())
-        let expKB = max(1, Int((Double(expected) / 1_000.0).rounded()))
-        return "\(recvKB) / \(expKB) KB"
+        return StatusPresentation(
+            text: "\(ver) · \(l10n.updateNeverCheckedShort)",
+            color: HimalayaColor.textTertiary(isDark),
+            helpText: l10n.updateLastCheckedNever
+        )
     }
 }
 
@@ -508,12 +610,14 @@ private struct SettingsUpdateProgressBarView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
 
     var body: some View {
         let isDark = colorScheme == .dark
         let trackColor = isDark ? HimalayaColor.segmentedTrack(true) : Color.black.opacity(0.09)
         let fillColor = isRelaunchScheduled ? HimalayaColor.statusGreen(isDark) : theme.accent
         let clampedFraction = min(max(fraction, 0.0), 1.0)
+        let pauseMotion = reduceMotion || controlActiveState == .inactive
 
         GeometryReader { proxy in
             let barWidth = max(0, proxy.size.width * clampedFraction)
@@ -524,7 +628,7 @@ private struct SettingsUpdateProgressBarView: View {
                 if isIndeterminate {
                     IndeterminateProgressFillView(
                         fillColor: fillColor,
-                        reduceMotion: reduceMotion
+                        pauseMotion: pauseMotion
                     )
                 } else {
                     Capsule(style: .circular)
@@ -535,7 +639,7 @@ private struct SettingsUpdateProgressBarView: View {
             }
             .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isRelaunchScheduled)
         }
-        .frame(height: 4)
+        .frame(height: 2)
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(accessibilityLabel)
         .accessibilityValue(accessibilityValue)
@@ -545,12 +649,12 @@ private struct SettingsUpdateProgressBarView: View {
 
 private struct IndeterminateProgressFillView: View {
     let fillColor: Color
-    let reduceMotion: Bool
+    let pauseMotion: Bool
 
     @State private var atTrailingEdge = false
 
     var body: some View {
-        if reduceMotion {
+        if pauseMotion {
             Capsule(style: .circular)
                 .fill(fillColor.opacity(0.42))
         } else {
@@ -567,6 +671,9 @@ private struct IndeterminateProgressFillView: View {
                         withAnimation(.easeInOut(duration: 1.15).repeatForever(autoreverses: true)) {
                             atTrailingEdge = true
                         }
+                    }
+                    .onDisappear {
+                        atTrailingEdge = false
                     }
             }
             .clipShape(Capsule(style: .circular))

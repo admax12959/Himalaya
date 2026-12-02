@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 import HimalayaCore
 import HimalayaDesign
@@ -110,16 +111,6 @@ public enum UsageConfirmationState: Sendable, Equatable {
     }
 }
 
-public enum UsageSpinnerRevealPhase: Sendable, Equatable {
-    case hidden
-    case waiting(generation: UInt64)
-    case visible(generation: UInt64)
-
-    public func isVisible(for generation: UInt64) -> Bool {
-        generation != 0 && self == .visible(generation: generation)
-    }
-}
-
 public enum UsageCacheTone: Sendable, Equatable {
     case warm
     case partial
@@ -140,6 +131,11 @@ public enum UsageCacheTone: Sendable, Equatable {
     }
 }
 
+public enum UsagePermissionMonitorState: Sendable, Equatable {
+    case inactive
+    case monitoring
+}
+
 private enum UsageTriggerOrigin: Sendable, Equatable {
     case none
     case automatic
@@ -148,11 +144,13 @@ private enum UsageTriggerOrigin: Sendable, Equatable {
 
 // MARK: - Pre-Formatted Pure-Value Row Snapshots (DisplayLink-Safe & Memoized)
 
-public struct UsageRateLineSnapshot: Sendable, Equatable {
+public struct UsageRateLineSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
     public let label: String
     public let value: String
 
-    public init(label: String, value: String) {
+    public nonisolated init(id: String? = nil, label: String, value: String) {
+        self.id = id ?? label
         self.label = label
         self.value = value
     }
@@ -316,16 +314,14 @@ public final class UsageViewModel {
     private nonisolated static let posixLocale = Locale(identifier: "en_US_POSIX")
     private nonisolated static let usdSubMilliThreshold = Decimal(sign: .plus, exponent: -3, significand: 1)
     private nonisolated static let usdCentThreshold = Decimal(sign: .plus, exponent: -2, significand: 1)
-    private nonisolated static let spinnerDelayMs: Int = 150
     private nonisolated static let confirmationDurationMs: Int = 1_200
 
     // Explicit formal state machines (zero loose boolean flags)
     public private(set) var telemetryMachine: UsageTelemetryMachine
     public private(set) var pricingMachine: PricingCatalogMachine
     public private(set) var activationState: UsageActivationState
-    public private(set) var scanSpinnerPhase: UsageSpinnerRevealPhase = .hidden
-    public private(set) var pricingSpinnerPhase: UsageSpinnerRevealPhase = .hidden
     public private(set) var confirmationState: UsageConfirmationState = .none
+    public private(set) var activeScanTaskID: UInt64 = 0
 
     // Observable telemetry & pricing projections
     public private(set) var snapshot: UsageAggregateSnapshot
@@ -364,17 +360,24 @@ public final class UsageViewModel {
     @ObservationIgnored private var rowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageModelRowSnapshot])?
     @ObservationIgnored private var scanTriggerOrigin: UsageTriggerOrigin = .none
     @ObservationIgnored private var pricingTriggerOrigin: UsageTriggerOrigin = .none
-    @ObservationIgnored private var scanSpinnerGeneration: UInt64 = 0
-    @ObservationIgnored private var pricingSpinnerGeneration: UInt64 = 0
+    @ObservationIgnored private var nextScanTaskID: UInt64 = 0
     @ObservationIgnored private var confirmationGeneration: UInt64 = 0
 
-    @ObservationIgnored private var scanSpinnerTask: Task<Void, Never>?
-    @ObservationIgnored private var pricingSpinnerTask: Task<Void, Never>?
     @ObservationIgnored private var confirmationTask: Task<Void, Never>?
     @ObservationIgnored private var backoffTask: Task<Void, Never>?
     @ObservationIgnored private var scanTask: Task<Void, Never>?
     @ObservationIgnored private var pricingTask: Task<Void, Never>?
     @ObservationIgnored private var hydrationTask: Task<Void, Never>?
+    @ObservationIgnored private let permissionPollTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    @ObservationIgnored private let didBecomeActiveTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
+    @ObservationIgnored private var permissionMonitorState: UsagePermissionMonitorState = .inactive
+    @ObservationIgnored private var viewVisibilityState: UsageVisibilityState = .hidden
+    public private(set) var lastValidSnapshotAt: Date?
+
+    private enum UsageVisibilityState: Equatable {
+        case hidden
+        case visible
+    }
 
     public init(
         proxyHub: ProxyHubViewModel? = nil,
@@ -413,6 +416,7 @@ public final class UsageViewModel {
                 initialState: .idle(overridePricingBaseline ?? .remoteCached(source: .modelsDev, isStale: false))
             )
             self.lastPricingRefreshedAt = overridePricingRefreshedAt ?? overrideSnapshot.generatedAt
+            self.lastValidSnapshotAt = overrideSnapshot.isEmpty ? nil : overrideSnapshot.generatedAt
             self.activationState = .active
         } else {
             self.selectedTimeRange = .days7
@@ -424,7 +428,19 @@ public final class UsageViewModel {
                 initialState: .idle(overridePricingBaseline ?? .bundledOnly)
             )
             self.lastPricingRefreshedAt = overridePricingRefreshedAt
+            self.lastValidSnapshotAt = nil
             self.activationState = .dormant
+        }
+    }
+
+    deinit {
+        permissionPollTaskLock.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+        didBecomeActiveTaskLock.withLock { task in
+            task?.cancel()
+            task = nil
         }
     }
 
@@ -436,14 +452,6 @@ public final class UsageViewModel {
 
     public var isRefreshingPrices: Bool {
         pricingMachine.isRefreshing
-    }
-
-    public var isScanSpinnerVisible: Bool {
-        telemetryMachine.isScanning && scanSpinnerPhase.isVisible(for: scanSpinnerGeneration)
-    }
-
-    public var isPricingSpinnerVisible: Bool {
-        pricingMachine.isRefreshing && pricingSpinnerPhase.isVisible(for: pricingSpinnerGeneration)
     }
 
     public var isScanConfirmed: Bool {
@@ -487,27 +495,147 @@ public final class UsageViewModel {
         overrideReferenceDate ?? Date()
     }
 
-    /// Resolves the active proxy policy strictly honoring `managedSingBox` fail-closed semantics
-    /// and external `probeMode == .manual` (unprobed) non-bypass rules.
+    public var isPermissionDenied: Bool {
+        telemetryMachine.errorKind == .permissionDenied
+    }
+
+    public var isOfflineSnapshotDegraded: Bool {
+        guard telemetryMachine.snapshotPresence == .populated else {
+            return false
+        }
+        if telemetryMachine.errorKind != nil {
+            return true
+        }
+        if pricingMachine.backoffReason != nil {
+            return true
+        }
+        if activationState == .active, pricingMachine.baseline == .bundledOnly {
+            return true
+        }
+        return false
+    }
+
+    public func offlineSnapshotBadgeText(l10n: L10n) -> String {
+        if let snapshotTime = lastValidSnapshotAt {
+            let formatted = Self.formatShortClockTime(snapshotTime)
+            return l10n.usageOfflineSnapshotWithTime(formatted)
+        }
+        return l10n.usageOfflineSnapshotLabel
+    }
+
+    public var hasRawRecordsAcrossAllRanges: Bool {
+        !rawTurns.isEmpty || (overrideSnapshot?.isEmpty == false)
+    }
+
+    /// Resolves the external-proxy network policy for public pricing catalog refreshes.
+    /// Falls back to `.direct` when no valid external proxy is configured or the latest probe failed.
     public func resolvePricingNetworkPolicy() -> PricingNetworkPolicy {
-        guard let proxyHub else {
+        guard let proxyHub, (try? proxyHub.config.validate()) != nil else {
             return .direct
         }
-        switch proxyHub.config.sourceMode {
-        case .managedSingBox:
-            if proxyHub.singBoxStatus.isRunning {
-                return .useProxy(proxyHub.config)
-            }
-            if proxyHub.singBoxProfile.routingMode == .failClosed2081 {
-                return .blockedFailClosed
-            }
+        if case .completed(let report, _) = proxyHub.probeState, !report.isHealthy {
             return .direct
-        case .external:
-            if case .completed(let report, _) = proxyHub.probeState, !report.isHealthy {
-                return .direct
-            }
-            return .useProxy(proxyHub.config)
         }
+        return .useProxy(proxyHub.config)
+    }
+
+    // MARK: - Visibility & Full Disk Access Auto-Recheck Loop
+
+    public func setVisible(_ visible: Bool) {
+        let next: UsageVisibilityState = visible ? .visible : .hidden
+        guard viewVisibilityState != next else { return }
+        viewVisibilityState = next
+        syncPermissionRecheckMonitoring()
+    }
+
+    public func resetTimeRangeFilter() {
+        selectedTimeRange = .all
+    }
+
+    private func syncPermissionRecheckMonitoring() {
+        let shouldMonitor = enableIO
+            && viewVisibilityState == .visible
+            && telemetryMachine.errorKind == .permissionDenied
+
+        if shouldMonitor {
+            guard permissionMonitorState == .inactive else { return }
+            permissionMonitorState = .monitoring
+            startPermissionRecheckLoop()
+        } else {
+            stopPermissionRecheckLoop()
+        }
+    }
+
+    private func startPermissionRecheckLoop() {
+        stopPermissionRecheckLoop()
+        permissionMonitorState = .monitoring
+
+        let activeTask = Self.makeDidBecomeActiveTask { [weak self] in
+            guard let self else { return false }
+            guard self.viewVisibilityState == .visible,
+                  self.telemetryMachine.errorKind == .permissionDenied
+            else {
+                self.stopPermissionRecheckLoop()
+                return false
+            }
+            if !self.telemetryMachine.isScanning {
+                self.requestScan(origin: .automatic)
+            }
+            return true
+        }
+        didBecomeActiveTaskLock.withLock { $0 = activeTask }
+
+        let pollTask = Task { @MainActor [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.viewVisibilityState == .visible,
+                      self.telemetryMachine.errorKind == .permissionDenied
+                else {
+                    self.stopPermissionRecheckLoop()
+                    return
+                }
+                if NSApp?.isActive == true && !self.telemetryMachine.isScanning {
+                    self.requestScan(origin: .automatic)
+                }
+            }
+        }
+        permissionPollTaskLock.withLock { $0 = pollTask }
+    }
+
+    private func stopPermissionRecheckLoop() {
+        permissionMonitorState = .inactive
+        permissionPollTaskLock.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+        didBecomeActiveTaskLock.withLock { task in
+            task?.cancel()
+            task = nil
+        }
+    }
+
+    private nonisolated static func makeDidBecomeActiveTask(
+        onActive: @escaping @MainActor @Sendable () -> Bool
+    ) -> Task<Void, Never> {
+        Task {
+            for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
+                if Task.isCancelled { break }
+                let shouldContinue = await onActive()
+                if !shouldContinue { break }
+            }
+        }
+    }
+
+    private nonisolated static func formatShortClockTime(_ date: Date) -> String {
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        return String(format: "%02d:%02d", locale: posixLocale, hour, minute)
     }
 
     // MARK: - Lifecycle & User Actions
@@ -972,7 +1100,11 @@ public final class UsageViewModel {
     }
 
     private func launchScanTask() {
-        startScanSpinnerDelay()
+        nextScanTaskID &+= 1
+        if nextScanTaskID == 0 {
+            nextScanTaskID = 1
+        }
+        activeScanTaskID = nextScanTaskID
         let referenceDate = effectiveReferenceDate
         scanTask = Task { [weak self] in
             guard let self else { return }
@@ -988,10 +1120,13 @@ public final class UsageViewModel {
     }
 
     private func handleScanSucceeded(_ result: UsageCollectionResult) {
-        stopScanSpinnerDelay()
+        activeScanTaskID = 0
         rawTurns = result.turns
         lastCollectionResult = result
         lastScanErrorMessage = nil
+        if !result.turns.isEmpty {
+            lastValidSnapshotAt = result.collectedAt
+        }
         reaggregateInMemory(now: result.collectedAt)
 
         logApp(
@@ -1000,6 +1135,7 @@ public final class UsageViewModel {
         )
 
         let nextEffect = telemetryMachine.transition(event: .scanSucceeded(isEmpty: rawTurns.isEmpty))
+        syncPermissionRecheckMonitoring()
         if nextEffect == .startScan {
             launchScanTask()
             return
@@ -1013,7 +1149,7 @@ public final class UsageViewModel {
     }
 
     private func handleScanFailed(_ error: any Error) {
-        stopScanSpinnerDelay()
+        activeScanTaskID = 0
         let kind: UsageScanErrorKind = (error as? AntigravityUsageCollectorError)?.scanErrorKind ?? .ioFailure
         lastScanErrorMessage = error.localizedDescription
 
@@ -1021,6 +1157,7 @@ public final class UsageViewModel {
         logApp(.error, "Usage telemetry scan failed (\(kind.rawValue)): \(error.localizedDescription)")
 
         let nextEffect = telemetryMachine.transition(event: .scanFailed(kind: kind))
+        syncPermissionRecheckMonitoring()
         if nextEffect == .startScan {
             launchScanTask()
             return
@@ -1029,7 +1166,6 @@ public final class UsageViewModel {
     }
 
     private func launchPricingRefreshTask(force: Bool) {
-        startPricingSpinnerDelay()
         let policy = resolvePricingNetworkPolicy()
 
         logApp(.debug, "Starting pricing refresh (force=\(force), policy=\(Self.policyDescription(policy)))")
@@ -1049,7 +1185,6 @@ public final class UsageViewModel {
     }
 
     private func handlePricingRefreshSucceeded(_ outcome: PricingRefreshOutcome) {
-        stopPricingSpinnerDelay()
         backoffTask?.cancel()
         backoffTask = nil
         backoffUntil = nil
@@ -1082,7 +1217,6 @@ public final class UsageViewModel {
     }
 
     private func handlePricingRefreshFailed(_ error: any Error) {
-        stopPricingSpinnerDelay()
         let reason: PricingRefreshFailureKind = (error as? PricingRefreshError)?.failureKind ?? .networkError
         lastPricingErrorMessage = error.localizedDescription
 
@@ -1295,60 +1429,6 @@ public final class UsageViewModel {
         let inRate = Self.formatRatePerMillion(above.inputPerMillion)
         let outRate = Self.formatRatePerMillion(above.outputPerMillion)
         return ">\(thresholdLabel): \(inRate) / \(outRate)"
-    }
-
-    private func startScanSpinnerDelay() {
-        scanSpinnerTask?.cancel()
-        scanSpinnerGeneration &+= 1
-        if scanSpinnerGeneration == 0 {
-            scanSpinnerGeneration = 1
-        }
-        let gen = scanSpinnerGeneration
-        scanSpinnerPhase = .waiting(generation: gen)
-        scanSpinnerTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(Self.spinnerDelayMs))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self else { return }
-            if self.telemetryMachine.isScanning && self.scanSpinnerGeneration == gen {
-                self.scanSpinnerPhase = .visible(generation: gen)
-            }
-        }
-    }
-
-    private func stopScanSpinnerDelay() {
-        scanSpinnerTask?.cancel()
-        scanSpinnerTask = nil
-        scanSpinnerPhase = .hidden
-    }
-
-    private func startPricingSpinnerDelay() {
-        pricingSpinnerTask?.cancel()
-        pricingSpinnerGeneration &+= 1
-        if pricingSpinnerGeneration == 0 {
-            pricingSpinnerGeneration = 1
-        }
-        let gen = pricingSpinnerGeneration
-        pricingSpinnerPhase = .waiting(generation: gen)
-        pricingSpinnerTask = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(Self.spinnerDelayMs))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self else { return }
-            if self.pricingMachine.isRefreshing && self.pricingSpinnerGeneration == gen {
-                self.pricingSpinnerPhase = .visible(generation: gen)
-            }
-        }
-    }
-
-    private func stopPricingSpinnerDelay() {
-        pricingSpinnerTask?.cancel()
-        pricingSpinnerTask = nil
-        pricingSpinnerPhase = .hidden
     }
 
     private func clearConfirmationIfShowing(_ kind: UsageConfirmationKind) {

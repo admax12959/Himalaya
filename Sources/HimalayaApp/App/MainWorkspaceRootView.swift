@@ -3,16 +3,59 @@ import HimalayaDesign
 import SwiftUI
 
 /// Narrowly scoped `@Observable` shell navigation state shared between the main window and `Commands`.
-/// Keeping navigation out of `HimalayaDesktopApp.body` avoids Scene-level rebuilds on tab/sidebar switches.
+/// Maintains module visit history (`⌘[` / `⌘]`) and search focus signals (`⌘F`) without causing
+/// Scene-level rebuilds on tab or sidebar transitions.
 @MainActor
 @Observable
 final class WorkspaceNavigationState {
-    var selectedModule: WorkspaceModuleID = .proxy
+    var selectedModule: WorkspaceModuleID = .proxy {
+        didSet {
+            guard selectedModule != oldValue, !isReplayingHistory else { return }
+            backStack.append(oldValue)
+            if backStack.count > Self.maxHistoryDepth {
+                backStack.removeFirst(backStack.count - Self.maxHistoryDepth)
+            }
+            forwardStack.removeAll(keepingCapacity: true)
+        }
+    }
     var sidebarMachine: SidebarMachine = SidebarMachine()
+    private(set) var backStack: [WorkspaceModuleID] = []
+    private(set) var forwardStack: [WorkspaceModuleID] = []
+    private(set) var searchFocusToken: UInt64 = 0
+
+    @ObservationIgnored private var isReplayingHistory = false
+    private static let maxHistoryDepth = 32
+
+    var canGoBack: Bool { !backStack.isEmpty }
+    var canGoForward: Bool { !forwardStack.isEmpty }
+
+    func select(_ module: WorkspaceModuleID) {
+        selectModule(module)
+    }
 
     func selectModule(_ module: WorkspaceModuleID) {
         guard selectedModule != module else { return }
         selectedModule = module
+    }
+
+    func goBack() {
+        guard let previous = backStack.popLast() else { return }
+        isReplayingHistory = true
+        forwardStack.append(selectedModule)
+        selectedModule = previous
+        isReplayingHistory = false
+    }
+
+    func goForward() {
+        guard let next = forwardStack.popLast() else { return }
+        isReplayingHistory = true
+        backStack.append(selectedModule)
+        selectedModule = next
+        isReplayingHistory = false
+    }
+
+    func requestFocusSearch() {
+        searchFocusToken &+= 1
     }
 
     func toggleSidebar() {
@@ -49,6 +92,9 @@ struct MainWorkspaceRootView: View {
             if let proxyBadge = proxyHubViewModel.sidebarBadgeTone {
                 badges[.proxy] = proxyBadge
             }
+            if let agBadge = antigravityViewModel.sidebarBadgeTone {
+                badges[.antigravity] = agBadge
+            }
             if let usageBadge = usageViewModel.sidebarBadgeTone {
                 badges[.usage] = usageBadge
             }
@@ -72,14 +118,19 @@ struct MainWorkspaceRootView: View {
             case .antigravity:
                 AntigravityModuleView(
                     viewModel: antigravityViewModel,
+                    proxyHub: proxyHubViewModel,
                     l10n: l10n
                 ) {
-                    navigationState.selectModule(.logs)
+                    navigationState.select(.proxy)
                 }
             case .usage:
                 UsageModuleView(viewModel: usageViewModel, l10n: l10n)
             case .logs:
-                LogsModuleView(viewModel: logsViewModel, l10n: l10n)
+                LogsModuleView(
+                    viewModel: logsViewModel,
+                    l10n: l10n,
+                    searchFocusToken: navigationState.searchFocusToken
+                )
             case .settings:
                 SettingsModuleView(
                     preferencesController: preferencesController,
@@ -88,17 +139,17 @@ struct MainWorkspaceRootView: View {
                 )
             }
         }
+        .onAppear {
+            HimalayaToastCenter.shared.updateTheme(theme)
+        }
+        .onChange(of: theme) { _, updatedTheme in
+            HimalayaToastCenter.shared.updateTheme(updatedTheme)
+        }
         .onChange(of: navigationState.selectedModule) { _, newModule in
             switch newModule {
-            case .proxy:
-                Task { @MainActor in
-                    await proxyHubViewModel.refreshSingBoxStatus()
-                }
-            case .antigravity:
-                antigravityViewModel.refreshDiskState()
             case .usage:
                 usageViewModel.activateIfNeeded()
-            case .logs, .settings:
+            case .proxy, .antigravity, .logs, .settings:
                 break
             }
         }

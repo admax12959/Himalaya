@@ -15,7 +15,6 @@ public enum SnapshotRenderer {
         public let colorScheme: ColorScheme
         public let module: WorkspaceModuleID
         public let collapsed: Bool
-        public let sourceMode: ProxySourceMode
     }
 
     public static let standardSpecs: [SnapshotSpec] = [
@@ -24,120 +23,84 @@ public enum SnapshotRenderer {
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
             module: .proxy,
-            collapsed: false,
-            sourceMode: .external
+            collapsed: false
         ),
         SnapshotSpec(
             filename: "proxy-external-dark.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .dark,
             module: .proxy,
-            collapsed: false,
-            sourceMode: .external
-        ),
-        SnapshotSpec(
-            filename: "proxy-managed-light.png",
-            size: CGSize(width: 900, height: 640),
-            colorScheme: .light,
-            module: .proxy,
-            collapsed: false,
-            sourceMode: .managedSingBox
-        ),
-        SnapshotSpec(
-            filename: "proxy-managed-dark.png",
-            size: CGSize(width: 900, height: 640),
-            colorScheme: .dark,
-            module: .proxy,
-            collapsed: false,
-            sourceMode: .managedSingBox
+            collapsed: false
         ),
         SnapshotSpec(
             filename: "proxy-external-collapsed-light-640x560.png",
             size: CGSize(width: 640, height: 560),
             colorScheme: .light,
             module: .proxy,
-            collapsed: true,
-            sourceMode: .external
-        ),
-        SnapshotSpec(
-            filename: "proxy-managed-collapsed-dark-640x560.png",
-            size: CGSize(width: 640, height: 560),
-            colorScheme: .dark,
-            module: .proxy,
-            collapsed: true,
-            sourceMode: .managedSingBox
-        ),
-        SnapshotSpec(
-            filename: "proxy-collapsed-light.png",
-            size: CGSize(width: 900, height: 640),
-            colorScheme: .light,
-            module: .proxy,
-            collapsed: true,
-            sourceMode: .managedSingBox
+            collapsed: true
         ),
         SnapshotSpec(
             filename: "proxy-collapsed-dark.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .dark,
             module: .proxy,
-            collapsed: true,
-            sourceMode: .managedSingBox
+            collapsed: true
         ),
         SnapshotSpec(
             filename: "antigravity-light.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
             module: .antigravity,
-            collapsed: false,
-            sourceMode: .managedSingBox
+            collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "antigravity-dark.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .dark,
+            module: .antigravity,
+            collapsed: false
         ),
         SnapshotSpec(
             filename: "antigravity-collapsed-light-640x560.png",
             size: CGSize(width: 640, height: 560),
             colorScheme: .light,
             module: .antigravity,
-            collapsed: true,
-            sourceMode: .managedSingBox
+            collapsed: true
         ),
         SnapshotSpec(
             filename: "usage-light.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
             module: .usage,
-            collapsed: false,
-            sourceMode: .managedSingBox
+            collapsed: false
         ),
         SnapshotSpec(
             filename: "usage-dark.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .dark,
             module: .usage,
-            collapsed: false,
-            sourceMode: .managedSingBox
+            collapsed: false
         ),
         SnapshotSpec(
             filename: "usage-collapsed-light-640x560.png",
             size: CGSize(width: 640, height: 560),
             colorScheme: .light,
             module: .usage,
-            collapsed: true,
-            sourceMode: .managedSingBox
+            collapsed: true
         ),
         SnapshotSpec(
             filename: "logs-light.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
             module: .logs,
-            collapsed: false,
-            sourceMode: .managedSingBox
+            collapsed: false
         ),
         SnapshotSpec(
             filename: "settings-light.png",
             size: CGSize(width: 900, height: 640),
             colorScheme: .light,
             module: .settings,
-            collapsed: false,
-            sourceMode: .managedSingBox
+            collapsed: false
         )
     ]
 
@@ -164,71 +127,15 @@ public enum SnapshotRenderer {
         )
         let prefsCtrl = AppPreferencesController(enableDiskPersistence: false, overridePreferences: prefs)
 
-        let sampleNodes = [
-            SingBoxParsedNode(
-                tag: "Tokyo-AnyTLS-01",
-                protocolType: "anytls",
-                server: "jp1.example.net",
-                serverPort: 443,
-                transport: .tcp,
-                outboundJSON: [:]
-            ),
-            SingBoxParsedNode(
-                tag: "Singapore-VLESS-Reality",
-                protocolType: "vless",
-                server: "sg1.example.net",
-                serverPort: 443,
-                transport: .tcp,
-                outboundJSON: [:]
-            ),
-            SingBoxParsedNode(
-                tag: "US-West-Hy2",
-                protocolType: "hysteria2",
-                server: "us1.example.net",
-                serverPort: 8443,
-                transport: .udp,
-                outboundJSON: [:]
-            )
-        ]
-
         var cfg = ProxyConfig()
-        cfg.sourceMode = spec.sourceMode
+        cfg.preset = .clashVerge
         cfg.portMode = .mixed
-        cfg.probeMode = .auto
-        if spec.sourceMode == .external {
-            cfg.preset = .custom
-            cfg.host = "192.168.31.123"
-            cfg.mixedPort = 7893
-            cfg.socksPort = 7893
-            cfg.httpPort = 7893
-            cfg.httpsPort = 7893
-        } else {
-            cfg.preset = .singBox
-            cfg.host = "127.0.0.1"
-            cfg.mixedPort = 2081
-            cfg.socksPort = 2081
-            cfg.httpPort = 2081
-            cfg.httpsPort = 2081
-        }
-        cfg.selectedSourceAppPath = "/Applications/Antigravity.app"
-
-        let profile = SingBoxProfileConfig(
-            listenPort: 2081,
-            routingMode: .failClosed2081,
-            parsedNodes: sampleNodes,
-            autoStartOnLogin: true
-        )
-
-        let sbStatus = ManagedSingBoxStatus(
-            isInstalled: true,
-            version: .v1_14,
-            isRunning: true,
-            runningPID: 4242,
-            hasValidConfig: true,
-            isLaunchAgentEnabled: true,
-            isManuallyPaused: false,
-            localImportCandidatePath: nil
-        )
+        cfg.host = "127.0.0.1"
+        cfg.mixedPort = 7897
+        cfg.socksPort = 7897
+        cfg.httpPort = 7897
+        cfg.httpsPort = 7897
+        cfg.selectedSourceAppPath = "/tmp/MockAntigravity.app"
 
         let snapshotCheckedAt = Calendar.current.date(
             from: DateComponents(year: 2026, month: 5, day: 1, hour: 14, minute: 20, second: 8)
@@ -246,25 +153,35 @@ public enum SnapshotRenderer {
         let proxyVM = ProxyHubViewModel(
             enableIO: false,
             overrideConfig: cfg,
-            overrideProfile: profile,
-            overrideSingBoxStatus: sbStatus,
-            overrideHealth: health
+            overrideHealth: health,
+            autoStartTasks: false,
+            l10nProvider: { prefsCtrl.l10n }
         )
 
         let mockApps = [
             DiscoveredApp(
                 name: "Antigravity",
-                path: "/Applications/Antigravity.app",
-                bundleIdentifier: "com.google.antigravity",
+                path: "/tmp/MockAntigravity.app",
+                bundleIdentifier: "com.example.mock.antigravity",
                 version: "1.0.0"
             )
         ]
+        let sandboxConflictDetector = OriginalAppConflictDetector(
+            singletonLockURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-snapshot-sandbox/SingletonLock"),
+            runningAppsProvider: { [] },
+            isPIDAlive: { _ in false }
+        )
+        let mockDiagnostics = SnapshotMockDiagnosticsService()
         let agVM = AntigravityViewModel(
             proxyHub: proxyVM,
+            conflictDetector: sandboxConflictDetector,
+            diagnosticsService: mockDiagnostics,
             enableIO: false,
             overrideDiscoveredApps: mockApps,
-            overrideRuntimeExists: true,
-            overrideHomebrewAvailable: true
+            overrideHomebrewAvailable: true,
+            autoStartTasks: false,
+            l10nProvider: { prefsCtrl.l10n }
         )
         let usageSample = UsageAggregateSnapshot.smokeSample
         let usageVM = UsageViewModel(
@@ -281,9 +198,12 @@ public enum SnapshotRenderer {
             overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
         )
         let updateVM = AppUpdateViewModel(
+            proxyHub: proxyVM,
+            preferencesController: prefsCtrl,
             enableIO: false,
-            overrideVersion: "0.6.1",
-            overrideBuild: "61"
+            l10nProvider: { prefsCtrl.l10n },
+            overrideVersion: "2.0.0",
+            overrideBuild: "200"
         )
 
         let l10n = prefsCtrl.l10n
@@ -294,6 +214,9 @@ public enum SnapshotRenderer {
         var moduleBadges: [WorkspaceModuleID: StatusDotTone] = [:]
         if let proxyBadge = proxyVM.sidebarBadgeTone {
             moduleBadges[.proxy] = proxyBadge
+        }
+        if let agBadge = agVM.sidebarBadgeTone {
+            moduleBadges[.antigravity] = agBadge
         }
         if let usageBadge = usageVM.sidebarBadgeTone {
             moduleBadges[.usage] = usageBadge
@@ -314,7 +237,7 @@ public enum SnapshotRenderer {
             case .proxy:
                 ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
             case .antigravity:
-                AntigravityModuleView(viewModel: agVM, l10n: l10n)
+                AntigravityModuleView(viewModel: agVM, proxyHub: proxyVM, l10n: l10n)
             case .usage:
                 UsageModuleView(viewModel: usageVM, l10n: l10n)
             case .logs:
@@ -391,5 +314,63 @@ public enum SnapshotRenderer {
             )
         }
         return pngData
+    }
+}
+
+/// Deterministic zero-network mock diagnostic probe runner for offscreen snapshots.
+/// Strictly emits all 5 `onProbeStarted` + `onProbeCompleted` callbacks in canonical order.
+private struct SnapshotMockDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
+    func runDiagnostics(
+        context: NetworkDiagnosticsContext,
+        onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+        onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+    ) async throws -> NetworkDiagnosticsRunOutput {
+        let rows: [DiagnosticProbeResult] = [
+            DiagnosticProbeResult(
+                probe: .localProxyHandshake,
+                severity: .pass,
+                summary: "SOCKS5 + HTTP · 14 ms",
+                detailLines: ["endpoint=\(context.config.normalizedHost):\(context.config.effectiveSocksPort)"],
+                latencyMs: 14
+            ),
+            DiagnosticProbeResult(
+                probe: .egressGeo,
+                severity: .pass,
+                summary: "US · 118 ms",
+                detailLines: ["country=US"],
+                latencyMs: 118,
+                egressIP: "203.0.113.42",
+                egressCountryCode: "US"
+            ),
+            DiagnosticProbeResult(
+                probe: .upstreamTLS,
+                severity: .pass,
+                summary: "HTTPS 204 · 142 ms",
+                detailLines: ["gstatic=204", "googleapis=tls-ok"],
+                latencyMs: 142
+            ),
+            DiagnosticProbeResult(
+                probe: .dnsAndProtocolPolicy,
+                severity: .pass,
+                summary: "4 / 4",
+                detailLines: ["socks5h=ok", "quic=disabled", "webrtc=disabled", "noProxy=clean"]
+            ),
+            DiagnosticProbeResult(
+                probe: .singleInstance,
+                severity: .pass,
+                summary: "Ready",
+                detailLines: ["conflict=none"]
+            )
+        ]
+        for row in rows {
+            try Task.checkCancellation()
+            await onProbeStarted(row.probe)
+            await onProbeCompleted(row)
+        }
+        return NetworkDiagnosticsRunOutput(
+            rows: rows,
+            endpointSummary: "\(context.config.normalizedHost):\(context.config.effectiveSocksPort)",
+            elapsedMs: 180
+        )
     }
 }

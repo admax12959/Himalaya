@@ -1,6 +1,7 @@
 import AppKit
 import Foundation
 import HimalayaCore
+import HimalayaDesign
 import HimalayaInfra
 import os
 import SwiftUI
@@ -18,22 +19,68 @@ public enum LogEntryCopyFeedback: Equatable, Sendable {
     case copied(UInt64)
 }
 
+/// Explicit two-step in-place clear confirmation FSM (`DESIGN.md` §8.2: 3.0s countdown, zero modal).
+public enum LogsClearMachine: Equatable, Sendable {
+    case idle
+    case confirmingClear(remainingSeconds: Int)
+
+    public var isConfirming: Bool {
+        if case .confirmingClear = self {
+            return true
+        }
+        return false
+    }
+
+    public var remainingSeconds: Int? {
+        if case .confirmingClear(let seconds) = self {
+            return seconds
+        }
+        return nil
+    }
+}
+
+/// Explicit stream auto-follow state machine (paused whenever scroll `origin.y > 2pt`).
+public enum LogStreamFollowState: Equatable, Sendable {
+    case following
+    case paused(pendingNewCount: Int)
+
+    public var isFollowing: Bool {
+        self == .following
+    }
+
+    public var pendingNewCount: Int {
+        if case .paused(let count) = self {
+            return count
+        }
+        return 0
+    }
+}
+
 @MainActor
 @Observable
 public final class LogsViewModel {
     public private(set) var snapshot: AppLogSnapshot
     public private(set) var actionFeedback: LogsActionFeedback = .idle
     public private(set) var entryCopyFeedback: LogEntryCopyFeedback = .idle
+    public private(set) var clearMachine: LogsClearMachine = .idle
+    public private(set) var followState: LogStreamFollowState = .following
     /// Cached filtered entries ordered newest-first (zero allocation during scrolling).
     public private(set) var cachedFilteredEntries: [AppLogEntry] = []
     /// Monotonic revision incremented whenever `cachedFilteredEntries` changes for O(1) table diffing.
     public private(set) var filterRevision: UInt64 = 0
+    /// Monotonic token incremented ONLY when user filter criteria (level/category/search) change,
+    /// commanding the native table view to reset to `y = 0` and resume following.
+    public private(set) var filterResetToken: UInt64 = 0
+    /// Monotonic token incremented when the user clicks the "Back to top" pill.
+    public private(set) var scrollToTopToken: UInt64 = 0
+    /// Lifted selected entry ID preserved across tab switches.
+    public var selectedEntryID: UInt64? = nil
 
     /// Display-side minimum level filter (`nil` displays all captured levels).
     public var filterLevel: AppLogLevel? = nil {
         didSet {
             if oldValue != filterLevel {
-                recomputeFilteredEntries()
+                handleFilterCriteriaChanged()
             }
         }
     }
@@ -41,7 +88,7 @@ public final class LogsViewModel {
     public var selectedCategory: AppLogCategory? = nil {
         didSet {
             if oldValue != selectedCategory {
-                recomputeFilteredEntries()
+                handleFilterCriteriaChanged()
             }
         }
     }
@@ -49,7 +96,7 @@ public final class LogsViewModel {
     public var searchQuery: String = "" {
         didSet {
             if oldValue != searchQuery {
-                recomputeFilteredEntries()
+                handleFilterCriteriaChanged()
             }
         }
     }
@@ -58,12 +105,23 @@ public final class LogsViewModel {
     @ObservationIgnored private let logCenter: AppLogCenter
     @ObservationIgnored private let enableIO: Bool
     @ObservationIgnored private let observerTokenLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
-    @ObservationIgnored private var isVisible: Bool = false
-    @ObservationIgnored private var hasPendingRefresh: Bool = false
+    @ObservationIgnored private var visibilityState: VisibilityState = .hidden
+    @ObservationIgnored private var pendingRefreshState: PendingRefreshState = .none
     @ObservationIgnored private var throttleRefreshTask: Task<Void, Never>?
     @ObservationIgnored private var formattedTimestampCache: [UInt64: String] = [:]
     @ObservationIgnored private var actionFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private var entryCopyFeedbackTask: Task<Void, Never>?
+    @ObservationIgnored private var clearCountdownTask: Task<Void, Never>?
+
+    private enum VisibilityState: Equatable {
+        case hidden
+        case visible
+    }
+
+    private enum PendingRefreshState: Equatable {
+        case none
+        case pending
+    }
 
     public init(
         preferencesController: AppPreferencesController,
@@ -123,7 +181,7 @@ public final class LogsViewModel {
         }
     }
 
-    // MARK: - Ring Buffer Stats & Filtered Stream
+    // MARK: - Ring Buffer Stats & Derived Projections
 
     public var entryCount: Int {
         snapshot.entries.count
@@ -160,19 +218,125 @@ public final class LogsViewModel {
         return nil
     }
 
+    public var selectedEntry: AppLogEntry? {
+        guard let selectedEntryID else { return nil }
+        return cachedFilteredEntries.first(where: { $0.id == selectedEntryID })
+    }
+
+    public var hasActiveFilters: Bool {
+        filterLevel != nil
+            || selectedCategory != nil
+            || !searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    public var isScrollToTopPillVisible: Bool {
+        followState.pendingNewCount > 0
+    }
+
     /// Filtered entries ordered newest-first for live operational debugging (backed by cache).
     public var filteredEntries: [AppLogEntry] {
         cachedFilteredEntries
     }
 
+    // MARK: - Two-Step In-Place Clear Confirmation Machine
+
+    public func handleClearButtonTap(l10n: L10n? = nil) {
+        guard entryCount > 0 else {
+            cancelClearConfirmation()
+            return
+        }
+        switch clearMachine {
+        case .idle:
+            startClearConfirmationCountdown()
+        case .confirmingClear:
+            cancelClearConfirmation()
+            clearLogs(l10n: l10n)
+        }
+    }
+
+    public func cancelClearConfirmation() {
+        clearCountdownTask?.cancel()
+        clearCountdownTask = nil
+        if clearMachine != .idle {
+            clearMachine = .idle
+        }
+    }
+
+    private func startClearConfirmationCountdown() {
+        clearCountdownTask?.cancel()
+        clearMachine = .confirmingClear(remainingSeconds: 3)
+        clearCountdownTask = Task { @MainActor [weak self] in
+            for remaining in [2, 1] {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.clearMachine.isConfirming else { return }
+                self.clearMachine = .confirmingClear(remainingSeconds: remaining)
+            }
+            do {
+                try await Task.sleep(for: .seconds(1))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.clearMachine = .idle
+            self.clearCountdownTask = nil
+        }
+    }
+
+    // MARK: - Follow & Scroll Controls
+
+    public func updateScrollFollow(isAtTop: Bool) {
+        if isAtTop {
+            if followState != .following {
+                followState = .following
+            }
+        } else if followState.isFollowing {
+            followState = .paused(pendingNewCount: 0)
+        }
+    }
+
+    public func recordNewEntriesWhilePaused(_ insertedCount: Int) {
+        guard insertedCount > 0 else { return }
+        switch followState {
+        case .following:
+            followState = .paused(pendingNewCount: insertedCount)
+        case .paused(let existing):
+            followState = .paused(pendingNewCount: existing + insertedCount)
+        }
+    }
+
+    public func requestScrollToTop() {
+        followState = .following
+        scrollToTopToken &+= 1
+    }
+
+    public func resetFilters() {
+        let hadFilters = hasActiveFilters
+        filterLevel = nil
+        selectedCategory = nil
+        searchQuery = ""
+        if !hadFilters {
+            requestScrollToTop()
+        }
+    }
+
+    public func clearSelection() {
+        selectedEntryID = nil
+    }
+
     // MARK: - Actions & Visibility-Gated Throttled Refresh
 
     public func setVisible(_ visible: Bool) {
-        guard isVisible != visible else { return }
-        isVisible = visible
+        let next: VisibilityState = visible ? .visible : .hidden
+        guard visibilityState != next else { return }
+        visibilityState = next
         if visible {
-            if hasPendingRefresh {
-                hasPendingRefresh = false
+            if pendingRefreshState == .pending {
+                pendingRefreshState = .none
                 throttleRefreshTask?.cancel()
                 throttleRefreshTask = nil
                 refreshSnapshot()
@@ -180,6 +344,7 @@ public final class LogsViewModel {
         } else {
             throttleRefreshTask?.cancel()
             throttleRefreshTask = nil
+            cancelClearConfirmation()
         }
     }
 
@@ -201,12 +366,18 @@ public final class LogsViewModel {
         rebuildTimestampCache(for: latest.entries)
         snapshot = latest
         recomputeFilteredEntries()
+        if entryCount == 0 {
+            cancelClearConfirmation()
+        }
     }
 
-    public func clearLogs() {
+    public func clearLogs(l10n: L10n? = nil) {
+        cancelClearConfirmation()
+        selectedEntryID = nil
+        followState = .following
         if enableIO {
             logCenter.clear()
-            hasPendingRefresh = false
+            pendingRefreshState = .none
             refreshSnapshot()
         } else {
             snapshot = AppLogSnapshot(
@@ -222,6 +393,46 @@ public final class LogsViewModel {
             recomputeFilteredEntries()
         }
         flashActionFeedback(.cleared)
+        if enableIO {
+            let text = (l10n ?? preferencesController.l10n).logsClearedToast
+            HimalayaToastCenter.shared.show(text, tone: .info, deduplicationKey: "logs.clear")
+        }
+    }
+
+    /// Appends a deterministic sample log entry in zero-IO mode for `--gui-smoke` scroll-pinning verification.
+    public func appendSampleEntryForSmoke() {
+        let nextID = (snapshot.entries.map(\.id).max() ?? 1000) + 1
+        let nextTimestamp = (snapshot.entries.last?.timestamp ?? Date()).addingTimeInterval(0.35)
+        let entry = AppLogEntry(
+            id: nextID,
+            timestamp: nextTimestamp,
+            level: .info,
+            category: .diagnostics,
+            source: "NetworkDiagnosticsService",
+            message: "Smoke appended live probe event #\(nextID) (socks5=ok, tls=204, latency=14ms)"
+        )
+        var updatedEntries = snapshot.entries
+        updatedEntries.append(entry)
+        if updatedEntries.count > snapshot.capacity {
+            updatedEntries.removeFirst(updatedEntries.count - snapshot.capacity)
+        }
+        formattedTimestampCache[entry.id] = Self.formatTimestamp(entry.timestamp, calendar: Calendar.current)
+        snapshot = AppLogSnapshot(
+            entries: updatedEntries,
+            capacity: snapshot.capacity,
+            totalWritten: snapshot.totalWritten &+ 1,
+            evictedCount: snapshot.evictedCount,
+            minimumLevel: snapshot.minimumLevel,
+            revision: snapshot.revision &+ 1,
+            logFileURL: snapshot.logFileURL
+        )
+        recomputeFilteredEntries()
+    }
+
+    private func handleFilterCriteriaChanged() {
+        followState = .following
+        filterResetToken &+= 1
+        recomputeFilteredEntries()
     }
 
     private func recomputeFilteredEntries() {
@@ -259,6 +470,11 @@ public final class LogsViewModel {
             nextEntries = result
         }
 
+        if let currentSelected = selectedEntryID,
+           !nextEntries.contains(where: { $0.id == currentSelected }) {
+            selectedEntryID = nil
+        }
+
         if Self.areEntryListsEquivalent(cachedFilteredEntries, nextEntries) {
             return
         }
@@ -279,22 +495,56 @@ public final class LogsViewModel {
         return true
     }
 
-    public func copyVisibleLogs() {
+    public func copySelectedOrVisibleLogs(l10n: L10n? = nil) {
+        if let selected = selectedEntry {
+            copySingleEntry(selected, l10n: l10n)
+            flashActionFeedback(.copied)
+            return
+        }
+        copyVisibleLogs(l10n: l10n)
+    }
+
+    public func copyVisibleLogs(l10n: L10n? = nil) {
         let visible = filteredEntries
         guard !visible.isEmpty else { return }
         let plainText = logCenter.exportPlainText(entries: visible)
         if enableIO {
             writeToPasteboard(plainText)
+            let text = (l10n ?? preferencesController.l10n).logsCopiedToast
+            HimalayaToastCenter.shared.show(text, tone: .success, deduplicationKey: "logs.copy")
         }
         flashActionFeedback(.copied)
     }
 
-    public func copySingleEntry(_ entry: AppLogEntry) {
+    public func copySingleEntry(_ entry: AppLogEntry, l10n: L10n? = nil) {
         let plainText = logCenter.exportPlainText(entries: [entry])
         if enableIO {
             writeToPasteboard(plainText)
+            let text = (l10n ?? preferencesController.l10n).logsCopiedToast
+            HimalayaToastCenter.shared.show(text, tone: .success, deduplicationKey: "logs.copy")
         }
         flashEntryCopyFeedback(entry.id)
+    }
+
+    public func exportVisibleLogs() {
+        guard enableIO else { return }
+        let visible = filteredEntries
+        let plainText = logCenter.exportPlainText(entries: visible)
+        let panel = NSSavePanel()
+        panel.nameFieldStringValue = "himalaya-logs.txt"
+        panel.canCreateDirectories = true
+        panel.begin { response in
+            guard response == .OK, let url = panel.url else { return }
+            do {
+                try plainText.write(to: url, atomically: true, encoding: .utf8)
+            } catch {
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "LogsViewModel",
+                    "Failed exporting logs to \(url.path): \(error.localizedDescription)"
+                )
+            }
+        }
     }
 
     public func revealLogFile() {
@@ -327,24 +577,24 @@ public final class LogsViewModel {
 
     private func handleLogCenterDidChange() {
         guard enableIO else { return }
-        guard isVisible else {
-            hasPendingRefresh = true
+        guard visibilityState == .visible else {
+            pendingRefreshState = .pending
             return
         }
-        hasPendingRefresh = true
+        pendingRefreshState = .pending
         guard throttleRefreshTask == nil else { return }
 
         throttleRefreshTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .milliseconds(80))
+                try await Task.sleep(for: .milliseconds(100))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
             self.throttleRefreshTask = nil
-            guard self.isVisible else { return }
-            if self.hasPendingRefresh {
-                self.hasPendingRefresh = false
+            guard self.visibilityState == .visible else { return }
+            if self.pendingRefreshState == .pending {
+                self.pendingRefreshState = .none
                 self.refreshSnapshot()
             }
         }
@@ -388,72 +638,49 @@ public final class LogsViewModel {
         }
     }
 
-    // MARK: - Sample Data for Zero-IO Previews, Snapshots & GUI Smoke
+    // MARK: - Sample Data for Zero-IO Previews, Snapshots & GUI Smoke (45 entries to ensure vertical overflow)
 
     public static func makeSampleSnapshot(
         minimumLevel: AppLogLevel = .info,
         logFileURL: URL = AppSupportPaths().appLogURL,
         evictedCount: UInt64 = 18
     ) -> AppLogSnapshot {
-        let baseDate = Date(timeIntervalSince1970: 1_764_510_120) // Deterministic timestamp for snapshots
-        let entries: [AppLogEntry] = [
-            AppLogEntry(
-                id: 101,
-                timestamp: baseDate.addingTimeInterval(0.112),
-                level: .info,
-                category: .app,
-                source: "HimalayaApp",
-                message: "Application launched (version=1.0, logLevel=Info)"
-            ),
-            AppLogEntry(
-                id: 102,
-                timestamp: baseDate.addingTimeInterval(1.245),
-                level: .debug,
-                category: .singBox,
-                source: "ManagedSingBoxController",
-                message: "Validated sing-box config at 127.0.0.1:2081 (3 parsed nodes, routing=failClosed2081)"
-            ),
-            AppLogEntry(
-                id: 103,
-                timestamp: baseDate.addingTimeInterval(2.408),
-                level: .info,
-                category: .singBox,
-                source: "ProxyHubViewModel",
-                message: "Managed sing-box running on 127.0.0.1:2081 (pid=4242)"
-            ),
-            AppLogEntry(
-                id: 104,
-                timestamp: baseDate.addingTimeInterval(3.619),
-                level: .info,
-                category: .proxy,
-                source: "ProxyHubViewModel",
-                message: "Proxy health probe passed: 127.0.0.1:2081 (latency=14ms, socks5=true, http=true)"
-            ),
-            AppLogEntry(
-                id: 105,
-                timestamp: baseDate.addingTimeInterval(5.034),
-                level: .warning,
-                category: .antigravity,
-                source: "AntigravityViewModel",
-                message: "Original app direct launch intercepted; redirecting to isolated runtime copy"
-            ),
-            AppLogEntry(
-                id: 106,
-                timestamp: baseDate.addingTimeInterval(6.881),
-                level: .info,
-                category: .runtime,
-                source: "AntigravityViewModel",
-                message: "Pre-launch SOCKS5 gate passed; spawned isolated Antigravity.app (blockUDP=true)"
-            ),
-            AppLogEntry(
-                id: 107,
-                timestamp: baseDate.addingTimeInterval(8.190),
-                level: .error,
-                category: .proxy,
-                source: "ProxyHealthProbe",
-                message: "Probe timed out on 127.0.0.1:7897 after 1200ms (SOCKS5 handshake unreachable)"
-            )
+        let baseDate = Date(timeIntervalSince1970: 1_764_510_120)
+        let templates: [(AppLogLevel, AppLogCategory, String, String)] = [
+            (.info, .app, "HimalayaApp", "Application launched (version=2.0, logLevel=Info)"),
+            (.info, .proxy, "ProxyHubViewModel", "Loaded external proxy preset Clash Verge (127.0.0.1:7897, mode=mixed)"),
+            (.info, .proxy, "ProxyHealthProbe", "Proxy health probe passed: 127.0.0.1:7897 (latency=14ms, socks5=true, http=true)"),
+            (.info, .diagnostics, "NetworkDiagnosticsService", "Probe 1/5 localProxyHandshake passed (SOCKS5 + HTTP, 14ms)"),
+            (.info, .diagnostics, "NetworkDiagnosticsService", "Probe 2/5 egressGeo completed (region=US, latency=118ms)"),
+            (.info, .diagnostics, "NetworkDiagnosticsService", "Probe 3/5 upstreamTLS passed (generate_204=204, TLS handshake OK, 142ms)"),
+            (.info, .diagnostics, "NetworkDiagnosticsService", "Probe 4/5 dnsAndProtocolPolicy passed (4/4 checks: socks5h, QUIC off, WebRTC off, NO_PROXY clean)"),
+            (.info, .diagnostics, "NetworkDiagnosticsService", "Probe 5/5 singleInstance passed (no conflicting Antigravity process detected)"),
+            (.info, .antigravity, "AntigravityViewModel", "Pre-launch gate passed (verdict=ready); launching original Antigravity.app directly with Chromium flags"),
+            (.debug, .storage, "AppPreferencesController", "Persisted preferences.json atomically (permissions=0600)"),
+            (.warning, .diagnostics, "NetworkDiagnosticsService", "Egress region hint: verify node availability before session"),
+            (.info, .system, "SystemBridge", "Verified launch-at-login registration state"),
+            (.info, .antigravity, "DirectOriginalEngine", "Prepared zero-modify direct launch plan (4 Chromium flags, 8 POSIX proxy env vars)"),
+            (.warning, .proxy, "ProxyHealthProbe", "Transient latency spike on 127.0.0.1:7897 (latency=224ms)"),
+            (.error, .proxy, "ProxyHealthProbe", "Probe timed out on 127.0.0.1:7897 after 1500ms (SOCKS5 handshake unreachable)")
         ]
+
+        var entries: [AppLogEntry] = []
+        entries.reserveCapacity(45)
+        for index in 0..<45 {
+            let tpl = templates[index % templates.count]
+            let batch = index / templates.count + 1
+            let suffix = batch > 1 ? " [seq #\(index + 1)]" : ""
+            entries.append(
+                AppLogEntry(
+                    id: UInt64(101 + index),
+                    timestamp: baseDate.addingTimeInterval(Double(index) * 1.137),
+                    level: tpl.0,
+                    category: tpl.1,
+                    source: tpl.2,
+                    message: "\(tpl.3)\(suffix)"
+                )
+            )
+        }
 
         let totalWritten = UInt64(entries.count) + evictedCount
         return AppLogSnapshot(

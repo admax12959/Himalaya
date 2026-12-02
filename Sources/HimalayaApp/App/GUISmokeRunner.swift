@@ -8,12 +8,17 @@ import SwiftUI
 /// Real-window macOS GUI + DisplayLink automated smoke engine (`--gui-smoke`).
 ///
 /// Host Safety Red Line (`AGENTS.md` §3):
-/// - Runs strictly with `enableIO: false` and `enableDiskPersistence: false`.
-/// - Never touches `/Applications/Antigravity.app`, LaunchAgents, user proxy services, or disk config.
+/// - Runs strictly with `enableIO: false`, `enableDiskPersistence: false`, sandbox-isolated
+///   `OriginalAppConflictDetector`, and deterministic offline `SmokeMockDiagnosticsService`.
+/// - NEVER touches `/Applications/Antigravity.app`, LaunchAgents, host processes, user proxy services, or disk config.
 ///
-/// Exercises real `NSApplication`, real `.titled` `NSWindow` with `WindowChromeConfigurator` and
-/// system traffic lights, real `NSHostingView` frames driven by `CVDisplayLink`/`CADisplayLink`,
-/// module switching, `SidebarMachine` collapse/expand & resize hysteresis, and traffic-light alignment.
+/// Enforces all shell & v2 runtime geometry gates:
+/// - Persistent `76pt` collapsed icon rail, `1px` opaque divider, `< 0.01pt` icon center stability
+/// - Overlay scrollers & `WindowChromeConfigurator.syncAppearance`
+/// - Gate 1: 5-page header title `abs(minX_i - minX_j) < 0.5pt`
+/// - Gate 2: Antigravity Hero & Diagnostics button `abs(ΔminY) < 0.5pt` at both `640×560` and `900×680`
+/// - Gate 3: Settings update row / version / action `abs(ΔminY) < 0.5pt` & `abs(Δheight) < 0.5pt` across 7 FSM states
+/// - Gate 4: Logs scroll-pinning (`> 2pt`) preserves reading position on new row insertion & shows `~24pt` back-to-top pill
 @MainActor
 enum GUISmokeRunner {
     static func run() -> Never {
@@ -49,27 +54,96 @@ private struct GUISmokeReport: Codable, Sendable {
     let appearanceSyncOK: Bool
     let scrollViewsChecked: Int
     let allOverlayScrollersOK: Bool
+    let headerTitleAlignmentOK: Bool
+    let antigravityZeroDisplacementOK: Bool
+    let settingsUpdateZeroJumpOK: Bool
+    let logsScrollPinningOK: Bool
     let trafficLights: TrafficLightMetrics
     let elapsedMs: Int
     let failures: [String]
+}
+
+/// Deterministic zero-network mock diagnostic runner for `--gui-smoke`.
+/// Strictly emits all 5 `onProbeStarted` and `onProbeCompleted` callbacks in order `0...4`
+/// with a brief delay per probe so `--gui-smoke` can sample geometry during `.running` as well as `.completed`.
+private struct SmokeMockDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
+    let perProbeDelayMs: Int
+
+    init(perProbeDelayMs: Int = 45) {
+        self.perProbeDelayMs = perProbeDelayMs
+    }
+
+    func runDiagnostics(
+        context: NetworkDiagnosticsContext,
+        onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+        onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+    ) async throws -> NetworkDiagnosticsRunOutput {
+        let rows: [DiagnosticProbeResult] = [
+            DiagnosticProbeResult(
+                probe: .localProxyHandshake,
+                severity: .pass,
+                summary: "SOCKS5 + HTTP · 12 ms",
+                detailLines: ["endpoint=\(context.config.normalizedHost):\(context.config.effectiveSocksPort)"],
+                latencyMs: 12
+            ),
+            DiagnosticProbeResult(
+                probe: .egressGeo,
+                severity: .pass,
+                summary: "US · 95 ms",
+                detailLines: ["country=US"],
+                latencyMs: 95,
+                egressIP: "203.0.113.10",
+                egressCountryCode: "US"
+            ),
+            DiagnosticProbeResult(
+                probe: .upstreamTLS,
+                severity: .pass,
+                summary: "HTTPS 204 · 110 ms",
+                detailLines: ["gstatic=204", "googleapis=tls-ok"],
+                latencyMs: 110
+            ),
+            DiagnosticProbeResult(
+                probe: .dnsAndProtocolPolicy,
+                severity: .pass,
+                summary: "4 / 4",
+                detailLines: ["socks5h=ok", "quic=disabled", "webrtc=disabled", "noProxy=clean"]
+            ),
+            DiagnosticProbeResult(
+                probe: .singleInstance,
+                severity: .pass,
+                summary: "Ready",
+                detailLines: ["conflict=none"]
+            )
+        ]
+
+        for row in rows {
+            try Task.checkCancellation()
+            await onProbeStarted(row.probe)
+            if perProbeDelayMs > 0 {
+                try await Task.sleep(for: .milliseconds(perProbeDelayMs))
+            }
+            try Task.checkCancellation()
+            await onProbeCompleted(row)
+        }
+
+        return NetworkDiagnosticsRunOutput(
+            rows: rows,
+            endpointSummary: "\(context.config.normalizedHost):\(context.config.effectiveSocksPort)",
+            elapsedMs: perProbeDelayMs * rows.count
+        )
+    }
 }
 
 @MainActor
 @Observable
 private final class GUISmokeState {
     let preferencesController: AppPreferencesController
-    let managedProxyViewModel: ProxyHubViewModel
-    let externalProxyViewModel: ProxyHubViewModel
+    let proxyHubViewModel: ProxyHubViewModel
     let antigravityViewModel: AntigravityViewModel
     let usageViewModel: UsageViewModel
     let logsViewModel: LogsViewModel
     let appUpdateViewModel: AppUpdateViewModel
     let navigation: WorkspaceNavigationState
-    var useExternalProxy: Bool = false
-
-    var activeProxyViewModel: ProxyHubViewModel {
-        useExternalProxy ? externalProxyViewModel : managedProxyViewModel
-    }
 
     init() {
         let prefs = AppPreferences(
@@ -80,64 +154,23 @@ private final class GUISmokeState {
             menuBarEnabled: false,
             launchAtLogin: false
         )
-        self.preferencesController = AppPreferencesController(
+        let prefsController = AppPreferencesController(
             enableDiskPersistence: false,
             overridePreferences: prefs
         )
+        self.preferencesController = prefsController
 
-        let sampleNodes = [
-            SingBoxParsedNode(
-                tag: "Smoke-AnyTLS-01",
-                protocolType: "anytls",
-                server: "smoke1.example.invalid",
-                serverPort: 443,
-                transport: .tcp,
-                outboundJSON: [:]
-            ),
-            SingBoxParsedNode(
-                tag: "Smoke-VLESS-02",
-                protocolType: "vless",
-                server: "smoke2.example.invalid",
-                serverPort: 443,
-                transport: .tcp,
-                outboundJSON: [:]
-            )
-        ]
-
-        var managedCfg = ProxyConfig()
-        managedCfg.sourceMode = .managedSingBox
-        managedCfg.host = "127.0.0.1"
-        managedCfg.mixedPort = 2081
-        managedCfg.socksPort = 2081
-        managedCfg.httpPort = 2081
-        managedCfg.httpsPort = 2081
-        managedCfg.selectedSourceAppPath = "/tmp/MockAntigravity.app"
-
-        var externalCfg = managedCfg
-        externalCfg.sourceMode = .external
+        var externalCfg = ProxyConfig()
         externalCfg.preset = .clashVerge
+        externalCfg.portMode = .mixed
+        externalCfg.host = "127.0.0.1"
         externalCfg.mixedPort = 7897
         externalCfg.socksPort = 7897
         externalCfg.httpPort = 7897
         externalCfg.httpsPort = 7897
-
-        let profile = SingBoxProfileConfig(
-            listenPort: 2081,
-            routingMode: .failClosed2081,
-            parsedNodes: sampleNodes,
-            autoStartOnLogin: false
-        )
-
-        let sbStatus = ManagedSingBoxStatus(
-            isInstalled: true,
-            version: .v1_14,
-            isRunning: true,
-            runningPID: 99_999,
-            hasValidConfig: true,
-            isLaunchAgentEnabled: false,
-            isManuallyPaused: false,
-            localImportCandidatePath: nil
-        )
+        externalCfg.preLaunchGateEnabled = true
+        externalCfg.blockUDP = true
+        externalCfg.selectedSourceAppPath = "/tmp/MockAntigravity.app"
 
         let health = ProxyHealthReport(
             isHealthy: true,
@@ -147,20 +180,14 @@ private final class GUISmokeState {
             httpsReachable: true
         )
 
-        let managedVM = ProxyHubViewModel(
-            enableIO: false,
-            overrideConfig: managedCfg,
-            overrideProfile: profile,
-            overrideSingBoxStatus: sbStatus,
-            overrideHealth: health
-        )
-        let externalVM = ProxyHubViewModel(
+        let proxyVM = ProxyHubViewModel(
             enableIO: false,
             overrideConfig: externalCfg,
-            overrideProfile: profile,
-            overrideSingBoxStatus: sbStatus,
-            overrideHealth: health
+            overrideHealth: health,
+            autoStartTasks: false,
+            l10nProvider: { prefsController.l10n }
         )
+
         let mockApps = [
             DiscoveredApp(
                 name: "Antigravity",
@@ -170,18 +197,34 @@ private final class GUISmokeState {
             )
         ]
 
-        self.managedProxyViewModel = managedVM
-        self.externalProxyViewModel = externalVM
-        self.antigravityViewModel = AntigravityViewModel(
-            proxyHub: managedVM,
+        // Strictly isolated sandbox conflict detector (NEVER reads host processes or host SingletonLock).
+        let sandboxConflictDetector = OriginalAppConflictDetector(
+            singletonLockURL: FileManager.default.temporaryDirectory
+                .appendingPathComponent("himalaya-gui-smoke-\(UUID().uuidString)/SingletonLock"),
+            runningAppsProvider: { [] },
+            isPIDAlive: { _ in false }
+        )
+        let mockDiagnostics = SmokeMockDiagnosticsService(perProbeDelayMs: 45)
+
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyVM,
+            conflictDetector: sandboxConflictDetector,
+            diagnosticsService: mockDiagnostics,
             enableIO: false,
             overrideDiscoveredApps: mockApps,
-            overrideRuntimeExists: true,
-            overrideHomebrewAvailable: true
+            overrideHomebrewAvailable: true,
+            autoStartTasks: false,
+            l10nProvider: { prefsController.l10n }
         )
+        proxyVM.onConfigChanged = { [weak agVM] in
+            agVM?.handleProxyConfigChanged()
+        }
+
         let usageSample = UsageAggregateSnapshot.smokeSample
+        self.proxyHubViewModel = proxyVM
+        self.antigravityViewModel = agVM
         self.usageViewModel = UsageViewModel(
-            proxyHub: managedVM,
+            proxyHub: proxyVM,
             enableIO: false,
             overrideSnapshot: usageSample,
             overridePricingBaseline: .remoteCached(source: .modelsDev, isStale: false),
@@ -189,14 +232,17 @@ private final class GUISmokeState {
             overrideReferenceDate: usageSample.generatedAt
         )
         self.logsViewModel = LogsViewModel(
-            preferencesController: self.preferencesController,
+            preferencesController: prefsController,
             enableIO: false,
             overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
         )
         self.appUpdateViewModel = AppUpdateViewModel(
+            proxyHub: proxyVM,
+            preferencesController: prefsController,
             enableIO: false,
-            overrideVersion: "0.6.1",
-            overrideBuild: "61"
+            l10nProvider: { prefsController.l10n },
+            overrideVersion: "2.0.0",
+            overrideBuild: "200"
         )
         self.navigation = WorkspaceNavigationState()
     }
@@ -226,15 +272,47 @@ private final class SidebarLayoutRecorder {
     }
 }
 
+@MainActor
+private final class SmokeGeometryRecorder {
+    var pageHeaderTitles: [String: CGRect] = [:]
+    var antigravityHeroButton: CGRect?
+    var antigravityDiagnosticsButton: CGRect?
+    var settingsUpdateRow: CGRect?
+    var settingsUpdateVersion: CGRect?
+    var settingsUpdateAction: CGRect?
+    var logsScrollToTopPill: CGRect?
+
+    func record(_ element: SmokeLayoutElement, frame: CGRect) {
+        guard frame.width > 0, frame.height > 0 else { return }
+        switch element {
+        case .pageHeaderTitle(let key):
+            pageHeaderTitles[key] = frame
+        case .antigravityHeroButton:
+            antigravityHeroButton = frame
+        case .antigravityDiagnosticsButton:
+            antigravityDiagnosticsButton = frame
+        case .settingsUpdateRow:
+            settingsUpdateRow = frame
+        case .settingsUpdateVersion:
+            settingsUpdateVersion = frame
+        case .settingsUpdateAction:
+            settingsUpdateAction = frame
+        case .logsScrollToTopPill:
+            logsScrollToTopPill = frame
+        }
+    }
+}
+
 private struct GUISmokeRootView: View {
     @Bindable var state: GUISmokeState
     @Bindable var navigation: WorkspaceNavigationState
     let layoutProbe: SidebarLayoutProbe
+    let smokeLayoutProbe: SmokeLayoutProbe
     @Environment(\.colorScheme) private var systemScheme
     @State private var isFullScreen = false
 
     var body: some View {
-        let proxyVM = state.activeProxyViewModel
+        let proxyVM = state.proxyHubViewModel
         let l10n = state.preferencesController.l10n
         let effectiveScheme: ColorScheme = switch state.preferencesController.appearance {
         case .system: systemScheme
@@ -246,6 +324,9 @@ private struct GUISmokeRootView: View {
             var badges: [WorkspaceModuleID: StatusDotTone] = [:]
             if let proxyBadge = proxyVM.sidebarBadgeTone {
                 badges[.proxy] = proxyBadge
+            }
+            if let agBadge = state.antigravityViewModel.sidebarBadgeTone {
+                badges[.antigravity] = agBadge
             }
             if let usageBadge = state.usageViewModel.sidebarBadgeTone {
                 badges[.usage] = usageBadge
@@ -268,11 +349,21 @@ private struct GUISmokeRootView: View {
             case .proxy:
                 ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
             case .antigravity:
-                AntigravityModuleView(viewModel: state.antigravityViewModel, l10n: l10n)
+                AntigravityModuleView(
+                    viewModel: state.antigravityViewModel,
+                    proxyHub: proxyVM,
+                    l10n: l10n
+                ) {
+                    navigation.select(.proxy)
+                }
             case .usage:
                 UsageModuleView(viewModel: state.usageViewModel, l10n: l10n)
             case .logs:
-                LogsModuleView(viewModel: state.logsViewModel, l10n: l10n)
+                LogsModuleView(
+                    viewModel: state.logsViewModel,
+                    l10n: l10n,
+                    searchFocusToken: navigation.searchFocusToken
+                )
             case .settings:
                 SettingsModuleView(
                     preferencesController: state.preferencesController,
@@ -291,6 +382,7 @@ private struct GUISmokeRootView: View {
         .preferredColorScheme(state.preferencesController.preferredColorScheme)
         .environment(\.himalayaTheme, theme)
         .environment(\.sidebarLayoutProbe, layoutProbe)
+        .environment(\.smokeLayoutProbe, smokeLayoutProbe)
     }
 }
 
@@ -299,9 +391,11 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
     private let startTime = Date()
     private let state = GUISmokeState()
     private let layoutRecorder = SidebarLayoutRecorder()
+    private let smokeRecorder = SmokeGeometryRecorder()
     private var expandedIconMidXs: [WorkspaceModuleID: CGFloat] = [:]
     private var window: NSWindow?
     private var modulesVisited: [String] = []
+
     private var manualCollapseOK = false
     private var manualExpandOK = false
     private var autoCollapseAt640OK = false
@@ -317,7 +411,24 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
     private var appearanceLightOK = false
     private var appearanceSyncOK = false
     private var appearanceSyncFailures: [String] = []
+
+    // 4 mandatory v2 geometry assertions
+    private var headerTitleMinXsAt900: [String: CGFloat] = [:]
+    private var headerTitleAlignmentOK = true
+    private var headerTitleFailures: [String] = []
+
+    private var antigravityZeroDisplacementOK = true
+    private var antigravityDisplacementFailures: [String] = []
+
+    private var settingsUpdateZeroJumpOK = true
+    private var settingsUpdateJumpFailures: [String] = []
+
+    private var logsScrollPinningOK = true
+    private var logsScrollPinningFailures: [String] = []
+
     private var completed = false
+
+    // MARK: - Appearance Sync Verification
 
     private func verifyDirectSyncAppearance(for win: NSWindow) -> Bool {
         let originalAppearance = win.appearance
@@ -403,6 +514,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         return ok
     }
 
+    // MARK: - Overlay Scroller & Collapsed Icon Rail Audits
+
     private func auditOverlayScrollers(context label: String) {
         guard let rootView = window?.contentView else {
             allOverlayScrollersOK = false
@@ -474,7 +587,6 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         let scaleX = CGFloat(bitmap.pixelsWide) / bounds.width
         let scaleY = CGFloat(bitmap.pixelsHigh) / bounds.height
 
-        // NSBitmapImageRep pixel y=0 is at the top of the image; shellRect y=0 is also top-down.
         let minPX = max(0, Int(floor(shellRect.minX * scaleX)))
         let maxPX = min(bitmap.pixelsWide, Int(ceil(shellRect.maxX * scaleX)))
         let minPY = max(0, Int(floor(shellRect.minY * scaleY)))
@@ -673,10 +785,19 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         return result
     }
 
+    private func findLogsStreamScrollView() -> NSScrollView? {
+        guard let rootView = window?.contentView else { return nil }
+        return collectScrollViews(in: rootView).first {
+            $0.identifier == NSUserInterfaceItemIdentifier("logs.stream.scrollView")
+        }
+    }
+
+    // MARK: - Sequence Execution
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
 
-        let initialRect = NSRect(x: 120, y: 120, width: 900, height: 640)
+        let initialRect = NSRect(x: 120, y: 120, width: 900, height: 680)
         let win = NSWindow(
             contentRect: initialRect,
             styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView],
@@ -687,15 +808,20 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         win.minSize = NSSize(width: 640, height: 560)
         WindowChromeConfigurator.configure(window: win)
 
-        let recorder = self.layoutRecorder
+        let sidebarRec = self.layoutRecorder
         let layoutProbe = SidebarLayoutProbe { element, frame in
-            recorder.record(element, frame: frame)
+            sidebarRec.record(element, frame: frame)
+        }
+        let smokeRec = self.smokeRecorder
+        let smokeProbe = SmokeLayoutProbe { element, frame in
+            smokeRec.record(element, frame: frame)
         }
         let hostingView = NSHostingView(
             rootView: GUISmokeRootView(
                 state: state,
                 navigation: state.navigation,
-                layoutProbe: layoutProbe
+                layoutProbe: layoutProbe,
+                smokeLayoutProbe: smokeProbe
             )
         )
         hostingView.frame = NSRect(origin: .zero, size: initialRect.size)
@@ -705,170 +831,370 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         win.displayIfNeeded()
         self.window = win
-        self.modulesVisited.append("proxy:managed")
+        self.modulesVisited.append("proxy")
 
         // Watchdog guarantees --gui-smoke can never hang indefinitely.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 10.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
             guard let self, !self.completed else { return }
             fputs("{\"guiSmoke\":\"fail\",\"failures\":[\"Timed out waiting for GUI smoke sequence\"]}\n", stderr)
             fflush(stderr)
             exit(1)
         }
 
-        // Step 1: Audit .proxy:managed scrollers, then switch .proxy from managedSingBox -> external
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.22) { [weak self] in
-            guard let self else { return }
-            self.auditOverlayScrollers(context: "proxy:managed")
-            self.state.useExternalProxy = true
-            self.modulesVisited.append("proxy:external")
-            self.window?.displayIfNeeded()
+        Task { @MainActor [weak self] in
+            await self?.runSmokeSequence()
         }
+    }
 
-        // Step 2: Audit .proxy:external scrollers, then switch to .antigravity and open Injection Monitor drawer
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.44) { [weak self] in
-            guard let self else { return }
-            self.auditOverlayScrollers(context: "proxy:external")
-            self.state.navigation.selectModule(.antigravity)
-            let sampleEvent = InjectionTelemetryEvent(
-                id: 1,
-                timestamp: Date(),
-                kind: .tcpProxy,
-                phase: .socks5Handshake,
-                hasFakeIP: true,
-                pid: 4242,
-                latencyMs: 12,
-                fakeIPv4: 0xC612_0001,
-                port: 443,
-                processName: "Antigravity",
-                target: "api.example.invalid"
-            )
-            var sampleStats = InjectionTelemetryStats()
-            sampleStats.totalEvents = 1
-            sampleStats.proxiedCount = 1
-            self.state.antigravityViewModel.injectionMonitor.applySnapshotForTesting(
-                InterposeTelemetrySnapshot(
-                    generation: 1,
-                    receiverState: .listening,
-                    entries: [sampleEvent],
-                    stats: sampleStats
-                )
-            )
-            self.state.antigravityViewModel.injectionMonitor.openDrawer()
-            self.modulesVisited.append("antigravity:drawer")
-            self.window?.displayIfNeeded()
+    private func settle(_ ms: Int = 180) async {
+        window?.contentView?.layoutSubtreeIfNeeded()
+        window?.displayIfNeeded()
+        do {
+            try await Task.sleep(for: .milliseconds(ms))
+        } catch {
+            return
         }
+        window?.contentView?.layoutSubtreeIfNeeded()
+        window?.displayIfNeeded()
+    }
 
-        // Step 3: Audit .antigravity + Injection Monitor drawer scrollers, close drawer, then switch to .usage
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) { [weak self] in
-            guard let self else { return }
-            self.auditOverlayScrollers(context: "antigravity:drawer")
-            self.state.antigravityViewModel.injectionMonitor.closeDrawer()
-            self.state.navigation.selectModule(.usage)
-            self.modulesVisited.append("usage")
-            self.window?.displayIfNeeded()
-        }
+    private func resizeWindow(width: CGFloat, height: CGFloat) {
+        guard let win = window else { return }
+        let cur = win.frame
+        let next = NSRect(x: cur.origin.x, y: cur.maxY - height, width: width, height: height)
+        win.setFrame(next, display: true, animate: false)
+        win.contentView?.layoutSubtreeIfNeeded()
+        win.displayIfNeeded()
+    }
 
-        // Step 4: Audit .usage scrollers, then switch to .logs
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.88) { [weak self] in
-            guard let self else { return }
-            self.auditOverlayScrollers(context: "usage")
-            self.state.navigation.selectModule(.logs)
-            self.modulesVisited.append("logs")
-            self.window?.displayIfNeeded()
-        }
+    private func runSmokeSequence() async {
+        // 1. Visit all 5 modules at 900x680 (expanded sidebar): audit overlay scrollers & record Gate 1 headerTitle minX
+        await settle(220)
+        auditOverlayScrollers(context: "proxy")
+        recordHeaderTitleMinX(for: .proxy)
 
-        // Step 5: Audit .logs scrollers, then switch to .settings
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.10) { [weak self] in
-            guard let self else { return }
-            self.auditOverlayScrollers(context: "logs")
-            self.state.navigation.selectModule(.settings)
-            self.modulesVisited.append("settings")
-            self.window?.displayIfNeeded()
-        }
+        state.navigation.selectModule(.antigravity)
+        modulesVisited.append("antigravity")
+        await settle(220)
+        auditOverlayScrollers(context: "antigravity")
+        recordHeaderTitleMinX(for: .antigravity)
 
-        // Step 6: Audit .settings scrollers, snapshot expanded icon centers, then switch back to .proxy (managed) and trigger manual collapse
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.32) { [weak self] in
-            guard let self else { return }
-            self.auditOverlayScrollers(context: "settings")
-            self.expandedIconMidXs = self.layoutRecorder.navIconFrames.mapValues(\.midX)
-            self.state.useExternalProxy = false
-            self.state.navigation.selectModule(.proxy)
-            self.modulesVisited.append("proxy:managed")
-            self.state.navigation.toggleSidebar()
-            self.manualCollapseOK = self.state.navigation.sidebarMachine.isCollapsed
-            self.window?.displayIfNeeded()
-        }
+        // Gate 2a: Antigravity zero-displacement at 900x680
+        await verifyAntigravityZeroDisplacement(sizeLabel: "900x680")
 
-        // Step 6b: Wait for 220ms collapse animation to settle, then audit persistent collapsed icon rail geometry & accessibility
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.68) { [weak self] in
-            guard let self else { return }
-            self.auditCollapsedIconRail(context: "manual-collapse")
-        }
+        state.navigation.selectModule(.usage)
+        modulesVisited.append("usage")
+        await settle(220)
+        auditOverlayScrollers(context: "usage")
+        recordHeaderTitleMinX(for: .usage)
 
-        // Step 7: Trigger SidebarMachine manual expand
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.78) { [weak self] in
-            guard let self else { return }
-            self.state.navigation.toggleSidebar()
-            self.manualExpandOK = !self.state.navigation.sidebarMachine.isCollapsed
-            self.window?.displayIfNeeded()
-        }
+        state.navigation.selectModule(.logs)
+        modulesVisited.append("logs")
+        await settle(220)
+        auditOverlayScrollers(context: "logs")
+        recordHeaderTitleMinX(for: .logs)
 
-        // Step 8: Real window.setFrame 900x640 -> 640x560 (verifies hysteresis auto-collapse)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.10) { [weak self] in
-            guard let self, let win = self.window else { return }
-            let cur = win.frame
-            let narrow = NSRect(x: cur.origin.x, y: cur.maxY - 560, width: 640, height: 560)
-            win.setFrame(narrow, display: true, animate: false)
-            win.contentView?.layoutSubtreeIfNeeded()
-        }
+        // Gate 4: Logs scroll-pinning (> 2pt) & 24pt scroll-to-top pill
+        await verifyLogsScrollPinning()
 
-        // Step 9: Record 640x560 auto-collapse, audit collapsed icon rail, then resize back to 900x640 (verifies lockout-free auto-expand)
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.48) { [weak self] in
-            guard let self, let win = self.window else { return }
-            self.autoCollapseAt640OK = self.state.navigation.sidebarMachine.isCollapsed
-            self.auditCollapsedIconRail(context: "auto-collapse-640x560")
-            let cur = win.frame
-            let wide = NSRect(x: cur.origin.x, y: cur.maxY - 640, width: 900, height: 640)
-            win.setFrame(wide, display: true, animate: false)
-            win.contentView?.layoutSubtreeIfNeeded()
-        }
+        state.navigation.selectModule(.settings)
+        modulesVisited.append("settings")
+        await settle(220)
+        auditOverlayScrollers(context: "settings")
+        recordHeaderTitleMinX(for: .settings)
 
-        // Step 10: Live SwiftUI + WindowChromeConfigurator appearance transition .dark -> .system -> .light
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.74) { [weak self] in
-            guard let self else { return }
-            self.state.preferencesController.appearance = .dark
-            self.window?.displayIfNeeded()
-        }
+        // Gate 3: Settings update row 7-state zero-jump
+        await verifySettingsUpdateSevenStateZeroJump()
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 2.92) { [weak self] in
-            guard let self, let win = self.window else { return }
-            self.appearanceDarkOK = win.appearance?.name == .darkAqua
-            if !self.appearanceDarkOK {
-                self.appearanceSyncFailures.append(
+        // Finalize Gate 1: Verify all 5 header title minX values align within < 0.5pt
+        verifyFivePageHeaderAlignment()
+
+        // Snapshot expanded icon centers before testing manual collapse/expand
+        expandedIconMidXs = layoutRecorder.navIconFrames.mapValues(\.midX)
+        state.navigation.selectModule(.proxy)
+        modulesVisited.append("proxy")
+        await settle(160)
+
+        // Manual collapse & persistent collapsed icon rail audit
+        state.navigation.toggleSidebar()
+        manualCollapseOK = state.navigation.sidebarMachine.isCollapsed
+        await settle(340)
+        auditCollapsedIconRail(context: "manual-collapse")
+
+        // Manual expand
+        state.navigation.toggleSidebar()
+        manualExpandOK = !state.navigation.sidebarMachine.isCollapsed
+        await settle(300)
+
+        // Resize to 640x560 (verifies hysteresis auto-collapse & collapsed icon rail)
+        resizeWindow(width: 640, height: 560)
+        await settle(340)
+        autoCollapseAt640OK = state.navigation.sidebarMachine.isCollapsed
+        auditCollapsedIconRail(context: "auto-collapse-640x560")
+
+        // Gate 2b: Antigravity zero-displacement at 640x560 narrow window
+        state.navigation.selectModule(.antigravity)
+        modulesVisited.append("antigravity:640x560")
+        await settle(240)
+        await verifyAntigravityZeroDisplacement(sizeLabel: "640x560")
+
+        // Resize back to 900x680 (verifies lockout-free auto-expand)
+        state.navigation.selectModule(.proxy)
+        resizeWindow(width: 900, height: 680)
+        await settle(300)
+
+        // Appearance sync transitions: .dark -> .system -> .light
+        state.preferencesController.appearance = .dark
+        await settle(180)
+        if let win = window {
+            appearanceDarkOK = win.appearance?.name == .darkAqua
+            if !appearanceDarkOK {
+                appearanceSyncFailures.append(
                     "Live .dark transition expected window.appearance?.name == .darkAqua, got \(String(describing: win.appearance?.name))"
                 )
             }
-            self.state.preferencesController.appearance = .system
-            win.displayIfNeeded()
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.10) { [weak self] in
-            guard let self, let win = self.window else { return }
-            self.appearanceSystemOK = win.appearance == nil
-            if !self.appearanceSystemOK {
-                self.appearanceSyncFailures.append(
+        state.preferencesController.appearance = .system
+        await settle(180)
+        if let win = window {
+            appearanceSystemOK = win.appearance == nil
+            if !appearanceSystemOK {
+                appearanceSyncFailures.append(
                     "Live .dark -> .system transition expected window.appearance == nil, got \(String(describing: win.appearance?.name))"
                 )
             }
-            self.state.preferencesController.appearance = .light
-            win.displayIfNeeded()
         }
 
-        // Step 11: Validate .light restoration, traffic lights, scrollers, chrome invariants, emit JSON report, and exit cleanly
-        DispatchQueue.main.asyncAfter(deadline: .now() + 3.28) { [weak self] in
-            self?.finishAndExit()
+        state.preferencesController.appearance = .light
+        await settle(180)
+
+        finishAndExit()
+    }
+
+    // MARK: - 4 Mandatory Runtime Geometry Gates
+
+    private func recordHeaderTitleMinX(for module: WorkspaceModuleID) {
+        let key = module.rawValue
+        if let frame = smokeRecorder.pageHeaderTitles[key] {
+            headerTitleMinXsAt900[key] = frame.minX
+        } else {
+            headerTitleAlignmentOK = false
+            headerTitleFailures.append("Missing page.header.title.\(key) geometry report")
         }
     }
+
+    private func verifyFivePageHeaderAlignment() {
+        let expectedKeys = WorkspaceModuleID.allCases.map(\.rawValue)
+        for key in expectedKeys where headerTitleMinXsAt900[key] == nil {
+            headerTitleAlignmentOK = false
+            headerTitleFailures.append("5-page header alignment missing key '\(key)'")
+        }
+        guard headerTitleMinXsAt900.count == expectedKeys.count else { return }
+
+        let values = headerTitleMinXsAt900.values
+        if let minVal = values.min(), let maxVal = values.max(), (maxVal - minVal) >= 0.5 {
+            headerTitleAlignmentOK = false
+            let summary = headerTitleMinXsAt900
+                .sorted { $0.key < $1.key }
+                .map { "\($0.key)=\(String(format: "%.2f", $0.value))" }
+                .joined(separator: ", ")
+            headerTitleFailures.append(
+                "5-page headerTitle minX drift \(String(format: "%.2f", maxVal - minVal))pt >= 0.5pt (\(summary))"
+            )
+        }
+    }
+
+    private func verifyAntigravityZeroDisplacement(sizeLabel: String) async {
+        guard let baselineHero = smokeRecorder.antigravityHeroButton,
+              let baselineDiag = smokeRecorder.antigravityDiagnosticsButton else {
+            antigravityZeroDisplacementOK = false
+            antigravityDisplacementFailures.append(
+                "[\(sizeLabel)] Missing baseline Antigravity Hero/Diagnostics button frames (hero=\(String(describing: smokeRecorder.antigravityHeroButton)), diag=\(String(describing: smokeRecorder.antigravityDiagnosticsButton)))"
+            )
+            return
+        }
+
+        func assertNoDrift(phase: String) {
+            if let curHero = smokeRecorder.antigravityHeroButton {
+                let delta = abs(curHero.minY - baselineHero.minY)
+                if delta >= 0.5 {
+                    antigravityZeroDisplacementOK = false
+                    antigravityDisplacementFailures.append(
+                        "[\(sizeLabel)][\(phase)] antigravityHeroButton minY drifted \(String(format: "%.2f", delta))pt (baseline=\(baselineHero.minY), current=\(curHero.minY))"
+                    )
+                }
+            } else {
+                antigravityZeroDisplacementOK = false
+                antigravityDisplacementFailures.append("[\(sizeLabel)][\(phase)] antigravityHeroButton frame missing")
+            }
+
+            if let curDiag = smokeRecorder.antigravityDiagnosticsButton {
+                let delta = abs(curDiag.minY - baselineDiag.minY)
+                if delta >= 0.5 {
+                    antigravityZeroDisplacementOK = false
+                    antigravityDisplacementFailures.append(
+                        "[\(sizeLabel)][\(phase)] antigravityDiagnosticsButton minY drifted \(String(format: "%.2f", delta))pt (baseline=\(baselineDiag.minY), current=\(curDiag.minY))"
+                    )
+                }
+            } else {
+                antigravityZeroDisplacementOK = false
+                antigravityDisplacementFailures.append("[\(sizeLabel)][\(phase)] antigravityDiagnosticsButton frame missing")
+            }
+        }
+
+        // Phase A: Manual 5-probe diagnostics run (.running past 150ms reveal gate -> .completed)
+        state.antigravityViewModel.runNetworkDiagnostics()
+        await settle(170)
+        if !state.antigravityViewModel.diagnosticsMachine.isRunning {
+            antigravityZeroDisplacementOK = false
+            antigravityDisplacementFailures.append(
+                "[\(sizeLabel)][diagnostics-running] Expected diagnostics to still be running at 170ms (past 150ms anti-flicker gate)"
+            )
+        }
+        assertNoDrift(phase: "diagnostics-running")
+
+        await settle(200)
+        assertNoDrift(phase: "diagnostics-completed")
+
+        // Phase B: Pre-Launch Gate start -> active (past 150ms reveal gate) -> cancel
+        state.antigravityViewModel.launchAntigravity()
+        await settle(170)
+        assertNoDrift(phase: "gate-running")
+
+        state.antigravityViewModel.cancelLaunch()
+        await settle(160)
+        assertNoDrift(phase: "gate-cancelled")
+    }
+
+    private func verifySettingsUpdateSevenStateZeroJump() async {
+        let sevenStates: [(String, AppUpdateMachine.State)] = [
+            ("idle", .idle(baseline: .none)),
+            ("checking", .checking(origin: .manual, baseline: .none, pendingManualCheck: false)),
+            ("upToDate", .upToDate),
+            ("available", .idle(baseline: .available)),
+            ("downloading", .downloading(origin: .manual, baseline: .available, stage: .downloading)),
+            ("staged", .idle(baseline: .stagedReady)),
+            ("failed", .failed(baseline: .none, reason: .networkError))
+        ]
+
+        state.appUpdateViewModel.overrideStateForSmoke(.idle(baseline: .none))
+        await settle(140)
+
+        guard let baseRow = smokeRecorder.settingsUpdateRow,
+              let baseVersion = smokeRecorder.settingsUpdateVersion,
+              let baseAction = smokeRecorder.settingsUpdateAction else {
+            settingsUpdateZeroJumpOK = false
+            settingsUpdateJumpFailures.append(
+                "Missing baseline Settings update row geometry (row=\(String(describing: smokeRecorder.settingsUpdateRow)), version=\(String(describing: smokeRecorder.settingsUpdateVersion)), action=\(String(describing: smokeRecorder.settingsUpdateAction)))"
+            )
+            return
+        }
+
+        for (label, nextState) in sevenStates {
+            state.appUpdateViewModel.overrideStateForSmoke(nextState)
+            await settle(110)
+
+            guard let curRow = smokeRecorder.settingsUpdateRow,
+                  let curVersion = smokeRecorder.settingsUpdateVersion,
+                  let curAction = smokeRecorder.settingsUpdateAction else {
+                settingsUpdateZeroJumpOK = false
+                settingsUpdateJumpFailures.append("[\(label)] Missing Settings update row geometry")
+                continue
+            }
+
+            let checks: [(String, CGFloat, CGFloat, CGFloat, CGFloat)] = [
+                ("settingsUpdateRow", curRow.minY, baseRow.minY, curRow.height, baseRow.height),
+                ("settingsUpdateVersion", curVersion.minY, baseVersion.minY, curVersion.height, baseVersion.height),
+                ("settingsUpdateAction", curAction.minY, baseAction.minY, curAction.height, baseAction.height)
+            ]
+
+            for (name, curY, baseY, curH, baseH) in checks {
+                let dY = abs(curY - baseY)
+                let dH = abs(curH - baseH)
+                if dY >= 0.5 || dH >= 0.5 {
+                    settingsUpdateZeroJumpOK = false
+                    settingsUpdateJumpFailures.append(
+                        "[\(label)] \(name) jumped (ΔminY=\(String(format: "%.2f", dY))pt, Δheight=\(String(format: "%.2f", dH))pt)"
+                    )
+                }
+            }
+        }
+
+        state.appUpdateViewModel.overrideStateForSmoke(.idle(baseline: .none))
+    }
+
+    private func verifyLogsScrollPinning() async {
+        guard let logScrollView = findLogsStreamScrollView() else {
+            logsScrollPinningOK = false
+            logsScrollPinningFailures.append("Could not locate NSScrollView with identifier 'logs.stream.scrollView'")
+            return
+        }
+
+        let clipView = logScrollView.contentView
+        let docHeight = logScrollView.documentView?.bounds.height ?? 0
+        let clipHeight = clipView.bounds.height
+        let maxScrollY = max(0, docHeight - clipHeight)
+        guard maxScrollY > 10.0 else {
+            logsScrollPinningOK = false
+            logsScrollPinningFailures.append(
+                "Logs sample stream did not overflow vertically (docHeight=\(docHeight), clipHeight=\(clipHeight))"
+            )
+            return
+        }
+
+        let targetScrollY = min(maxScrollY, 120.0)
+        clipView.scroll(to: NSPoint(x: 0, y: targetScrollY))
+        logScrollView.reflectScrolledClipView(clipView)
+        await settle(120)
+
+        let scrolledY = clipView.bounds.origin.y
+        guard scrolledY > 2.0 else {
+            logsScrollPinningOK = false
+            logsScrollPinningFailures.append("Programmatic scroll failed to exceed 2.0pt (origin.y=\(scrolledY))")
+            return
+        }
+
+        guard let tableView = logScrollView.documentView as? NSTableView,
+              tableView.rowHeight > 0 else {
+            logsScrollPinningOK = false
+            logsScrollPinningFailures.append("Logs scrollView documentView is not an NSTableView with positive rowHeight")
+            return
+        }
+        let rowHeight = tableView.rowHeight
+
+        smokeRecorder.logsScrollToTopPill = nil
+        state.logsViewModel.appendSampleEntryForSmoke()
+        await settle(180)
+
+        let docHeightAfterInsert = tableView.bounds.height
+        let maxScrollYAfterInsert = max(0, docHeightAfterInsert - clipView.bounds.height)
+        let expectedY = min(maxScrollYAfterInsert, scrolledY + rowHeight)
+        let afterInsertY = clipView.bounds.origin.y
+        if abs(afterInsertY - expectedY) >= 1.0 {
+            logsScrollPinningOK = false
+            logsScrollPinningFailures.append(
+                "Logs stream origin.y compensation failed on new entry insertion (before=\(String(format: "%.2f", scrolledY)), expected=\(String(format: "%.2f", expectedY)), actual=\(String(format: "%.2f", afterInsertY)), rowHeight=\(String(format: "%.2f", rowHeight)))"
+            )
+        }
+
+        if let pillFrame = smokeRecorder.logsScrollToTopPill {
+            let heightDiff = abs(pillFrame.height - HimalayaControlHeight.badge)
+            if heightDiff > 2.0 {
+                logsScrollPinningOK = false
+                logsScrollPinningFailures.append(
+                    "logsScrollToTopPill height \(pillFrame.height)pt deviated from 24pt badge spec"
+                )
+            }
+        } else {
+            logsScrollPinningOK = false
+            logsScrollPinningFailures.append(
+                "logsScrollToTopPill did not appear after appending entry while scrolled down (origin.y=\(afterInsertY))"
+            )
+        }
+    }
+
+    // MARK: - Final Report & Exit
 
     private func finishAndExit() {
         guard !completed else { return }
@@ -916,7 +1242,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !manualCollapseOK { failures.append("SidebarMachine failed manual collapse") }
         if !manualExpandOK { failures.append("SidebarMachine failed manual expand") }
         if !autoCollapseAt640OK { failures.append("SidebarMachine failed auto-collapse at 640x560") }
-        if !autoExpandAt900OK { failures.append("SidebarMachine failed auto-expand recovery at 900x640") }
+        if !autoExpandAt900OK { failures.append("SidebarMachine failed auto-expand recovery at 900x680") }
         if collapsedIconRailAudits < 2 {
             collapsedIconRailOK = false
             failures.append("Expected >= 2 collapsed icon rail audits (manual + auto 640x560), got \(collapsedIconRailAudits)")
@@ -944,6 +1270,18 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !allOverlayScrollersOK {
             failures.append(contentsOf: scrollerFailures)
         }
+        if !headerTitleAlignmentOK {
+            failures.append(contentsOf: headerTitleFailures)
+        }
+        if !antigravityZeroDisplacementOK {
+            failures.append(contentsOf: antigravityDisplacementFailures)
+        }
+        if !settingsUpdateZeroJumpOK {
+            failures.append(contentsOf: settingsUpdateJumpFailures)
+        }
+        if !logsScrollPinningOK {
+            failures.append(contentsOf: logsScrollPinningFailures)
+        }
         if !(closePresent && miniPresent && zoomPresent) {
             failures.append("One or more native traffic-light buttons missing")
         }
@@ -969,6 +1307,10 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             appearanceSyncOK: appearanceSyncOK,
             scrollViewsChecked: scrollViewsChecked,
             allOverlayScrollersOK: allOverlayScrollersOK,
+            headerTitleAlignmentOK: headerTitleAlignmentOK,
+            antigravityZeroDisplacementOK: antigravityZeroDisplacementOK,
+            settingsUpdateZeroJumpOK: settingsUpdateZeroJumpOK,
+            logsScrollPinningOK: logsScrollPinningOK,
             trafficLights: GUISmokeReport.TrafficLightMetrics(
                 closePresent: closePresent,
                 miniaturizePresent: miniPresent,

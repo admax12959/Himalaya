@@ -2,34 +2,50 @@ import AppKit
 import Foundation
 import HimalayaCore
 import HimalayaDesign
+import QuartzCore
 import SwiftUI
 
 /// Native AppKit `NSScrollView` + `NSTableView` virtualized log stream view.
-/// Maintains a fixed pool of ~15 recycled `LogEntryTableCellView` instances for 120 FPS
-/// scrolling across the full 2,000-entry circular buffer with zero SwiftUI diffing during scroll.
+/// Fixed row height (`52pt`), zero-animation incremental row-0 updates, `2.0pt` auto-follow pin threshold,
+/// zero clipboard mutation on row click, and 100% dynamic `HimalayaTheme`/`HimalayaColor` palette.
 struct LogStreamTableView: NSViewRepresentable {
     let entries: [AppLogEntry]
     let filterRevision: UInt64
-    let isDark: Bool
+    let filterResetToken: UInt64
+    let scrollToTopToken: UInt64
+    let selectedEntryID: UInt64?
+    let theme: HimalayaTheme
+    let isWindowActive: Bool
     let copiedEntryID: UInt64?
     let l10n: L10n
     let formattedTimeFor: @MainActor (AppLogEntry) -> String
+    let onSelectEntry: @MainActor (UInt64?) -> Void
     let onCopyEntry: @MainActor (AppLogEntry) -> Void
+    let onScrollFollowChanged: @MainActor (Bool) -> Void
+    let onNewEntriesWhilePaused: @MainActor (Int) -> Void
 
     func makeCoordinator() -> Coordinator {
         Coordinator(
             entries: entries,
             filterRevision: filterRevision,
-            isDark: isDark,
+            filterResetToken: filterResetToken,
+            scrollToTopToken: scrollToTopToken,
+            selectedEntryID: selectedEntryID,
+            theme: theme,
+            isWindowActive: isWindowActive,
             copiedEntryID: copiedEntryID,
             l10n: l10n,
             formattedTimeFor: formattedTimeFor,
-            onCopyEntry: onCopyEntry
+            onSelectEntry: onSelectEntry,
+            onCopyEntry: onCopyEntry,
+            onScrollFollowChanged: onScrollFollowChanged,
+            onNewEntriesWhilePaused: onNewEntriesWhilePaused
         )
     }
 
     func makeNSView(context: Context) -> LogStreamScrollView {
         let scrollView = LogStreamScrollView(frame: NSRect(x: 0, y: 0, width: 600, height: 320))
+        scrollView.identifier = NSUserInterfaceItemIdentifier("logs.stream.scrollView")
         scrollView.hasVerticalScroller = true
         scrollView.hasHorizontalScroller = false
         scrollView.borderType = .noBorder
@@ -37,7 +53,7 @@ struct LogStreamTableView: NSViewRepresentable {
         scrollView.backgroundColor = .clear
         scrollView.contentView.drawsBackground = false
         scrollView.contentView.postsBoundsChangedNotifications = true
-        scrollView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+        scrollView.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
         HimalayaOverlayScroller.enforce(on: scrollView, hidden: false)
 
         let tableView = LogStreamNSTableView(frame: scrollView.bounds)
@@ -46,9 +62,9 @@ struct LogStreamTableView: NSViewRepresentable {
         tableView.backgroundColor = .clear
         tableView.selectionHighlightStyle = .none
         tableView.intercellSpacing = .zero
-        tableView.usesAutomaticRowHeights = true
+        tableView.usesAutomaticRowHeights = false
         tableView.rowSizeStyle = .custom
-        tableView.rowHeight = 52
+        tableView.rowHeight = LogStreamMetrics.fixedRowHeight
         tableView.columnAutoresizingStyle = .uniformColumnAutoresizingStyle
         tableView.allowsMultipleSelection = false
         tableView.allowsEmptySelection = true
@@ -74,8 +90,14 @@ struct LogStreamTableView: NSViewRepresentable {
         tableView.onCopySelectedRow = { [weak coordinator] in
             coordinator?.copySelectedRow()
         }
+        tableView.onClearSelection = { [weak coordinator] in
+            coordinator?.clearSelectionFromKeyboard()
+        }
         tableView.onHoverRowChanged = { [weak coordinator] oldRow, newRow in
             coordinator?.handleHoverRowChanged(from: oldRow, to: newRow)
+        }
+        tableView.contextMenuProvider = { [weak coordinator] row in
+            coordinator?.makeContextMenu(forRow: row)
         }
 
         scrollView.documentView = tableView
@@ -83,19 +105,26 @@ struct LogStreamTableView: NSViewRepresentable {
 
         tableView.reloadData()
         scrollView.syncColumnWidthIfNeeded()
+        coordinator.syncInitialSelection()
         return scrollView
     }
 
     func updateNSView(_ scrollView: LogStreamScrollView, context: Context) {
-        let coordinator = context.coordinator
-        coordinator.update(
+        context.coordinator.update(
             entries: entries,
             filterRevision: filterRevision,
-            isDark: isDark,
+            filterResetToken: filterResetToken,
+            scrollToTopToken: scrollToTopToken,
+            selectedEntryID: selectedEntryID,
+            theme: theme,
+            isWindowActive: isWindowActive,
             copiedEntryID: copiedEntryID,
             l10n: l10n,
             formattedTimeFor: formattedTimeFor,
+            onSelectEntry: onSelectEntry,
             onCopyEntry: onCopyEntry,
+            onScrollFollowChanged: onScrollFollowChanged,
+            onNewEntriesWhilePaused: onNewEntriesWhilePaused,
             scrollView: scrollView
         )
     }
@@ -107,45 +136,71 @@ struct LogStreamTableView: NSViewRepresentable {
         private var entries: [AppLogEntry]
         private var entryIndexByID: [UInt64: Int]
         private var lastFilterRevision: UInt64
-        private var lastIsDark: Bool
+        private var lastFilterResetToken: UInt64
+        private var lastScrollToTopToken: UInt64
+        private var lastSelectedEntryID: UInt64?
+        private var lastTheme: HimalayaTheme
+        private var lastIsWindowActive: Bool
         private var lastCopiedEntryID: UInt64?
         private var lastLanguage: ResolvedLanguage
         private var l10n: L10n
         private var formattedTimeFor: @MainActor (AppLogEntry) -> String
+        private var onSelectEntry: @MainActor (UInt64?) -> Void
         private var onCopyEntry: @MainActor (AppLogEntry) -> Void
+        private var onScrollFollowChanged: @MainActor (Bool) -> Void
+        private var onNewEntriesWhilePaused: @MainActor (Int) -> Void
 
         private weak var scrollView: LogStreamScrollView?
         private weak var tableView: LogStreamNSTableView?
         private var lastSelectedRow: Int = -1
+        private var lastReportedAtTop: Bool = true
+        private var isSyncingSelectionProgrammatically = false
+        private var isAdjustingScrollProgrammatically = false
         private var isObservingScrollerStyle = false
         private var isObservingBoundsChanges = false
+        private var contextMenuTargetEntryID: UInt64?
 
         private struct IncrementalHeadUpdate {
             let insertedCount: Int
             let removedTailCount: Int
         }
 
-        private static let topPinThreshold: CGFloat = 44.0
+        /// Strict 2.0pt auto-follow anchor threshold (`DESIGN.md` §8.1).
+        private static let topPinThreshold: CGFloat = 2.0
         private static let maxIncrementalInsertDelta: Int = 64
 
         init(
             entries: [AppLogEntry],
             filterRevision: UInt64,
-            isDark: Bool,
+            filterResetToken: UInt64,
+            scrollToTopToken: UInt64,
+            selectedEntryID: UInt64?,
+            theme: HimalayaTheme,
+            isWindowActive: Bool,
             copiedEntryID: UInt64?,
             l10n: L10n,
             formattedTimeFor: @escaping @MainActor (AppLogEntry) -> String,
-            onCopyEntry: @escaping @MainActor (AppLogEntry) -> Void
+            onSelectEntry: @escaping @MainActor (UInt64?) -> Void,
+            onCopyEntry: @escaping @MainActor (AppLogEntry) -> Void,
+            onScrollFollowChanged: @escaping @MainActor (Bool) -> Void,
+            onNewEntriesWhilePaused: @escaping @MainActor (Int) -> Void
         ) {
             self.entries = entries
             self.entryIndexByID = Self.buildIndexMap(for: entries)
             self.lastFilterRevision = filterRevision
-            self.lastIsDark = isDark
+            self.lastFilterResetToken = filterResetToken
+            self.lastScrollToTopToken = scrollToTopToken
+            self.lastSelectedEntryID = selectedEntryID
+            self.lastTheme = theme
+            self.lastIsWindowActive = isWindowActive
             self.lastCopiedEntryID = copiedEntryID
             self.lastLanguage = l10n.lang
             self.l10n = l10n
             self.formattedTimeFor = formattedTimeFor
+            self.onSelectEntry = onSelectEntry
             self.onCopyEntry = onCopyEntry
+            self.onScrollFollowChanged = onScrollFollowChanged
+            self.onNewEntriesWhilePaused = onNewEntriesWhilePaused
             super.init()
         }
 
@@ -162,18 +217,33 @@ struct LogStreamTableView: NSViewRepresentable {
             HimalayaOverlayScroller.enforce(on: scrollView, hidden: false)
         }
 
+        fileprivate func syncInitialSelection() {
+            guard let tableView else { return }
+            applySelectionFromModel(lastSelectedEntryID, on: tableView)
+        }
+
         func update(
             entries: [AppLogEntry],
             filterRevision: UInt64,
-            isDark: Bool,
+            filterResetToken: UInt64,
+            scrollToTopToken: UInt64,
+            selectedEntryID: UInt64?,
+            theme: HimalayaTheme,
+            isWindowActive: Bool,
             copiedEntryID: UInt64?,
             l10n: L10n,
             formattedTimeFor: @escaping @MainActor (AppLogEntry) -> String,
+            onSelectEntry: @escaping @MainActor (UInt64?) -> Void,
             onCopyEntry: @escaping @MainActor (AppLogEntry) -> Void,
+            onScrollFollowChanged: @escaping @MainActor (Bool) -> Void,
+            onNewEntriesWhilePaused: @escaping @MainActor (Int) -> Void,
             scrollView: LogStreamScrollView
         ) {
             self.formattedTimeFor = formattedTimeFor
+            self.onSelectEntry = onSelectEntry
             self.onCopyEntry = onCopyEntry
+            self.onScrollFollowChanged = onScrollFollowChanged
+            self.onNewEntriesWhilePaused = onNewEntriesWhilePaused
             self.l10n = l10n
 
             HimalayaOverlayScroller.enforce(on: scrollView, hidden: false)
@@ -181,119 +251,125 @@ struct LogStreamTableView: NSViewRepresentable {
             guard let tableView else { return }
 
             let dataChanged = lastFilterRevision != filterRevision || self.entries.count != entries.count
-            let themeChanged = lastIsDark != isDark
+            let filterResetRequested = lastFilterResetToken != filterResetToken
+            let scrollToTopRequested = lastScrollToTopToken != scrollToTopToken
+            let themeChanged = lastTheme != theme
+            let activeStateChanged = lastIsWindowActive != isWindowActive
             let languageChanged = lastLanguage != l10n.lang
 
+            lastFilterResetToken = filterResetToken
+            lastScrollToTopToken = scrollToTopToken
+
             if themeChanged {
-                scrollView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+                scrollView.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
             }
 
-            if dataChanged && !themeChanged && !languageChanged,
+            if dataChanged && !filterResetRequested && !themeChanged && !languageChanged,
                let incremental = Self.detectIncrementalHeadUpdate(oldEntries: self.entries, newEntries: entries) {
+                self.lastIsWindowActive = isWindowActive
                 applyIncrementalHeadUpdate(
                     incremental,
                     newEntries: entries,
                     filterRevision: filterRevision,
+                    selectedEntryID: selectedEntryID,
                     copiedEntryID: copiedEntryID,
                     scrollView: scrollView,
                     tableView: tableView
                 )
+                if scrollToTopRequested {
+                    scrollToTopAndResumeFollow(scrollView: scrollView)
+                }
                 return
             }
 
             if dataChanged || themeChanged || languageChanged {
-                let previouslySelectedID: UInt64?
-                let currentSelectedRow = tableView.selectedRow
-                if currentSelectedRow >= 0, currentSelectedRow < self.entries.count {
-                    previouslySelectedID = self.entries[currentSelectedRow].id
-                } else {
-                    previouslySelectedID = nil
-                }
-
                 self.entries = entries
                 if dataChanged {
                     self.entryIndexByID = Self.buildIndexMap(for: entries)
                 }
                 self.lastFilterRevision = filterRevision
-                self.lastIsDark = isDark
+                self.lastTheme = theme
+                self.lastIsWindowActive = isWindowActive
                 self.lastLanguage = l10n.lang
                 self.lastCopiedEntryID = copiedEntryID
+                self.lastSelectedEntryID = selectedEntryID
 
-                scrollView.cancelPendingHeightSync()
                 tableView.resetHoveredRow()
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
                 tableView.reloadData()
+                CATransaction.commit()
 
-                if let previouslySelectedID, let preservedRow = entryIndexByID[previouslySelectedID] {
-                    tableView.selectRowIndexes(IndexSet(integer: preservedRow), byExtendingSelection: false)
-                    lastSelectedRow = preservedRow
-                } else {
-                    tableView.deselectAll(nil)
-                    lastSelectedRow = -1
+                applySelectionFromModel(selectedEntryID, on: tableView)
+
+                if filterResetRequested || scrollToTopRequested {
+                    scrollToTopAndResumeFollow(scrollView: scrollView)
                 }
                 tableView.refreshHoverForCurrentMouseLocation()
                 return
+            }
+
+            if activeStateChanged {
+                self.lastIsWindowActive = isWindowActive
+                refreshVisibleInteractiveStates(tableView: tableView)
+            }
+
+            if lastSelectedEntryID != selectedEntryID {
+                lastSelectedEntryID = selectedEntryID
+                applySelectionFromModel(selectedEntryID, on: tableView)
             }
 
             if lastCopiedEntryID != copiedEntryID {
                 let previousCopiedID = lastCopiedEntryID
                 lastCopiedEntryID = copiedEntryID
 
-                var affectedRows = IndexSet()
                 if let previousCopiedID, let oldRow = entryIndexByID[previousCopiedID] {
-                    affectedRows.insert(oldRow)
+                    refreshVisualState(forRow: oldRow)
                 }
                 if let copiedEntryID, let newRow = entryIndexByID[copiedEntryID] {
-                    affectedRows.insert(newRow)
-                }
-
-                if !affectedRows.isEmpty {
-                    tableView.reloadData(forRowIndexes: affectedRows, columnIndexes: IndexSet(integer: 0))
+                    refreshVisualState(forRow: newRow)
                 }
             }
+
+            if filterResetRequested || scrollToTopRequested {
+                scrollToTopAndResumeFollow(scrollView: scrollView)
+            }
+        }
+
+        private func scrollToTopAndResumeFollow(scrollView: LogStreamScrollView) {
+            let clipView = scrollView.contentView
+            isAdjustingScrollProgrammatically = true
+            clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: 0))
+            scrollView.reflectScrolledClipView(clipView)
+            isAdjustingScrollProgrammatically = false
+            lastReportedAtTop = true
+            onScrollFollowChanged(true)
         }
 
         private func applyIncrementalHeadUpdate(
             _ incremental: IncrementalHeadUpdate,
             newEntries: [AppLogEntry],
             filterRevision: UInt64,
+            selectedEntryID: UInt64?,
             copiedEntryID: UInt64?,
             scrollView: LogStreamScrollView,
             tableView: LogStreamNSTableView
         ) {
             let oldCount = self.entries.count
             let oldCopiedID = self.lastCopiedEntryID
-            let previouslySelectedID: UInt64?
-            let currentSelectedRow = tableView.selectedRow
-            if currentSelectedRow >= 0, currentSelectedRow < oldCount {
-                previouslySelectedID = self.entries[currentSelectedRow].id
-            } else {
-                previouslySelectedID = nil
-            }
-
             let clipView = scrollView.contentView
             let currentScrollY = clipView.bounds.origin.y
             let isPinnedToTop = currentScrollY <= Self.topPinThreshold
-            let overlapCount = oldCount - incremental.removedTailCount
-
-            var validAnchor: (row: Int, offset: CGFloat)?
-            if !isPinnedToTop {
-                var anchorRow = tableView.row(at: NSPoint(x: 0, y: currentScrollY))
-                if anchorRow < 0 {
-                    let visible = tableView.rows(in: tableView.visibleRect)
-                    if visible.location != NSNotFound, visible.length > 0 {
-                        anchorRow = visible.location
-                    }
-                }
-                if anchorRow >= 0, anchorRow < overlapCount {
-                    validAnchor = (anchorRow, currentScrollY - tableView.rect(ofRow: anchorRow).minY)
-                }
-            }
 
             self.entries = newEntries
             self.entryIndexByID = Self.buildIndexMap(for: newEntries)
             self.lastFilterRevision = filterRevision
             self.lastCopiedEntryID = copiedEntryID
+            self.lastSelectedEntryID = selectedEntryID
 
+            isAdjustingScrollProgrammatically = true
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             NSAnimationContext.beginGrouping()
             NSAnimationContext.current.duration = 0
             tableView.beginUpdates()
@@ -310,6 +386,7 @@ struct LogStreamTableView: NSViewRepresentable {
             )
             tableView.endUpdates()
             NSAnimationContext.endGrouping()
+            CATransaction.commit()
 
             // Former row 0 is now at row `insertedCount` and requires its top separator hairline.
             if let shiftedTopCell = tableView.view(
@@ -325,32 +402,23 @@ struct LogStreamTableView: NSViewRepresentable {
                     clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: 0))
                     scrollView.reflectScrolledClipView(clipView)
                 }
-            } else if let validAnchor {
-                let shiftedAnchorRow = validAnchor.row + incremental.insertedCount
-                let targetY = max(0, tableView.rect(ofRow: shiftedAnchorRow).minY + validAnchor.offset)
-                clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
-                scrollView.reflectScrolledClipView(clipView)
-            } else {
-                var insertedHeight: CGFloat = 0
-                for row in 0..<incremental.insertedCount {
-                    insertedHeight += tableView.rect(ofRow: row).height
+                isAdjustingScrollProgrammatically = false
+                if !lastReportedAtTop {
+                    lastReportedAtTop = true
+                    onScrollFollowChanged(true)
                 }
-                let targetY = max(0, currentScrollY + insertedHeight)
+            } else {
+                let insertedHeight = CGFloat(incremental.insertedCount) * tableView.rowHeight
+                let maxScrollY = max(0, tableView.bounds.height - clipView.bounds.height)
+                let targetY = min(maxScrollY, max(currentScrollY, currentScrollY + insertedHeight))
                 clipView.scroll(to: NSPoint(x: clipView.bounds.origin.x, y: targetY))
                 scrollView.reflectScrolledClipView(clipView)
+                isAdjustingScrollProgrammatically = false
+                lastReportedAtTop = false
+                onNewEntriesWhilePaused(incremental.insertedCount)
             }
 
-            if let previouslySelectedID, let preservedRow = entryIndexByID[previouslySelectedID] {
-                if tableView.selectedRow != preservedRow {
-                    tableView.selectRowIndexes(IndexSet(integer: preservedRow), byExtendingSelection: false)
-                }
-                lastSelectedRow = preservedRow
-            } else {
-                if tableView.selectedRow != -1 {
-                    tableView.deselectAll(nil)
-                }
-                lastSelectedRow = -1
-            }
+            applySelectionFromModel(selectedEntryID, on: tableView)
 
             if oldCopiedID != copiedEntryID {
                 if let oldCopiedID, let oldRow = entryIndexByID[oldCopiedID] {
@@ -362,6 +430,29 @@ struct LogStreamTableView: NSViewRepresentable {
             }
 
             tableView.refreshHoverForCurrentMouseLocation()
+        }
+
+        private func applySelectionFromModel(_ entryID: UInt64?, on tableView: LogStreamNSTableView) {
+            isSyncingSelectionProgrammatically = true
+            defer { isSyncingSelectionProgrammatically = false }
+
+            let oldRow = lastSelectedRow
+            if let entryID, let targetRow = entryIndexByID[entryID] {
+                if tableView.selectedRow != targetRow {
+                    tableView.selectRowIndexes(IndexSet(integer: targetRow), byExtendingSelection: false)
+                }
+                lastSelectedRow = targetRow
+            } else {
+                if tableView.selectedRow != -1 {
+                    tableView.deselectAll(nil)
+                }
+                lastSelectedRow = -1
+            }
+
+            if oldRow != lastSelectedRow {
+                refreshVisualState(forRow: oldRow)
+                refreshVisualState(forRow: lastSelectedRow)
+            }
         }
 
         private static func detectIncrementalHeadUpdate(
@@ -387,13 +478,7 @@ struct LogStreamTableView: NSViewRepresentable {
                 return nil
             }
 
-            let prefixCheckCount = min(3, overlapCount)
-            for i in 0..<prefixCheckCount {
-                guard newEntries[delta + i].id == oldEntries[i].id else {
-                    return nil
-                }
-            }
-            for i in prefixCheckCount..<overlapCount {
+            for i in 0..<overlapCount {
                 guard newEntries[delta + i].id == oldEntries[i].id else {
                     return nil
                 }
@@ -412,6 +497,10 @@ struct LogStreamTableView: NSViewRepresentable {
         }
 
         // MARK: - NSTableViewDelegate
+
+        func tableView(_ tableView: NSTableView, heightOfRow row: Int) -> CGFloat {
+            LogStreamMetrics.fixedRowHeight
+        }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
             guard row >= 0, row < entries.count else { return nil }
@@ -435,11 +524,14 @@ struct LogStreamTableView: NSViewRepresentable {
                 categoryLabel: l10n.logCategoryName(entry.category),
                 copyTooltip: l10n.logsCopyEntry,
                 showTopDivider: row > 0,
-                isDark: lastIsDark,
+                theme: lastTheme,
+                isWindowActive: lastIsWindowActive,
                 isCopied: isCopied,
                 isHovered: isHovered,
                 isSelected: isSelected
-            )
+            ) { [weak self] entryID in
+                self?.copyEntryByID(entryID)
+            }
             return cell
         }
 
@@ -453,9 +545,16 @@ struct LogStreamTableView: NSViewRepresentable {
                 refreshVisualState(forRow: oldRow)
                 refreshVisualState(forRow: newRow)
             }
+
+            guard !isSyncingSelectionProgrammatically else { return }
+            let nextID: UInt64? = (newRow >= 0 && newRow < entries.count) ? entries[newRow].id : nil
+            if lastSelectedEntryID != nextID {
+                lastSelectedEntryID = nextID
+                onSelectEntry(nextID)
+            }
         }
 
-        // MARK: - Interactions
+        // MARK: - Interactions (Zero Clipboard Overwrite on Row Click)
 
         @objc
         func handleRowClick(_ sender: Any?) {
@@ -465,10 +564,23 @@ struct LogStreamTableView: NSViewRepresentable {
 
             if tableView.selectedRow != clickedRow {
                 tableView.selectRowIndexes(IndexSet(integer: clickedRow), byExtendingSelection: false)
+            } else {
+                let entryID = entries[clickedRow].id
+                if lastSelectedEntryID != entryID {
+                    lastSelectedEntryID = entryID
+                    onSelectEntry(entryID)
+                }
             }
-            let entry = entries[clickedRow]
-            HimalayaHaptics.tap()
-            onCopyEntry(entry)
+        }
+
+        func clearSelectionFromKeyboard() {
+            guard let tableView, tableView.selectedRow >= 0 else { return }
+            tableView.deselectAll(nil)
+            lastSelectedRow = -1
+            if lastSelectedEntryID != nil {
+                lastSelectedEntryID = nil
+                onSelectEntry(nil)
+            }
         }
 
         func copySelectedRow() {
@@ -481,12 +593,48 @@ struct LogStreamTableView: NSViewRepresentable {
             onCopyEntry(entry)
         }
 
+        private func copyEntryByID(_ entryID: UInt64) {
+            guard let row = entryIndexByID[entryID], row < entries.count else { return }
+            let entry = entries[row]
+            HimalayaHaptics.tap()
+            onCopyEntry(entry)
+        }
+
+        func makeContextMenu(forRow row: Int) -> NSMenu? {
+            guard row >= 0, row < entries.count else { return nil }
+            contextMenuTargetEntryID = entries[row].id
+            let menu = NSMenu()
+            let copyItem = NSMenuItem(
+                title: l10n.logsCopyEntry,
+                action: #selector(handleContextMenuCopy(_:)),
+                keyEquivalent: ""
+            )
+            copyItem.target = self
+            menu.addItem(copyItem)
+            return menu
+        }
+
+        @objc
+        private func handleContextMenuCopy(_ sender: Any?) {
+            guard let targetID = contextMenuTargetEntryID else { return }
+            copyEntryByID(targetID)
+        }
+
         func handleHoverRowChanged(from oldRow: Int, to newRow: Int) {
             refreshVisualState(forRow: oldRow)
             refreshVisualState(forRow: newRow)
         }
 
         // MARK: - Private Helpers
+
+        private func refreshVisibleInteractiveStates(tableView: LogStreamNSTableView) {
+            let visible = tableView.rows(in: tableView.visibleRect)
+            guard visible.location != NSNotFound, visible.length > 0 else { return }
+            let upper = min(entries.count, visible.location + visible.length)
+            for row in visible.location..<upper {
+                refreshVisualState(forRow: row)
+            }
+        }
 
         private func refreshVisualState(forRow row: Int) {
             guard let tableView,
@@ -497,7 +645,8 @@ struct LogStreamTableView: NSViewRepresentable {
             }
             let entry = entries[row]
             cell.applyInteractiveState(
-                isDark: lastIsDark,
+                theme: lastTheme,
+                isWindowActive: lastIsWindowActive,
                 isCopied: lastCopiedEntryID == entry.id,
                 isHovered: tableView.hoveredRow == row,
                 isSelected: tableView.selectedRow == row
@@ -530,14 +679,24 @@ struct LogStreamTableView: NSViewRepresentable {
         private nonisolated func handleContentBoundsDidChange(_ notification: Notification) {
             if Thread.isMainThread {
                 MainActor.assumeIsolated {
-                    tableView?.refreshHoverForCurrentMouseLocation()
+                    self.processContentBoundsChange()
                 }
             } else {
                 DispatchQueue.main.async { [weak self] in
                     MainActor.assumeIsolated {
-                        self?.tableView?.refreshHoverForCurrentMouseLocation()
+                        self?.processContentBoundsChange()
                     }
                 }
+            }
+        }
+
+        private func processContentBoundsChange() {
+            tableView?.refreshHoverForCurrentMouseLocation()
+            guard !isAdjustingScrollProgrammatically, let scrollView else { return }
+            let isAtTop = scrollView.contentView.bounds.origin.y <= Self.topPinThreshold
+            if isAtTop != lastReportedAtTop {
+                lastReportedAtTop = isAtTop
+                onScrollFollowChanged(isAtTop)
             }
         }
 
@@ -573,18 +732,12 @@ struct LogStreamTableView: NSViewRepresentable {
 
 // MARK: - AppKit Scroll & Table Subclasses
 
+private enum LogStreamMetrics {
+    static let fixedRowHeight: CGFloat = 52
+}
+
 @MainActor
 final class LogStreamScrollView: NSScrollView {
-    private var lastLaidOutWidth: CGFloat = 0
-    private var pendingFullHeightSync: DispatchWorkItem?
-
-    override func viewWillMove(toWindow newWindow: NSWindow?) {
-        if newWindow == nil {
-            cancelPendingHeightSync()
-        }
-        super.viewWillMove(toWindow: newWindow)
-    }
-
     override func viewDidMoveToWindow() {
         super.viewDidMoveToWindow()
         HimalayaOverlayScroller.enforce(on: self, hidden: false)
@@ -594,11 +747,6 @@ final class LogStreamScrollView: NSScrollView {
         super.layout()
         HimalayaOverlayScroller.enforce(on: self, hidden: false)
         syncColumnWidthIfNeeded()
-    }
-
-    func cancelPendingHeightSync() {
-        pendingFullHeightSync?.cancel()
-        pendingFullHeightSync = nil
     }
 
     func syncColumnWidthIfNeeded() {
@@ -615,82 +763,15 @@ final class LogStreamScrollView: NSScrollView {
             tableFrame.size.width = targetWidth
             tableView.frame = tableFrame
         }
-
-        if abs(lastLaidOutWidth - targetWidth) > 0.5 {
-            lastLaidOutWidth = targetWidth
-            let rowCount = tableView.numberOfRows
-            guard rowCount > 0 else {
-                cancelPendingHeightSync()
-                return
-            }
-
-            let visibleRange = Self.clampedRange(tableView.rows(in: tableView.visibleRect), maxCount: rowCount)
-            if visibleRange.length > 0 {
-                let visibleIndexes = IndexSet(
-                    integersIn: visibleRange.location..<(visibleRange.location + visibleRange.length)
-                )
-                NSAnimationContext.beginGrouping()
-                NSAnimationContext.current.duration = 0
-                tableView.noteHeightOfRows(withIndexesChanged: visibleIndexes)
-                NSAnimationContext.endGrouping()
-            }
-
-            cancelPendingHeightSync()
-            if visibleRange.length < rowCount {
-                let scheduledWidth = targetWidth
-                let alreadyNotedRange = visibleRange
-                let workItem = DispatchWorkItem { [weak self] in
-                    MainActor.assumeIsolated {
-                        self?.reconcileRemainingRowHeights(
-                            expectedWidth: scheduledWidth,
-                            alreadyNotedRange: alreadyNotedRange
-                        )
-                    }
-                }
-                pendingFullHeightSync = workItem
-                DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(80), execute: workItem)
-            }
-        }
-    }
-
-    private func reconcileRemainingRowHeights(expectedWidth: CGFloat, alreadyNotedRange: NSRange) {
-        pendingFullHeightSync = nil
-        guard abs(lastLaidOutWidth - expectedWidth) <= 0.5,
-              let tableView = documentView as? NSTableView else {
-            return
-        }
-        let rowCount = tableView.numberOfRows
-        guard rowCount > 0 else { return }
-
-        var remaining = IndexSet(integersIn: 0..<rowCount)
-        let clampedNoted = Self.clampedRange(alreadyNotedRange, maxCount: rowCount)
-        if clampedNoted.length > 0 {
-            remaining.remove(
-                integersIn: clampedNoted.location..<(clampedNoted.location + clampedNoted.length)
-            )
-        }
-        guard !remaining.isEmpty else { return }
-
-        NSAnimationContext.beginGrouping()
-        NSAnimationContext.current.duration = 0
-        tableView.noteHeightOfRows(withIndexesChanged: remaining)
-        NSAnimationContext.endGrouping()
-    }
-
-    private static func clampedRange(_ range: NSRange, maxCount: Int) -> NSRange {
-        guard maxCount > 0, range.location != NSNotFound, range.length > 0 else {
-            return NSRange(location: 0, length: 0)
-        }
-        let start = max(0, min(range.location, maxCount))
-        let end = max(start, min(range.location + range.length, maxCount))
-        return NSRange(location: start, length: end - start)
     }
 }
 
 @MainActor
 private final class LogStreamNSTableView: NSTableView {
     var onCopySelectedRow: (@MainActor () -> Void)?
+    var onClearSelection: (@MainActor () -> Void)?
     var onHoverRowChanged: (@MainActor (Int, Int) -> Void)?
+    var contextMenuProvider: (@MainActor (Int) -> NSMenu?)?
     private(set) var hoveredRow: Int = -1
     private var hoverTrackingArea: NSTrackingArea?
 
@@ -749,6 +830,13 @@ private final class LogStreamNSTableView: NSTableView {
         updateHoveredRow(to: -1)
     }
 
+    override func menu(for event: NSEvent) -> NSMenu? {
+        let point = convert(event.locationInWindow, from: nil)
+        let row = row(at: point)
+        guard row >= 0, row < numberOfRows else { return nil }
+        return contextMenuProvider?(row)
+    }
+
     @objc
     func copy(_ sender: Any?) {
         onCopySelectedRow?()
@@ -776,16 +864,24 @@ private final class LogStreamNSTableView: NSTableView {
     }
 
     override func keyDown(with event: NSEvent) {
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent() else {
+            super.keyDown(with: event)
+            return
+        }
         let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
         if flags == .command, event.charactersIgnoringModifiers?.lowercased() == "c" {
             onCopySelectedRow?()
+            return
+        }
+        if event.keyCode == 53, selectedRow >= 0 { // Esc collapses selection / detail bar
+            onClearSelection?()
             return
         }
         super.keyDown(with: event)
     }
 }
 
-// MARK: - Recycled Native Table Cell View (~15 Pooled Instances)
+// MARK: - Recycled Native Table Cell View (Explicit Copy Button, Zero Clipboard Write on Row Click)
 
 @MainActor
 private final class LogEntryTableCellView: NSTableCellView {
@@ -797,8 +893,11 @@ private final class LogEntryTableCellView: NSTableCellView {
     private let categoryLabel = NSTextField(labelWithString: "")
     private let metaDotLabel = NSTextField(labelWithString: "·")
     private let sourceLabel = NSTextField(labelWithString: "")
-    private let messageLabel = NSTextField(wrappingLabelWithString: "")
-    private let statusIconView = NSImageView()
+    private let messageLabel = NSTextField(labelWithString: "")
+    private let copyButton = NSButton(frame: .zero)
+
+    private var currentEntryID: UInt64 = 0
+    private var onCopyTap: (@MainActor (UInt64) -> Void)?
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
@@ -858,8 +957,6 @@ private final class LogEntryTableCellView: NSTableCellView {
         categoryLabel.isBezeled = false
         categoryLabel.setContentHuggingPriority(.required, for: .horizontal)
         categoryLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
-        categoryLabel.setContentHuggingPriority(.required, for: .vertical)
-        categoryLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
         metaDotLabel.translatesAutoresizingMaskIntoConstraints = false
         metaDotLabel.font = LogStreamAssets.categoryFont
@@ -885,22 +982,24 @@ private final class LogEntryTableCellView: NSTableCellView {
 
         messageLabel.translatesAutoresizingMaskIntoConstraints = false
         messageLabel.font = LogStreamAssets.messageFont
-        messageLabel.usesSingleLineMode = false
-        messageLabel.lineBreakMode = .byWordWrapping
-        messageLabel.maximumNumberOfLines = 0
-        messageLabel.cell?.wraps = true
-        messageLabel.cell?.isScrollable = false
+        messageLabel.usesSingleLineMode = true
+        messageLabel.lineBreakMode = .byTruncatingTail
+        messageLabel.maximumNumberOfLines = 1
         messageLabel.isEditable = false
         messageLabel.isSelectable = false
         messageLabel.drawsBackground = false
         messageLabel.isBezeled = false
         messageLabel.setContentHuggingPriority(.defaultLow, for: .horizontal)
         messageLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
-        messageLabel.setContentHuggingPriority(.required, for: .vertical)
-        messageLabel.setContentCompressionResistancePriority(.required, for: .vertical)
 
-        statusIconView.translatesAutoresizingMaskIntoConstraints = false
-        statusIconView.imageScaling = .scaleProportionallyDown
+        copyButton.translatesAutoresizingMaskIntoConstraints = false
+        copyButton.isBordered = false
+        copyButton.bezelStyle = .regularSquare
+        copyButton.imagePosition = .imageOnly
+        copyButton.imageScaling = .scaleProportionallyDown
+        copyButton.target = self
+        copyButton.action = #selector(handleCopyButtonTap(_:))
+        copyButton.refusesFirstResponder = true
 
         addSubview(highlightBackground)
         addSubview(topDivider)
@@ -911,22 +1010,7 @@ private final class LogEntryTableCellView: NSTableCellView {
         addSubview(metaDotLabel)
         addSubview(sourceLabel)
         addSubview(messageLabel)
-        addSubview(statusIconView)
-
-        let messageTrailing = messageLabel.trailingAnchor.constraint(
-            equalTo: statusIconView.leadingAnchor,
-            constant: -8
-        )
-        messageTrailing.priority = .init(999)
-
-        let messageBottom = messageLabel.bottomAnchor.constraint(
-            equalTo: bottomAnchor,
-            constant: -8
-        )
-        messageBottom.priority = .init(999)
-
-        let minHeight = heightAnchor.constraint(greaterThanOrEqualToConstant: 40)
-        minHeight.priority = .init(999)
+        addSubview(copyButton)
 
         NSLayoutConstraint.activate([
             topDivider.topAnchor.constraint(equalTo: topAnchor),
@@ -951,10 +1035,10 @@ private final class LogEntryTableCellView: NSTableCellView {
             badgeLabel.centerXAnchor.constraint(equalTo: badgeContainer.centerXAnchor),
             badgeLabel.centerYAnchor.constraint(equalTo: badgeContainer.centerYAnchor),
 
-            statusIconView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -8),
-            statusIconView.topAnchor.constraint(equalTo: topAnchor, constant: 11),
-            statusIconView.widthAnchor.constraint(equalToConstant: 14),
-            statusIconView.heightAnchor.constraint(equalToConstant: 14),
+            copyButton.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -4),
+            copyButton.centerYAnchor.constraint(equalTo: centerYAnchor),
+            copyButton.widthAnchor.constraint(equalToConstant: 26),
+            copyButton.heightAnchor.constraint(equalToConstant: 26),
 
             categoryLabel.leadingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: 8),
             categoryLabel.topAnchor.constraint(equalTo: topAnchor, constant: 8),
@@ -964,15 +1048,17 @@ private final class LogEntryTableCellView: NSTableCellView {
 
             sourceLabel.leadingAnchor.constraint(equalTo: metaDotLabel.trailingAnchor, constant: 6),
             sourceLabel.firstBaselineAnchor.constraint(equalTo: categoryLabel.firstBaselineAnchor),
-            sourceLabel.trailingAnchor.constraint(lessThanOrEqualTo: statusIconView.leadingAnchor, constant: -8),
+            sourceLabel.trailingAnchor.constraint(lessThanOrEqualTo: copyButton.leadingAnchor, constant: -6),
 
             messageLabel.leadingAnchor.constraint(equalTo: badgeContainer.trailingAnchor, constant: 8),
-            messageTrailing,
-            messageLabel.topAnchor.constraint(equalTo: categoryLabel.bottomAnchor, constant: 3),
-            messageBottom,
-
-            minHeight
+            messageLabel.trailingAnchor.constraint(equalTo: copyButton.leadingAnchor, constant: -6),
+            messageLabel.topAnchor.constraint(equalTo: categoryLabel.bottomAnchor, constant: 4)
         ])
+    }
+
+    @objc
+    private func handleCopyButtonTap(_ sender: Any?) {
+        onCopyTap?(currentEntryID)
     }
 
     func configure(
@@ -981,12 +1067,17 @@ private final class LogEntryTableCellView: NSTableCellView {
         categoryLabel categoryText: String,
         copyTooltip: String,
         showTopDivider: Bool,
-        isDark: Bool,
+        theme: HimalayaTheme,
+        isWindowActive: Bool,
         isCopied: Bool,
         isHovered: Bool,
-        isSelected: Bool
+        isSelected: Bool,
+        onCopyTap: @escaping @MainActor (UInt64) -> Void
     ) {
-        let palette = LogStreamPalette.palette(isDark: isDark)
+        self.currentEntryID = entry.id
+        self.onCopyTap = onCopyTap
+
+        let palette = LogStreamPalette.resolve(theme: theme)
 
         topDivider.isHidden = !showTopDivider
         topDivider.layer?.backgroundColor = palette.borderSubtleCG
@@ -1010,12 +1101,14 @@ private final class LogEntryTableCellView: NSTableCellView {
         messageLabel.stringValue = entry.message
         messageLabel.textColor = palette.textPrimary
 
-        if toolTip != copyTooltip {
-            toolTip = copyTooltip
+        if copyButton.toolTip != copyTooltip {
+            copyButton.toolTip = copyTooltip
         }
+        copyButton.setAccessibilityLabel(copyTooltip)
 
         applyInteractiveState(
-            isDark: isDark,
+            theme: theme,
+            isWindowActive: isWindowActive,
             isCopied: isCopied,
             isHovered: isHovered,
             isSelected: isSelected
@@ -1027,15 +1120,18 @@ private final class LogEntryTableCellView: NSTableCellView {
     }
 
     func applyInteractiveState(
-        isDark: Bool,
+        theme: HimalayaTheme,
+        isWindowActive: Bool,
         isCopied: Bool,
         isHovered: Bool,
         isSelected: Bool
     ) {
-        let palette = LogStreamPalette.palette(isDark: isDark)
+        let palette = LogStreamPalette.resolve(theme: theme)
 
         if isSelected {
-            highlightBackground.layer?.backgroundColor = palette.selectedNeutralCG
+            highlightBackground.layer?.backgroundColor = isWindowActive
+                ? palette.selectedAccentCG
+                : palette.selectedNeutralCG
         } else if isHovered {
             highlightBackground.layer?.backgroundColor = palette.hoverNeutralCG
         } else {
@@ -1043,18 +1139,18 @@ private final class LogEntryTableCellView: NSTableCellView {
         }
 
         if isCopied {
-            statusIconView.image = LogStreamAssets.checkmarkImage
-            statusIconView.contentTintColor = palette.statusGreen
-            statusIconView.alphaValue = 1.0
+            copyButton.image = LogStreamAssets.checkmarkImage
+            copyButton.contentTintColor = palette.statusGreen
+            copyButton.alphaValue = 1.0
         } else {
-            statusIconView.image = LogStreamAssets.copyImage
-            statusIconView.contentTintColor = palette.textTertiary
-            statusIconView.alphaValue = (isHovered || isSelected) ? 0.85 : 0.25
+            copyButton.image = LogStreamAssets.copyImage
+            copyButton.contentTintColor = palette.textTertiary
+            copyButton.alphaValue = (isHovered || isSelected) ? 0.9 : 0.25
         }
     }
 }
 
-// MARK: - Cached Identifiers, Fonts, Symbols & Exact Design-Token Palette
+// MARK: - Cached Identifiers, Fonts, Symbols & Dynamic Design-Token Palette
 
 private extension NSUserInterfaceItemIdentifier {
     static let logEntryColumn = NSUserInterfaceItemIdentifier("HimalayaLogEntryColumn")
@@ -1086,6 +1182,7 @@ private enum LogStreamAssets {
     }()
 }
 
+/// 100% dynamic palette derived directly from `HimalayaTheme` and `HimalayaColor` (zero hardcoded sRGB literals).
 @MainActor
 private struct LogStreamPalette {
     let textPrimary: NSColor
@@ -1095,6 +1192,7 @@ private struct LogStreamPalette {
     let borderSubtleCG: CGColor
     let hoverNeutralCG: CGColor
     let selectedNeutralCG: CGColor
+    let selectedAccentCG: CGColor
     let clearCG: CGColor
 
     let debugBadge: (foreground: NSColor, backgroundCG: CGColor)
@@ -1102,8 +1200,38 @@ private struct LogStreamPalette {
     let warningBadge: (foreground: NSColor, backgroundCG: CGColor)
     let errorBadge: (foreground: NSColor, backgroundCG: CGColor)
 
-    static func palette(isDark: Bool) -> LogStreamPalette {
-        isDark ? dark : light
+    static func resolve(theme: HimalayaTheme) -> LogStreamPalette {
+        let isDark = theme.isDark
+        let textPrimary = NSColor(HimalayaColor.textPrimary(isDark))
+        let textSecondary = NSColor(HimalayaColor.textSecondary(isDark))
+        let textTertiary = NSColor(HimalayaColor.textTertiary(isDark))
+        let statusGreen = NSColor(HimalayaColor.statusGreen(isDark))
+        let statusAmber = NSColor(HimalayaColor.statusAmber(isDark))
+        let statusRed = NSColor(HimalayaColor.statusRed(isDark))
+        let accentNS = NSColor(theme.accent)
+        let infoTint = NSColor(HimalayaTheme.accentColor(for: .glacier, isDark: isDark))
+
+        let borderSubtleCG = NSColor(HimalayaColor.borderSubtle(isDark)).cgColor
+        let hoverNeutralCG = NSColor(HimalayaColor.hoverNeutral(isDark)).cgColor
+        let selectedNeutralCG = NSColor(HimalayaColor.selectedNeutral(isDark)).cgColor
+        let selectedAccentCG = accentNS.withAlphaComponent(isDark ? 0.18 : 0.11).cgColor
+        let debugTrackCG = NSColor(HimalayaColor.segmentedTrack(isDark)).cgColor
+
+        return LogStreamPalette(
+            textPrimary: textPrimary,
+            textSecondary: textSecondary,
+            textTertiary: textTertiary,
+            statusGreen: statusGreen,
+            borderSubtleCG: borderSubtleCG,
+            hoverNeutralCG: hoverNeutralCG,
+            selectedNeutralCG: selectedNeutralCG,
+            selectedAccentCG: selectedAccentCG,
+            clearCG: NSColor.clear.cgColor,
+            debugBadge: (textTertiary, debugTrackCG),
+            infoBadge: (infoTint, infoTint.withAlphaComponent(isDark ? 0.18 : 0.11).cgColor),
+            warningBadge: (statusAmber, statusAmber.withAlphaComponent(isDark ? 0.20 : 0.13).cgColor),
+            errorBadge: (statusRed, statusRed.withAlphaComponent(isDark ? 0.22 : 0.13).cgColor)
+        )
     }
 
     func badgeColors(for level: AppLogLevel) -> (foreground: NSColor, backgroundCG: CGColor) {
@@ -1114,55 +1242,4 @@ private struct LogStreamPalette {
         case .error: return errorBadge
         }
     }
-
-    // Exact sRGB tokens mirrored from HimalayaDesign.HimalayaColor & HimalayaTheme
-    private static let light: LogStreamPalette = {
-        let textPrimary = NSColor(srgbRed: 0.086, green: 0.118, blue: 0.180, alpha: 1.0)
-        let textSecondary = NSColor(srgbRed: 0.365, green: 0.408, blue: 0.482, alpha: 1.0)
-        let textTertiary = NSColor(srgbRed: 0.525, green: 0.565, blue: 0.635, alpha: 1.0)
-        let statusGreen = NSColor(srgbRed: 0.114, green: 0.608, blue: 0.365, alpha: 1.0)
-        let infoTint = NSColor(srgbRed: 0.082, green: 0.431, blue: 0.859, alpha: 1.0)
-        let amberTint = NSColor(srgbRed: 0.816, green: 0.514, blue: 0.055, alpha: 1.0)
-        let redTint = NSColor(srgbRed: 0.824, green: 0.196, blue: 0.224, alpha: 1.0)
-
-        return LogStreamPalette(
-            textPrimary: textPrimary,
-            textSecondary: textSecondary,
-            textTertiary: textTertiary,
-            statusGreen: statusGreen,
-            borderSubtleCG: NSColor.black.withAlphaComponent(0.075).cgColor,
-            hoverNeutralCG: NSColor.black.withAlphaComponent(0.04).cgColor,
-            selectedNeutralCG: NSColor.black.withAlphaComponent(0.075).cgColor,
-            clearCG: NSColor.clear.cgColor,
-            debugBadge: (textTertiary, NSColor.black.withAlphaComponent(0.055).cgColor),
-            infoBadge: (infoTint, infoTint.withAlphaComponent(0.11).cgColor),
-            warningBadge: (amberTint, amberTint.withAlphaComponent(0.13).cgColor),
-            errorBadge: (redTint, redTint.withAlphaComponent(0.13).cgColor)
-        )
-    }()
-
-    private static let dark: LogStreamPalette = {
-        let textPrimary = NSColor(srgbRed: 0.957, green: 0.965, blue: 0.980, alpha: 1.0)
-        let textSecondary = NSColor(srgbRed: 0.655, green: 0.686, blue: 0.745, alpha: 1.0)
-        let textTertiary = NSColor(srgbRed: 0.475, green: 0.510, blue: 0.575, alpha: 1.0)
-        let statusGreen = NSColor(srgbRed: 0.251, green: 0.788, blue: 0.518, alpha: 1.0)
-        let infoTint = NSColor(srgbRed: 0.345, green: 0.651, blue: 1.000, alpha: 1.0)
-        let amberTint = NSColor(srgbRed: 0.969, green: 0.714, blue: 0.235, alpha: 1.0)
-        let redTint = NSColor(srgbRed: 0.965, green: 0.412, blue: 0.412, alpha: 1.0)
-
-        return LogStreamPalette(
-            textPrimary: textPrimary,
-            textSecondary: textSecondary,
-            textTertiary: textTertiary,
-            statusGreen: statusGreen,
-            borderSubtleCG: NSColor.white.withAlphaComponent(0.085).cgColor,
-            hoverNeutralCG: NSColor.white.withAlphaComponent(0.055).cgColor,
-            selectedNeutralCG: NSColor.white.withAlphaComponent(0.10).cgColor,
-            clearCG: NSColor.clear.cgColor,
-            debugBadge: (textTertiary, NSColor.white.withAlphaComponent(0.065).cgColor),
-            infoBadge: (infoTint, infoTint.withAlphaComponent(0.18).cgColor),
-            warningBadge: (amberTint, amberTint.withAlphaComponent(0.20).cgColor),
-            errorBadge: (redTint, redTint.withAlphaComponent(0.22).cgColor)
-        )
-    }()
 }

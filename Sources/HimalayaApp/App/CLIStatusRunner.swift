@@ -10,14 +10,9 @@ public struct CLIStatusPayload: Codable, Sendable {
     public let appearance: String
     public let palette: String
     public let language: String
-    public let sourceMode: String
-    public let managedSingBoxInstalled: Bool
-    public let managedSingBoxRunning: Bool
-    public let managedSingBoxPort: Int
     public let proxy: ProxyConfig
     public let proxyHealth: ProxyHealthReport
     public let discoveredApps: [DiscoveredApp]
-    public let runtimeExists: Bool
 }
 
 /// Non-blocking `--cli-status` JSON status emitter.
@@ -48,18 +43,8 @@ enum CLIStatusRunner {
             let paths = AppSupportPaths()
             let prefs = loadJSONOrDefault(AppPreferences.self, from: paths.preferencesURL, defaultValue: AppPreferences())
             let config = loadJSONOrDefault(ProxyConfig.self, from: paths.configURL, defaultValue: ProxyConfig())
-            let profile = loadJSONOrDefault(
-                SingBoxProfileConfig.self,
-                from: paths.singBoxProfileURL,
-                defaultValue: SingBoxProfileConfig()
-            )
-            let sbController = ManagedSingBoxController(paths: paths)
-            let sbStatus = await sbController.inspectStatus()
             let health = await ProxyHealthProbe.probe(config: config, timeoutMs: 400)
             let apps = AppDiscovery.discoverAntigravityApps()
-            let runtimeExists = FileManager.default.fileExists(
-                atPath: paths.runtimeAppURL(appName: "Antigravity.app").path
-            )
 
             let payload = CLIStatusPayload(
                 app: "Himalaya",
@@ -67,14 +52,9 @@ enum CLIStatusRunner {
                 appearance: prefs.appearance.rawValue,
                 palette: prefs.palette.rawValue,
                 language: prefs.language.rawValue,
-                sourceMode: config.sourceMode.rawValue,
-                managedSingBoxInstalled: sbStatus.isInstalled,
-                managedSingBoxRunning: sbStatus.isRunning,
-                managedSingBoxPort: profile.listenPort,
                 proxy: config,
                 proxyHealth: health,
-                discoveredApps: apps,
-                runtimeExists: runtimeExists
+                discoveredApps: apps
             )
 
             let encoder = JSONEncoder()

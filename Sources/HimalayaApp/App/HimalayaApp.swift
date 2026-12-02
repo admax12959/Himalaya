@@ -47,7 +47,6 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     private var policyMachine = AppPresentationPolicyMachine(initialState: .dockAndMenuBar)
     private var statusBarController: StatusBarController?
-    private weak var proxyHubViewModel: ProxyHubViewModel?
     private weak var antigravityViewModel: AntigravityViewModel?
     private weak var appUpdateViewModel: AppUpdateViewModel?
     private var onReopenMainWindow: (() -> Void)?
@@ -94,6 +93,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         let isPoweringOff = (terminationPowerState == .poweringOff)
+        // Only cancels pending Himalaya diagnostics/installer tasks; NEVER terminates user's original Antigravity.app.
         antigravityViewModel?.handleApplicationWillTerminate()
         appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)
         AppLogCenter.shared.info(
@@ -132,7 +132,6 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         onReopenMainWindow: @escaping () -> Void
     ) {
         self.onReopenMainWindow = onReopenMainWindow
-        self.proxyHubViewModel = proxyHubViewModel
         self.antigravityViewModel = antigravityViewModel
         self.appUpdateViewModel = appUpdateViewModel
         guard !isConfigured else { return }
@@ -200,15 +199,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
         handleMainWindowShown()
-        antigravityViewModel?.refreshDiskState()
-        let proxyHub = proxyHubViewModel
-        let updater = appUpdateViewModel
-        Task { @MainActor in
-            if let proxyHub {
-                await proxyHub.refreshSingBoxStatus()
-            }
-            updater?.handleWindowBecameMain()
-        }
+        appUpdateViewModel?.handleWindowBecameMain()
     }
 
     private func syncPresentationImmediately() {
@@ -284,7 +275,19 @@ struct HimalayaDesktopApp: App {
         let prefs = AppPreferencesController(paths: paths)
         let l10nProvider: @MainActor () -> L10n = { prefs.l10n }
         let proxyVM = ProxyHubViewModel(paths: paths, l10nProvider: l10nProvider)
-        let agVM = AntigravityViewModel(proxyHub: proxyVM, paths: paths, l10nProvider: l10nProvider)
+        let diagnosticsService = NetworkDiagnosticsService(
+            conflictDetector: .live(),
+            proxyProbe: { config, timeoutMs in
+                await proxyVM.probeForGate(config: config, timeoutMs: timeoutMs)
+            }
+        )
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyVM,
+            paths: paths,
+            conflictDetector: .live(),
+            diagnosticsService: diagnosticsService,
+            l10nProvider: l10nProvider
+        )
         let usageVM = UsageViewModel(proxyHub: proxyVM, paths: paths, enableIO: true)
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
         let updateVM = AppUpdateViewModel(
@@ -296,6 +299,9 @@ struct HimalayaDesktopApp: App {
         )
         proxyVM.onProbeCompleted = { [weak updateVM] report in
             updateVM?.handleProxyHealthUpdated(report)
+        }
+        proxyVM.onConfigChanged = { [weak agVM] in
+            agVM?.handleProxyConfigChanged()
         }
         prefs.onUpdatePreferencesChanged = { [weak updateVM] in
             updateVM?.handleUpdatePreferencesChanged()
@@ -334,6 +340,7 @@ struct HimalayaDesktopApp: App {
                 hasBootstrapped = true
                 Task {
                     await proxyHubViewModel.bootstrap()
+                    await antigravityViewModel.bootstrap()
                     appUpdateViewModel.handleAppBootstrapFinished()
                 }
             }
@@ -370,6 +377,13 @@ private struct WorkspaceCommands: Commands {
             .keyboardShortcut("s", modifiers: [.option, .command])
         }
 
+        CommandGroup(after: .textEditing) {
+            Button(currentL10n.focusSearch) {
+                nav.requestFocusSearch()
+            }
+            .keyboardShortcut("f", modifiers: .command)
+        }
+
         CommandMenu(currentL10n.menuWorkspace) {
             ForEach(WorkspaceModuleRegistry.primaryModules) { @Sendable module in
                 WorkspaceModuleCommandButton(
@@ -379,6 +393,20 @@ private struct WorkspaceCommands: Commands {
                     onSelect: selectAction
                 )
             }
+
+            Divider()
+
+            Button(currentL10n.navigateBack) {
+                nav.goBack()
+            }
+            .keyboardShortcut("[", modifiers: .command)
+            .disabled(!nav.canGoBack)
+
+            Button(currentL10n.navigateForward) {
+                nav.goForward()
+            }
+            .keyboardShortcut("]", modifiers: .command)
+            .disabled(!nav.canGoForward)
         }
 
         CommandGroup(replacing: .appSettings) {

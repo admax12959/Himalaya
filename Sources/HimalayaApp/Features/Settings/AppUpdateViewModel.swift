@@ -44,8 +44,14 @@ public final class AppUpdateViewModel {
     public private(set) var downloadReceivedBytes: Int64 = 0
     /// Expected total bytes for the active transfer when known.
     public private(set) var downloadExpectedBytes: Int64? = nil
-    /// Transient `1.2s` green checkmark confirmation shown ONLY after a manual check confirms up-to-date.
-    public private(set) var isUpToDateConfirmed: Bool = false
+    /// Transient 2.0s "You're up to date" second-line feedback state (zero button checkmark flash).
+    public enum UpToDateStatusPhase: Equatable, Sendable {
+        case idle
+        case showingUpToDate
+    }
+
+    public private(set) var upToDateStatusPhase: UpToDateStatusPhase = .idle
+    public private(set) var lastCheckedAt: Date? = nil
     public private(set) var availableRelease: GitHubReleaseInfo? = nil
     public private(set) var stagedManifest: StagedUpdateManifest? = nil
     public private(set) var stagedAppURL: URL? = nil
@@ -219,9 +225,109 @@ public final class AppUpdateViewModel {
         return min(99, max(0, Int(floor(overallProgressFraction * 100.0))))
     }
 
+    /// Formatted short clock timestamp (`HH:mm`) for the constant second-line status slot (zero `DateFormatter`).
+    public var lastCheckedTimeText: String? {
+        guard let lastCheckedAt else { return nil }
+        let comps = Calendar.current.dateComponents([.hour, .minute], from: lastCheckedAt)
+        let hour = comps.hour ?? 0
+        let minute = comps.minute ?? 0
+        return String(format: "%02d:%02d", hour, minute)
+    }
+
+    /// Overrides update machine state in zero-IO `--gui-smoke` runs to sweep all 7 UI states
+    /// and verify `< 0.5pt` zero-displacement geometry on the Settings update row.
+    public func overrideStateForSmoke(_ newState: AppUpdateMachine.State) {
+        guard !enableIO else { return }
+        clearUpToDateConfirmation()
+        machine = AppUpdateMachine(initialState: newState)
+        let smokeRelease = availableRelease ?? Self.makeSmokeReleaseInfo()
+        switch newState {
+        case .idle(.none):
+            resetProgress()
+            errorMessage = nil
+        case .idle(.available):
+            resetProgress()
+            availableRelease = smokeRelease
+            errorMessage = nil
+        case .idle(.stagedReady), .idle(.stagedReadyWithNewerAvailable):
+            resetProgress()
+            availableRelease = smokeRelease
+            stagedManifest = stagedManifest ?? StagedUpdateManifest(
+                release: smokeRelease,
+                dmgSHA256: String(repeating: "0", count: 64),
+                criticalFileHashes: [:]
+            )
+            errorMessage = nil
+        case .idle(.openedInstaller):
+            resetProgress()
+            errorMessage = nil
+        case .upToDate:
+            resetProgress()
+            upToDateStatusPhase = .showingUpToDate
+            lastCheckedAt = lastCheckedAt ?? Date()
+            errorMessage = nil
+        case .checking:
+            resetProgress()
+            errorMessage = nil
+        case .downloading(_, _, let stage):
+            availableRelease = smokeRelease
+            let snap = AppUpdateProgressSnapshot(
+                stage: stage,
+                stageFraction: stage == .downloading ? 0.54 : nil,
+                receivedBytes: 12_400_000,
+                expectedBytes: 23_000_000
+            )
+            progressSnapshot = snap
+            overallProgressFraction = snap.overallFraction
+            isProgressIndeterminate = snap.isIndeterminate
+            downloadReceivedBytes = snap.receivedBytes
+            downloadExpectedBytes = snap.expectedBytes
+            errorMessage = nil
+        case .launchingRelaunchSwap:
+            let snap = AppUpdateProgressSnapshot(stage: .schedulingSwap)
+            progressSnapshot = snap
+            overallProgressFraction = snap.overallFraction
+            isProgressIndeterminate = false
+            errorMessage = nil
+        case .relaunchScheduled:
+            progressSnapshot = AppUpdateProgressSnapshot(stage: .schedulingSwap)
+            overallProgressFraction = 1.0
+            isProgressIndeterminate = false
+            errorMessage = nil
+        case .failed(_, let reason), .backoff(_, let reason):
+            resetProgress()
+            errorMessage = "Smoke simulated update failure (\(reason.rawValue))"
+        case .installOnQuitCompleted:
+            resetProgress()
+            errorMessage = nil
+        }
+        syncSidebarBadgeTone()
+    }
+
+    private static func makeSmokeReleaseInfo() -> GitHubReleaseInfo {
+        GitHubReleaseInfo(
+            tagName: "v2.1.0",
+            version: AppSemanticVersion(major: 2, minor: 1, patch: 0),
+            title: "Himalaya v2.1.0",
+            notes: "Smoke verification release",
+            htmlURL: URL(string: "https://github.com/example/himalaya/releases/tag/v2.1.0")!,
+            dmgAsset: GitHubReleaseAsset(
+                name: "Himalaya-2.1.0-arm64.dmg",
+                downloadURL: URL(string: "https://github.com/example/himalaya/releases/download/v2.1.0/Himalaya-2.1.0-arm64.dmg")!,
+                size: 23_000_000
+            ),
+            sha256Asset: GitHubReleaseAsset(
+                name: "SHA256SUMS.txt",
+                downloadURL: URL(string: "https://github.com/example/himalaya/releases/download/v2.1.0/SHA256SUMS.txt")!,
+                size: 128
+            ),
+            publishedAt: "2026-12-01T00:00:00Z"
+        )
+    }
+
     // MARK: - Routing Policy Resolution
 
-    /// Pure synchronous route resolution backed by `HimalayaCore.AppUpdateRouteResolver`.
+    /// Pure synchronous route resolution backed by `HimalayaCore.AppUpdateRouteResolver` (external proxy only).
     public func resolveUpdateNetworkRoute(
         overrideProbeReport: AppUpdateProxyProbeReport? = nil
     ) -> AppUpdateRouteDecision {
@@ -230,14 +336,12 @@ public final class AppUpdateViewModel {
         return AppUpdateRouteResolver.resolve(
             policy: policy,
             config: proxyHub?.config,
-            singBoxRunning: proxyHub?.singBoxStatus.isRunning ?? false,
-            singBoxRoutingMode: proxyHub?.singBoxProfile.routingMode ?? .failClosed2081,
             probeCompletedReport: probeReport
         )
     }
 
     /// Resolves a concrete outbound route, running a lightweight local proxy probe (`1500ms`)
-    /// when external proxy mode has not yet been probed (`probeMode == .manual` / `.unprobed` / `.stale`).
+    /// when external proxy status has not yet been probed (`.unprobed` / `.stale`).
     public func resolveEffectiveRouteAsync() async -> ResolvedUpdateNetworkRoute {
         let maxProbeAttempts = 3
         for attempt in 0..<maxProbeAttempts {
@@ -358,7 +462,7 @@ public final class AppUpdateViewModel {
         }
     }
 
-    /// Invoked when `ProxyHubViewModel` completes a manual or automatic proxy health probe.
+    /// Invoked when `ProxyHubViewModel` completes a proxy health probe.
     public func handleProxyHealthUpdated(_ report: ProxyHealthReport) {
         guard enableIO else { return }
         guard report.socksReachable || (report.httpOnlyDetected && report.httpsReachable) else { return }
@@ -692,6 +796,7 @@ public final class AppUpdateViewModel {
                     switch result {
                     case .upToDate(let current, let latestTag):
                         self.errorMessage = nil
+                        self.lastCheckedAt = Date()
                         if !self.machine.baseline.isStagedReady {
                             self.availableRelease = nil
                         } else if let stagedRelease = self.stagedManifest?.release {
@@ -707,6 +812,7 @@ public final class AppUpdateViewModel {
 
                     case .available(let release):
                         self.errorMessage = nil
+                        self.lastCheckedAt = Date()
                         self.availableRelease = release
                         let autoDownloadEnabled = (self.preferencesController?.autoCheckForUpdates ?? true)
                             && (self.preferencesController?.autoDownloadUpdates ?? true)
@@ -924,9 +1030,20 @@ public final class AppUpdateViewModel {
             )
         }
 
+        let nextFraction = max(overallProgressFraction, snapshot.overallFraction)
+        let currentPercent = min(99, max(0, Int(floor(overallProgressFraction * 100.0))))
+        let nextPercent = min(99, max(0, Int(floor(nextFraction * 100.0))))
+        let stageChanged = progressSnapshot?.stage != snapshot.stage
+        let indeterminateChanged = isProgressIndeterminate != snapshot.isIndeterminate
+
+        // 1% quantized UI publish throttling (`DESIGN.md` §6.2) to prevent raw byte-tick redraw storms.
+        guard stageChanged || indeterminateChanged || nextPercent > currentPercent else {
+            return
+        }
+
         progressSnapshot = snapshot
         isProgressIndeterminate = snapshot.isIndeterminate
-        overallProgressFraction = max(overallProgressFraction, snapshot.overallFraction)
+        overallProgressFraction = nextFraction
     }
 
     private func runLaunchRelaunchSwap() {
@@ -1028,23 +1145,23 @@ public final class AppUpdateViewModel {
 
     private func flashUpToDateConfirmation() {
         upToDateConfirmationTask?.cancel()
-        isUpToDateConfirmed = true
+        upToDateStatusPhase = .showingUpToDate
         upToDateConfirmationTask = Task { [weak self] in
             do {
-                try await Task.sleep(for: .milliseconds(1200))
+                try await Task.sleep(for: .milliseconds(2000))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
-            self.isUpToDateConfirmed = false
+            self.upToDateStatusPhase = .idle
         }
     }
 
     private func clearUpToDateConfirmation() {
         upToDateConfirmationTask?.cancel()
         upToDateConfirmationTask = nil
-        if isUpToDateConfirmed {
-            isUpToDateConfirmed = false
+        if upToDateStatusPhase != .idle {
+            upToDateStatusPhase = .idle
         }
     }
 
