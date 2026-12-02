@@ -48,6 +48,8 @@ static char g_self_dylib_path[PATH_MAX];
 static size_t g_self_dylib_path_len = 0;
 static char g_self_dylib_raw_path[PATH_MAX];
 static size_t g_self_dylib_raw_path_len = 0;
+static char g_self_dylib_alias[PATH_MAX];
+static size_t g_self_dylib_alias_len = 0;
 static char g_env_dylib_path[PATH_MAX];
 static size_t g_env_dylib_path_len = 0;
 static char g_self_dylib_basename[256] = "libhimalaya_proxy.dylib";
@@ -127,6 +129,34 @@ static void himalaya_interpose_init(void) {
             g_self_dylib_basename_len = copy_str_bounded(
                 g_self_dylib_basename, sizeof(g_self_dylib_basename), base
             );
+        }
+
+        const char *init_dyld = getenv("DYLD_INSERT_LIBRARIES");
+        if (init_dyld != NULL && init_dyld[0] != '\0') {
+            const char *p = init_dyld;
+            while (*p != '\0') {
+                const char *colon = strchr(p, ':');
+                size_t tok_len = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+                if (tok_len > 0 && tok_len < PATH_MAX) {
+                    char tok_buf[PATH_MAX];
+                    memcpy(tok_buf, p, tok_len);
+                    tok_buf[tok_len] = '\0';
+                    char resolved[PATH_MAX];
+                    if (realpath(tok_buf, resolved) != NULL &&
+                        strcmp(resolved, g_self_dylib_path) == 0 &&
+                        strcmp(tok_buf, g_self_dylib_path) != 0 &&
+                        (g_self_dylib_raw_path_len == 0 || strcmp(tok_buf, g_self_dylib_raw_path) != 0)) {
+                        g_self_dylib_alias_len = copy_str_bounded(
+                            g_self_dylib_alias, sizeof(g_self_dylib_alias), tok_buf
+                        );
+                        break;
+                    }
+                }
+                if (colon == NULL) {
+                    break;
+                }
+                p = colon + 1;
+            }
         }
     }
 
@@ -228,7 +258,10 @@ static bool should_preserve_dylib(const char *candidate_path) {
     bool preserve = false;
 
     if (candidate_path != NULL && candidate_path[0] != '\0') {
-        int fd = open(candidate_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        int fd = -1;
+        do {
+            fd = open(candidate_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
         if (fd >= 0) {
             char resolved[PATH_MAX];
             if (fcntl(fd, F_GETPATH, resolved) == 0 &&
@@ -262,7 +295,7 @@ static bool is_executable_regular_file(const char *path) {
     if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
         return false;
     }
-    return access(path, X_OK) == 0;
+    return faccessat(AT_FDCWD, path, X_OK, AT_EACCESS) == 0;
 }
 
 static bool resolve_executable_in_path(
@@ -308,11 +341,13 @@ static bool resolve_executable_in_path(
         size_t pos = 0;
         bool ok_len = true;
         if (dir_len == 0) {
-            if (file_len >= sizeof(cand)) {
+            if (file_len + 2u >= sizeof(cand)) {
                 ok_len = false;
             } else {
-                memcpy(cand, file, file_len);
-                pos = file_len;
+                cand[0] = '.';
+                cand[1] = '/';
+                memcpy(cand + 2u, file, file_len);
+                pos = file_len + 2u;
                 cand[pos] = '\0';
             }
         } else {
@@ -355,6 +390,10 @@ static bool is_self_dylib_token(const char *tok, size_t len) {
     }
     if (g_self_dylib_raw_path_len == len && len > 0 &&
         memcmp(tok, g_self_dylib_raw_path, len) == 0) {
+        return true;
+    }
+    if (g_self_dylib_alias_len == len && len > 0 &&
+        memcmp(tok, g_self_dylib_alias, len) == 0) {
         return true;
     }
     if (g_env_dylib_path_len == len && len > 0 &&
@@ -467,12 +506,17 @@ static bool filter_env_array(
     char **dst_env,
     size_t dst_cap,
     char *dyld_buf,
-    size_t dyld_buf_cap
+    size_t dyld_buf_cap,
+    bool *truncated_out
 ) {
+    if (truncated_out != NULL) {
+        *truncated_out = false;
+    }
     if (src_env == NULL || dst_env == NULL || dst_cap == 0) {
         return false;
     }
     bool modified = false;
+    bool truncated = false;
     size_t out_idx = 0;
     size_t dyld_off = 0;
 
@@ -494,6 +538,8 @@ static bool filter_env_array(
                 modified = true;
                 if (out_idx + 1u < dst_cap) {
                     dst_env[out_idx++] = dyld_buf + dyld_off;
+                } else {
+                    truncated = true;
                 }
                 dyld_off += written;
                 continue;
@@ -501,32 +547,82 @@ static bool filter_env_array(
         }
         if (out_idx + 1u < dst_cap) {
             dst_env[out_idx++] = entry;
+        } else {
+            truncated = true;
         }
     }
     dst_env[out_idx] = NULL;
+    if (truncated_out != NULL) {
+        *truncated_out = truncated;
+    }
     return modified;
+}
+
+static __attribute__((noinline)) int execve_sh_fallback_slow(
+    const char *path,
+    char *const argv[],
+    char *const envp[]
+) {
+    size_t argc = 0;
+    if (argv != NULL) {
+        while (argv[argc] != NULL && argc < 1020u) {
+            argc++;
+        }
+    }
+    char *sh_argv[1024];
+    size_t idx = 0;
+    sh_argv[idx++] = (char *)"/bin/sh";
+    sh_argv[idx++] = (char *)path;
+    for (size_t i = 1u; i < argc && idx + 1u < 1024u; i++) {
+        sh_argv[idx++] = argv[i];
+    }
+    sh_argv[idx] = NULL;
+    return execve("/bin/sh", sh_argv, envp);
 }
 
 static int execve_with_sh_fallback(const char *path, char *const argv[], char *const envp[]) {
     int rc = execve(path, argv, envp);
     if (rc < 0 && errno == ENOEXEC) {
-        size_t argc = 0;
-        if (argv != NULL) {
-            while (argv[argc] != NULL && argc < 1020u) {
-                argc++;
-            }
-        }
-        char *sh_argv[1024];
-        size_t idx = 0;
-        sh_argv[idx++] = (char *)"/bin/sh";
-        sh_argv[idx++] = (char *)path;
-        for (size_t i = 1u; i < argc && idx + 1u < 1024u; i++) {
-            sh_argv[idx++] = argv[i];
-        }
-        sh_argv[idx] = NULL;
-        return execve("/bin/sh", sh_argv, envp);
+        return execve_sh_fallback_slow(path, argv, envp);
     }
     return rc;
+}
+
+static __attribute__((noinline)) int execve_filtered_slow(
+    const char *path,
+    char *const argv[],
+    char *const src_env[],
+    bool use_sh_fallback,
+    bool *executed_out
+) {
+    char *stack_env[2048];
+    char dyld_buf[8192];
+    bool truncated = false;
+    bool modified = filter_env_array(
+        src_env,
+        stack_env,
+        sizeof(stack_env) / sizeof(stack_env[0]),
+        dyld_buf,
+        sizeof(dyld_buf),
+        &truncated
+    );
+    if (!modified) {
+        if (executed_out != NULL) {
+            *executed_out = false;
+        }
+        return 0;
+    }
+    if (executed_out != NULL) {
+        *executed_out = true;
+    }
+    if (truncated) {
+        errno = E2BIG;
+        return -1;
+    }
+    if (use_sh_fallback) {
+        return execve_with_sh_fallback(path, argv, stack_env);
+    }
+    return execve(path, argv, stack_env);
 }
 
 static bool normalize_fqdn(const char *hostname, char *out, size_t cap) {
@@ -1225,18 +1321,12 @@ static int himalaya_posix_spawn(
     char *const argv[restrict],
     char *const envp[restrict]
 ) {
-    if (should_preserve_dylib(path)) {
+    if (envp == NULL || should_preserve_dylib(path)) {
         return posix_spawn(pid, path, file_actions, attrp, argv, envp);
     }
 
-    char *const *src_env = envp;
-    if (src_env == NULL) {
-        char ***env_ptr = _NSGetEnviron();
-        src_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
-    }
-
     bool has_dyld = false;
-    size_t count = count_env_and_check_dyld(src_env, &has_dyld);
+    size_t count = count_env_and_check_dyld(envp, &has_dyld);
     if (!has_dyld) {
         return posix_spawn(pid, path, file_actions, attrp, argv, envp);
     }
@@ -1256,7 +1346,7 @@ static int himalaya_posix_spawn(
     }
 
     char dyld_buf[8192];
-    bool modified = filter_env_array(src_env, target_env, target_cap, dyld_buf, sizeof(dyld_buf));
+    bool modified = filter_env_array(envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL);
     char *const *call_env = modified ? (char *const *)target_env : envp;
 
     int rc = posix_spawn(pid, path, file_actions, attrp, argv, call_env);
@@ -1276,6 +1366,10 @@ static int himalaya_posix_spawnp(
     char *const argv[restrict],
     char *const envp[restrict]
 ) {
+    if (envp == NULL) {
+        return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
+    }
+
     int saved_errno = errno;
     char candidate[PATH_MAX];
     bool found = resolve_executable_in_path(file, NULL, true, candidate, sizeof(candidate));
@@ -1286,14 +1380,8 @@ static int himalaya_posix_spawnp(
         return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
     }
 
-    char *const *src_env = envp;
-    if (src_env == NULL) {
-        char ***env_ptr = _NSGetEnviron();
-        src_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
-    }
-
     bool has_dyld = false;
-    size_t count = count_env_and_check_dyld(src_env, &has_dyld);
+    size_t count = count_env_and_check_dyld(envp, &has_dyld);
     if (!has_dyld) {
         return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
     }
@@ -1313,7 +1401,7 @@ static int himalaya_posix_spawnp(
     }
 
     char dyld_buf[8192];
-    bool modified = filter_env_array(src_env, target_env, target_cap, dyld_buf, sizeof(dyld_buf));
+    bool modified = filter_env_array(envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL);
     char *const *call_env = modified ? (char *const *)target_env : envp;
 
     int rc = posix_spawnp(pid, file, file_actions, attrp, argv, call_env);
@@ -1326,26 +1414,20 @@ static int himalaya_posix_spawnp(
 }
 
 static int himalaya_execve(const char *path, char *const argv[], char *const envp[]) {
-    if (should_preserve_dylib(path)) {
+    if (envp == NULL || should_preserve_dylib(path)) {
         return execve(path, argv, envp);
     }
 
-    char *const *src_env = envp;
-    if (src_env == NULL) {
-        char ***env_ptr = _NSGetEnviron();
-        src_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
-    }
-
     bool has_dyld = false;
-    (void)count_env_and_check_dyld(src_env, &has_dyld);
+    (void)count_env_and_check_dyld(envp, &has_dyld);
     if (!has_dyld) {
         return execve(path, argv, envp);
     }
 
-    char *stack_env[2048];
-    char dyld_buf[8192];
-    if (filter_env_array(src_env, stack_env, 2048u, dyld_buf, sizeof(dyld_buf))) {
-        return execve(path, argv, stack_env);
+    bool executed = false;
+    int rc = execve_filtered_slow(path, argv, envp, false, &executed);
+    if (executed) {
+        return rc;
     }
     return execve(path, argv, envp);
 }
@@ -1364,10 +1446,10 @@ static int himalaya_execv(const char *path, char *const argv[]) {
         return execv(path, argv);
     }
 
-    char *stack_env[2048];
-    char dyld_buf[8192];
-    if (filter_env_array(src_env, stack_env, 2048u, dyld_buf, sizeof(dyld_buf))) {
-        return execve(path, argv, stack_env);
+    bool executed = false;
+    int rc = execve_filtered_slow(path, argv, src_env, false, &executed);
+    if (executed) {
+        return rc;
     }
     return execv(path, argv);
 }
@@ -1395,10 +1477,10 @@ static int himalaya_execvp(const char *file, char *const argv[]) {
         return execvp(file, argv);
     }
 
-    char *stack_env[2048];
-    char dyld_buf[8192];
-    if (filter_env_array(src_env, stack_env, 2048u, dyld_buf, sizeof(dyld_buf))) {
-        return execve_with_sh_fallback(candidate, argv, stack_env);
+    bool executed = false;
+    int rc = execve_filtered_slow(candidate, argv, src_env, true, &executed);
+    if (executed) {
+        return rc;
     }
     return execvp(file, argv);
 }
@@ -1426,10 +1508,10 @@ static int himalaya_execvP(const char *file, const char *search_path, char *cons
         return execvP(file, search_path, argv);
     }
 
-    char *stack_env[2048];
-    char dyld_buf[8192];
-    if (filter_env_array(src_env, stack_env, 2048u, dyld_buf, sizeof(dyld_buf))) {
-        return execve_with_sh_fallback(candidate, argv, stack_env);
+    bool executed = false;
+    int rc = execve_filtered_slow(candidate, argv, src_env, true, &executed);
+    if (executed) {
+        return rc;
     }
     return execvP(file, search_path, argv);
 }
