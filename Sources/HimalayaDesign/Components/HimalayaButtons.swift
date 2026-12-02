@@ -275,14 +275,16 @@ public struct QuickFillPillButton: View {
     }
 }
 
-// MARK: - Icon Action Button (34pt visual, 44pt invisible hit target, in-place ✓ confirmation)
+// MARK: - Icon Action Button (34pt visual, 44pt invisible hit target, 150ms delayed spinner & in-place ✓ confirmation)
 
 public struct HimalayaIconButton: View {
     @Environment(\.colorScheme) private var colorScheme
 
     public let systemImage: String
     public let helpText: String
+    public let isLoading: Bool
     public let isConfirmed: Bool
+    public let isDisabled: Bool
     public let action: () -> Void
 
     @State private var isHovered = false
@@ -290,12 +292,16 @@ public struct HimalayaIconButton: View {
     public init(
         systemImage: String,
         helpText: String,
+        isLoading: Bool = false,
         isConfirmed: Bool = false,
+        isDisabled: Bool = false,
         action: @escaping () -> Void
     ) {
         self.systemImage = systemImage
         self.helpText = helpText
+        self.isLoading = isLoading
         self.isConfirmed = isConfirmed
+        self.isDisabled = isDisabled
         self.action = action
     }
 
@@ -305,24 +311,36 @@ public struct HimalayaIconButton: View {
         let green = HimalayaColor.statusGreen(isDark)
 
         Button(action: triggerAction) {
-            HimalayaIcon(isConfirmed ? "checkmark" : systemImage, size: 12.5)
-                .foregroundStyle(isConfirmed ? green : HimalayaColor.textSecondary(isDark))
-                .frame(width: HimalayaControlHeight.standard, height: HimalayaControlHeight.standard)
-                .background(
-                    isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
-                    in: shape
+            LeadingIndicatorSlot(
+                idleContent: .symbol(
+                    name: systemImage,
+                    size: 12.5,
+                    color: HimalayaColor.textSecondary(isDark)
+                ),
+                isLoading: isLoading,
+                isConfirmed: isConfirmed,
+                checkmarkSize: 12.5,
+                checkmarkColor: green,
+                trailingSpacing: 0
+            )
+            .frame(width: HimalayaControlHeight.standard, height: HimalayaControlHeight.standard)
+            .background(
+                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                shape.strokeBorder(
+                    isConfirmed ? green.opacity(0.65) : HimalayaColor.borderControl(isDark),
+                    lineWidth: 1
                 )
-                .overlay(
-                    shape.strokeBorder(
-                        isConfirmed ? green.opacity(0.65) : HimalayaColor.borderControl(isDark),
-                        lineWidth: 1
-                    )
-                )
-                .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
-                .contentShape(Rectangle())
+            )
+            .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .disabled(isDisabled || isLoading)
+        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
         .accessibilityLabel(helpText)
         .help(helpText)
         .onHover { isHovered = $0 }
