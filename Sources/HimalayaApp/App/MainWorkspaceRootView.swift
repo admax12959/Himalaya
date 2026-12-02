@@ -52,6 +52,9 @@ struct MainWorkspaceRootView: View {
             if let usageBadge = usageViewModel.sidebarBadgeTone {
                 badges[.usage] = usageBadge
             }
+            if let updateBadge = appUpdateViewModel.sidebarBadgeTone {
+                badges[.settings] = updateBadge
+            }
             return badges
         }()
 

@@ -282,8 +282,8 @@ public enum SnapshotRenderer {
         )
         let updateVM = AppUpdateViewModel(
             enableIO: false,
-            overrideVersion: "0.5.1",
-            overrideBuild: "51"
+            overrideVersion: "0.6.0",
+            overrideBuild: "60"
         )
 
         let l10n = prefsCtrl.l10n
@@ -297,6 +297,9 @@ public enum SnapshotRenderer {
         }
         if let usageBadge = usageVM.sidebarBadgeTone {
             moduleBadges[.usage] = usageBadge
+        }
+        if let updateBadge = updateVM.sidebarBadgeTone {
+            moduleBadges[.settings] = updateBadge
         }
 
         return AppShellView(

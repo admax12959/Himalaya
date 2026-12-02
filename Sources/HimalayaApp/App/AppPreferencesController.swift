@@ -64,10 +64,35 @@ public final class AppPreferencesController {
         }
     }
 
+    public var autoCheckForUpdates: Bool {
+        didSet {
+            guard autoCheckForUpdates != oldValue else { return }
+            persist()
+            onUpdatePreferencesChanged?()
+        }
+    }
+
+    public var autoDownloadUpdates: Bool {
+        didSet {
+            guard autoDownloadUpdates != oldValue else { return }
+            persist()
+            onUpdatePreferencesChanged?()
+        }
+    }
+
+    public var updateProxyPolicy: AppUpdateProxyPolicy {
+        didSet {
+            guard updateProxyPolicy != oldValue else { return }
+            persist()
+            onUpdatePreferencesChanged?()
+        }
+    }
+
     public var launchAtLoginError: String? = nil
 
     @ObservationIgnored public let paths: AppSupportPaths
     @ObservationIgnored public var onMenuBarEnabledChanged: ((Bool) -> Void)?
+    @ObservationIgnored public var onUpdatePreferencesChanged: (() -> Void)?
 
     public var isIOEnabled: Bool { enableDiskPersistence }
 
@@ -116,6 +141,9 @@ public final class AppPreferencesController {
         self.menuBarEnabled = initial.menuBarEnabled
         self.launchAtLogin = initial.launchAtLogin
         self.logLevel = initial.logLevel
+        self.autoCheckForUpdates = initial.autoCheckForUpdates
+        self.autoDownloadUpdates = initial.autoDownloadUpdates
+        self.updateProxyPolicy = initial.updateProxyPolicy
         self.lastCommittedLaunchAtLogin = initial.launchAtLogin
 
         if enableDiskPersistence {
@@ -132,7 +160,10 @@ public final class AppPreferencesController {
             autoCollapseSidebar: autoCollapseSidebar,
             menuBarEnabled: menuBarEnabled,
             launchAtLogin: launchAtLogin,
-            logLevel: logLevel
+            logLevel: logLevel,
+            autoCheckForUpdates: autoCheckForUpdates,
+            autoDownloadUpdates: autoDownloadUpdates,
+            updateProxyPolicy: updateProxyPolicy
         )
     }
 

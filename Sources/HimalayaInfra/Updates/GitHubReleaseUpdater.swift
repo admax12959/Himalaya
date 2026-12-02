@@ -14,10 +14,17 @@ public enum AppUpdateInstallOutcome: Sendable, Equatable {
     case openedInstaller(dmgURL: URL)
 }
 
+public enum AppUpdateStageOutcome: Sendable, Equatable {
+    case staged(manifest: StagedUpdateManifest, stagedAppURL: URL, stagingRootURL: URL)
+    case openedInstaller(dmgURL: URL)
+    case skippedNonWritableTarget
+}
+
 public enum GitHubReleaseUpdaterError: LocalizedError, Sendable, Equatable {
     case invalidVersion(String)
     case invalidRepository(String)
     case invalidReleasePayload(String)
+    case rateLimited(retryAfterSeconds: TimeInterval?)
     case networkFailed(String)
     case noMatchingAsset(architecture: String)
     case insecureDownloadURL(String)
@@ -29,6 +36,22 @@ public enum GitHubReleaseUpdaterError: LocalizedError, Sendable, Equatable {
     case appStagingFailed(String)
     case swapScriptLaunchFailed(String)
 
+    public var failureKind: AppUpdateFailureKind {
+        switch self {
+        case .rateLimited:
+            return .rateLimited
+        case .invalidVersion, .invalidRepository, .invalidReleasePayload,
+             .networkFailed, .noMatchingAsset, .insecureDownloadURL, .downloadSizeExceeded:
+            return .networkError
+        case .checksumVerificationFailed:
+            return .checksumFailed
+        case .codeSignatureVerificationFailed:
+            return .signatureFailed
+        case .dmgMountFailed, .appNotFoundInDMG, .appStagingFailed, .swapScriptLaunchFailed:
+            return .installFailed
+        }
+    }
+
     public var errorDescription: String? {
         switch self {
         case .invalidVersion(let raw):
@@ -37,12 +60,17 @@ public enum GitHubReleaseUpdaterError: LocalizedError, Sendable, Equatable {
             return "Invalid GitHub repository identifier: \(repo)"
         case .invalidReleasePayload(let detail):
             return "Invalid GitHub release payload: \(detail)"
+        case .rateLimited(let retryAfter):
+            if let retryAfter, retryAfter > 0 {
+                return "GitHub API rate limit exceeded; retry after \(Int(retryAfter.rounded(.up)))s"
+            }
+            return "GitHub API rate limit exceeded"
         case .networkFailed(let detail):
             return "Update network request failed: \(detail)"
         case .noMatchingAsset(let arch):
             return "No matching macOS DMG asset found for architecture \(arch)"
         case .insecureDownloadURL(let url):
-            return "Refused non-HTTPS update download URL: \(url)"
+            return "Refused non-HTTPS or untrusted update download URL: \(url)"
         case .downloadSizeExceeded(let limit):
             return "Update archive exceeded maximum allowed size (\(limit) bytes)"
         case .checksumVerificationFailed(let detail):
@@ -63,14 +91,25 @@ public enum GitHubReleaseUpdaterError: LocalizedError, Sendable, Equatable {
 
 /// Fail-closed GitHub Release self-updater for Himalaya.
 ///
-/// Enforces HTTPS-only downloads, bounded streaming, SHA-256 verification, read-only DMG mount
-/// with guaranteed detach, strict `codesign --verify --deep --strict` with same-origin
-/// Bundle/Team identity verification, `ditto` staging with Gatekeeper pre-warm, and
-/// rollback-safe atomic app replacement.
+/// Enforces HTTPS-only allowlisted GitHub hosts, chunked streaming downloads with strict size caps,
+/// single-pass SHA-256 verification, read-only DMG mounts with guaranteed detach, strict
+/// `codesign --verify --deep --strict` + BundleID/TeamID origin parity, critical-file SHA-256
+/// integrity manifests against TOCTOU tampering, same-volume atomic swap on quit, and rollback-safe
+/// atomic relaunch replacement.
 public enum GitHubReleaseUpdater {
     public static let defaultRepository = "admax12959/Himalaya"
     public static let maxDownloadBytes: Int64 = 256 * 1024 * 1024
-    private static let maxChecksumBytes: Int64 = 1 * 1024 * 1024
+    public static let maxAPIResponseBytes: Int64 = 2 * 1024 * 1024
+    public static let maxChecksumBytes: Int64 = 1 * 1024 * 1024
+    public static let allowedGitHubHosts: Set<String> = [
+        "api.github.com",
+        "github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+        "codeload.github.com"
+    ]
+
     private static let streamChunkSize = 64 * 1024
     private static let logSource = "GitHubReleaseUpdater"
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "GitHubReleaseUpdater")
@@ -119,9 +158,10 @@ public enum GitHubReleaseUpdater {
 
         guard let htmlURL = URL(string: dto.html_url),
               htmlURL.scheme?.lowercased() == "https",
-              let htmlHost = htmlURL.host, !htmlHost.isEmpty
+              let htmlHost = htmlURL.host?.lowercased(),
+              allowedGitHubHosts.contains(htmlHost)
         else {
-            throw GitHubReleaseUpdaterError.invalidReleasePayload("Invalid HTTPS html_url")
+            throw GitHubReleaseUpdaterError.invalidReleasePayload("Invalid HTTPS GitHub html_url")
         }
 
         let normalizedArch = architecture.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -261,7 +301,8 @@ public enum GitHubReleaseUpdater {
     private static func validatedAsset(from dto: GitHubReleaseAssetDTO) throws -> GitHubReleaseAsset {
         guard let url = URL(string: dto.browser_download_url),
               url.scheme?.lowercased() == "https",
-              let host = url.host, !host.isEmpty
+              let host = url.host?.lowercased(),
+              allowedGitHubHosts.contains(host)
         else {
             throw GitHubReleaseUpdaterError.insecureDownloadURL(dto.browser_download_url)
         }
@@ -272,14 +313,48 @@ public enum GitHubReleaseUpdater {
         )
     }
 
-    // MARK: - Update Check
+    public static func validateRepository(_ repository: String) throws -> String {
+        let trimmed = repository.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
+        guard parts.count == 2 else {
+            throw GitHubReleaseUpdaterError.invalidRepository(repository)
+        }
+        for part in parts {
+            guard !part.isEmpty, part != ".", part != ".." else {
+                throw GitHubReleaseUpdaterError.invalidRepository(repository)
+            }
+            let valid = part.unicodeScalars.allSatisfy { scalar in
+                (scalar >= "0" && scalar <= "9")
+                    || (scalar >= "A" && scalar <= "Z")
+                    || (scalar >= "a" && scalar <= "z")
+                    || scalar == "." || scalar == "_" || scalar == "-"
+            }
+            guard valid else {
+                throw GitHubReleaseUpdaterError.invalidRepository(repository)
+            }
+        }
+        return trimmed
+    }
 
-    /// Queries GitHub Releases `latest` endpoint and compares against `currentVersionString`.
-    /// When `proxyConfig` is supplied, routes strictly through the configured SOCKS5 proxy (fail-closed).
+    // MARK: - Direct Update Check (Backward-Compatible Convenience)
+
     public static func checkForUpdate(
         currentVersionString: String,
         repository: String = defaultRepository,
         proxyConfig: ProxyConfig? = nil
+    ) async throws -> AppUpdateCheckResult {
+        let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
+        return try await checkForUpdate(
+            currentVersionString: currentVersionString,
+            repository: repository,
+            route: route
+        )
+    }
+
+    public static func checkForUpdate(
+        currentVersionString: String,
+        repository: String = defaultRepository,
+        route: HTTPProxyRoute
     ) async throws -> AppUpdateCheckResult {
         guard let currentVersion = AppSemanticVersion(parsing: currentVersionString) else {
             throw GitHubReleaseUpdaterError.invalidVersion(currentVersionString)
@@ -290,19 +365,6 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.invalidRepository(repository)
         }
 
-        AppLogCenter.shared.info(
-            category: .app,
-            source: logSource,
-            "Checking updates for v\(currentVersion) from \(normalizedRepo)\(proxyConfig != nil ? " via proxy" : "")"
-        )
-
-        let session = try makeEphemeralSession(
-            proxyConfig: proxyConfig,
-            requestTimeout: 20,
-            resourceTimeout: 30
-        )
-        defer { session.invalidateAndCancel() }
-
         var request = URLRequest(url: apiURL)
         request.httpMethod = "GET"
         request.timeoutInterval = 20
@@ -310,132 +372,209 @@ public enum GitHubReleaseUpdater {
         request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
         request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
 
-        let data: Data
-        let response: URLResponse
+        let response: HTTPByteResponse
         do {
-            (data, response) = try await session.data(for: request)
-        } catch {
-            AppLogCenter.shared.error(
-                category: .app,
-                source: logSource,
-                "Update check network error: \(error.localizedDescription)"
+            response = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: request,
+                route: route,
+                allowedHosts: allowedGitHubHosts,
+                maxBytes: maxAPIResponseBytes,
+                requestTimeout: 20,
+                resourceTimeout: 30
             )
+        } catch let error as HTTPClientError {
             throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
         }
 
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            let detail = "GitHub API HTTP \(http.statusCode)"
-            AppLogCenter.shared.error(category: .app, source: logSource, "Update check failed: \(detail)")
-            throw GitHubReleaseUpdaterError.networkFailed(detail)
+        if response.statusCode == 403 || response.statusCode == 429 {
+            let retrySeconds = computeRetryAfterSeconds(from: response, now: Date())
+            throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retrySeconds)
         }
 
-        let release = try parseLatestRelease(from: data, architecture: currentArchitecture)
+        guard (200...299).contains(response.statusCode) else {
+            throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
+        }
+
+        let release = try parseLatestRelease(from: response.data, architecture: currentArchitecture)
         if release.version > currentVersion {
-            AppLogCenter.shared.info(
-                category: .app,
-                source: logSource,
-                "Update available: \(release.tagName) (asset: \(release.dmgAsset.name))"
-            )
             return .available(release)
         } else {
-            AppLogCenter.shared.info(
-                category: .app,
-                source: logSource,
-                "Application is up to date (current v\(currentVersion), latest \(release.tagName))"
-            )
             return .upToDate(current: currentVersion, latestTag: release.tagName)
         }
     }
 
-    // MARK: - Download, Verify, Stage & Schedule Atomic Swap
+    public static func computeRetryAfterSeconds(from response: HTTPByteResponse, now: Date) -> TimeInterval? {
+        if let retryAfter = response.retryAfterSeconds, retryAfter > 0 {
+            return min(retryAfter, 24 * 60 * 60)
+        }
+        if let resetEpoch = response.rateLimitResetEpoch {
+            let delta = resetEpoch - now.timeIntervalSince1970
+            if delta > 0 {
+                return min(delta, 24 * 60 * 60)
+            }
+        }
+        return nil
+    }
 
-    /// Downloads, verifies (SHA-256 + strict `codesign`), stages, and schedules atomic replacement
-    /// (or prepares a verified DMG installer when running from a non-writable / dev bundle path).
+    // MARK: - Download, Verify & Stage (Split Pipeline)
+
+    /// Downloads, verifies (single-pass SHA-256 + strict `codesign` + BundleID/TeamID parity),
+    /// and stages a verified `Himalaya.app` bundle + critical-file SHA-256 manifest under `stagingRootURL`.
     ///
-    /// Never terminates the current process; callers decide when to exit after `.scheduledRelaunch`.
-    public static func downloadAndInstall(
+    /// Never launches a swap script or terminates the process.
+    public static func stageUpdate(
         release: GitHubReleaseInfo,
         currentBundleURL: URL,
-        proxyConfig: ProxyConfig? = nil,
+        stagingRootURL: URL,
+        route: HTTPProxyRoute,
+        origin: AppUpdateTriggerOrigin,
         onStage: @escaping @Sendable (AppUpdateInstallStage, Double) -> Void
-    ) async throws -> AppUpdateInstallOutcome {
-        guard release.dmgAsset.downloadURL.scheme?.lowercased() == "https" else {
+    ) async throws -> AppUpdateStageOutcome {
+        guard isAllowedGitHubAssetURL(release.dmgAsset.downloadURL) else {
             throw GitHubReleaseUpdaterError.insecureDownloadURL(release.dmgAsset.downloadURL.absoluteString)
         }
         guard let sha256Asset = release.sha256Asset else {
             let detail = "Missing .sha256 checksum asset for \(release.tagName)"
-            AppLogCenter.shared.error(category: .app, source: logSource, "Aborted update install: \(detail)")
+            AppLogCenter.shared.error(category: .app, source: logSource, "Aborted update stage: \(detail)")
             throw GitHubReleaseUpdaterError.checksumVerificationFailed(detail)
         }
-        guard sha256Asset.downloadURL.scheme?.lowercased() == "https" else {
+        guard isAllowedGitHubAssetURL(sha256Asset.downloadURL) else {
             throw GitHubReleaseUpdaterError.insecureDownloadURL(sha256Asset.downloadURL.absoluteString)
         }
         if release.dmgAsset.size > maxDownloadBytes {
             throw GitHubReleaseUpdaterError.downloadSizeExceeded(limitBytes: maxDownloadBytes)
         }
 
+        let standardizedBundleURL = currentBundleURL.standardizedFileURL
+        let canSwapInPlace = canPerformInPlaceSwap(for: standardizedBundleURL)
+        if origin == .automatic && !canSwapInPlace {
+            AppLogCenter.shared.info(
+                category: .app,
+                source: logSource,
+                "Skipped automatic background download for \(release.tagName): bundle path is not in-place swappable"
+            )
+            return .skippedNonWritableTarget
+        }
+
         let fm = FileManager.default
-        let workDir = fm.temporaryDirectory
-            .appendingPathComponent("himalaya-update-\(UUID().uuidString)", isDirectory: true)
-        try fm.createDirectory(at: workDir, withIntermediateDirectories: true)
+        try AtomicFileStore.rejectIfSymlink(at: stagingRootURL)
+        try fm.createDirectory(
+            at: stagingRootURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try AtomicFileStore.rejectIfSymlink(at: stagingRootURL)
+
+        let workDir = stagingRootURL.appendingPathComponent("work-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         var preserveWorkDir = false
         defer {
             if !preserveWorkDir {
-                removeItemIfExists(at: workDir, label: "updater temporary directory")
+                removeItemIfExists(at: workDir, label: "updater temporary work directory")
             }
         }
 
-        let session = try makeEphemeralSession(
-            proxyConfig: proxyConfig,
-            requestTimeout: 30,
-            resourceTimeout: 600
-        )
-        defer { session.invalidateAndCancel() }
+        let session: URLSession
+        do {
+            session = try ProxyAwareHTTPClient.makeEphemeralSession(
+                route: route,
+                allowedHosts: allowedGitHubHosts,
+                requestTimeout: 30,
+                resourceTimeout: 600
+            )
+        } catch let error as HTTPClientError {
+            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
+        }
+        defer { session.finishTasksAndInvalidate() }
 
         let safeDMGName = sanitizedFilename(release.dmgAsset.name, fallback: "Himalaya-\(release.tagName).dmg")
         let dmgFileURL = workDir.appendingPathComponent(safeDMGName, isDirectory: false)
 
-        // Stage 1: Stream DMG download with strict size cap and progress reporting
+        // Stage 1: Chunked streaming DMG download with single-pass SHA-256 computation
         onStage(.downloading, 0.0)
         AppLogCenter.shared.info(
             category: .app,
             source: logSource,
-            "Downloading \(release.tagName) (\(safeDMGName))\(proxyConfig != nil ? " via proxy" : "")"
+            "Downloading \(release.tagName) (\(safeDMGName)) via \(routeDescription(route))"
         )
-        try await streamDownload(
-            from: release.dmgAsset.downloadURL,
-            to: dmgFileURL,
-            expectedAssetSize: release.dmgAsset.size,
-            maxBytes: maxDownloadBytes,
-            session: session
-        ) { progress in
-            onStage(.downloading, progress)
+        var dmgRequest = URLRequest(url: release.dmgAsset.downloadURL)
+        dmgRequest.httpMethod = "GET"
+        dmgRequest.timeoutInterval = 30
+        dmgRequest.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
+
+        let downloadResult: HTTPFileDownloadResult
+        do {
+            downloadResult = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: dmgRequest,
+                to: dmgFileURL,
+                using: session,
+                allowedHosts: allowedGitHubHosts,
+                expectedAssetSize: release.dmgAsset.size,
+                maxBytes: maxDownloadBytes
+            ) { progress in
+                onStage(.downloading, progress)
+            }
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as HTTPClientError {
+            switch error {
+            case .responseTooLarge(let limit):
+                throw GitHubReleaseUpdaterError.downloadSizeExceeded(limitBytes: limit)
+            case .insecureURL(let url):
+                throw GitHubReleaseUpdaterError.insecureDownloadURL(url)
+            default:
+                throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
+            }
         }
         onStage(.downloading, 1.0)
 
-        // Stage 2: Fail-closed SHA-256 checksum verification
+        // Stage 2: Fail-closed SHA-256 checksum verification (reusing single-pass digest)
         onStage(.verifyingChecksum, 0.0)
         AppLogCenter.shared.info(
             category: .app,
             source: logSource,
             "Verifying SHA-256 checksum using \(sha256Asset.name)"
         )
-        let checksumText = try await downloadTextFile(
-            from: sha256Asset.downloadURL,
-            maxBytes: maxChecksumBytes,
-            session: session
-        )
-        try verifySHA256(
-            fileURL: dmgFileURL,
+        var checksumRequest = URLRequest(url: sha256Asset.downloadURL)
+        checksumRequest.httpMethod = "GET"
+        checksumRequest.timeoutInterval = 20
+        checksumRequest.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
+
+        let checksumResponse: HTTPByteResponse
+        do {
+            checksumResponse = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: checksumRequest,
+                using: session,
+                allowedHosts: allowedGitHubHosts,
+                maxBytes: maxChecksumBytes
+            )
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as HTTPClientError {
+            switch error {
+            case .responseTooLarge:
+                throw GitHubReleaseUpdaterError.checksumVerificationFailed("Checksum file exceeds size limit")
+            case .insecureURL(let url):
+                throw GitHubReleaseUpdaterError.insecureDownloadURL(url)
+            default:
+                throw GitHubReleaseUpdaterError.networkFailed("Checksum download failed: \(error.localizedDescription)")
+            }
+        }
+        guard (200...299).contains(checksumResponse.statusCode) else {
+            throw GitHubReleaseUpdaterError.networkFailed("Checksum download HTTP \(checksumResponse.statusCode)")
+        }
+        guard let checksumText = String(data: checksumResponse.data, encoding: .utf8) else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Checksum file is not valid UTF-8")
+        }
+        guard verifySHA256Digest(
+            actualHex: downloadResult.sha256Hex,
             checksumFileText: checksumText,
             expectedFilename: release.dmgAsset.name
-        )
-        AppLogCenter.shared.info(
-            category: .app,
-            source: logSource,
-            "SHA-256 verified for \(safeDMGName)"
-        )
+        ) else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Digest mismatch for \(release.dmgAsset.name)")
+        }
+        AppLogCenter.shared.info(category: .app, source: logSource, "SHA-256 verified for \(safeDMGName)")
         onStage(.verifyingChecksum, 1.0)
 
         // Stage 3: Mount DMG read-only (-nobrowse -readonly -plist)
@@ -444,9 +583,7 @@ public enum GitHubReleaseUpdater {
         let mountPoint = try await mountDMGReadOnly(at: dmgFileURL)
         onStage(.mountingDMG, 1.0)
 
-        let stagedDir = workDir.appendingPathComponent("staged", isDirectory: true)
-        let stagedAppURL = stagedDir.appendingPathComponent("Himalaya.app", isDirectory: true)
-
+        let stagedBundleInWorkDir = workDir.appendingPathComponent("Himalaya.app", isDirectory: true)
         do {
             // Stage 4: Locate Himalaya.app and verify strict code signature + signing identity
             onStage(.verifyingSignature, 0.0)
@@ -456,59 +593,26 @@ public enum GitHubReleaseUpdater {
                 source: logSource,
                 "Verifying code signature of \(mountedAppURL.lastPathComponent)"
             )
-            try await verifyCodeSignature(of: mountedAppURL, currentBundleURL: currentBundleURL)
+            try await verifyCodeSignature(of: mountedAppURL, currentBundleURL: standardizedBundleURL)
             onStage(.verifyingSignature, 1.0)
 
             // Stage 5: Stage via ditto and strip quarantine attribute
             onStage(.stagingApp, 0.0)
-            try fm.createDirectory(at: stagedDir, withIntermediateDirectories: true)
-            try await stageAppBundle(from: mountedAppURL, to: stagedAppURL)
+            try await stageAppBundle(from: mountedAppURL, to: stagedBundleInWorkDir)
             onStage(.stagingApp, 1.0)
         } catch {
             await detachDMG(at: mountPoint)
             throw error
         }
 
-        // Always detach DMG once staging is finished
         await detachDMG(at: mountPoint)
 
-        // Stage 6: Schedule atomic in-place swap or prepare verified DMG installer fallback
-        onStage(.schedulingSwap, 0.0)
-        let standardizedBundleURL = currentBundleURL.standardizedFileURL
-        if canPerformInPlaceSwap(for: standardizedBundleURL) {
-            let scriptText = buildSwapScript(
-                pid: ProcessInfo.processInfo.processIdentifier,
-                targetAppURL: standardizedBundleURL,
-                stagedAppURL: stagedAppURL,
-                workDirURL: workDir
-            )
-            let scriptURL = workDir.appendingPathComponent("himalaya-swap.sh", isDirectory: false)
-            do {
-                try AtomicFileStore.writeAtomically(Data(scriptText.utf8), to: scriptURL, permissions: 0o700)
-                try launchDetachedShellScript(at: scriptURL)
-            } catch {
-                AppLogCenter.shared.error(
-                    category: .app,
-                    source: logSource,
-                    "Failed launching atomic swap script: \(error.localizedDescription)"
-                )
-                throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(error.localizedDescription)
-            }
-
-            // Detached script owns workDir cleanup after relaunching the updated app.
-            preserveWorkDir = true
-            AppLogCenter.shared.info(
-                category: .app,
-                source: logSource,
-                "Scheduled atomic swap for \(standardizedBundleURL.lastPathComponent) (\(release.tagName))"
-            )
-            onStage(.schedulingSwap, 1.0)
-            return .scheduledRelaunch(targetAppURL: standardizedBundleURL)
-        } else {
+        // Non-writable / dev / /Volumes fallback (manual trigger only; automatic returned earlier)
+        if !canSwapInPlace {
             let installerURL = try preserveVerifiedDMG(
                 from: dmgFileURL,
                 filename: safeDMGName,
-                stagedDir: stagedDir,
+                stagedAppURL: stagedBundleInWorkDir,
                 preserveWorkDir: &preserveWorkDir
             )
             AppLogCenter.shared.info(
@@ -516,9 +620,232 @@ public enum GitHubReleaseUpdater {
                 source: logSource,
                 "Prepared verified installer DMG at \(installerURL.path)"
             )
-            onStage(.schedulingSwap, 1.0)
             return .openedInstaller(dmgURL: installerURL)
         }
+
+        // Compute critical-file SHA-256 manifest to defeat TOCTOU tampering between staging and apply.
+        let criticalHashes = try computeBundleIntegrityManifest(at: stagedBundleInWorkDir)
+        let manifest = StagedUpdateManifest(
+            release: release,
+            dmgSHA256: downloadResult.sha256Hex,
+            stagedAppRelativePath: "Himalaya.app",
+            criticalFileHashes: criticalHashes
+        )
+
+        // Atomically promote verified app bundle into `stagingRootURL/Himalaya.app` and persist manifest.
+        let finalAppURL = stagingRootURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let manifestURL = stagingRootURL.appendingPathComponent("staged-manifest.json", isDirectory: false)
+        try AtomicFileStore.rejectIfSymlink(at: finalAppURL)
+        try AtomicFileStore.rejectIfSymlink(at: manifestURL)
+
+        if fm.fileExists(atPath: finalAppURL.path) {
+            _ = try fm.replaceItemAt(
+                finalAppURL,
+                withItemAt: stagedBundleInWorkDir,
+                backupItemName: nil,
+                options: [.usingNewMetadataOnly]
+            )
+        } else {
+            try fm.moveItem(at: stagedBundleInWorkDir, to: finalAppURL)
+        }
+        try AtomicFileStore.writeJSON(manifest, to: manifestURL, permissions: 0o600)
+
+        AppLogCenter.shared.info(
+            category: .app,
+            source: logSource,
+            "Staged verified update \(release.tagName) with \(criticalHashes.count) hashed critical files"
+        )
+        return .staged(manifest: manifest, stagedAppURL: finalAppURL, stagingRootURL: stagingRootURL)
+    }
+
+    /// Backward-compatible one-shot download + install convenience wrapper.
+    public static func downloadAndInstall(
+        release: GitHubReleaseInfo,
+        currentBundleURL: URL,
+        proxyConfig: ProxyConfig? = nil,
+        onStage: @escaping @Sendable (AppUpdateInstallStage, Double) -> Void
+    ) async throws -> AppUpdateInstallOutcome {
+        let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
+        let tempStaging = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-update-\(UUID().uuidString)", isDirectory: true)
+        let outcome = try await stageUpdate(
+            release: release,
+            currentBundleURL: currentBundleURL,
+            stagingRootURL: tempStaging,
+            route: route,
+            origin: .manual,
+            onStage: onStage
+        )
+        switch outcome {
+        case .openedInstaller(let dmgURL):
+            return .openedInstaller(dmgURL: dmgURL)
+        case .skippedNonWritableTarget:
+            throw GitHubReleaseUpdaterError.appStagingFailed("Current application bundle is not writable")
+        case .staged(let manifest, let stagedAppURL, let stagingRootURL):
+            onStage(.schedulingSwap, 0.0)
+            let target = try await scheduleStagedRelaunchSwap(
+                manifest: manifest,
+                stagedAppURL: stagedAppURL,
+                stagingRootURL: stagingRootURL,
+                currentBundleURL: currentBundleURL
+            )
+            onStage(.schedulingSwap, 1.0)
+            return .scheduledRelaunch(targetAppURL: target)
+        }
+    }
+
+    // MARK: - Final Pre-Swap Verification & Atomic Swap (Relaunch / Sync-On-Quit)
+
+    /// Re-verifies the staged bundle immediately before replacing the live app:
+    /// checks symlink absence, verifies every critical-file SHA-256 against the persisted manifest
+    /// (defeating Ad-Hoc re-sign TOCTOU), and runs `codesign --verify --deep --strict` + signing identity parity.
+    public static func verifyStagedBundleBeforeApply(
+        manifest: StagedUpdateManifest,
+        stagedAppURL: URL,
+        currentBundleURL: URL
+    ) async throws {
+        try AtomicFileStore.rejectIfSymlink(at: stagedAppURL)
+        try verifyBundleIntegrityManifest(manifest.criticalFileHashes, at: stagedAppURL)
+        try await verifyCodeSignature(of: stagedAppURL, currentBundleURL: currentBundleURL)
+    }
+
+    /// Performs a synchronous, microsecond-level same-volume atomic swap during clean app exit
+    /// (`applicationWillTerminate`, when the system is NOT shutting down).
+    ///
+    /// Zero background shell scripts, zero race with immediate relaunch, zero power-off bricking.
+    /// Returns `true` if replacement completed atomically, or `false` if skipped (e.g. cross-volume or non-writable).
+    @discardableResult
+    public static func applyStagedUpdateSyncOnQuit(
+        manifest: StagedUpdateManifest,
+        stagedAppURL: URL,
+        stagingRootURL: URL,
+        currentBundleURL: URL
+    ) -> Bool {
+        let targetAppURL = currentBundleURL.standardizedFileURL
+        guard canPerformInPlaceSwap(for: targetAppURL) else {
+            return false
+        }
+        guard isSameVolume(stagedAppURL, targetAppURL.deletingLastPathComponent()) else {
+            AppLogCenter.shared.info(
+                category: .app,
+                source: logSource,
+                "Skipped sync-on-quit swap: staged bundle and target app reside on different volumes"
+            )
+            return false
+        }
+
+        do {
+            try AtomicFileStore.rejectIfSymlink(at: stagedAppURL)
+            try AtomicFileStore.rejectIfSymlink(at: targetAppURL)
+            try verifyBundleIntegrityManifest(manifest.criticalFileHashes, at: stagedAppURL)
+
+            let fm = FileManager.default
+            _ = try fm.replaceItemAt(
+                targetAppURL,
+                withItemAt: stagedAppURL,
+                backupItemName: nil,
+                options: [.usingNewMetadataOnly]
+            )
+            removeItemIfExists(at: stagingRootURL, label: "consumed update staging directory")
+            AppLogCenter.shared.info(
+                category: .app,
+                source: logSource,
+                "Applied staged update \(manifest.release.tagName) atomically on quit"
+            )
+            return true
+        } catch {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "Sync-on-quit update swap failed (original app untouched): \(error.localizedDescription)"
+            )
+            return false
+        }
+    }
+
+    /// Re-verifies the staged bundle, guarantees same-volume staging, and launches a detached
+    /// rollback-safe atomic swap + relaunch script.
+    public static func scheduleStagedRelaunchSwap(
+        manifest: StagedUpdateManifest,
+        stagedAppURL: URL,
+        stagingRootURL: URL,
+        currentBundleURL: URL
+    ) async throws -> URL {
+        let targetAppURL = currentBundleURL.standardizedFileURL
+        guard canPerformInPlaceSwap(for: targetAppURL) else {
+            throw GitHubReleaseUpdaterError.appStagingFailed("Target application bundle is not writable for in-place swap")
+        }
+
+        try AtomicFileStore.rejectIfSymlink(at: targetAppURL)
+        let backupURL = URL(fileURLWithPath: targetAppURL.path + ".himalaya-backup", isDirectory: true)
+        try AtomicFileStore.rejectIfSymlink(at: backupURL)
+        try await verifyStagedBundleBeforeApply(
+            manifest: manifest,
+            stagedAppURL: stagedAppURL,
+            currentBundleURL: targetAppURL
+        )
+
+        // Ensure the final `mv "$STAGED" "$APP"` operates strictly within the same APFS volume
+        // so it executes as an atomic rename instead of a cross-volume copy.
+        let fm = FileManager.default
+        let swapWorkDir: URL
+        let swapStagedAppURL: URL
+        var crossVolumeTempDir: URL?
+        var swapLaunched = false
+        defer {
+            if !swapLaunched, let crossVolumeTempDir {
+                removeItemIfExists(at: crossVolumeTempDir, label: "aborted cross-volume swap directory")
+            }
+        }
+
+        if isSameVolume(stagedAppURL, targetAppURL.deletingLastPathComponent()) {
+            swapWorkDir = stagingRootURL
+            swapStagedAppURL = stagedAppURL
+        } else {
+            let sameVolDir = targetAppURL
+                .deletingLastPathComponent()
+                .appendingPathComponent(".himalaya-swap-\(UUID().uuidString)", isDirectory: true)
+            try AtomicFileStore.rejectIfSymlink(at: sameVolDir)
+            try fm.createDirectory(at: sameVolDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            crossVolumeTempDir = sameVolDir
+            let sameVolApp = sameVolDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+            try await stageAppBundle(from: stagedAppURL, to: sameVolApp)
+            try verifyBundleIntegrityManifest(manifest.criticalFileHashes, at: sameVolApp)
+            swapWorkDir = sameVolDir
+            swapStagedAppURL = sameVolApp
+        }
+
+        let scriptText = buildSwapScript(
+            pid: ProcessInfo.processInfo.processIdentifier,
+            targetAppURL: targetAppURL,
+            stagedAppURL: swapStagedAppURL,
+            workDirURL: swapWorkDir,
+            relaunch: true
+        )
+        let scriptURL = swapWorkDir.appendingPathComponent("himalaya-swap.sh", isDirectory: false)
+        do {
+            try AtomicFileStore.writeAtomically(Data(scriptText.utf8), to: scriptURL, permissions: 0o700)
+            try launchDetachedShellScript(at: scriptURL)
+            swapLaunched = true
+        } catch {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "Failed launching atomic swap script: \(error.localizedDescription)"
+            )
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(error.localizedDescription)
+        }
+
+        if crossVolumeTempDir != nil {
+            removeItemIfExists(at: stagingRootURL, label: "consumed cross-volume staging directory")
+        }
+
+        AppLogCenter.shared.info(
+            category: .app,
+            source: logSource,
+            "Scheduled atomic relaunch swap for \(targetAppURL.lastPathComponent) (\(manifest.release.tagName))"
+        )
+        return targetAppURL
     }
 
     // MARK: - Integrity Verification Helpers (Public & Testable)
@@ -557,6 +884,125 @@ public enum GitHubReleaseUpdater {
 
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Computes a deterministic SHA-256 manifest covering `Info.plist`, `_CodeSignature/CodeResources`,
+    /// all binaries in `Contents/MacOS`, and executable/dylib files in `Contents/Resources` & `Contents/Frameworks`.
+    public static func computeBundleIntegrityManifest(at appURL: URL) throws -> [String: String] {
+        let standardizedApp = appURL.standardizedFileURL
+        try AtomicFileStore.rejectIfSymlink(at: standardizedApp)
+
+        let fm = FileManager.default
+        let contentsURL = standardizedApp.appendingPathComponent("Contents", isDirectory: true)
+        try AtomicFileStore.rejectIfSymlink(at: contentsURL)
+        guard isNonSymlinkDirectory(at: contentsURL) else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged app bundle is missing Contents directory")
+        }
+
+        var hashes: [String: String] = [:]
+
+        func hashSingleFile(relativePath: String, required: Bool) throws {
+            let url = standardizedApp.appendingPathComponent(relativePath, isDirectory: false)
+            try AtomicFileStore.rejectIfSymlink(at: url)
+            if fm.fileExists(atPath: url.path) {
+                hashes[relativePath] = try sha256Hex(ofFileAt: url)
+            } else if required {
+                throw GitHubReleaseUpdaterError.checksumVerificationFailed("Missing required bundle file: \(relativePath)")
+            }
+        }
+
+        try hashSingleFile(relativePath: "Contents/Info.plist", required: true)
+        try hashSingleFile(relativePath: "Contents/_CodeSignature/CodeResources", required: false)
+
+        let macOSDir = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
+        try AtomicFileStore.rejectIfSymlink(at: macOSDir)
+        guard isNonSymlinkDirectory(at: macOSDir) else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged app bundle is missing Contents/MacOS")
+        }
+        let macOSFiles = try collectRegularFiles(under: macOSDir, relativeTo: standardizedApp)
+        guard !macOSFiles.isEmpty else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged app bundle contains no executable in Contents/MacOS")
+        }
+        for (relPath, fileURL) in macOSFiles {
+            hashes[relPath] = try sha256Hex(ofFileAt: fileURL)
+        }
+
+        let frameworksDir = contentsURL.appendingPathComponent("Frameworks", isDirectory: true)
+        try AtomicFileStore.rejectIfSymlink(at: frameworksDir)
+        if isNonSymlinkDirectory(at: frameworksDir) {
+            for (relPath, fileURL) in try collectRegularFiles(under: frameworksDir, relativeTo: standardizedApp) {
+                hashes[relPath] = try sha256Hex(ofFileAt: fileURL)
+            }
+        }
+
+        let resourcesDir = contentsURL.appendingPathComponent("Resources", isDirectory: true)
+        try AtomicFileStore.rejectIfSymlink(at: resourcesDir)
+        if isNonSymlinkDirectory(at: resourcesDir) {
+            for (relPath, fileURL) in try collectRegularFiles(under: resourcesDir, relativeTo: standardizedApp) {
+                let ext = fileURL.pathExtension.lowercased()
+                if ext == "dylib" || ext == "sh" || ext == "so" || fm.isExecutableFile(atPath: fileURL.path) {
+                    hashes[relPath] = try sha256Hex(ofFileAt: fileURL)
+                }
+            }
+        }
+
+        return hashes
+    }
+
+    /// Recomputes and verifies the critical-file SHA-256 manifest of a staged bundle fail-closed.
+    /// Detects both modified bytes AND newly injected executables/dylibs.
+    public static func verifyBundleIntegrityManifest(
+        _ expectedHashes: [String: String],
+        at appURL: URL
+    ) throws {
+        guard !expectedHashes.isEmpty else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Empty staged integrity manifest")
+        }
+        let actualHashes = try computeBundleIntegrityManifest(at: appURL)
+        guard actualHashes == expectedHashes else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Staged app bundle integrity manifest mismatch (possible local tampering)"
+            )
+        }
+    }
+
+    private static func collectRegularFiles(
+        under directoryURL: URL,
+        relativeTo bundleRoot: URL
+    ) throws -> [(String, URL)] {
+        let fm = FileManager.default
+        let rootPrefix = bundleRoot.standardizedFileURL.path + "/"
+        var results: [(String, URL)] = []
+
+        // Do NOT pass `.skipsHiddenFiles` so hidden dotfiles/executables/symlinks cannot bypass integrity hashing.
+        guard let enumerator = fm.enumerator(
+            at: directoryURL,
+            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
+            options: []
+        ) else {
+            return []
+        }
+
+        while let item = enumerator.nextObject() as? URL {
+            let standardized = item.standardizedFileURL
+            let values = try standardized.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
+            if values.isSymbolicLink == true {
+                throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                    "Refused unexpected symbolic link inside staged bundle: \(standardized.lastPathComponent)"
+                )
+            }
+            if values.isRegularFile == true {
+                if standardized.lastPathComponent == ".DS_Store" {
+                    continue
+                }
+                guard standardized.path.hasPrefix(rootPrefix) else {
+                    throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged file path escaped bundle root")
+                }
+                let relPath = String(standardized.path.dropFirst(rootPrefix.count))
+                results.append((relPath, standardized))
+            }
+        }
+        return results.sorted { $0.0 < $1.0 }
     }
 
     /// Verifies a file's SHA-256 digest against a `.sha256` / `.sha256sum` file text.
@@ -627,12 +1073,6 @@ public enum GitHubReleaseUpdater {
     }
 
     /// Validates that a candidate update bundle matches the running app's signing origin.
-    ///
-    /// - Enforces a non-empty candidate `CFBundleIdentifier`, matching `currentBundleIdentifier` when known.
-    /// - When the currently running app has a non-ad-hoc `TeamIdentifier` (non-empty and not `"not set"`),
-    ///   strictly requires the candidate's `TeamIdentifier` to match, blocking arbitrary third-party
-    ///   valid-signature replacement and downgrade-to-ad-hoc attacks.
-    /// - Preserves compatibility for local/CI ad-hoc builds paired with fail-closed `.sha256` verification.
     public static func validateUpdateSigningIdentity(
         currentBundleIdentifier: String?,
         candidateBundleIdentifier: String?,
@@ -695,7 +1135,8 @@ public enum GitHubReleaseUpdater {
         return nil
     }
 
-    /// Returns `true` when `bundleURL` is a `.app` bundle outside `/Volumes` whose parent directory is writable.
+    /// Returns `true` when `bundleURL` is a writable `.app` bundle outside `/Volumes`,
+    /// macOS AppTranslocation, `.build`, and `DerivedData`.
     public static func canPerformInPlaceSwap(for bundleURL: URL) -> Bool {
         let standardized = bundleURL.standardizedFileURL
         guard standardized.pathExtension.lowercased() == "app" else { return false }
@@ -703,21 +1144,52 @@ public enum GitHubReleaseUpdater {
         if path == "/Volumes" || path.hasPrefix("/Volumes/") {
             return false
         }
+        if path.contains("/AppTranslocation/") || path.contains("/.build/") || path.contains("/DerivedData/") {
+            return false
+        }
+        let fm = FileManager.default
         let parent = standardized.deletingLastPathComponent()
-        return FileManager.default.isWritableFile(atPath: parent.path)
+        guard fm.isWritableFile(atPath: parent.path) else {
+            return false
+        }
+        if fm.fileExists(atPath: path) {
+            var st = stat()
+            guard lstat(path, &st) == 0, (st.st_mode & S_IFMT) == S_IFDIR else {
+                return false
+            }
+            guard fm.isWritableFile(atPath: path) else {
+                return false
+            }
+        }
+        return true
     }
 
-    /// Builds a POSIX `/bin/sh` atomic swap script with rollback and single-quoted shell escaping.
+    /// Returns `true` when both URLs reside on the exact same filesystem volume (ensuring atomic rename).
+    public static func isSameVolume(_ lhs: URL, _ rhs: URL) -> Bool {
+        guard let lhsID = try? lhs.standardizedFileURL.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier,
+              let rhsID = try? rhs.standardizedFileURL.resourceValues(forKeys: [.volumeIdentifierKey]).volumeIdentifier
+        else {
+            return false
+        }
+        return lhsID.isEqual(rhsID)
+    }
+
+    /// Builds a POSIX `/bin/sh` atomic swap script with symlink guards, rollback, and single-quoted escaping.
     public static func buildSwapScript(
         pid: Int32,
         targetAppURL: URL,
         stagedAppURL: URL,
-        workDirURL: URL
+        workDirURL: URL,
+        relaunch: Bool = true
     ) -> String {
         let targetPath = targetAppURL.standardizedFileURL.path
         let backupPath = targetPath + ".himalaya-backup"
         let stagedPath = stagedAppURL.standardizedFileURL.path
         let workDirPath = workDirURL.standardizedFileURL.path
+
+        let relaunchBlock = relaunch
+            ? "/usr/bin/open -n \"$APP\" >/dev/null 2>&1 || true\n"
+            : ""
 
         return """
         #!/bin/sh
@@ -739,6 +1211,11 @@ public enum GitHubReleaseUpdater {
         done
 
         if kill -0 "$PID" 2>/dev/null; then
+            rm -rf "$WORKDIR" 2>/dev/null || true
+            exit 1
+        fi
+
+        if [ -L "$APP" ] || [ -L "$STAGED" ] || [ -L "$BACKUP" ]; then
             rm -rf "$WORKDIR" 2>/dev/null || true
             exit 1
         fi
@@ -765,192 +1242,33 @@ public enum GitHubReleaseUpdater {
 
         /usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
         /usr/bin/touch "$APP" 2>/dev/null || true
-        /usr/bin/open -n "$APP" >/dev/null 2>&1 || true
-
+        \(relaunchBlock)
         rm -rf "$BACKUP" "$WORKDIR" 2>/dev/null || true
         exit 0
         """
     }
 
-    // MARK: - Private Network & Subprocess Implementation
+    // MARK: - Private Subprocess & File Helpers
 
-    private static func validateRepository(_ repository: String) throws -> String {
-        let trimmed = repository.trimmingCharacters(in: .whitespacesAndNewlines)
-        let parts = trimmed.split(separator: "/", omittingEmptySubsequences: false)
-        guard parts.count == 2 else {
-            throw GitHubReleaseUpdaterError.invalidRepository(repository)
+    private static func isAllowedGitHubAssetURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased()
+        else {
+            return false
         }
-        for part in parts {
-            guard !part.isEmpty, part != ".", part != ".." else {
-                throw GitHubReleaseUpdaterError.invalidRepository(repository)
-            }
-            let valid = part.unicodeScalars.allSatisfy { scalar in
-                (scalar >= "0" && scalar <= "9")
-                    || (scalar >= "A" && scalar <= "Z")
-                    || (scalar >= "a" && scalar <= "z")
-                    || scalar == "." || scalar == "_" || scalar == "-"
-            }
-            guard valid else {
-                throw GitHubReleaseUpdaterError.invalidRepository(repository)
-            }
-        }
-        return trimmed
+        return allowedGitHubHosts.contains(host)
     }
 
-    private static func makeEphemeralSession(
-        proxyConfig: ProxyConfig?,
-        requestTimeout: TimeInterval,
-        resourceTimeout: TimeInterval
-    ) throws -> URLSession {
-        do {
-            return try ProxyAwareHTTPClient.makeEphemeralSession(
-                proxyConfig: proxyConfig,
-                requestTimeout: requestTimeout,
-                resourceTimeout: resourceTimeout
-            )
-        } catch let error as HTTPClientError {
-            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
+    private static func routeDescription(_ route: HTTPProxyRoute) -> String {
+        switch route {
+        case .direct:
+            return "direct"
+        case .systemProxy:
+            return "system-proxy"
+        case .appProxy(let config, let transport):
+            let port = transport == .httpConnect ? config.effectiveHttpsPort : config.effectiveSocksPort
+            return "app-proxy(\(transport.rawValue) \(config.normalizedHost):\(port))"
         }
-    }
-
-    private static func streamDownload(
-        from url: URL,
-        to destinationURL: URL,
-        expectedAssetSize: Int64,
-        maxBytes: Int64,
-        session: URLSession,
-        onProgress: @Sendable (Double) -> Void
-    ) async throws {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 30
-        request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
-
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await session.bytes(for: request)
-        } catch {
-            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
-        }
-
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw GitHubReleaseUpdaterError.networkFailed("Download HTTP \(http.statusCode)")
-        }
-
-        if response.expectedContentLength > maxBytes {
-            throw GitHubReleaseUpdaterError.downloadSizeExceeded(limitBytes: maxBytes)
-        }
-
-        let totalExpected: Int64 = response.expectedContentLength > 0
-            ? response.expectedContentLength
-            : expectedAssetSize
-
-        let fm = FileManager.default
-        if fm.fileExists(atPath: destinationURL.path) {
-            try fm.removeItem(at: destinationURL)
-        }
-        guard fm.createFile(atPath: destinationURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw GitHubReleaseUpdaterError.networkFailed("Failed creating temporary download file")
-        }
-
-        let handle = try FileHandle(forWritingTo: destinationURL)
-        defer {
-            do {
-                try handle.close()
-            } catch {
-                logger.debug("Failed closing download file handle: \(error.localizedDescription, privacy: .public)")
-            }
-        }
-
-        var buffer = Data()
-        buffer.reserveCapacity(streamChunkSize)
-        var receivedBytes: Int64 = 0
-        var lastReportedProgress: Double = 0.0
-
-        do {
-            for try await byte in bytes {
-                if receivedBytes >= maxBytes {
-                    throw GitHubReleaseUpdaterError.downloadSizeExceeded(limitBytes: maxBytes)
-                }
-                buffer.append(byte)
-                receivedBytes += 1
-
-                if buffer.count >= streamChunkSize {
-                    try Task.checkCancellation()
-                    try handle.write(contentsOf: buffer)
-                    buffer.removeAll(keepingCapacity: true)
-
-                    if totalExpected > 0 {
-                        let progress = min(Double(receivedBytes) / Double(totalExpected), 0.999)
-                        if progress - lastReportedProgress >= 0.01 {
-                            lastReportedProgress = progress
-                            onProgress(progress)
-                        }
-                    }
-                }
-            }
-
-            if !buffer.isEmpty {
-                try Task.checkCancellation()
-                try handle.write(contentsOf: buffer)
-                buffer.removeAll(keepingCapacity: false)
-            }
-        } catch let err as GitHubReleaseUpdaterError {
-            throw err
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
-        }
-    }
-
-    private static func downloadTextFile(
-        from url: URL,
-        maxBytes: Int64,
-        session: URLSession
-    ) async throws -> String {
-        var request = URLRequest(url: url)
-        request.httpMethod = "GET"
-        request.timeoutInterval = 20
-        request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
-
-        let bytes: URLSession.AsyncBytes
-        let response: URLResponse
-        do {
-            (bytes, response) = try await session.bytes(for: request)
-        } catch {
-            throw GitHubReleaseUpdaterError.networkFailed("Checksum download failed: \(error.localizedDescription)")
-        }
-
-        if let http = response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            throw GitHubReleaseUpdaterError.networkFailed("Checksum download HTTP \(http.statusCode)")
-        }
-        if response.expectedContentLength > maxBytes {
-            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Checksum file exceeds size limit")
-        }
-
-        var data = Data()
-        if response.expectedContentLength > 0 {
-            data.reserveCapacity(min(Int(response.expectedContentLength), Int(maxBytes)))
-        }
-        do {
-            for try await byte in bytes {
-                if Int64(data.count) >= maxBytes {
-                    throw GitHubReleaseUpdaterError.checksumVerificationFailed("Checksum file exceeds size limit")
-                }
-                data.append(byte)
-            }
-        } catch let err as GitHubReleaseUpdaterError {
-            throw err
-        } catch {
-            throw GitHubReleaseUpdaterError.networkFailed("Checksum download failed: \(error.localizedDescription)")
-        }
-
-        guard let text = String(data: data, encoding: .utf8) else {
-            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Checksum file is not valid UTF-8")
-        }
-        return text
     }
 
     private static func mountDMGReadOnly(at dmgURL: URL) async throws -> URL {
@@ -971,7 +1289,6 @@ public enum GitHubReleaseUpdater {
     }
 
     private static func detachDMG(at mountPoint: URL) async {
-        // Run in a detached task so cancellation of the caller never leaves a mounted volume behind.
         let path = mountPoint.path
         let output = await Task.detached(priority: .utility) {
             await AsyncProcessRunner.run(
@@ -1019,8 +1336,9 @@ public enum GitHubReleaseUpdater {
     }
 
     private static func extractSigningMetadata(
-        of bundleURL: URL
-    ) async -> (bundleIdentifier: String?, teamIdentifier: String?) {
+        of bundleURL: URL,
+        failClosedOnInspectFailure: Bool
+    ) async throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
         let standardizedURL = bundleURL.standardizedFileURL
         let bundleIdentifier = normalizedIdentifier(Bundle(url: standardizedURL)?.bundleIdentifier)
 
@@ -1034,9 +1352,13 @@ public enum GitHubReleaseUpdater {
             timeout: .seconds(15)
         )
         guard result.exitCode == 0 else {
-            logger.debug(
-                "codesign -dvv exited \(result.exitCode) for \(standardizedURL.lastPathComponent, privacy: .public)"
-            )
+            let detail = result.timedOut
+                ? "codesign -dvv timed out for \(standardizedURL.lastPathComponent)"
+                : "codesign -dvv exited \(result.exitCode) for \(standardizedURL.lastPathComponent)"
+            if failClosedOnInspectFailure && standardizedURL.pathExtension.lowercased() == "app" {
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
+            }
+            logger.debug("\(detail, privacy: .public)")
             return (bundleIdentifier, nil)
         }
 
@@ -1090,8 +1412,14 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
         }
 
-        let currentMetadata = await extractSigningMetadata(of: currentBundleURL)
-        let candidateMetadata = await extractSigningMetadata(of: appURL)
+        let currentMetadata = try await extractSigningMetadata(
+            of: currentBundleURL,
+            failClosedOnInspectFailure: true
+        )
+        let candidateMetadata = try await extractSigningMetadata(
+            of: appURL,
+            failClosedOnInspectFailure: true
+        )
         do {
             try validateUpdateSigningIdentity(
                 currentBundleIdentifier: currentMetadata.bundleIdentifier,
@@ -1152,6 +1480,8 @@ public enum GitHubReleaseUpdater {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
         proc.arguments = [scriptURL.path]
+        // Minimal clean environment to prevent DYLD_* or caller PATH injection.
+        proc.environment = ["PATH": "/usr/bin:/bin"]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice
@@ -1161,7 +1491,7 @@ public enum GitHubReleaseUpdater {
     private static func preserveVerifiedDMG(
         from dmgFileURL: URL,
         filename: String,
-        stagedDir: URL,
+        stagedAppURL: URL,
         preserveWorkDir: inout Bool
     ) throws -> URL {
         let fm = FileManager.default
@@ -1180,8 +1510,7 @@ public enum GitHubReleaseUpdater {
             }
         }
 
-        // Fall back to retaining the verified DMG inside the temporary work directory (dropping staged app).
-        removeItemIfExists(at: stagedDir, label: "staged app directory")
+        removeItemIfExists(at: stagedAppURL, label: "staged app directory")
         preserveWorkDir = true
         return dmgFileURL
     }

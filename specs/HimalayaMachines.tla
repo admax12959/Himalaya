@@ -2,7 +2,7 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 (*
-  Formal specification of Himalaya's 8 explicit finite state machines:
+  Formal specification of Himalaya's 9 explicit finite state machines:
     1. LaunchGateMachine
     2. RuntimeBuildMachine
     3. OriginalAppGuardMachine
@@ -11,6 +11,7 @@ EXTENDS Naturals, Sequences, FiniteSets
     6. AppPresentationPolicyMachine
     7. UsageTelemetryMachine
     8. PricingCatalogMachine
+    9. AppUpdateMachine
 
   Mirrored exhaustively in Swift by Tests/HimalayaFormalTests/ExhaustiveBFSModelCheckerTests.swift.
 *)
@@ -270,5 +271,92 @@ PricingCatalogSafetyInvariant ==
     (* 7. Effect soundness: fetchRemote is ONLY emitted when entering refreshing with pendingForce = FALSE *)
     /\ (pricingLastEffect \in {"fetchRemote_auto", "fetchRemote_force"}
         => (pricingMode = "refreshing" /\ pricingPendingForce = FALSE))
+
+(***************************************************************************)
+(* 9. AppUpdateMachine                                                     *)
+(***************************************************************************)
+UpdateOrigins == {"automatic", "manual"}
+UpdateBaselines == {"none", "available", "stagedReady", "openedInstaller"}
+UpdateStages == {
+    "downloading",
+    "verifyingChecksum",
+    "mountingDMG",
+    "verifyingSignature",
+    "stagingApp",
+    "schedulingSwap"
+}
+UpdateFailureKinds == {
+    "proxyBlockedFailClosed",
+    "networkError",
+    "rateLimited",
+    "checksumFailed",
+    "signatureFailed",
+    "installFailed"
+}
+UpdateModes == {
+    "idle",
+    "upToDate",
+    "checking",
+    "downloading",
+    "backoff",
+    "failed",
+    "relaunchScheduled",
+    "installOnQuitCompleted"
+}
+UpdateEffects == {
+    "none",
+    "performCheck_auto",
+    "performCheck_manual",
+    "performStageDownload_auto",
+    "performStageDownload_manual",
+    "launchRelaunchSwap",
+    "performSyncSwapOnQuit"
+}
+
+VARIABLES
+    updateMode,
+    updateOrigin,
+    updateBaseline,
+    updateStage,
+    updatePendingManual,
+    updateFailureKind,
+    updateLastEffect,
+    updatePrevMode,
+    updatePrevBaseline,
+    updateLastEvent
+
+AppUpdateInit ==
+    /\ updateMode = "idle"
+    /\ updateOrigin = "automatic"
+    /\ updateBaseline = "none"
+    /\ updateStage = "downloading"
+    /\ updatePendingManual = FALSE
+    /\ updateFailureKind = "none"
+    /\ updateLastEffect = "none"
+    /\ updatePrevMode = "idle"
+    /\ updatePrevBaseline = "none"
+    /\ updateLastEvent = "init"
+
+AppUpdateSafetyInvariant ==
+    (* 1. Strictly finite non-recursive control-plane domain *)
+    /\ updateMode \in UpdateModes
+    /\ updateBaseline \in UpdateBaselines
+    /\ updateLastEffect \in UpdateEffects
+    (* 2. Staged non-degradation: stagedReady is never lost by check/download failure, backoff, or upToDate *)
+    /\ ((updatePrevBaseline = "stagedReady"
+            /\ updateLastEvent \notin {"reset", "invalidateStaged", "relaunchStagedRequested", "manualInstallRequested", "appWillTerminate_clean"})
+        => (updateBaseline = "stagedReady" \/ updateMode \in {"relaunchScheduled", "installOnQuitCompleted"}))
+    (* 3. Automatic silence & backoff: automatic checks in backoff NEVER trigger network I/O *)
+    /\ ((updatePrevMode = "backoff" /\ updateLastEvent = "autoCheckRequested")
+        => (updateMode = "backoff" /\ updateLastEffect = "none"))
+    (* 4. Zero double-swap terminal lock: terminal swap states NEVER emit another swap effect *)
+    /\ ((updatePrevMode \in {"relaunchScheduled", "installOnQuitCompleted"} /\ updateLastEvent /= "reset")
+        => (updateMode = updatePrevMode /\ updateLastEffect = "none"))
+    (* 5. Power-off safety: system power-off NEVER triggers synchronous swap on quit *)
+    /\ (updateLastEvent = "appWillTerminate_powerOff"
+        => updateLastEffect /= "performSyncSwapOnQuit")
+    (* 6. Effect soundness: swap effects occur iff entering their exact terminal swap state *)
+    /\ (updateLastEffect = "launchRelaunchSwap" => updateMode = "relaunchScheduled")
+    /\ (updateLastEffect = "performSyncSwapOnQuit" => updateMode = "installOnQuitCompleted")
 
 =============================================================================

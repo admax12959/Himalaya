@@ -1,0 +1,432 @@
+public import Foundation
+public import HimalayaCore
+import os
+
+/// Persisted GitHub Release ETag + check-throttle metadata (`updates/release-cache.json`).
+public struct PersistedUpdateCheckCache: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 1
+
+    public let schemaVersion: Int
+    public let repository: String
+    public let architecture: String
+    public let etag: String?
+    public let cachedRelease: GitHubReleaseInfo?
+    public let lastCheckedAt: Date
+    public let backoffUntil: Date?
+
+    public init(
+        schemaVersion: Int = PersistedUpdateCheckCache.currentSchemaVersion,
+        repository: String,
+        architecture: String,
+        etag: String?,
+        cachedRelease: GitHubReleaseInfo?,
+        lastCheckedAt: Date,
+        backoffUntil: Date? = nil
+    ) {
+        self.schemaVersion = schemaVersion
+        self.repository = repository
+        self.architecture = architecture
+        self.etag = etag
+        self.cachedRelease = cachedRelease
+        self.lastCheckedAt = lastCheckedAt
+        self.backoffUntil = backoffUntil
+    }
+}
+
+/// Snapshot returned on cold-start hydration of persisted update cache & staged bundles.
+public struct HydratedUpdateState: Sendable, Equatable {
+    public let stagedManifest: StagedUpdateManifest?
+    public let stagedAppURL: URL?
+    public let lastCheckedAt: Date?
+    public let backoffUntil: Date?
+
+    public init(
+        stagedManifest: StagedUpdateManifest?,
+        stagedAppURL: URL?,
+        lastCheckedAt: Date?,
+        backoffUntil: Date?
+    ) {
+        self.stagedManifest = stagedManifest
+        self.stagedAppURL = stagedAppURL
+        self.lastCheckedAt = lastCheckedAt
+        self.backoffUntil = backoffUntil
+    }
+}
+
+/// Actor managing persisted ETag caching, rate-limit backoff, cold-start stale staging cleanup,
+/// and integrity-checked staging/apply operations for Himalaya updates.
+public actor AppUpdateService {
+    public typealias CheckTransport = @Sendable (URLRequest, HTTPProxyRoute, Int64) async throws -> HTTPByteResponse
+
+    public static let defaultCheckInterval: TimeInterval = 24 * 60 * 60
+    public static let defaultBackoffInterval: TimeInterval = 30 * 60
+
+    private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "AppUpdateService")
+    private static let logSource = "AppUpdateService"
+
+    public static let defaultCheckTransport: CheckTransport = { request, route, maxBytes in
+        try await ProxyAwareHTTPClient.fetchBytesLimited(
+            request: request,
+            route: route,
+            allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+            maxBytes: maxBytes,
+            requestTimeout: 20,
+            resourceTimeout: 30
+        )
+    }
+
+    public nonisolated let paths: AppSupportPaths
+    public nonisolated let repository: String
+    public nonisolated let architecture: String
+    public nonisolated let checkInterval: TimeInterval
+    public nonisolated let defaultBackoffInterval: TimeInterval
+
+    private let checkTransport: CheckTransport
+    private var inMemoryCache: PersistedUpdateCheckCache?
+    private var hasHydratedCache: Bool = false
+
+    public init(
+        paths: AppSupportPaths = AppSupportPaths(),
+        repository: String = GitHubReleaseUpdater.defaultRepository,
+        architecture: String = GitHubReleaseUpdater.currentArchitecture,
+        checkInterval: TimeInterval = AppUpdateService.defaultCheckInterval,
+        defaultBackoffInterval: TimeInterval = AppUpdateService.defaultBackoffInterval,
+        checkTransport: @escaping CheckTransport = AppUpdateService.defaultCheckTransport
+    ) {
+        self.paths = paths
+        self.repository = repository
+        self.architecture = architecture
+        self.checkInterval = max(0, checkInterval)
+        self.defaultBackoffInterval = max(0, defaultBackoffInterval)
+        self.checkTransport = checkTransport
+    }
+
+    /// Hydrates persisted check metadata & verifies any staged update bundle on disk.
+    /// Automatically purges stale (`stagedVersion <= currentVersion`) or integrity-damaged staged bundles.
+    public func hydrateAndCleanup(
+        currentVersionString: String,
+        now: Date = Date()
+    ) -> HydratedUpdateState {
+        hydrateCacheIfNeeded()
+        sweepOrphanedWorkDirectories()
+
+        let currentVersion = AppSemanticVersion(parsing: currentVersionString)
+        let manifestURL = paths.updateStagedManifestURL
+        var validManifest: StagedUpdateManifest?
+        var validStagedAppURL: URL?
+
+        if FileManager.default.fileExists(atPath: manifestURL.path) {
+            do {
+                let manifest = try AtomicFileStore.readJSON(StagedUpdateManifest.self, from: manifestURL)
+                let stagedAppURL = paths.updateStagingDirectoryURL
+                    .appendingPathComponent(manifest.stagedAppRelativePath, isDirectory: true)
+                    .standardizedFileURL
+
+                if let currentVersion, manifest.release.version <= currentVersion {
+                    AppLogCenter.shared.info(
+                        category: .app,
+                        source: Self.logSource,
+                        "Purging obsolete staged update \(manifest.release.tagName) (running v\(currentVersion))"
+                    )
+                    clearStagingDirectory()
+                } else if manifest.schemaVersion == StagedUpdateManifest.currentSchemaVersion,
+                          stagedAppURL.path.hasPrefix(paths.updateStagingDirectoryURL.standardizedFileURL.path + "/") {
+                    try GitHubReleaseUpdater.verifyBundleIntegrityManifest(
+                        manifest.criticalFileHashes,
+                        at: stagedAppURL
+                    )
+                    validManifest = manifest
+                    validStagedAppURL = stagedAppURL
+                } else {
+                    clearStagingDirectory()
+                }
+            } catch {
+                Self.logger.warning("Clearing invalid/corrupted staged update: \(error.localizedDescription, privacy: .public)")
+                clearStagingDirectory()
+            }
+        }
+
+        let activeBackoffUntil: Date? = {
+            if let until = inMemoryCache?.backoffUntil, until > now {
+                return until
+            }
+            return nil
+        }()
+
+        return HydratedUpdateState(
+            stagedManifest: validManifest,
+            stagedAppURL: validStagedAppURL,
+            lastCheckedAt: inMemoryCache?.lastCheckedAt,
+            backoffUntil: activeBackoffUntil
+        )
+    }
+
+    /// Returns whether an automatic background check is due under the 24h throttle & backoff window.
+    public func isAutomaticCheckDue(now: Date = Date()) -> Bool {
+        hydrateCacheIfNeeded()
+        guard let cache = inMemoryCache else {
+            return true
+        }
+        if let backoffUntil = cache.backoffUntil, backoffUntil > now {
+            return false
+        }
+        return now.timeIntervalSince(cache.lastCheckedAt) >= checkInterval
+    }
+
+    /// Queries GitHub Releases `latest` endpoint with conditional `If-None-Match` (`ETag`) caching.
+    ///
+    /// - `304 Not Modified` consumes zero GitHub API rate-limit quota and reuses the verified cached release.
+    /// - `403`/`429` records `Retry-After` / `X-RateLimit-Reset` backoff to protect shared proxy IPs.
+    public func checkForUpdate(
+        currentVersionString: String,
+        route: HTTPProxyRoute,
+        now: Date = Date()
+    ) async throws -> AppUpdateCheckResult {
+        guard let currentVersion = AppSemanticVersion(parsing: currentVersionString) else {
+            throw GitHubReleaseUpdaterError.invalidVersion(currentVersionString)
+        }
+
+        let normalizedRepo = try GitHubReleaseUpdater.validateRepository(repository)
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(normalizedRepo)/releases/latest") else {
+            throw GitHubReleaseUpdaterError.invalidRepository(repository)
+        }
+
+        hydrateCacheIfNeeded()
+        let previousCache = matchingCache(repository: normalizedRepo)
+
+        var request = URLRequest(url: apiURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        request.cachePolicy = .reloadIgnoringLocalCacheData
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+
+        // Only attach `If-None-Match` when a matching parsed release is cached (guarantees 304 honesty).
+        if let previousCache,
+           previousCache.cachedRelease != nil,
+           let etag = previousCache.etag,
+           !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+
+        let response: HTTPByteResponse
+        do {
+            response = try await checkTransport(request, route, GitHubReleaseUpdater.maxAPIResponseBytes)
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch let error as HTTPClientError {
+            recordFailureBackoff(
+                repository: normalizedRepo,
+                previousCache: previousCache,
+                backoffSeconds: defaultBackoffInterval,
+                now: now
+            )
+            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
+        } catch {
+            recordFailureBackoff(
+                repository: normalizedRepo,
+                previousCache: previousCache,
+                backoffSeconds: defaultBackoffInterval,
+                now: now
+            )
+            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
+        }
+
+        // Case A: 304 Not Modified (zero GitHub API rate-limit consumption)
+        if response.statusCode == 304 {
+            guard let previousCache, let cachedRelease = previousCache.cachedRelease else {
+                throw GitHubReleaseUpdaterError.networkFailed("Unexpected HTTP 304 without cached release")
+            }
+
+            let updatedCache = PersistedUpdateCheckCache(
+                repository: normalizedRepo,
+                architecture: architecture,
+                etag: response.etag ?? previousCache.etag,
+                cachedRelease: cachedRelease,
+                lastCheckedAt: now,
+                backoffUntil: nil
+            )
+            persistCache(updatedCache)
+            return compare(release: cachedRelease, against: currentVersion)
+        }
+
+        // Case B: 403 / 429 Rate Limit Exceeded
+        if response.statusCode == 403 || response.statusCode == 429 {
+            let retryAfter = GitHubReleaseUpdater.computeRetryAfterSeconds(from: response, now: now)
+            let backoffSeconds = max(retryAfter ?? defaultBackoffInterval, 60)
+            recordFailureBackoff(
+                repository: normalizedRepo,
+                previousCache: previousCache,
+                backoffSeconds: backoffSeconds,
+                now: now
+            )
+            throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retryAfter)
+        }
+
+        guard (200...299).contains(response.statusCode) else {
+            recordFailureBackoff(
+                repository: normalizedRepo,
+                previousCache: previousCache,
+                backoffSeconds: defaultBackoffInterval,
+                now: now
+            )
+            throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
+        }
+
+        // Case C: 2xx fresh payload — parse & validate BEFORE committing ETag/cache.
+        let release: GitHubReleaseInfo
+        do {
+            release = try GitHubReleaseUpdater.parseLatestRelease(
+                from: response.data,
+                architecture: architecture
+            )
+        } catch {
+            recordFailureBackoff(
+                repository: normalizedRepo,
+                previousCache: previousCache,
+                backoffSeconds: defaultBackoffInterval,
+                now: now
+            )
+            throw error
+        }
+        let updatedCache = PersistedUpdateCheckCache(
+            repository: normalizedRepo,
+            architecture: architecture,
+            etag: response.etag,
+            cachedRelease: release,
+            lastCheckedAt: now,
+            backoffUntil: nil
+        )
+        persistCache(updatedCache)
+        return compare(release: release, against: currentVersion)
+    }
+
+    public func stageUpdate(
+        release: GitHubReleaseInfo,
+        currentBundleURL: URL,
+        route: HTTPProxyRoute,
+        origin: AppUpdateTriggerOrigin,
+        onStage: @escaping @Sendable (AppUpdateInstallStage, Double) -> Void
+    ) async throws -> AppUpdateStageOutcome {
+        try await GitHubReleaseUpdater.stageUpdate(
+            release: release,
+            currentBundleURL: currentBundleURL,
+            stagingRootURL: paths.updateStagingDirectoryURL,
+            route: route,
+            origin: origin,
+            onStage: onStage
+        )
+    }
+
+    public func scheduleRelaunchSwap(
+        manifest: StagedUpdateManifest,
+        stagedAppURL: URL,
+        currentBundleURL: URL
+    ) async throws -> URL {
+        try await GitHubReleaseUpdater.scheduleStagedRelaunchSwap(
+            manifest: manifest,
+            stagedAppURL: stagedAppURL,
+            stagingRootURL: paths.updateStagingDirectoryURL,
+            currentBundleURL: currentBundleURL
+        )
+    }
+
+    public func clearStagingDirectory() {
+        let fm = FileManager.default
+        let stagingDir = paths.updateStagingDirectoryURL
+        guard fm.fileExists(atPath: stagingDir.path) else { return }
+        do {
+            try fm.removeItem(at: stagingDir)
+        } catch {
+            Self.logger.warning("Failed clearing staging directory: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    /// Removes orphaned `work-*` directories left behind if an earlier download/mount crashed mid-flight.
+    private func sweepOrphanedWorkDirectories() {
+        let fm = FileManager.default
+        let stagingDir = paths.updateStagingDirectoryURL
+        guard let entries = try? fm.contentsOfDirectory(
+            at: stagingDir,
+            includingPropertiesForKeys: nil,
+            options: []
+        ) else {
+            return
+        }
+        for entry in entries where entry.lastPathComponent.hasPrefix("work-") {
+            do {
+                try fm.removeItem(at: entry)
+            } catch {
+                Self.logger.warning(
+                    "Failed sweeping orphaned update work dir \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func compare(
+        release: GitHubReleaseInfo,
+        against currentVersion: AppSemanticVersion
+    ) -> AppUpdateCheckResult {
+        if release.version > currentVersion {
+            return .available(release)
+        }
+        return .upToDate(current: currentVersion, latestTag: release.tagName)
+    }
+
+    private func matchingCache(repository: String) -> PersistedUpdateCheckCache? {
+        guard let cache = inMemoryCache,
+              cache.schemaVersion == PersistedUpdateCheckCache.currentSchemaVersion,
+              cache.repository == repository,
+              cache.architecture == architecture
+        else {
+            return nil
+        }
+        return cache
+    }
+
+    private func hydrateCacheIfNeeded() {
+        guard !hasHydratedCache else { return }
+        hasHydratedCache = true
+
+        let url = paths.updateCacheURL
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            let decoded = try AtomicFileStore.readJSON(PersistedUpdateCheckCache.self, from: url)
+            if decoded.schemaVersion == PersistedUpdateCheckCache.currentSchemaVersion {
+                inMemoryCache = decoded
+            }
+        } catch {
+            Self.logger.warning("Failed decoding update cache JSON: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private func recordFailureBackoff(
+        repository: String,
+        previousCache: PersistedUpdateCheckCache?,
+        backoffSeconds: TimeInterval,
+        now: Date
+    ) {
+        let updated = PersistedUpdateCheckCache(
+            repository: repository,
+            architecture: architecture,
+            etag: previousCache?.etag,
+            cachedRelease: previousCache?.cachedRelease,
+            lastCheckedAt: previousCache?.lastCheckedAt ?? .distantPast,
+            backoffUntil: now.addingTimeInterval(backoffSeconds)
+        )
+        persistCache(updated)
+    }
+
+    private func persistCache(_ cache: PersistedUpdateCheckCache) {
+        inMemoryCache = cache
+        do {
+            try AtomicFileStore.writeJSON(cache, to: paths.updateCacheURL, permissions: 0o600)
+        } catch {
+            Self.logger.warning("Failed persisting update cache JSON: \(error.localizedDescription, privacy: .public)")
+        }
+    }
+}

@@ -1,6 +1,8 @@
 public import Foundation
 public import HimalayaCore
+import CryptoKit
 import Network
+import os
 
 /// Typed error surface for `ProxyAwareHTTPClient`.
 public enum HTTPClientError: LocalizedError, Sendable, Equatable {
@@ -26,23 +28,86 @@ public enum HTTPClientError: LocalizedError, Sendable, Equatable {
     }
 }
 
+/// Transport protocol used when routing through Himalaya's configured proxy.
+public enum AppProxyTransport: String, Sendable, Equatable, Hashable {
+    /// SOCKS5 proxy on `ProxyConfig.effectiveSocksPort`.
+    case socks5
+    /// HTTP CONNECT tunnel on `ProxyConfig.effectiveHttpsPort` (resolves DNS remotely at the proxy).
+    case httpConnect
+}
+
+/// Explicit outbound routing mode for `ProxyAwareHTTPClient`.
+public enum HTTPProxyRoute: Sendable, Equatable {
+    /// Direct HTTPS without consulting macOS system proxy settings (`connectionProxyDictionary = [:]`).
+    case direct
+    /// Respects macOS system proxy / PAC settings (falls back to direct when none configured).
+    case systemProxy
+    /// Fail-closed routing strictly through Himalaya's configured proxy (`allowFailover = false`).
+    case appProxy(ProxyConfig, transport: AppProxyTransport = .socks5)
+}
+
 /// Bounded HTTP response snapshot returned by `ProxyAwareHTTPClient.fetchBytesLimited`.
 public struct HTTPByteResponse: Sendable, Equatable {
     public let statusCode: Int
     public let etag: String?
     public let data: Data
+    public let retryAfterSeconds: TimeInterval?
+    public let rateLimitResetEpoch: TimeInterval?
 
-    public init(statusCode: Int, etag: String?, data: Data) {
+    public init(
+        statusCode: Int,
+        etag: String?,
+        data: Data,
+        retryAfterSeconds: TimeInterval? = nil,
+        rateLimitResetEpoch: TimeInterval? = nil
+    ) {
         self.statusCode = statusCode
         self.etag = etag
         self.data = data
+        self.retryAfterSeconds = retryAfterSeconds
+        self.rateLimitResetEpoch = rateLimitResetEpoch
     }
 }
 
-/// Fail-closed redirect delegate that allows redirects only to `https://` destinations.
+/// Result of a bounded streaming file download via `ProxyAwareHTTPClient.downloadFileLimited`.
+public struct HTTPFileDownloadResult: Sendable, Equatable {
+    public let statusCode: Int
+    public let bytesWritten: Int64
+    public let sha256Hex: String
+
+    public init(statusCode: Int, bytesWritten: Int64, sha256Hex: String) {
+        self.statusCode = statusCode
+        self.bytesWritten = bytesWritten
+        self.sha256Hex = sha256Hex
+    }
+}
+
+/// Fail-closed redirect delegate that allows redirects only to `https://` destinations
+/// (and, when supplied, strictly within `allowedHosts`).
 public final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, Sendable {
-    public override init() {
+    public let allowedHosts: Set<String>?
+
+    public init(allowedHosts: Set<String>? = nil) {
+        if let allowedHosts {
+            self.allowedHosts = Set(allowedHosts.map { $0.lowercased() })
+        } else {
+            self.allowedHosts = nil
+        }
         super.init()
+    }
+
+    public func isAllowedURL(_ url: URL?) -> Bool {
+        guard let url,
+              url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased(),
+              !host.isEmpty
+        else {
+            return false
+        }
+        if let allowedHosts {
+            return allowedHosts.contains(host)
+        }
+        return true
     }
 
     public func urlSession(
@@ -52,7 +117,7 @@ public final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, 
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        if request.url?.scheme?.lowercased() == "https" {
+        if isAllowedURL(request.url) {
             completionHandler(request)
         } else {
             completionHandler(nil)
@@ -60,7 +125,7 @@ public final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, 
     }
 }
 
-/// Shared ephemeral HTTPS client with optional fail-closed SOCKS5 proxy routing and strict
+/// Shared ephemeral HTTPS client with optional fail-closed proxy routing and strict
 /// streaming response size caps.
 public enum ProxyAwareHTTPClient {
     public static let defaultMaxResponseBytes: Int64 = 16 * 1024 * 1024
@@ -68,50 +133,91 @@ public enum ProxyAwareHTTPClient {
 
     /// Builds an ephemeral `URLSession` protected by `HTTPSOnlyRedirectDelegate`.
     ///
-    /// When `proxyConfig` is supplied, configures a fail-closed SOCKS5 proxy
-    /// (`excludedDomains = []`, `allowFailover = false`) and disables ambient system proxy dicts.
-    ///
-    /// Callers MUST invoke `session.finishTasksAndInvalidate()` (or `invalidateAndCancel()`)
-    /// when finished to release the strong delegate reference.
+    /// Backward-compatible overload: `proxyConfig == nil` produces `.direct` (`connectionProxyDictionary = [:]`),
+    /// and a non-nil `proxyConfig` routes fail-closed via SOCKS5 (`proxyConfigurations.count == 1`).
     public static func makeEphemeralSession(
         proxyConfig: ProxyConfig? = nil,
         requestTimeout: TimeInterval = 20,
         resourceTimeout: TimeInterval = 60
     ) throws -> URLSession {
+        let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
+        return try makeEphemeralSession(
+            route: route,
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+    }
+
+    /// Builds an ephemeral `URLSession` using an explicit `HTTPProxyRoute` and optional HTTPS host allowlist.
+    ///
+    /// Explicitly disables `URLCache` so conditional `ETag` / `304 Not Modified` requests are never
+    /// intercepted by local cache state.
+    public static func makeEphemeralSession(
+        route: HTTPProxyRoute,
+        allowedHosts: Set<String>? = nil,
+        requestTimeout: TimeInterval = 20,
+        resourceTimeout: TimeInterval = 60
+    ) throws -> URLSession {
         let config = URLSessionConfiguration.ephemeral
+        config.urlCache = nil
+        config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = requestTimeout
         config.timeoutIntervalForResource = resourceTimeout
-        config.connectionProxyDictionary = [:]
 
-        if let proxyConfig {
+        switch route {
+        case .direct:
+            config.connectionProxyDictionary = [:]
+
+        case .systemProxy:
+            // Preserve macOS system proxy configuration (do not override connectionProxyDictionary).
+            break
+
+        case .appProxy(let proxyConfig, let transport):
+            config.connectionProxyDictionary = [:]
             do {
                 try proxyConfig.validate()
             } catch {
                 throw HTTPClientError.invalidProxyConfiguration("Invalid proxy configuration: \(error)")
             }
-            guard let port = NWEndpoint.Port(rawValue: UInt16(proxyConfig.effectiveSocksPort)) else {
-                throw HTTPClientError.invalidProxyConfiguration(
-                    "Invalid SOCKS5 proxy port \(proxyConfig.effectiveSocksPort)"
-                )
+
+            let rawHost = proxyConfig.normalizedHost
+            let effectiveHost = (rawHost.lowercased() == "localhost") ? "127.0.0.1" : rawHost
+            let rawPort: Int = switch transport {
+            case .socks5:
+                proxyConfig.effectiveSocksPort
+            case .httpConnect:
+                proxyConfig.effectiveHttpsPort
+            }
+
+            guard let port = NWEndpoint.Port(rawValue: UInt16(rawPort)) else {
+                throw HTTPClientError.invalidProxyConfiguration("Invalid proxy port \(rawPort)")
             }
             let endpoint = NWEndpoint.hostPort(
-                host: NWEndpoint.Host(proxyConfig.normalizedHost),
+                host: NWEndpoint.Host(effectiveHost),
                 port: port
             )
-            var proxy = ProxyConfiguration(socksv5Proxy: endpoint)
+            var proxy: ProxyConfiguration
+            switch transport {
+            case .socks5:
+                proxy = ProxyConfiguration(socksv5Proxy: endpoint)
+            case .httpConnect:
+                proxy = ProxyConfiguration(httpCONNECTProxy: endpoint, tlsOptions: nil)
+            }
             proxy.excludedDomains = []
             proxy.allowFailover = false
             config.proxyConfigurations = [proxy]
         }
 
-        return URLSession(configuration: config, delegate: HTTPSOnlyRedirectDelegate(), delegateQueue: nil)
+        return URLSession(
+            configuration: config,
+            delegate: HTTPSOnlyRedirectDelegate(allowedHosts: allowedHosts),
+            delegateQueue: nil
+        )
     }
 
     /// Streams an HTTPS response using an ephemeral session with chunked `URLSessionDataDelegate`
     /// delivery, aborting immediately with `HTTPClientError.responseTooLarge(limit:)` if the
     /// response body exceeds `maxBytes`.
-    ///
-    /// Cleanly handles `304 Not Modified` with empty `data` and extracted `ETag` header.
     public static func fetchBytesLimited(
         request: URLRequest,
         proxyConfig: ProxyConfig? = nil,
@@ -119,14 +225,40 @@ public enum ProxyAwareHTTPClient {
         requestTimeout: TimeInterval = 20,
         resourceTimeout: TimeInterval = 60
     ) async throws -> HTTPByteResponse {
-        try validateHTTPSRequest(request)
+        let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
+        return try await fetchBytesLimited(
+            request: request,
+            route: route,
+            allowedHosts: nil,
+            maxBytes: maxBytes,
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+    }
+
+    /// Streams an HTTPS response using an explicit `HTTPProxyRoute` and optional HTTPS host allowlist.
+    public static func fetchBytesLimited(
+        request: URLRequest,
+        route: HTTPProxyRoute,
+        allowedHosts: Set<String>? = nil,
+        maxBytes: Int64 = defaultMaxResponseBytes,
+        requestTimeout: TimeInterval = 20,
+        resourceTimeout: TimeInterval = 60
+    ) async throws -> HTTPByteResponse {
+        try validateHTTPSRequest(request, allowedHosts: allowedHosts)
         let session = try makeEphemeralSession(
-            proxyConfig: proxyConfig,
+            route: route,
+            allowedHosts: allowedHosts,
             requestTimeout: requestTimeout,
             resourceTimeout: resourceTimeout
         )
         defer { session.finishTasksAndInvalidate() }
-        return try await fetchBytesLimited(request: request, using: session, maxBytes: maxBytes)
+        return try await fetchBytesLimited(
+            request: request,
+            using: session,
+            allowedHosts: allowedHosts,
+            maxBytes: maxBytes
+        )
     }
 
     /// Streams an HTTPS response on a caller-provided `URLSession` using chunked
@@ -135,57 +267,196 @@ public enum ProxyAwareHTTPClient {
     public static func fetchBytesLimited(
         request: URLRequest,
         using session: URLSession,
+        allowedHosts: Set<String>? = nil,
         maxBytes: Int64 = defaultMaxResponseBytes
     ) async throws -> HTTPByteResponse {
-        try validateHTTPSRequest(request)
+        try validateHTTPSRequest(request, allowedHosts: allowedHosts)
         try Task.checkCancellation()
+
+        var sanitizedRequest = request
+        sanitizedRequest.cachePolicy = .reloadIgnoringLocalCacheData
 
         let effectiveLimit = max(0, maxBytes)
         let delegate = BoundedChunkedTransferDelegate(
             maxBytes: effectiveLimit,
-            maxInitialReserveBytes: maxInitialReserveBytes
+            maxInitialReserveBytes: maxInitialReserveBytes,
+            allowedHosts: allowedHosts
         )
 
         return try await withTaskCancellationHandler {
             try await withCheckedThrowingContinuation { continuation in
-                delegate.start(request: request, on: session, continuation: continuation)
+                delegate.start(request: sanitizedRequest, on: session, continuation: continuation)
             }
         } onCancel: {
             delegate.cancel()
         }
     }
 
-    private static func validateHTTPSRequest(_ request: URLRequest) throws {
-        guard let url = request.url,
+    /// Streams an HTTPS response directly to a file on disk using chunked `URLSessionDataDelegate`
+    /// delivery, computing a streaming SHA-256 digest in one pass, enforcing strict HTTPS + optional
+    /// host allowlist redirects, HTTP 2xx status gating, and `maxBytes` caps.
+    public static func downloadFileLimited(
+        request: URLRequest,
+        to destinationURL: URL,
+        route: HTTPProxyRoute,
+        allowedHosts: Set<String>? = nil,
+        expectedAssetSize: Int64 = 0,
+        maxBytes: Int64,
+        requestTimeout: TimeInterval = 30,
+        resourceTimeout: TimeInterval = 600,
+        onProgress: @escaping @Sendable (Double) -> Void = { _ in }
+    ) async throws -> HTTPFileDownloadResult {
+        try validateHTTPSRequest(request, allowedHosts: allowedHosts)
+        let session = try makeEphemeralSession(
+            route: route,
+            allowedHosts: allowedHosts,
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+        defer { session.finishTasksAndInvalidate() }
+        return try await downloadFileLimited(
+            request: request,
+            to: destinationURL,
+            using: session,
+            allowedHosts: allowedHosts,
+            expectedAssetSize: expectedAssetSize,
+            maxBytes: maxBytes,
+            onProgress: onProgress
+        )
+    }
+
+    /// Streams an HTTPS response directly to `destinationURL` on a caller-provided `URLSession`.
+    public static func downloadFileLimited(
+        request: URLRequest,
+        to destinationURL: URL,
+        using session: URLSession,
+        allowedHosts: Set<String>? = nil,
+        expectedAssetSize: Int64 = 0,
+        maxBytes: Int64,
+        onProgress: @escaping @Sendable (Double) -> Void = { _ in }
+    ) async throws -> HTTPFileDownloadResult {
+        try validateHTTPSRequest(request, allowedHosts: allowedHosts)
+        try Task.checkCancellation()
+
+        try AtomicFileStore.rejectIfSymlink(at: destinationURL)
+        let fm = FileManager.default
+        if fm.fileExists(atPath: destinationURL.path) {
+            try fm.removeItem(at: destinationURL)
+        }
+        guard fm.createFile(atPath: destinationURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            throw HTTPClientError.networkFailed("Failed creating download file at \(destinationURL.lastPathComponent)")
+        }
+
+        let handle: FileHandle
+        do {
+            handle = try FileHandle(forWritingTo: destinationURL)
+        } catch {
+            Self.removePartialFile(at: destinationURL)
+            throw HTTPClientError.networkFailed("Failed opening download file handle: \(error.localizedDescription)")
+        }
+
+        var sanitizedRequest = request
+        sanitizedRequest.cachePolicy = .reloadIgnoringLocalCacheData
+
+        let delegate = BoundedFileDownloadDelegate(
+            fileHandle: handle,
+            destinationURL: destinationURL,
+            expectedAssetSize: max(0, expectedAssetSize),
+            maxBytes: max(0, maxBytes),
+            allowedHosts: allowedHosts,
+            onProgress: onProgress
+        )
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(request: sanitizedRequest, on: session, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
+        }
+    }
+
+    fileprivate static func isURLAllowed(_ url: URL?, allowedHosts: Set<String>?) -> Bool {
+        guard let url,
               url.scheme?.lowercased() == "https",
-              let host = url.host,
+              let host = url.host?.lowercased(),
               !host.isEmpty
         else {
+            return false
+        }
+        if let allowedHosts {
+            return allowedHosts.contains(host)
+        }
+        return true
+    }
+
+    private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ProxyAwareHTTPClient")
+
+    fileprivate static func removePartialFile(at url: URL) {
+        guard FileManager.default.fileExists(atPath: url.path) else { return }
+        do {
+            try FileManager.default.removeItem(at: url)
+        } catch {
+            logger.debug("Failed removing partial download file at \(url.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)")
+        }
+    }
+
+    private static func validateHTTPSRequest(_ request: URLRequest, allowedHosts: Set<String>?) throws {
+        let normalizedHosts = allowedHosts.map { Set($0.map { $0.lowercased() }) }
+        guard isURLAllowed(request.url, allowedHosts: normalizedHosts) else {
             throw HTTPClientError.insecureURL(request.url?.absoluteString ?? "")
         }
+    }
+
+    fileprivate static func parseRateLimitHeaders(
+        from response: HTTPURLResponse
+    ) -> (retryAfterSeconds: TimeInterval?, rateLimitResetEpoch: TimeInterval?) {
+        var retryAfter: TimeInterval?
+        if let rawRetry = response.value(forHTTPHeaderField: "Retry-After")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawRetry.isEmpty,
+           let seconds = TimeInterval(rawRetry),
+           seconds.isFinite,
+           seconds >= 0 {
+            retryAfter = seconds
+        }
+
+        var resetEpoch: TimeInterval?
+        if let rawReset = response.value(forHTTPHeaderField: "X-RateLimit-Reset")?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawReset.isEmpty,
+           let epoch = TimeInterval(rawReset),
+           epoch.isFinite,
+           epoch > 0 {
+            resetEpoch = epoch
+        }
+
+        return (retryAfter, resetEpoch)
     }
 }
 
 /// Thread-safe per-task `URLSessionDataDelegate` that streams whole `Data` chunks with a strict
-/// `maxBytes` ceiling, immediate `304 Not Modified` short-circuit, HTTPS-only redirect enforcement,
-/// and deterministic single-resume `CheckedContinuation` semantics.
+/// `maxBytes` ceiling, immediate `304 Not Modified` short-circuit, HTTPS-only (+ host allowlist)
+/// redirect enforcement, and deterministic single-resume `CheckedContinuation` semantics.
 private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let maxBytes: Int64
     private let maxInitialReserveBytes: Int
+    private let allowedHosts: Set<String>?
     private let lock = NSLock()
 
     private var continuation: CheckedContinuation<HTTPByteResponse, any Error>?
     private var activeTask: URLSessionDataTask?
     private var httpResponse: HTTPURLResponse?
     private var etag: String?
+    private var retryAfterSeconds: TimeInterval?
+    private var rateLimitResetEpoch: TimeInterval?
     private var buffer = Data()
     private var receivedBytes: Int64 = 0
     private var isCancelled: Bool = false
     private var isFinished: Bool = false
 
-    init(maxBytes: Int64, maxInitialReserveBytes: Int) {
+    init(maxBytes: Int64, maxInitialReserveBytes: Int, allowedHosts: Set<String>?) {
         self.maxBytes = maxBytes
         self.maxInitialReserveBytes = maxInitialReserveBytes
+        self.allowedHosts = allowedHosts.map { Set($0.map { $0.lowercased() }) }
         super.init()
     }
 
@@ -235,7 +506,7 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        if request.url?.scheme?.lowercased() == "https" {
+        if ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts) {
             completionHandler(request)
         } else {
             completionHandler(nil)
@@ -271,6 +542,7 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
 
         let rawETag = http.value(forHTTPHeaderField: "ETag")?.trimmingCharacters(in: .whitespacesAndNewlines)
         let extractedETag = (rawETag?.isEmpty == false) ? rawETag : nil
+        let rateLimits = ProxyAwareHTTPClient.parseRateLimitHeaders(from: http)
 
         if http.statusCode == 304 {
             let cont = continuation
@@ -280,7 +552,15 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
             isFinished = true
             lock.unlock()
             completionHandler(.cancel)
-            cont?.resume(returning: HTTPByteResponse(statusCode: 304, etag: extractedETag, data: Data()))
+            cont?.resume(
+                returning: HTTPByteResponse(
+                    statusCode: 304,
+                    etag: extractedETag,
+                    data: Data(),
+                    retryAfterSeconds: rateLimits.retryAfterSeconds,
+                    rateLimitResetEpoch: rateLimits.rateLimitResetEpoch
+                )
+            )
             return
         }
 
@@ -298,6 +578,8 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
 
         self.httpResponse = http
         self.etag = extractedETag
+        self.retryAfterSeconds = rateLimits.retryAfterSeconds
+        self.rateLimitResetEpoch = rateLimits.rateLimitResetEpoch
         if response.expectedContentLength > 0 {
             let cappedExpected = min(response.expectedContentLength, maxBytes)
             let initialReserve = min(Int(cappedExpected), maxInitialReserveBytes)
@@ -367,9 +649,320 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
 
         let finalData = buffer
         let finalETag = etag
+        let finalRetryAfter = retryAfterSeconds
+        let finalRateReset = rateLimitResetEpoch
         buffer = Data()
         lock.unlock()
 
-        cont.resume(returning: HTTPByteResponse(statusCode: http.statusCode, etag: finalETag, data: finalData))
+        cont.resume(
+            returning: HTTPByteResponse(
+                statusCode: http.statusCode,
+                etag: finalETag,
+                data: finalData,
+                retryAfterSeconds: finalRetryAfter,
+                rateLimitResetEpoch: finalRateReset
+            )
+        )
+    }
+}
+
+/// Chunked streaming `URLSessionDataDelegate` that writes chunks directly to disk and computes
+/// SHA-256 on the fly with strict HTTPS/host redirect gating, 2xx status gating, and `maxBytes` caps.
+private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let destinationURL: URL
+    private let expectedAssetSize: Int64
+    private let maxBytes: Int64
+    private let allowedHosts: Set<String>?
+    private let onProgress: @Sendable (Double) -> Void
+    private let lock = NSLock()
+
+    private var fileHandle: FileHandle?
+    private var hasher = SHA256()
+    private var continuation: CheckedContinuation<HTTPFileDownloadResult, any Error>?
+    private var activeTask: URLSessionDataTask?
+    private var httpStatusCode: Int?
+    private var totalExpectedBytes: Int64
+    private var receivedBytes: Int64 = 0
+    private var lastReportedProgress: Double = 0.0
+    private var isCancelled: Bool = false
+    private var isFinished: Bool = false
+
+    init(
+        fileHandle: FileHandle,
+        destinationURL: URL,
+        expectedAssetSize: Int64,
+        maxBytes: Int64,
+        allowedHosts: Set<String>?,
+        onProgress: @escaping @Sendable (Double) -> Void
+    ) {
+        self.fileHandle = fileHandle
+        self.destinationURL = destinationURL
+        self.expectedAssetSize = expectedAssetSize
+        self.totalExpectedBytes = expectedAssetSize
+        self.maxBytes = maxBytes
+        self.allowedHosts = allowedHosts.map { Set($0.map { $0.lowercased() }) }
+        self.onProgress = onProgress
+        super.init()
+    }
+
+    func start(
+        request: URLRequest,
+        on session: URLSession,
+        continuation: CheckedContinuation<HTTPFileDownloadResult, any Error>
+    ) {
+        lock.lock()
+        if isCancelled || isFinished {
+            isFinished = true
+            let handle = fileHandle
+            fileHandle = nil
+            lock.unlock()
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            continuation.resume(throwing: CancellationError())
+            return
+        }
+
+        let task = session.dataTask(with: request)
+        task.delegate = self
+        self.continuation = continuation
+        self.activeTask = task
+        lock.unlock()
+
+        task.resume()
+    }
+
+    func cancel() {
+        lock.lock()
+        // If completion already claimed ownership (`isFinished == true`), never delete the finalized file.
+        guard !isFinished else {
+            isCancelled = true
+            lock.unlock()
+            return
+        }
+        isCancelled = true
+        let cont = continuation
+        continuation = nil
+        let task = activeTask
+        activeTask = nil
+        let handle = fileHandle
+        fileHandle = nil
+        isFinished = true
+        lock.unlock()
+
+        task?.cancel()
+        Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+        cont?.resume(throwing: CancellationError())
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        task: URLSessionTask,
+        willPerformHTTPRedirection response: HTTPURLResponse,
+        newRequest request: URLRequest,
+        completionHandler: @escaping @Sendable (URLRequest?) -> Void
+    ) {
+        if ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts) {
+            completionHandler(request)
+        } else {
+            completionHandler(nil)
+        }
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
+    ) {
+        lock.lock()
+        if isFinished || continuation == nil {
+            lock.unlock()
+            completionHandler(.cancel)
+            return
+        }
+
+        guard let http = response as? HTTPURLResponse else {
+            let cont = continuation
+            continuation = nil
+            activeTask = nil
+            let handle = fileHandle
+            fileHandle = nil
+            isFinished = true
+            lock.unlock()
+            completionHandler(.cancel)
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            cont?.resume(throwing: HTTPClientError.invalidHTTPResponse)
+            return
+        }
+
+        guard (200...299).contains(http.statusCode) else {
+            let cont = continuation
+            continuation = nil
+            activeTask = nil
+            let handle = fileHandle
+            fileHandle = nil
+            isFinished = true
+            lock.unlock()
+            completionHandler(.cancel)
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            cont?.resume(throwing: HTTPClientError.networkFailed("Download HTTP \(http.statusCode)"))
+            return
+        }
+
+        if response.expectedContentLength > maxBytes {
+            let cont = continuation
+            continuation = nil
+            activeTask = nil
+            let handle = fileHandle
+            fileHandle = nil
+            isFinished = true
+            lock.unlock()
+            completionHandler(.cancel)
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
+            return
+        }
+
+        self.httpStatusCode = http.statusCode
+        if response.expectedContentLength > 0 {
+            self.totalExpectedBytes = response.expectedContentLength
+        } else {
+            self.totalExpectedBytes = expectedAssetSize
+        }
+        lock.unlock()
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        var progressToReport: Double?
+        lock.lock()
+        if isFinished || continuation == nil {
+            lock.unlock()
+            return
+        }
+
+        let chunkLen = Int64(data.count)
+        let (nextTotal, overflow) = receivedBytes.addingReportingOverflow(chunkLen)
+        if overflow || nextTotal > maxBytes {
+            let cont = continuation
+            continuation = nil
+            let task = activeTask
+            activeTask = nil
+            let handle = fileHandle
+            fileHandle = nil
+            isFinished = true
+            lock.unlock()
+            task?.cancel()
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
+            return
+        }
+
+        guard let handle = fileHandle else {
+            let cont = continuation
+            continuation = nil
+            let task = activeTask
+            activeTask = nil
+            isFinished = true
+            lock.unlock()
+            task?.cancel()
+            cont?.resume(throwing: HTTPClientError.networkFailed("Download file handle closed unexpectedly"))
+            return
+        }
+
+        do {
+            try handle.write(contentsOf: data)
+        } catch {
+            let cont = continuation
+            continuation = nil
+            let task = activeTask
+            activeTask = nil
+            fileHandle = nil
+            isFinished = true
+            lock.unlock()
+            task?.cancel()
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            cont?.resume(throwing: HTTPClientError.networkFailed("Failed writing downloaded chunk: \(error.localizedDescription)"))
+            return
+        }
+
+        hasher.update(data: data)
+        receivedBytes = nextTotal
+
+        if totalExpectedBytes > 0 {
+            let progress = min(Double(receivedBytes) / Double(totalExpectedBytes), 0.999)
+            if progress - lastReportedProgress >= 0.01 {
+                lastReportedProgress = progress
+                progressToReport = progress
+            }
+        }
+        lock.unlock()
+
+        if let progressToReport {
+            onProgress(progressToReport)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
+        lock.lock()
+        guard !isFinished, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        continuation = nil
+        activeTask = nil
+        let handle = fileHandle
+        fileHandle = nil
+        isFinished = true
+
+        if let error {
+            let wasCancelled = isCancelled
+            lock.unlock()
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            if wasCancelled {
+                cont.resume(throwing: CancellationError())
+            } else {
+                cont.resume(throwing: HTTPClientError.networkFailed(error.localizedDescription))
+            }
+            return
+        }
+
+        guard let statusCode = httpStatusCode else {
+            lock.unlock()
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            cont.resume(throwing: HTTPClientError.invalidHTTPResponse)
+            return
+        }
+
+        let totalBytes = receivedBytes
+        let digestHex = hasher.finalize().map { String(format: "%02x", $0) }.joined()
+        lock.unlock()
+
+        do {
+            try handle?.synchronize()
+            try handle?.close()
+        } catch {
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            cont.resume(throwing: HTTPClientError.networkFailed("Failed finalizing download file: \(error.localizedDescription)"))
+            return
+        }
+
+        cont.resume(
+            returning: HTTPFileDownloadResult(
+                statusCode: statusCode,
+                bytesWritten: totalBytes,
+                sha256Hex: digestHex
+            )
+        )
+    }
+
+    private static func closeAndRemove(handle: FileHandle?, fileURL: URL) {
+        if let handle {
+            do {
+                try handle.close()
+            } catch {
+                // Handle may already be closed; proceed to remove partial file.
+            }
+        }
+        ProxyAwareHTTPClient.removePartialFile(at: fileURL)
     }
 }

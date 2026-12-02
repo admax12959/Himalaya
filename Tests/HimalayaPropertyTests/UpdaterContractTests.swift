@@ -116,83 +116,67 @@ struct UpdaterContractTests {
 
     // MARK: - AppUpdateMachine
 
-    @Test("AppUpdateMachine enforces explicit legal state transitions and rejects invalid jumps")
+    @Test("AppUpdateMachine enforces explicit legal transitions, staged non-degradation, and zero double-swap")
     func updateMachineTransitions() throws {
-        let release = makeSampleRelease(tag: "v0.5.2")
-        let current = try #require(AppSemanticVersion(parsing: "0.5.1"))
         var machine = AppUpdateMachine()
-        #expect(machine.state == .idle)
+        #expect(machine.state == .idle(baseline: .none))
         #expect(!machine.isBusy)
 
-        // Illegal events from idle are ignored
-        #expect(machine.transition(event: .beginInstall) == .idle)
-        #expect(machine.transition(event: .checkFoundUpdate(release)) == .idle)
-        #expect(machine.transition(event: .installScheduledRelaunch) == .idle)
+        // Illegal events from idle are pure no-ops
+        #expect(machine.transition(event: .manualInstallRequested) == .none)
+        #expect(machine.state == .idle(baseline: .none))
+        #expect(machine.transition(event: .checkFoundUpdate(autoDownloadEnabled: true)) == .none)
+        #expect(machine.transition(event: .relaunchStagedRequested) == .none)
+        #expect(machine.transition(event: .appWillTerminate(isPoweringOff: false)) == .none)
 
-        // Check -> upToDate -> re-check -> updateAvailable
-        #expect(machine.transition(event: .beginCheck) == .checking)
+        // Manual check -> upToDate -> auto check -> auto download -> stagedReady
+        #expect(machine.transition(event: .manualCheckRequested) == .performCheck(origin: .manual))
         #expect(machine.isBusy)
-        // Duplicate check while checking is a no-op
-        #expect(machine.transition(event: .beginCheck) == .checking)
-        #expect(machine.transition(event: .checkUpToDate(current: current, latestTag: "v0.5.1"))
-            == .upToDate(current: current, latestTag: "v0.5.1"))
-        #expect(!machine.isBusy)
+        #expect(machine.transition(event: .manualCheckRequested) == .none)
+        #expect(machine.transition(event: .checkUpToDate) == .none)
+        #expect(machine.state == .upToDate)
 
-        #expect(machine.transition(event: .beginCheck) == .checking)
-        #expect(machine.transition(event: .checkFoundUpdate(release)) == .updateAvailable(release))
+        // Background auto check finds update with autoDownloadEnabled -> starts background staging
+        #expect(machine.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        #expect(machine.transition(event: .checkFoundUpdate(autoDownloadEnabled: true)) == .performStageDownload(origin: .automatic))
+        #expect(machine.state == .downloading(origin: .automatic, baseline: .available, stage: .downloading))
 
-        // Begin install & walk all stages monotonically
-        #expect(machine.transition(event: .beginInstall)
-            == .installing(release: release, stage: .downloading, progress: 0.0))
-        #expect(machine.isBusy)
+        // Monotonic stage advancement blocks backward jumps
+        #expect(machine.transition(event: .stageAdvanced(.verifyingChecksum)) == .none)
+        #expect(machine.state == .downloading(origin: .automatic, baseline: .available, stage: .verifyingChecksum))
+        #expect(machine.transition(event: .stageAdvanced(.downloading)) == .none)
+        #expect(machine.state == .downloading(origin: .automatic, baseline: .available, stage: .verifyingChecksum))
+        #expect(machine.transition(event: .stageAdvanced(.stagingApp)) == .none)
 
-        // Cannot start another check while installing
-        #expect(machine.transition(event: .beginCheck)
-            == .installing(release: release, stage: .downloading, progress: 0.0))
+        // Background staging completes -> idle(.stagedReady), NEVER forcibly relaunches
+        #expect(machine.transition(event: .downloadStagedReady(relaunchImmediately: true)) == .none)
+        #expect(machine.state == .idle(baseline: .stagedReady))
 
-        // Clamping & monotonicity within stage
-        #expect(machine.transition(event: .installProgressed(stage: .downloading, progress: 0.45))
-            == .installing(release: release, stage: .downloading, progress: 0.45))
-        #expect(machine.transition(event: .installProgressed(stage: .downloading, progress: 0.20))
-            == .installing(release: release, stage: .downloading, progress: 0.45))
-        #expect(machine.transition(event: .installProgressed(stage: .downloading, progress: .nan))
-            == .installing(release: release, stage: .downloading, progress: 0.45))
-        #expect(machine.transition(event: .installProgressed(stage: .downloading, progress: 1.5))
-            == .installing(release: release, stage: .downloading, progress: 1.0))
+        // Automatic check failure while stagedReady goes to silent backoff WITHOUT losing stagedReady
+        #expect(machine.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        #expect(machine.transition(event: .checkFailed(reason: .networkError)) == .none)
+        #expect(machine.state == .backoff(baseline: .stagedReady, reason: .networkError))
+        // Auto check in backoff is no-op
+        #expect(machine.transition(event: .autoCheckRequested) == .none)
+        // Power-off termination NEVER triggers sync swap
+        #expect(machine.transition(event: .appWillTerminate(isPoweringOff: true)) == .none)
+        #expect(machine.state == .backoff(baseline: .stagedReady, reason: .networkError))
 
-        // Advance through remaining stages and verify backward stage jump is blocked
-        #expect(machine.transition(event: .installProgressed(stage: .verifyingChecksum, progress: 0.0))
-            == .installing(release: release, stage: .verifyingChecksum, progress: 0.0))
-        #expect(machine.transition(event: .installProgressed(stage: .downloading, progress: 0.5))
-            == .installing(release: release, stage: .verifyingChecksum, progress: 0.0))
-        #expect(machine.transition(event: .installProgressed(stage: .mountingDMG, progress: 1.0))
-            == .installing(release: release, stage: .mountingDMG, progress: 1.0))
-        #expect(machine.transition(event: .installProgressed(stage: .verifyingSignature, progress: 1.0))
-            == .installing(release: release, stage: .verifyingSignature, progress: 1.0))
-        #expect(machine.transition(event: .installProgressed(stage: .stagingApp, progress: 1.0))
-            == .installing(release: release, stage: .stagingApp, progress: 1.0))
-        #expect(machine.transition(event: .installProgressed(stage: .schedulingSwap, progress: 1.0))
-            == .installing(release: release, stage: .schedulingSwap, progress: 1.0))
+        // Explicit relaunch locks terminal state and blocks secondary termination swap
+        #expect(machine.transition(event: .relaunchStagedRequested) == .launchRelaunchSwap)
+        #expect(machine.state == .relaunchScheduled)
+        #expect(machine.transition(event: .appWillTerminate(isPoweringOff: false)) == .none)
+        #expect(machine.state == .relaunchScheduled)
+        #expect(machine.transition(event: .reset) == .none)
+        #expect(machine.state == .idle(baseline: .none))
 
-        // Complete with scheduled relaunch; check cannot override readyToRelaunch
-        #expect(machine.transition(event: .installScheduledRelaunch) == .readyToRelaunch(release))
-        #expect(machine.transition(event: .beginCheck) == .readyToRelaunch(release))
-        #expect(machine.transition(event: .reset) == .idle)
-
-        // Opened installer fallback & failure recovery paths
-        let installerURL = URL(fileURLWithPath: "/Users/test/Downloads/Himalaya-v0.5.2-macos-arm64.dmg")
-        _ = machine.transition(event: .beginCheck)
-        _ = machine.transition(event: .checkFoundUpdate(release))
-        _ = machine.transition(event: .beginInstall)
-        #expect(machine.transition(event: .installOpenedInstaller(installerURL: installerURL))
-            == .openedInstaller(release, installerURL: installerURL))
-        #expect(machine.transition(event: .beginCheck) == .checking)
-        #expect(machine.transition(event: .checkFailed("HTTP 503")) == .failed("HTTP 503"))
-        #expect(machine.transition(event: .beginCheck) == .checking)
-        _ = machine.transition(event: .checkFoundUpdate(release))
-        _ = machine.transition(event: .beginInstall)
-        #expect(machine.transition(event: .installFailed("SHA-256 mismatch")) == .failed("SHA-256 mismatch"))
-        #expect(machine.transition(event: .reset) == .idle)
+        // Clean quit (non-poweroff) with stagedReady emits sync-on-quit swap exactly once
+        #expect(machine.transition(event: .hydrateStagedReady) == .none)
+        #expect(machine.state == .idle(baseline: .stagedReady))
+        #expect(machine.transition(event: .appWillTerminate(isPoweringOff: false)) == .performSyncSwapOnQuit)
+        #expect(machine.state == .installOnQuitCompleted)
+        #expect(machine.transition(event: .appWillTerminate(isPoweringOff: false)) == .none)
+        #expect(machine.transition(event: .relaunchStagedRequested) == .none)
     }
 
     // MARK: - GitHub Release JSON Parsing & Architecture Matching
@@ -632,6 +616,420 @@ struct UpdaterContractTests {
                 currentBundleURL: writableApp
             ) { _, _ in }
         }
+
+        // Verify relaunch=false swap script omits `/usr/bin/open` and includes symlink guards
+        let noRelaunchScript = GitHubReleaseUpdater.buildSwapScript(
+            pid: 999_999,
+            targetAppURL: trickyTarget,
+            stagedAppURL: trickyStaged,
+            workDirURL: trickyWorkDir,
+            relaunch: false
+        )
+        #expect(!noRelaunchScript.contains("/usr/bin/open"))
+        #expect(noRelaunchScript.contains("[ -L \"$APP\" ]"))
+        let noRelaunchURL = tempDir.appendingPathComponent("check-swap-norelaunch.sh")
+        try Data(noRelaunchScript.utf8).write(to: noRelaunchURL)
+        let noRelaunchCheck = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: ["-n", noRelaunchURL.path],
+            timeout: .seconds(10)
+        )
+        #expect(noRelaunchCheck.exitCode == 0)
+
+        // AppTranslocation & .build paths must be rejected for in-place swap
+        #expect(!GitHubReleaseUpdater.canPerformInPlaceSwap(
+            for: URL(fileURLWithPath: "/private/var/folders/xx/T/AppTranslocation/ABC/d/Himalaya.app")
+        ))
+        #expect(!GitHubReleaseUpdater.canPerformInPlaceSwap(
+            for: tempDir.appendingPathComponent(".build/debug/Himalaya.app")
+        ))
+    }
+
+    // MARK: - Anti-TOCTOU Integrity Manifest & Sync-On-Quit Atomic Swap
+
+    @Test("Bundle integrity manifest detects 1-byte tampering, injected dylibs, and symlinks; sync-on-quit swaps atomically")
+    func bundleIntegrityManifestAndSyncSwapOnQuit() throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-manifest-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        func makeMockApp(at url: URL, version: String, binaryPayload: Data) throws {
+            let contents = url.appendingPathComponent("Contents", isDirectory: true)
+            let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+            let resources = contents.appendingPathComponent("Resources", isDirectory: true)
+            try fm.createDirectory(at: macOS, withIntermediateDirectories: true)
+            try fm.createDirectory(at: resources, withIntermediateDirectories: true)
+            try Data("<plist><dict><key>CFBundleShortVersionString</key><string>\(version)</string></dict></plist>".utf8)
+                .write(to: contents.appendingPathComponent("Info.plist"))
+            try binaryPayload.write(to: macOS.appendingPathComponent("Himalaya"))
+            try Data("dylib-v\(version)".utf8).write(to: resources.appendingPathComponent("libhimalaya_proxy.dylib"))
+        }
+
+        let liveApp = tempDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let stagingDir = tempDir.appendingPathComponent("staged", isDirectory: true)
+        let stagedApp = stagingDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
+        try makeMockApp(at: liveApp, version: "0.5.1", binaryPayload: Data("old-bin".utf8))
+        try makeMockApp(at: stagedApp, version: "0.5.2", binaryPayload: Data("new-bin-052".utf8))
+
+        let manifestHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedApp)
+        #expect(manifestHashes["Contents/Info.plist"] != nil)
+        #expect(manifestHashes["Contents/MacOS/Himalaya"] != nil)
+        #expect(manifestHashes["Contents/Resources/libhimalaya_proxy.dylib"] != nil)
+        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+
+        // 1. Tampering 1 byte in Mach-O must fail-closed
+        let binURL = stagedApp.appendingPathComponent("Contents/MacOS/Himalaya")
+        try Data("new-bin-053".utf8).write(to: binURL)
+        #expect {
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try Data("new-bin-052".utf8).write(to: binURL)
+        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+
+        // 2. Injecting an extra dylib must fail-closed
+        let evilDylib = stagedApp.appendingPathComponent("Contents/Resources/evil.dylib")
+        try Data("evil".utf8).write(to: evilDylib)
+        #expect {
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try fm.removeItem(at: evilDylib)
+
+        // 2b. Injecting a hidden executable in Contents/MacOS must fail-closed
+        let hiddenEvil = stagedApp.appendingPathComponent("Contents/MacOS/.hidden-payload")
+        try Data("hidden".utf8).write(to: hiddenEvil)
+        #expect {
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try fm.removeItem(at: hiddenEvil)
+
+        // 2c. Injecting a symbolic link for Contents/Frameworks must fail-closed (defeats symlink bypass)
+        let evilTarget = tempDir.appendingPathComponent("evil-frameworks", isDirectory: true)
+        try fm.createDirectory(at: evilTarget, withIntermediateDirectories: true)
+        let frameworksSymlink = stagedApp.appendingPathComponent("Contents/Frameworks")
+        try fm.createSymbolicLink(at: frameworksSymlink, withDestinationURL: evilTarget)
+        #expect {
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+        } throws: { _ in true }
+        // Sync-on-quit MUST refuse tampered bundle and leave liveApp completely untouched
+        let stagedManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "a", count: 64),
+            criticalFileHashes: manifestHashes
+        )
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: stagedManifest,
+            stagedAppURL: stagedApp,
+            stagingRootURL: stagingDir,
+            currentBundleURL: liveApp
+        ))
+        #expect(try Data(contentsOf: liveApp.appendingPathComponent("Contents/MacOS/Himalaya")) == Data("old-bin".utf8))
+        try fm.removeItem(at: frameworksSymlink)
+
+        // 3. Same-volume sync swap on quit atomically replaces liveApp and clears stagingDir
+        let swapped = GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: stagedManifest,
+            stagedAppURL: stagedApp,
+            stagingRootURL: stagingDir,
+            currentBundleURL: liveApp
+        )
+        #expect(swapped)
+        #expect(!fm.fileExists(atPath: stagingDir.path))
+        let replacedBinary = try Data(contentsOf: liveApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+        #expect(replacedBinary == Data("new-bin-052".utf8))
+    }
+
+    // MARK: - AppUpdateService (ETag 304, RateLimit Backoff, Stale Staging Cleanup)
+
+    @Test("AppUpdateService supports ETag 304 caching, 403/429 backoff, and stale staged bundle cleanup")
+    func updateServiceETagBackoffAndHydration() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-updatesvc-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let paths = AppSupportPaths(rootURL: tempRoot)
+        try paths.ensureBaseDirectories()
+
+        let releaseJSON = """
+        {
+          "tag_name": "v0.5.2",
+          "name": "Himalaya v0.5.2",
+          "body": "Notes",
+          "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.5.2",
+          "assets": [
+            {
+              "name": "Himalaya-v0.5.2-macos-arm64.dmg",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.5.2/Himalaya-v0.5.2-macos-arm64.dmg",
+              "size": 1024
+            },
+            {
+              "name": "Himalaya-v0.5.2-macos-arm64.dmg.sha256",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.5.2/Himalaya-v0.5.2-macos-arm64.dmg.sha256",
+              "size": 90
+            }
+          ]
+        }
+        """
+
+        actor StubCounter {
+            var callIndex = 0
+            var receivedIfNoneMatch: [String?] = []
+
+            func record(ifNoneMatch: String?) -> Int {
+                let idx = callIndex
+                callIndex += 1
+                receivedIfNoneMatch.append(ifNoneMatch)
+                return idx
+            }
+
+            func ifNoneMatch(at index: Int) -> String? {
+                receivedIfNoneMatch[index]
+            }
+        }
+        let counter = StubCounter()
+
+        let service = AppUpdateService(
+            paths: paths,
+            architecture: "arm64",
+            checkInterval: 3600,
+            defaultBackoffInterval: 600
+        ) { request, _, _ in
+            let idx = await counter.record(ifNoneMatch: request.value(forHTTPHeaderField: "If-None-Match"))
+
+            switch idx {
+            case 0:
+                return HTTPByteResponse(statusCode: 200, etag: "W/\"etag-052\"", data: Data(releaseJSON.utf8))
+            case 1:
+                return HTTPByteResponse(statusCode: 304, etag: "W/\"etag-052\"", data: Data())
+            default:
+                return HTTPByteResponse(statusCode: 403, etag: nil, data: Data(), retryAfterSeconds: 1800)
+            }
+        }
+
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+        // Call 0: 200 OK -> available v0.5.2, persists ETag
+        let res0 = try await service.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t0)
+        guard case .available(let rel0) = res0 else {
+            Issue.record("Expected available update on 200 OK")
+            return
+        }
+        #expect(rel0.tagName == "v0.5.2")
+        #expect(await !service.isAutomaticCheckDue(now: t0.addingTimeInterval(100)))
+        #expect(await service.isAutomaticCheckDue(now: t0.addingTimeInterval(3601)))
+
+        // Call 1: 304 Not Modified -> sends If-None-Match, reuses cached release without quota loss
+        let res1 = try await service.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t0.addingTimeInterval(4000))
+        guard case .available(let rel1) = res1 else {
+            Issue.record("Expected cached available update on 304 Not Modified")
+            return
+        }
+        #expect(rel1.tagName == "v0.5.2")
+        #expect(await counter.ifNoneMatch(at: 0) == nil)
+        #expect(await counter.ifNoneMatch(at: 1) == "W/\"etag-052\"")
+
+        // Call 2: 403 Rate Limited -> records backoff until t + 1800s
+        let t2 = t0.addingTimeInterval(8000)
+        await #expect(throws: GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: 1800)) {
+            _ = try await service.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t2)
+        }
+        #expect(await !service.isAutomaticCheckDue(now: t2.addingTimeInterval(900)))
+        #expect(await service.isAutomaticCheckDue(now: t2.addingTimeInterval(1801)))
+
+        // Cold-start hydration purges stale staged bundle when currentVersion >= stagedVersion
+        let stagedApp = paths.updateStagingDirectoryURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: stagedApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: stagedApp.appendingPathComponent("Contents/Info.plist"))
+        try Data("bin".utf8).write(to: stagedApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+        let hashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedApp)
+        let manifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "b", count: 64),
+            criticalFileHashes: hashes
+        )
+        try AtomicFileStore.writeJSON(manifest, to: paths.updateStagedManifestURL, permissions: 0o600)
+
+        // Create an orphaned crashed work-* directory and verify cold-start hydration sweeps it
+        let orphanWorkDir = paths.updateStagingDirectoryURL.appendingPathComponent("work-crashed-1234", isDirectory: true)
+        try fm.createDirectory(at: orphanWorkDir, withIntermediateDirectories: true)
+        try Data("partial".utf8).write(to: orphanWorkDir.appendingPathComponent("partial.dmg"))
+
+        let hydratedNewer = await service.hydrateAndCleanup(currentVersionString: "0.5.1", now: t2)
+        #expect(hydratedNewer.stagedManifest?.release.tagName == "v0.5.2")
+        #expect(!fm.fileExists(atPath: orphanWorkDir.path))
+
+        // Path traversal in stagedAppRelativePath must be rejected and purged fail-closed
+        let traversalManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.3"),
+            dmgSHA256: String(repeating: "c", count: 64),
+            stagedAppRelativePath: "../../escape.app",
+            criticalFileHashes: hashes
+        )
+        try AtomicFileStore.writeJSON(traversalManifest, to: paths.updateStagedManifestURL, permissions: 0o600)
+        let hydratedTraversal = await service.hydrateAndCleanup(currentVersionString: "0.5.1", now: t2)
+        #expect(hydratedTraversal.stagedManifest == nil)
+        #expect(!fm.fileExists(atPath: paths.updateStagingDirectoryURL.path))
+
+        // Restore valid manifest to verify obsolete version cleanup (currentVersion >= stagedVersion)
+        try fm.createDirectory(at: stagedApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: stagedApp.appendingPathComponent("Contents/Info.plist"))
+        try Data("bin".utf8).write(to: stagedApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+        try AtomicFileStore.writeJSON(manifest, to: paths.updateStagedManifestURL, permissions: 0o600)
+        let hydratedObsolete = await service.hydrateAndCleanup(currentVersionString: "0.5.2", now: t2)
+        #expect(hydratedObsolete.stagedManifest == nil)
+        #expect(!fm.fileExists(atPath: paths.updateStagingDirectoryURL.path))
+    }
+
+    // MARK: - Chunked Streaming File Download Contract (`ProxyAwareHTTPClient.downloadFileLimited`)
+
+    @Test("ProxyAwareHTTPClient.downloadFileLimited streams chunks with single-pass SHA-256 and cleans up on error or overflow")
+    func chunkedFileDownloadLimitedContracts() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-dl-test-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UpdaterDownloadStubProtocol.self]
+        let session = URLSession(configuration: config, delegate: HTTPSOnlyRedirectDelegate(allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts), delegateQueue: nil)
+        defer { session.finishTasksAndInvalidate() }
+
+        // 1. 200 OK multi-chunk download computes exact single-pass SHA-256
+        let okURL = tempDir.appendingPathComponent("ok.dmg")
+        let okReq = URLRequest(url: URL(string: "https://objects.githubusercontent.com/ok.dmg")!)
+        let dlResult = try await ProxyAwareHTTPClient.downloadFileLimited(
+            request: okReq,
+            to: okURL,
+            using: session,
+            allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+            expectedAssetSize: Int64(UpdaterDownloadStubProtocol.okPayload.count),
+            maxBytes: 1_000_000
+        )
+        let expectedHash = SHA256.hash(data: UpdaterDownloadStubProtocol.okPayload)
+            .map { String(format: "%02x", $0) }
+            .joined()
+        #expect(dlResult.statusCode == 200)
+        #expect(dlResult.bytesWritten == Int64(UpdaterDownloadStubProtocol.okPayload.count))
+        #expect(dlResult.sha256Hex == expectedHash)
+        #expect(try Data(contentsOf: okURL) == UpdaterDownloadStubProtocol.okPayload)
+
+        // 2. Exceeding maxBytes mid-stream aborts fail-closed and deletes partial file
+        let overflowURL = tempDir.appendingPathComponent("overflow.dmg")
+        await #expect(throws: HTTPClientError.responseTooLarge(limit: 1024)) {
+            _ = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: okReq,
+                to: overflowURL,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 1024
+            )
+        }
+        #expect(!fm.fileExists(atPath: overflowURL.path))
+
+        // 3. Non-2xx status fails closed and removes pre-created destination file
+        let errURL = tempDir.appendingPathComponent("err.dmg")
+        let errReq = URLRequest(url: URL(string: "https://objects.githubusercontent.com/server-error.dmg")!)
+        await #expect {
+            _ = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: errReq,
+                to: errURL,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 1_000_000
+            )
+        } throws: { error in
+            if case HTTPClientError.networkFailed(let detail) = error {
+                return detail.contains("503")
+            }
+            return false
+        }
+        #expect(!fm.fileExists(atPath: errURL.path))
+
+        // 4. Untrusted host rejected before issuing any network request
+        let untrustedURL = tempDir.appendingPathComponent("untrusted.dmg")
+        let untrustedReq = URLRequest(url: URL(string: "https://evil.example.com/payload.dmg")!)
+        await #expect(throws: HTTPClientError.insecureURL("https://evil.example.com/payload.dmg")) {
+            _ = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: untrustedReq,
+                to: untrustedURL,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 1_000_000
+            )
+        }
+        #expect(!fm.fileExists(atPath: untrustedURL.path))
+    }
+
+    // MARK: - AppPreferences Backward Compatibility & ProxyAwareHTTPClient Routes
+
+    @Test("AppPreferences decodes legacy JSON and unknown updateProxyPolicy gracefully; HTTPProxyRoute configures transport accurately")
+    func preferencesCompatibilityAndHTTPProxyRoutes() throws {
+        // Legacy preferences JSON without update fields -> safe defaults
+        let legacyJSON = """
+        {
+          "appearance": "dark",
+          "palette": "glacier",
+          "language": "zh-Hans",
+          "autoCollapseSidebar": false,
+          "menuBarEnabled": true,
+          "launchAtLogin": false,
+          "logLevel": 0
+        }
+        """
+        let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: Data(legacyJSON.utf8))
+        #expect(decodedLegacy.autoCheckForUpdates == true)
+        #expect(decodedLegacy.autoDownloadUpdates == true)
+        #expect(decodedLegacy.updateProxyPolicy == .automatic)
+
+        // Unknown future policy value must NOT wipe out the entire preferences file
+        let futureJSON = """
+        {
+          "appearance": "light",
+          "updateProxyPolicy": "quantum_tunnel_v9"
+        }
+        """
+        let decodedFuture = try JSONDecoder().decode(AppPreferences.self, from: Data(futureJSON.utf8))
+        #expect(decodedFuture.appearance == .light)
+        #expect(decodedFuture.updateProxyPolicy == .automatic)
+
+        // Verify HTTPProxyRoute configurations
+        let splitProxy = ProxyConfig(
+            sourceMode: .external,
+            portMode: .split,
+            host: "localhost",
+            mixedPort: 2081,
+            socksPort: 10808,
+            httpPort: 10809,
+            httpsPort: 10809
+        )
+        let httpConnectSession = try ProxyAwareHTTPClient.makeEphemeralSession(
+            route: .appProxy(splitProxy, transport: .httpConnect),
+            allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts
+        )
+        defer { httpConnectSession.finishTasksAndInvalidate() }
+        #expect(httpConnectSession.configuration.proxyConfigurations.count == 1)
+        #expect(httpConnectSession.configuration.urlCache == nil)
+
+        let systemSession = try ProxyAwareHTTPClient.makeEphemeralSession(route: .systemProxy)
+        defer { systemSession.finishTasksAndInvalidate() }
+        #expect(systemSession.configuration.proxyConfigurations.isEmpty)
+        #expect(systemSession.configuration.connectionProxyDictionary == nil)
+
+        // Host allowlist redirect guard
+        let guardDelegate = HTTPSOnlyRedirectDelegate(allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts)
+        #expect(guardDelegate.isAllowedURL(URL(string: "https://objects.githubusercontent.com/file.dmg")))
+        #expect(!guardDelegate.isAllowedURL(URL(string: "https://evil.example.com/file.dmg")))
+        #expect(!guardDelegate.isAllowedURL(URL(string: "http://github.com/file.dmg")))
     }
 
     // MARK: - Helpers
@@ -656,4 +1054,54 @@ struct UpdaterContractTests {
             publishedAt: "2026-12-01T00:00:00Z"
         )
     }
+}
+
+private final class UpdaterDownloadStubProtocol: URLProtocol, @unchecked Sendable {
+    static let okPayload = Data((0..<131_072).map { UInt8(($0 * 7) & 0xFF) })
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        request.url?.host == "objects.githubusercontent.com"
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+        if url.path == "/server-error.dmg" {
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 503,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "11"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: Data("unavailable".utf8))
+            client?.urlProtocolDidFinishLoading(self)
+            return
+        }
+
+        let payload = Self.okPayload
+        let response = HTTPURLResponse(
+            url: url,
+            statusCode: 200,
+            httpVersion: "HTTP/1.1",
+            headerFields: nil // Unknown Content-Length forces chunked streaming cap check
+        )!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        let chunkSize = 16_384
+        var offset = 0
+        while offset < payload.count {
+            let end = min(offset + chunkSize, payload.count)
+            client?.urlProtocol(self, didLoad: payload.subdata(in: offset..<end))
+            offset = end
+        }
+        client?.urlProtocolDidFinishLoading(self)
+    }
+
+    override func stopLoading() {}
 }

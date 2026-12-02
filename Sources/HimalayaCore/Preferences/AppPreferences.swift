@@ -33,6 +33,16 @@ public enum AppLanguage: String, Codable, CaseIterable, Sendable, Equatable, Has
     }
 }
 
+public enum AppUpdateProxyPolicy: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
+    /// Respects Himalaya's active proxy configuration (fail-closed under managed sing-box `failClosed2081`,
+    /// uses app proxy when available, otherwise falls back to system network).
+    case automatic
+    /// Strictly routes update traffic through Himalaya's configured proxy (fail-closed; never leaks direct).
+    case appProxyOnly
+    /// Ignores Himalaya's proxy and follows macOS system proxy / direct network settings.
+    case systemDirect
+}
+
 public struct AppPreferences: Codable, Sendable, Equatable {
     public var appearance: AppAppearance
     public var palette: AccentPalette
@@ -41,6 +51,9 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var menuBarEnabled: Bool
     public var launchAtLogin: Bool
     public var logLevel: AppLogLevel
+    public var autoCheckForUpdates: Bool
+    public var autoDownloadUpdates: Bool
+    public var updateProxyPolicy: AppUpdateProxyPolicy
 
     public init(
         appearance: AppAppearance = .system,
@@ -49,7 +62,10 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         autoCollapseSidebar: Bool = true,
         menuBarEnabled: Bool = true,
         launchAtLogin: Bool = false,
-        logLevel: AppLogLevel = .info
+        logLevel: AppLogLevel = .info,
+        autoCheckForUpdates: Bool = true,
+        autoDownloadUpdates: Bool = true,
+        updateProxyPolicy: AppUpdateProxyPolicy = .automatic
     ) {
         self.appearance = appearance
         self.palette = palette
@@ -58,6 +74,9 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.menuBarEnabled = menuBarEnabled
         self.launchAtLogin = launchAtLogin
         self.logLevel = logLevel
+        self.autoCheckForUpdates = autoCheckForUpdates
+        self.autoDownloadUpdates = autoDownloadUpdates
+        self.updateProxyPolicy = updateProxyPolicy
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -68,6 +87,9 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         case menuBarEnabled
         case launchAtLogin
         case logLevel
+        case autoCheckForUpdates
+        case autoDownloadUpdates
+        case updateProxyPolicy
     }
 
     public init(from decoder: any Decoder) throws {
@@ -79,5 +101,12 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.menuBarEnabled = try c.decodeIfPresent(Bool.self, forKey: .menuBarEnabled) ?? true
         self.launchAtLogin = try c.decodeIfPresent(Bool.self, forKey: .launchAtLogin) ?? false
         self.logLevel = try c.decodeIfPresent(AppLogLevel.self, forKey: .logLevel) ?? .info
+        self.autoCheckForUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoCheckForUpdates) ?? true
+        self.autoDownloadUpdates = try c.decodeIfPresent(Bool.self, forKey: .autoDownloadUpdates) ?? true
+        if let rawPolicy = try c.decodeIfPresent(String.self, forKey: .updateProxyPolicy) {
+            self.updateProxyPolicy = AppUpdateProxyPolicy(rawValue: rawPolicy) ?? .automatic
+        } else {
+            self.updateProxyPolicy = .automatic
+        }
     }
 }

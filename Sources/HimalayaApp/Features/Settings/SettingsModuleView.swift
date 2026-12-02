@@ -37,6 +37,7 @@ public struct SettingsModuleView: View {
                     l10n: l10n
                 )
                 SettingsUpdatesCardView(
+                    preferencesController: preferencesController,
                     viewModel: appUpdateViewModel,
                     l10n: l10n
                 )
@@ -224,6 +225,7 @@ private struct SettingsWorkspaceCardView: View {
 // MARK: - Card 03 · App Updates
 
 private struct SettingsUpdatesCardView: View {
+    @Bindable var preferencesController: AppPreferencesController
     let viewModel: AppUpdateViewModel
     let l10n: L10n
 
@@ -232,14 +234,10 @@ private struct SettingsUpdatesCardView: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let statusPresentation = Self.statusLine(for: viewModel.state, l10n: l10n, isDark: isDark, accent: theme.accent)
-        let showInstallCTA: Bool = switch viewModel.state {
-        case .updateAvailable, .installing, .readyToRelaunch:
-            true
-        case .idle, .checking, .upToDate, .openedInstaller, .failed:
-            false
-        }
-        let showProgressBar = viewModel.isInstalling || viewModel.isReadyToRelaunch
+        let statusPresentation = Self.statusLine(for: viewModel, l10n: l10n, isDark: isDark, accent: theme.accent)
+        let showRelaunchCTA = viewModel.isRelaunchScheduled || viewModel.isStagedReady
+        let showInstallCTA = !showRelaunchCTA && (viewModel.isDownloading || viewModel.machine.baseline == .available)
+        let showProgressBar = viewModel.isDownloading || viewModel.isRelaunchScheduled
 
         VStack(alignment: .leading, spacing: 0) {
             HimalayaSectionHeader(index: "03", title: l10n.sectionUpdates)
@@ -266,13 +264,23 @@ private struct SettingsUpdatesCardView: View {
                         Spacer(minLength: 12)
 
                         HStack(spacing: 6) {
-                            if showInstallCTA {
+                            if showRelaunchCTA {
+                                HimalayaPrimaryButton(
+                                    l10n.restartToUpdate,
+                                    systemImage: "arrow.clockwise.circle",
+                                    size: .standard,
+                                    isLoading: viewModel.isRelaunchScheduled,
+                                    isDisabled: viewModel.isBusy || viewModel.isRelaunchScheduled
+                                ) {
+                                    viewModel.relaunchToApplyStagedUpdate()
+                                }
+                            } else if showInstallCTA {
                                 HimalayaPrimaryButton(
                                     l10n.downloadAndUpdate,
                                     systemImage: "arrow.down.circle",
                                     size: .standard,
-                                    isLoading: viewModel.isInstalling || viewModel.isReadyToRelaunch,
-                                    isDisabled: viewModel.isBusy || viewModel.isReadyToRelaunch
+                                    isLoading: viewModel.isDownloading,
+                                    isDisabled: viewModel.isBusy
                                 ) {
                                     viewModel.installAvailableUpdate()
                                 }
@@ -296,7 +304,7 @@ private struct SettingsUpdatesCardView: View {
                             }
                         }
                     }
-                    .padding(.horizontal, 6)
+                    .padding(.horizontal, 4)
                     .frame(minHeight: HimalayaControlHeight.rowMin)
 
                     if showProgressBar {
@@ -306,14 +314,37 @@ private struct SettingsUpdatesCardView: View {
                                 Capsule(style: .circular)
                                     .fill(HimalayaColor.segmentedTrack(isDark))
                                 Capsule(style: .circular)
-                                    .fill(viewModel.isReadyToRelaunch ? HimalayaColor.statusGreen(isDark) : theme.accent)
+                                    .fill(viewModel.isRelaunchScheduled ? HimalayaColor.statusGreen(isDark) : theme.accent)
                                     .frame(width: barWidth)
                             }
                         }
                         .frame(height: 2)
-                        .padding(.horizontal, 6)
+                        .padding(.horizontal, 4)
                         .padding(.bottom, 6)
                     }
+                }
+
+                HimalayaRowDivider()
+
+                HimalayaToggleRow(l10n.updateAutoCheck, isOn: $preferencesController.autoCheckForUpdates)
+
+                HimalayaRowDivider()
+
+                HimalayaToggleRow(l10n.updateAutoDownload, isOn: $preferencesController.autoDownloadUpdates)
+                    .disabled(!preferencesController.autoCheckForUpdates)
+                    .opacity(preferencesController.autoCheckForUpdates ? 1.0 : 0.5)
+
+                HimalayaRowDivider()
+
+                LabeledRow(l10n.updateNetworkRoute) {
+                    HimalayaSegmentedControl(
+                        options: [
+                            HimalayaSegmentedOption(.automatic, title: l10n.updateRouteAutomatic),
+                            HimalayaSegmentedOption(.appProxyOnly, title: l10n.updateRouteProxyOnly),
+                            HimalayaSegmentedOption(.systemDirect, title: l10n.updateRouteSystem)
+                        ],
+                        selection: $preferencesController.updateProxyPolicy
+                    )
                 }
             }
 
@@ -323,27 +354,33 @@ private struct SettingsUpdatesCardView: View {
     }
 
     private static func statusLine(
-        for state: AppUpdateMachine.State,
+        for viewModel: AppUpdateViewModel,
         l10n: L10n,
         isDark: Bool,
         accent: Color
     ) -> (text: String, color: Color)? {
-        switch state {
-        case .idle, .failed:
-            return nil
-        case .checking:
-            return (l10n.updateChecking, HimalayaColor.textSecondary(isDark))
-        case .upToDate:
-            return (l10n.updateUpToDate, HimalayaColor.statusGreen(isDark))
-        case .updateAvailable(let release):
-            return (l10n.updateAvailable(release.tagName), accent)
-        case .installing(_, let stage, let progress):
-            let pct = Int((min(max(progress, 0.0), 1.0) * 100.0).rounded())
-            return ("\(l10n.updateStageTitle(stage)) · \(pct)%", HimalayaColor.textSecondary(isDark))
-        case .readyToRelaunch:
+        if viewModel.isRelaunchScheduled {
             return (l10n.updateReadyToRelaunch, HimalayaColor.statusGreen(isDark))
-        case .openedInstaller:
+        }
+        if case .checking = viewModel.state {
+            return (l10n.updateChecking, HimalayaColor.textSecondary(isDark))
+        }
+        if case .downloading(_, _, let stage) = viewModel.state {
+            let pct = Int((min(max(viewModel.installProgress, 0.0), 1.0) * 100.0).rounded())
+            return ("\(l10n.updateStageTitle(stage)) · \(pct)%", HimalayaColor.textSecondary(isDark))
+        }
+        if viewModel.isStagedReady, let tag = viewModel.stagedManifest?.release.tagName {
+            return (l10n.updateStagedReady(tag), HimalayaColor.statusGreen(isDark))
+        }
+        if case .upToDate = viewModel.state {
+            return (l10n.updateUpToDate, HimalayaColor.statusGreen(isDark))
+        }
+        if viewModel.machine.baseline == .available, let tag = viewModel.availableRelease?.tagName {
+            return (l10n.updateAvailable(tag), accent)
+        }
+        if viewModel.isOpenedInstaller {
             return (l10n.updateInstallerOpened, HimalayaColor.statusGreen(isDark))
         }
+        return nil
     }
 }

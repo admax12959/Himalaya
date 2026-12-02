@@ -44,8 +44,10 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     private var statusBarController: StatusBarController?
     private weak var proxyHubViewModel: ProxyHubViewModel?
     private weak var antigravityViewModel: AntigravityViewModel?
+    private weak var appUpdateViewModel: AppUpdateViewModel?
     private var onReopenMainWindow: (() -> Void)?
     private var isConfigured = false
+    private var isSystemPoweringOff = false
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -71,14 +73,25 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.didBecomeMainNotification,
             object: nil
         )
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self,
+            selector: #selector(handleSystemWillPowerOff(_:)),
+            name: NSWorkspace.willPowerOffNotification,
+            object: nil
+        )
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isSystemPoweringOff)
         AppLogCenter.shared.info(
             category: .app,
             source: "HimalayaApp",
-            "Application terminating"
+            "Application terminating (powerOff=\(isSystemPoweringOff))"
         )
+    }
+
+    @objc private func handleSystemWillPowerOff(_ notification: Notification) {
+        isSystemPoweringOff = true
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -96,11 +109,13 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         preferencesController: AppPreferencesController,
         proxyHubViewModel: ProxyHubViewModel,
         antigravityViewModel: AntigravityViewModel,
+        appUpdateViewModel: AppUpdateViewModel,
         onReopenMainWindow: @escaping () -> Void
     ) {
         self.onReopenMainWindow = onReopenMainWindow
         self.proxyHubViewModel = proxyHubViewModel
         self.antigravityViewModel = antigravityViewModel
+        self.appUpdateViewModel = appUpdateViewModel
         guard !isConfigured else { return }
         isConfigured = true
 
@@ -167,6 +182,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         }
         handleMainWindowShown()
         antigravityViewModel?.refreshDiskState()
+        appUpdateViewModel?.handleWindowBecameMain()
         if let proxyHubViewModel {
             Task { @MainActor in
                 await proxyHubViewModel.refreshSingBoxStatus()
@@ -250,7 +266,19 @@ struct HimalayaDesktopApp: App {
         let agVM = AntigravityViewModel(proxyHub: proxyVM, paths: paths, l10nProvider: l10nProvider)
         let usageVM = UsageViewModel(proxyHub: proxyVM, paths: paths, enableIO: true)
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
-        let updateVM = AppUpdateViewModel(proxyHub: proxyVM, enableIO: true)
+        let updateVM = AppUpdateViewModel(
+            proxyHub: proxyVM,
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: true,
+            l10nProvider: l10nProvider
+        )
+        proxyVM.onProbeCompleted = { [weak updateVM] report in
+            updateVM?.handleProxyHealthUpdated(report)
+        }
+        prefs.onUpdatePreferencesChanged = { [weak updateVM] in
+            updateVM?.handleUpdatePreferencesChanged()
+        }
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)
         _antigravityViewModel = State(initialValue: agVM)
@@ -274,7 +302,8 @@ struct HimalayaDesktopApp: App {
                 appDelegate.configure(
                     preferencesController: preferencesController,
                     proxyHubViewModel: proxyHubViewModel,
-                    antigravityViewModel: antigravityViewModel
+                    antigravityViewModel: antigravityViewModel,
+                    appUpdateViewModel: appUpdateViewModel
                 ) {
                     openWindow(id: "main")
                 }
@@ -284,6 +313,7 @@ struct HimalayaDesktopApp: App {
                 hasBootstrapped = true
                 Task {
                     await proxyHubViewModel.bootstrap()
+                    appUpdateViewModel.handleAppBootstrapFinished()
                 }
             }
         }

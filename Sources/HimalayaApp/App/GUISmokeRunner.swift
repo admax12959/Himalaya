@@ -195,8 +195,8 @@ private final class GUISmokeState {
         )
         self.appUpdateViewModel = AppUpdateViewModel(
             enableIO: false,
-            overrideVersion: "0.5.1",
-            overrideBuild: "51"
+            overrideVersion: "0.6.0",
+            overrideBuild: "60"
         )
         self.navigation = WorkspaceNavigationState()
     }
@@ -249,6 +249,9 @@ private struct GUISmokeRootView: View {
             }
             if let usageBadge = state.usageViewModel.sidebarBadgeTone {
                 badges[.usage] = usageBadge
+            }
+            if let updateBadge = state.appUpdateViewModel.sidebarBadgeTone {
+                badges[.settings] = updateBadge
             }
             return badges
         }()

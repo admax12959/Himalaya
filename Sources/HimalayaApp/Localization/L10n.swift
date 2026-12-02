@@ -368,11 +368,27 @@ public struct L10n: Sendable, Equatable {
     public var sectionUpdates: String { t(en: "Updates", zhHans: "应用更新", zhHant: "應用更新", ja: "アップデート", de: "Updates") }
     public var checkForUpdates: String { t(en: "Check for Updates", zhHans: "检查更新", zhHant: "檢查更新", ja: "アップデートを確認", de: "Nach Updates suchen") }
     public var downloadAndUpdate: String { t(en: "Download & Update", zhHans: "下载并更新", zhHant: "下載並更新", ja: "ダウンロードして更新", de: "Laden & Aktualisieren") }
+    public var restartToUpdate: String { t(en: "Restart to Update", zhHans: "重启以更新", zhHant: "重啟以更新", ja: "再起動して更新", de: "Neu starten") }
+    public var updateAutoCheck: String { t(en: "Automatic Checks", zhHans: "自动检查更新", zhHant: "自動檢查更新", ja: "自動確認", de: "Automatisch prüfen") }
+    public var updateAutoDownload: String { t(en: "Automatic Download", zhHans: "自动下载更新", zhHant: "自動下載更新", ja: "自動ダウンロード", de: "Automatisch laden") }
+    public var updateNetworkRoute: String { t(en: "Update Network", zhHans: "更新网络", zhHant: "更新網路", ja: "更新ネットワーク", de: "Netzwerk") }
+    public var updateRouteAutomatic: String { t(en: "Auto", zhHans: "自动", zhHant: "自動", ja: "自動", de: "Auto") }
+    public var updateRouteProxyOnly: String { t(en: "Proxy", zhHans: "仅代理", zhHant: "僅代理", ja: "プロキシ", de: "Proxy") }
+    public var updateRouteSystem: String { t(en: "System", zhHans: "跟随系统", zhHant: "跟隨系統", ja: "システム", de: "System") }
     public var updateChecking: String { t(en: "Checking…", zhHans: "正在检查…", zhHant: "正在檢查…", ja: "確認中…", de: "Prüfe…") }
     public var updateUpToDate: String { t(en: "Up to date", zhHans: "已是最新", zhHant: "已是最新", ja: "最新です", de: "Aktuell") }
     public var updateReadyToRelaunch: String { t(en: "Relaunching…", zhHans: "即将重启更新…", zhHant: "即將重啟更新…", ja: "再起動しています…", de: "Neustart…") }
     public var updateInstallerOpened: String { t(en: "Verified DMG revealed in Finder", zhHans: "已在 Finder 中定位校验后的安装包", zhHant: "已在 Finder 中定位驗證後的安裝包", ja: "検証済み DMG を Finder で表示しました", de: "Geprüfte DMG im Finder angezeigt") }
     public var openReleaseNotes: String { t(en: "Open GitHub Releases", zhHans: "打开 GitHub 发布页", zhHant: "開啟 GitHub 發佈頁", ja: "GitHub リリースを開く", de: "GitHub-Releases öffnen") }
+    public var updateProxyBlockedError: String {
+        t(
+            en: "App proxy is not running; start proxy or switch Update Network",
+            zhHans: "应用代理未运行，请先启动代理或切换「更新网络」",
+            zhHant: "應用代理未運行，請先啟動代理或切換「更新網路」",
+            ja: "プロキシが停止中です。起動するか更新ネットワークを変更してください",
+            de: "App-Proxy läuft nicht; Proxy starten oder Netzwerk umstellen"
+        )
+    }
 
     public func updateAvailable(_ tag: String) -> String {
         t(
@@ -381,6 +397,16 @@ public struct L10n: Sendable, Equatable {
             zhHant: "發現新版本 \(tag)",
             ja: "新バージョン \(tag)",
             de: "Update verfügbar: \(tag)"
+        )
+    }
+
+    public func updateStagedReady(_ tag: String) -> String {
+        t(
+            en: "Ready to install \(tag)",
+            zhHans: "已就绪 \(tag)",
+            zhHant: "已就緒 \(tag)",
+            ja: "\(tag) の準備完了",
+            de: "Bereit für \(tag)"
         )
     }
 

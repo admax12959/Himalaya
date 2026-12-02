@@ -288,6 +288,7 @@ public final class ProxyHubViewModel {
 
     public let paths: AppSupportPaths
     public let singBoxController: ManagedSingBoxController
+    @ObservationIgnored public var onProbeCompleted: ((ProxyHealthReport) -> Void)?
     private let enableIO: Bool
     private let l10nProvider: (@MainActor () -> L10n)?
     private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.proxy.fifo")
@@ -834,6 +835,9 @@ public final class ProxyHubViewModel {
             let report = await ProxyHealthProbe.probe(config: snapshot)
             guard !Task.isCancelled, let self, self.probeGeneration == generation else { return }
             self.probeState = .completed(report, checkedAt: report.checkedAt)
+            if self.enableIO {
+                self.onProbeCompleted?(report)
+            }
             let makeErrorBanner: (String) -> ProxyFeedbackBanner = { message in
                 snapshot.sourceMode == .managedSingBox ? .singBoxError(message) : .externalError(message)
             }
@@ -897,6 +901,9 @@ public final class ProxyHubViewModel {
             let report = await ProxyHealthProbe.probe(config: snapshot)
             guard !Task.isCancelled, let self, self.probeGeneration == generation else { return }
             self.probeState = .completed(report, checkedAt: report.checkedAt)
+            if self.enableIO {
+                self.onProbeCompleted?(report)
+            }
             if report.isHealthy {
                 // Flash 1.2s confirmation without clobbering active quick-fill or sing-box confirmations
                 switch self.workflowState {

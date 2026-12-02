@@ -255,100 +255,365 @@ public enum AppUpdateInstallStage: String, Codable, Sendable, Equatable, Hashabl
     }
 }
 
-/// Explicit finite state machine governing Himalaya's in-app GitHub Release update lifecycle.
+public enum AppUpdateTriggerOrigin: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case automatic
+    case manual
+}
+
+public enum AppUpdatePreparedBaseline: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case none
+    case available
+    case stagedReady
+    case openedInstaller
+
+    public var isStagedReady: Bool {
+        self == .stagedReady
+    }
+}
+
+public enum AppUpdateFailureKind: String, Codable, Sendable, Equatable, Hashable, CaseIterable {
+    case proxyBlockedFailClosed
+    case networkError
+    case rateLimited
+    case checksumFailed
+    case signatureFailed
+    case installFailed
+}
+
+/// Persisted integrity manifest binding a staged `Himalaya.app` bundle to its verified
+/// SHA-256 digests so TOCTOU tampering between background staging and apply-time is detected fail-closed.
+public struct StagedUpdateManifest: Codable, Sendable, Equatable {
+    public static let currentSchemaVersion = 1
+
+    public let schemaVersion: Int
+    public let release: GitHubReleaseInfo
+    public let dmgSHA256: String
+    public let stagedAppRelativePath: String
+    public let criticalFileHashes: [String: String]
+    public let stagedAt: Date
+
+    public init(
+        schemaVersion: Int = StagedUpdateManifest.currentSchemaVersion,
+        release: GitHubReleaseInfo,
+        dmgSHA256: String,
+        stagedAppRelativePath: String = "Himalaya.app",
+        criticalFileHashes: [String: String],
+        stagedAt: Date = Date()
+    ) {
+        self.schemaVersion = schemaVersion
+        self.release = release
+        self.dmgSHA256 = dmgSHA256
+        self.stagedAppRelativePath = stagedAppRelativePath
+        self.criticalFileHashes = criticalFileHashes
+        self.stagedAt = stagedAt
+    }
+}
+
+/// Strictly finite, non-recursive explicit state machine governing Himalaya's in-app update lifecycle.
 ///
-/// Strictly forbids implicit boolean flags: every legal check, download, verification, staging,
-/// relaunch, and fallback transition is modeled by `State` and `Event`.
+/// Unbounded payloads (`GitHubReleaseInfo`, `Double` download progress, error strings, filesystem URLs)
+/// are intentionally stored outside the control-plane FSM so `ExhaustiveBFSModelCheckerTests` and
+/// `specs/HimalayaMachines.tla` can exhaustively verify every reachable state and edge.
+///
+/// Key formal invariants:
+/// 1. Finite non-recursive domain: all states and events belong to bounded discrete enums.
+/// 2. Single-flight exclusion: concurrent check/download requests never emit duplicate work;
+///    a manual check during an automatic check coalesces into `pendingManualCheck = true`.
+/// 3. Staged non-degradation: once `baseline == .stagedReady`, failures, backoff, or up-to-date
+///    re-checks NEVER lose the staged artifact (only explicit invalidation or superseding install replaces it).
+/// 4. Automatic silence & backoff: `.automatic` failures transition to `.backoff` (never user-facing `.failed`);
+///    `.autoCheckRequested` in `.backoff` is strictly a no-op, while `.manualCheckRequested` escapes `.backoff`.
+/// 5. Zero double-swap terminal lock: `.relaunchScheduled` and `.installOnQuitCompleted` are absorbing
+///    (except `.reset`) and NEVER emit a second swap effect; system power-off (`isPoweringOff: true`)
+///    NEVER triggers `.performSyncSwapOnQuit`.
+/// 6. Effect soundness: every non-`.none` effect matches its exact resulting state.
 public struct AppUpdateMachine: Sendable, Equatable, Hashable {
     public enum State: Sendable, Equatable, Hashable {
-        case idle
-        case checking
-        case upToDate(current: AppSemanticVersion, latestTag: String)
-        case updateAvailable(GitHubReleaseInfo)
-        case installing(release: GitHubReleaseInfo, stage: AppUpdateInstallStage, progress: Double)
-        case readyToRelaunch(GitHubReleaseInfo)
-        case openedInstaller(GitHubReleaseInfo, installerURL: URL)
-        case failed(String)
+        case idle(baseline: AppUpdatePreparedBaseline)
+        case upToDate
+        case checking(origin: AppUpdateTriggerOrigin, baseline: AppUpdatePreparedBaseline, pendingManualCheck: Bool)
+        case downloading(origin: AppUpdateTriggerOrigin, baseline: AppUpdatePreparedBaseline, stage: AppUpdateInstallStage)
+        case backoff(baseline: AppUpdatePreparedBaseline, reason: AppUpdateFailureKind)
+        case failed(baseline: AppUpdatePreparedBaseline, reason: AppUpdateFailureKind)
+        case relaunchScheduled
+        case installOnQuitCompleted
+
+        public var baseline: AppUpdatePreparedBaseline {
+            switch self {
+            case .idle(let baseline),
+                 .checking(_, let baseline, _),
+                 .downloading(_, let baseline, _),
+                 .backoff(let baseline, _),
+                 .failed(let baseline, _):
+                return baseline
+            case .upToDate, .relaunchScheduled, .installOnQuitCompleted:
+                return .none
+            }
+        }
+
+        public var isBusy: Bool {
+            switch self {
+            case .checking, .downloading:
+                return true
+            case .idle, .upToDate, .backoff, .failed, .relaunchScheduled, .installOnQuitCompleted:
+                return false
+            }
+        }
+
+        public var isTerminalSwapLocked: Bool {
+            switch self {
+            case .relaunchScheduled, .installOnQuitCompleted:
+                return true
+            case .idle, .upToDate, .checking, .downloading, .backoff, .failed:
+                return false
+            }
+        }
     }
 
     public enum Event: Sendable, Equatable, Hashable {
-        case beginCheck
-        case checkUpToDate(current: AppSemanticVersion, latestTag: String)
-        case checkFoundUpdate(GitHubReleaseInfo)
-        case checkFailed(String)
-        case beginInstall
-        case installProgressed(stage: AppUpdateInstallStage, progress: Double)
-        case installScheduledRelaunch
-        case installOpenedInstaller(installerURL: URL)
-        case installFailed(String)
+        case hydrateStagedReady
+        case invalidateStaged
+        case autoCheckRequested
+        case manualCheckRequested
+        case checkUpToDate
+        case checkFoundUpdate(autoDownloadEnabled: Bool)
+        case checkFailed(reason: AppUpdateFailureKind)
+        case manualInstallRequested
+        case stageAdvanced(AppUpdateInstallStage)
+        case downloadStagedReady(relaunchImmediately: Bool)
+        case downloadOpenedInstaller
+        case downloadFailed(reason: AppUpdateFailureKind)
+        case relaunchStagedRequested
+        case appWillTerminate(isPoweringOff: Bool)
+        case backoffElapsed
         case reset
+    }
+
+    public enum Effect: Sendable, Equatable, Hashable {
+        case none
+        case performCheck(origin: AppUpdateTriggerOrigin)
+        case performStageDownload(origin: AppUpdateTriggerOrigin)
+        case launchRelaunchSwap
+        case performSyncSwapOnQuit
     }
 
     public private(set) var state: State
 
-    public init(initialState: State = .idle) {
+    public init(initialState: State = .idle(baseline: .none)) {
         self.state = initialState
     }
 
     public var isBusy: Bool {
-        switch state {
-        case .checking, .installing:
-            return true
-        case .idle, .upToDate, .updateAvailable, .readyToRelaunch, .openedInstaller, .failed:
-            return false
-        }
+        state.isBusy
+    }
+
+    public var baseline: AppUpdatePreparedBaseline {
+        state.baseline
     }
 
     @discardableResult
-    public mutating func transition(event: Event) -> State {
+    public mutating func transition(event: Event) -> Effect {
         switch (state, event) {
         case (_, .reset):
-            state = .idle
+            state = .idle(baseline: .none)
+            return .none
 
-        case (.idle, .beginCheck),
-             (.upToDate, .beginCheck),
-             (.updateAvailable, .beginCheck),
-             (.openedInstaller, .beginCheck),
-             (.failed, .beginCheck):
-            state = .checking
+        // Terminal swap states are strictly absorbing (zero double-swap invariant).
+        case (.relaunchScheduled, _),
+             (.installOnQuitCompleted, _):
+            return .none
 
-        case (.checking, .checkUpToDate(let current, let latestTag)):
-            state = .upToDate(current: current, latestTag: latestTag)
+        // Hydrate an already verified staged artifact discovered on cold start.
+        case (.idle(.none), .hydrateStagedReady),
+             (.upToDate, .hydrateStagedReady):
+            state = .idle(baseline: .stagedReady)
+            return .none
 
-        case (.checking, .checkFoundUpdate(let release)):
-            state = .updateAvailable(release)
+        case (_, .hydrateStagedReady):
+            return .none
 
-        case (.checking, .checkFailed(let message)):
-            state = .failed(message)
+        // Invalidate corrupted/superseded staged artifact (only when idle/backoff/failed).
+        case (.idle(.stagedReady), .invalidateStaged):
+            state = .idle(baseline: .none)
+            return .none
 
-        case (.updateAvailable(let release), .beginInstall):
-            state = .installing(release: release, stage: .downloading, progress: 0.0)
+        case (.backoff(.stagedReady, let reason), .invalidateStaged):
+            state = .backoff(baseline: .none, reason: reason)
+            return .none
 
-        case (.installing(let release, let currentStage, let currentProgress), .installProgressed(let nextStage, let rawProgress)):
-            guard nextStage.stepIndex >= currentStage.stepIndex else {
-                return state
+        case (.failed(.stagedReady, let reason), .invalidateStaged):
+            state = .failed(baseline: .none, reason: reason)
+            return .none
+
+        case (_, .invalidateStaged):
+            return .none
+
+        // Automatic background check: respects backoff & never runs while busy.
+        case (.idle(let baseline), .autoCheckRequested):
+            state = .checking(origin: .automatic, baseline: baseline, pendingManualCheck: false)
+            return .performCheck(origin: .automatic)
+
+        case (.upToDate, .autoCheckRequested):
+            state = .checking(origin: .automatic, baseline: .none, pendingManualCheck: false)
+            return .performCheck(origin: .automatic)
+
+        case (.checking, .autoCheckRequested),
+             (.downloading, .autoCheckRequested),
+             (.backoff, .autoCheckRequested),
+             (.failed, .autoCheckRequested):
+            return .none
+
+        // Manual check: escapes backoff/failed; coalesces if an automatic check is already in flight.
+        case (.idle(let baseline), .manualCheckRequested),
+             (.backoff(let baseline, _), .manualCheckRequested),
+             (.failed(let baseline, _), .manualCheckRequested):
+            state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
+            return .performCheck(origin: .manual)
+
+        case (.upToDate, .manualCheckRequested):
+            state = .checking(origin: .manual, baseline: .none, pendingManualCheck: false)
+            return .performCheck(origin: .manual)
+
+        case (.checking(.automatic, let baseline, _), .manualCheckRequested):
+            state = .checking(origin: .automatic, baseline: baseline, pendingManualCheck: true)
+            return .none
+
+        case (.checking(.manual, _, _), .manualCheckRequested),
+             (.downloading, .manualCheckRequested):
+            return .none
+
+        // Check completed: up to date.
+        case (.checking(_, let baseline, let pendingManual), .checkUpToDate):
+            if pendingManual {
+                state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
+                return .performCheck(origin: .manual)
             }
-            let normalized: Double
-            if rawProgress.isFinite {
-                let clamped = min(max(rawProgress, 0.0), 1.0)
-                normalized = (nextStage == currentStage) ? max(currentProgress, clamped) : clamped
+            if baseline == .stagedReady {
+                // Non-degradation: preserve staged ready artifact if present.
+                state = .idle(baseline: .stagedReady)
             } else {
-                normalized = (nextStage == currentStage) ? currentProgress : 0.0
+                state = .upToDate
             }
-            state = .installing(release: release, stage: nextStage, progress: normalized)
+            return .none
 
-        case (.installing(let release, _, _), .installScheduledRelaunch):
-            state = .readyToRelaunch(release)
+        // Check completed: newer update found.
+        case (.checking(let origin, let baseline, let pendingManual), .checkFoundUpdate(let autoDownloadEnabled)):
+            let nextBaseline: AppUpdatePreparedBaseline = (baseline == .stagedReady) ? .stagedReady : .available
+            if pendingManual {
+                state = .checking(origin: .manual, baseline: nextBaseline, pendingManualCheck: false)
+                return .performCheck(origin: .manual)
+            }
+            if origin == .automatic && autoDownloadEnabled {
+                state = .downloading(origin: .automatic, baseline: nextBaseline, stage: .downloading)
+                return .performStageDownload(origin: .automatic)
+            }
+            state = .idle(baseline: nextBaseline)
+            return .none
 
-        case (.installing(let release, _, _), .installOpenedInstaller(let installerURL)):
-            state = .openedInstaller(release, installerURL: installerURL)
+        // Check completed: failed.
+        case (.checking(let origin, let baseline, let pendingManual), .checkFailed(let reason)):
+            if pendingManual {
+                state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
+                return .performCheck(origin: .manual)
+            }
+            switch origin {
+            case .automatic:
+                state = .backoff(baseline: baseline, reason: reason)
+            case .manual:
+                state = .failed(baseline: baseline, reason: reason)
+            }
+            return .none
 
-        case (.installing, .installFailed(let message)):
-            state = .failed(message)
+        // Manual download & install request.
+        case (.idle(.available), .manualInstallRequested),
+             (.backoff(.available, _), .manualInstallRequested),
+             (.failed(.available, _), .manualInstallRequested):
+            state = .downloading(origin: .manual, baseline: .available, stage: .downloading)
+            return .performStageDownload(origin: .manual)
 
-        default:
-            break
+        case (.idle(.stagedReady), .manualInstallRequested),
+             (.backoff(.stagedReady, _), .manualInstallRequested),
+             (.failed(.stagedReady, _), .manualInstallRequested):
+            state = .relaunchScheduled
+            return .launchRelaunchSwap
+
+        case (_, .manualInstallRequested):
+            return .none
+
+        // Monotonic install stage progression.
+        case (.downloading(let origin, let baseline, let currentStage), .stageAdvanced(let nextStage)):
+            guard nextStage.stepIndex >= currentStage.stepIndex else {
+                return .none
+            }
+            state = .downloading(origin: origin, baseline: baseline, stage: nextStage)
+            return .none
+
+        // Download & verification staged cleanly.
+        case (.downloading(let origin, _, _), .downloadStagedReady(let relaunchImmediately)):
+            if origin == .manual && relaunchImmediately {
+                state = .relaunchScheduled
+                return .launchRelaunchSwap
+            } else {
+                state = .idle(baseline: .stagedReady)
+                return .none
+            }
+
+        // Fallback when running from non-writable /Volumes or dev path (manual only; automatic preserves baseline).
+        case (.downloading(let origin, let baseline, _), .downloadOpenedInstaller):
+            switch origin {
+            case .manual:
+                let nextBaseline: AppUpdatePreparedBaseline = (baseline == .stagedReady) ? .stagedReady : .openedInstaller
+                state = .idle(baseline: nextBaseline)
+            case .automatic:
+                // Background automatic downloads must never hijack focus or open Finder.
+                state = .idle(baseline: baseline)
+            }
+            return .none
+
+        // Download / verification failed.
+        case (.downloading(let origin, let baseline, _), .downloadFailed(let reason)):
+            switch origin {
+            case .automatic:
+                state = .backoff(baseline: baseline, reason: reason)
+            case .manual:
+                state = .failed(baseline: baseline, reason: reason)
+            }
+            return .none
+
+        // Explicit user click on "Restart to Update" when staged artifact is ready.
+        case (.idle(.stagedReady), .relaunchStagedRequested),
+             (.backoff(.stagedReady, _), .relaunchStagedRequested),
+             (.failed(.stagedReady, _), .relaunchStagedRequested):
+            state = .relaunchScheduled
+            return .launchRelaunchSwap
+
+        case (_, .relaunchStagedRequested):
+            return .none
+
+        // Application quitting cleanly (not system shutdown): apply staged update atomically in-place.
+        case (.idle(.stagedReady), .appWillTerminate(isPoweringOff: false)),
+             (.backoff(.stagedReady, _), .appWillTerminate(isPoweringOff: false)),
+             (.failed(.stagedReady, _), .appWillTerminate(isPoweringOff: false)):
+            state = .installOnQuitCompleted
+            return .performSyncSwapOnQuit
+
+        case (_, .appWillTerminate):
+            return .none
+
+        // Backoff timer elapsed.
+        case (.backoff(let baseline, _), .backoffElapsed):
+            state = .idle(baseline: baseline)
+            return .none
+
+        case (_, .backoffElapsed),
+             (_, .checkUpToDate),
+             (_, .checkFoundUpdate),
+             (_, .checkFailed),
+             (_, .stageAdvanced),
+             (_, .downloadStagedReady),
+             (_, .downloadOpenedInstaller),
+             (_, .downloadFailed):
+            return .none
         }
-        return state
     }
 }

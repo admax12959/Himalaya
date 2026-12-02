@@ -1,7 +1,7 @@
 import Testing
 import HimalayaCore
 
-@Suite("Exhaustive BFS Model Checker (8 Formal State Machines)")
+@Suite("Exhaustive BFS Model Checker (9 Formal State Machines)")
 struct ExhaustiveBFSModelCheckerTests {
 
     private func runBFS<State: Hashable, Event>(
@@ -757,7 +757,146 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored == 810)
     }
 
-    @Test("Combined 8-machine state space meets formal coverage floor (132+ states / 1845+ edges)")
+    @Test("AppUpdateMachine exhaustive BFS invariants (staged non-degradation, silence & zero double-swap)")
+    func verifyAppUpdateMachine() {
+        var events: [AppUpdateMachine.Event] = [
+            .hydrateStagedReady,
+            .invalidateStaged,
+            .autoCheckRequested,
+            .manualCheckRequested,
+            .checkUpToDate,
+            .checkFoundUpdate(autoDownloadEnabled: false),
+            .checkFoundUpdate(autoDownloadEnabled: true),
+            .manualInstallRequested,
+            .downloadStagedReady(relaunchImmediately: false),
+            .downloadStagedReady(relaunchImmediately: true),
+            .downloadOpenedInstaller,
+            .relaunchStagedRequested,
+            .appWillTerminate(isPoweringOff: false),
+            .appWillTerminate(isPoweringOff: true),
+            .backoffElapsed,
+            .reset
+        ]
+        for stage in AppUpdateInstallStage.allCases {
+            events.append(.stageAdvanced(stage))
+        }
+        for kind in AppUpdateFailureKind.allCases {
+            events.append(.checkFailed(reason: kind))
+            events.append(.downloadFailed(reason: kind))
+        }
+
+        let result = runBFS(
+            initialStates: [AppUpdateMachine.State.idle(baseline: .none)],
+            events: events
+        ) { state, event in
+            var m = AppUpdateMachine(initialState: state)
+            let effect = m.transition(event: event)
+
+            // Invariant 1: Single-flight exclusion while checking/downloading
+            let inv1: Bool = {
+                if case .checking(let origin, let base, _) = state {
+                    switch event {
+                    case .autoCheckRequested:
+                        return effect == .none && m.state == state
+                    case .manualCheckRequested:
+                        if origin == .automatic {
+                            return effect == .none && m.state == .checking(origin: .automatic, baseline: base, pendingManualCheck: true)
+                        } else {
+                            return effect == .none && m.state == state
+                        }
+                    default:
+                        return true
+                    }
+                }
+                if case .downloading = state, (event == .autoCheckRequested || event == .manualCheckRequested) {
+                    return effect == .none && m.state == state
+                }
+                return true
+            }()
+
+            // Invariant 2: Staged non-degradation — once `baseline == .stagedReady`, non-destructive
+            // events NEVER lose `.stagedReady`
+            let inv2: Bool = {
+                if state.baseline == .stagedReady {
+                    switch event {
+                    case .reset, .invalidateStaged, .relaunchStagedRequested, .manualInstallRequested, .appWillTerminate(isPoweringOff: false):
+                        return true
+                    default:
+                        return m.baseline == .stagedReady || m.state.isTerminalSwapLocked
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 3: Automatic silence & backoff compliance
+            let inv3: Bool = {
+                if case .backoff = state, event == .autoCheckRequested {
+                    return m.state == state && effect == .none
+                }
+                if case .checking(.automatic, _, false) = state, case .checkFailed = event {
+                    if case .backoff = m.state { return true }
+                    return false
+                }
+                if case .downloading(.automatic, _, _) = state, case .downloadFailed = event {
+                    if case .backoff = m.state { return true }
+                    return false
+                }
+                return true
+            }()
+
+            // Invariant 4: Zero double-swap terminal lock
+            let inv4: Bool = {
+                if state.isTerminalSwapLocked && event != .reset {
+                    return m.state == state && effect == .none
+                }
+                return true
+            }()
+
+            // Invariant 5: Power-off safety — system power-off NEVER triggers synchronous swap on quit
+            let inv5: Bool = {
+                if event == .appWillTerminate(isPoweringOff: true) {
+                    return effect != .performSyncSwapOnQuit
+                        && (state == .installOnQuitCompleted || m.state != .installOnQuitCompleted)
+                }
+                return true
+            }()
+
+            // Invariant 6: Effect soundness & monotonic stage progression
+            let inv6: Bool = {
+                switch effect {
+                case .none:
+                    break
+                case .performCheck(let origin):
+                    guard case .checking(let nextOrigin, _, let pending) = m.state,
+                          nextOrigin == origin, !pending else { return false }
+                case .performStageDownload(let origin):
+                    guard case .downloading(let nextOrigin, _, .downloading) = m.state,
+                          nextOrigin == origin else { return false }
+                case .launchRelaunchSwap:
+                    guard m.state == .relaunchScheduled else { return false }
+                case .performSyncSwapOnQuit:
+                    guard m.state == .installOnQuitCompleted else { return false }
+                }
+                if case .downloading(_, _, let fromStage) = state,
+                   case .stageAdvanced(let targetStage) = event,
+                   case .downloading(_, _, let toStage) = m.state {
+                    if targetStage.stepIndex < fromStage.stepIndex {
+                        return toStage == fromStage
+                    }
+                    return toStage == targetStage
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3 && inv4 && inv5 && inv6)
+        }
+
+        #expect(result.violations == 0)
+        #expect(result.statesVisited >= 60)
+        #expect(result.edgesExplored >= 2000)
+    }
+
+    @Test("Combined 9-machine state space meets formal coverage floor (192+ states / 3845+ edges)")
     func verifyCombinedStateSpaceFloor() {
         var totalStates = 0
         var totalEdges = 0
@@ -930,7 +1069,41 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += pricing.statesVisited
         totalEdges += pricing.edgesExplored
 
-        #expect(totalStates >= 132, "Expected >= 132 states, got \(totalStates)")
-        #expect(totalEdges >= 1845, "Expected >= 1845 edges, got \(totalEdges)")
+        // 9. AppUpdateMachine
+        var updateEvents: [AppUpdateMachine.Event] = [
+            .hydrateStagedReady,
+            .invalidateStaged,
+            .autoCheckRequested,
+            .manualCheckRequested,
+            .checkUpToDate,
+            .checkFoundUpdate(autoDownloadEnabled: false),
+            .checkFoundUpdate(autoDownloadEnabled: true),
+            .manualInstallRequested,
+            .downloadStagedReady(relaunchImmediately: false),
+            .downloadStagedReady(relaunchImmediately: true),
+            .downloadOpenedInstaller,
+            .relaunchStagedRequested,
+            .appWillTerminate(isPoweringOff: false),
+            .appWillTerminate(isPoweringOff: true),
+            .backoffElapsed,
+            .reset
+        ]
+        for stage in AppUpdateInstallStage.allCases {
+            updateEvents.append(.stageAdvanced(stage))
+        }
+        for kind in AppUpdateFailureKind.allCases {
+            updateEvents.append(.checkFailed(reason: kind))
+            updateEvents.append(.downloadFailed(reason: kind))
+        }
+        let upd = runBFS(initialStates: [AppUpdateMachine.State.idle(baseline: .none)], events: updateEvents) { s, e in
+            var m = AppUpdateMachine(initialState: s)
+            _ = m.transition(event: e)
+            return (m.state, true)
+        }
+        totalStates += upd.statesVisited
+        totalEdges += upd.edgesExplored
+
+        #expect(totalStates >= 192, "Expected >= 192 states, got \(totalStates)")
+        #expect(totalEdges >= 3845, "Expected >= 3845 edges, got \(totalEdges)")
     }
 }

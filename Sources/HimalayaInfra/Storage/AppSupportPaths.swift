@@ -52,6 +52,24 @@ public struct AppSupportPaths: Sendable, Equatable {
         logsDirectoryURL.appendingPathComponent("himalaya.log", isDirectory: false)
     }
 
+    // MARK: - App Updates layout
+
+    public var updatesDirectoryURL: URL {
+        rootURL.appendingPathComponent("updates", isDirectory: true)
+    }
+
+    public var updateCacheURL: URL {
+        updatesDirectoryURL.appendingPathComponent("release-cache.json", isDirectory: false)
+    }
+
+    public var updateStagingDirectoryURL: URL {
+        updatesDirectoryURL.appendingPathComponent("staged", isDirectory: true)
+    }
+
+    public var updateStagedManifestURL: URL {
+        updateStagingDirectoryURL.appendingPathComponent("staged-manifest.json", isDirectory: false)
+    }
+
     public func runtimeAppURL(appName: String = "Antigravity.app") -> URL {
         runtimeDirectoryURL.appendingPathComponent(appName, isDirectory: true)
     }
@@ -116,6 +134,8 @@ public struct AppSupportPaths: Sendable, Equatable {
             rootURL,
             runtimeDirectoryURL,
             logsDirectoryURL,
+            updatesDirectoryURL,
+            updateStagingDirectoryURL,
             singBoxRootURL,
             singBoxBinDirectoryURL,
             singBoxConfigDirectoryURL,
