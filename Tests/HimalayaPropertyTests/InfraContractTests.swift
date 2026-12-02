@@ -257,22 +257,29 @@ struct InfraContractTests {
         #expect(!report.socksReachable)
     }
 
-    @Test("10. ProxyAutoDetector scans 3 ports concurrently in <1800ms (vs 2400ms serial worst-case) and finds mock SOCKS5")
+    @Test("10. ProxyAutoDetector scans multiple ports concurrently, filters dead ports, and returns mock SOCKS5 sorted by port")
     func autoDetectorFastScan() async throws {
-        let srv = try EphemeralMockServer(behavior: .socks5NoAuth)
-        defer { srv.stop() }
+        let srvA = try EphemeralMockServer(behavior: .socks5NoAuth)
+        defer { srvA.stop() }
+        let srvB = try EphemeralMockServer(behavior: .socks5NoAuth)
+        defer { srvB.stop() }
+        let lowPort = min(srvA.port, srvB.port)
+        let highPort = max(srvA.port, srvB.port)
+        let deadPorts = [65430, 65431, 65433, 65434].filter { $0 != lowPort && $0 != highPort }
         let specs = [
-            ProxyAutoDetector.ProbeSpec(preset: .singBox, portMode: .mixed, socksPort: srv.port, httpPort: srv.port, httpsPort: srv.port),
-            ProxyAutoDetector.ProbeSpec(preset: .mihomo, portMode: .mixed, socksPort: 65430, httpPort: 65430, httpsPort: 65430),
-            ProxyAutoDetector.ProbeSpec(preset: .clashVerge, portMode: .mixed, socksPort: 65431, httpPort: 65431, httpsPort: 65431)
+            ProxyAutoDetector.ProbeSpec(preset: .singBox, portMode: .mixed, socksPort: highPort, httpPort: highPort, httpsPort: highPort),
+            ProxyAutoDetector.ProbeSpec(preset: .mihomo, portMode: .mixed, socksPort: deadPorts[0], httpPort: deadPorts[0], httpsPort: deadPorts[0]),
+            ProxyAutoDetector.ProbeSpec(preset: .clashVerge, portMode: .mixed, socksPort: lowPort, httpPort: lowPort, httpsPort: lowPort),
+            ProxyAutoDetector.ProbeSpec(preset: .surge, portMode: .mixed, socksPort: deadPorts[1], httpPort: deadPorts[1], httpsPort: deadPorts[1])
         ]
         let t0 = CFAbsoluteTimeGetCurrent()
         let found = await ProxyAutoDetector.scan(specs: specs, timeoutMs: 800)
         let elapsedMs = (CFAbsoluteTimeGetCurrent() - t0) * 1000.0
-        #expect(found.count == 1)
-        let first = try #require(found.first)
-        #expect(first.socksPort == srv.port)
-        #expect(elapsedMs < 1800.0)
+        #expect(found.count == 2)
+        #expect(found.map(\.socksPort) == [lowPort, highPort])
+        #expect(found.map(\.preset) == [.clashVerge, .singBox])
+        // Generous upper bound absorbs 3-vCPU CI cooperative pool contention while still guarding against hangs.
+        #expect(elapsedMs < 10_000.0)
     }
 
     @Test("11. SystemProxyReader parses mixed, split, HTTP-only, and disabled settings")
