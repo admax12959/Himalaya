@@ -1,5 +1,7 @@
 import CryptoKit
+import Darwin
 import Foundation
+import os
 import Testing
 import HimalayaCore
 import HimalayaInfra
@@ -162,9 +164,14 @@ struct UpdaterContractTests {
         #expect(machine.transition(event: .appWillTerminate(isPoweringOff: true)) == .none)
         #expect(machine.state == .backoff(baseline: .stagedReady, reason: .networkError))
 
-        // Explicit relaunch locks terminal state and blocks secondary termination swap
+        // Explicit relaunch uses two-phase commit: launchingRelaunchSwap -> relaunchScheduled
         #expect(machine.transition(event: .relaunchStagedRequested) == .launchRelaunchSwap)
+        #expect(machine.state == .launchingRelaunchSwap(baseline: .stagedReady))
+        #expect(machine.isBusy)
+        #expect(!machine.state.isTerminalSwapLocked)
+        #expect(machine.transition(event: .relaunchSwapScriptLaunched) == .none)
         #expect(machine.state == .relaunchScheduled)
+        #expect(machine.state.isTerminalSwapLocked)
         #expect(machine.transition(event: .appWillTerminate(isPoweringOff: false)) == .none)
         #expect(machine.state == .relaunchScheduled)
         #expect(machine.transition(event: .reset) == .none)
@@ -177,6 +184,391 @@ struct UpdaterContractTests {
         #expect(machine.state == .installOnQuitCompleted)
         #expect(machine.transition(event: .appWillTerminate(isPoweringOff: false)) == .none)
         #expect(machine.transition(event: .relaunchStagedRequested) == .none)
+    }
+
+    @Test("AppUpdateMachine covers stagedReadyWithNewerAvailable, two-phase relaunch rollback, cancelRequested, non-writable skip, proxy recovery, and cold-start hydration during checking")
+    func updateMachineExtendedContracts() throws {
+        // 1. stagedReadyWithNewerAvailable: vN+1 staged, then vN+2 discovered -> allows manual download of vN+2 OR relaunch of vN+1
+        var m1 = AppUpdateMachine(initialState: .idle(baseline: .stagedReady))
+        #expect(m1.baseline.isStagedReady)
+        #expect(!m1.baseline.hasSupersedingUpdate)
+
+        // Non-superseding discovery keeps .stagedReady
+        #expect(m1.transition(event: .manualCheckRequested) == .performCheck(origin: .manual))
+        #expect(m1.transition(event: .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: false)) == .none)
+        #expect(m1.state == .idle(baseline: .stagedReady))
+
+        // Superseding discovery upgrades baseline to .stagedReadyWithNewerAvailable
+        #expect(m1.transition(event: .manualCheckRequested) == .performCheck(origin: .manual))
+        #expect(m1.transition(event: .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: true)) == .none)
+        #expect(m1.state == .idle(baseline: .stagedReadyWithNewerAvailable))
+        #expect(m1.baseline.isStagedReady)
+        #expect(m1.baseline.hasSupersedingUpdate)
+
+        // Manual install from .stagedReadyWithNewerAvailable downloads vN+2 (instead of relaunching vN+1)
+        #expect(m1.transition(event: .manualInstallRequested) == .performStageDownload(origin: .manual))
+        #expect(m1.state == .downloading(origin: .manual, baseline: .stagedReadyWithNewerAvailable, stage: .downloading))
+        // If download fails, staged vN+1 + superseding baseline are preserved
+        #expect(m1.transition(event: .downloadFailed(reason: .networkError)) == .none)
+        #expect(m1.state == .failed(baseline: .stagedReadyWithNewerAvailable, reason: .networkError))
+        // User can still relaunch the already staged vN+1 from .failed(.stagedReadyWithNewerAvailable)
+        #expect(m1.transition(event: .relaunchStagedRequested) == .launchRelaunchSwap)
+        #expect(m1.state == .launchingRelaunchSwap(baseline: .stagedReadyWithNewerAvailable))
+
+        // Automatic check finding superseding vN+2 with autoDownloadEnabled immediately starts background download
+        var mAutoSuper = AppUpdateMachine(initialState: .idle(baseline: .stagedReady))
+        #expect(mAutoSuper.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        #expect(mAutoSuper.transition(event: .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: true)) == .performStageDownload(origin: .automatic))
+        #expect(mAutoSuper.state == .downloading(origin: .automatic, baseline: .stagedReadyWithNewerAvailable, stage: .downloading))
+
+        // 2. Two-phase launchingRelaunchSwap rollback & retry (never locks permanently on pre-launch failure)
+        var m2 = AppUpdateMachine(initialState: .idle(baseline: .stagedReady))
+        #expect(m2.transition(event: .manualInstallRequested) == .launchRelaunchSwap)
+        #expect(m2.state == .launchingRelaunchSwap(baseline: .stagedReady))
+        #expect(m2.isBusy)
+        #expect(!m2.state.isTerminalSwapLocked)
+        // Duplicate requests while launching are ignored
+        #expect(m2.transition(event: .relaunchStagedRequested) == .none)
+        #expect(m2.transition(event: .manualCheckRequested) == .none)
+        // Pre-launch verification failure rolls back cleanly to .failed (preserving staged baseline)
+        #expect(m2.transition(event: .relaunchSwapFailed(reason: .signatureFailed)) == .none)
+        #expect(m2.state == .failed(baseline: .stagedReady, reason: .signatureFailed))
+        #expect(!m2.isBusy)
+        #expect(!m2.state.isTerminalSwapLocked)
+        // Retry succeeds and locks terminal .relaunchScheduled on .relaunchSwapScriptLaunched
+        #expect(m2.transition(event: .relaunchStagedRequested) == .launchRelaunchSwap)
+        #expect(m2.state == .launchingRelaunchSwap(baseline: .stagedReady))
+        #expect(m2.transition(event: .relaunchSwapScriptLaunched) == .none)
+        #expect(m2.state == .relaunchScheduled)
+        #expect(m2.state.isTerminalSwapLocked)
+        // Even relaunchSwapFailed cannot unlock terminal .relaunchScheduled
+        #expect(m2.transition(event: .relaunchSwapFailed(reason: .installFailed)) == .none)
+        #expect(m2.state == .relaunchScheduled)
+
+        // Manual download with relaunchImmediately: true enters .launchingRelaunchSwap (not .relaunchScheduled)
+        var m2b = AppUpdateMachine(initialState: .idle(baseline: .available))
+        #expect(m2b.transition(event: .manualInstallRequested) == .performStageDownload(origin: .manual))
+        #expect(m2b.transition(event: .downloadStagedReady(relaunchImmediately: true)) == .launchRelaunchSwap)
+        #expect(m2b.state == .launchingRelaunchSwap(baseline: .stagedReady))
+        // Clean quit during launchingRelaunchSwap falls back to sync swap on quit
+        #expect(m2b.transition(event: .appWillTerminate(isPoweringOff: false)) == .performSyncSwapOnQuit)
+        #expect(m2b.state == .installOnQuitCompleted)
+
+        // 3. cancelRequested(automaticOnly: true/false) including pendingManualCheck promotion
+        var m3 = AppUpdateMachine(initialState: .idle(baseline: .stagedReady))
+        #expect(m3.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        // User triggers manual check while auto check is running -> coalesced into pendingManualCheck = true
+        #expect(m3.transition(event: .manualCheckRequested) == .none)
+        #expect(m3.state == .checking(origin: .automatic, baseline: .stagedReady, pendingManualCheck: true))
+        // Cancelling automatic work MUST promote pendingManualCheck to an immediate manual check!
+        #expect(m3.transition(event: .cancelRequested(automaticOnly: true)) == .performCheck(origin: .manual))
+        #expect(m3.state == .checking(origin: .manual, baseline: .stagedReady, pendingManualCheck: false))
+        // automaticOnly: true must NOT cancel an active manual check
+        #expect(m3.transition(event: .cancelRequested(automaticOnly: true)) == .none)
+        #expect(m3.state == .checking(origin: .manual, baseline: .stagedReady, pendingManualCheck: false))
+        // automaticOnly: false cancels manual check and preserves stagedReady baseline
+        #expect(m3.transition(event: .cancelRequested(automaticOnly: false)) == .none)
+        #expect(m3.state == .idle(baseline: .stagedReady))
+
+        // automaticOnly: true cancels automatic checking (without pending manual) and automatic downloading
+        #expect(m3.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        #expect(m3.transition(event: .cancelRequested(automaticOnly: true)) == .none)
+        #expect(m3.state == .idle(baseline: .stagedReady))
+
+        #expect(m3.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        #expect(m3.transition(event: .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: true)) == .performStageDownload(origin: .automatic))
+        #expect(m3.transition(event: .cancelRequested(automaticOnly: true)) == .none)
+        #expect(m3.state == .idle(baseline: .stagedReadyWithNewerAvailable))
+
+        // automaticOnly: true does NOT cancel manual downloading, whereas automaticOnly: false does
+        #expect(m3.transition(event: .manualInstallRequested) == .performStageDownload(origin: .manual))
+        #expect(m3.transition(event: .cancelRequested(automaticOnly: true)) == .none)
+        #expect(m3.state == .downloading(origin: .manual, baseline: .stagedReadyWithNewerAvailable, stage: .downloading))
+        #expect(m3.transition(event: .cancelRequested(automaticOnly: false)) == .none)
+        #expect(m3.state == .idle(baseline: .stagedReadyWithNewerAvailable))
+
+        // 4. downloadSkippedNonWritableTarget preserves baseline cleanly
+        var m4 = AppUpdateMachine(initialState: .idle(baseline: .none))
+        #expect(m4.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        #expect(m4.transition(event: .checkFoundUpdate(autoDownloadEnabled: true)) == .performStageDownload(origin: .automatic))
+        #expect(m4.transition(event: .downloadSkippedNonWritableTarget) == .none)
+        #expect(m4.state == .idle(baseline: .available))
+        // No-op when not downloading
+        #expect(m4.transition(event: .downloadSkippedNonWritableTarget) == .none)
+        #expect(m4.state == .idle(baseline: .available))
+
+        // 5. proxyRouteRecovered clears .proxyBlockedFailClosed from both .backoff and .failed without losing baseline
+        var m5 = AppUpdateMachine(initialState: .backoff(baseline: .stagedReady, reason: .proxyBlockedFailClosed))
+        #expect(m5.transition(event: .proxyRouteRecovered) == .none)
+        #expect(m5.state == .idle(baseline: .stagedReady))
+
+        var m5b = AppUpdateMachine(initialState: .failed(baseline: .available, reason: .proxyBlockedFailClosed))
+        #expect(m5b.transition(event: .proxyRouteRecovered) == .none)
+        #expect(m5b.state == .idle(baseline: .available))
+
+        // Non-proxy failures are unaffected by proxyRouteRecovered
+        var m5c = AppUpdateMachine(initialState: .backoff(baseline: .stagedReady, reason: .rateLimited))
+        #expect(m5c.transition(event: .proxyRouteRecovered) == .none)
+        #expect(m5c.state == .backoff(baseline: .stagedReady, reason: .rateLimited))
+        var m5d = AppUpdateMachine(initialState: .failed(baseline: .available, reason: .networkError))
+        #expect(m5d.transition(event: .proxyRouteRecovered) == .none)
+        #expect(m5d.state == .failed(baseline: .available, reason: .networkError))
+
+        // 6. Cold-start .hydrateStagedReady during .checking preserves staged bundle AND pendingManualCheck
+        var m6 = AppUpdateMachine(initialState: .idle(baseline: .none))
+        #expect(m6.transition(event: .autoCheckRequested) == .performCheck(origin: .automatic))
+        #expect(m6.transition(event: .manualCheckRequested) == .none)
+        #expect(m6.state == .checking(origin: .automatic, baseline: .none, pendingManualCheck: true))
+        #expect(m6.transition(event: .hydrateStagedReady) == .none)
+        #expect(m6.state == .checking(origin: .automatic, baseline: .stagedReady, pendingManualCheck: true))
+        // When automatic check completes, coalesced manual check runs with baseline: .stagedReady
+        #expect(m6.transition(event: .checkUpToDate) == .performCheck(origin: .manual))
+        #expect(m6.state == .checking(origin: .manual, baseline: .stagedReady, pendingManualCheck: false))
+        // When manual check completes up-to-date, stagedReady is NEVER degraded to .upToDate
+        #expect(m6.transition(event: .checkUpToDate) == .none)
+        #expect(m6.state == .idle(baseline: .stagedReady))
+    }
+
+    // MARK: - AppUpdateProgressSnapshot & AppUpdateRouteResolver
+
+    @Test("AppUpdateProgressSnapshot is monotonic across all 6 stages, capped at 99%, and handles indeterminate downloads")
+    func progressSnapshotContracts() throws {
+        // Indeterminate download (unknown size)
+        let indeterminate = AppUpdateProgressSnapshot(
+            stage: .downloading,
+            stageFraction: nil,
+            receivedBytes: 524_288,
+            expectedBytes: nil
+        )
+        #expect(indeterminate.isIndeterminate)
+        #expect(indeterminate.expectedBytes == nil)
+        #expect(indeterminate.receivedBytes == 524_288)
+        #expect(indeterminate.overallFraction == 0.02)
+        #expect(indeterminate.displayPercent == 2)
+
+        // Zero or negative expectedBytes normalizes to nil; negative receivedBytes clamps to 0; NaN fraction becomes nil
+        let normalized = AppUpdateProgressSnapshot(
+            stage: .downloading,
+            stageFraction: .nan,
+            receivedBytes: -42,
+            expectedBytes: 0
+        )
+        #expect(normalized.isIndeterminate)
+        #expect(normalized.receivedBytes == 0)
+        #expect(normalized.expectedBytes == nil)
+        #expect(normalized.stageFraction == nil)
+
+        // Clamping out-of-range finite stageFraction
+        let clampedLow = AppUpdateProgressSnapshot(stage: .downloading, stageFraction: -0.5, receivedBytes: 0, expectedBytes: 100)
+        let clampedHigh = AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 2.5, receivedBytes: 100, expectedBytes: 100)
+        #expect(clampedLow.stageFraction == 0.0)
+        #expect(!clampedLow.isIndeterminate)
+        #expect(clampedHigh.stageFraction == 1.0)
+        #expect(!clampedHigh.isIndeterminate)
+
+        // Full monotonic trajectory across all 6 stages
+        let trajectory: [AppUpdateProgressSnapshot] = [
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: nil, receivedBytes: 0, expectedBytes: nil),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 0.0, receivedBytes: 0, expectedBytes: 1000),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 0.25, receivedBytes: 250, expectedBytes: 1000),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 0.50, receivedBytes: 500, expectedBytes: 1000),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 0.75, receivedBytes: 750, expectedBytes: 1000),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 1.0, receivedBytes: 1000, expectedBytes: 1000),
+            AppUpdateProgressSnapshot(stage: .verifyingChecksum),
+            AppUpdateProgressSnapshot(stage: .mountingDMG),
+            AppUpdateProgressSnapshot(stage: .verifyingSignature),
+            AppUpdateProgressSnapshot(stage: .stagingApp),
+            AppUpdateProgressSnapshot(stage: .schedulingSwap)
+        ]
+
+        // Ensure every AppUpdateInstallStage case is covered
+        let coveredStages = Set(trajectory.map(\.stage))
+        #expect(coveredStages == Set(AppUpdateInstallStage.allCases))
+
+        var previousFraction = -1.0
+        var previousPercent = -1
+        for (idx, snap) in trajectory.enumerated() {
+            #expect(snap.overallFraction >= previousFraction, "Overall fraction regressed at index \(idx)")
+            #expect(snap.displayPercent >= previousPercent, "Display percent regressed at index \(idx)")
+            #expect(snap.displayPercent >= 0 && snap.displayPercent <= 99, "Display percent must stay in 0...99")
+            if idx >= 2 {
+                #expect(snap.overallFraction > previousFraction, "Expected strictly increasing fraction at index \(idx)")
+            }
+            if snap.stage != .downloading {
+                #expect(!snap.isIndeterminate)
+            }
+            previousFraction = snap.overallFraction
+            previousPercent = snap.displayPercent
+        }
+        #expect(trajectory.last?.displayPercent == 97)
+    }
+
+    @Test("AppUpdateRouteResolver covers full matrix of policy x managedSingBox/external x probe states")
+    func routeResolverFullMatrix() throws {
+        let managedConfig = ProxyConfig(
+            sourceMode: .managedSingBox,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 2081,
+            socksPort: 2081,
+            httpPort: 2081,
+            httpsPort: 2081
+        )
+        let externalMixed = ProxyConfig(
+            sourceMode: .external,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 7890,
+            socksPort: 7890,
+            httpPort: 7890,
+            httpsPort: 7890
+        )
+        let externalSplit = ProxyConfig(
+            sourceMode: .external,
+            portMode: .split,
+            host: "127.0.0.1",
+            mixedPort: 2081,
+            socksPort: 10808,
+            httpPort: 10809,
+            httpsPort: 10809
+        )
+        let externalInvalid = ProxyConfig(
+            sourceMode: .external,
+            portMode: .mixed,
+            host: "",
+            mixedPort: 0,
+            socksPort: 0,
+            httpPort: 0,
+            httpsPort: 0
+        )
+
+        // 1. nil config across all 3 policies
+        #expect(AppUpdateRouteResolver.resolve(policy: .systemDirect, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081) == .systemProxy)
+        #expect(AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: nil, singBoxRunning: true, singBoxRoutingMode: .smartRouting2081) == .blockedFailClosed)
+        #expect(AppUpdateRouteResolver.resolve(policy: .automatic, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081) == .systemProxy)
+
+        // 2. .systemDirect always returns .systemProxy regardless of proxy config or probe state
+        for cfg in [managedConfig, externalMixed, externalSplit, externalInvalid] {
+            for running in [true, false] {
+                for routing in SingBoxRoutingMode.allCases {
+                    #expect(
+                        AppUpdateRouteResolver.resolve(
+                            policy: .systemDirect,
+                            config: cfg,
+                            singBoxRunning: running,
+                            singBoxRoutingMode: routing,
+                            probeCompletedReport: nil
+                        ) == .systemProxy
+                    )
+                }
+            }
+        }
+
+        // 3. .managedSingBox matrix (running / stopped + failClosed2081 / stopped + smartRouting2081)
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081)
+                == .appProxy(managedConfig, transport: .httpConnect)
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .smartRouting2081)
+                == .appProxy(managedConfig, transport: .httpConnect)
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081)
+                == .blockedFailClosed
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081)
+                == .systemProxy
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081)
+                == .appProxy(managedConfig, transport: .httpConnect)
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081)
+                == .blockedFailClosed
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081)
+                == .blockedFailClosed
+        )
+
+        // 4. .external matrix
+        // Invalid external config
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil)
+                == .blockedFailClosed
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil)
+                == .systemProxy
+        )
+
+        // Unprobed external -> .needsExternalProbe
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil)
+                == .needsExternalProbe(externalMixed)
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil)
+                == .needsExternalProbe(externalMixed)
+        )
+
+        // Healthy SOCKS5 -> .appProxy(.socks5)
+        let healthySocks = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: true)
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: healthySocks)
+                == .appProxy(externalMixed, transport: .socks5)
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: healthySocks)
+                == .appProxy(externalMixed, transport: .socks5)
+        )
+
+        // Split mode: socksReachable == true while httpsReachable == false (simulating isHealthy == false on HTTP port) -> still selects .socks5
+        let splitSocksOnly = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: false)
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalSplit, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: splitSocksOnly)
+                == .appProxy(externalSplit, transport: .socks5)
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalSplit, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: splitSocksOnly)
+                == .appProxy(externalSplit, transport: .socks5)
+        )
+
+        // HTTP-only detected && httpsReachable -> .appProxy(.httpConnect)
+        let httpConnectOnly = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: true)
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpConnectOnly)
+                == .appProxy(externalMixed, transport: .httpConnect)
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpConnectOnly)
+                == .appProxy(externalMixed, transport: .httpConnect)
+        )
+
+        // HTTP-only detected without HTTPS CONNECT reachability -> dead fallback
+        let httpOnlyBroken = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: false)
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpOnlyBroken)
+                == .systemProxy
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpOnlyBroken)
+                == .blockedFailClosed
+        )
+
+        // Dead external proxy -> .systemProxy under .automatic, .blockedFailClosed under .appProxyOnly
+        let deadProbe = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: false, httpsReachable: false)
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: deadProbe)
+                == .systemProxy
+        )
+        #expect(
+            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: deadProbe)
+                == .blockedFailClosed
+        )
     }
 
     // MARK: - GitHub Release JSON Parsing & Architecture Matching
@@ -560,31 +952,76 @@ struct UpdaterContractTests {
         #expect(!GitHubReleaseUpdater.canPerformInPlaceSwap(for: URL(fileURLWithPath: "/Volumes/Himalaya/Himalaya.app")))
         #expect(!GitHubReleaseUpdater.canPerformInPlaceSwap(for: tempDir.appendingPathComponent("Himalaya")))
 
-        // Swap script with spaces and single quotes in paths must pass `sh -n` and contain rollback logic
+        // Swap script with spaces and single quotes in paths must pass `sh -n` and contain anti-strand rollback logic
         let trickyTarget = tempDir.appendingPathComponent("Max's Apps/Himalaya App.app", isDirectory: true)
         let trickyStaged = tempDir.appendingPathComponent("work dir/staged/Himalaya.app", isDirectory: true)
         let trickyWorkDir = tempDir.appendingPathComponent("work dir", isDirectory: true)
+        let trickyLog = tempDir.appendingPathComponent("updates/last-swap.log")
+        let trickyError = tempDir.appendingPathComponent("updates/last-swap-error.txt")
+        let trickySelf = tempDir.appendingPathComponent("updates/swap-scripts/swap.sh")
         let script = GitHubReleaseUpdater.buildSwapScript(
             pid: 999_999,
             targetAppURL: trickyTarget,
             stagedAppURL: trickyStaged,
-            workDirURL: trickyWorkDir
+            workDirURL: trickyWorkDir,
+            relaunch: true,
+            logFileURL: trickyLog,
+            errorMarkerURL: trickyError,
+            scriptSelfURL: trickySelf
         )
         #expect(script.contains("mv \"$BACKUP\" \"$APP\""))
         #expect(script.contains("/usr/bin/xattr -dr com.apple.quarantine \"$APP\""))
-        #expect(script.contains("touch \"$APP\""))
-        #expect(script.contains("/usr/bin/open -n \"$APP\""))
-        if let moveRange = script.range(of: "mv \"$STAGED\" \"$APP\""),
-           let touchRange = script.range(of: "touch \"$APP\""),
-           let openRange = script.range(of: "/usr/bin/open -n \"$APP\"")
+        #expect(script.contains("/usr/bin/touch \"$APP\""))
+        #expect(script.contains("if ! /usr/bin/open -n \"$APP\"; then"))
+        #expect(!script.contains("open -n \"$APP\" >/dev/null 2>&1 || true"))
+        #expect(script.contains("if [ ! -d \"$STAGED\" ] || [ -L \"$STAGED\" ]; then"))
+        #expect(script.contains("if [ -e \"$BACKUP\" ] || [ -L \"$BACKUP\" ]; then"))
+        #expect(script.contains("Failed clearing existing backup path before swap"))
+        #expect(script.contains("Updated app failed to launch; rolled back to previous version"))
+        #expect(script.contains("Relaunching previous app so user is not stranded"))
+
+        if let moveRange = script.range(of: "if ! mv \"$STAGED\" \"$APP\"; then"),
+           let xattrRange = script.range(of: "/usr/bin/xattr -dr com.apple.quarantine \"$APP\""),
+           let openRange = script.range(of: "if ! /usr/bin/open -n \"$APP\"; then")
         {
-            #expect(moveRange.upperBound < touchRange.lowerBound)
-            #expect(touchRange.upperBound < openRange.lowerBound)
+            #expect(moveRange.upperBound < xattrRange.lowerBound)
+            #expect(xattrRange.upperBound < openRange.lowerBound)
+            let betweenXattrAndOpen = script[xattrRange.upperBound..<openRange.lowerBound]
+            #expect(betweenXattrAndOpen.contains("/usr/bin/touch \"$APP\""))
         } else {
-            Issue.record("Expected mv, touch, and open commands in swap script")
+            Issue.record("Expected mv, xattr, touch, and open commands in swap script")
         }
         #expect(script.contains("Max'\\''s Apps"))
-        #expect(script.contains("if kill -0 \"$PID\" 2>/dev/null; then\n    rm -rf \"$WORKDIR\" 2>/dev/null || true\n    exit 1\nfi"))
+
+        // 30s PID timeout MUST preserve $WORKDIR and $STAGED (only log + cleanup_self_script + exit 1)
+        if let timeoutStart = script.range(of: "if kill -0 \"$PID\" 2>/dev/null; then"),
+           let timeoutEnd = script.range(of: "\n    fi", range: timeoutStart.upperBound..<script.endIndex)
+        {
+            let timeoutBlock = String(script[timeoutStart.lowerBound..<timeoutEnd.upperBound])
+            #expect(timeoutBlock.contains("log_msg"))
+            #expect(timeoutBlock.contains("cleanup_self_script"))
+            #expect(timeoutBlock.contains("exit 1"))
+            #expect(!timeoutBlock.contains("$WORKDIR"))
+            #expect(!timeoutBlock.contains("$STAGED"))
+            #expect(!timeoutBlock.contains("rm -rf"))
+        } else {
+            Issue.record("Expected 30s PID timeout guard block in swap script")
+        }
+
+        // Open-failure rollback branch MUST restore $BACKUP -> $APP and trigger recover_and_fail
+        if let openFailStart = script.range(of: "if ! /usr/bin/open -n \"$APP\"; then"),
+           let recoverStart = script.range(of: "recover_and_fail() {")
+        {
+            let openFailSection = String(script[openFailStart.lowerBound..<recoverStart.lowerBound])
+            #expect(openFailSection.contains("mv \"$BACKUP\" \"$APP\""))
+            #expect(openFailSection.contains("recover_and_fail \"Updated app failed to launch; rolled back to previous version\""))
+
+            let recoverSection = String(script[recoverStart.lowerBound...])
+            #expect(recoverSection.contains("write_error_marker \"$REASON\""))
+            #expect(recoverSection.contains("/usr/bin/open -n \"$APP\""))
+        } else {
+            Issue.record("Expected open-failure rollback and recover_and_fail sections in swap script")
+        }
 
         let scriptURL = tempDir.appendingPathComponent("check-swap.sh")
         try Data(script.utf8).write(to: scriptURL)
@@ -647,14 +1084,14 @@ struct UpdaterContractTests {
 
     // MARK: - Anti-TOCTOU Integrity Manifest & Sync-On-Quit Atomic Swap
 
-    @Test("Bundle integrity manifest detects 1-byte tampering, injected dylibs, and symlinks; sync-on-quit swaps atomically")
+    @Test("Bundle integrity manifest detects 1-byte tampering, injected dylibs, and symlinks; sync-on-quit validates real signatures, enforces monotonicity, and swaps atomically")
     func bundleIntegrityManifestAndSyncSwapOnQuit() throws {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-manifest-test-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
         defer { try? fm.removeItem(at: tempDir) }
 
-        func makeMockApp(at url: URL, version: String, binaryPayload: Data) throws {
+        func makeUnsignedTextMockApp(at url: URL, version: String, binaryPayload: Data) throws {
             let contents = url.appendingPathComponent("Contents", isDirectory: true)
             let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
             let resources = contents.appendingPathComponent("Resources", isDirectory: true)
@@ -666,36 +1103,37 @@ struct UpdaterContractTests {
             try Data("dylib-v\(version)".utf8).write(to: resources.appendingPathComponent("libhimalaya_proxy.dylib"))
         }
 
-        let liveApp = tempDir.appendingPathComponent("Himalaya.app", isDirectory: true)
-        let stagingDir = tempDir.appendingPathComponent("staged", isDirectory: true)
-        let stagedApp = stagingDir.appendingPathComponent("Himalaya.app", isDirectory: true)
-        try fm.createDirectory(at: stagingDir, withIntermediateDirectories: true)
-        try makeMockApp(at: liveApp, version: "0.5.1", binaryPayload: Data("old-bin".utf8))
-        try makeMockApp(at: stagedApp, version: "0.5.2", binaryPayload: Data("new-bin-052".utf8))
+        // Part A: Pure manifest tamper detection + unsigned bundle fail-closed rejection
+        let unsignedLiveApp = tempDir.appendingPathComponent("UnsignedLive.app", isDirectory: true)
+        let unsignedStagingDir = tempDir.appendingPathComponent("unsigned-staged", isDirectory: true)
+        let unsignedStagedApp = unsignedStagingDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: unsignedStagingDir, withIntermediateDirectories: true)
+        try makeUnsignedTextMockApp(at: unsignedLiveApp, version: "0.5.1", binaryPayload: Data("old-bin".utf8))
+        try makeUnsignedTextMockApp(at: unsignedStagedApp, version: "0.5.2", binaryPayload: Data("new-bin-052".utf8))
 
-        let manifestHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedApp)
+        let manifestHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: unsignedStagedApp)
         #expect(manifestHashes["Contents/Info.plist"] != nil)
         #expect(manifestHashes["Contents/MacOS/Himalaya"] != nil)
         #expect(manifestHashes["Contents/Resources/libhimalaya_proxy.dylib"] != nil)
-        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: unsignedStagedApp)
 
         // 1. Tampering 1 byte in Mach-O must fail-closed
-        let binURL = stagedApp.appendingPathComponent("Contents/MacOS/Himalaya")
+        let binURL = unsignedStagedApp.appendingPathComponent("Contents/MacOS/Himalaya")
         try Data("new-bin-053".utf8).write(to: binURL)
         #expect {
-            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: unsignedStagedApp)
         } throws: { error in
             if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
             return false
         }
         try Data("new-bin-052".utf8).write(to: binURL)
-        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: unsignedStagedApp)
 
         // 2. Injecting an extra dylib must fail-closed
-        let evilDylib = stagedApp.appendingPathComponent("Contents/Resources/evil.dylib")
+        let evilDylib = unsignedStagedApp.appendingPathComponent("Contents/Resources/evil.dylib")
         try Data("evil".utf8).write(to: evilDylib)
         #expect {
-            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: unsignedStagedApp)
         } throws: { error in
             if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
             return false
@@ -703,10 +1141,10 @@ struct UpdaterContractTests {
         try fm.removeItem(at: evilDylib)
 
         // 2b. Injecting a hidden executable in Contents/MacOS must fail-closed
-        let hiddenEvil = stagedApp.appendingPathComponent("Contents/MacOS/.hidden-payload")
+        let hiddenEvil = unsignedStagedApp.appendingPathComponent("Contents/MacOS/.hidden-payload")
         try Data("hidden".utf8).write(to: hiddenEvil)
         #expect {
-            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: unsignedStagedApp)
         } throws: { error in
             if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
             return false
@@ -716,37 +1154,265 @@ struct UpdaterContractTests {
         // 2c. Injecting a symbolic link for Contents/Frameworks must fail-closed (defeats symlink bypass)
         let evilTarget = tempDir.appendingPathComponent("evil-frameworks", isDirectory: true)
         try fm.createDirectory(at: evilTarget, withIntermediateDirectories: true)
-        let frameworksSymlink = stagedApp.appendingPathComponent("Contents/Frameworks")
+        let frameworksSymlink = unsignedStagedApp.appendingPathComponent("Contents/Frameworks")
         try fm.createSymbolicLink(at: frameworksSymlink, withDestinationURL: evilTarget)
         #expect {
-            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: stagedApp)
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: unsignedStagedApp)
         } throws: { _ in true }
-        // Sync-on-quit MUST refuse tampered bundle and leave liveApp completely untouched
-        let stagedManifest = StagedUpdateManifest(
+        try fm.removeItem(at: frameworksSymlink)
+
+        // 2d. Unsigned/fake text bundle MUST be refused fail-closed by applyStagedUpdateSyncOnQuit (liveApp untouched)
+        let unsignedManifest = StagedUpdateManifest(
             release: makeSampleRelease(tag: "v0.5.2"),
             dmgSHA256: String(repeating: "a", count: 64),
             criticalFileHashes: manifestHashes
         )
         #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: stagedManifest,
-            stagedAppURL: stagedApp,
-            stagingRootURL: stagingDir,
-            currentBundleURL: liveApp
+            manifest: unsignedManifest,
+            stagedAppURL: unsignedStagedApp,
+            stagingRootURL: unsignedStagingDir,
+            currentBundleURL: unsignedLiveApp,
+            currentVersionString: "0.5.1"
         ))
-        #expect(try Data(contentsOf: liveApp.appendingPathComponent("Contents/MacOS/Himalaya")) == Data("old-bin".utf8))
-        try fm.removeItem(at: frameworksSymlink)
+        #expect(try Data(contentsOf: unsignedLiveApp.appendingPathComponent("Contents/MacOS/Himalaya")) == Data("old-bin".utf8))
+        #expect(fm.fileExists(atPath: unsignedStagingDir.path))
 
-        // 3. Same-volume sync swap on quit atomically replaces liveApp and clears stagingDir
-        let swapped = GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: stagedManifest,
+        // Part B: Real Mach-O executable + ad-hoc codesign (`dev.himalaya.macos`)
+        let liveApp = tempDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let stagingDir = tempDir.appendingPathComponent("staged", isDirectory: true)
+        let stagedApp = stagingDir.appendingPathComponent("bundles/v0.5.2-test/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: stagedApp.deletingLastPathComponent(), withIntermediateDirectories: true)
+
+        try makeSignedMinimalApp(
+            at: liveApp,
+            version: "0.5.1",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        try makeSignedMinimalApp(
+            at: stagedApp,
+            version: "0.5.2",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+
+        let signedHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedApp)
+        let signedManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "b", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2-test/Himalaya.app",
+            criticalFileHashes: signedHashes
+        )
+
+        // 3a. Same version (0.5.2 vs v0.5.2) and downgrade (0.5.3 vs v0.5.2) MUST be rejected fail-closed
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: signedManifest,
             stagedAppURL: stagedApp,
             stagingRootURL: stagingDir,
-            currentBundleURL: liveApp
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.2"
+        ))
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: signedManifest,
+            stagedAppURL: stagedApp,
+            stagingRootURL: stagingDir,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.3"
+        ))
+        let untouchedPlist = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        #expect(untouchedPlist.contains("<string>0.5.1</string>"))
+        #expect(fm.fileExists(atPath: stagedApp.path))
+
+        // 3b. Valid signature + higher version (0.5.1 -> v0.5.2) + matching manifest swaps atomically & refreshes mtime
+        let oldTimestamp = Date(timeIntervalSinceNow: -3600)
+        try fm.setAttributes([.modificationDate: oldTimestamp], ofItemAtPath: liveApp.path)
+        let beforeMtime = try #require(
+            try fm.attributesOfItem(atPath: liveApp.path)[.modificationDate] as? Date
+        )
+
+        let swapped = GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: signedManifest,
+            stagedAppURL: stagedApp,
+            stagingRootURL: stagingDir,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
         )
         #expect(swapped)
         #expect(!fm.fileExists(atPath: stagingDir.path))
-        let replacedBinary = try Data(contentsOf: liveApp.appendingPathComponent("Contents/MacOS/Himalaya"))
-        #expect(replacedBinary == Data("new-bin-052".utf8))
+        let replacedPlist = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        #expect(replacedPlist.contains("<string>0.5.2</string>"))
+        let afterMtime = try #require(
+            try fm.attributesOfItem(atPath: liveApp.path)[.modificationDate] as? Date
+        )
+        #expect(afterMtime > beforeMtime, "Expected sync-on-quit swap to refresh target bundle mtime")
+    }
+
+    // MARK: - GitHubReleaseUpdater Security Hardening Contracts
+
+    @Test("GitHubReleaseUpdater hardens symlink parents, PlugIns/Resources/FIFO/framework-symlink manifests, sha256Hex O_NOFOLLOW, and fail-closed missing currentBundleURL")
+    func updaterSecurityHardeningContracts() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-hardening-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. canPerformInPlaceSwap rejects parent directories containing symlinks (and direct symlink apps)
+        let realAppsDir = tempDir.appendingPathComponent("RealApps", isDirectory: true)
+        try fm.createDirectory(at: realAppsDir, withIntermediateDirectories: true)
+        let symlinkAppsDir = tempDir.appendingPathComponent("SymlinkApps", isDirectory: true)
+        try fm.createSymbolicLink(at: symlinkAppsDir, withDestinationURL: realAppsDir)
+
+        #expect(GitHubReleaseUpdater.canPerformInPlaceSwap(for: realAppsDir.appendingPathComponent("Himalaya.app", isDirectory: true)))
+        #expect(!GitHubReleaseUpdater.canPerformInPlaceSwap(for: symlinkAppsDir.appendingPathComponent("Himalaya.app", isDirectory: true)))
+
+        let realAppForLink = realAppsDir.appendingPathComponent("Real.app", isDirectory: true)
+        try fm.createDirectory(at: realAppForLink, withIntermediateDirectories: true)
+        let directSymlinkApp = realAppsDir.appendingPathComponent("Linked.app", isDirectory: true)
+        try fm.createSymbolicLink(at: directSymlinkApp, withDestinationURL: realAppForLink)
+        #expect(!GitHubReleaseUpdater.canPerformInPlaceSwap(for: directSymlinkApp))
+
+        // 2. computeBundleIntegrityManifest covers PlugIns & Resources/script.py, allows internal .framework symlinks, rejects FIFO & escaping symlinks
+        let bundle = tempDir.appendingPathComponent("Hardened.app", isDirectory: true)
+        let macOSDir = bundle.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        let resourcesDir = bundle.appendingPathComponent("Contents/Resources", isDirectory: true)
+        let pluginsDir = bundle.appendingPathComponent("Contents/PlugIns/Extension.appex/Contents", isDirectory: true)
+        let frameworkVerA = bundle.appendingPathComponent("Contents/Frameworks/Foo.framework/Versions/A", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: pluginsDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: frameworkVerA, withIntermediateDirectories: true)
+
+        try Data("<plist/>".utf8).write(to: bundle.appendingPathComponent("Contents/Info.plist"))
+        try Data("bin".utf8).write(to: macOSDir.appendingPathComponent("Himalaya"))
+        try Data("print('ok')\n".utf8).write(to: resourcesDir.appendingPathComponent("script.py"))
+        try Data("<plist/>".utf8).write(to: pluginsDir.appendingPathComponent("Info.plist"))
+        try Data("framework-bin".utf8).write(to: frameworkVerA.appendingPathComponent("Foo"))
+
+        // Legal relative internal framework symlinks
+        let currentLink = bundle.appendingPathComponent("Contents/Frameworks/Foo.framework/Versions/Current")
+        try fm.createSymbolicLink(atPath: currentLink.path, withDestinationPath: "A")
+        let topFrameworkLink = bundle.appendingPathComponent("Contents/Frameworks/Foo.framework/Foo")
+        try fm.createSymbolicLink(atPath: topFrameworkLink.path, withDestinationPath: "Versions/Current/Foo")
+
+        let hashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: bundle)
+        #expect(hashes["Contents/PlugIns/Extension.appex/Contents/Info.plist"] != nil)
+        #expect(hashes["Contents/Resources/script.py"] != nil)
+        #expect(hashes["Contents/Frameworks/Foo.framework/Versions/Current"]?.hasPrefix("symlink:") == true)
+        #expect(hashes["Contents/Frameworks/Foo.framework/Foo"]?.hasPrefix("symlink:") == true)
+        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(hashes, at: bundle)
+
+        // Modifying script.py or PlugIns file is caught immediately
+        try Data("print('tampered')\n".utf8).write(to: resourcesDir.appendingPathComponent("script.py"))
+        #expect {
+            try GitHubReleaseUpdater.verifyBundleIntegrityManifest(hashes, at: bundle)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try Data("print('ok')\n".utf8).write(to: resourcesDir.appendingPathComponent("script.py"))
+
+        // Reject FIFO (non-regular file) via mkfifo
+        let fifoURL = resourcesDir.appendingPathComponent("evil.fifo")
+        #expect(Darwin.mkfifo(fifoURL.path, 0o600) == 0)
+        #expect {
+            _ = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: bundle)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        // Also verify sha256Hex rejects FIFO
+        #expect {
+            _ = try GitHubReleaseUpdater.sha256Hex(ofFileAt: fifoURL)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try fm.removeItem(at: fifoURL)
+
+        // Reject relative symlink escaping out of .framework
+        let escapeLink = bundle.appendingPathComponent("Contents/Frameworks/Foo.framework/Escape")
+        try fm.createSymbolicLink(atPath: escapeLink.path, withDestinationPath: "../../Info.plist")
+        #expect {
+            _ = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: bundle)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try fm.removeItem(at: escapeLink)
+
+        // Reject absolute symlink inside .framework
+        let absLink = bundle.appendingPathComponent("Contents/Frameworks/Foo.framework/Abs")
+        try fm.createSymbolicLink(atPath: absLink.path, withDestinationPath: "/etc/hosts")
+        #expect {
+            _ = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: bundle)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try fm.removeItem(at: absLink)
+
+        // Reject top-level symlink directly under Contents/Frameworks (not enclosed by a .framework)
+        let looseFrameworkLink = bundle.appendingPathComponent("Contents/Frameworks/libevil.dylib")
+        try fm.createSymbolicLink(atPath: looseFrameworkLink.path, withDestinationPath: "Foo.framework/Versions/A/Foo")
+        #expect {
+            _ = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: bundle)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+        try fm.removeItem(at: looseFrameworkLink)
+
+        // 3. sha256Hex rejects symlink paths fail-closed (O_NOFOLLOW / symlink guard)
+        let realFile = tempDir.appendingPathComponent("real-data.bin")
+        try Data("hello-sha".utf8).write(to: realFile)
+        let symlinkFile = tempDir.appendingPathComponent("link-data.bin")
+        try fm.createSymbolicLink(at: symlinkFile, withDestinationURL: realFile)
+        #expect {
+            _ = try GitHubReleaseUpdater.sha256Hex(ofFileAt: symlinkFile)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.checksumVerificationFailed = error { return true }
+            return false
+        }
+
+        // 4. verifyCodeSignature / extractSigningMetadata fail-closed when currentBundleURL is missing or unsigned
+        let signedCandidate = tempDir.appendingPathComponent("SignedCandidate.app", isDirectory: true)
+        try makeSignedMinimalApp(
+            at: signedCandidate,
+            version: "0.5.2",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let candidateHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: signedCandidate)
+        let candidateManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "d", count: 64),
+            criticalFileHashes: candidateHashes
+        )
+        let missingCurrentBundle = tempDir.appendingPathComponent("DoesNotExist.app", isDirectory: true)
+        await #expect {
+            try await GitHubReleaseUpdater.verifyStagedBundleBeforeApply(
+                manifest: candidateManifest,
+                stagedAppURL: signedCandidate,
+                currentBundleURL: missingCurrentBundle
+            )
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
+            return false
+        }
+
+        let unsignedCurrentBundle = tempDir.appendingPathComponent("UnsignedCurrent.app", isDirectory: true)
+        try fm.createDirectory(at: unsignedCurrentBundle.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: unsignedCurrentBundle.appendingPathComponent("Contents/Info.plist"))
+        await #expect {
+            try await GitHubReleaseUpdater.verifyStagedBundleBeforeApply(
+                manifest: candidateManifest,
+                stagedAppURL: signedCandidate,
+                currentBundleURL: unsignedCurrentBundle
+            )
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
+            return false
+        }
     }
 
     // MARK: - AppUpdateService (ETag 304, RateLimit Backoff, Stale Staging Cleanup)
@@ -890,6 +1556,214 @@ struct UpdaterContractTests {
         #expect(!fm.fileExists(atPath: paths.updateStagingDirectoryURL.path))
     }
 
+    @Test("AppUpdateService handles network/500/429 backoff, uncached 304, corrupted cache recovery, download backoff helpers, and hydration edge cases")
+    func updateServiceErrorAndRecoveryContracts() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-updatesvc-err-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let paths = AppSupportPaths(rootURL: tempRoot)
+        try paths.ensureBaseDirectories()
+
+        let releaseJSON = """
+        {
+          "tag_name": "v0.5.4",
+          "name": "Himalaya v0.5.4",
+          "body": "Release notes",
+          "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.5.4",
+          "assets": [
+            {
+              "name": "Himalaya-v0.5.4-macos-arm64.dmg",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.5.4/Himalaya-v0.5.4-macos-arm64.dmg",
+              "size": 2048
+            },
+            {
+              "name": "Himalaya-v0.5.4-macos-arm64.dmg.sha256",
+              "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/v0.5.4/Himalaya-v0.5.4-macos-arm64.dmg.sha256",
+              "size": 90
+            }
+          ]
+        }
+        """
+
+        let t0 = Date(timeIntervalSince1970: 1_750_000_000)
+
+        // 1. Transport throws network error -> writes 30-minute default backoff
+        let netErrService = AppUpdateService(
+            paths: paths,
+            architecture: "arm64"
+        ) { _, _, _ in
+            throw HTTPClientError.networkFailed("simulated connection reset")
+        }
+        await #expect {
+            _ = try await netErrService.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t0)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.networkFailed(let detail) = error {
+                return detail.contains("simulated connection reset")
+            }
+            return false
+        }
+        #expect(await !netErrService.isBackoffElapsed(now: t0.addingTimeInterval(29 * 60)))
+        #expect(await !netErrService.isAutomaticCheckDue(now: t0.addingTimeInterval(29 * 60)))
+        #expect(await netErrService.isBackoffElapsed(now: t0.addingTimeInterval(30 * 60)))
+
+        // 2. HTTP 500 -> writes 30-minute default backoff
+        let t1 = t0.addingTimeInterval(4000)
+        let http500Service = AppUpdateService(
+            paths: paths,
+            architecture: "arm64"
+        ) { _, _, _ in
+            HTTPByteResponse(statusCode: 500, etag: nil, data: Data("internal error".utf8))
+        }
+        await #expect {
+            _ = try await http500Service.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t1)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.networkFailed(let detail) = error {
+                return detail.contains("500")
+            }
+            return false
+        }
+        #expect(await !http500Service.isBackoffElapsed(now: t1.addingTimeInterval(1799)))
+        #expect(await http500Service.isBackoffElapsed(now: t1.addingTimeInterval(1800)))
+
+        // 3. HTTP 429 with X-RateLimit-Reset -> writes exact backoff from reset epoch
+        let t2 = t1.addingTimeInterval(4000)
+        let resetEpoch = t2.timeIntervalSince1970 + 1234
+        let rate429Service = AppUpdateService(
+            paths: paths,
+            architecture: "arm64"
+        ) { _, _, _ in
+            HTTPByteResponse(statusCode: 429, etag: nil, data: Data(), retryAfterSeconds: nil, rateLimitResetEpoch: resetEpoch)
+        }
+        await #expect {
+            _ = try await rate429Service.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t2)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.rateLimited(let retry) = error, let retry {
+                return abs(retry - 1234) < 1.0
+            }
+            return false
+        }
+        #expect(await !rate429Service.isBackoffElapsed(now: t2.addingTimeInterval(1233)))
+        #expect(await rate429Service.isBackoffElapsed(now: t2.addingTimeInterval(1235)))
+
+        // 4. recordDownloadFailureBackoff / isBackoffElapsed / clearBackoff persistence
+        let t3 = t2.addingTimeInterval(4000)
+        await rate429Service.recordDownloadFailureBackoff(backoffSeconds: 900, now: t3)
+        #expect(await !rate429Service.isBackoffElapsed(now: t3.addingTimeInterval(899)))
+        #expect(await rate429Service.isBackoffElapsed(now: t3.addingTimeInterval(900)))
+
+        // Fresh AppUpdateService instance reading the same persisted cache honors the backoff
+        let reloadedService = AppUpdateService(paths: paths, architecture: "arm64") { _, _, _ in
+            HTTPByteResponse(statusCode: 200, etag: "\"v054\"", data: Data(releaseJSON.utf8))
+        }
+        #expect(await !reloadedService.isBackoffElapsed(now: t3.addingTimeInterval(500)))
+        await reloadedService.clearBackoff(now: t3.addingTimeInterval(500))
+        #expect(await reloadedService.isBackoffElapsed(now: t3.addingTimeInterval(500)))
+
+        // 5. Uncached HTTP 304 -> fails closed with networkFailed
+        try? fm.removeItem(at: paths.updateCacheURL)
+        let uncached304Service = AppUpdateService(
+            paths: paths,
+            architecture: "arm64"
+        ) { _, _, _ in
+            HTTPByteResponse(statusCode: 304, etag: nil, data: Data())
+        }
+        await #expect {
+            _ = try await uncached304Service.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t3)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.networkFailed(let detail) = error {
+                return detail.contains("304")
+            }
+            return false
+        }
+
+        // 6. Corrupted release-cache.json -> fault-tolerant recovery
+        try Data("{corrupted-json!!!".utf8).write(to: paths.updateCacheURL)
+        let recoveryService = AppUpdateService(
+            paths: paths,
+            architecture: "arm64"
+        ) { _, _, _ in
+            HTTPByteResponse(statusCode: 200, etag: "\"recovered\"", data: Data(releaseJSON.utf8))
+        }
+        let recoveredHydration = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", now: t3)
+        #expect(recoveredHydration.lastCheckedAt == nil)
+        #expect(await recoveryService.isAutomaticCheckDue(now: t3))
+        let recoveredRes = try await recoveryService.checkForUpdate(currentVersionString: "0.5.1", route: .direct, now: t3)
+        if case .available(let rel) = recoveredRes {
+            #expect(rel.tagName == "v0.5.4")
+        } else {
+            Issue.record("Expected available release after corrupted cache recovery")
+        }
+
+        // 7. hydrateAndCleanup: reads & consumes last-swap-error.txt once
+        try AtomicFileStore.writeAtomically(
+            Data("Updated app failed to launch; rolled back to previous version\n".utf8),
+            to: paths.updateLastSwapErrorURL,
+            permissions: 0o600
+        )
+        let consumedOnce = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", now: t3)
+        #expect(consumedOnce.lastSwapError == "Updated app failed to launch; rolled back to previous version")
+        #expect(!fm.fileExists(atPath: paths.updateLastSwapErrorURL.path))
+        let consumedTwice = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", now: t3)
+        #expect(consumedTwice.lastSwapError == nil)
+
+        // 8. hydrateAndCleanup: residual staged/Himalaya.app without staged-manifest.json is swept automatically
+        let residualApp = paths.updateStagingDirectoryURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: residualApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("orphan".utf8).write(to: residualApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+        let sweptResidual = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", now: t3)
+        #expect(sweptResidual.stagedManifest == nil)
+        #expect(!fm.fileExists(atPath: paths.updateStagingDirectoryURL.path))
+
+        // 9. hydrateAndCleanup: versioned bundles/v0.5.2-xxx/Himalaya.app hydrates cleanly when target is writable,
+        //    and does NOT hydrate when currentBundleURL is non-writable (e.g. /Volumes/...)
+        let versionedRel = "bundles/v0.5.2-abc123/Himalaya.app"
+        let versionedApp = paths.updateStagingDirectoryURL.appendingPathComponent(versionedRel, isDirectory: true)
+        try fm.createDirectory(at: versionedApp.appendingPathComponent("Contents/MacOS", isDirectory: true), withIntermediateDirectories: true)
+        try Data("<plist/>".utf8).write(to: versionedApp.appendingPathComponent("Contents/Info.plist"))
+        try Data("bin-v052".utf8).write(to: versionedApp.appendingPathComponent("Contents/MacOS/Himalaya"))
+        let versionedHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: versionedApp)
+        let versionedManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "e", count: 64),
+            stagedAppRelativePath: versionedRel,
+            criticalFileHashes: versionedHashes
+        )
+        try AtomicFileStore.writeJSON(versionedManifest, to: paths.updateStagedManifestURL, permissions: 0o600)
+
+        // Non-swappable /Volumes path skips hydration without destroying staging
+        let nonWritableHydrated = await recoveryService.hydrateAndCleanup(
+            currentVersionString: "0.5.1",
+            currentBundleURL: URL(fileURLWithPath: "/Volumes/Himalaya/Himalaya.app"),
+            now: t3
+        )
+        #expect(nonWritableHydrated.stagedManifest == nil)
+        #expect(nonWritableHydrated.stagedAppURL == nil)
+        #expect(fm.fileExists(atPath: versionedApp.path))
+
+        // Writable target hydrates versioned bundle cleanly
+        let writableBundle = tempRoot.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let versionedHydrated = await recoveryService.hydrateAndCleanup(
+            currentVersionString: "0.5.1",
+            currentBundleURL: writableBundle,
+            now: t3
+        )
+        #expect(versionedHydrated.stagedManifest?.release.tagName == "v0.5.2")
+        #expect(versionedHydrated.stagedAppURL == versionedApp.standardizedFileURL)
+
+        // 10. Expired swap scripts (> 5 min) are swept while recent scripts survive
+        let expiredScript = paths.updateSwapScriptsDirectoryURL.appendingPathComponent("swap-old.sh")
+        let freshScript = paths.updateSwapScriptsDirectoryURL.appendingPathComponent("swap-fresh.sh")
+        try Data("#!/bin/sh\n".utf8).write(to: expiredScript)
+        try Data("#!/bin/sh\n".utf8).write(to: freshScript)
+        try fm.setAttributes([.modificationDate: t3.addingTimeInterval(-600)], ofItemAtPath: expiredScript.path)
+        try fm.setAttributes([.modificationDate: t3.addingTimeInterval(-60)], ofItemAtPath: freshScript.path)
+        _ = await recoveryService.hydrateAndCleanup(currentVersionString: "0.5.1", currentBundleURL: writableBundle, now: t3)
+        #expect(!fm.fileExists(atPath: expiredScript.path))
+        #expect(fm.fileExists(atPath: freshScript.path))
+    }
+
     // MARK: - Chunked Streaming File Download Contract (`ProxyAwareHTTPClient.downloadFileLimited`)
 
     @Test("ProxyAwareHTTPClient.downloadFileLimited streams chunks with single-pass SHA-256 and cleans up on error or overflow")
@@ -968,6 +1842,177 @@ struct UpdaterContractTests {
             )
         }
         #expect(!fm.fileExists(atPath: untrustedURL.path))
+    }
+
+    @Test("ProxyAwareHTTPClient reports indeterminate & throttled determinate progress, rejects disallowed 302 redirects, cleans up on Task.cancel, and blocks symlink destinations")
+    func proxyAwareHTTPClientProgressRedirectCancelAndSymlinkContracts() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-http-adv-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [UpdaterAdvancedHTTPStubProtocol.self]
+        let session = URLSession(
+            configuration: config,
+            delegate: HTTPSOnlyRedirectDelegate(allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts),
+            delegateQueue: nil
+        )
+        defer { session.finishTasksAndInvalidate() }
+
+        // 1. Unknown Content-Length + expectedAssetSize == 0 -> periodic indeterminate callbacks with real receivedBytes (never frozen at 0%)
+        let indeterminateRecorder = OSAllocatedUnfairLock<[HTTPFileDownloadProgress]>(initialState: [])
+        let indeterminateDest = tempDir.appendingPathComponent("indeterminate.dmg")
+        let indeterminateReq = URLRequest(url: URL(string: "https://objects.githubusercontent.com/adv-indeterminate.dmg")!)
+        let indeterminateResult = try await ProxyAwareHTTPClient.downloadFileLimited(
+            request: indeterminateReq,
+            to: indeterminateDest,
+            using: session,
+            allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+            expectedAssetSize: 0,
+            maxBytes: 4 * 1024 * 1024
+        ) { progress in
+            indeterminateRecorder.withLock { $0.append(progress) }
+        }
+        #expect(indeterminateResult.bytesWritten == Int64(UpdaterAdvancedHTTPStubProtocol.indeterminateTotalBytes))
+        let indetSnapshots = indeterminateRecorder.withLock { $0 }
+        #expect(indetSnapshots.count >= 3, "Expected multiple indeterminate progress callbacks, got \(indetSnapshots.count)")
+        var lastBytes: Int64 = 0
+        for snap in indetSnapshots {
+            #expect(snap.expectedBytes == nil)
+            #expect(snap.fraction == nil)
+            #expect(snap.receivedBytes > lastBytes)
+            lastBytes = snap.receivedBytes
+        }
+
+        // 2. Known Content-Length with 60 sub-1% + step chunks -> monotonic and throttled (step >= 0.01)
+        let determinateRecorder = OSAllocatedUnfairLock<[HTTPFileDownloadProgress]>(initialState: [])
+        let determinateDest = tempDir.appendingPathComponent("determinate.dmg")
+        let determinateReq = URLRequest(url: URL(string: "https://objects.githubusercontent.com/adv-determinate.dmg")!)
+        let determinateResult = try await ProxyAwareHTTPClient.downloadFileLimited(
+            request: determinateReq,
+            to: determinateDest,
+            using: session,
+            allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+            expectedAssetSize: 0,
+            maxBytes: 4 * 1024 * 1024
+        ) { progress in
+            determinateRecorder.withLock { $0.append(progress) }
+        }
+        #expect(determinateResult.bytesWritten == Int64(UpdaterAdvancedHTTPStubProtocol.determinateTotalBytes))
+        let detSnapshots = determinateRecorder.withLock { $0 }
+        #expect(
+            detSnapshots.count >= 5 && detSnapshots.count <= 25,
+            "Expected throttled callbacks (5...25 out of 60 chunks), got \(detSnapshots.count)"
+        )
+        var prevFraction = 0.0
+        for snap in detSnapshots {
+            #expect(snap.expectedBytes == Int64(UpdaterAdvancedHTTPStubProtocol.determinateTotalBytes))
+            let frac = try #require(snap.fraction)
+            #expect(frac > prevFraction)
+            #expect(frac <= 0.999)
+            prevFraction = frac
+        }
+
+        // 3. 302 redirect to non-allowlisted host (https://evil.example.com/x.dmg) or insecure scheme (http://github.com/x.dmg)
+        //    MUST throw HTTPClientError.insecureURL immediately for both fetchBytesLimited and downloadFileLimited, leaving no partial file
+        let evilRedirectReq = URLRequest(url: URL(string: "https://github.com/adv-redirect-evil.dmg")!)
+        await #expect(throws: HTTPClientError.insecureURL("https://evil.example.com/x.dmg")) {
+            _ = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: evilRedirectReq,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 1_000_000
+            )
+        }
+        let evilRedirectFile = tempDir.appendingPathComponent("evil-redirect.dmg")
+        await #expect(throws: HTTPClientError.insecureURL("https://evil.example.com/x.dmg")) {
+            _ = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: evilRedirectReq,
+                to: evilRedirectFile,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 1_000_000
+            )
+        }
+        #expect(!fm.fileExists(atPath: evilRedirectFile.path))
+
+        let httpRedirectReq = URLRequest(url: URL(string: "https://github.com/adv-redirect-http.dmg")!)
+        await #expect(throws: HTTPClientError.insecureURL("http://github.com/x.dmg")) {
+            _ = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: httpRedirectReq,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 1_000_000
+            )
+        }
+        let httpRedirectFile = tempDir.appendingPathComponent("http-redirect.dmg")
+        await #expect(throws: HTTPClientError.insecureURL("http://github.com/x.dmg")) {
+            _ = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: httpRedirectReq,
+                to: httpRedirectFile,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 1_000_000
+            )
+        }
+        #expect(!fm.fileExists(atPath: httpRedirectFile.path))
+
+        // Allowed HTTPS redirect within allowlist succeeds cleanly
+        let allowedRedirectReq = URLRequest(url: URL(string: "https://github.com/adv-redirect-ok.dmg")!)
+        let allowedBytes = try await ProxyAwareHTTPClient.fetchBytesLimited(
+            request: allowedRedirectReq,
+            using: session,
+            allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+            maxBytes: 1_000_000
+        )
+        #expect(allowedBytes.statusCode == 200)
+        #expect(allowedBytes.data == Data("redirected-ok-payload".utf8))
+
+        // 4. Mid-download Task.cancel() throws CancellationError and deletes partial file on disk
+        let cancelToken = UUID().uuidString
+        let cancelDest = tempDir.appendingPathComponent("cancelled.dmg")
+        let cancelReq = URLRequest(url: URL(string: "https://objects.githubusercontent.com/adv-cancellable/\(cancelToken)")!)
+        let (firstChunkStream, firstChunkContinuation) = AsyncStream<Void>.makeStream()
+        UpdaterAdvancedHTTPStubProtocol.registerCancelWaiter(token: cancelToken, firstChunkContinuation: firstChunkContinuation)
+        defer { UpdaterAdvancedHTTPStubProtocol.unregisterCancelWaiter(token: cancelToken) }
+
+        let downloadTask = Task {
+            try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: cancelReq,
+                to: cancelDest,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 4 * 1024 * 1024
+            )
+        }
+
+        // Wait deterministically until the stub has sent chunk 1 and stalled waiting for cancellation
+        var chunkIterator = firstChunkStream.makeAsyncIterator()
+        let firstChunkArrived = await chunkIterator.next() != nil
+        #expect(firstChunkArrived, "Expected first chunk before cancellation")
+        downloadTask.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await downloadTask.value
+        }
+        #expect(!fm.fileExists(atPath: cancelDest.path), "Partial file must be deleted on Task.cancel()")
+
+        // 5. Destination path is a symlink -> rejected by symlink/O_NOFOLLOW guard without touching target
+        let victimFile = tempDir.appendingPathComponent("victim.txt")
+        try Data("DO-NOT-OVERWRITE".utf8).write(to: victimFile)
+        let symlinkDest = tempDir.appendingPathComponent("symlink-dest.dmg")
+        try fm.createSymbolicLink(at: symlinkDest, withDestinationURL: victimFile)
+        await #expect {
+            _ = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: determinateReq,
+                to: symlinkDest,
+                using: session,
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 4 * 1024 * 1024
+            )
+        } throws: { _ in true }
+        #expect(try Data(contentsOf: victimFile) == Data("DO-NOT-OVERWRITE".utf8))
     }
 
     // MARK: - AppPreferences Backward Compatibility & ProxyAwareHTTPClient Routes
@@ -1054,6 +2099,63 @@ struct UpdaterContractTests {
             publishedAt: "2026-12-01T00:00:00Z"
         )
     }
+
+    private func makeSignedMinimalApp(
+        at appURL: URL,
+        version: String,
+        bundleIdentifier: String,
+        tempWorkDir: URL
+    ) throws {
+        let fm = FileManager.default
+        let contentsDir = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
+        let resourcesDir = contentsDir.appendingPathComponent("Resources", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>CFBundleExecutable</key>
+            <string>Himalaya</string>
+            <key>CFBundleIdentifier</key>
+            <string>\(bundleIdentifier)</string>
+            <key>CFBundleName</key>
+            <string>Himalaya</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>\(version)</string>
+            <key>CFBundleVersion</key>
+            <string>\(version)</string>
+        </dict>
+        </plist>
+        """
+        try Data(infoPlist.utf8).write(to: contentsDir.appendingPathComponent("Info.plist"))
+        try Data("resource-v\(version)".utf8).write(to: resourcesDir.appendingPathComponent("payload.txt"))
+
+        let srcFile = tempWorkDir.appendingPathComponent("minimal-\(UUID().uuidString).c")
+        defer { try? fm.removeItem(at: srcFile) }
+        try Data("int main(void) { return 0; }\n".utf8).write(to: srcFile)
+
+        let binaryURL = macOSDir.appendingPathComponent("Himalaya")
+        let compileResult = AsyncProcessRunner.runSync(
+            executable: URL(fileURLWithPath: "/usr/bin/clang"),
+            arguments: ["-O0", srcFile.path, "-o", binaryURL.path],
+            timeout: .seconds(20)
+        )
+        #expect(compileResult.exitCode == 0, "clang failed: \(compileResult.stderr)")
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binaryURL.path)
+
+        let signResult = AsyncProcessRunner.runSync(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["--force", "--sign", "-", "--identifier", bundleIdentifier, appURL.path],
+            timeout: .seconds(20)
+        )
+        #expect(signResult.exitCode == 0, "codesign failed: \(signResult.stderr)")
+    }
 }
 
 private final class UpdaterDownloadStubProtocol: URLProtocol, @unchecked Sendable {
@@ -1104,4 +2206,172 @@ private final class UpdaterDownloadStubProtocol: URLProtocol, @unchecked Sendabl
     }
 
     override func stopLoading() {}
+}
+
+private final class UpdaterAdvancedHTTPStubProtocol: URLProtocol, @unchecked Sendable {
+    static let indeterminateTotalBytes = 1_048_576 // 4 chunks x 256 KB
+    static let determinateTotalBytes = 100_000     // 20 steps x (200 + 200 + 4600 bytes) = 60 chunks
+
+    private struct CancelSlot: @unchecked Sendable {
+        let firstChunkContinuation: AsyncStream<Void>.Continuation
+        let stopSignal: DispatchSemaphore
+    }
+
+    private static let cancelSlots = OSAllocatedUnfairLock<[String: CancelSlot]>(initialState: [:])
+    private let stopped = OSAllocatedUnfairLock<Bool>(initialState: false)
+
+    static func registerCancelWaiter(token: String, firstChunkContinuation: AsyncStream<Void>.Continuation) {
+        let slot = CancelSlot(firstChunkContinuation: firstChunkContinuation, stopSignal: DispatchSemaphore(value: 0))
+        cancelSlots.withLock { $0[token] = slot }
+    }
+
+    static func unregisterCancelWaiter(token: String) {
+        let removed = cancelSlots.withLock { $0.removeValue(forKey: token) }
+        removed?.firstChunkContinuation.finish()
+        removed?.stopSignal.signal()
+    }
+
+    override class func canInit(with request: URLRequest) -> Bool {
+        guard let host = request.url?.host?.lowercased(),
+              let path = request.url?.path
+        else {
+            return false
+        }
+        return (host == "objects.githubusercontent.com" || host == "github.com")
+            && path.hasPrefix("/adv-")
+    }
+
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest {
+        request
+    }
+
+    override func startLoading() {
+        guard let url = request.url else {
+            client?.urlProtocol(self, didFailWithError: URLError(.badURL))
+            return
+        }
+
+        switch url.path {
+        case "/adv-indeterminate.dmg":
+            let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: "HTTP/1.1", headerFields: nil)!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            let thread = Thread { [weak self] in
+                let chunk = Data(repeating: 0x5A, count: 262_144)
+                for _ in 0..<4 {
+                    guard let self, !self.stopped.withLock({ $0 }) else { return }
+                    self.client?.urlProtocol(self, didLoad: chunk)
+                    Darwin.usleep(3_000)
+                }
+                guard let self, !self.stopped.withLock({ $0 }) else { return }
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+            thread.qualityOfService = .userInitiated
+            thread.start()
+
+        case "/adv-determinate.dmg":
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "\(Self.determinateTotalBytes)"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            let thread = Thread { [weak self] in
+                let tinyChunk = Data(repeating: 0x3C, count: 200)
+                let stepChunk = Data(repeating: 0x3C, count: 4_600)
+                for _ in 0..<20 {
+                    for chunk in [tinyChunk, tinyChunk, stepChunk] {
+                        guard let self, !self.stopped.withLock({ $0 }) else { return }
+                        self.client?.urlProtocol(self, didLoad: chunk)
+                        Darwin.usleep(1_000)
+                    }
+                }
+                guard let self, !self.stopped.withLock({ $0 }) else { return }
+                self.client?.urlProtocolDidFinishLoading(self)
+            }
+            thread.qualityOfService = .userInitiated
+            thread.start()
+
+        case "/adv-redirect-evil.dmg":
+            let target = URL(string: "https://evil.example.com/x.dmg")!
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 302,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": target.absoluteString]
+            )!
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+
+        case "/adv-redirect-http.dmg":
+            let target = URL(string: "http://github.com/x.dmg")!
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 302,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": target.absoluteString]
+            )!
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+
+        case "/adv-redirect-ok.dmg":
+            let target = URL(string: "https://objects.githubusercontent.com/adv-redirect-final.bin")!
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 302,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Location": target.absoluteString]
+            )!
+            client?.urlProtocol(self, wasRedirectedTo: URLRequest(url: target), redirectResponse: response)
+
+        case "/adv-redirect-final.bin":
+            let payload = Data("redirected-ok-payload".utf8)
+            let response = HTTPURLResponse(
+                url: url,
+                statusCode: 200,
+                httpVersion: "HTTP/1.1",
+                headerFields: ["Content-Length": "\(payload.count)"]
+            )!
+            client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+            client?.urlProtocol(self, didLoad: payload)
+            client?.urlProtocolDidFinishLoading(self)
+
+        default:
+            if url.path.hasPrefix("/adv-cancellable/") {
+                let token = String(url.path.dropFirst("/adv-cancellable/".count))
+                let response = HTTPURLResponse(
+                    url: url,
+                    statusCode: 200,
+                    httpVersion: "HTTP/1.1",
+                    headerFields: ["Content-Length": "1048576"]
+                )!
+                client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+                client?.urlProtocol(self, didLoad: Data(repeating: 0xAA, count: 32_768))
+
+                let slot = Self.cancelSlots.withLock { $0[token] }
+                slot?.firstChunkContinuation.yield()
+                slot?.firstChunkContinuation.finish()
+
+                // Stall on a background thread until stopLoading() fires on Task.cancel()
+                let thread = Thread { [weak self] in
+                    _ = slot?.stopSignal.wait(timeout: .now() + .seconds(5))
+                    guard let self else { return }
+                    if !self.stopped.withLock({ $0 }) {
+                        self.client?.urlProtocol(self, didFailWithError: URLError(.cancelled))
+                    }
+                }
+                thread.qualityOfService = .userInitiated
+                thread.start()
+            } else {
+                client?.urlProtocol(self, didFailWithError: URLError(.fileDoesNotExist))
+            }
+        }
+    }
+
+    override func stopLoading() {
+        stopped.withLock { $0 = true }
+        if let path = request.url?.path, path.hasPrefix("/adv-cancellable/") {
+            let token = String(path.dropFirst("/adv-cancellable/".count))
+            let slot = Self.cancelSlots.withLock { $0[token] }
+            slot?.stopSignal.signal()
+        }
+    }
 }

@@ -40,6 +40,11 @@ struct HimalayaEntry {
 
 @MainActor
 final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
+    private enum AppTerminationPowerState {
+        case normal
+        case poweringOff
+    }
+
     private var policyMachine = AppPresentationPolicyMachine(initialState: .dockAndMenuBar)
     private var statusBarController: StatusBarController?
     private weak var proxyHubViewModel: ProxyHubViewModel?
@@ -47,7 +52,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     private weak var appUpdateViewModel: AppUpdateViewModel?
     private var onReopenMainWindow: (() -> Void)?
     private var isConfigured = false
-    private var isSystemPoweringOff = false
+    private var terminationPowerState: AppTerminationPowerState = .normal
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
@@ -73,6 +78,12 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             name: NSWindow.didBecomeMainNotification,
             object: nil
         )
+        center.addObserver(
+            self,
+            selector: #selector(handleApplicationDidBecomeActive(_:)),
+            name: NSApplication.didBecomeActiveNotification,
+            object: nil
+        )
         NSWorkspace.shared.notificationCenter.addObserver(
             self,
             selector: #selector(handleSystemWillPowerOff(_:)),
@@ -82,16 +93,23 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ notification: Notification) {
-        appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isSystemPoweringOff)
+        let isPoweringOff = (terminationPowerState == .poweringOff)
+        appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)
         AppLogCenter.shared.info(
             category: .app,
             source: "HimalayaApp",
-            "Application terminating (powerOff=\(isSystemPoweringOff))"
+            "Application terminating (powerOff=\(isPoweringOff))"
         )
     }
 
     @objc private func handleSystemWillPowerOff(_ notification: Notification) {
-        isSystemPoweringOff = true
+        terminationPowerState = .poweringOff
+    }
+
+    @objc private func handleApplicationDidBecomeActive(_ notification: Notification) {
+        if terminationPowerState == .poweringOff {
+            terminationPowerState = .normal
+        }
     }
 
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool {
@@ -182,11 +200,13 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         }
         handleMainWindowShown()
         antigravityViewModel?.refreshDiskState()
-        appUpdateViewModel?.handleWindowBecameMain()
-        if let proxyHubViewModel {
-            Task { @MainActor in
-                await proxyHubViewModel.refreshSingBoxStatus()
+        let proxyHub = proxyHubViewModel
+        let updater = appUpdateViewModel
+        Task { @MainActor in
+            if let proxyHub {
+                await proxyHub.refreshSingBoxStatus()
             }
+            updater?.handleWindowBecameMain()
         }
     }
 

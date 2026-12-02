@@ -870,4 +870,377 @@ struct HimalayaE2ETests {
         #expect(rc2 == 0, "IPv4-mapped IPv6 proxy self-exemption failed: \(err2)")
         #expect(out2.contains("DIRECT_SELF_OK"))
     }
+
+    // MARK: - Isolated App Updater E2E Tests (Temp Directory ONLY — never touches host /Applications)
+
+    private func createSignedUpdaterTestApp(
+        at appURL: URL,
+        version: String,
+        bundleIdentifier: String,
+        workDir: URL
+    ) throws {
+        let fm = FileManager.default
+        let contentsDir = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
+        let resourcesDir = contentsDir.appendingPathComponent("Resources", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: resourcesDir, withIntermediateDirectories: true)
+
+        let infoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0">
+        <dict>
+            <key>CFBundleExecutable</key>
+            <string>Himalaya</string>
+            <key>CFBundleIdentifier</key>
+            <string>\(bundleIdentifier)</string>
+            <key>CFBundleName</key>
+            <string>Himalaya</string>
+            <key>CFBundlePackageType</key>
+            <string>APPL</string>
+            <key>CFBundleShortVersionString</key>
+            <string>\(version)</string>
+            <key>CFBundleVersion</key>
+            <string>\(version)</string>
+        </dict>
+        </plist>
+        """
+        try Data(infoPlist.utf8).write(to: contentsDir.appendingPathComponent("Info.plist"))
+        try Data("\(version)\n".utf8).write(to: resourcesDir.appendingPathComponent("version.txt"))
+
+        let srcFile = workDir.appendingPathComponent("updater-e2e-\(UUID().uuidString).c")
+        defer { try? fm.removeItem(at: srcFile) }
+        try Data("int main(void) { return 0; }\n".utf8).write(to: srcFile)
+
+        let binaryURL = macOSDir.appendingPathComponent("Himalaya")
+        let (ccRC, _, ccErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/clang"),
+            args: ["-O0", srcFile.path, "-o", binaryURL.path],
+            env: [:]
+        )
+        #expect(ccRC == 0, "clang failed compiling updater E2E app: \(ccErr)")
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binaryURL.path)
+
+        let (signRC, _, signErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--force", "--sign", "-", "--identifier", bundleIdentifier, appURL.path],
+            env: [:]
+        )
+        #expect(signRC == 0, "codesign failed signing updater E2E app: \(signErr)")
+    }
+
+    @Test("E2E 12: Real signed DMG creation, SHA-256 verification, read-only mount, and codesign BundleID origin parity")
+    func e2eUpdaterRealDMGMountChecksumAndSignatureParity() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-e2e-updater-dmg-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let oldApp = tempRoot.appendingPathComponent("Current/Himalaya.app", isDirectory: true)
+        let dmgSourceDir = tempRoot.appendingPathComponent("DMGSource", isDirectory: true)
+        let newAppInSource = dmgSourceDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let imposterApp = tempRoot.appendingPathComponent("Imposter/Himalaya.app", isDirectory: true)
+
+        try createSignedUpdaterTestApp(at: oldApp, version: "0.5.1", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+        try createSignedUpdaterTestApp(at: newAppInSource, version: "0.5.2", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+        try createSignedUpdaterTestApp(at: imposterApp, version: "0.5.2", bundleIdentifier: "com.attacker.fake", workDir: tempRoot)
+
+        // Build a real local DMG + .sha256 sidecar using hdiutil
+        let dmgName = "Himalaya-v0.5.2-macos-e2e.dmg"
+        let dmgURL = tempRoot.appendingPathComponent(dmgName)
+        let (createRC, _, createErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/hdiutil"),
+            args: ["create", "-volname", "HimalayaE2E052", "-srcfolder", dmgSourceDir.path, "-ov", "-format", "UDZO", dmgURL.path],
+            env: [:]
+        )
+        #expect(createRC == 0, "hdiutil create failed: \(createErr)")
+
+        let dmgSHA = try GitHubReleaseUpdater.sha256Hex(ofFileAt: dmgURL)
+        let shaText = "\(dmgSHA)  \(dmgName)\n"
+        try GitHubReleaseUpdater.verifySHA256(fileURL: dmgURL, checksumFileText: shaText, expectedFilename: dmgName)
+
+        // Mount DMG read-only with -nobrowse -readonly -plist and guarantee detach in defer
+        let attachResult = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+            arguments: ["attach", "-nobrowse", "-readonly", "-plist", dmgURL.path],
+            timeout: .seconds(60)
+        )
+        #expect(attachResult.exitCode == 0, "hdiutil attach failed: \(attachResult.stderr)")
+        let mountPoint = try #require(GitHubReleaseUpdater.parseMountPoint(fromHdiutilPlist: attachResult.stdout))
+        defer {
+            _ = AsyncProcessRunner.runSync(
+                executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                arguments: ["detach", "-force", mountPoint.path],
+                timeout: .seconds(30)
+            )
+        }
+
+        let mountedAppURL = mountPoint.appendingPathComponent("Himalaya.app", isDirectory: true)
+        #expect(fm.fileExists(atPath: mountedAppURL.path))
+
+        // Stage via ditto and run full pre-apply manifest + strict codesign + BundleID parity check
+        let stagedAppURL = tempRoot.appendingPathComponent("Staged/Himalaya.app", isDirectory: true)
+        let (dittoRC, _, dittoErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/ditto"),
+            args: [mountedAppURL.path, stagedAppURL.path],
+            env: [:]
+        )
+        #expect(dittoRC == 0, "ditto staging failed: \(dittoErr)")
+
+        let releaseInfo = GitHubReleaseInfo(
+            tagName: "v0.5.2",
+            version: AppSemanticVersion(major: 0, minor: 5, patch: 2),
+            title: "Himalaya v0.5.2",
+            notes: "E2E release",
+            htmlURL: URL(string: "https://github.com/admax12959/Himalaya/releases/tag/v0.5.2")!,
+            dmgAsset: GitHubReleaseAsset(
+                name: dmgName,
+                downloadURL: URL(string: "https://github.com/admax12959/Himalaya/releases/download/v0.5.2/\(dmgName)")!,
+                size: 1024
+            ),
+            sha256Asset: nil,
+            publishedAt: nil
+        )
+        let validHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedAppURL)
+        let validManifest = StagedUpdateManifest(
+            release: releaseInfo,
+            dmgSHA256: dmgSHA,
+            criticalFileHashes: validHashes
+        )
+
+        // Matching BundleID (dev.himalaya.macos == dev.himalaya.macos) MUST pass
+        try await GitHubReleaseUpdater.verifyStagedBundleBeforeApply(
+            manifest: validManifest,
+            stagedAppURL: stagedAppURL,
+            currentBundleURL: oldApp
+        )
+
+        // Mismatched BundleID (com.attacker.fake != dev.himalaya.macos) MUST fail closed
+        let imposterHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: imposterApp)
+        let imposterManifest = StagedUpdateManifest(
+            release: releaseInfo,
+            dmgSHA256: dmgSHA,
+            criticalFileHashes: imposterHashes
+        )
+        await #expect {
+            try await GitHubReleaseUpdater.verifyStagedBundleBeforeApply(
+                manifest: imposterManifest,
+                stagedAppURL: imposterApp,
+                currentBundleURL: oldApp
+            )
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed(let detail) = error {
+                return detail.contains("Bundle identifier mismatch")
+            }
+            return false
+        }
+    }
+
+    @Test("E2E 13: Real execution of buildSwapScript (relaunch: false) succeeds atomically, rolls back on failure, and prevents backup nesting corruption")
+    func e2eUpdaterSwapScriptExecutionAndAntiStrandRollback() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-e2e-swap-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+
+        var dirsToUnlock: [URL] = []
+        defer {
+            for dir in dirsToUnlock {
+                _ = Darwin.chmod(dir.path, 0o755)
+            }
+            try? fm.removeItem(at: tempRoot)
+        }
+
+        // Helper: obtain a guaranteed-exited PID for rollback tests
+        func exitedChildPID() throws -> Int32 {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: "/usr/bin/true")
+            try p.run()
+            let pid = p.processIdentifier
+            p.waitUntilExit()
+            return pid
+        }
+
+        // Scenario A: Normal atomic swap waiting on a real short-lived PID
+        let dirA = tempRoot.appendingPathComponent("scenario-a", isDirectory: true)
+        let targetAppA = dirA.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let workDirA = dirA.appendingPathComponent("work-a", isDirectory: true)
+        let stagedAppA = workDirA.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let logA = dirA.appendingPathComponent("last-swap.log")
+        let errA = dirA.appendingPathComponent("last-swap-error.txt")
+        let scriptA = dirA.appendingPathComponent("swap-a.sh")
+
+        try createSignedUpdaterTestApp(at: targetAppA, version: "0.5.1", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+        try createSignedUpdaterTestApp(at: stagedAppA, version: "0.5.2", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+
+        // Spawn a short-lived child process and reap it asynchronously so kill -0 transitions cleanly
+        let sleeper = Process()
+        sleeper.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        sleeper.arguments = ["0.1"]
+        try sleeper.run()
+        let livePID = sleeper.processIdentifier
+        let reaper = Task.detached {
+            sleeper.waitUntilExit()
+        }
+
+        let scriptTextA = GitHubReleaseUpdater.buildSwapScript(
+            pid: livePID,
+            targetAppURL: targetAppA,
+            stagedAppURL: stagedAppA,
+            workDirURL: workDirA,
+            relaunch: false,
+            logFileURL: logA,
+            errorMarkerURL: errA,
+            scriptSelfURL: scriptA
+        )
+        try AtomicFileStore.writeAtomically(Data(scriptTextA.utf8), to: scriptA, permissions: 0o700)
+        let runA = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: [scriptA.path],
+            timeout: .seconds(15)
+        )
+        await reaper.value
+        #expect(runA.exitCode == 0, "Normal swap script failed: \(runA.stderr)")
+        #expect(try String(contentsOf: targetAppA.appendingPathComponent("Contents/Resources/version.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "0.5.2")
+        let (verifyRC, _, verifyErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--verify", "--deep", "--strict", targetAppA.path],
+            env: [:]
+        )
+        #expect(verifyRC == 0, "Swapped app failed codesign verify: \(verifyErr)")
+        #expect(!fm.fileExists(atPath: targetAppA.path + ".himalaya-backup"))
+        #expect(!fm.fileExists(atPath: workDirA.path))
+        #expect(!fm.fileExists(atPath: scriptA.path))
+        #expect(!fm.fileExists(atPath: errA.path))
+        let logContentA = try String(contentsOf: logA, encoding: .utf8)
+        #expect(logContentA.contains("Atomic swap completed successfully"))
+
+        // Scenario B: Failure when $STAGED is missing -> preserves original app & writes last-swap-error.txt
+        let dirB = tempRoot.appendingPathComponent("scenario-b", isDirectory: true)
+        let targetAppB = dirB.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let missingStagedB = dirB.appendingPathComponent("missing/Himalaya.app", isDirectory: true)
+        let logB = dirB.appendingPathComponent("last-swap.log")
+        let errB = dirB.appendingPathComponent("last-swap-error.txt")
+        let scriptB = dirB.appendingPathComponent("swap-b.sh")
+
+        try createSignedUpdaterTestApp(at: targetAppB, version: "0.5.1", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+        let scriptTextB = GitHubReleaseUpdater.buildSwapScript(
+            pid: try exitedChildPID(),
+            targetAppURL: targetAppB,
+            stagedAppURL: missingStagedB,
+            workDirURL: nil,
+            relaunch: false,
+            logFileURL: logB,
+            errorMarkerURL: errB,
+            scriptSelfURL: scriptB
+        )
+        try AtomicFileStore.writeAtomically(Data(scriptTextB.utf8), to: scriptB, permissions: 0o700)
+        let runB = await AsyncProcessRunner.run(
+            executable: URL(fileURLWithPath: "/bin/sh"),
+            arguments: [scriptB.path],
+            timeout: .seconds(15)
+        )
+        #expect(runB.exitCode == 1)
+        #expect(try String(contentsOf: targetAppB.appendingPathComponent("Contents/Resources/version.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "0.5.1")
+        let (verifyRCB, _, _) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--verify", "--deep", "--strict", targetAppB.path],
+            env: [:]
+        )
+        #expect(verifyRCB == 0)
+        let errContentB = try String(contentsOf: errB, encoding: .utf8)
+        #expect(errContentB.contains("Staged app bundle is missing or invalid before swap"))
+
+        // Scenarios C & D rely on POSIX directory mode 0555 blocking unlink/rename for non-root users
+        if Darwin.geteuid() != 0 {
+            // Scenario C: Mid-swap rollback when mv "$STAGED" "$APP" fails AFTER mv "$APP" "$BACKUP"
+            let dirC = tempRoot.appendingPathComponent("scenario-c", isDirectory: true)
+            let targetAppC = dirC.appendingPathComponent("Himalaya.app", isDirectory: true)
+            let lockedStagedParent = dirC.appendingPathComponent("locked-staging", isDirectory: true)
+            let stagedAppC = lockedStagedParent.appendingPathComponent("Himalaya.app", isDirectory: true)
+            let logC = dirC.appendingPathComponent("last-swap.log")
+            let errC = dirC.appendingPathComponent("last-swap-error.txt")
+            let scriptC = dirC.appendingPathComponent("swap-c.sh")
+
+            try createSignedUpdaterTestApp(at: targetAppC, version: "0.5.1", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+            try createSignedUpdaterTestApp(at: stagedAppC, version: "0.5.2", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+
+            dirsToUnlock.append(lockedStagedParent)
+            #expect(Darwin.chmod(lockedStagedParent.path, 0o555) == 0)
+
+            let scriptTextC = GitHubReleaseUpdater.buildSwapScript(
+                pid: try exitedChildPID(),
+                targetAppURL: targetAppC,
+                stagedAppURL: stagedAppC,
+                workDirURL: nil,
+                relaunch: false,
+                logFileURL: logC,
+                errorMarkerURL: errC,
+                scriptSelfURL: scriptC
+            )
+            try AtomicFileStore.writeAtomically(Data(scriptTextC.utf8), to: scriptC, permissions: 0o700)
+            let runC = await AsyncProcessRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [scriptC.path],
+                timeout: .seconds(15)
+            )
+            #expect(runC.exitCode == 1)
+            #expect(try String(contentsOf: targetAppC.appendingPathComponent("Contents/Resources/version.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "0.5.1")
+            #expect(!fm.fileExists(atPath: targetAppC.path + ".himalaya-backup"))
+            let (verifyRCC, _, _) = try runProcess(
+                URL(fileURLWithPath: "/usr/bin/codesign"),
+                args: ["--verify", "--deep", "--strict", targetAppC.path],
+                env: [:]
+            )
+            #expect(verifyRCC == 0)
+            let errContentC = try String(contentsOf: errC, encoding: .utf8)
+            #expect(errContentC.contains("restored previous version"))
+
+            // Scenario D: Residual unremovable $BACKUP aborts BEFORE mv "$APP" "$BACKUP" (zero directory nesting corruption)
+            let dirD = tempRoot.appendingPathComponent("scenario-d", isDirectory: true)
+            let targetAppD = dirD.appendingPathComponent("Himalaya.app", isDirectory: true)
+            let stagedAppD = dirD.appendingPathComponent("staged/Himalaya.app", isDirectory: true)
+            let residualBackupD = URL(fileURLWithPath: targetAppD.path + ".himalaya-backup", isDirectory: true)
+            let logD = dirD.appendingPathComponent("last-swap.log")
+            let errD = dirD.appendingPathComponent("last-swap-error.txt")
+            let scriptD = dirD.appendingPathComponent("swap-d.sh")
+
+            try createSignedUpdaterTestApp(at: targetAppD, version: "0.5.1", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+            try createSignedUpdaterTestApp(at: stagedAppD, version: "0.5.2", bundleIdentifier: "dev.himalaya.macos", workDir: tempRoot)
+            try fm.createDirectory(at: residualBackupD, withIntermediateDirectories: true)
+            try Data("locked".utf8).write(to: residualBackupD.appendingPathComponent("sentinel.txt"))
+
+            dirsToUnlock.append(residualBackupD)
+            #expect(Darwin.chmod(residualBackupD.path, 0o555) == 0)
+
+            let scriptTextD = GitHubReleaseUpdater.buildSwapScript(
+                pid: try exitedChildPID(),
+                targetAppURL: targetAppD,
+                stagedAppURL: stagedAppD,
+                workDirURL: nil,
+                relaunch: false,
+                logFileURL: logD,
+                errorMarkerURL: errD,
+                scriptSelfURL: scriptD
+            )
+            try AtomicFileStore.writeAtomically(Data(scriptTextD.utf8), to: scriptD, permissions: 0o700)
+            let runD = await AsyncProcessRunner.run(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: [scriptD.path],
+                timeout: .seconds(15)
+            )
+            #expect(runD.exitCode == 1)
+            let errContentD = try String(contentsOf: errD, encoding: .utf8)
+            #expect(errContentD.contains("Failed clearing existing backup path before swap"))
+            // Original app stays completely intact at targetAppD and was NOT nested inside residualBackupD/Himalaya.app
+            #expect(try String(contentsOf: targetAppD.appendingPathComponent("Contents/Resources/version.txt"), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines) == "0.5.1")
+            #expect(!fm.fileExists(atPath: residualBackupD.appendingPathComponent("Himalaya.app").path))
+            let (verifyRCD, _, _) = try runProcess(
+                URL(fileURLWithPath: "/usr/bin/codesign"),
+                args: ["--verify", "--deep", "--strict", targetAppD.path],
+                env: [:]
+            )
+            #expect(verifyRCD == 0)
+        }
+    }
 }

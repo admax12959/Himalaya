@@ -16,13 +16,36 @@ public enum ResolvedUpdateNetworkRoute: Sendable, Equatable {
 public final class AppUpdateViewModel {
     private nonisolated static let logger = Logger(subsystem: "dev.himalaya.app", category: "AppUpdateViewModel")
 
+    private enum BootstrapPhase {
+        case pending
+        case hydrating(Task<Void, Never>)
+        case completed
+
+        var isCompleted: Bool {
+            if case .completed = self {
+                return true
+            }
+            return false
+        }
+    }
+
     // MARK: - Observable State (Fine-Grained to Prevent Progress-Driven Root Redraws)
 
     public private(set) var machine: AppUpdateMachine = AppUpdateMachine()
     /// Stored separately with equality guard so `MainWorkspaceRootView` never re-renders on download progress ticks.
     public private(set) var sidebarBadgeTone: StatusDotTone? = nil
-    /// Monotonic download/stage progress `[0.0, 1.0]` kept outside the finite control-plane FSM.
-    public private(set) var installProgress: Double = 0.0
+    /// Structured monotonic progress snapshot across all install stages.
+    public private(set) var progressSnapshot: AppUpdateProgressSnapshot? = nil
+    /// Strictly monotonic overall progress `[0.0, 1.0]` kept outside the finite control-plane FSM.
+    public private(set) var overallProgressFraction: Double = 0.0
+    /// `true` while downloading an archive whose total size is unknown (`expectedBytes == nil`).
+    public private(set) var isProgressIndeterminate: Bool = false
+    /// Cumulative downloaded bytes for the active transfer.
+    public private(set) var downloadReceivedBytes: Int64 = 0
+    /// Expected total bytes for the active transfer when known.
+    public private(set) var downloadExpectedBytes: Int64? = nil
+    /// Transient `1.2s` green checkmark confirmation shown ONLY after a manual check confirms up-to-date.
+    public private(set) var isUpToDateConfirmed: Bool = false
     public private(set) var availableRelease: GitHubReleaseInfo? = nil
     public private(set) var stagedManifest: StagedUpdateManifest? = nil
     public private(set) var stagedAppURL: URL? = nil
@@ -38,8 +61,10 @@ public final class AppUpdateViewModel {
     @ObservationIgnored private let repository: String
     @ObservationIgnored private let l10nProvider: (@MainActor () -> L10n)?
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var upToDateConfirmationTask: Task<Void, Never>?
     @ObservationIgnored private var jobGeneration: UInt64 = 0
-    @ObservationIgnored private var hasHydrated: Bool = false
+    @ObservationIgnored private var bootstrapPhase: BootstrapPhase = .pending
+    @ObservationIgnored private var lastObservedProxyPolicy: AppUpdateProxyPolicy
 
     public init(
         proxyHub: ProxyHubViewModel? = nil,
@@ -60,6 +85,7 @@ public final class AppUpdateViewModel {
         self.enableIO = enableIO
         self.l10nProvider = l10nProvider
         self.service = AppUpdateService(paths: paths, repository: repository)
+        self.lastObservedProxyPolicy = preferencesController?.updateProxyPolicy ?? .automatic
         self.currentVersion = overrideVersion
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
             ?? "0.6.0"
@@ -68,6 +94,24 @@ public final class AppUpdateViewModel {
             ?? "60"
         if let overrideState {
             self.machine = AppUpdateMachine(initialState: overrideState)
+            switch overrideState {
+            case .downloading(_, _, let stage):
+                let snapshot = AppUpdateProgressSnapshot(stage: stage)
+                self.progressSnapshot = snapshot
+                self.overallProgressFraction = snapshot.overallFraction
+                self.isProgressIndeterminate = snapshot.isIndeterminate
+            case .launchingRelaunchSwap:
+                let snapshot = AppUpdateProgressSnapshot(stage: .schedulingSwap)
+                self.progressSnapshot = snapshot
+                self.overallProgressFraction = snapshot.overallFraction
+                self.isProgressIndeterminate = false
+            case .relaunchScheduled:
+                self.progressSnapshot = AppUpdateProgressSnapshot(stage: .schedulingSwap)
+                self.overallProgressFraction = 1.0
+                self.isProgressIndeterminate = false
+            default:
+                break
+            }
         }
         self.availableRelease = overrideAvailableRelease
         self.stagedManifest = overrideStagedManifest
@@ -98,16 +142,31 @@ public final class AppUpdateViewModel {
         return false
     }
 
-    public var currentInstallStage: AppUpdateInstallStage? {
-        if case .downloading(_, _, let stage) = machine.state {
-            return stage
+    public var isLaunchingRelaunchSwap: Bool {
+        if case .launchingRelaunchSwap = machine.state {
+            return true
         }
-        return nil
+        return false
+    }
+
+    public var currentInstallStage: AppUpdateInstallStage? {
+        switch machine.state {
+        case .downloading(_, _, let stage):
+            return stage
+        case .launchingRelaunchSwap:
+            return .schedulingSwap
+        default:
+            return nil
+        }
+    }
+
+    public var hasSupersedingUpdate: Bool {
+        machine.baseline.hasSupersedingUpdate && availableRelease != nil
     }
 
     public var isStagedReady: Bool {
         if machine.isBusy || machine.state.isTerminalSwapLocked { return false }
-        return machine.baseline == .stagedReady && stagedManifest != nil
+        return machine.baseline.isStagedReady && stagedManifest != nil
     }
 
     public var isRelaunchScheduled: Bool {
@@ -129,7 +188,20 @@ public final class AppUpdateViewModel {
     }
 
     public var displayedRelease: GitHubReleaseInfo? {
-        stagedManifest?.release ?? availableRelease
+        if hasSupersedingUpdate || isDownloading {
+            return availableRelease ?? stagedManifest?.release
+        }
+        return stagedManifest?.release ?? availableRelease
+    }
+
+    public var targetVersionTag: String? {
+        if isLaunchingRelaunchSwap || isRelaunchScheduled {
+            return stagedManifest?.release.tagName ?? availableRelease?.tagName
+        }
+        if isDownloading {
+            return availableRelease?.tagName ?? stagedManifest?.release.tagName
+        }
+        return displayedRelease?.tagName
     }
 
     public var versionDisplayText: String {
@@ -139,96 +211,75 @@ public final class AppUpdateViewModel {
         return "v\(currentVersion) (\(currentBuild))"
     }
 
-    public var overallProgressFraction: Double {
-        if case .relaunchScheduled = machine.state {
-            return 1.0
+    /// Single-source-of-truth percentage matching `overallProgressFraction` (`0...99` while in flight, `100` once relaunch scheduled).
+    public var displayProgressPercent: Int {
+        if isRelaunchScheduled {
+            return 100
         }
-        guard case .downloading(_, _, let stage) = machine.state else {
-            return 0.0
-        }
-        let clamped = min(max(installProgress, 0.0), 1.0)
-        switch stage {
-        case .downloading:
-            return 0.02 + clamped * 0.63
-        case .verifyingChecksum:
-            return 0.65 + clamped * 0.10
-        case .mountingDMG:
-            return 0.75 + clamped * 0.07
-        case .verifyingSignature:
-            return 0.82 + clamped * 0.08
-        case .stagingApp:
-            return 0.90 + clamped * 0.06
-        case .schedulingSwap:
-            return 0.96 + clamped * 0.04
-        }
+        return min(99, max(0, Int(floor(overallProgressFraction * 100.0))))
     }
 
     // MARK: - Routing Policy Resolution
 
-    /// Resolves the outbound HTTP route strictly honoring user `updateProxyPolicy`,
-    /// `managedSingBox` `failClosed2081` invariants, and external proxy protocol compatibility.
-    public func resolveUpdateNetworkRoute() -> ResolvedUpdateNetworkRoute {
+    /// Pure synchronous route resolution backed by `HimalayaCore.AppUpdateRouteResolver`.
+    public func resolveUpdateNetworkRoute(
+        overrideProbeReport: AppUpdateProxyProbeReport? = nil
+    ) -> AppUpdateRouteDecision {
         let policy = preferencesController?.updateProxyPolicy ?? .automatic
-        switch policy {
-        case .systemDirect:
+        let probeReport = overrideProbeReport ?? Self.projectProbeReport(proxyHub?.probeState.report)
+        return AppUpdateRouteResolver.resolve(
+            policy: policy,
+            config: proxyHub?.config,
+            singBoxRunning: proxyHub?.singBoxStatus.isRunning ?? false,
+            singBoxRoutingMode: proxyHub?.singBoxProfile.routingMode ?? .failClosed2081,
+            probeCompletedReport: probeReport
+        )
+    }
+
+    /// Resolves a concrete outbound route, running a lightweight local proxy probe (`1500ms`)
+    /// when external proxy mode has not yet been probed (`probeMode == .manual` / `.unprobed` / `.stale`).
+    public func resolveEffectiveRouteAsync() async -> ResolvedUpdateNetworkRoute {
+        let initialDecision = resolveUpdateNetworkRoute()
+        switch initialDecision {
+        case .systemProxy:
             return .route(.systemProxy)
-
-        case .appProxyOnly:
-            guard let proxyHub else {
+        case .appProxy(let config, let transport):
+            return .route(.appProxy(config, transport: Self.mapTransport(transport)))
+        case .blockedFailClosed:
+            return .blockedFailClosed
+        case .needsExternalProbe(let config):
+            let probed = await ProxyHealthProbe.probe(config: config, timeoutMs: 1500)
+            let projected = Self.projectProbeReport(probed)
+            let resolvedDecision = resolveUpdateNetworkRoute(overrideProbeReport: projected)
+            switch resolvedDecision {
+            case .systemProxy:
+                return .route(.systemProxy)
+            case .appProxy(let resolvedConfig, let transport):
+                return .route(.appProxy(resolvedConfig, transport: Self.mapTransport(transport)))
+            case .blockedFailClosed:
                 return .blockedFailClosed
-            }
-            return resolveStrictAppProxyRoute(proxyHub: proxyHub)
-
-        case .automatic:
-            guard let proxyHub else {
-                return .route(.systemProxy)
-            }
-            switch proxyHub.config.sourceMode {
-            case .managedSingBox:
-                if proxyHub.singBoxStatus.isRunning {
-                    // Managed sing-box exposes a verified mixed inbound; HTTP CONNECT resolves DNS remotely.
-                    return .route(.appProxy(proxyHub.config, transport: .httpConnect))
-                }
-                if proxyHub.singBoxProfile.routingMode == .failClosed2081 {
-                    return .blockedFailClosed
-                }
-                return .route(.systemProxy)
-
-            case .external:
-                if case .completed(let report, _) = proxyHub.probeState, !report.isHealthy {
-                    if report.httpOnlyDetected && report.httpsReachable {
-                        return .route(.appProxy(proxyHub.config, transport: .httpConnect))
-                    }
-                    return .route(.systemProxy)
-                }
-                guard (try? proxyHub.config.validate()) != nil else {
-                    return .route(.systemProxy)
-                }
-                // External proxies are verified via SOCKS5 handshake in ProxyHealthProbe.
-                return .route(.appProxy(proxyHub.config, transport: .socks5))
+            case .needsExternalProbe:
+                let policy = preferencesController?.updateProxyPolicy ?? .automatic
+                return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
             }
         }
     }
 
-    private func resolveStrictAppProxyRoute(proxyHub: ProxyHubViewModel) -> ResolvedUpdateNetworkRoute {
-        switch proxyHub.config.sourceMode {
-        case .managedSingBox:
-            guard proxyHub.singBoxStatus.isRunning else {
-                return .blockedFailClosed
-            }
-            return .route(.appProxy(proxyHub.config, transport: .httpConnect))
+    private static func projectProbeReport(_ report: ProxyHealthReport?) -> AppUpdateProxyProbeReport? {
+        guard let report else { return nil }
+        return AppUpdateProxyProbeReport(
+            socksReachable: report.socksReachable,
+            httpOnlyDetected: report.httpOnlyDetected,
+            httpsReachable: report.httpsReachable
+        )
+    }
 
-        case .external:
-            guard (try? proxyHub.config.validate()) != nil else {
-                return .blockedFailClosed
-            }
-            if case .completed(let report, _) = proxyHub.probeState, !report.isHealthy {
-                if report.httpOnlyDetected && report.httpsReachable {
-                    return .route(.appProxy(proxyHub.config, transport: .httpConnect))
-                }
-                return .blockedFailClosed
-            }
-            return .route(.appProxy(proxyHub.config, transport: .socks5))
+    private static func mapTransport(_ transport: AppUpdateProxyTransport) -> AppProxyTransport {
+        switch transport {
+        case .socks5:
+            return .socks5
+        case .httpConnect:
+            return .httpConnect
         }
     }
 
@@ -237,33 +288,45 @@ public final class AppUpdateViewModel {
     /// Invoked once after `ProxyHubViewModel.bootstrap()` finishes on app startup.
     public func handleAppBootstrapFinished() {
         guard enableIO else { return }
+        guard case .pending = bootstrapPhase else { return }
+
         let version = currentVersion
-        Task { [weak self] in
+        let bundleURL = Bundle.main.bundleURL
+        let task = Task { [weak self] in
             guard let self else { return }
-            let hydrated = await self.service.hydrateAndCleanup(currentVersionString: version)
-            self.hasHydrated = true
-            // Only hydrate into `.stagedReady` when no concurrent manual check/download has taken ownership.
-            let canHydrate: Bool = switch self.machine.state {
-            case .idle(.none), .upToDate:
-                true
-            default:
-                false
+            let hydrated = await self.service.hydrateAndCleanup(
+                currentVersionString: version,
+                currentBundleURL: bundleURL
+            )
+            self.bootstrapPhase = .completed
+
+            if let lastSwapError = hydrated.lastSwapError, !lastSwapError.isEmpty {
+                self.logApp(.error, "Previous update swap failed and rolled back: \(lastSwapError)")
+                self.errorMessage = self.currentL10n().updatePreviousSwapFailed(lastSwapError)
             }
-            if canHydrate, let manifest = hydrated.stagedManifest, let stagedURL = hydrated.stagedAppURL {
-                self.stagedManifest = manifest
-                self.stagedAppURL = stagedURL
-                self.availableRelease = manifest.release
+
+            if let manifest = hydrated.stagedManifest, let stagedURL = hydrated.stagedAppURL {
+                let wasStaged = self.machine.baseline.isStagedReady
                 _ = self.machine.transition(event: .hydrateStagedReady)
-                self.syncSidebarBadgeTone()
-                self.logApp(.info, "Hydrated verified staged update \(manifest.release.tagName)")
+                if !wasStaged && self.machine.baseline.isStagedReady {
+                    self.stagedManifest = manifest
+                    self.stagedAppURL = stagedURL
+                    if self.availableRelease == nil {
+                        self.availableRelease = manifest.release
+                    }
+                    self.syncSidebarBadgeTone()
+                    self.logApp(.info, "Hydrated verified staged update \(manifest.release.tagName)")
+                }
             }
+
             await self.triggerAutomaticCheckIfDue(reason: "bootstrap")
         }
+        bootstrapPhase = .hydrating(task)
     }
 
     /// Invoked when the main window regains focus (throttled by the 24h interval + backoff window).
     public func handleWindowBecameMain() {
-        guard enableIO, hasHydrated else { return }
+        guard enableIO, bootstrapPhase.isCompleted else { return }
         Task { [weak self] in
             await self?.triggerAutomaticCheckIfDue(reason: "window-active")
         }
@@ -272,14 +335,32 @@ public final class AppUpdateViewModel {
     /// Invoked when `ProxyHubViewModel` completes a manual or automatic proxy health probe.
     public func handleProxyHealthUpdated(_ report: ProxyHealthReport) {
         guard enableIO else { return }
-        guard report.isHealthy || (report.httpOnlyDetected && report.httpsReachable) else { return }
+        guard report.socksReachable || (report.httpOnlyDetected && report.httpsReachable) else { return }
 
-        if case .backoff(_, .proxyBlockedFailClosed) = machine.state {
-            _ = machine.transition(event: .backoffElapsed)
+        let hadProxyBlock = isProxyBlockedState(machine.state)
+        if hadProxyBlock {
+            _ = machine.transition(event: .proxyRouteRecovered)
+            errorMessage = nil
             syncSidebarBadgeTone()
         }
+
         Task { [weak self] in
-            await self?.triggerAutomaticCheckIfDue(reason: "proxy-ready")
+            guard let self else { return }
+            await self.service.clearBackoff()
+
+            let autoCheck = self.preferencesController?.autoCheckForUpdates ?? true
+            let autoDownload = self.preferencesController?.autoDownloadUpdates ?? true
+            let shouldResumeDownload = autoCheck
+                && autoDownload
+                && !self.machine.isBusy
+                && !self.machine.state.isTerminalSwapLocked
+                && self.availableRelease != nil
+                && (self.machine.baseline == .available || self.machine.baseline == .stagedReadyWithNewerAvailable)
+
+            await self.triggerAutomaticCheckIfDue(
+                reason: shouldResumeDownload ? "proxy-ready-resume-download" : "proxy-ready",
+                forceCheckIfNotDue: shouldResumeDownload
+            )
         }
     }
 
@@ -287,35 +368,87 @@ public final class AppUpdateViewModel {
     public func handleUpdatePreferencesChanged() {
         guard enableIO else { return }
         let autoCheck = preferencesController?.autoCheckForUpdates ?? true
+        let autoDownload = preferencesController?.autoDownloadUpdates ?? true
+        let currentPolicy = preferencesController?.updateProxyPolicy ?? .automatic
+        let proxyPolicyChanged = currentPolicy != lastObservedProxyPolicy
+        lastObservedProxyPolicy = currentPolicy
+
+        var shouldClearServiceBackoff = false
+
+        if proxyPolicyChanged {
+            switch machine.state {
+            case .checking, .downloading:
+                cancelActiveTaskAndResetProgress()
+                _ = machine.transition(event: .cancelRequested(automaticOnly: false))
+                syncSidebarBadgeTone()
+            default:
+                break
+            }
+
+            if resolveUpdateNetworkRoute() != .blockedFailClosed {
+                shouldClearServiceBackoff = true
+                if isProxyBlockedState(machine.state) {
+                    _ = machine.transition(event: .proxyRouteRecovered)
+                    errorMessage = nil
+                    syncSidebarBadgeTone()
+                }
+            }
+        }
 
         if !autoCheck {
-            // Cancel in-flight background automatic task if user turned automatic checks off.
-            if case .checking(.automatic, let baseline, false) = machine.state {
-                activeTask?.cancel()
-                activeTask = nil
-                _ = nextGeneration()
-                machine = AppUpdateMachine(initialState: .idle(baseline: baseline))
+            switch machine.state {
+            case .checking(.automatic, _, _):
+                cancelActiveTaskAndResetProgress()
+                let nextEffect = machine.transition(event: .cancelRequested(automaticOnly: true))
                 syncSidebarBadgeTone()
-            } else if case .downloading(.automatic, let baseline, _) = machine.state {
-                activeTask?.cancel()
-                activeTask = nil
-                _ = nextGeneration()
-                installProgress = 0.0
-                machine = AppUpdateMachine(initialState: .idle(baseline: baseline))
+                execute(effect: nextEffect)
+            case .downloading(.automatic, _, _):
+                cancelActiveTaskAndResetProgress()
+                _ = machine.transition(event: .cancelRequested(automaticOnly: true))
                 syncSidebarBadgeTone()
+            default:
+                break
+            }
+
+            if shouldClearServiceBackoff {
+                Task { [weak self] in
+                    await self?.service.clearBackoff()
+                }
             }
             return
         }
 
-        if case .backoff(_, .proxyBlockedFailClosed) = machine.state {
-            if case .route = resolveUpdateNetworkRoute() {
-                _ = machine.transition(event: .backoffElapsed)
+        if !autoDownload {
+            if case .downloading(.automatic, _, _) = machine.state {
+                cancelActiveTaskAndResetProgress()
+                _ = machine.transition(event: .cancelRequested(automaticOnly: true))
                 syncSidebarBadgeTone()
             }
         }
 
+        if !proxyPolicyChanged, isProxyBlockedState(machine.state), resolveUpdateNetworkRoute() != .blockedFailClosed {
+            shouldClearServiceBackoff = true
+            _ = machine.transition(event: .proxyRouteRecovered)
+            errorMessage = nil
+            syncSidebarBadgeTone()
+        }
+
         Task { [weak self] in
-            await self?.triggerAutomaticCheckIfDue(reason: "preferences-changed")
+            guard let self else { return }
+            if shouldClearServiceBackoff {
+                await self.service.clearBackoff()
+            }
+            let shouldResumeDownload = autoDownload
+                && !self.machine.isBusy
+                && !self.machine.state.isTerminalSwapLocked
+                && self.availableRelease != nil
+                && (self.machine.baseline == .available || self.machine.baseline == .stagedReadyWithNewerAvailable)
+                && (proxyPolicyChanged || shouldClearServiceBackoff)
+
+            await self.triggerAutomaticCheckIfDue(
+                reason: "preferences-changed",
+                forceCheckIfNotDue: shouldResumeDownload
+            )
         }
     }
 
@@ -333,7 +466,8 @@ public final class AppUpdateViewModel {
             manifest: manifest,
             stagedAppURL: stagedURL,
             stagingRootURL: service.paths.updateStagingDirectoryURL,
-            currentBundleURL: Bundle.main.bundleURL
+            currentBundleURL: Bundle.main.bundleURL,
+            currentVersionString: currentVersion
         )
     }
 
@@ -341,6 +475,7 @@ public final class AppUpdateViewModel {
 
     public func checkForUpdates() {
         guard enableIO else { return }
+        clearUpToDateConfirmation()
         errorMessage = nil
         let effect = machine.transition(event: .manualCheckRequested)
         syncSidebarBadgeTone()
@@ -349,6 +484,7 @@ public final class AppUpdateViewModel {
 
     public func installAvailableUpdate() {
         guard enableIO else { return }
+        clearUpToDateConfirmation()
         errorMessage = nil
         let effect = machine.transition(event: .manualInstallRequested)
         syncSidebarBadgeTone()
@@ -357,18 +493,36 @@ public final class AppUpdateViewModel {
 
     public func relaunchToApplyStagedUpdate() {
         guard enableIO else { return }
+        clearUpToDateConfirmation()
         errorMessage = nil
         let effect = machine.transition(event: .relaunchStagedRequested)
         syncSidebarBadgeTone()
         execute(effect: effect)
     }
 
+    public func cancelActiveUpdate() {
+        guard enableIO else { return }
+        switch machine.state {
+        case .checking, .downloading:
+            cancelActiveTaskAndResetProgress()
+            _ = machine.transition(event: .cancelRequested(automaticOnly: false))
+            syncSidebarBadgeTone()
+            logApp(.info, "Cancelled active update task")
+        default:
+            break
+        }
+    }
+
     public func openReleasePage() {
         guard enableIO else { return }
-        guard let targetURL = displayedRelease?.htmlURL
-            ?? URL(string: "https://github.com/\(repository)/releases")
+        let fallbackURL = URL(string: "https://github.com/\(repository)/releases")
+        let candidateURL = displayedRelease?.htmlURL ?? fallbackURL
+        guard let targetURL = candidateURL,
+              targetURL.scheme?.lowercased() == "https",
+              let host = targetURL.host?.lowercased(),
+              GitHubReleaseUpdater.allowedGitHubHosts.contains(host)
         else {
-            logApp(.warning, "Unable to construct GitHub Releases URL for repository '\(repository)'")
+            logApp(.warning, "Refused untrusted or invalid GitHub Releases URL: \(candidateURL?.absoluteString ?? "<nil>")")
             return
         }
         logApp(.info, "Opened GitHub Releases page: \(targetURL.absoluteString)")
@@ -378,9 +532,33 @@ public final class AppUpdateViewModel {
     // MARK: - Effect Execution
 
     private func triggerAutomaticCheckIfDue(reason: String, forceCheckIfNotDue: Bool = false) async {
-        guard enableIO, hasHydrated else { return }
+        guard enableIO, bootstrapPhase.isCompleted else { return }
         guard preferencesController?.autoCheckForUpdates ?? true else { return }
         guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
+
+        if case .backoff(_, let backoffReason) = machine.state {
+            switch backoffReason {
+            case .proxyBlockedFailClosed:
+                guard resolveUpdateNetworkRoute() != .blockedFailClosed else {
+                    return
+                }
+                _ = machine.transition(event: .proxyRouteRecovered)
+                syncSidebarBadgeTone()
+
+            case .networkError, .rateLimited, .checksumFailed, .signatureFailed, .installFailed:
+                let elapsed = await service.isBackoffElapsed()
+                guard enableIO, (preferencesController?.autoCheckForUpdates ?? true) else { return }
+                guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
+                guard elapsed else {
+                    return
+                }
+                if case .backoff(_, let currentReason) = machine.state,
+                   currentReason != .proxyBlockedFailClosed {
+                    _ = machine.transition(event: .backoffElapsed)
+                    syncSidebarBadgeTone()
+                }
+            }
+        }
 
         let isDue: Bool
         if forceCheckIfNotDue {
@@ -391,11 +569,6 @@ public final class AppUpdateViewModel {
         guard isDue else { return }
         guard enableIO, (preferencesController?.autoCheckForUpdates ?? true) else { return }
         guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
-
-        if case .backoff = machine.state {
-            // Backoff expired on disk -> clear FSM backoff before requesting auto check.
-            _ = machine.transition(event: .backoffElapsed)
-        }
 
         let effect = machine.transition(event: .autoCheckRequested)
         syncSidebarBadgeTone()
@@ -423,31 +596,46 @@ public final class AppUpdateViewModel {
         return jobGeneration
     }
 
+    private func cancelActiveTaskAndResetProgress() {
+        activeTask?.cancel()
+        activeTask = nil
+        _ = nextGeneration()
+        resetProgress()
+    }
+
+    private func resetProgress() {
+        progressSnapshot = nil
+        overallProgressFraction = 0.0
+        isProgressIndeterminate = false
+        downloadReceivedBytes = 0
+        downloadExpectedBytes = nil
+    }
+
     private func runCheck(origin: AppUpdateTriggerOrigin) {
         activeTask?.cancel()
         let generation = nextGeneration()
         let version = currentVersion
-        let autoDownloadEnabled = (preferencesController?.autoCheckForUpdates ?? true)
-            && (preferencesController?.autoDownloadUpdates ?? true)
 
-        switch resolveUpdateNetworkRoute() {
-        case .blockedFailClosed:
-            let message = (l10nProvider?() ?? preferencesController?.l10n ?? L10n(.system)).updateProxyBlockedError
-            if origin == .manual {
-                errorMessage = message
-                logApp(.warning, "Manual update check blocked by fail-closed proxy policy")
-            } else {
-                logApp(.debug, "Deferred automatic update check: proxy not ready (fail-closed)")
-            }
-            let nextEffect = machine.transition(event: .checkFailed(reason: .proxyBlockedFailClosed))
-            syncSidebarBadgeTone()
-            execute(effect: nextEffect)
-            return
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            let resolvedRoute = await self.resolveEffectiveRouteAsync()
+            guard !Task.isCancelled, self.jobGeneration == generation else { return }
 
-        case .route(let route):
-            logApp(.info, "Checking for updates (origin=\(origin.rawValue), current=\(version), repo=\(repository))")
-            activeTask = Task { [weak self] in
-                guard let self else { return }
+            switch resolvedRoute {
+            case .blockedFailClosed:
+                if origin == .manual {
+                    self.errorMessage = self.currentL10n().updateProxyBlockedError
+                    self.logApp(.warning, "Manual update check blocked by fail-closed proxy policy")
+                } else {
+                    self.logApp(.debug, "Deferred automatic update check: proxy not ready (fail-closed)")
+                }
+                let nextEffect = self.machine.transition(event: .checkFailed(reason: .proxyBlockedFailClosed))
+                self.syncSidebarBadgeTone()
+                self.execute(effect: nextEffect)
+                return
+
+            case .route(let route):
+                self.logApp(.info, "Checking for updates (origin=\(origin.rawValue), current=\(version), repo=\(self.repository))")
                 do {
                     let result = try await self.service.checkForUpdate(
                         currentVersionString: version,
@@ -457,20 +645,34 @@ public final class AppUpdateViewModel {
                     switch result {
                     case .upToDate(let current, let latestTag):
                         self.errorMessage = nil
-                        if self.machine.baseline != .stagedReady {
+                        if !self.machine.baseline.isStagedReady {
                             self.availableRelease = nil
+                        } else if let stagedRelease = self.stagedManifest?.release {
+                            self.availableRelease = stagedRelease
                         }
                         let nextEffect = self.machine.transition(event: .checkUpToDate)
+                        if origin == .manual {
+                            self.flashUpToDateConfirmation()
+                        }
                         self.syncSidebarBadgeTone()
                         self.logApp(.info, "Application is up to date (current=\(current), latest=\(latestTag))")
                         self.execute(effect: nextEffect)
 
                     case .available(let release):
+                        self.clearUpToDateConfirmation()
                         self.errorMessage = nil
                         self.availableRelease = release
+                        let autoDownloadEnabled = (self.preferencesController?.autoCheckForUpdates ?? true)
+                            && (self.preferencesController?.autoDownloadUpdates ?? true)
                         let alreadyStagedSameOrNewer = (self.stagedManifest?.release.version).map { $0 >= release.version } ?? false
+                        let supersedesStaged = (self.stagedManifest?.release.version).map { release.version > $0 } ?? false
                         let shouldAutoDownload = autoDownloadEnabled && !alreadyStagedSameOrNewer
-                        let nextEffect = self.machine.transition(event: .checkFoundUpdate(autoDownloadEnabled: shouldAutoDownload))
+                        let nextEffect = self.machine.transition(
+                            event: .checkFoundUpdate(
+                                autoDownloadEnabled: shouldAutoDownload,
+                                supersedesStaged: supersedesStaged
+                            )
+                        )
                         self.syncSidebarBadgeTone()
                         self.logApp(.info, "Update available: \(release.tagName) (\(release.dmgAsset.name))")
                         self.execute(effect: nextEffect)
@@ -480,7 +682,7 @@ public final class AppUpdateViewModel {
                 } catch let error as GitHubReleaseUpdaterError {
                     guard self.jobGeneration == generation else { return }
                     if origin == .manual {
-                        self.errorMessage = error.localizedDescription
+                        self.errorMessage = self.currentL10n().updateErrorMessage(error)
                         self.logApp(.error, "Manual update check failed: \(error.localizedDescription)")
                     } else {
                         self.logApp(.debug, "Automatic update check deferred: \(error.localizedDescription)")
@@ -491,7 +693,7 @@ public final class AppUpdateViewModel {
                 } catch {
                     guard self.jobGeneration == generation else { return }
                     if origin == .manual {
-                        self.errorMessage = error.localizedDescription
+                        self.errorMessage = self.localizedErrorMessage(for: error)
                         self.logApp(.error, "Manual update check failed: \(error.localizedDescription)")
                     } else {
                         self.logApp(.debug, "Automatic update check deferred: \(error.localizedDescription)")
@@ -506,66 +708,91 @@ public final class AppUpdateViewModel {
 
     private func runStageDownload(origin: AppUpdateTriggerOrigin) {
         guard let release = availableRelease else {
+            resetProgress()
             _ = machine.transition(event: .downloadFailed(reason: .installFailed))
             syncSidebarBadgeTone()
             return
         }
 
-        switch resolveUpdateNetworkRoute() {
-        case .blockedFailClosed:
-            if origin == .manual {
-                errorMessage = (l10nProvider?() ?? preferencesController?.l10n ?? L10n(.system)).updateProxyBlockedError
-            }
-            _ = machine.transition(event: .downloadFailed(reason: .proxyBlockedFailClosed))
-            syncSidebarBadgeTone()
-            return
+        activeTask?.cancel()
+        let generation = nextGeneration()
+        let bundleURL = Bundle.main.bundleURL
 
-        case .route(let route):
-            activeTask?.cancel()
-            let generation = nextGeneration()
-            let bundleURL = Bundle.main.bundleURL
-            installProgress = 0.0
-            logApp(.info, "Staging update \(release.tagName) (origin=\(origin.rawValue))")
+        let initialExpectedBytes: Int64? = release.dmgAsset.size > 0 ? release.dmgAsset.size : nil
+        let initialSnapshot = AppUpdateProgressSnapshot(
+            stage: .downloading,
+            stageFraction: initialExpectedBytes != nil ? 0.0 : nil,
+            receivedBytes: 0,
+            expectedBytes: initialExpectedBytes
+        )
+        progressSnapshot = initialSnapshot
+        overallProgressFraction = initialSnapshot.overallFraction
+        isProgressIndeterminate = initialSnapshot.isIndeterminate
+        downloadReceivedBytes = 0
+        downloadExpectedBytes = initialExpectedBytes
 
-            activeTask = Task { [weak self] in
-                guard let self else { return }
+        activeTask = Task { [weak self] in
+            guard let self else { return }
+            let resolvedRoute = await self.resolveEffectiveRouteAsync()
+            guard !Task.isCancelled, self.jobGeneration == generation else { return }
+
+            switch resolvedRoute {
+            case .blockedFailClosed:
+                self.resetProgress()
+                if origin == .manual {
+                    self.errorMessage = self.currentL10n().updateProxyBlockedError
+                }
+                _ = self.machine.transition(event: .downloadFailed(reason: .proxyBlockedFailClosed))
+                self.syncSidebarBadgeTone()
+                return
+
+            case .route(let route):
+                self.logApp(.info, "Staging update \(release.tagName) (origin=\(origin.rawValue))")
+
+                let (progressStream, progressContinuation) = AsyncStream<(AppUpdateInstallStage, HTTPFileDownloadProgress?)>.makeStream(
+                    bufferingPolicy: .bufferingNewest(1)
+                )
+                let consumerTask = Task { @MainActor [weak self] in
+                    for await (stage, downloadProgress) in progressStream {
+                        guard let self, self.jobGeneration == generation else { break }
+                        self.applyProgressUpdate(stage: stage, downloadProgress: downloadProgress)
+                    }
+                }
+                defer {
+                    progressContinuation.finish()
+                    consumerTask.cancel()
+                }
+
                 do {
                     let outcome = try await self.service.stageUpdate(
                         release: release,
                         currentBundleURL: bundleURL,
                         route: route,
                         origin: origin
-                    ) { [weak self] stage, progress in
-                        Task { @MainActor [weak self] in
-                            guard let self, self.jobGeneration == generation else { return }
-                            let previousStage = self.currentInstallStage
-                            _ = self.machine.transition(event: .stageAdvanced(stage))
-                            guard self.currentInstallStage == stage else { return }
-                            if progress.isFinite {
-                                let clamped = min(max(progress, 0.0), 1.0)
-                                if previousStage == stage {
-                                    self.installProgress = max(self.installProgress, clamped)
-                                } else {
-                                    self.installProgress = clamped
-                                }
-                            }
-                        }
+                    ) { stage, downloadProgress in
+                        progressContinuation.yield((stage, downloadProgress))
                     }
+                    progressContinuation.finish()
+                    await consumerTask.value
 
                     guard !Task.isCancelled, self.jobGeneration == generation else { return }
                     switch outcome {
                     case .staged(let manifest, let stagedURL, _):
                         self.stagedManifest = manifest
                         self.stagedAppURL = stagedURL
-                        self.installProgress = 1.0
                         self.errorMessage = nil
+                        let relaunchImmediately = (origin == .manual)
                         let nextEffect = self.machine.transition(
-                            event: .downloadStagedReady(relaunchImmediately: origin == .manual)
+                            event: .downloadStagedReady(relaunchImmediately: relaunchImmediately)
                         )
+                        if nextEffect == .none {
+                            self.resetProgress()
+                        }
                         self.syncSidebarBadgeTone()
                         self.execute(effect: nextEffect)
 
                     case .openedInstaller(let dmgURL):
+                        self.resetProgress()
                         self.errorMessage = nil
                         _ = self.machine.transition(event: .downloadOpenedInstaller)
                         self.syncSidebarBadgeTone()
@@ -574,29 +801,42 @@ public final class AppUpdateViewModel {
                         }
 
                     case .skippedNonWritableTarget:
-                        _ = self.machine.transition(event: .downloadOpenedInstaller)
+                        self.resetProgress()
+                        _ = self.machine.transition(event: .downloadSkippedNonWritableTarget)
                         self.syncSidebarBadgeTone()
                     }
                 } catch is CancellationError {
+                    progressContinuation.finish()
+                    consumerTask.cancel()
                     return
                 } catch let error as GitHubReleaseUpdaterError {
+                    progressContinuation.finish()
+                    consumerTask.cancel()
                     guard self.jobGeneration == generation else { return }
+                    self.resetProgress()
                     if origin == .manual {
-                        self.errorMessage = error.localizedDescription
+                        self.errorMessage = self.currentL10n().updateErrorMessage(error)
                         self.logApp(.error, "Update download failed: \(error.localizedDescription)")
                     } else {
+                        await self.service.recordDownloadFailureBackoff()
                         self.logApp(.debug, "Automatic background update download deferred: \(error.localizedDescription)")
                     }
+                    guard self.jobGeneration == generation else { return }
                     _ = self.machine.transition(event: .downloadFailed(reason: error.failureKind))
                     self.syncSidebarBadgeTone()
                 } catch {
+                    progressContinuation.finish()
+                    consumerTask.cancel()
                     guard self.jobGeneration == generation else { return }
+                    self.resetProgress()
                     if origin == .manual {
-                        self.errorMessage = error.localizedDescription
+                        self.errorMessage = self.localizedErrorMessage(for: error)
                         self.logApp(.error, "Update download failed: \(error.localizedDescription)")
                     } else {
+                        await self.service.recordDownloadFailureBackoff()
                         self.logApp(.debug, "Automatic background update download deferred: \(error.localizedDescription)")
                     }
+                    guard self.jobGeneration == generation else { return }
                     _ = self.machine.transition(event: .downloadFailed(reason: .installFailed))
                     self.syncSidebarBadgeTone()
                 }
@@ -604,15 +844,50 @@ public final class AppUpdateViewModel {
         }
     }
 
+    private func applyProgressUpdate(
+        stage: AppUpdateInstallStage,
+        downloadProgress: HTTPFileDownloadProgress?
+    ) {
+        guard case .downloading = machine.state else { return }
+        _ = machine.transition(event: .stageAdvanced(stage))
+        guard currentInstallStage == stage else { return }
+
+        let snapshot: AppUpdateProgressSnapshot
+        if stage == .downloading, let downloadProgress {
+            snapshot = AppUpdateProgressSnapshot(
+                stage: .downloading,
+                stageFraction: downloadProgress.fraction,
+                receivedBytes: downloadProgress.receivedBytes,
+                expectedBytes: downloadProgress.expectedBytes
+            )
+            downloadReceivedBytes = max(downloadReceivedBytes, downloadProgress.receivedBytes)
+            if let expected = downloadProgress.expectedBytes, expected > 0 {
+                downloadExpectedBytes = expected
+            }
+        } else {
+            snapshot = AppUpdateProgressSnapshot(
+                stage: stage,
+                stageFraction: nil,
+                receivedBytes: downloadReceivedBytes,
+                expectedBytes: downloadExpectedBytes
+            )
+        }
+
+        progressSnapshot = snapshot
+        isProgressIndeterminate = snapshot.isIndeterminate
+        overallProgressFraction = max(overallProgressFraction, snapshot.overallFraction)
+    }
+
     private func runLaunchRelaunchSwap() {
         guard let manifest = stagedManifest, let stagedURL = stagedAppURL else {
-            let message = "Staged update artifact is missing; please check for updates again."
-            logApp(.error, message)
-            errorMessage = message
-            availableRelease = nil
+            let localized = currentL10n().updateStagedArtifactMissing
+            logApp(.error, "Staged update artifact is missing during relaunch swap")
+            errorMessage = localized
             stagedManifest = nil
             stagedAppURL = nil
-            _ = machine.transition(event: .reset)
+            resetProgress()
+            _ = machine.transition(event: .relaunchSwapFailed(reason: .installFailed))
+            _ = machine.transition(event: .invalidateStaged)
             syncSidebarBadgeTone()
             return
         }
@@ -620,6 +895,11 @@ public final class AppUpdateViewModel {
         activeTask?.cancel()
         let generation = nextGeneration()
         let bundleURL = Bundle.main.bundleURL
+
+        let swapSnapshot = AppUpdateProgressSnapshot(stage: .schedulingSwap)
+        progressSnapshot = swapSnapshot
+        isProgressIndeterminate = false
+        overallProgressFraction = max(overallProgressFraction, swapSnapshot.overallFraction)
 
         activeTask = Task { [weak self] in
             guard let self else { return }
@@ -629,7 +909,12 @@ public final class AppUpdateViewModel {
                     stagedAppURL: stagedURL,
                     currentBundleURL: bundleURL
                 )
-                guard !Task.isCancelled, self.jobGeneration == generation else { return }
+                guard self.jobGeneration == generation else { return }
+                _ = self.machine.transition(event: .relaunchSwapScriptLaunched)
+                self.overallProgressFraction = 1.0
+                self.isProgressIndeterminate = false
+                self.errorMessage = nil
+                self.syncSidebarBadgeTone()
                 self.logApp(.info, "Update \(manifest.release.tagName) verified and scheduled for \(targetAppURL.path); relaunching")
                 do {
                     try await Task.sleep(for: .milliseconds(250))
@@ -638,29 +923,101 @@ public final class AppUpdateViewModel {
                 }
                 NSApp.terminate(nil)
             } catch is CancellationError {
-                return
+                guard self.jobGeneration == generation else { return }
+                self.resetProgress()
+                _ = self.machine.transition(event: .relaunchSwapFailed(reason: .installFailed))
+                self.syncSidebarBadgeTone()
+            } catch let error as GitHubReleaseUpdaterError {
+                guard self.jobGeneration == generation else { return }
+                Self.logger.error("Failed launching relaunch swap: \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, "Failed launching relaunch swap: \(error.localizedDescription)")
+                self.resetProgress()
+                self.errorMessage = self.currentL10n().updateErrorMessage(error)
+                let failureKind = error.failureKind
+                _ = self.machine.transition(event: .relaunchSwapFailed(reason: failureKind))
+                if Self.shouldInvalidateStagedBundle(for: error) {
+                    await self.service.clearStagingDirectory()
+                    guard self.jobGeneration == generation else { return }
+                    self.stagedManifest = nil
+                    self.stagedAppURL = nil
+                    _ = self.machine.transition(event: .invalidateStaged)
+                }
+                self.syncSidebarBadgeTone()
             } catch {
                 guard self.jobGeneration == generation else { return }
                 Self.logger.error("Failed launching relaunch swap: \(error.localizedDescription, privacy: .public)")
                 self.logApp(.error, "Failed launching relaunch swap: \(error.localizedDescription)")
-                await self.service.clearStagingDirectory()
-                self.availableRelease = nil
-                self.stagedManifest = nil
-                self.stagedAppURL = nil
-                self.errorMessage = error.localizedDescription
-                _ = self.machine.transition(event: .reset)
+                self.resetProgress()
+                self.errorMessage = self.localizedErrorMessage(for: error)
+                _ = self.machine.transition(event: .relaunchSwapFailed(reason: .installFailed))
                 self.syncSidebarBadgeTone()
             }
         }
     }
 
+    private static func shouldInvalidateStagedBundle(for error: GitHubReleaseUpdaterError) -> Bool {
+        switch error {
+        case .checksumVerificationFailed, .codeSignatureVerificationFailed:
+            return true
+        case .invalidVersion, .invalidRepository, .invalidReleasePayload, .rateLimited,
+             .networkFailed, .noMatchingAsset, .insecureDownloadURL, .downloadSizeExceeded,
+             .dmgMountFailed, .appNotFoundInDMG, .appStagingFailed, .swapScriptLaunchFailed:
+            return false
+        }
+    }
+
+    private func isProxyBlockedState(_ state: AppUpdateMachine.State) -> Bool {
+        switch state {
+        case .backoff(_, .proxyBlockedFailClosed), .failed(_, .proxyBlockedFailClosed):
+            return true
+        default:
+            return false
+        }
+    }
+
+    private func flashUpToDateConfirmation() {
+        upToDateConfirmationTask?.cancel()
+        isUpToDateConfirmed = true
+        upToDateConfirmationTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1200))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.isUpToDateConfirmed = false
+        }
+    }
+
+    private func clearUpToDateConfirmation() {
+        upToDateConfirmationTask?.cancel()
+        upToDateConfirmationTask = nil
+        if isUpToDateConfirmed {
+            isUpToDateConfirmed = false
+        }
+    }
+
+    private func currentL10n() -> L10n {
+        l10nProvider?() ?? preferencesController?.l10n ?? L10n(.system)
+    }
+
+    private func localizedErrorMessage(for error: any Error) -> String {
+        if let updaterError = error as? GitHubReleaseUpdaterError {
+            return currentL10n().updateErrorMessage(updaterError)
+        }
+        return error.localizedDescription
+    }
+
     private func syncSidebarBadgeTone() {
         let nextTone: StatusDotTone? = {
-            if isRelaunchScheduled || isStagedReady {
+            if isRelaunchScheduled || isLaunchingRelaunchSwap {
                 return .green
             }
-            if machine.baseline == .available {
+            if hasSupersedingUpdate || machine.baseline == .available {
                 return .amber
+            }
+            if isStagedReady {
+                return .green
             }
             return nil
         }()
