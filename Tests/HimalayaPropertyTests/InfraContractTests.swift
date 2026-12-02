@@ -1160,4 +1160,143 @@ struct InfraContractTests {
             )
         }
     }
+
+    @Test("InterposeTelemetryReceiver lifecycle, pause/resume/clear/retry, symlink/long-path hardening, stopSync unlink & TokenStore concurrency")
+    func verifyInterposeTelemetryReceiverAndTokenStoreContracts() async throws {
+        let dir = try makeTempDir("telem-rx")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. TokenStore: 0-byte file self-heal + concurrent convergence + symlink rejection
+        let tokenURL = dir.appendingPathComponent("telemetry.token")
+        try Data().write(to: tokenURL) // Simulate crash-created 0-byte leftover
+        let healed = try InterposeTelemetryTokenStore.loadOrCreate(at: tokenURL)
+        #expect(healed != 0)
+
+        let freshTokenURL = dir.appendingPathComponent("concurrent.token")
+        let concurrentTokens = await withTaskGroup(of: UInt64?.self) { group in
+            for _ in 0..<12 {
+                group.addTask {
+                    try? InterposeTelemetryTokenStore.loadOrCreate(at: freshTokenURL)
+                }
+            }
+            var out: [UInt64] = []
+            for await val in group {
+                if let val { out.append(val) }
+            }
+            return out
+        }
+        #expect(concurrentTokens.count == 12)
+        #expect(Set(concurrentTokens).count == 1, "All concurrent TokenStore callers MUST converge on 1 token")
+
+        let symlinkToken = dir.appendingPathComponent("sym.token")
+        try FileManager.default.createSymbolicLink(at: symlinkToken, withDestinationURL: freshTokenURL)
+        #expect(throws: AtomicFileStoreError.self) {
+            _ = try InterposeTelemetryTokenStore.loadOrCreate(at: symlinkToken)
+        }
+
+        // 2. Socket path > 103 bytes fails cleanly with .socketPathTooLong
+        let longPath = URL(fileURLWithPath: "/" + String(repeating: "x", count: 110) + ".sock")
+        let longRx = InterposeTelemetryReceiver(socketURL: longPath, fixedToken: 0x1234)
+        longRx.start()
+        for _ in 0..<40 where longRx.currentSnapshotSync().receiverState != .failed(.socketPathTooLong) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(longRx.currentSnapshotSync().receiverState == .failed(.socketPathTooLong))
+        longRx.stopSync()
+
+        // 3. Regular file at socketURL fails with .insecureDirectory, then recovers via retry() once removed
+        let paths = AppSupportPaths(rootURL: dir)
+        let sockURL = paths.interposeTelemetrySocketURL
+        try? FileManager.default.removeItem(at: sockURL)
+        try Data("not-a-socket".utf8).write(to: sockURL)
+        defer { try? FileManager.default.removeItem(at: sockURL) }
+
+        let rx = InterposeTelemetryReceiver(socketURL: sockURL, fixedToken: healed, capacity: 100)
+        rx.start()
+        for _ in 0..<40 where rx.currentSnapshotSync().receiverState != .failed(.insecureDirectory) {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(rx.currentSnapshotSync().receiverState == .failed(.insecureDirectory))
+
+        try FileManager.default.removeItem(at: sockURL)
+        rx.retry()
+        for _ in 0..<40 where rx.currentSnapshotSync().receiverState != .listening {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(rx.currentSnapshotSync().receiverState == .listening)
+
+        // Helper to send a valid 256B binary datagram to sockURL
+        func sendTestPacket(kind: InjectionTelemetryKind, target: String) {
+            let pkt = InjectionTelemetryPacketCodec.encode(
+                InjectionTelemetryEvent(
+                    id: 0,
+                    timestamp: Date(),
+                    kind: kind,
+                    phase: kind == .tcpError ? .socks5Handshake : .none,
+                    pid: 123,
+                    errNo: kind == .tcpError ? ECONNREFUSED : 0,
+                    port: 443,
+                    processName: "TestProc",
+                    target: target
+                ),
+                token: healed
+            )
+            let fd = socket(AF_UNIX, SOCK_DGRAM, 0)
+            guard fd >= 0 else { return }
+            defer { _ = close(fd) }
+            var sun = sockaddr_un()
+            sun.sun_family = sa_family_t(AF_UNIX)
+            sun.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            let bytes = Array(sockURL.path.utf8)
+            withUnsafeMutableBytes(of: &sun.sun_path) { raw in
+                raw.initializeMemory(as: UInt8.self, repeating: 0)
+                for (idx, b) in bytes.enumerated() { raw[idx] = b }
+            }
+            pkt.withUnsafeBytes { buf in
+                withUnsafePointer(to: &sun) { ptr in
+                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(fd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+            }
+        }
+
+        // 4. Pause freezes visible entries while background stats & pendingWhilePausedCount keep incrementing
+        sendTestPacket(kind: .tcpProxy, target: "before-pause.example")
+        for _ in 0..<40 where rx.currentSnapshotSync().entries.count < 1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(rx.currentSnapshotSync().entries.count == 1)
+
+        rx.pause()
+        for _ in 0..<40 where rx.currentSnapshotSync().receiverState != .paused {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        sendTestPacket(kind: .tcpError, target: "during-pause.example")
+        for _ in 0..<40 where rx.currentSnapshotSync().pendingWhilePausedCount < 1 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        let pausedSnap = rx.currentSnapshotSync()
+        #expect(pausedSnap.entries.count == 1, "Paused snapshot MUST freeze visible entries")
+        #expect(pausedSnap.pendingWhilePausedCount == 1)
+        #expect(pausedSnap.stats.errorCount == 1, "Error stats MUST keep updating while paused")
+
+        rx.resume()
+        for _ in 0..<40 where rx.currentSnapshotSync().entries.count < 2 {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(rx.currentSnapshotSync().entries.count == 2)
+        #expect(rx.currentSnapshotSync().pendingWhilePausedCount == 0)
+
+        rx.clear()
+        for _ in 0..<40 where !rx.currentSnapshotSync().entries.isEmpty {
+            try await Task.sleep(for: .milliseconds(5))
+        }
+        #expect(rx.currentSnapshotSync().stats.totalEvents == 0)
+
+        // 5. stopSync() synchronously unlinks socket before returning
+        rx.stopSync()
+        #expect(rx.currentSnapshotSync().receiverState == .stopped)
+        #expect(!FileManager.default.fileExists(atPath: sockURL.path), "stopSync() MUST synchronously unlink bound socket")
+    }
 }

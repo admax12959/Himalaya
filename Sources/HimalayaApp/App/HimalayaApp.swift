@@ -94,6 +94,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         let isPoweringOff = (terminationPowerState == .poweringOff)
+        antigravityViewModel?.handleApplicationWillTerminate()
         appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)
         AppLogCenter.shared.info(
             category: .app,

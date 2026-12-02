@@ -1,7 +1,11 @@
 import Foundation
 
 public enum ProxyEnvCodec {
-    public static func encode(config: ProxyConfig) -> String {
+    public static func encode(
+        config: ProxyConfig,
+        telemetrySocketPath: String? = nil,
+        telemetryTokenHex: String? = nil
+    ) -> String {
         let host = sanitizeValue(config.normalizedHost.isEmpty ? "127.0.0.1" : config.normalizedHost)
         let formattedHost = sanitizeValue(config.formattedHostForURL.isEmpty ? "127.0.0.1" : config.formattedHostForURL)
         let socks = max(0, config.effectiveSocksPort)
@@ -19,6 +23,17 @@ public enum ProxyEnvCodec {
             "HIMALAYA_GATE_ENABLED=\(config.preLaunchGateEnabled ? "1" : "0")",
             "HIMALAYA_BLOCK_UDP=\(config.blockUDP ? "1" : "0")"
         ]
+        if let rawSock = telemetrySocketPath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !rawSock.isEmpty {
+            let safeSock = sanitizeValue(rawSock)
+            if safeSock.utf8.count <= 103 {
+                lines.append("HIMALAYA_TELEMETRY_SOCK=\(quote(safeSock))")
+                if let rawTok = telemetryTokenHex?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !rawTok.isEmpty {
+                    lines.append("HIMALAYA_TELEMETRY_TOKEN=\(quote(sanitizeValue(rawTok)))")
+                }
+            }
+        }
         if socks > 0 {
             lines.append("ALL_PROXY=\(quote("socks5h://\(formattedHost):\(socks)"))")
         }
@@ -30,6 +45,17 @@ public enum ProxyEnvCodec {
         }
         lines.append("NO_PROXY=\(quote(noProxy))")
         return lines.joined(separator: "\n") + "\n"
+    }
+
+    public static func formatTelemetryToken(_ token: UInt64) -> String {
+        String(format: "%016llx", token)
+    }
+
+    public static func parseTelemetryToken(_ raw: String?) -> UInt64? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed.count <= 16 else { return nil }
+        return UInt64(trimmed, radix: 16)
     }
 
     public static func decode(_ content: String) -> [String: String] {

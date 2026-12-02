@@ -389,9 +389,41 @@ public final class ProxyHubViewModel {
     public func bootstrap() async {
         guard enableIO else { return }
         logApp(.debug, category: .proxy, "Bootstrapping proxy hub (mode=\(config.sourceMode.rawValue), endpoint=\(config.normalizedHost):\(config.effectiveSocksPort), probeMode=\(config.probeMode.rawValue))")
+        ensureProxyEnvUpToDate()
         await refreshSingBoxStatus()
         if config.sourceMode == .managedSingBox || config.probeMode == .auto {
             await runAutoProbe()
+        }
+    }
+
+    public func flushPersistence() async {
+        guard enableIO else { return }
+        await persistenceQueue.flush()
+    }
+
+    private func ensureProxyEnvUpToDate() {
+        let envURL = paths.proxyEnvURL
+        let expectedSock = paths.interposeTelemetrySocketURL.path
+        let sockValid = expectedSock.utf8.count <= 103
+        let expectedTokenHex: String? = sockValid
+            ? InterposeTelemetryTokenStore.loadOrCreateFailOpen(at: paths.telemetryTokenURL).map(ProxyEnvCodec.formatTelemetryToken)
+            : nil
+
+        let needsRefresh: Bool
+        if let data = try? AtomicFileStore.readData(at: envURL),
+           let text = String(data: data, encoding: .utf8) {
+            let decoded = ProxyEnvCodec.decode(text)
+            if sockValid, let expectedTokenHex {
+                needsRefresh = decoded["HIMALAYA_TELEMETRY_SOCK"] != expectedSock
+                    || decoded["HIMALAYA_TELEMETRY_TOKEN"] != expectedTokenHex
+            } else {
+                needsRefresh = false
+            }
+        } else {
+            needsRefresh = true
+        }
+        if needsRefresh {
+            persistConfigAndProxyEnv()
         }
     }
 
@@ -1041,10 +1073,17 @@ public final class ProxyHubViewModel {
         let cfg = config
         let cfgURL = paths.configURL
         let envURL = paths.proxyEnvURL
+        let tokenURL = paths.telemetryTokenURL
+        let sockPath = paths.interposeTelemetrySocketURL.path
         persistenceQueue.enqueue { [weak self] in
             do {
                 try AtomicFileStore.writeJSON(cfg, to: cfgURL, permissions: 0o600)
-                let envText = ProxyEnvCodec.encode(config: cfg)
+                let token = InterposeTelemetryTokenStore.loadOrCreateFailOpen(at: tokenURL)
+                let envText = ProxyEnvCodec.encode(
+                    config: cfg,
+                    telemetrySocketPath: token != nil ? sockPath : nil,
+                    telemetryTokenHex: token.map(ProxyEnvCodec.formatTelemetryToken)
+                )
                 try AtomicFileStore.writeAtomically(Data(envText.utf8), to: envURL, permissions: 0o600)
             } catch {
                 Self.logger.error("Failed persisting proxy config/env: \(error.localizedDescription, privacy: .public)")

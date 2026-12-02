@@ -1,7 +1,7 @@
 import Testing
 import HimalayaCore
 
-@Suite("Exhaustive BFS Model Checker (9 Formal State Machines)")
+@Suite("Exhaustive BFS Model Checker (11 Formal State Machines)")
 struct ExhaustiveBFSModelCheckerTests {
 
     private func runBFS<State: Hashable, Event>(
@@ -90,13 +90,14 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored >= 110)
     }
 
-    @Test("RuntimeBuildMachine exhaustive BFS invariants")
+    @Test("RuntimeBuildMachine exhaustive BFS invariants (standard & clean modes)")
     func verifyRuntimeBuildMachine() {
         let events: [RuntimeBuildMachine.Event] = [
             .checkRuntime,
             .runtimeUpToDate,
             .runtimeNeedsRebuild,
             .forceRebuild,
+            .cleanRebuild,
             .stageSucceeded,
             .stageFailed,
             .invalidate
@@ -107,32 +108,147 @@ struct ExhaustiveBFSModelCheckerTests {
             events: events
         ) { state, event in
             var m = RuntimeBuildMachine(initialState: state)
-            _ = m.transition(event: event)
+            let effects = m.transition(event: event)
 
-            // Safety Invariant 1: 6 stages progress strictly in monotonic order
+            // Safety Invariant 1: stages progress strictly in monotonic order (+1)
             let inv1: Bool = {
-                if case .rebuilding(let fromStage, _) = state,
+                if case .rebuilding(let fromMode, let fromStage, _) = state,
                    event == .stageSucceeded,
-                   case .rebuilding(let toStage, _) = m.state {
-                    return toStage.rawValue == fromStage.rawValue + 1
+                   case .rebuilding(let toMode, let toStage, _) = m.state {
+                    return fromMode == toMode && toStage.rawValue == fromStage.rawValue + 1
                 }
                 return true
             }()
 
-            // Safety Invariant 2: Failure at any stage preserves previous valid copy
+            // Safety Invariant 2: Standard rebuild failure preserves previous valid copy;
+            // Clean rebuild failure NEVER falsely claims a preserved previous copy.
             let inv2: Bool = {
-                if case .rebuilding(_, let hadValid) = state, event == .stageFailed {
-                    return m.state == .failed(preservedValid: hadValid) && m.hasUsableRuntime == hadValid
+                if case .rebuilding(let mode, _, let hadValid) = state, event == .stageFailed {
+                    let expectedPreserved = (mode == .standard) ? hadValid : false
+                    return m.state == .failed(preservedValid: expectedPreserved)
+                        && m.hasUsableRuntime == expectedPreserved
+                        && effects == [.cleanupStagingAndPreservePrevious(expectedPreserved)]
                 }
                 return true
             }()
 
-            return (m.state, inv1 && inv2)
+            // Safety Invariant 3: Clean rebuild clears hadPreviousValid immediately after purgingExisting
+            let inv3: Bool = {
+                if case .rebuilding(.clean, .purgingExisting, _) = state,
+                   event == .stageSucceeded {
+                    if case .rebuilding(.clean, .stagingCopy, let nextHadValid) = m.state {
+                        return !nextHadValid
+                    }
+                    return false
+                }
+                return true
+            }()
+
+            // Safety Invariant 4: Mode start-stage soundness & single-flight exclusion while rebuilding
+            let inv4: Bool = {
+                if case .rebuilding = state,
+                   (event == .forceRebuild || event == .cleanRebuild || event == .checkRuntime) {
+                    return m.state == state && effects == [.none]
+                }
+                if case .rebuilding(let mode, let stage, _) = m.state,
+                   mode == .standard {
+                    return stage != .purgingExisting
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3 && inv4)
+        }
+
+        #expect(result.violations == 0)
+        #expect(result.statesVisited >= 26)
+        #expect(result.edgesExplored >= 200)
+    }
+
+    @Test("RuntimeUninstallMachine exhaustive BFS invariants (confirmation gate, force escalation, single-flight)")
+    func verifyRuntimeUninstallMachine() {
+        let events: [RuntimeUninstallMachine.Event] = [
+            .requestUninstall(mode: .standard),
+            .requestUninstall(mode: .force),
+            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: false),
+            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: true),
+            .inventoryReady(hasRunningProcesses: true, hasRemovableArtifacts: true),
+            .escalateToForceConfirmation,
+            .cancel,
+            .confirm,
+            .stageSucceeded,
+            .stageFailed,
+            .reset
+        ]
+
+        let result = runBFS(
+            initialStates: [RuntimeUninstallMachine.State.idle],
+            events: events
+        ) { state, event in
+            var m = RuntimeUninstallMachine(initialState: state)
+            let effects = m.transition(event: event)
+            let next = m.state
+
+            // Invariant 1 (Mandatory Confirmation Gate): NEVER enter .executing unless previously .awaitingConfirmation on .confirm
+            if case .executing = next {
+                if case .executing = state {
+                    // Stage advance or no-op inside executing is valid
+                } else {
+                    guard case .awaitingConfirmation = state, event == .confirm else {
+                        return (next, false)
+                    }
+                }
+            }
+
+            // Invariant 2 (Force-Only Escalation): force kill / force delete effects ONLY in .force mode
+            let hasForceEffect = effects.contains(.forceKillProcesses)
+                || effects.contains(.removeRuntimeBundle(force: true))
+                || effects.contains(.removeRuntimeState(force: true))
+            if hasForceEffect {
+                guard case .executing(.force, _) = next else {
+                    return (next, false)
+                }
+            }
+
+            // Invariant 3 (Standard Gracefulness): standard execution NEVER emits force effects
+            if case .executing(.standard, _) = next {
+                guard !hasForceEffect else {
+                    return (next, false)
+                }
+            }
+
+            // Invariant 4 (Single-Flight Execution): while executing, concurrent requests/cancels/confirms/escalations are strict no-ops
+            if case .executing = state {
+                switch event {
+                case .requestUninstall, .cancel, .confirm, .escalateToForceConfirmation, .reset:
+                    guard next == state && effects == [.none] else {
+                        return (next, false)
+                    }
+                default:
+                    break
+                }
+            }
+
+            // Invariant 5 (Monotonic Stage Progression & Completion Notification Soundness)
+            if case .executing(let fromMode, let fromStage) = state,
+               event == .stageSucceeded,
+               case .executing(let toMode, let toStage) = next {
+                guard fromMode == toMode && toStage.rawValue == fromStage.rawValue + 1 else {
+                    return (next, false)
+                }
+            }
+            if effects.contains(.notifyRuntimeInvalidated) {
+                guard case .completed = next else {
+                    return (next, false)
+                }
+            }
+
+            return (next, true)
         }
 
         #expect(result.violations == 0)
         #expect(result.statesVisited >= 18)
-        #expect(result.edgesExplored >= 126)
+        #expect(result.edgesExplored >= 190)
     }
 
     @Test("OriginalAppGuardMachine exhaustive BFS invariants (safeMode true & false)")
@@ -1127,7 +1243,7 @@ struct ExhaustiveBFSModelCheckerTests {
         // 2. RuntimeBuildMachine
         let buildEvents: [RuntimeBuildMachine.Event] = [
             .checkRuntime, .runtimeUpToDate, .runtimeNeedsRebuild,
-            .forceRebuild, .stageSucceeded, .stageFailed, .invalidate
+            .forceRebuild, .cleanRebuild, .stageSucceeded, .stageFailed, .invalidate
         ]
         let b = runBFS(initialStates: [RuntimeBuildMachine.State.notBuilt, .ready], events: buildEvents) { s, e in
             var m = RuntimeBuildMachine(initialState: s)
@@ -1319,7 +1435,144 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += upd.statesVisited
         totalEdges += upd.edgesExplored
 
-        #expect(totalStates >= 220, "Expected >= 220 states, got \(totalStates)")
-        #expect(totalEdges >= 6000, "Expected >= 6000 edges, got \(totalEdges)")
+        // 10. InjectionTelemetryMachine
+        var telemEvents: [InjectionTelemetryMachine.Event] = [
+            .start,
+            .bindSucceeded,
+            .pause,
+            .resume,
+            .stop,
+            .retry
+        ]
+        for reason in TelemetryReceiverFailure.allCases {
+            telemEvents.append(.bindFailed(reason))
+        }
+        let telem = runBFS(initialStates: [InjectionTelemetryMachine.State.stopped], events: telemEvents) { s, e in
+            var m = InjectionTelemetryMachine(initialState: s)
+            _ = m.transition(event: e)
+            return (m.state, true)
+        }
+        totalStates += telem.statesVisited
+        totalEdges += telem.edgesExplored
+
+        // 11. RuntimeUninstallMachine
+        let uninstallEvents: [RuntimeUninstallMachine.Event] = [
+            .requestUninstall(mode: .standard),
+            .requestUninstall(mode: .force),
+            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: false),
+            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: true),
+            .inventoryReady(hasRunningProcesses: true, hasRemovableArtifacts: true),
+            .escalateToForceConfirmation,
+            .cancel,
+            .confirm,
+            .stageSucceeded,
+            .stageFailed,
+            .reset
+        ]
+        let uninst = runBFS(initialStates: [RuntimeUninstallMachine.State.idle], events: uninstallEvents) { s, e in
+            var m = RuntimeUninstallMachine(initialState: s)
+            _ = m.transition(event: e)
+            return (m.state, true)
+        }
+        totalStates += uninst.statesVisited
+        totalEdges += uninst.edgesExplored
+
+        #expect(totalStates >= 245, "Expected >= 245 states, got \(totalStates)")
+        #expect(totalEdges >= 6250, "Expected >= 6250 edges, got \(totalEdges)")
+    }
+
+    @Test("InjectionTelemetryMachine exhaustive BFS: fail-open, idempotent bind, pause continuity & clean unbind")
+    func verifyInjectionTelemetryMachine() {
+        var events: [InjectionTelemetryMachine.Event] = [
+            .start,
+            .bindSucceeded,
+            .pause,
+            .resume,
+            .stop,
+            .retry
+        ]
+        for reason in TelemetryReceiverFailure.allCases {
+            events.append(.bindFailed(reason))
+        }
+
+        let stats = runBFS(
+            initialStates: [InjectionTelemetryMachine.State.stopped],
+            events: events
+        ) { state, event in
+            var machine = InjectionTelemetryMachine(initialState: state)
+            let effects = machine.transition(event: event)
+            let next = machine.state
+
+            // Invariant 1 (Fail-Open): telemetry state NEVER blocks LaunchGateMachine
+            guard !next.blocksLaunchGate else { return (next, false) }
+
+            // Invariant 2 (Idempotent Bind): active states NEVER re-emit .bindSocket on duplicate .start/.retry
+            if state.isSocketActive && (event == .start || event == .retry) {
+                guard next == state && effects == [.none] else { return (next, false) }
+            }
+
+            // Invariant 3 (Effect soundness): .bindSocket only lands in .binding; .unbindSocket only lands in .stopped/.failed
+            if effects.contains(.bindSocket) {
+                guard next == .binding else { return (next, false) }
+            }
+            if effects.contains(.unbindSocket) {
+                guard !next.isSocketActive else { return (next, false) }
+            }
+
+            // Invariant 4 (Pause continuity): pausing from .listening keeps socket active without unbind
+            if state == .listening && event == .pause {
+                guard next == .paused && next.isSocketActive && effects == [.none] else { return (next, false) }
+            }
+
+            // Invariant 5 (Clean stop): stopping always lands in .stopped and unbinds iff socket was active
+            if event == .stop {
+                let expectedEffect: [InjectionTelemetryMachine.Effect] = state.isSocketActive ? [.unbindSocket] : [.none]
+                guard next == .stopped && effects == expectedEffect else { return (next, false) }
+            }
+
+            // Invariant 6 (Distinct .retry vs .start in .stopped & recovery from .failed)
+            if state == .stopped && event == .retry {
+                guard next == .stopped && effects == [.none] else { return (next, false) }
+            }
+            if state == .stopped && event == .start {
+                guard next == .binding && effects == [.bindSocket] else { return (next, false) }
+            }
+            if case .failed = state, (event == .retry || event == .start) {
+                guard next == .binding && effects == [.bindSocket] else { return (next, false) }
+            }
+
+            // Invariant 7 (Resume symmetry): resuming from .paused returns to .listening with [.none]
+            if state == .paused && event == .resume {
+                guard next == .listening && effects == [.none] else { return (next, false) }
+            }
+
+            // Invariant 8 (Failure unbind): .bindFailed while active transitions to .failed(r) + [.unbindSocket]; inactive is no-op
+            if case .bindFailed(let reason) = event {
+                if state.isSocketActive {
+                    guard next == .failed(reason) && effects == [.unbindSocket] else { return (next, false) }
+                } else {
+                    guard next == state && effects == [.none] else { return (next, false) }
+                }
+            }
+
+            return (next, true)
+        }
+
+        #expect(stats.violations == 0)
+        // 1 stopped + 1 binding + 1 listening + 1 paused + 4 failed = 8 reachable states
+        #expect(stats.statesVisited == 8, "Expected 8 reachable states, got \(stats.statesVisited)")
+
+        // Exhaustive InjectionDrawerState check
+        for initial in InjectionDrawerState.allCases {
+            for ev in [InjectionDrawerState.Event.open, .close, .toggle] {
+                var d = initial
+                d.transition(event: ev)
+                switch ev {
+                case .open: #expect(d == .open)
+                case .close: #expect(d == .closed)
+                case .toggle: #expect(d != initial)
+                }
+            }
+        }
     }
 }

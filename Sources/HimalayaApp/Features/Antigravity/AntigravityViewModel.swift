@@ -8,6 +8,8 @@ import os
 public enum AntigravityConfirmationKey: Hashable, Sendable {
     case rescan
     case rebuildCopy
+    case cleanBuildCopy
+    case uninstall
 }
 
 public enum AntigravityFeedback: Equatable, Sendable {
@@ -23,6 +25,9 @@ public enum RuntimeCopyStatus: Equatable, Sendable {
 
 public enum OperationKind: Equatable, Sendable {
     case buildCopy
+    case cleanBuildCopy
+    case uninstall
+    case forceUninstall
     case launch
 }
 
@@ -63,6 +68,7 @@ public struct AntigravityOperationRun: Equatable, Sendable {
     public let succeeded: Bool
     public let totalDurationMs: Int?
     public let failureSummary: String?
+    public let canEscalateToForceUninstall: Bool
 
     public init(
         kind: OperationKind,
@@ -70,7 +76,8 @@ public struct AntigravityOperationRun: Equatable, Sendable {
         isFinished: Bool = false,
         succeeded: Bool = false,
         totalDurationMs: Int? = nil,
-        failureSummary: String? = nil
+        failureSummary: String? = nil,
+        canEscalateToForceUninstall: Bool = false
     ) {
         self.kind = kind
         self.steps = steps
@@ -78,6 +85,7 @@ public struct AntigravityOperationRun: Equatable, Sendable {
         self.succeeded = succeeded
         self.totalDurationMs = totalDurationMs
         self.failureSummary = failureSummary
+        self.canEscalateToForceUninstall = canEscalateToForceUninstall
     }
 
     public var completedStepCount: Int {
@@ -112,7 +120,8 @@ public enum OperationAutoDismissState: Equatable, Sendable {
 public enum AntigravityActivityState: Equatable, Sendable {
     case idle(feedback: AntigravityFeedback?)
     case installingHomebrew
-    case rebuilding(stage: RuntimeBuildStage)
+    case rebuilding(mode: RuntimeBuildMode, stage: RuntimeBuildStage)
+    case uninstalling(mode: RuntimeUninstallMode, stage: RuntimeUninstallStage)
     case gatingAndLaunching(gate: LaunchGateMachine.State)
 
     public var isIdle: Bool {
@@ -131,6 +140,20 @@ public enum AntigravityActivityState: Equatable, Sendable {
 
     public var isRebuilding: Bool {
         if case .rebuilding = self {
+            return true
+        }
+        return false
+    }
+
+    public var isCleanBuilding: Bool {
+        if case .rebuilding(let mode, _) = self {
+            return mode == .clean
+        }
+        return false
+    }
+
+    public var isUninstalling: Bool {
+        if case .uninstalling = self {
             return true
         }
         return false
@@ -167,28 +190,39 @@ public final class AntigravityViewModel {
 
     public var discoveredApps: [DiscoveredApp]
     public private(set) var buildMachine: RuntimeBuildMachine
+    public private(set) var uninstallMachine: RuntimeUninstallMachine = RuntimeUninstallMachine()
     public private(set) var activityState: AntigravityActivityState = .idle(feedback: nil)
     public private(set) var runtimeCopyStatus: RuntimeCopyStatus
+    public private(set) var runtimeFreshnessDiagnosis: RuntimeFreshnessDiagnosis
+    public private(set) var uninstallInventory: RuntimeMaintenanceInventory? = nil
+    public var uninstallSelection: RuntimeUninstallSelection = .standardDefault
     public private(set) var activeOperation: AntigravityOperationRun? = nil
     public private(set) var operationAutoDismissState: OperationAutoDismissState = .inactive
     public let homebrewAvailable: Bool
 
     public let proxyHub: ProxyHubViewModel
     public let paths: AppSupportPaths
+    public let injectionMonitor: InjectionMonitorViewModel
     private let systemBridge: SystemBridge
+    private let processController: any RuntimeProcessController
     private let enableIO: Bool
     private let l10nProvider: (@MainActor () -> L10n)?
     private var confirmationTask: Task<Void, Never>?
     private var freshnessCheckTask: Task<Void, Never>?
+    private var inventoryScanTask: Task<Void, Never>?
     private var autoDismissTask: Task<Void, Never>?
     private var operationStartInstant: ContinuousClock.Instant?
     private var stepStartInstant: ContinuousClock.Instant?
     private var activeBuildStageIndex: Int = 0
+    private var activeBuildStages: [RuntimeBuildStage] = RuntimeBuildStage.standardStages
+    private var activeUninstallStageIndex: Int = 0
+    private var activeOperationID: UInt64 = 0
 
     public init(
         proxyHub: ProxyHubViewModel,
         paths: AppSupportPaths = AppSupportPaths(),
         systemBridge: SystemBridge = SystemBridge(),
+        processController: any RuntimeProcessController = WorkspaceRuntimeProcessController(),
         enableIO: Bool = true,
         overrideDiscoveredApps: [DiscoveredApp]? = nil,
         overrideRuntimeExists: Bool? = nil,
@@ -197,7 +231,9 @@ public final class AntigravityViewModel {
     ) {
         self.proxyHub = proxyHub
         self.paths = paths
+        self.injectionMonitor = InjectionMonitorViewModel(paths: paths, enableIO: enableIO)
         self.systemBridge = systemBridge
+        self.processController = processController
         self.enableIO = enableIO
         self.l10nProvider = l10nProvider
 
@@ -208,6 +244,7 @@ public final class AntigravityViewModel {
         let initialRuntimeExists = overrideRuntimeExists ?? (enableIO && FileManager.default.fileExists(atPath: runtimeURL.path))
         self.buildMachine = RuntimeBuildMachine(initialState: initialRuntimeExists ? .hotReady : .notBuilt)
         self.runtimeCopyStatus = initialRuntimeExists ? .ready : .notBuilt
+        self.runtimeFreshnessDiagnosis = RuntimeFreshnessDiagnosis(reason: initialRuntimeExists ? .upToDate : .notBuilt)
         self.homebrewAvailable = overrideHomebrewAvailable ?? (enableIO && AntigravityInstaller.detectHomebrewPath() != nil)
 
         if enableIO {
@@ -233,9 +270,16 @@ public final class AntigravityViewModel {
         set {
             guard proxyHub.config.engineMode != newValue else { return }
             proxyHub.config.engineMode = newValue
+            if newValue != .isolatedCopy {
+                injectionMonitor.closeDrawer()
+            }
             logApp(.info, category: .antigravity, "Changed runtime engine mode to \(newValue.rawValue)")
             syncOriginalAppGuard()
         }
+    }
+
+    public func handleApplicationWillTerminate() {
+        injectionMonitor.stopSync()
     }
 
     public var preLaunchGateEnabled: Bool {
@@ -272,8 +316,12 @@ public final class AntigravityViewModel {
         buildMachine.hasUsableRuntime && runtimeCopyStatus != .notBuilt
     }
 
+    public var isUninstallFlowActive: Bool {
+        uninstallMachine.isScanning || uninstallMachine.isAwaitingConfirmation || uninstallMachine.isExecuting
+    }
+
     public var isBusy: Bool {
-        !activityState.isIdle
+        !activityState.isIdle || isUninstallFlowActive
     }
 
     public var isLaunching: Bool {
@@ -284,8 +332,52 @@ public final class AntigravityViewModel {
         activityState.isRebuilding
     }
 
+    public var isCleanBuilding: Bool {
+        activityState.isCleanBuilding
+    }
+
+    public var isUninstalling: Bool {
+        activityState.isUninstalling
+    }
+
     public var isInstallingHomebrew: Bool {
         activityState.isInstallingHomebrew
+    }
+
+    public var isUninstallSheetPresented: Bool {
+        get {
+            uninstallMachine.isScanning || uninstallMachine.isAwaitingConfirmation
+        }
+        set {
+            if !newValue {
+                cancelUninstallFlow()
+            }
+        }
+    }
+
+    public var uninstallSheetMode: RuntimeUninstallMode? {
+        switch uninstallMachine.state {
+        case .scanning(let mode),
+             .awaitingConfirmation(let mode, _, _),
+             .executing(let mode, _):
+            return mode
+        default:
+            return nil
+        }
+    }
+
+    public var isScanningUninstallInventory: Bool {
+        uninstallMachine.isScanning
+    }
+
+    public var removeRuntimeBundleSelected: Bool {
+        get { uninstallSelection.removeRuntimeBundleAndStaging }
+        set { uninstallSelection.removeRuntimeBundleAndStaging = newValue }
+    }
+
+    public var removeRuntimeStateSelected: Bool {
+        get { uninstallSelection.removeRuntimeStateFiles }
+        set { uninstallSelection.removeRuntimeStateFiles = newValue }
     }
 
     public var errorMessage: String? {
@@ -300,7 +392,21 @@ public final class AntigravityViewModel {
     }
 
     public var isRebuildCopyConfirmed: Bool {
-        activityState.feedback == .confirmed(.rebuildCopy)
+        activityState.feedback == .confirmed(.rebuildCopy) || activityState.feedback == .confirmed(.cleanBuildCopy)
+    }
+
+    public func runtimeBadgeTooltip(l10n: L10n) -> String {
+        var lines: [String] = [l10n.freshnessReasonSummary(runtimeFreshnessDiagnosis.reason)]
+        if let size = runtimeFreshnessDiagnosis.bundleSizeBytes, size > 0 {
+            let formattedSize = ByteCountFormatter.string(fromByteCount: Int64(min(size, UInt64(Int64.max))), countStyle: .file)
+            if let manifest = runtimeFreshnessDiagnosis.manifest, !manifest.sourceShortVersion.isEmpty {
+                lines.append("v\(manifest.sourceShortVersion) · \(formattedSize)")
+            } else {
+                lines.append(formattedSize)
+            }
+        }
+        lines.append(runtimeCopyPath)
+        return lines.joined(separator: "\n")
     }
 
     public var selectedApp: DiscoveredApp? {
@@ -419,7 +525,7 @@ public final class AntigravityViewModel {
     }
 
     public func installWithHomebrew() {
-        guard activityState.isIdle else { return }
+        guard !isBusy else { return }
         guard enableIO else { return }
         confirmationTask?.cancel()
         activityState = .installingHomebrew
@@ -441,12 +547,16 @@ public final class AntigravityViewModel {
         }
     }
 
-    public func rebuildRuntimeCopy(l10n: L10n? = nil) {
-        // Mutual exclusion: never allow rebuilding concurrently with launch/install/another rebuild,
+    public func cleanBuildRuntimeCopy(l10n: L10n? = nil) {
+        rebuildRuntimeCopy(mode: .clean, l10n: l10n)
+    }
+
+    public func rebuildRuntimeCopy(mode: RuntimeBuildMode = .standard, l10n: L10n? = nil) {
+        // Mutual exclusion: never allow rebuilding concurrently with launch/install/uninstall/another rebuild,
         // and never flash a false-positive green checkmark while already busy.
-        guard activityState.isIdle else { return }
+        guard !isBusy else { return }
         guard enableIO else {
-            flashConfirmation(.rebuildCopy)
+            flashConfirmation(mode == .clean ? .cleanBuildCopy : .rebuildCopy)
             return
         }
         guard let source = selectedApp else { return }
@@ -454,54 +564,232 @@ public final class AntigravityViewModel {
 
         freshnessCheckTask?.cancel()
         confirmationTask?.cancel()
-        beginBuildOperation(l10n: activeL10n)
+        let opID = beginBuildOperation(mode: mode, l10n: activeL10n)
 
         guard let payloads = RuntimePayloads.locateDefault() else {
-            let message = RuntimeBuilderError.missingPayloads.localizedDescription
-            logApp(.error, category: .runtime, "Cannot rebuild isolated runtime copy: missing runtime payloads")
-            failBuildOperation(at: activeBuildStageIndex, message: message)
+            let message = activeL10n.localizedMaintenanceError(RuntimeBuilderError.missingPayloads)
+            logApp(.error, category: .runtime, "Cannot rebuild isolated runtime copy (mode=\(mode.rawValue)): missing runtime payloads")
+            failBuildOperation(at: activeBuildStageIndex, message: message, canEscalateToForceUninstall: false)
             activityState = .idle(feedback: .failed(message))
             return
         }
 
         syncBuildMachineWithDisk()
-        _ = buildMachine.transition(event: .forceRebuild)
-        activityState = .rebuilding(stage: .stagingCopy)
-        logApp(.info, category: .runtime, "Rebuilding isolated runtime copy from \(source.path)")
+        let firstStage: RuntimeBuildStage = (mode == .clean) ? .purgingExisting : .stagingCopy
+        _ = buildMachine.transition(event: mode == .clean ? .cleanRebuild : .forceRebuild)
+        activityState = .rebuilding(mode: mode, stage: firstStage)
+        logApp(.info, category: .runtime, "Rebuilding isolated runtime copy (mode=\(mode.rawValue)) from \(source.path)")
 
         let builder = RuntimeBuilder(paths: paths)
         let sourceURL = source.url
+        let protectedSources = discoveredApps.map(\.path)
+        let controller = processController
+        let telemetryWasPaused = (mode == .clean) ? injectionMonitor.suspendTelemetryForPurge() : false
 
         Task { [weak self] in
             guard let self else { return }
+            defer {
+                if mode == .clean {
+                    self.injectionMonitor.resumeTelemetryAfterPurge(wasPaused: telemetryWasPaused)
+                }
+            }
             do {
                 _ = try await builder.buildIsolatedCopyAsync(
                     sourceAppURL: sourceURL,
                     payloads: payloads,
-                    targetAppName: "Antigravity.app"
+                    targetAppName: "Antigravity.app",
+                    mode: mode,
+                    protectedSourcePaths: protectedSources,
+                    processController: controller
                 ) { [weak self] stage in
                     Task { @MainActor [weak self] in
-                        self?.handleRebuildStageProgress(stage, updateActivityState: true)
+                        self?.handleRebuildStageProgress(stage, operationID: opID, updateActivityState: true)
                     }
                 }
                 self.completeBuildMachineSuccess()
                 self.runtimeCopyStatus = .ready
                 self.finishBuildOperationSuccess()
-                self.logApp(.info, category: .runtime, "Isolated runtime copy rebuild completed successfully")
+                self.logApp(.info, category: .runtime, "Isolated runtime copy build completed (mode=\(mode.rawValue))")
                 self.activityState = .idle(feedback: nil)
-                self.flashConfirmation(.rebuildCopy)
+                self.flashConfirmation(mode == .clean ? .cleanBuildCopy : .rebuildCopy)
+                self.scheduleRuntimeFreshnessCheck()
             } catch {
-                Self.logger.error("Isolated runtime copy rebuild failed: \(error.localizedDescription, privacy: .public)")
-                self.logApp(.error, category: .runtime, "Isolated runtime copy rebuild failed: \(error.localizedDescription)")
+                Self.logger.error("Isolated runtime copy build failed (mode=\(mode.rawValue)): \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .runtime, "Isolated runtime copy build failed (mode=\(mode.rawValue)): \(error.localizedDescription)")
                 _ = self.buildMachine.transition(event: .stageFailed)
-                self.failBuildOperation(at: self.activeBuildStageIndex, message: error.localizedDescription)
-                self.activityState = .idle(feedback: .failed(error.localizedDescription))
+                let failedIndex = self.resolveBuildFailureIndex(for: error)
+                let localizedMsg = activeL10n.localizedMaintenanceError(error)
+                let canEscalate = (mode == .clean) && Self.isForceUninstallRecoverable(error)
+                self.failBuildOperation(
+                    at: failedIndex,
+                    message: localizedMsg,
+                    canEscalateToForceUninstall: canEscalate
+                )
+                self.activityState = .idle(feedback: .failed(localizedMsg))
+                // Do not falsely mark buildMachine as hotReady if clean purge failed; let freshness diagnosis inspect disk honestly.
+                if mode == .standard {
+                    self.syncBuildMachineWithDisk()
+                }
+                self.scheduleRuntimeFreshnessCheck()
+            }
+        }
+    }
+
+    // MARK: - Uninstall & Force Uninstall Flow
+
+    public func requestUninstall(mode: RuntimeUninstallMode) {
+        guard !isBusy else { return }
+        let effects = uninstallMachine.transition(event: .requestUninstall(mode: mode))
+        guard effects.contains(.scanInventory(mode: mode)) else { return }
+
+        inventoryScanTask?.cancel()
+        uninstallSelection = (mode == .force) ? .forceAll : .standardDefault
+        uninstallInventory = nil
+
+        if !enableIO {
+            let emptyInventory = RuntimeMaintenanceInventory(
+                runtimeAppItem: RuntimeArtifactItem(kind: .runtimeBundle, path: runtimeCopyPath, exists: runtimeCopyExists, sizeBytes: 0),
+                stagingItems: [],
+                stateFileItems: [],
+                runningProcesses: [],
+                manifest: nil
+            )
+            uninstallInventory = emptyInventory
+            _ = uninstallMachine.transition(
+                event: .inventoryReady(
+                    hasRunningProcesses: false,
+                    hasRemovableArtifacts: emptyInventory.hasAnyRemovableArtifacts
+                )
+            )
+            return
+        }
+
+        let service = RuntimeMaintenanceService(paths: paths, processController: processController)
+        let protectedSources = discoveredApps.map(\.path)
+        inventoryScanTask = Task { [weak self] in
+            let inventory = await service.scanInventory(
+                appName: "Antigravity.app",
+                protectedSourcePaths: protectedSources
+            )
+            guard !Task.isCancelled, let self else { return }
+            guard self.activityState.isIdle, self.uninstallMachine.isScanning else { return }
+            self.uninstallInventory = inventory
+            if mode == .standard && !inventory.runtimeGroupExists && inventory.runningProcesses.isEmpty && inventory.stateGroupExists {
+                self.uninstallSelection = RuntimeUninstallSelection(
+                    removeRuntimeBundleAndStaging: false,
+                    removeRuntimeStateFiles: true
+                )
+            }
+            _ = self.uninstallMachine.transition(
+                event: .inventoryReady(
+                    hasRunningProcesses: !inventory.runningProcesses.isEmpty,
+                    hasRemovableArtifacts: inventory.hasAnyRemovableArtifacts
+                )
+            )
+        }
+    }
+
+    public func escalateToForceUninstallConfirmation() {
+        uninstallSelection = .forceAll
+        _ = uninstallMachine.transition(event: .escalateToForceConfirmation)
+    }
+
+    public func cancelUninstallFlow() {
+        inventoryScanTask?.cancel()
+        inventoryScanTask = nil
+        _ = uninstallMachine.transition(event: .cancel)
+        if !uninstallMachine.isExecuting {
+            uninstallInventory = nil
+        }
+    }
+
+    public func confirmUninstall(l10n: L10n? = nil) {
+        guard activityState.isIdle else { return }
+        guard case .awaitingConfirmation(let mode, _, _) = uninstallMachine.state else { return }
+        let effectiveSelection: RuntimeUninstallSelection = (mode == .force) ? .forceAll : uninstallSelection
+        if mode == .standard && effectiveSelection.isEmpty {
+            return
+        }
+
+        let activeL10n = resolveL10n(l10n)
+        freshnessCheckTask?.cancel()
+        confirmationTask?.cancel()
+
+        _ = uninstallMachine.transition(event: .confirm)
+
+        guard enableIO else {
+            while case .executing = uninstallMachine.state {
+                _ = uninstallMachine.transition(event: .stageSucceeded)
+            }
+            if effectiveSelection.removeRuntimeBundleAndStaging || mode == .force {
+                _ = buildMachine.transition(event: .invalidate)
+                runtimeCopyStatus = .notBuilt
+                runtimeFreshnessDiagnosis = RuntimeFreshnessDiagnosis(reason: .notBuilt)
+            }
+            return
+        }
+
+        let opID = beginUninstallOperation(mode: mode, selection: effectiveSelection, l10n: activeL10n)
+        activityState = .uninstalling(mode: mode, stage: .terminatingProcesses)
+        logApp(.info, category: .runtime, "Starting isolated runtime uninstall (mode=\(mode.rawValue), bundle=\(effectiveSelection.removeRuntimeBundleAndStaging), state=\(effectiveSelection.removeRuntimeStateFiles))")
+
+        let willPurgeTelemetry = effectiveSelection.removeRuntimeStateFiles || mode == .force
+        let telemetryWasPaused = willPurgeTelemetry ? injectionMonitor.suspendTelemetryForPurge() : false
+
+        let service = RuntimeMaintenanceService(paths: paths, processController: processController)
+        let protectedSources = discoveredApps.map(\.path)
+
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if willPurgeTelemetry {
+                    self.injectionMonitor.resumeTelemetryAfterPurge(wasPaused: telemetryWasPaused)
+                }
+            }
+            do {
+                let report = try await service.executeUninstall(
+                    appName: "Antigravity.app",
+                    mode: mode,
+                    selection: effectiveSelection,
+                    protectedSourcePaths: protectedSources
+                ) { [weak self] stage in
+                    Task { @MainActor [weak self] in
+                        self?.handleUninstallStageProgress(stage, operationID: opID)
+                    }
+                }
+                while case .executing = self.uninstallMachine.state {
+                    _ = self.uninstallMachine.transition(event: .stageSucceeded)
+                }
+                if effectiveSelection.removeRuntimeBundleAndStaging || mode == .force {
+                    _ = self.buildMachine.transition(event: .invalidate)
+                    self.runtimeCopyStatus = .notBuilt
+                    self.runtimeFreshnessDiagnosis = RuntimeFreshnessDiagnosis(reason: .notBuilt)
+                }
+                self.finishUninstallOperationSuccess(report: report, selection: effectiveSelection, l10n: activeL10n)
+                self.activityState = .idle(feedback: nil)
+                self.syncBuildMachineWithDisk()
+                self.scheduleRuntimeFreshnessCheck()
+            } catch {
+                Self.logger.error("Isolated runtime uninstall failed (mode=\(mode.rawValue)): \(error.localizedDescription, privacy: .public)")
+                self.logApp(.error, category: .runtime, "Isolated runtime uninstall failed (mode=\(mode.rawValue)): \(error.localizedDescription)")
+                _ = self.uninstallMachine.transition(event: .stageFailed)
+                let localizedMsg = activeL10n.localizedMaintenanceError(error)
+                let canEscalate = (mode == .standard) && Self.isForceUninstallRecoverable(error)
+                let failedIndex = self.resolveUninstallFailureIndex(for: error)
+                self.failUninstallOperation(
+                    at: failedIndex,
+                    message: localizedMsg,
+                    canEscalateToForceUninstall: canEscalate
+                )
+                self.activityState = .idle(feedback: .failed(localizedMsg))
+                self.syncBuildMachineWithDisk()
+                self.scheduleRuntimeFreshnessCheck()
             }
         }
     }
 
     public func launchAntigravity(l10n: L10n? = nil) {
-        guard activityState.isIdle else { return }
+        guard !isBusy else { return }
         guard enableIO else { return }
         guard selectedApp != nil else { return }
 
@@ -511,7 +799,7 @@ public final class AntigravityViewModel {
     }
 
     public func launchAntigravityAsync(l10n: L10n? = nil) async {
-        guard activityState.isIdle else { return }
+        guard !isBusy else { return }
         guard enableIO else { return }
         guard let source = selectedApp else { return }
 
@@ -526,7 +814,7 @@ public final class AntigravityViewModel {
 
         logApp(.info, category: .antigravity, "Launch requested (mode=\(cfg.engineMode.rawValue), gate=\(cfg.preLaunchGateEnabled), blockUDP=\(cfg.blockUDP), proxy=\(cfg.normalizedHost):\(cfg.effectiveSocksPort))")
 
-        beginLaunchOperation(l10n: activeL10n)
+        let launchOpID = beginLaunchOperation(l10n: activeL10n)
         var gate = LaunchGateMachine(maxAttempts: 3)
         if cfg.preLaunchGateEnabled {
             _ = gate.transition(event: .startGate(requireInternetProbe: false))
@@ -659,11 +947,16 @@ public final class AntigravityViewModel {
                         _ = try await builder.buildIsolatedCopyAsync(
                             sourceAppURL: sourceURL,
                             payloads: payloads,
-                            targetAppName: "Antigravity.app"
+                            targetAppName: "Antigravity.app",
+                            protectedSourcePaths: discoveredApps.map(\.path),
+                            processController: processController
                         ) { [weak self] stage in
                             Task { @MainActor [weak self] in
                                 guard let self else { return }
-                                self.handleRebuildStageProgress(stage, updateActivityState: false)
+                                guard self.activeOperationID == launchOpID,
+                                      self.activeOperation?.isFinished == false
+                                else { return }
+                                self.handleRebuildStageProgress(stage, operationID: launchOpID, updateActivityState: false)
                                 self.updateOperationStep(
                                     index: 2,
                                     status: .running,
@@ -698,6 +991,9 @@ public final class AntigravityViewModel {
             currentStepIndex = 3
             let spawnStart = ContinuousClock.now
             updateOperationStep(index: 3, status: .running, detail: "\(cfg.normalizedHost):\(cfg.effectiveSocksPort)")
+
+            // Flush any queued async proxy.env persistence before writing the authoritative launch env
+            await proxyHub.flushPersistence()
 
             let strategy: any ProxyEngineStrategy = (cfg.engineMode == .isolatedCopy)
                 ? IsolatedCopyEngine()
@@ -996,13 +1292,14 @@ public final class AntigravityViewModel {
         let runtimeURL = paths.runtimeAppURL(appName: "Antigravity.app")
         guard FileManager.default.fileExists(atPath: runtimeURL.path) else {
             runtimeCopyStatus = .notBuilt
+            runtimeFreshnessDiagnosis = RuntimeFreshnessDiagnosis(reason: .notBuilt)
             return
         }
         guard let sourceURL = selectedApp?.url else { return }
 
         let builder = RuntimeBuilder(paths: paths)
         freshnessCheckTask = Task { [weak self] in
-            let upToDate = await builder.isRuntimeUpToDate(
+            let diagnosis = await builder.diagnoseRuntimeFreshness(
                 sourceAppURL: sourceURL,
                 runtimeAppURL: runtimeURL
             )
@@ -1010,33 +1307,45 @@ public final class AntigravityViewModel {
             guard self.activityState.isIdle else { return }
             guard FileManager.default.fileExists(atPath: runtimeURL.path) else {
                 self.runtimeCopyStatus = .notBuilt
+                self.runtimeFreshnessDiagnosis = RuntimeFreshnessDiagnosis(reason: .notBuilt)
                 return
             }
-            self.runtimeCopyStatus = upToDate ? .ready : .needsUpdate
+            self.runtimeFreshnessDiagnosis = diagnosis
+            self.runtimeCopyStatus = diagnosis.isUpToDate ? .ready : .needsUpdate
         }
     }
 
-    private func beginBuildOperation(l10n: L10n) {
+    @discardableResult
+    private func beginBuildOperation(mode: RuntimeBuildMode, l10n: L10n) -> UInt64 {
         prepareOperationAutoDismissForNewRun()
+        activeOperationID &+= 1
         let now = ContinuousClock.now
         operationStartInstant = now
         stepStartInstant = now
         activeBuildStageIndex = 0
+        let stages = RuntimeBuildStage.stages(for: mode)
+        activeBuildStages = stages
 
-        let steps = RuntimeBuildStage.allCases.enumerated().map { index, stage in
+        let steps = stages.enumerated().map { index, stage in
             OperationStepItem(
                 id: "build-\(stage.rawValue)",
                 title: l10n.buildStageTitle(stage),
                 status: index == 0 ? .running : .pending
             )
         }
-        activeOperation = AntigravityOperationRun(kind: .buildCopy, steps: steps)
+        let kind: OperationKind = (mode == .clean) ? .cleanBuildCopy : .buildCopy
+        activeOperation = AntigravityOperationRun(kind: kind, steps: steps)
+        return activeOperationID
     }
 
     private func advanceBuildOperation(to stage: RuntimeBuildStage) {
-        guard let current = activeOperation, current.kind == .buildCopy, !current.isFinished else { return }
-        let targetIndex = stage.rawValue
-        guard targetIndex >= 0 && targetIndex < current.steps.count else { return }
+        guard let current = activeOperation,
+              (current.kind == .buildCopy || current.kind == .cleanBuildCopy),
+              !current.isFinished
+        else { return }
+        guard let targetIndex = activeBuildStages.firstIndex(of: stage),
+              targetIndex >= 0 && targetIndex < current.steps.count
+        else { return }
 
         let now = ContinuousClock.now
         let elapsedMs = stepStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
@@ -1072,7 +1381,9 @@ public final class AntigravityViewModel {
     }
 
     private func finishBuildOperationSuccess() {
-        guard let current = activeOperation, current.kind == .buildCopy else { return }
+        guard let current = activeOperation,
+              (current.kind == .buildCopy || current.kind == .cleanBuildCopy)
+        else { return }
         let now = ContinuousClock.now
         let lastStepMs = stepStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
         let totalMs = operationStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
@@ -1091,7 +1402,7 @@ public final class AntigravityViewModel {
             }
         }
         activeOperation = AntigravityOperationRun(
-            kind: .buildCopy,
+            kind: current.kind,
             steps: steps,
             isFinished: true,
             succeeded: true,
@@ -1101,8 +1412,14 @@ public final class AntigravityViewModel {
         scheduleOperationAutoDismiss(after: .milliseconds(3200))
     }
 
-    private func failBuildOperation(at index: Int, message: String) {
-        guard let current = activeOperation, current.kind == .buildCopy else { return }
+    private func failBuildOperation(
+        at index: Int,
+        message: String,
+        canEscalateToForceUninstall: Bool = false
+    ) {
+        guard let current = activeOperation,
+              (current.kind == .buildCopy || current.kind == .cleanBuildCopy)
+        else { return }
         let now = ContinuousClock.now
         let stepMs = stepStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
         let totalMs = operationStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
@@ -1118,18 +1435,206 @@ public final class AntigravityViewModel {
             )
         }
         activeOperation = AntigravityOperationRun(
-            kind: .buildCopy,
+            kind: current.kind,
             steps: steps,
             isFinished: true,
             succeeded: false,
             totalDurationMs: totalMs,
-            failureSummary: message
+            failureSummary: message,
+            canEscalateToForceUninstall: canEscalateToForceUninstall
         )
         cancelOperationAutoDismiss()
     }
 
-    private func beginLaunchOperation(l10n: L10n) {
+    @discardableResult
+    private func beginUninstallOperation(
+        mode: RuntimeUninstallMode,
+        selection: RuntimeUninstallSelection,
+        l10n: L10n
+    ) -> UInt64 {
         prepareOperationAutoDismissForNewRun()
+        activeOperationID &+= 1
+        let now = ContinuousClock.now
+        operationStartInstant = now
+        stepStartInstant = now
+        activeUninstallStageIndex = 0
+        let isForce = (mode == .force)
+
+        let steps = RuntimeUninstallStage.allCases.enumerated().map { index, stage in
+            let willSkip: Bool = switch stage {
+            case .terminatingProcesses, .removingRuntimeBundle:
+                !isForce && !selection.removeRuntimeBundleAndStaging
+            case .removingRuntimeState:
+                !isForce && !selection.removeRuntimeStateFiles
+            case .verifyingClean:
+                false
+            }
+            return OperationStepItem(
+                id: "uninstall-\(stage.rawValue)",
+                title: l10n.uninstallStageTitle(stage, force: isForce),
+                status: index == 0 ? (willSkip ? .skipped : .running) : .pending,
+                detail: willSkip ? l10n.stepDetailSkipped : nil
+            )
+        }
+        let kind: OperationKind = isForce ? .forceUninstall : .uninstall
+        activeOperation = AntigravityOperationRun(kind: kind, steps: steps)
+        return activeOperationID
+    }
+
+    private func handleUninstallStageProgress(_ reportedStage: RuntimeUninstallStage, operationID: UInt64) {
+        guard operationID == activeOperationID, activeOperation?.isFinished == false else { return }
+        logApp(.debug, category: .runtime, "Runtime uninstall stage: \(reportedStage)")
+        while case .executing(_, let currentStage) = uninstallMachine.state, currentStage < reportedStage {
+            _ = uninstallMachine.transition(event: .stageSucceeded)
+        }
+        if case .uninstalling(let mode, _) = activityState {
+            activityState = .uninstalling(mode: mode, stage: reportedStage)
+        }
+        advanceUninstallOperation(to: reportedStage)
+    }
+
+    private func advanceUninstallOperation(to stage: RuntimeUninstallStage) {
+        guard let current = activeOperation,
+              (current.kind == .uninstall || current.kind == .forceUninstall),
+              !current.isFinished
+        else { return }
+        let targetIndex = stage.rawValue
+        guard targetIndex >= 0 && targetIndex < current.steps.count else { return }
+
+        let now = ContinuousClock.now
+        let elapsedMs = stepStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
+        var steps = current.steps
+
+        if targetIndex > activeUninstallStageIndex {
+            for idx in activeUninstallStageIndex..<targetIndex where idx < steps.count {
+                if steps[idx].status == .skipped { continue }
+                let duration = (idx == activeUninstallStageIndex) ? elapsedMs : steps[idx].durationMs
+                steps[idx] = OperationStepItem(
+                    id: steps[idx].id,
+                    title: steps[idx].title,
+                    status: .succeeded,
+                    detail: steps[idx].detail,
+                    durationMs: duration
+                )
+            }
+            if steps[targetIndex].status != .skipped {
+                steps[targetIndex] = OperationStepItem(
+                    id: steps[targetIndex].id,
+                    title: steps[targetIndex].title,
+                    status: .running,
+                    detail: steps[targetIndex].detail,
+                    durationMs: nil
+                )
+            }
+            activeUninstallStageIndex = targetIndex
+            stepStartInstant = now
+            activeOperation = AntigravityOperationRun(
+                kind: current.kind,
+                steps: steps,
+                isFinished: false,
+                succeeded: false
+            )
+        }
+    }
+
+    private func finishUninstallOperationSuccess(
+        report: RuntimeUninstallReport,
+        selection: RuntimeUninstallSelection,
+        l10n: L10n
+    ) {
+        guard let current = activeOperation,
+              (current.kind == .uninstall || current.kind == .forceUninstall)
+        else { return }
+        let now = ContinuousClock.now
+        let lastStepMs = stepStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
+        let totalMs = operationStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
+        let isForce = (report.mode == .force)
+
+        var steps = current.steps
+        for idx in steps.indices {
+            guard let stage = RuntimeUninstallStage(rawValue: idx) else { continue }
+            let wasSkipped: Bool = switch stage {
+            case .terminatingProcesses, .removingRuntimeBundle:
+                !isForce && !selection.removeRuntimeBundleAndStaging
+            case .removingRuntimeState:
+                !isForce && !selection.removeRuntimeStateFiles
+            case .verifyingClean:
+                false
+            }
+            let detail: String? = switch stage {
+            case .terminatingProcesses:
+                wasSkipped ? l10n.stepDetailSkipped : {
+                    let count = report.terminatedPIDs.count + report.forceKilledPIDs.count
+                    return count > 0 ? "\(count) PID" : nil
+                }()
+            case .removingRuntimeBundle:
+                wasSkipped ? l10n.stepDetailSkipped : (report.freedBytes > 0
+                    ? ByteCountFormatter.string(fromByteCount: Int64(min(report.freedBytes, UInt64(Int64.max))), countStyle: .file)
+                    : nil)
+            case .removingRuntimeState:
+                wasSkipped ? l10n.stepDetailSkipped : nil
+            case .verifyingClean:
+                l10n.stepDetailClean
+            }
+            let duration = (idx == activeUninstallStageIndex) ? lastStepMs : steps[idx].durationMs
+            steps[idx] = OperationStepItem(
+                id: steps[idx].id,
+                title: steps[idx].title,
+                status: wasSkipped ? .skipped : .succeeded,
+                detail: detail ?? steps[idx].detail,
+                durationMs: duration
+            )
+        }
+
+        activeOperation = AntigravityOperationRun(
+            kind: current.kind,
+            steps: steps,
+            isFinished: true,
+            succeeded: true,
+            totalDurationMs: totalMs,
+            failureSummary: nil
+        )
+        scheduleOperationAutoDismiss(after: .milliseconds(3200))
+    }
+
+    private func failUninstallOperation(
+        at index: Int,
+        message: String,
+        canEscalateToForceUninstall: Bool = false
+    ) {
+        guard let current = activeOperation,
+              (current.kind == .uninstall || current.kind == .forceUninstall)
+        else { return }
+        let now = ContinuousClock.now
+        let stepMs = stepStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
+        let totalMs = operationStartInstant.map { Self.elapsedMilliseconds(since: $0, to: now) }
+
+        var steps = current.steps
+        if index >= 0 && index < steps.count {
+            steps[index] = OperationStepItem(
+                id: steps[index].id,
+                title: steps[index].title,
+                status: .failed,
+                detail: message,
+                durationMs: stepMs
+            )
+        }
+        activeOperation = AntigravityOperationRun(
+            kind: current.kind,
+            steps: steps,
+            isFinished: true,
+            succeeded: false,
+            totalDurationMs: totalMs,
+            failureSummary: message,
+            canEscalateToForceUninstall: canEscalateToForceUninstall
+        )
+        cancelOperationAutoDismiss()
+    }
+
+    @discardableResult
+    private func beginLaunchOperation(l10n: L10n) -> UInt64 {
+        prepareOperationAutoDismissForNewRun()
+        activeOperationID &+= 1
         let now = ContinuousClock.now
         operationStartInstant = now
         stepStartInstant = now
@@ -1142,6 +1647,7 @@ public final class AntigravityViewModel {
             OperationStepItem(id: "launch-liveness", title: l10n.stepLaunchLiveness, status: .pending)
         ]
         activeOperation = AntigravityOperationRun(kind: .launch, steps: steps)
+        return activeOperationID
     }
 
     private func updateOperationStep(
@@ -1150,7 +1656,10 @@ public final class AntigravityViewModel {
         detail: String? = nil,
         durationMs: Int? = nil
     ) {
-        guard let current = activeOperation, index >= 0 && index < current.steps.count else { return }
+        guard let current = activeOperation,
+              !current.isFinished,
+              index >= 0 && index < current.steps.count
+        else { return }
         if status == .running && current.steps[index].status != .running {
             stepStartInstant = ContinuousClock.now
         }
@@ -1262,17 +1771,59 @@ public final class AntigravityViewModel {
         return max(0, Int(ms))
     }
 
-    private func handleRebuildStageProgress(_ reportedStage: RuntimeBuildStage, updateActivityState: Bool) {
+    private func handleRebuildStageProgress(
+        _ reportedStage: RuntimeBuildStage,
+        operationID: UInt64,
+        updateActivityState: Bool
+    ) {
+        guard operationID == activeOperationID, activeOperation?.isFinished == false else { return }
         logApp(.debug, category: .runtime, "Runtime copy rebuild stage: \(reportedStage)")
-        while case .rebuilding(let currentStage, _) = buildMachine.state, currentStage < reportedStage {
+        while case .rebuilding(_, let currentStage, _) = buildMachine.state, currentStage < reportedStage {
             _ = buildMachine.transition(event: .stageSucceeded)
         }
         if updateActivityState {
             advanceBuildOperation(to: reportedStage)
-            if case .rebuilding = activityState {
-                activityState = .rebuilding(stage: reportedStage)
+            if case .rebuilding(let mode, _) = activityState {
+                activityState = .rebuilding(mode: mode, stage: reportedStage)
             }
         }
+    }
+
+    private func resolveBuildFailureIndex(for error: any Error) -> Int {
+        if case RuntimeBuilderError.stageFailed(let stage, _) = error,
+           let idx = activeBuildStages.firstIndex(of: stage) {
+            return idx
+        }
+        return activeBuildStageIndex
+    }
+
+    private func resolveUninstallFailureIndex(for error: any Error) -> Int {
+        if let maintenanceError = error as? RuntimeMaintenanceError {
+            switch maintenanceError {
+            case .processesStillRunning:
+                return RuntimeUninstallStage.terminatingProcesses.rawValue
+            case .verificationFailed:
+                return RuntimeUninstallStage.verifyingClean.rawValue
+            case .pathGuardRejected, .symlinkEscapeDetected, .removalFailed:
+                return max(activeUninstallStageIndex, RuntimeUninstallStage.removingRuntimeBundle.rawValue)
+            }
+        }
+        return activeUninstallStageIndex
+    }
+
+    private static func isForceUninstallRecoverable(_ error: any Error) -> Bool {
+        if let maintenanceError = error as? RuntimeMaintenanceError {
+            switch maintenanceError {
+            case .processesStillRunning, .symlinkEscapeDetected, .removalFailed, .verificationFailed:
+                return true
+            case .pathGuardRejected:
+                return false
+            }
+        }
+        if case RuntimeBuilderError.stageFailed(.purgingExisting, _) = error {
+            return true
+        }
+        return false
     }
 
     private func completeBuildMachineSuccess() {
