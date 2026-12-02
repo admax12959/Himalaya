@@ -757,7 +757,7 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored == 810)
     }
 
-    @Test("AppUpdateMachine exhaustive BFS invariants (staged non-degradation, silence & zero double-swap)")
+    @Test("AppUpdateMachine exhaustive BFS invariants (staged non-degradation, silence, two-phase relaunch & zero double-swap)")
     func verifyAppUpdateMachine() {
         var events: [AppUpdateMachine.Event] = [
             .hydrateStagedReady,
@@ -765,15 +765,22 @@ struct ExhaustiveBFSModelCheckerTests {
             .autoCheckRequested,
             .manualCheckRequested,
             .checkUpToDate,
-            .checkFoundUpdate(autoDownloadEnabled: false),
-            .checkFoundUpdate(autoDownloadEnabled: true),
+            .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: false),
+            .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: false),
+            .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: true),
+            .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: true),
             .manualInstallRequested,
             .downloadStagedReady(relaunchImmediately: false),
             .downloadStagedReady(relaunchImmediately: true),
             .downloadOpenedInstaller,
+            .downloadSkippedNonWritableTarget,
+            .cancelRequested(automaticOnly: true),
+            .cancelRequested(automaticOnly: false),
             .relaunchStagedRequested,
+            .relaunchSwapScriptLaunched,
             .appWillTerminate(isPoweringOff: false),
             .appWillTerminate(isPoweringOff: true),
+            .proxyRouteRecovered,
             .backoffElapsed,
             .reset
         ]
@@ -783,6 +790,7 @@ struct ExhaustiveBFSModelCheckerTests {
         for kind in AppUpdateFailureKind.allCases {
             events.append(.checkFailed(reason: kind))
             events.append(.downloadFailed(reason: kind))
+            events.append(.relaunchSwapFailed(reason: kind))
         }
 
         let result = runBFS(
@@ -792,8 +800,11 @@ struct ExhaustiveBFSModelCheckerTests {
             var m = AppUpdateMachine(initialState: state)
             let effect = m.transition(event: event)
 
-            // Invariant 1: Single-flight exclusion while checking/downloading
+            // Invariant 1: Single-flight exclusion & unreachable manual+pendingManualCheck
             let inv1: Bool = {
+                if case .checking(.manual, _, true) = m.state {
+                    return false
+                }
                 if case .checking(let origin, let base, _) = state {
                     switch event {
                     case .autoCheckRequested:
@@ -811,49 +822,98 @@ struct ExhaustiveBFSModelCheckerTests {
                 if case .downloading = state, (event == .autoCheckRequested || event == .manualCheckRequested) {
                     return effect == .none && m.state == state
                 }
+                if case .launchingRelaunchSwap = state, (event == .autoCheckRequested || event == .manualCheckRequested) {
+                    return effect == .none && m.state == state
+                }
                 return true
             }()
 
-            // Invariant 2: Staged non-degradation — once `baseline == .stagedReady`, non-destructive
-            // events NEVER lose `.stagedReady`
+            // Invariant 2: Staged non-degradation — once `baseline.isStagedReady`, non-destructive
+            // events NEVER lose staged readiness (both `.stagedReady` and `.stagedReadyWithNewerAvailable`)
             let inv2: Bool = {
-                if state.baseline == .stagedReady {
+                if state.baseline.isStagedReady {
                     switch event {
-                    case .reset, .invalidateStaged, .relaunchStagedRequested, .manualInstallRequested, .appWillTerminate(isPoweringOff: false):
+                    case .reset, .invalidateStaged, .relaunchSwapScriptLaunched, .appWillTerminate(isPoweringOff: false):
                         return true
                     default:
-                        return m.baseline == .stagedReady || m.state.isTerminalSwapLocked
+                        return m.baseline.isStagedReady || m.state.isTerminalSwapLocked
                     }
                 }
                 return true
             }()
 
-            // Invariant 3: Automatic silence & backoff compliance
+            // Invariant 3: Coalesced `pendingManualCheck` MUST promote to manual check across
+            // `.checkUpToDate`, `.checkFoundUpdate`, `.checkFailed`, and `.cancelRequested(automaticOnly: true)`
             let inv3: Bool = {
+                if case .checking(.automatic, let base, true) = state {
+                    switch event {
+                    case .checkUpToDate, .checkFailed, .cancelRequested(automaticOnly: true):
+                        return m.state == .checking(origin: .manual, baseline: base, pendingManualCheck: false)
+                            && effect == .performCheck(origin: .manual)
+                    case .checkFoundUpdate(_, let supersedesStaged):
+                        let expectedBaseline: AppUpdatePreparedBaseline =
+                            base.isStagedReady
+                                ? (supersedesStaged ? .stagedReadyWithNewerAvailable : base)
+                                : .available
+                        return m.state == .checking(origin: .manual, baseline: expectedBaseline, pendingManualCheck: false)
+                            && effect == .performCheck(origin: .manual)
+                    case .cancelRequested(automaticOnly: false):
+                        return m.state == .idle(baseline: base) && effect == .none
+                    default:
+                        return true
+                    }
+                }
+                return true
+            }()
+
+            // Invariant 4: Automatic silence & backoff compliance + manual failures NEVER enter `.backoff`
+            let inv4: Bool = {
                 if case .backoff = state, event == .autoCheckRequested {
                     return m.state == state && effect == .none
                 }
-                if case .checking(.automatic, _, false) = state, case .checkFailed = event {
-                    if case .backoff = m.state { return true }
-                    return false
+                if case .checking(.automatic, let base, false) = state, case .checkFailed(let reason) = event {
+                    return m.state == .backoff(baseline: base, reason: reason) && effect == .none
                 }
-                if case .downloading(.automatic, _, _) = state, case .downloadFailed = event {
-                    if case .backoff = m.state { return true }
-                    return false
+                if case .downloading(.automatic, let base, _) = state, case .downloadFailed(let reason) = event {
+                    return m.state == .backoff(baseline: base, reason: reason) && effect == .none
+                }
+                if case .checking(.manual, let base, _) = state, case .checkFailed(let reason) = event {
+                    return m.state == .failed(baseline: base, reason: reason) && effect == .none
+                }
+                if case .downloading(.manual, let base, _) = state, case .downloadFailed(let reason) = event {
+                    return m.state == .failed(baseline: base, reason: reason) && effect == .none
+                }
+                if case .launchingRelaunchSwap(let base) = state, case .relaunchSwapFailed(let reason) = event {
+                    return m.state == .failed(baseline: base, reason: reason) && effect == .none
                 }
                 return true
             }()
 
-            // Invariant 4: Zero double-swap terminal lock
-            let inv4: Bool = {
+            // Invariant 5: Two-phase `launchingRelaunchSwap` safety & zero double-swap terminal lock
+            let inv5: Bool = {
                 if state.isTerminalSwapLocked && event != .reset {
                     return m.state == state && effect == .none
                 }
+                if case .launchingRelaunchSwap(let base) = m.state {
+                    guard base.isStagedReady, m.isBusy, !m.state.isTerminalSwapLocked else { return false }
+                }
+                if event == .relaunchSwapScriptLaunched {
+                    if case .launchingRelaunchSwap = state {
+                        return m.state == .relaunchScheduled && effect == .none
+                    } else if !state.isTerminalSwapLocked {
+                        return m.state == state && effect == .none
+                    }
+                }
+                if case .launchingRelaunchSwap(let base) = state, event == .appWillTerminate(isPoweringOff: false) {
+                    return base.isStagedReady
+                        && m.state == .installOnQuitCompleted
+                        && effect == .performSyncSwapOnQuit
+                }
                 return true
             }()
 
-            // Invariant 5: Power-off safety — system power-off NEVER triggers synchronous swap on quit
-            let inv5: Bool = {
+            // Invariant 6: Power-off safety — system power-off NEVER triggers synchronous swap on quit
+            let inv6: Bool = {
                 if event == .appWillTerminate(isPoweringOff: true) {
                     return effect != .performSyncSwapOnQuit
                         && (state == .installOnQuitCompleted || m.state != .installOnQuitCompleted)
@@ -861,8 +921,8 @@ struct ExhaustiveBFSModelCheckerTests {
                 return true
             }()
 
-            // Invariant 6: Effect soundness & monotonic stage progression
-            let inv6: Bool = {
+            // Invariant 7: Effect soundness & monotonic stage progression
+            let inv7: Bool = {
                 switch effect {
                 case .none:
                     break
@@ -873,7 +933,8 @@ struct ExhaustiveBFSModelCheckerTests {
                     guard case .downloading(let nextOrigin, _, .downloading) = m.state,
                           nextOrigin == origin else { return false }
                 case .launchRelaunchSwap:
-                    guard m.state == .relaunchScheduled else { return false }
+                    guard case .launchingRelaunchSwap(let base) = m.state,
+                          base.isStagedReady else { return false }
                 case .performSyncSwapOnQuit:
                     guard m.state == .installOnQuitCompleted else { return false }
                 }
@@ -888,15 +949,162 @@ struct ExhaustiveBFSModelCheckerTests {
                 return true
             }()
 
-            return (m.state, inv1 && inv2 && inv3 && inv4 && inv5 && inv6)
+            // Invariant 8: Hydration during `.checking`, skipped non-writable target, proxy recovery, and superseding install
+            let inv8: Bool = {
+                if case .checking(let origin, .none, let pending) = state, event == .hydrateStagedReady {
+                    return m.state == .checking(origin: origin, baseline: .stagedReady, pendingManualCheck: pending)
+                        && effect == .none
+                }
+                if case .downloading(_, let base, _) = state, event == .downloadSkippedNonWritableTarget {
+                    return m.state == .idle(baseline: base) && effect == .none
+                }
+                if event == .proxyRouteRecovered {
+                    switch state {
+                    case .backoff(let base, .proxyBlockedFailClosed),
+                         .failed(let base, .proxyBlockedFailClosed):
+                        return m.state == .idle(baseline: base) && effect == .none
+                    default:
+                        return m.state == state && effect == .none
+                    }
+                }
+                if event == .manualInstallRequested {
+                    switch state {
+                    case .idle(.stagedReadyWithNewerAvailable),
+                         .backoff(.stagedReadyWithNewerAvailable, _),
+                         .failed(.stagedReadyWithNewerAvailable, _):
+                        return m.state == .downloading(origin: .manual, baseline: .stagedReadyWithNewerAvailable, stage: .downloading)
+                            && effect == .performStageDownload(origin: .manual)
+                    default:
+                        return true
+                    }
+                }
+                return true
+            }()
+
+            return (m.state, inv1 && inv2 && inv3 && inv4 && inv5 && inv6 && inv7 && inv8)
         }
 
         #expect(result.violations == 0)
-        #expect(result.statesVisited >= 60)
-        #expect(result.edgesExplored >= 2000)
+        #expect(result.statesVisited >= 90)
+        #expect(result.edgesExplored >= 4000)
     }
 
-    @Test("Combined 9-machine state space meets formal coverage floor (192+ states / 3845+ edges)")
+    @Test("AppUpdateProgressSnapshot monotonicity and AppUpdateRouteResolver exhaustive policy matrix")
+    func verifyAppUpdatePureModels() {
+        // 1. Progress snapshot indeterminate & monotonic invariants
+        let indeterminate = AppUpdateProgressSnapshot(stage: .downloading, stageFraction: nil, receivedBytes: 524_288, expectedBytes: nil)
+        #expect(indeterminate.isIndeterminate)
+        #expect(indeterminate.overallFraction == 0.02)
+        #expect(indeterminate.displayPercent == 2)
+
+        let nanFraction = AppUpdateProgressSnapshot(stage: .downloading, stageFraction: .nan, receivedBytes: -10, expectedBytes: 0)
+        #expect(nanFraction.isIndeterminate)
+        #expect(nanFraction.receivedBytes == 0)
+        #expect(nanFraction.expectedBytes == nil)
+
+        let sequence: [AppUpdateProgressSnapshot] = [
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: nil),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 0.0),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 0.5),
+            AppUpdateProgressSnapshot(stage: .downloading, stageFraction: 1.0),
+            AppUpdateProgressSnapshot(stage: .verifyingChecksum),
+            AppUpdateProgressSnapshot(stage: .mountingDMG),
+            AppUpdateProgressSnapshot(stage: .verifyingSignature),
+            AppUpdateProgressSnapshot(stage: .stagingApp),
+            AppUpdateProgressSnapshot(stage: .schedulingSwap)
+        ]
+        for idx in 0..<sequence.count {
+            let snap = sequence[idx]
+            #expect(snap.displayPercent >= 0 && snap.displayPercent <= 99)
+            if idx > 0 {
+                #expect(snap.overallFraction >= sequence[idx - 1].overallFraction)
+                #expect(snap.displayPercent >= sequence[idx - 1].displayPercent)
+            }
+        }
+        #expect(AppUpdateProgressSnapshot(stage: .verifyingChecksum).displayPercent == 70)
+        #expect(AppUpdateProgressSnapshot(stage: .mountingDMG).displayPercent == 78)
+        #expect(AppUpdateProgressSnapshot(stage: .verifyingSignature).displayPercent == 85)
+        #expect(AppUpdateProgressSnapshot(stage: .stagingApp).displayPercent == 92)
+        #expect(AppUpdateProgressSnapshot(stage: .schedulingSwap).displayPercent == 97)
+
+        // 2. Route resolver exhaustive policy matrix
+        let managedConfig = ProxyConfig(sourceMode: .managedSingBox, host: "127.0.0.1", mixedPort: 2081)
+        let externalValid = ProxyConfig(sourceMode: .external, portMode: .split, host: "127.0.0.1", socksPort: 1080, httpPort: 8080, httpsPort: 8080)
+        let externalInvalid = ProxyConfig(sourceMode: .external, host: "", mixedPort: 0)
+
+        let socksOnlyReport = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: false)
+        let httpOnlyReport = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: true)
+        let httpOnlyDeadHttpsReport = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: false)
+        let unreachableReport = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: false, httpsReachable: false)
+
+        // `.systemDirect` always routes via system proxy regardless of sing-box or probe state
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .systemDirect, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .systemProxy)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .systemDirect, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .systemProxy)
+
+        // `.appProxyOnly`
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: nil, singBoxRunning: true, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil
+        ) == .blockedFailClosed)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .appProxy(managedConfig, transport: .httpConnect))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil
+        ) == .blockedFailClosed)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .blockedFailClosed)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .needsExternalProbe(externalValid))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: socksOnlyReport
+        ) == .appProxy(externalValid, transport: .socks5))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: httpOnlyReport
+        ) == .appProxy(externalValid, transport: .httpConnect))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: httpOnlyDeadHttpsReport
+        ) == .blockedFailClosed)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: unreachableReport
+        ) == .blockedFailClosed)
+
+        // `.automatic`
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .systemProxy)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .appProxy(managedConfig, transport: .httpConnect))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .blockedFailClosed)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil
+        ) == .systemProxy)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .systemProxy)
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
+        ) == .needsExternalProbe(externalValid))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: socksOnlyReport
+        ) == .appProxy(externalValid, transport: .socks5))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: httpOnlyReport
+        ) == .appProxy(externalValid, transport: .httpConnect))
+        #expect(AppUpdateRouteResolver.resolve(
+            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: unreachableReport
+        ) == .systemProxy)
+    }
+
+    @Test("Combined 9-machine state space meets formal coverage floor (220+ states / 6000+ edges)")
     func verifyCombinedStateSpaceFloor() {
         var totalStates = 0
         var totalEdges = 0
@@ -1076,15 +1284,22 @@ struct ExhaustiveBFSModelCheckerTests {
             .autoCheckRequested,
             .manualCheckRequested,
             .checkUpToDate,
-            .checkFoundUpdate(autoDownloadEnabled: false),
-            .checkFoundUpdate(autoDownloadEnabled: true),
+            .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: false),
+            .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: false),
+            .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: true),
+            .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: true),
             .manualInstallRequested,
             .downloadStagedReady(relaunchImmediately: false),
             .downloadStagedReady(relaunchImmediately: true),
             .downloadOpenedInstaller,
+            .downloadSkippedNonWritableTarget,
+            .cancelRequested(automaticOnly: true),
+            .cancelRequested(automaticOnly: false),
             .relaunchStagedRequested,
+            .relaunchSwapScriptLaunched,
             .appWillTerminate(isPoweringOff: false),
             .appWillTerminate(isPoweringOff: true),
+            .proxyRouteRecovered,
             .backoffElapsed,
             .reset
         ]
@@ -1094,6 +1309,7 @@ struct ExhaustiveBFSModelCheckerTests {
         for kind in AppUpdateFailureKind.allCases {
             updateEvents.append(.checkFailed(reason: kind))
             updateEvents.append(.downloadFailed(reason: kind))
+            updateEvents.append(.relaunchSwapFailed(reason: kind))
         }
         let upd = runBFS(initialStates: [AppUpdateMachine.State.idle(baseline: .none)], events: updateEvents) { s, e in
             var m = AppUpdateMachine(initialState: s)
@@ -1103,7 +1319,7 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += upd.statesVisited
         totalEdges += upd.edgesExplored
 
-        #expect(totalStates >= 192, "Expected >= 192 states, got \(totalStates)")
-        #expect(totalEdges >= 3845, "Expected >= 3845 edges, got \(totalEdges)")
+        #expect(totalStates >= 220, "Expected >= 220 states, got \(totalStates)")
+        #expect(totalEdges >= 6000, "Expected >= 6000 edges, got \(totalEdges)")
     }
 }

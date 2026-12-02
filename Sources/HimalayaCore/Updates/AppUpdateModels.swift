@@ -264,10 +264,15 @@ public enum AppUpdatePreparedBaseline: String, Codable, Sendable, Equatable, Has
     case none
     case available
     case stagedReady
+    case stagedReadyWithNewerAvailable
     case openedInstaller
 
     public var isStagedReady: Bool {
-        self == .stagedReady
+        self == .stagedReady || self == .stagedReadyWithNewerAvailable
+    }
+
+    public var hasSupersedingUpdate: Bool {
+        self == .stagedReadyWithNewerAvailable
     }
 }
 
@@ -278,6 +283,168 @@ public enum AppUpdateFailureKind: String, Codable, Sendable, Equatable, Hashable
     case checksumFailed
     case signatureFailed
     case installFailed
+}
+
+/// Pure, monotonic progress projection across every update install stage.
+///
+/// Kept outside the finite control-plane FSM while providing a single source of truth
+/// shared by Infra, App views, and tests.
+public struct AppUpdateProgressSnapshot: Sendable, Equatable, Hashable {
+    public let stage: AppUpdateInstallStage
+    public let stageFraction: Double?
+    public let receivedBytes: Int64
+    public let expectedBytes: Int64?
+
+    public init(
+        stage: AppUpdateInstallStage,
+        stageFraction: Double? = nil,
+        receivedBytes: Int64 = 0,
+        expectedBytes: Int64? = nil
+    ) {
+        self.stage = stage
+        if let stageFraction, stageFraction.isFinite {
+            self.stageFraction = min(max(stageFraction, 0.0), 1.0)
+        } else {
+            self.stageFraction = nil
+        }
+        self.receivedBytes = max(0, receivedBytes)
+        if let expectedBytes, expectedBytes > 0 {
+            self.expectedBytes = expectedBytes
+        } else {
+            self.expectedBytes = nil
+        }
+    }
+
+    public var isIndeterminate: Bool {
+        stage == .downloading && stageFraction == nil
+    }
+
+    public var overallFraction: Double {
+        switch stage {
+        case .downloading:
+            guard let stageFraction else {
+                return 0.02
+            }
+            return 0.02 + min(max(stageFraction, 0.0), 1.0) * 0.63
+        case .verifyingChecksum:
+            return 0.70
+        case .mountingDMG:
+            return 0.78
+        case .verifyingSignature:
+            return 0.85
+        case .stagingApp:
+            return 0.92
+        case .schedulingSwap:
+            return 0.97
+        }
+    }
+
+    public var displayPercent: Int {
+        min(99, max(0, Int(floor(overallFraction * 100.0))))
+    }
+}
+
+/// Outbound proxy transport selected for update HTTP requests.
+public enum AppUpdateProxyTransport: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
+    case socks5
+    case httpConnect
+}
+
+/// Core-layer projection of a completed external proxy health probe.
+public struct AppUpdateProxyProbeReport: Sendable, Equatable, Hashable {
+    public let socksReachable: Bool
+    public let httpOnlyDetected: Bool
+    public let httpsReachable: Bool
+
+    public init(
+        socksReachable: Bool,
+        httpOnlyDetected: Bool = false,
+        httpsReachable: Bool = false
+    ) {
+        self.socksReachable = socksReachable
+        self.httpOnlyDetected = httpOnlyDetected
+        self.httpsReachable = httpsReachable
+    }
+}
+
+/// Pure routing decision for outbound app-update network traffic.
+public enum AppUpdateRouteDecision: Sendable, Equatable {
+    case systemProxy
+    case appProxy(ProxyConfig, transport: AppUpdateProxyTransport)
+    case needsExternalProbe(ProxyConfig)
+    case blockedFailClosed
+}
+
+/// Single-source-of-truth pure route resolver for Himalaya's in-app updater.
+public enum AppUpdateRouteResolver {
+    public static func resolve(
+        policy: AppUpdateProxyPolicy,
+        config: ProxyConfig?,
+        singBoxRunning: Bool,
+        singBoxRoutingMode: SingBoxRoutingMode,
+        probeCompletedReport: AppUpdateProxyProbeReport? = nil
+    ) -> AppUpdateRouteDecision {
+        switch policy {
+        case .systemDirect:
+            return .systemProxy
+
+        case .appProxyOnly:
+            guard let config else {
+                return .blockedFailClosed
+            }
+            switch config.sourceMode {
+            case .managedSingBox:
+                return singBoxRunning
+                    ? .appProxy(config, transport: .httpConnect)
+                    : .blockedFailClosed
+
+            case .external:
+                guard (try? config.validate()) != nil else {
+                    return .blockedFailClosed
+                }
+                guard let report = probeCompletedReport else {
+                    return .needsExternalProbe(config)
+                }
+                if report.socksReachable {
+                    return .appProxy(config, transport: .socks5)
+                }
+                if report.httpOnlyDetected && report.httpsReachable {
+                    return .appProxy(config, transport: .httpConnect)
+                }
+                return .blockedFailClosed
+            }
+
+        case .automatic:
+            guard let config else {
+                return .systemProxy
+            }
+            switch config.sourceMode {
+            case .managedSingBox:
+                if singBoxRunning {
+                    return .appProxy(config, transport: .httpConnect)
+                }
+                if singBoxRoutingMode == .failClosed2081 {
+                    return .blockedFailClosed
+                }
+                return .systemProxy
+
+            case .external:
+                guard (try? config.validate()) != nil else {
+                    return .systemProxy
+                }
+                guard let report = probeCompletedReport else {
+                    return .needsExternalProbe(config)
+                }
+                if report.socksReachable {
+                    return .appProxy(config, transport: .socks5)
+                }
+                if report.httpOnlyDetected && report.httpsReachable {
+                    return .appProxy(config, transport: .httpConnect)
+                }
+                return .systemProxy
+            }
+        }
+    }
 }
 
 /// Persisted integrity manifest binding a staged `Himalaya.app` bundle to its verified
@@ -311,21 +478,24 @@ public struct StagedUpdateManifest: Codable, Sendable, Equatable {
 
 /// Strictly finite, non-recursive explicit state machine governing Himalaya's in-app update lifecycle.
 ///
-/// Unbounded payloads (`GitHubReleaseInfo`, `Double` download progress, error strings, filesystem URLs)
+/// Unbounded payloads (`GitHubReleaseInfo`, `AppUpdateProgressSnapshot`, error strings, filesystem URLs)
 /// are intentionally stored outside the control-plane FSM so `ExhaustiveBFSModelCheckerTests` and
 /// `specs/HimalayaMachines.tla` can exhaustively verify every reachable state and edge.
 ///
 /// Key formal invariants:
 /// 1. Finite non-recursive domain: all states and events belong to bounded discrete enums.
 /// 2. Single-flight exclusion: concurrent check/download requests never emit duplicate work;
-///    a manual check during an automatic check coalesces into `pendingManualCheck = true`.
-/// 3. Staged non-degradation: once `baseline == .stagedReady`, failures, backoff, or up-to-date
-///    re-checks NEVER lose the staged artifact (only explicit invalidation or superseding install replaces it).
+///    a manual check during an automatic check coalesces into `pendingManualCheck = true` and is
+///    preserved across `.checkUpToDate`, `.checkFoundUpdate`, `.checkFailed`, and `.cancelRequested(automaticOnly: true)`.
+/// 3. Staged non-degradation: once `baseline.isStagedReady`, failures, backoff, cancellation, or
+///    up-to-date re-checks NEVER lose the staged artifact (only explicit invalidation or swap replaces it).
 /// 4. Automatic silence & backoff: `.automatic` failures transition to `.backoff` (never user-facing `.failed`);
-///    `.autoCheckRequested` in `.backoff` is strictly a no-op, while `.manualCheckRequested` escapes `.backoff`.
-/// 5. Zero double-swap terminal lock: `.relaunchScheduled` and `.installOnQuitCompleted` are absorbing
-///    (except `.reset`) and NEVER emit a second swap effect; system power-off (`isPoweringOff: true`)
-///    NEVER triggers `.performSyncSwapOnQuit`.
+///    `.manual` failures NEVER enter `.backoff`; `.autoCheckRequested` in `.backoff` is strictly a no-op.
+/// 5. Safe two-phase relaunch & zero double-swap terminal lock: swap scheduling passes through transient
+///    `.launchingRelaunchSwap` before locking `.relaunchScheduled` on `.relaunchSwapScriptLaunched`, so
+///    pre-launch verification failures roll back to `.failed` instead of locking the updater. Terminal swap
+///    states (`.relaunchScheduled`, `.installOnQuitCompleted`) are strictly absorbing (except `.reset`), and
+///    system power-off (`isPoweringOff: true`) NEVER triggers `.performSyncSwapOnQuit`.
 /// 6. Effect soundness: every non-`.none` effect matches its exact resulting state.
 public struct AppUpdateMachine: Sendable, Equatable, Hashable {
     public enum State: Sendable, Equatable, Hashable {
@@ -335,6 +505,7 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
         case downloading(origin: AppUpdateTriggerOrigin, baseline: AppUpdatePreparedBaseline, stage: AppUpdateInstallStage)
         case backoff(baseline: AppUpdatePreparedBaseline, reason: AppUpdateFailureKind)
         case failed(baseline: AppUpdatePreparedBaseline, reason: AppUpdateFailureKind)
+        case launchingRelaunchSwap(baseline: AppUpdatePreparedBaseline)
         case relaunchScheduled
         case installOnQuitCompleted
 
@@ -344,7 +515,8 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
                  .checking(_, let baseline, _),
                  .downloading(_, let baseline, _),
                  .backoff(let baseline, _),
-                 .failed(let baseline, _):
+                 .failed(let baseline, _),
+                 .launchingRelaunchSwap(let baseline):
                 return baseline
             case .upToDate, .relaunchScheduled, .installOnQuitCompleted:
                 return .none
@@ -353,7 +525,7 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
 
         public var isBusy: Bool {
             switch self {
-            case .checking, .downloading:
+            case .checking, .downloading, .launchingRelaunchSwap:
                 return true
             case .idle, .upToDate, .backoff, .failed, .relaunchScheduled, .installOnQuitCompleted:
                 return false
@@ -364,7 +536,7 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             switch self {
             case .relaunchScheduled, .installOnQuitCompleted:
                 return true
-            case .idle, .upToDate, .checking, .downloading, .backoff, .failed:
+            case .idle, .upToDate, .checking, .downloading, .backoff, .failed, .launchingRelaunchSwap:
                 return false
             }
         }
@@ -376,15 +548,20 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
         case autoCheckRequested
         case manualCheckRequested
         case checkUpToDate
-        case checkFoundUpdate(autoDownloadEnabled: Bool)
+        case checkFoundUpdate(autoDownloadEnabled: Bool, supersedesStaged: Bool = false)
         case checkFailed(reason: AppUpdateFailureKind)
         case manualInstallRequested
         case stageAdvanced(AppUpdateInstallStage)
         case downloadStagedReady(relaunchImmediately: Bool)
         case downloadOpenedInstaller
+        case downloadSkippedNonWritableTarget
         case downloadFailed(reason: AppUpdateFailureKind)
+        case cancelRequested(automaticOnly: Bool)
         case relaunchStagedRequested
+        case relaunchSwapScriptLaunched
+        case relaunchSwapFailed(reason: AppUpdateFailureKind)
         case appWillTerminate(isPoweringOff: Bool)
+        case proxyRouteRecovered
         case backoffElapsed
         case reset
     }
@@ -413,82 +590,120 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
 
     @discardableResult
     public mutating func transition(event: Event) -> Effect {
-        switch (state, event) {
-        case (_, .reset):
+        if case .reset = event {
+            state = .idle(baseline: .none)
+            return .none
+        }
+
+        // Terminal swap states are strictly absorbing (zero double-swap invariant).
+        if state.isTerminalSwapLocked {
+            return .none
+        }
+
+        switch event {
+        case .reset:
             state = .idle(baseline: .none)
             return .none
 
-        // Terminal swap states are strictly absorbing (zero double-swap invariant).
-        case (.relaunchScheduled, _),
-             (.installOnQuitCompleted, _):
-            return .none
-
-        // Hydrate an already verified staged artifact discovered on cold start.
-        case (.idle(.none), .hydrateStagedReady),
-             (.upToDate, .hydrateStagedReady):
-            state = .idle(baseline: .stagedReady)
-            return .none
-
-        case (_, .hydrateStagedReady):
+        // Hydrate an already verified staged artifact discovered on cold start,
+        // including during an in-flight check so cold-start hydration never races with manual checks.
+        case .hydrateStagedReady:
+            switch state {
+            case .idle(.none), .upToDate:
+                state = .idle(baseline: .stagedReady)
+            case .checking(let origin, .none, let pendingManual):
+                state = .checking(origin: origin, baseline: .stagedReady, pendingManualCheck: pendingManual)
+            case .idle, .checking, .downloading, .backoff, .failed, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                break
+            }
             return .none
 
         // Invalidate corrupted/superseded staged artifact (only when idle/backoff/failed).
-        case (.idle(.stagedReady), .invalidateStaged):
-            state = .idle(baseline: .none)
-            return .none
-
-        case (.backoff(.stagedReady, let reason), .invalidateStaged):
-            state = .backoff(baseline: .none, reason: reason)
-            return .none
-
-        case (.failed(.stagedReady, let reason), .invalidateStaged):
-            state = .failed(baseline: .none, reason: reason)
-            return .none
-
-        case (_, .invalidateStaged):
+        case .invalidateStaged:
+            switch state {
+            case .idle(let baseline) where baseline.isStagedReady:
+                state = .idle(baseline: .none)
+            case .backoff(let baseline, let reason) where baseline.isStagedReady:
+                state = .backoff(baseline: .none, reason: reason)
+            case .failed(let baseline, let reason) where baseline.isStagedReady:
+                state = .failed(baseline: .none, reason: reason)
+            case .idle, .upToDate, .checking, .downloading, .backoff, .failed, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                break
+            }
             return .none
 
         // Automatic background check: respects backoff & never runs while busy.
-        case (.idle(let baseline), .autoCheckRequested):
-            state = .checking(origin: .automatic, baseline: baseline, pendingManualCheck: false)
-            return .performCheck(origin: .automatic)
-
-        case (.upToDate, .autoCheckRequested):
-            state = .checking(origin: .automatic, baseline: .none, pendingManualCheck: false)
-            return .performCheck(origin: .automatic)
-
-        case (.checking, .autoCheckRequested),
-             (.downloading, .autoCheckRequested),
-             (.backoff, .autoCheckRequested),
-             (.failed, .autoCheckRequested):
-            return .none
+        case .autoCheckRequested:
+            switch state {
+            case .idle(let baseline):
+                state = .checking(origin: .automatic, baseline: baseline, pendingManualCheck: false)
+                return .performCheck(origin: .automatic)
+            case .upToDate:
+                state = .checking(origin: .automatic, baseline: .none, pendingManualCheck: false)
+                return .performCheck(origin: .automatic)
+            case .checking, .downloading, .backoff, .failed, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                return .none
+            }
 
         // Manual check: escapes backoff/failed; coalesces if an automatic check is already in flight.
-        case (.idle(let baseline), .manualCheckRequested),
-             (.backoff(let baseline, _), .manualCheckRequested),
-             (.failed(let baseline, _), .manualCheckRequested):
-            state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
-            return .performCheck(origin: .manual)
+        case .manualCheckRequested:
+            switch state {
+            case .idle(let baseline),
+                 .backoff(let baseline, _),
+                 .failed(let baseline, _):
+                state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
+                return .performCheck(origin: .manual)
+            case .upToDate:
+                state = .checking(origin: .manual, baseline: .none, pendingManualCheck: false)
+                return .performCheck(origin: .manual)
+            case .checking(.automatic, let baseline, _):
+                state = .checking(origin: .automatic, baseline: baseline, pendingManualCheck: true)
+                return .none
+            case .checking(.manual, _, _),
+                 .downloading,
+                 .launchingRelaunchSwap,
+                 .relaunchScheduled,
+                 .installOnQuitCompleted:
+                return .none
+            }
 
-        case (.upToDate, .manualCheckRequested):
-            state = .checking(origin: .manual, baseline: .none, pendingManualCheck: false)
-            return .performCheck(origin: .manual)
-
-        case (.checking(.automatic, let baseline, _), .manualCheckRequested):
-            state = .checking(origin: .automatic, baseline: baseline, pendingManualCheck: true)
-            return .none
-
-        case (.checking(.manual, _, _), .manualCheckRequested),
-             (.downloading, .manualCheckRequested):
-            return .none
+        // Explicit cancellation (replaces any external state overwrite).
+        case .cancelRequested(let automaticOnly):
+            if automaticOnly {
+                switch state {
+                case .checking(.automatic, let baseline, true):
+                    // Promote coalesced manual check instead of dropping the user's request.
+                    state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
+                    return .performCheck(origin: .manual)
+                case .checking(.automatic, let baseline, false),
+                     .downloading(.automatic, let baseline, _):
+                    state = .idle(baseline: baseline)
+                    return .none
+                case .idle, .upToDate, .checking(.manual, _, _), .downloading(.manual, _, _),
+                     .backoff, .failed, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                    return .none
+                }
+            } else {
+                switch state {
+                case .checking(_, let baseline, _),
+                     .downloading(_, let baseline, _):
+                    state = .idle(baseline: baseline)
+                    return .none
+                case .idle, .upToDate, .backoff, .failed, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                    return .none
+                }
+            }
 
         // Check completed: up to date.
-        case (.checking(_, let baseline, let pendingManual), .checkUpToDate):
+        case .checkUpToDate:
+            guard case .checking(_, let baseline, let pendingManual) = state else {
+                return .none
+            }
             if pendingManual {
                 state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
                 return .performCheck(origin: .manual)
             }
-            if baseline == .stagedReady {
+            if baseline.isStagedReady {
                 // Non-degradation: preserve staged ready artifact if present.
                 state = .idle(baseline: .stagedReady)
             } else {
@@ -497,8 +712,16 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             return .none
 
         // Check completed: newer update found.
-        case (.checking(let origin, let baseline, let pendingManual), .checkFoundUpdate(let autoDownloadEnabled)):
-            let nextBaseline: AppUpdatePreparedBaseline = (baseline == .stagedReady) ? .stagedReady : .available
+        case .checkFoundUpdate(let autoDownloadEnabled, let supersedesStaged):
+            guard case .checking(let origin, let baseline, let pendingManual) = state else {
+                return .none
+            }
+            let nextBaseline: AppUpdatePreparedBaseline
+            if baseline.isStagedReady {
+                nextBaseline = supersedesStaged ? .stagedReadyWithNewerAvailable : baseline
+            } else {
+                nextBaseline = .available
+            }
             if pendingManual {
                 state = .checking(origin: .manual, baseline: nextBaseline, pendingManualCheck: false)
                 return .performCheck(origin: .manual)
@@ -511,7 +734,10 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             return .none
 
         // Check completed: failed.
-        case (.checking(let origin, let baseline, let pendingManual), .checkFailed(let reason)):
+        case .checkFailed(let reason):
+            guard case .checking(let origin, let baseline, let pendingManual) = state else {
+                return .none
+            }
             if pendingManual {
                 state = .checking(origin: .manual, baseline: baseline, pendingManualCheck: false)
                 return .performCheck(origin: .manual)
@@ -525,23 +751,30 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             return .none
 
         // Manual download & install request.
-        case (.idle(.available), .manualInstallRequested),
-             (.backoff(.available, _), .manualInstallRequested),
-             (.failed(.available, _), .manualInstallRequested):
-            state = .downloading(origin: .manual, baseline: .available, stage: .downloading)
-            return .performStageDownload(origin: .manual)
-
-        case (.idle(.stagedReady), .manualInstallRequested),
-             (.backoff(.stagedReady, _), .manualInstallRequested),
-             (.failed(.stagedReady, _), .manualInstallRequested):
-            state = .relaunchScheduled
-            return .launchRelaunchSwap
-
-        case (_, .manualInstallRequested):
-            return .none
+        case .manualInstallRequested:
+            switch state {
+            case .idle(let baseline),
+                 .backoff(let baseline, _),
+                 .failed(let baseline, _):
+                switch baseline {
+                case .available, .stagedReadyWithNewerAvailable:
+                    state = .downloading(origin: .manual, baseline: baseline, stage: .downloading)
+                    return .performStageDownload(origin: .manual)
+                case .stagedReady:
+                    state = .launchingRelaunchSwap(baseline: .stagedReady)
+                    return .launchRelaunchSwap
+                case .none, .openedInstaller:
+                    return .none
+                }
+            case .upToDate, .checking, .downloading, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                return .none
+            }
 
         // Monotonic install stage progression.
-        case (.downloading(let origin, let baseline, let currentStage), .stageAdvanced(let nextStage)):
+        case .stageAdvanced(let nextStage):
+            guard case .downloading(let origin, let baseline, let currentStage) = state else {
+                return .none
+            }
             guard nextStage.stepIndex >= currentStage.stepIndex else {
                 return .none
             }
@@ -549,9 +782,12 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             return .none
 
         // Download & verification staged cleanly.
-        case (.downloading(let origin, _, _), .downloadStagedReady(let relaunchImmediately)):
+        case .downloadStagedReady(let relaunchImmediately):
+            guard case .downloading(let origin, _, _) = state else {
+                return .none
+            }
             if origin == .manual && relaunchImmediately {
-                state = .relaunchScheduled
+                state = .launchingRelaunchSwap(baseline: .stagedReady)
                 return .launchRelaunchSwap
             } else {
                 state = .idle(baseline: .stagedReady)
@@ -559,10 +795,13 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             }
 
         // Fallback when running from non-writable /Volumes or dev path (manual only; automatic preserves baseline).
-        case (.downloading(let origin, let baseline, _), .downloadOpenedInstaller):
+        case .downloadOpenedInstaller:
+            guard case .downloading(let origin, let baseline, _) = state else {
+                return .none
+            }
             switch origin {
             case .manual:
-                let nextBaseline: AppUpdatePreparedBaseline = (baseline == .stagedReady) ? .stagedReady : .openedInstaller
+                let nextBaseline: AppUpdatePreparedBaseline = baseline.isStagedReady ? baseline : .openedInstaller
                 state = .idle(baseline: nextBaseline)
             case .automatic:
                 // Background automatic downloads must never hijack focus or open Finder.
@@ -570,8 +809,19 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             }
             return .none
 
+        // Background download skipped because running target bundle is not writable in-place.
+        case .downloadSkippedNonWritableTarget:
+            guard case .downloading(_, let baseline, _) = state else {
+                return .none
+            }
+            state = .idle(baseline: baseline)
+            return .none
+
         // Download / verification failed.
-        case (.downloading(let origin, let baseline, _), .downloadFailed(let reason)):
+        case .downloadFailed(let reason):
+            guard case .downloading(let origin, let baseline, _) = state else {
+                return .none
+            }
             switch origin {
             case .automatic:
                 state = .backoff(baseline: baseline, reason: reason)
@@ -581,38 +831,66 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
             return .none
 
         // Explicit user click on "Restart to Update" when staged artifact is ready.
-        case (.idle(.stagedReady), .relaunchStagedRequested),
-             (.backoff(.stagedReady, _), .relaunchStagedRequested),
-             (.failed(.stagedReady, _), .relaunchStagedRequested):
-            state = .relaunchScheduled
-            return .launchRelaunchSwap
+        case .relaunchStagedRequested:
+            switch state {
+            case .idle(let baseline),
+                 .backoff(let baseline, _),
+                 .failed(let baseline, _):
+                guard baseline.isStagedReady else { return .none }
+                state = .launchingRelaunchSwap(baseline: baseline)
+                return .launchRelaunchSwap
+            case .upToDate, .checking, .downloading, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                return .none
+            }
 
-        case (_, .relaunchStagedRequested):
+        // Detached relaunch swap script spawned cleanly -> lock terminal state.
+        case .relaunchSwapScriptLaunched:
+            guard case .launchingRelaunchSwap = state else {
+                return .none
+            }
+            state = .relaunchScheduled
+            return .none
+
+        // Pre-launch swap verification/spawn failed -> return to failed state (never lock permanently).
+        case .relaunchSwapFailed(let reason):
+            guard case .launchingRelaunchSwap(let baseline) = state else {
+                return .none
+            }
+            state = .failed(baseline: baseline, reason: reason)
             return .none
 
         // Application quitting cleanly (not system shutdown): apply staged update atomically in-place.
-        case (.idle(.stagedReady), .appWillTerminate(isPoweringOff: false)),
-             (.backoff(.stagedReady, _), .appWillTerminate(isPoweringOff: false)),
-             (.failed(.stagedReady, _), .appWillTerminate(isPoweringOff: false)):
-            state = .installOnQuitCompleted
-            return .performSyncSwapOnQuit
+        case .appWillTerminate(let isPoweringOff):
+            guard !isPoweringOff else { return .none }
+            switch state {
+            case .idle(let baseline),
+                 .backoff(let baseline, _),
+                 .failed(let baseline, _),
+                 .launchingRelaunchSwap(let baseline):
+                guard baseline.isStagedReady else { return .none }
+                state = .installOnQuitCompleted
+                return .performSyncSwapOnQuit
+            case .upToDate, .checking, .downloading, .relaunchScheduled, .installOnQuitCompleted:
+                return .none
+            }
 
-        case (_, .appWillTerminate):
+        // Proxy route became usable again -> clear fail-closed proxy block.
+        case .proxyRouteRecovered:
+            switch state {
+            case .backoff(let baseline, .proxyBlockedFailClosed),
+                 .failed(let baseline, .proxyBlockedFailClosed):
+                state = .idle(baseline: baseline)
+            case .idle, .upToDate, .checking, .downloading, .backoff, .failed, .launchingRelaunchSwap, .relaunchScheduled, .installOnQuitCompleted:
+                break
+            }
             return .none
 
         // Backoff timer elapsed.
-        case (.backoff(let baseline, _), .backoffElapsed):
+        case .backoffElapsed:
+            guard case .backoff(let baseline, _) = state else {
+                return .none
+            }
             state = .idle(baseline: baseline)
-            return .none
-
-        case (_, .backoffElapsed),
-             (_, .checkUpToDate),
-             (_, .checkFoundUpdate),
-             (_, .checkFailed),
-             (_, .stageAdvanced),
-             (_, .downloadStagedReady),
-             (_, .downloadOpenedInstaller),
-             (_, .downloadFailed):
             return .none
         }
     }

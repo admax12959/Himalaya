@@ -276,7 +276,15 @@ PricingCatalogSafetyInvariant ==
 (* 9. AppUpdateMachine                                                     *)
 (***************************************************************************)
 UpdateOrigins == {"automatic", "manual"}
-UpdateBaselines == {"none", "available", "stagedReady", "openedInstaller"}
+UpdateBaselines == {
+    "none",
+    "available",
+    "stagedReady",
+    "stagedReadyWithNewerAvailable",
+    "openedInstaller"
+}
+IsStagedReadyBaseline(b) == b \in {"stagedReady", "stagedReadyWithNewerAvailable"}
+
 UpdateStages == {
     "downloading",
     "verifyingChecksum",
@@ -285,6 +293,14 @@ UpdateStages == {
     "stagingApp",
     "schedulingSwap"
 }
+StageIndex(s) ==
+    CASE s = "downloading"        -> 0
+      [] s = "verifyingChecksum"  -> 1
+      [] s = "mountingDMG"        -> 2
+      [] s = "verifyingSignature" -> 3
+      [] s = "stagingApp"         -> 4
+      [] s = "schedulingSwap"     -> 5
+
 UpdateFailureKinds == {
     "proxyBlockedFailClosed",
     "networkError",
@@ -300,9 +316,12 @@ UpdateModes == {
     "downloading",
     "backoff",
     "failed",
+    "launchingRelaunchSwap",
     "relaunchScheduled",
     "installOnQuitCompleted"
 }
+IsTerminalSwapMode(m) == m \in {"relaunchScheduled", "installOnQuitCompleted"}
+
 UpdateEffects == {
     "none",
     "performCheck_auto",
@@ -323,7 +342,26 @@ VARIABLES
     updateLastEffect,
     updatePrevMode,
     updatePrevBaseline,
+    updatePrevOrigin,
+    updatePrevStage,
+    updatePrevPendingManual,
     updateLastEvent
+
+AppUpdateVars == <<
+    updateMode,
+    updateOrigin,
+    updateBaseline,
+    updateStage,
+    updatePendingManual,
+    updateFailureKind,
+    updateLastEffect,
+    updatePrevMode,
+    updatePrevBaseline,
+    updatePrevOrigin,
+    updatePrevStage,
+    updatePrevPendingManual,
+    updateLastEvent
+>>
 
 AppUpdateInit ==
     /\ updateMode = "idle"
@@ -335,28 +373,517 @@ AppUpdateInit ==
     /\ updateLastEffect = "none"
     /\ updatePrevMode = "idle"
     /\ updatePrevBaseline = "none"
+    /\ updatePrevOrigin = "automatic"
+    /\ updatePrevStage = "downloading"
+    /\ updatePrevPendingManual = FALSE
     /\ updateLastEvent = "init"
 
+RecordUpdatePrev ==
+    /\ updatePrevMode' = updateMode
+    /\ updatePrevBaseline' = updateBaseline
+    /\ updatePrevOrigin' = updateOrigin
+    /\ updatePrevStage' = updateStage
+    /\ updatePrevPendingManual' = updatePendingManual
+
+UpdateNoOp(ev) ==
+    /\ RecordUpdatePrev
+    /\ updateMode' = updateMode
+    /\ updateOrigin' = updateOrigin
+    /\ updateBaseline' = updateBaseline
+    /\ updateStage' = updateStage
+    /\ updatePendingManual' = updatePendingManual
+    /\ updateFailureKind' = updateFailureKind
+    /\ updateLastEffect' = "none"
+    /\ updateLastEvent' = ev
+
+UpdateReset ==
+    /\ RecordUpdatePrev
+    /\ updateMode' = "idle"
+    /\ updateOrigin' = "automatic"
+    /\ updateBaseline' = "none"
+    /\ updateStage' = "downloading"
+    /\ updatePendingManual' = FALSE
+    /\ updateFailureKind' = "none"
+    /\ updateLastEffect' = "none"
+    /\ updateLastEvent' = "reset"
+
+UpdateHydrateStagedReady ==
+    IF ~IsTerminalSwapMode(updateMode) /\ updateMode \in {"idle", "upToDate"} /\ updateBaseline = "none" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "idle"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = "stagedReady"
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "hydrateStagedReady"
+    ELSE IF updateMode = "checking" /\ updateBaseline = "none" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "checking"
+        /\ updateOrigin' = updateOrigin
+        /\ updateBaseline' = "stagedReady"
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = updatePendingManual
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "hydrateStagedReady"
+    ELSE
+        UpdateNoOp("hydrateStagedReady")
+
+UpdateInvalidateStaged ==
+    IF updateMode \in {"idle", "backoff", "failed"} /\ IsStagedReadyBaseline(updateBaseline) THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = updateMode
+        /\ updateOrigin' = updateOrigin
+        /\ updateBaseline' = "none"
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = updateFailureKind
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "invalidateStaged"
+    ELSE
+        UpdateNoOp("invalidateStaged")
+
+UpdateAutoCheckRequested ==
+    IF updateMode \in {"idle", "upToDate"} THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "checking"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = IF updateMode = "upToDate" THEN "none" ELSE updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "performCheck_auto"
+        /\ updateLastEvent' = "autoCheckRequested"
+    ELSE
+        UpdateNoOp("autoCheckRequested")
+
+UpdateManualCheckRequested ==
+    IF updateMode \in {"idle", "backoff", "failed", "upToDate"} THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "checking"
+        /\ updateOrigin' = "manual"
+        /\ updateBaseline' = IF updateMode = "upToDate" THEN "none" ELSE updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "performCheck_manual"
+        /\ updateLastEvent' = "manualCheckRequested"
+    ELSE IF updateMode = "checking" /\ updateOrigin = "automatic" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "checking"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = TRUE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "manualCheckRequested"
+    ELSE
+        UpdateNoOp("manualCheckRequested")
+
+UpdateCancelRequested(automaticOnly) ==
+    LET ev == IF automaticOnly THEN "cancelRequested_autoOnly" ELSE "cancelRequested_all" IN
+    IF automaticOnly /\ updateMode = "checking" /\ updateOrigin = "automatic" /\ updatePendingManual THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "checking"
+        /\ updateOrigin' = "manual"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "performCheck_manual"
+        /\ updateLastEvent' = ev
+    ELSE IF (automaticOnly /\ updateMode \in {"checking", "downloading"} /\ updateOrigin = "automatic")
+         \/ (~automaticOnly /\ updateMode \in {"checking", "downloading"}) THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "idle"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = ev
+    ELSE
+        UpdateNoOp(ev)
+
+UpdateCheckUpToDate ==
+    IF updateMode = "checking" THEN
+        IF updatePendingManual THEN
+            /\ RecordUpdatePrev
+            /\ updateMode' = "checking"
+            /\ updateOrigin' = "manual"
+            /\ updateBaseline' = updateBaseline
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "performCheck_manual"
+            /\ updateLastEvent' = "checkUpToDate"
+        ELSE IF IsStagedReadyBaseline(updateBaseline) THEN
+            /\ RecordUpdatePrev
+            /\ updateMode' = "idle"
+            /\ updateOrigin' = "automatic"
+            /\ updateBaseline' = "stagedReady"
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "none"
+            /\ updateLastEvent' = "checkUpToDate"
+        ELSE
+            /\ RecordUpdatePrev
+            /\ updateMode' = "upToDate"
+            /\ updateOrigin' = "automatic"
+            /\ updateBaseline' = "none"
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "none"
+            /\ updateLastEvent' = "checkUpToDate"
+    ELSE
+        UpdateNoOp("checkUpToDate")
+
+UpdateCheckFoundUpdate(autoDownload, supersedesStaged) ==
+    IF updateMode = "checking" THEN
+        LET nextBaseline ==
+            IF IsStagedReadyBaseline(updateBaseline) THEN
+                IF supersedesStaged THEN "stagedReadyWithNewerAvailable" ELSE updateBaseline
+            ELSE
+                "available"
+        IN
+        IF updatePendingManual THEN
+            /\ RecordUpdatePrev
+            /\ updateMode' = "checking"
+            /\ updateOrigin' = "manual"
+            /\ updateBaseline' = nextBaseline
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "performCheck_manual"
+            /\ updateLastEvent' = "checkFoundUpdate"
+        ELSE IF updateOrigin = "automatic" /\ autoDownload THEN
+            /\ RecordUpdatePrev
+            /\ updateMode' = "downloading"
+            /\ updateOrigin' = "automatic"
+            /\ updateBaseline' = nextBaseline
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "performStageDownload_auto"
+            /\ updateLastEvent' = "checkFoundUpdate"
+        ELSE
+            /\ RecordUpdatePrev
+            /\ updateMode' = "idle"
+            /\ updateOrigin' = "automatic"
+            /\ updateBaseline' = nextBaseline
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "none"
+            /\ updateLastEvent' = "checkFoundUpdate"
+    ELSE
+        UpdateNoOp("checkFoundUpdate")
+
+UpdateCheckFailed(reason) ==
+    IF updateMode = "checking" THEN
+        IF updatePendingManual THEN
+            /\ RecordUpdatePrev
+            /\ updateMode' = "checking"
+            /\ updateOrigin' = "manual"
+            /\ updateBaseline' = updateBaseline
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "performCheck_manual"
+            /\ updateLastEvent' = "checkFailed"
+        ELSE
+            /\ RecordUpdatePrev
+            /\ updateMode' = IF updateOrigin = "automatic" THEN "backoff" ELSE "failed"
+            /\ updateOrigin' = updateOrigin
+            /\ updateBaseline' = updateBaseline
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = reason
+            /\ updateLastEffect' = "none"
+            /\ updateLastEvent' = "checkFailed"
+    ELSE
+        UpdateNoOp("checkFailed")
+
+UpdateManualInstallRequested ==
+    IF updateMode \in {"idle", "backoff", "failed"} /\ updateBaseline \in {"available", "stagedReadyWithNewerAvailable"} THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "downloading"
+        /\ updateOrigin' = "manual"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "performStageDownload_manual"
+        /\ updateLastEvent' = "manualInstallRequested"
+    ELSE IF updateMode \in {"idle", "backoff", "failed"} /\ updateBaseline = "stagedReady" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "launchingRelaunchSwap"
+        /\ updateOrigin' = "manual"
+        /\ updateBaseline' = "stagedReady"
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "launchRelaunchSwap"
+        /\ updateLastEvent' = "manualInstallRequested"
+    ELSE
+        UpdateNoOp("manualInstallRequested")
+
+UpdateStageAdvanced(nextStage) ==
+    IF updateMode = "downloading" /\ StageIndex(nextStage) >= StageIndex(updateStage) THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "downloading"
+        /\ updateOrigin' = updateOrigin
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = nextStage
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "stageAdvanced"
+    ELSE
+        UpdateNoOp("stageAdvanced")
+
+UpdateDownloadStagedReady(relaunchImmediately) ==
+    IF updateMode = "downloading" THEN
+        IF updateOrigin = "manual" /\ relaunchImmediately THEN
+            /\ RecordUpdatePrev
+            /\ updateMode' = "launchingRelaunchSwap"
+            /\ updateOrigin' = "manual"
+            /\ updateBaseline' = "stagedReady"
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "launchRelaunchSwap"
+            /\ updateLastEvent' = "downloadStagedReady"
+        ELSE
+            /\ RecordUpdatePrev
+            /\ updateMode' = "idle"
+            /\ updateOrigin' = "automatic"
+            /\ updateBaseline' = "stagedReady"
+            /\ updateStage' = "downloading"
+            /\ updatePendingManual' = FALSE
+            /\ updateFailureKind' = "none"
+            /\ updateLastEffect' = "none"
+            /\ updateLastEvent' = "downloadStagedReady"
+    ELSE
+        UpdateNoOp("downloadStagedReady")
+
+UpdateDownloadOpenedInstaller ==
+    IF updateMode = "downloading" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "idle"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' =
+            IF updateOrigin = "manual" /\ ~IsStagedReadyBaseline(updateBaseline)
+            THEN "openedInstaller"
+            ELSE updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "downloadOpenedInstaller"
+    ELSE
+        UpdateNoOp("downloadOpenedInstaller")
+
+UpdateDownloadSkippedNonWritableTarget ==
+    IF updateMode = "downloading" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "idle"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "downloadSkippedNonWritableTarget"
+    ELSE
+        UpdateNoOp("downloadSkippedNonWritableTarget")
+
+UpdateDownloadFailed(reason) ==
+    IF updateMode = "downloading" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = IF updateOrigin = "automatic" THEN "backoff" ELSE "failed"
+        /\ updateOrigin' = updateOrigin
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = reason
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "downloadFailed"
+    ELSE
+        UpdateNoOp("downloadFailed")
+
+UpdateRelaunchStagedRequested ==
+    IF updateMode \in {"idle", "backoff", "failed"} /\ IsStagedReadyBaseline(updateBaseline) THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "launchingRelaunchSwap"
+        /\ updateOrigin' = "manual"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "launchRelaunchSwap"
+        /\ updateLastEvent' = "relaunchStagedRequested"
+    ELSE
+        UpdateNoOp("relaunchStagedRequested")
+
+UpdateRelaunchSwapScriptLaunched ==
+    IF updateMode = "launchingRelaunchSwap" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "relaunchScheduled"
+        /\ updateOrigin' = "manual"
+        /\ updateBaseline' = "none"
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "relaunchSwapScriptLaunched"
+    ELSE
+        UpdateNoOp("relaunchSwapScriptLaunched")
+
+UpdateRelaunchSwapFailed(reason) ==
+    IF updateMode = "launchingRelaunchSwap" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "failed"
+        /\ updateOrigin' = "manual"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = reason
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "relaunchSwapFailed"
+    ELSE
+        UpdateNoOp("relaunchSwapFailed")
+
+UpdateAppWillTerminate(isPoweringOff) ==
+    LET ev == IF isPoweringOff THEN "appWillTerminate_powerOff" ELSE "appWillTerminate_clean" IN
+    IF ~isPoweringOff /\ updateMode \in {"idle", "backoff", "failed", "launchingRelaunchSwap"} /\ IsStagedReadyBaseline(updateBaseline) THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "installOnQuitCompleted"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = "none"
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "performSyncSwapOnQuit"
+        /\ updateLastEvent' = ev
+    ELSE
+        UpdateNoOp(ev)
+
+UpdateProxyRouteRecovered ==
+    IF updateMode \in {"backoff", "failed"} /\ updateFailureKind = "proxyBlockedFailClosed" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "idle"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "proxyRouteRecovered"
+    ELSE
+        UpdateNoOp("proxyRouteRecovered")
+
+UpdateBackoffElapsed ==
+    IF updateMode = "backoff" THEN
+        /\ RecordUpdatePrev
+        /\ updateMode' = "idle"
+        /\ updateOrigin' = "automatic"
+        /\ updateBaseline' = updateBaseline
+        /\ updateStage' = "downloading"
+        /\ updatePendingManual' = FALSE
+        /\ updateFailureKind' = "none"
+        /\ updateLastEffect' = "none"
+        /\ updateLastEvent' = "backoffElapsed"
+    ELSE
+        UpdateNoOp("backoffElapsed")
+
+AppUpdateNext ==
+    \/ UpdateReset
+    \/ UpdateHydrateStagedReady
+    \/ UpdateInvalidateStaged
+    \/ UpdateAutoCheckRequested
+    \/ UpdateManualCheckRequested
+    \/ \E autoOnly \in BOOLEAN : UpdateCancelRequested(autoOnly)
+    \/ UpdateCheckUpToDate
+    \/ \E autoDownload \in BOOLEAN, supersedes \in BOOLEAN : UpdateCheckFoundUpdate(autoDownload, supersedes)
+    \/ \E r \in UpdateFailureKinds : UpdateCheckFailed(r)
+    \/ UpdateManualInstallRequested
+    \/ \E st \in UpdateStages : UpdateStageAdvanced(st)
+    \/ \E relaunchNow \in BOOLEAN : UpdateDownloadStagedReady(relaunchNow)
+    \/ UpdateDownloadOpenedInstaller
+    \/ UpdateDownloadSkippedNonWritableTarget
+    \/ \E r \in UpdateFailureKinds : UpdateDownloadFailed(r)
+    \/ UpdateRelaunchStagedRequested
+    \/ UpdateRelaunchSwapScriptLaunched
+    \/ \E r \in UpdateFailureKinds : UpdateRelaunchSwapFailed(r)
+    \/ \E powerOff \in BOOLEAN : UpdateAppWillTerminate(powerOff)
+    \/ UpdateProxyRouteRecovered
+    \/ UpdateBackoffElapsed
+
+AppUpdateSpec == AppUpdateInit /\ [][AppUpdateNext]_AppUpdateVars
+
 AppUpdateSafetyInvariant ==
-    (* 1. Strictly finite non-recursive control-plane domain *)
+    (* 1. Strictly finite non-recursive control-plane domain across ALL declared variables *)
     /\ updateMode \in UpdateModes
+    /\ updateOrigin \in UpdateOrigins
     /\ updateBaseline \in UpdateBaselines
+    /\ updateStage \in UpdateStages
+    /\ updatePendingManual \in BOOLEAN
+    /\ updateFailureKind \in (UpdateFailureKinds \cup {"none"})
     /\ updateLastEffect \in UpdateEffects
-    (* 2. Staged non-degradation: stagedReady is never lost by check/download failure, backoff, or upToDate *)
-    /\ ((updatePrevBaseline = "stagedReady"
-            /\ updateLastEvent \notin {"reset", "invalidateStaged", "relaunchStagedRequested", "manualInstallRequested", "appWillTerminate_clean"})
-        => (updateBaseline = "stagedReady" \/ updateMode \in {"relaunchScheduled", "installOnQuitCompleted"}))
-    (* 3. Automatic silence & backoff: automatic checks in backoff NEVER trigger network I/O *)
+    /\ updatePrevMode \in UpdateModes
+    /\ updatePrevBaseline \in UpdateBaselines
+    /\ updatePrevOrigin \in UpdateOrigins
+    /\ updatePrevStage \in UpdateStages
+    /\ updatePrevPendingManual \in BOOLEAN
+    (* 2. Structural consistency across mode, origin, baseline, stage, pendingManual & failureKind *)
+    /\ (updateMode \in {"upToDate", "relaunchScheduled", "installOnQuitCompleted"} => updateBaseline = "none")
+    /\ (updateMode = "launchingRelaunchSwap" => IsStagedReadyBaseline(updateBaseline))
+    /\ (updatePendingManual => (updateMode = "checking" /\ updateOrigin = "automatic"))
+    /\ ((updateMode \in {"backoff", "failed"}) <=> (updateFailureKind \in UpdateFailureKinds))
+    /\ (updateMode /= "downloading" => updateStage = "downloading")
+    (* 3. Staged non-degradation: stagedReady / stagedReadyWithNewerAvailable is never lost by failures, backoff, cancel, or upToDate *)
+    /\ ((IsStagedReadyBaseline(updatePrevBaseline)
+            /\ updateLastEvent \notin {"reset", "invalidateStaged", "relaunchSwapScriptLaunched", "appWillTerminate_clean"})
+        => (IsStagedReadyBaseline(updateBaseline) \/ IsTerminalSwapMode(updateMode)))
+    (* 4. Coalesced manual check preservation across completion, check failure, and automatic-only cancel *)
+    /\ ((updatePrevMode = "checking" /\ updatePrevOrigin = "automatic" /\ updatePrevPendingManual
+            /\ updateLastEvent \in {"checkUpToDate", "checkFoundUpdate", "checkFailed", "cancelRequested_autoOnly"})
+        => (updateMode = "checking" /\ updateOrigin = "manual" /\ ~updatePendingManual /\ updateLastEffect = "performCheck_manual"))
+    (* 5. Automatic silence, backoff compliance & manual never enters backoff *)
     /\ ((updatePrevMode = "backoff" /\ updateLastEvent = "autoCheckRequested")
         => (updateMode = "backoff" /\ updateLastEffect = "none"))
-    (* 4. Zero double-swap terminal lock: terminal swap states NEVER emit another swap effect *)
-    /\ ((updatePrevMode \in {"relaunchScheduled", "installOnQuitCompleted"} /\ updateLastEvent /= "reset")
+    /\ ((updatePrevMode = "checking" /\ updatePrevOrigin = "automatic" /\ ~updatePrevPendingManual /\ updateLastEvent = "checkFailed")
+        => (updateMode = "backoff" /\ updateFailureKind \in UpdateFailureKinds))
+    /\ ((updatePrevMode = "downloading" /\ updatePrevOrigin = "automatic" /\ updateLastEvent = "downloadFailed")
+        => (updateMode = "backoff" /\ updateFailureKind \in UpdateFailureKinds))
+    /\ ((updatePrevMode = "checking" /\ updatePrevOrigin = "manual" /\ updateLastEvent = "checkFailed")
+        => (updateMode = "failed" /\ updateFailureKind \in UpdateFailureKinds))
+    /\ ((updatePrevMode = "downloading" /\ updatePrevOrigin = "manual" /\ updateLastEvent = "downloadFailed")
+        => (updateMode = "failed" /\ updateFailureKind \in UpdateFailureKinds))
+    (* 6. Two-phase relaunch non-lockout & zero double-swap terminal lock *)
+    /\ ((updatePrevMode = "launchingRelaunchSwap" /\ updateLastEvent = "relaunchSwapFailed")
+        => (updateMode = "failed" /\ updateBaseline = updatePrevBaseline /\ IsStagedReadyBaseline(updateBaseline) /\ updateFailureKind \in UpdateFailureKinds /\ updateLastEffect = "none"))
+    /\ ((IsTerminalSwapMode(updatePrevMode) /\ updateLastEvent /= "reset")
         => (updateMode = updatePrevMode /\ updateLastEffect = "none"))
-    (* 5. Power-off safety: system power-off NEVER triggers synchronous swap on quit *)
+    (* 7. Power-off safety: system power-off NEVER triggers synchronous swap on quit *)
     /\ (updateLastEvent = "appWillTerminate_powerOff"
-        => updateLastEffect /= "performSyncSwapOnQuit")
-    (* 6. Effect soundness: swap effects occur iff entering their exact terminal swap state *)
-    /\ (updateLastEffect = "launchRelaunchSwap" => updateMode = "relaunchScheduled")
+        => (updateLastEffect /= "performSyncSwapOnQuit"
+            /\ (updatePrevMode = "installOnQuitCompleted" \/ updateMode /= "installOnQuitCompleted")))
+    (* 8. Effect soundness & monotonic stage progression *)
+    /\ (updateLastEffect = "performCheck_auto" => (updateMode = "checking" /\ updateOrigin = "automatic" /\ ~updatePendingManual))
+    /\ (updateLastEffect = "performCheck_manual" => (updateMode = "checking" /\ updateOrigin = "manual" /\ ~updatePendingManual))
+    /\ (updateLastEffect = "performStageDownload_auto" => (updateMode = "downloading" /\ updateOrigin = "automatic" /\ updateStage = "downloading"))
+    /\ (updateLastEffect = "performStageDownload_manual" => (updateMode = "downloading" /\ updateOrigin = "manual" /\ updateStage = "downloading"))
+    /\ (updateLastEffect = "launchRelaunchSwap" => (updateMode = "launchingRelaunchSwap" /\ IsStagedReadyBaseline(updateBaseline)))
     /\ (updateLastEffect = "performSyncSwapOnQuit" => updateMode = "installOnQuitCompleted")
+    /\ ((updatePrevMode = "downloading" /\ updateMode = "downloading" /\ updateLastEvent = "stageAdvanced")
+        => StageIndex(updateStage) >= StageIndex(updatePrevStage))
 
 =============================================================================
