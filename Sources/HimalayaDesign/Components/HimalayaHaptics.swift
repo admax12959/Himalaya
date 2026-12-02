@@ -15,20 +15,31 @@ public enum HimalayaHaptics {
         guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
     }
+
+    @MainActor
+    public static func success() {
+        guard !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion else { return }
+        NSHapticFeedbackManager.defaultPerformer.perform(.levelChange, performanceTime: .now)
+    }
 }
 
-// MARK: - Tactile Press Button Style (transform + opacity only, NO .brightness)
+// MARK: - Tactile Press Button Style (pure scale + opacity, zero subpixel offset)
 
 public struct HimalayaPressButtonStyle: ButtonStyle {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
 
-    public init() {}
+    public let isActive: Bool
+
+    public nonisolated init(isActive: Bool = true) {
+        self.isActive = isActive
+    }
 
     public func makeBody(configuration: Configuration) -> some View {
+        let pressed = configuration.isPressed && isEnabled && isActive
         configuration.label
-            .scaleEffect(configuration.isPressed ? 0.965 : 1.0)
-            .offset(y: configuration.isPressed ? 0.75 : 0.0)
-            .opacity(configuration.isPressed ? 0.86 : 1.0)
-            .animation(HimalayaMotion.press(reduceMotion: reduceMotion), value: configuration.isPressed)
+            .scaleEffect((pressed && !reduceMotion) ? 0.975 : 1.0)
+            .opacity(pressed ? 0.88 : 1.0)
+            .animation(HimalayaMotion.press(reduceMotion: reduceMotion), value: pressed)
     }
 }

@@ -212,6 +212,31 @@ private final class WindowChromeObserverView: NSView {
     }
 }
 
+/// Native macOS `.headerView` vibrancy material used for `MainStageChromeBar` scroll-edge cover.
+public struct HeaderMaterialBackdropView: NSViewRepresentable {
+    public init() {}
+
+    public func makeNSView(context: Context) -> NSVisualEffectView {
+        let view = NSVisualEffectView()
+        view.material = .headerView
+        view.blendingMode = .withinWindow
+        view.state = .followsWindowActiveState
+        return view
+    }
+
+    public func updateNSView(_ nsView: NSVisualEffectView, context: Context) {
+        if nsView.material != .headerView {
+            nsView.material = .headerView
+        }
+        if nsView.blendingMode != .withinWindow {
+            nsView.blendingMode = .withinWindow
+        }
+        if nsView.state != .followsWindowActiveState {
+            nsView.state = .followsWindowActiveState
+        }
+    }
+}
+
 /// Dedicated titlebar drag surface that enables native macOS window dragging & titlebar double-click
 /// without turning on global `window.isMovableByWindowBackground`.
 public struct WindowDragArea: NSViewRepresentable {

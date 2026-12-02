@@ -11,6 +11,58 @@ public enum WorkspaceModuleID: String, CaseIterable, Identifiable, Sendable, Has
     public var id: String { rawValue }
 }
 
+/// Authoritative single source of truth for workspace module icons across both `SidebarNavItem`
+/// and `HimalayaPageScaffold` headers (4 custom vector Marks + Settings `gearshape`).
+public struct WorkspaceModuleIconView: View, Equatable, Sendable {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    public let moduleID: WorkspaceModuleID
+    public let size: CGFloat
+    public let isSelected: Bool
+
+    public nonisolated init(
+        moduleID: WorkspaceModuleID,
+        size: CGFloat = 20,
+        isSelected: Bool = true
+    ) {
+        self.moduleID = moduleID
+        self.size = size
+        self.isSelected = isSelected
+    }
+
+    public nonisolated static func == (lhs: WorkspaceModuleIconView, rhs: WorkspaceModuleIconView) -> Bool {
+        lhs.moduleID == rhs.moduleID
+            && lhs.size == rhs.size
+            && lhs.isSelected == rhs.isSelected
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        switch moduleID {
+        case .proxy:
+            ProxyModuleMark(size: size, isSelected: isSelected)
+        case .antigravity:
+            AntigravityModuleMark(size: size, isSelected: isSelected)
+        case .usage:
+            UsageModuleMark(size: size, isSelected: isSelected)
+        case .logs:
+            LogsModuleMark(size: size, isSelected: isSelected)
+        case .settings:
+            Image(systemName: isSelected ? "gearshape.fill" : "gearshape")
+                .font(.system(size: max(12, size * 0.85), weight: isSelected ? .semibold : .medium))
+                .symbolRenderingMode(.monochrome)
+                .foregroundStyle(
+                    isSelected
+                        ? theme.accent
+                        : HimalayaColor.textSecondary(isDark)
+                )
+                .frame(width: size, height: size)
+                .accessibilityHidden(true)
+        }
+    }
+}
+
 public struct WorkspaceModuleDescriptor: Identifiable, Sendable, Equatable {
     public let id: WorkspaceModuleID
     public let shortcutKey: String
@@ -32,28 +84,8 @@ public struct WorkspaceModuleDescriptor: Identifiable, Sendable, Equatable {
         }
     }
 
-    public func symbolName(isSelected: Bool) -> String {
-        switch id {
-        case .proxy:
-            isSelected
-                ? "point.3.filled.connected.trianglepath.dotted"
-                : "point.3.connected.trianglepath.dotted"
-        case .antigravity:
-            isSelected ? "paperplane.fill" : "paperplane"
-        case .usage:
-            isSelected ? "chart.bar.fill" : "chart.bar"
-        case .logs:
-            isSelected ? "apple.terminal.fill" : "apple.terminal"
-        case .settings:
-            isSelected ? "gearshape.fill" : "gearshape"
-        }
-    }
-
-    @MainActor
-    public func iconView(isSelected: Bool) -> some View {
-        Image(systemName: symbolName(isSelected: isSelected))
-            .font(.system(size: 14.5, weight: isSelected ? .semibold : .medium))
-            .symbolRenderingMode(.hierarchical)
+    public nonisolated func iconView(size: CGFloat = 16, isSelected: Bool = false) -> WorkspaceModuleIconView {
+        WorkspaceModuleIconView(moduleID: id, size: size, isSelected: isSelected)
     }
 }
 

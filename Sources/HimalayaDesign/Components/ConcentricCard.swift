@@ -4,6 +4,7 @@ public import SwiftUI
 
 public struct ConcentricCard<Content: View>: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     private let content: Content
 
@@ -13,6 +14,7 @@ public struct ConcentricCard<Content: View>: View {
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let outerShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardOuter, style: .continuous)
 
         VStack(alignment: .leading, spacing: 0) {
@@ -23,7 +25,10 @@ public struct ConcentricCard<Content: View>: View {
         .background(HimalayaColor.cardSurface(isDark), in: outerShape)
         .overlay(
             outerShape
-                .strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1)
+                .strokeBorder(
+                    HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                    lineWidth: 1
+                )
         )
         .overlay(alignment: .top) {
             Rectangle()
@@ -72,7 +77,7 @@ public struct HimalayaSectionHeader: View {
     }
 }
 
-// MARK: - Reserved Error Slot (fixed height, zero layout jump)
+// MARK: - Reserved Error Slot (legacy fixed height slot retained during transition to HimalayaErrorCardView)
 
 public struct ReservedErrorSlot: View {
     @Environment(\.colorScheme) private var colorScheme
@@ -89,6 +94,7 @@ public struct ReservedErrorSlot: View {
             if let message, !message.isEmpty {
                 HimalayaIcon("exclamationmark.triangle.fill", size: 11.5)
                     .foregroundStyle(HimalayaColor.statusRed(isDark))
+                    .accessibilityHidden(true)
                 Text(message)
                     .font(.system(size: 12, weight: .medium))
                     .foregroundStyle(HimalayaColor.statusRed(isDark))

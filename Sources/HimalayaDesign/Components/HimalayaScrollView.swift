@@ -71,26 +71,30 @@ public enum HimalayaOverlayScroller {
         hidden: Bool = false,
         strategy: LookupStrategy = .enclosingFirst
     ) -> NSView {
-        OverlayScrollerEnforcerNSView(hidden: hidden, strategy: strategy)
+        OverlayScrollerEnforcerNSView(hidden: hidden, strategy: strategy, onScrollOffsetChange: nil)
     }
 }
 
 // MARK: - HimalayaScrollView
 
 /// System-wide macOS scroll container that eliminates legacy 15pt scrollbar gutters
-/// triggered by external mice or "Show scroll bars: Always".
+/// triggered by external mice or "Show scroll bars: Always", and optionally reports
+/// top-relative vertical scroll offsets (negative when scrolled down) for titlebar covers.
 public struct HimalayaScrollView<Content: View>: View {
     public let axes: Axis.Set
     public let indicators: HimalayaScrollIndicatorMode
+    private let onScrollOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
     private let content: Content
 
     public init(
         _ axes: Axis.Set = .vertical,
         indicators: HimalayaScrollIndicatorMode = .overlay,
+        onScrollOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)? = nil,
         @ViewBuilder content: () -> Content
     ) {
         self.axes = axes
         self.indicators = indicators
+        self.onScrollOffsetChange = onScrollOffsetChange
         self.content = content()
     }
 
@@ -100,7 +104,8 @@ public struct HimalayaScrollView<Content: View>: View {
                 .background(
                     OverlayScrollerEnforcerView(
                         hidden: indicators == .hidden,
-                        strategy: .enclosingFirst
+                        strategy: .enclosingFirst,
+                        onScrollOffsetChange: onScrollOffsetChange
                     )
                 )
         }
@@ -117,7 +122,8 @@ public extension View {
         background(
             OverlayScrollerEnforcerView(
                 hidden: hidden,
-                strategy: .siblingFirst
+                strategy: .siblingFirst,
+                onScrollOffsetChange: nil
             )
         )
         .scrollIndicators(hidden ? .hidden : .automatic)
@@ -129,13 +135,18 @@ public extension View {
 private struct OverlayScrollerEnforcerView: NSViewRepresentable {
     let hidden: Bool
     let strategy: HimalayaOverlayScroller.LookupStrategy
+    let onScrollOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
 
     func makeNSView(context: Context) -> OverlayScrollerEnforcerNSView {
-        OverlayScrollerEnforcerNSView(hidden: hidden, strategy: strategy)
+        OverlayScrollerEnforcerNSView(
+            hidden: hidden,
+            strategy: strategy,
+            onScrollOffsetChange: onScrollOffsetChange
+        )
     }
 
     func updateNSView(_ nsView: OverlayScrollerEnforcerNSView, context: Context) {
-        nsView.update(hidden: hidden, strategy: strategy)
+        nsView.update(hidden: hidden, strategy: strategy, onScrollOffsetChange: onScrollOffsetChange)
     }
 }
 
@@ -163,12 +174,20 @@ private final class RescanWorkBag: @unchecked Sendable {
 private final class OverlayScrollerEnforcerNSView: NSView {
     private var hidesScrollers: Bool
     private var strategy: HimalayaOverlayScroller.LookupStrategy
+    private var onScrollOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
     private var isObservingStyleChanges = false
+    private weak var observedClipView: NSClipView?
+    private var lastReportedOffset: CGFloat?
     private let pendingRescans = RescanWorkBag()
 
-    init(hidden: Bool, strategy: HimalayaOverlayScroller.LookupStrategy) {
+    init(
+        hidden: Bool,
+        strategy: HimalayaOverlayScroller.LookupStrategy,
+        onScrollOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
+    ) {
         self.hidesScrollers = hidden
         self.strategy = strategy
+        self.onScrollOffsetChange = onScrollOffsetChange
         super.init(frame: .zero)
     }
 
@@ -195,6 +214,7 @@ private final class OverlayScrollerEnforcerNSView: NSView {
         if newSuperview == nil {
             pendingRescans.cancelAll()
             stopObservingStyleChanges()
+            detachClipViewObserver()
         }
     }
 
@@ -203,6 +223,7 @@ private final class OverlayScrollerEnforcerNSView: NSView {
         if newWindow == nil {
             pendingRescans.cancelAll()
             stopObservingStyleChanges()
+            detachClipViewObserver()
         }
     }
 
@@ -227,9 +248,17 @@ private final class OverlayScrollerEnforcerNSView: NSView {
         enforceIfPossible(allowDeferredRescan: true)
     }
 
-    func update(hidden: Bool, strategy: HimalayaOverlayScroller.LookupStrategy) {
+    func update(
+        hidden: Bool,
+        strategy: HimalayaOverlayScroller.LookupStrategy,
+        onScrollOffsetChange: (@MainActor @Sendable (CGFloat) -> Void)?
+    ) {
         self.hidesScrollers = hidden
         self.strategy = strategy
+        self.onScrollOffsetChange = onScrollOffsetChange
+        if onScrollOffsetChange == nil {
+            detachClipViewObserver()
+        }
         if superview != nil || window != nil {
             startObservingStyleChanges()
         }
@@ -257,6 +286,71 @@ private final class OverlayScrollerEnforcerNSView: NSView {
         isObservingStyleChanges = false
     }
 
+    private func attachClipViewObserver(to clipView: NSClipView) {
+        guard onScrollOffsetChange != nil else {
+            detachClipViewObserver()
+            return
+        }
+        if observedClipView === clipView {
+            reportCurrentScrollOffset(for: clipView)
+            return
+        }
+        detachClipViewObserver()
+        clipView.postsBoundsChangedNotifications = true
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleClipViewBoundsDidChange(_:)),
+            name: NSView.boundsDidChangeNotification,
+            object: clipView
+        )
+        observedClipView = clipView
+        reportCurrentScrollOffset(for: clipView)
+    }
+
+    private func detachClipViewObserver() {
+        if let clipView = observedClipView {
+            NotificationCenter.default.removeObserver(
+                self,
+                name: NSView.boundsDidChangeNotification,
+                object: clipView
+            )
+            observedClipView = nil
+        }
+        lastReportedOffset = nil
+    }
+
+    private func reportCurrentScrollOffset(for clipView: NSClipView) {
+        guard let callback = onScrollOffsetChange else { return }
+        let scrolledDownDistance: CGFloat
+        if let docView = clipView.documentView {
+            if docView.isFlipped {
+                scrolledDownDistance = max(0, clipView.bounds.origin.y + clipView.contentInsets.top)
+            } else {
+                let maxY = max(0, docView.bounds.height - clipView.bounds.height)
+                scrolledDownDistance = max(0, maxY - clipView.bounds.origin.y)
+            }
+        } else {
+            scrolledDownDistance = max(0, clipView.bounds.origin.y)
+        }
+        let offset = -scrolledDownDistance
+        if let last = lastReportedOffset, abs(last - offset) < 0.5 {
+            return
+        }
+        lastReportedOffset = offset
+        callback(offset)
+    }
+
+    @objc
+    private nonisolated func handleClipViewBoundsDidChange(_ notification: Notification) {
+        if Thread.isMainThread {
+            MainActor.assumeIsolated {
+                if let clipView = observedClipView {
+                    reportCurrentScrollOffset(for: clipView)
+                }
+            }
+        }
+    }
+
     @objc
     private nonisolated func handlePreferredScrollerStyleDidChange(_ notification: Notification) {
         if Thread.isMainThread {
@@ -275,6 +369,9 @@ private final class OverlayScrollerEnforcerNSView: NSView {
         let resolved = resolveScrollView()
         if let scrollView = resolved {
             HimalayaOverlayScroller.enforce(on: scrollView, hidden: hidesScrollers)
+            if onScrollOffsetChange != nil {
+                attachClipViewObserver(to: scrollView.contentView)
+            }
         }
 
         let parentHasZeroSize = (superview?.bounds.size ?? .zero) == .zero

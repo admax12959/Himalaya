@@ -16,6 +16,7 @@ struct SidebarRailView: View {
     let onToggleSidebar: @MainActor @Sendable () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.controlActiveState) private var controlActiveState
     @Environment(\.sidebarLayoutProbe) private var layoutProbe
 
     var body: some View {
@@ -29,6 +30,9 @@ struct SidebarRailView: View {
             ? AppShellMetrics.collapsedRailWidth
             : AppShellMetrics.expandedRailWidth
         let wordmarkOpacity: Double = collapsed ? 0 : 1
+        let contentActivityOpacity: Double = controlActiveState == .inactive
+            ? HimalayaOpacity.inactiveWindowSidebar
+            : 1.0
 
         VStack(alignment: .leading, spacing: 0) {
             // Top 40pt native chrome header:
@@ -64,50 +68,53 @@ struct SidebarRailView: View {
             }
             .frame(width: railWidth, height: AppShellMetrics.titlebarHeight, alignment: .leading)
 
-            // Brand lockup: peak mark center locked at x = 38.0pt (26 + 24/2)
-            HStack(spacing: 8) {
-                HimalayaPeakMark(style: .micro, size: 22)
-                    .frame(
-                        width: AppShellMetrics.brandMarkSlotSize,
-                        height: AppShellMetrics.brandMarkSlotSize
-                    )
-
-                HimalayaWordmark(fontSize: 15.5)
-                    .opacity(wordmarkOpacity)
-
-                Spacer(minLength: 0)
-            }
-            .padding(.leading, AppShellMetrics.brandMarkLeadingPadding)
-            .padding(.trailing, AppShellMetrics.railOuterPadding)
-            .padding(.top, 8)
-            .padding(.bottom, 14)
-
-            // Primary workspace modules (DisplayLink-safe @Sendable ForEach)
             VStack(alignment: .leading, spacing: 0) {
-                ForEach(primaryModules) { @Sendable module in
-                    SidebarNavItem(
-                        module: module,
-                        title: module.title(l10n: currentL10n),
-                        isSelected: activeModule == module.id,
-                        isCollapsed: collapsed,
-                        badgeTone: badges[module.id],
-                        onSelect: selectAction
-                    )
+                // Brand lockup: peak mark center locked at x = 38.0pt (26 + 24/2)
+                HStack(spacing: 8) {
+                    HimalayaPeakMark(style: .micro, size: 22)
+                        .frame(
+                            width: AppShellMetrics.brandMarkSlotSize,
+                            height: AppShellMetrics.brandMarkSlotSize
+                        )
+
+                    HimalayaWordmark(fontSize: 15.5)
+                        .opacity(wordmarkOpacity)
+
+                    Spacer(minLength: 0)
                 }
+                .padding(.leading, AppShellMetrics.brandMarkLeadingPadding)
+                .padding(.trailing, AppShellMetrics.railOuterPadding)
+                .padding(.top, 8)
+                .padding(.bottom, 14)
+
+                // Primary workspace modules (DisplayLink-safe @Sendable ForEach)
+                VStack(alignment: .leading, spacing: 0) {
+                    ForEach(primaryModules) { @Sendable module in
+                        SidebarNavItem(
+                            module: module,
+                            title: module.title(l10n: currentL10n),
+                            isSelected: activeModule == module.id,
+                            isCollapsed: collapsed,
+                            badgeTone: badges[module.id],
+                            onSelect: selectAction
+                        )
+                    }
+                }
+
+                Spacer(minLength: 8)
+
+                // Bottom-pinned Settings module
+                SidebarNavItem(
+                    module: settingsModule,
+                    title: settingsModule.title(l10n: currentL10n),
+                    isSelected: activeModule == settingsModule.id,
+                    isCollapsed: collapsed,
+                    badgeTone: badges[settingsModule.id],
+                    onSelect: selectAction
+                )
+                .padding(.bottom, 8)
             }
-
-            Spacer(minLength: 8)
-
-            // Bottom-pinned Settings module
-            SidebarNavItem(
-                module: settingsModule,
-                title: settingsModule.title(l10n: currentL10n),
-                isSelected: activeModule == settingsModule.id,
-                isCollapsed: collapsed,
-                badgeTone: badges[settingsModule.id],
-                onSelect: selectAction
-            )
-            .padding(.bottom, 8)
+            .opacity(contentActivityOpacity)
         }
         .frame(width: AppShellMetrics.expandedRailWidth, alignment: .topLeading)
         .frame(maxHeight: .infinity, alignment: .topLeading)

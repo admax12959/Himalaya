@@ -19,9 +19,13 @@ struct SidebarNavItem: View {
     let onSelect: @MainActor @Sendable (WorkspaceModuleID) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sidebarLayoutProbe) private var layoutProbe
+
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         module: WorkspaceModuleDescriptor,
@@ -41,22 +45,19 @@ struct SidebarNavItem: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let effectiveHovered = isHovered && !isSelected
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let bgColor: Color = if isSelected {
             HimalayaColor.selectedNeutral(isDark)
-        } else if isHovered {
+        } else if effectiveHovered {
             HimalayaColor.hoverNeutral(isDark)
         } else {
             Color.clear
         }
-        let borderColor: Color = isSelected ? HimalayaColor.borderSubtle(isDark) : Color.clear
-        let iconColor: Color = if isSelected {
-            theme.accent
-        } else if isHovered {
-            HimalayaColor.textPrimary(isDark)
-        } else {
-            HimalayaColor.textSecondary(isDark)
-        }
+        let borderColor: Color = isSelected
+            ? HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
+            : Color.clear
         let itemWidth: CGFloat = isCollapsed
             ? AppShellMetrics.collapsedItemWidth
             : AppShellMetrics.expandedItemWidth
@@ -66,12 +67,15 @@ struct SidebarNavItem: View {
         Button(action: triggerSelection) {
             HStack(spacing: 10) {
                 ZStack {
-                    module.iconView(isSelected: isSelected)
-                        .foregroundStyle(iconColor)
-                        .frame(
-                            width: AppShellMetrics.navIconSlotSize,
-                            height: AppShellMetrics.navIconSlotSize
-                        )
+                    WorkspaceModuleIconView(
+                        moduleID: module.id,
+                        size: 16,
+                        isSelected: isSelected
+                    )
+                    .frame(
+                        width: AppShellMetrics.navIconSlotSize,
+                        height: AppShellMetrics.navIconSlotSize
+                    )
 
                     // Collapsed-state corner status dot with exact composited 1.5pt cutout ring
                     if let badgeTone {
@@ -83,7 +87,7 @@ struct SidebarNavItem: View {
                                 .fill(bgColor)
                                 .frame(width: 10, height: 10)
                             Circle()
-                                .fill(Self.badgeColor(for: badgeTone, isDark: isDark))
+                                .fill(badgeTone.color(isDark: isDark))
                                 .frame(width: 7, height: 7)
                         }
                         .offset(x: 8, y: -7)
@@ -104,7 +108,7 @@ struct SidebarNavItem: View {
                 Text(title)
                     .font(.system(size: 13, weight: isSelected ? .semibold : .medium))
                     .foregroundStyle(
-                        isSelected
+                        (isSelected || effectiveHovered)
                             ? HimalayaColor.textPrimary(isDark)
                             : HimalayaColor.textSecondary(isDark)
                     )
@@ -115,7 +119,7 @@ struct SidebarNavItem: View {
 
                 if let badgeTone {
                     Circle()
-                        .fill(Self.badgeColor(for: badgeTone, isDark: isDark))
+                        .fill(badgeTone.color(isDark: isDark))
                         .frame(width: 7, height: 7)
                         .opacity(expandedLabelOpacity)
                 }
@@ -133,12 +137,19 @@ struct SidebarNavItem: View {
             )
             .clipped()
             .background(bgColor, in: shape)
-            .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(borderColor, lineWidth: 1)
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
-        .buttonStyle(HimalayaPressButtonStyle())
+        .buttonStyle(HimalayaPressButtonStyle(isActive: !isSelected))
         .focusEffectDisabled()
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named(AppShellMetrics.coordinateSpaceName))
         } action: { frame in
@@ -149,22 +160,22 @@ struct SidebarNavItem: View {
         .accessibilityIdentifier("sidebar.nav.\(module.id.rawValue)")
         .accessibilityAddTraits(isSelected ? .isSelected : [])
         .help(title)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            guard !isSelected else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerSelection() {
         guard !isSelected else { return }
         HimalayaHaptics.snap()
         onSelect(module.id)
-    }
-
-    private static func badgeColor(for tone: StatusDotTone, isDark: Bool) -> Color {
-        switch tone {
-        case .green: HimalayaColor.statusGreen(isDark)
-        case .amber: HimalayaColor.statusAmber(isDark)
-        case .red: HimalayaColor.statusRed(isDark)
-        case .neutral: HimalayaColor.textTertiary(isDark)
-        }
     }
 }
 
@@ -174,8 +185,13 @@ struct SidebarToggleButton: View {
     let onToggle: @MainActor @Sendable () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sidebarLayoutProbe) private var layoutProbe
+
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         helpText: String,
@@ -187,6 +203,7 @@ struct SidebarToggleButton: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
 
         Button(action: triggerToggle) {
@@ -202,16 +219,23 @@ struct SidebarToggleButton: View {
                     in: shape
                 )
                 .overlay(
-                    shape.strokeBorder(
-                        isHovered ? HimalayaColor.borderSubtle(isDark) : Color.clear,
-                        lineWidth: 1
-                    )
+                    ZStack {
+                        shape.strokeBorder(
+                            isHovered
+                                ? HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
+                                : Color.clear,
+                            lineWidth: 1
+                        )
+                        HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                    }
                 )
                 .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
                 .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .onGeometryChange(for: CGRect.self) { proxy in
             proxy.frame(in: .named(AppShellMetrics.coordinateSpaceName))
         } action: { frame in
@@ -221,6 +245,9 @@ struct SidebarToggleButton: View {
         .accessibilityIdentifier("sidebar.toggle")
         .help(helpText)
         .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerToggle() {

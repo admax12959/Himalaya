@@ -1,10 +1,15 @@
 public import SwiftUI
 
+// MARK: - Feature Explainer Kinds (v2 TOS-Compliant Set)
+
 public enum FeatureDemoKind: Sendable, Equatable {
     case preLaunchGate
     case blockUDP
-    case guardOriginalApp
+    case directOriginalLaunch
+    case networkDiagnosticsScope
 }
+
+// MARK: - Authoritative Popover Trigger State Machine
 
 /// Explicit finite state machine for hover/click progressive-disclosure popover triggers.
 /// Eliminates dual-boolean conflicts: once `pinnedByClick`, hover-exit events are ignored until dismissed.
@@ -61,16 +66,268 @@ public enum PopoverTriggerEvent: Equatable, Sendable {
     case popoverDismissed
 }
 
+// MARK: - Explicit Hover Debounce & Grace State Machine (200ms open / 120ms close)
+
+public enum PopoverHoverPhase: Equatable, Sendable {
+    case idle
+    case armingOpen
+    case activeOnTrigger
+    case closingGrace
+    case activeInsidePopover
+
+    public static let hoverOpenDelayMs: Int = 200
+    public static let hoverCloseGraceMs: Int = 120
+
+    public var isHoveringTrigger: Bool {
+        self == .armingOpen || self == .activeOnTrigger
+    }
+
+    public mutating func transition(_ event: PopoverHoverEvent) -> [PopoverHoverEffect] {
+        let (nextPhase, effects) = Self.next(from: self, on: event)
+        self = nextPhase
+        return effects
+    }
+
+    public static func next(
+        from phase: PopoverHoverPhase,
+        on event: PopoverHoverEvent
+    ) -> (PopoverHoverPhase, [PopoverHoverEffect]) {
+        switch (phase, event) {
+        case (_, .reset):
+            return (.idle, [.cancelTimer])
+
+        case (.idle, .triggerHoverChanged(true)):
+            return (.armingOpen, [.scheduleOpenTimer])
+        case (.idle, .popoverHoverChanged(true)):
+            return (.activeInsidePopover, [.cancelTimer])
+
+        case (.armingOpen, .triggerHoverChanged(false)):
+            return (.idle, [.cancelTimer])
+        case (.armingOpen, .openTimerFired):
+            return (.activeOnTrigger, [.emitTrigger(.hoverChanged(true))])
+        case (.armingOpen, .popoverHoverChanged(true)):
+            return (.activeInsidePopover, [.cancelTimer, .emitTrigger(.hoverChanged(true))])
+
+        case (.activeOnTrigger, .triggerHoverChanged(false)):
+            return (.closingGrace, [.scheduleCloseTimer])
+        case (.activeOnTrigger, .popoverHoverChanged(true)):
+            return (.activeInsidePopover, [.cancelTimer])
+
+        case (.activeInsidePopover, .popoverHoverChanged(false)):
+            return (.closingGrace, [.scheduleCloseTimer])
+        case (.activeInsidePopover, .triggerHoverChanged(true)):
+            return (.activeOnTrigger, [.cancelTimer])
+
+        case (.closingGrace, .triggerHoverChanged(true)):
+            return (.activeOnTrigger, [.cancelTimer])
+        case (.closingGrace, .popoverHoverChanged(true)):
+            return (.activeInsidePopover, [.cancelTimer])
+        case (.closingGrace, .closeTimerFired):
+            return (.idle, [.emitTrigger(.hoverChanged(false))])
+
+        default:
+            return (phase, [.none])
+        }
+    }
+}
+
+public enum PopoverHoverEvent: Equatable, Sendable {
+    case triggerHoverChanged(Bool)
+    case popoverHoverChanged(Bool)
+    case openTimerFired
+    case closeTimerFired
+    case reset
+}
+
+public enum PopoverHoverEffect: Equatable, Sendable {
+    case none
+    case scheduleOpenTimer
+    case cancelTimer
+    case scheduleCloseTimer
+    case emitTrigger(PopoverTriggerEvent)
+}
+
+// MARK: - Unified 24×24pt Visual / 44×44pt Hit-Target Help Popover Trigger
+
+/// Shared `?` progressive-disclosure trigger used by `FeatureDemoTrigger` and Usage methodology popovers.
+/// Enforces unified `24×24pt` circular visual, `44×44pt` hit target, 5 interaction states, and `PopoverHoverPhase`.
+public struct HimalayaHelpPopoverTrigger<PopoverContent: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    public let accessibilityLabelText: String
+    public let helpText: String
+    public let arrowEdge: Edge
+    public let preferDarkPopover: Bool
+    private let popoverContent: () -> PopoverContent
+
+    @State private var triggerState: PopoverTriggerState = .idle
+    @State private var hoverPhase: PopoverHoverPhase = .idle
+    @State private var hoverTimerTask: Task<Void, Never>?
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    public init(
+        accessibilityLabel: String,
+        helpText: String? = nil,
+        arrowEdge: Edge = .trailing,
+        preferDarkPopover: Bool = false,
+        @ViewBuilder content: @escaping () -> PopoverContent
+    ) {
+        self.accessibilityLabelText = accessibilityLabel
+        self.helpText = helpText ?? accessibilityLabel
+        self.arrowEdge = arrowEdge
+        self.preferDarkPopover = preferDarkPopover
+        self.popoverContent = content
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = Circle()
+        let activeHighlight = (hoverPhase.isHoveringTrigger || triggerState.isPresented) && isEnabled
+
+        Button(action: handleClick) {
+            HimalayaIcon("questionmark.circle", size: 13)
+                .foregroundStyle(
+                    activeHighlight
+                        ? HimalayaColor.textPrimary(isDark)
+                        : HimalayaColor.textTertiary(isDark)
+                )
+                .frame(width: 24, height: 24)
+                .background(
+                    activeHighlight ? HimalayaColor.hoverNeutral(isDark) : Color.clear,
+                    in: shape
+                )
+                .overlay(
+                    ZStack {
+                        shape.strokeBorder(
+                            activeHighlight
+                                ? HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
+                                : Color.clear,
+                            lineWidth: 1
+                        )
+                        HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                    }
+                )
+                .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .opacity(isEnabled ? 1.0 : HimalayaOpacity.disabled)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: activeHighlight)
+        .accessibilityLabel(accessibilityLabelText)
+        .help(helpText)
+        .onHover { hovering in
+            guard isEnabled else {
+                applyHoverEvent(.reset)
+                return
+            }
+            guard triggerState != .pinnedByClick else { return }
+            applyHoverEvent(.triggerHoverChanged(hovering))
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+        .onChange(of: triggerState) { _, newState in
+            if newState == .idle {
+                applyHoverEvent(.reset)
+            }
+        }
+        .onDisappear {
+            hoverTimerTask?.cancel()
+            hoverTimerTask = nil
+            hoverPhase = .idle
+        }
+        .popover(isPresented: $triggerState.isPresented, arrowEdge: arrowEdge) {
+            PopoverHoverContainer(
+                preferDarkPopover: preferDarkPopover,
+                onHoverChanged: { hovering in
+                    guard triggerState != .pinnedByClick else { return }
+                    applyHoverEvent(.popoverHoverChanged(hovering))
+                },
+                content: popoverContent
+            )
+        }
+    }
+
+    private func handleClick() {
+        guard isEnabled else { return }
+        HimalayaHaptics.tap()
+        hoverTimerTask?.cancel()
+        hoverTimerTask = nil
+        hoverPhase = .idle
+        triggerState.handle(.clickToggled)
+    }
+
+    private func applyHoverEvent(_ event: PopoverHoverEvent) {
+        let effects = hoverPhase.transition(event)
+        for effect in effects {
+            switch effect {
+            case .none:
+                break
+            case .cancelTimer:
+                hoverTimerTask?.cancel()
+                hoverTimerTask = nil
+            case .scheduleOpenTimer:
+                hoverTimerTask?.cancel()
+                hoverTimerTask = Task { @MainActor in
+                    do {
+                        try await Task.sleep(for: .milliseconds(PopoverHoverPhase.hoverOpenDelayMs))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, triggerState != .pinnedByClick else { return }
+                    applyHoverEvent(.openTimerFired)
+                }
+            case .scheduleCloseTimer:
+                hoverTimerTask?.cancel()
+                hoverTimerTask = Task { @MainActor in
+                    do {
+                        try await Task.sleep(for: .milliseconds(PopoverHoverPhase.hoverCloseGraceMs))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, triggerState != .pinnedByClick else { return }
+                    applyHoverEvent(.closeTimerFired)
+                }
+            case .emitTrigger(let triggerEvent):
+                triggerState.handle(triggerEvent)
+            }
+        }
+    }
+}
+
+private struct PopoverHoverContainer<Content: View>: View {
+    let preferDarkPopover: Bool
+    let onHoverChanged: (Bool) -> Void
+    let content: () -> Content
+
+    var body: some View {
+        if preferDarkPopover {
+            content()
+                .onHover(perform: onHoverChanged)
+                .preferredColorScheme(.dark)
+        } else {
+            content()
+                .onHover(perform: onHoverChanged)
+        }
+    }
+}
+
+// MARK: - Feature Demo Trigger & Dark Card
+
 /// Progressive disclosure hover/click trigger that reveals a dark-surface animated mechanism popover.
 public struct FeatureDemoTrigger: View {
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
 
     public let kind: FeatureDemoKind
     public let title: String
     public let subtitle: String
-
-    @State private var triggerState: PopoverTriggerState = .idle
 
     public init(kind: FeatureDemoKind, title: String, subtitle: String) {
         self.kind = kind
@@ -79,39 +336,21 @@ public struct FeatureDemoTrigger: View {
     }
 
     public var body: some View {
-        let isDark = colorScheme == .dark
-
-        Button(action: handleClick) {
-            HimalayaIcon("questionmark.circle", size: 13)
-                .foregroundStyle(
-                    triggerState.isPresented
-                        ? HimalayaColor.textPrimary(isDark)
-                        : HimalayaColor.textTertiary(isDark)
-                )
-                .frame(width: 24, height: 24)
-                .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
-                .contentShape(Rectangle())
+        let accent = theme.accent
+        HimalayaHelpPopoverTrigger(
+            accessibilityLabel: title,
+            helpText: title,
+            arrowEdge: .trailing,
+            preferDarkPopover: true
+        ) {
+            FeatureDemoPopoverCard(kind: kind, title: title, subtitle: subtitle, accent: accent)
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .accessibilityLabel(title)
-        .onHover(perform: handleHover)
-        .popover(isPresented: $triggerState.isPresented, arrowEdge: .trailing) {
-            FeatureDemoPopoverCard(kind: kind, title: title, subtitle: subtitle, accent: theme.accent)
-        }
-    }
-
-    private func handleClick() {
-        triggerState.handle(.clickToggled)
-    }
-
-    private func handleHover(_ hovering: Bool) {
-        triggerState.handle(.hoverChanged(hovering))
     }
 }
 
 private struct FeatureDemoPopoverCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.controlActiveState) private var controlActiveState
 
     let kind: FeatureDemoKind
     let title: String
@@ -147,15 +386,33 @@ private struct FeatureDemoPopoverCard: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .padding(14)
-        .frame(width: 256)
+        .frame(width: 268)
         .background(Color(red: 0.085, green: 0.095, blue: 0.120))
-        .onAppear(perform: startPulseIfAllowed)
+        .preferredColorScheme(.dark)
+        .onAppear(perform: syncPulseAnimation)
+        .onDisappear(perform: stopPulseAnimation)
+        .onChange(of: reduceMotion) { _, _ in
+            syncPulseAnimation()
+        }
+        .onChange(of: controlActiveState) { _, _ in
+            syncPulseAnimation()
+        }
     }
 
-    private func startPulseIfAllowed() {
-        guard !reduceMotion else { return }
+    private func syncPulseAnimation() {
+        guard !reduceMotion && controlActiveState != .inactive else {
+            stopPulseAnimation()
+            return
+        }
+        pulse = false
         withAnimation(.easeInOut(duration: 1.1).repeatForever(autoreverses: true)) {
             pulse = true
+        }
+    }
+
+    private func stopPulseAnimation() {
+        withAnimation(.linear(duration: 0.01)) {
+            pulse = false
         }
     }
 }
@@ -168,33 +425,46 @@ private struct FeatureDemoVisual: View {
     var body: some View {
         switch kind {
         case .preLaunchGate:
-            HStack(spacing: 12) {
+            HStack(spacing: 10) {
                 FeatureDemoBadge(text: "APP", color: .white.opacity(0.85))
                 Image(systemName: "arrow.right")
                     .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(accent)
                     .offset(x: pulse ? 2 : -2)
-                FeatureDemoBadge(text: "SOCKS5 GATE", color: accent)
+                FeatureDemoBadge(text: "PRE-LAUNCH GATE", color: accent)
                 Image(systemName: "checkmark.shield.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(Color(red: 0.25, green: 0.80, blue: 0.52))
             }
         case .blockUDP:
-            HStack(spacing: 12) {
-                FeatureDemoBadge(text: "UDP / QUIC", color: Color(red: 0.96, green: 0.41, blue: 0.41))
+            HStack(spacing: 10) {
+                FeatureDemoBadge(text: "QUIC / UDP", color: Color(red: 0.96, green: 0.41, blue: 0.41))
                 Image(systemName: "xmark.octagon.fill")
                     .font(.system(size: 13))
                     .foregroundStyle(Color(red: 0.96, green: 0.41, blue: 0.41))
                     .scaleEffect(pulse ? 1.08 : 0.95)
-                FeatureDemoBadge(text: "EACCES", color: .white.opacity(0.72))
+                FeatureDemoBadge(text: "DISABLED", color: .white.opacity(0.76))
             }
-        case .guardOriginalApp:
+        case .directOriginalLaunch:
             HStack(spacing: 10) {
-                FeatureDemoBadge(text: "ORIG", color: .white.opacity(0.65))
-                Image(systemName: "arrow.triangle.2.circlepath")
-                    .font(.system(size: 12, weight: .semibold))
+                FeatureDemoBadge(text: "ORIGINAL", color: .white.opacity(0.85))
+                Image(systemName: "arrow.right")
+                    .font(.system(size: 10, weight: .semibold))
                     .foregroundStyle(accent)
-                FeatureDemoBadge(text: "ISOLATED", color: accent)
+                    .offset(x: pulse ? 2 : -2)
+                FeatureDemoBadge(text: "PROXY FLAGS", color: accent)
+                Image(systemName: "checkmark.seal.fill")
+                    .font(.system(size: 13))
+                    .foregroundStyle(Color(red: 0.25, green: 0.80, blue: 0.52))
+            }
+        case .networkDiagnosticsScope:
+            HStack(spacing: 10) {
+                FeatureDemoBadge(text: "5 PROBES", color: accent)
+                Image(systemName: "waveform.path.ecg")
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(Color(red: 0.25, green: 0.80, blue: 0.52))
+                    .scaleEffect(pulse ? 1.08 : 0.95)
+                FeatureDemoBadge(text: "PUBLIC NET", color: .white.opacity(0.85))
             }
         }
     }

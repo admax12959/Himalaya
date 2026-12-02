@@ -1,5 +1,21 @@
 public import SwiftUI
 
+// MARK: - Explicit 150ms Probing Reveal Phase (taskID-keyed anti-flicker gate)
+
+/// Explicit 150ms anti-flicker reveal phase keyed by monotonic `taskID` / `runID`.
+/// Prevents fast cancel-and-restart sequences from revealing a stale timer on a newer task.
+/// Reserve this for non-`LeadingIndicatorSlot` status text or summary badges; `LeadingIndicatorSlot`
+/// already applies its own single 150ms gate internally.
+public enum ProbingRevealPhase: Equatable, Sendable {
+    case hidden
+    case waiting(taskID: UInt64)
+    case revealed(taskID: UInt64)
+
+    public func isRevealed(for taskID: UInt64) -> Bool {
+        taskID != 0 && self == .revealed(taskID: taskID)
+    }
+}
+
 // MARK: - Fixed 14×14pt Leading Indicator Slot (0px shift, 150ms anti-flicker gate)
 
 /// Idle visual content rendered inside a fixed 14×14pt `LeadingIndicatorSlot`.
@@ -24,6 +40,8 @@ public enum LeadingIndicatorIdleContent: Sendable, Equatable {
 /// - On confirmation, the same `14×14pt` slot transitions in-place to the checkmark icon.
 public struct LeadingIndicatorSlot: View {
     public nonisolated static let slotSize: CGFloat = 14
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let idleContent: LeadingIndicatorIdleContent
     public let isLoading: Bool
@@ -98,6 +116,8 @@ public struct LeadingIndicatorSlot: View {
                 EmptyView()
             }
         }
+        .contentTransition(reduceMotion ? .identity : .symbolEffect(.replace))
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: visual)
         .frame(
             width: visual == .empty ? 0 : Self.slotSize,
             height: visual == .empty ? 0 : Self.slotSize
@@ -150,6 +170,8 @@ private struct LeadingIdleIndicatorView: View {
 // MARK: - Standalone Delayed Loading Spinner (150ms anti-flicker gate, fixed 14×14pt slot)
 
 public struct DelayedLoadingSpinner: View {
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
     public let isLoading: Bool
     public let tint: Color?
 
@@ -175,6 +197,7 @@ public struct DelayedLoadingSpinner: View {
                     .tint(tint)
             }
         }
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: phase)
         .frame(width: LeadingIndicatorSlot.slotSize, height: LeadingIndicatorSlot.slotSize)
         .task(id: isLoading) {
             await updatePhase()

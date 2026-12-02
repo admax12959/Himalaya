@@ -72,6 +72,14 @@ public enum HimalayaColor {
             : Color(red: 0.984, green: 0.986, blue: 0.990)
     }
 
+    /// 100% opaque hover surface pre-composited from `controlSurface` + `hoverNeutral`.
+    /// Eliminates translucent dark bleed-through when hovering filled controls.
+    public static func controlSurfaceHover(_ isDark: Bool) -> Color {
+        isDark
+            ? Color(red: 0.200, green: 0.211, blue: 0.236)
+            : Color(red: 0.945, green: 0.947, blue: 0.950)
+    }
+
     public static func inputSurface(_ isDark: Bool) -> Color {
         isDark
             ? Color(red: 0.090, green: 0.098, blue: 0.118)
@@ -97,7 +105,16 @@ public enum HimalayaColor {
     }
 
     public static func borderSubtle(_ isDark: Bool) -> Color {
-        isDark
+        borderSubtle(isDark, increasedContrast: false)
+    }
+
+    public static func borderSubtle(_ isDark: Bool, increasedContrast: Bool) -> Color {
+        if increasedContrast {
+            return isDark
+                ? Color.white.opacity(0.22)
+                : Color.black.opacity(0.20)
+        }
+        return isDark
             ? Color.white.opacity(0.085)
             : Color.black.opacity(0.075)
     }
@@ -111,7 +128,16 @@ public enum HimalayaColor {
     }
 
     public static func borderControl(_ isDark: Bool) -> Color {
-        isDark
+        borderControl(isDark, increasedContrast: false)
+    }
+
+    public static func borderControl(_ isDark: Bool, increasedContrast: Bool) -> Color {
+        if increasedContrast {
+            return isDark
+                ? Color.white.opacity(0.30)
+                : Color.black.opacity(0.28)
+        }
+        return isDark
             ? Color.white.opacity(0.13)
             : Color.black.opacity(0.12)
     }

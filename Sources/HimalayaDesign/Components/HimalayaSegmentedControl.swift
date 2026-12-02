@@ -1,6 +1,6 @@
 public import SwiftUI
 
-// MARK: - Segmented Control (34pt track, 28pt floating card thumb + 3pt padding, 44pt per-segment hit target)
+// MARK: - Segmented Control (34pt track, 28pt sliding matchedGeometry thumb, 44pt per-segment hit target)
 
 public struct HimalayaSegmentedOption<Value: Hashable & Sendable>: Identifiable, Sendable, Equatable {
     public let id: Value
@@ -14,7 +14,11 @@ public struct HimalayaSegmentedOption<Value: Hashable & Sendable>: Identifiable,
 
 public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
+    @Namespace private var thumbNamespace
 
     public let options: [HimalayaSegmentedOption<Value>]
     @Binding public var selection: Value
@@ -26,9 +30,11 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let selectedValue = selection
         let trackShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let onSelect = makeSelectAction()
+        let namespace = thumbNamespace
 
         HStack(spacing: 0) {
             ForEach(options) { @Sendable option in
@@ -36,6 +42,7 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
                     option: option,
                     isSelected: selectedValue == option.id,
                     isDark: isDark,
+                    namespace: namespace,
                     onSelect: onSelect
                 )
             }
@@ -46,10 +53,14 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
                 .fill(HimalayaColor.segmentedTrack(isDark))
                 .frame(height: HimalayaControlHeight.standard)
                 .overlay(
-                    trackShape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1)
+                    trackShape.strokeBorder(
+                        HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
                 )
                 .allowsHitTesting(false)
         }
+        .opacity(isEnabled ? 1.0 : HimalayaOpacity.disabled)
     }
 
     private func makeSelectAction() -> @MainActor @Sendable (Value) -> Void {
@@ -58,7 +69,7 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
         return { @MainActor newValue in
             guard binding.wrappedValue != newValue else { return }
             HimalayaHaptics.snap()
-            withAnimation(HimalayaMotion.fast(reduceMotion: reduce)) {
+            withAnimation(HimalayaMotion.standard(reduceMotion: reduce)) {
                 binding.wrappedValue = newValue
             }
         }
@@ -66,31 +77,44 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
 }
 
 private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.isEnabled) private var isEnabled
+
     let option: HimalayaSegmentedOption<Value>
     let isSelected: Bool
     let isDark: Bool
+    let namespace: Namespace.ID
     let onSelect: @MainActor @Sendable (Value) -> Void
+
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
         option: HimalayaSegmentedOption<Value>,
         isSelected: Bool,
         isDark: Bool,
+        namespace: Namespace.ID,
         onSelect: @escaping @MainActor @Sendable (Value) -> Void
     ) {
         self.option = option
         self.isSelected = isSelected
         self.isDark = isDark
+        self.namespace = namespace
         self.onSelect = onSelect
     }
 
     var body: some View {
         let thumbShape = RoundedRectangle(cornerRadius: HimalayaRadius.segmentThumb, style: .continuous)
+        let increasedContrast = colorSchemeContrast == .increased
+        let effectiveHovered = isHovered && isEnabled && !isSelected
 
         Button(action: triggerSelection) {
             Text(option.title)
                 .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
                 .foregroundStyle(
-                    isSelected
+                    (isSelected || effectiveHovered)
                         ? HimalayaColor.textPrimary(isDark)
                         : HimalayaColor.textSecondary(isDark)
                 )
@@ -98,20 +122,17 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
                 .padding(.horizontal, 11)
                 .frame(height: 28)
                 .background(
-                    isSelected ? HimalayaColor.cardSurface(isDark) : Color.clear,
-                    in: thumbShape
-                )
-                .overlay(
-                    thumbShape.strokeBorder(
-                        isSelected ? HimalayaColor.borderSubtle(isDark) : Color.clear,
-                        lineWidth: 1
+                    SegmentThumbBackground(
+                        isSelected: isSelected,
+                        isHovered: effectiveHovered,
+                        isDark: isDark,
+                        increasedContrast: increasedContrast,
+                        thumbShape: thumbShape,
+                        namespace: namespace
                     )
                 )
-                .shadow(
-                    color: isSelected ? Color.black.opacity(isDark ? 0.28 : 0.08) : .clear,
-                    radius: 2,
-                    x: 0,
-                    y: 1
+                .overlay(
+                    HimalayaFocusRing(shape: thumbShape, isVisible: isKeyboardFocused)
                 )
                 .padding(.horizontal, 1)
                 .frame(minHeight: HimalayaHitTarget.minimum)
@@ -119,10 +140,58 @@ private struct SegmentOptionButton<Value: Hashable & Sendable>: View {
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .onHover { hovering in
+            guard isEnabled && !isSelected else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerSelection() {
+        guard isEnabled else { return }
         onSelect(option.id)
+    }
+}
+
+private struct SegmentThumbBackground: View {
+    let isSelected: Bool
+    let isHovered: Bool
+    let isDark: Bool
+    let increasedContrast: Bool
+    let thumbShape: RoundedRectangle
+    let namespace: Namespace.ID
+
+    var body: some View {
+        ZStack {
+            if isHovered && !isSelected {
+                thumbShape
+                    .fill(HimalayaColor.hoverNeutral(isDark))
+            }
+            if isSelected {
+                thumbShape
+                    .fill(HimalayaColor.cardSurface(isDark))
+                    .overlay(
+                        thumbShape.strokeBorder(
+                            HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                            lineWidth: 1
+                        )
+                    )
+                    .shadow(
+                        color: Color.black.opacity(isDark ? 0.28 : 0.08),
+                        radius: 2,
+                        x: 0,
+                        y: 1
+                    )
+                    .matchedGeometryEffect(id: "himalayaSegmentThumb", in: namespace)
+            }
+        }
     }
 }

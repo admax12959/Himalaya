@@ -2,30 +2,44 @@ public import SwiftUI
 
 // MARK: - Status Pill (34pt height, Capsule(style: .circular), fixed 14×14pt leading slot, click-to-probe + 1.2s ✓)
 
-public enum StatusDotTone: Sendable, Equatable {
+public enum StatusDotTone: Sendable, Equatable, Hashable {
     case green
     case amber
     case red
     case neutral
+
+    public func color(isDark: Bool) -> Color {
+        switch self {
+        case .green: HimalayaColor.statusGreen(isDark)
+        case .amber: HimalayaColor.statusAmber(isDark)
+        case .red: HimalayaColor.statusRed(isDark)
+        case .neutral: HimalayaColor.textTertiary(isDark)
+        }
+    }
 }
 
 public struct StatusPill: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let tone: StatusDotTone
     public let text: String
     public let isLoading: Bool
     public let isConfirmed: Bool
+    public let isDisabled: Bool
     public let compact: Bool
     public let action: (() -> Void)?
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     public init(
         tone: StatusDotTone,
         text: String,
         isLoading: Bool = false,
         isConfirmed: Bool = false,
+        isDisabled: Bool = false,
         compact: Bool = false,
         action: (() -> Void)? = nil
     ) {
@@ -33,12 +47,14 @@ public struct StatusPill: View {
         self.text = text
         self.isLoading = isLoading
         self.isConfirmed = isConfirmed
+        self.isDisabled = isDisabled
         self.compact = compact
         self.action = action
     }
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let effectiveHovered = isHovered && !isDisabled && !isLoading
 
         if let action {
             Button {
@@ -51,13 +67,27 @@ public struct StatusPill: View {
                     isLoading: isLoading,
                     isConfirmed: isConfirmed,
                     compact: compact,
-                    isHovered: isHovered,
+                    isHovered: effectiveHovered,
+                    isKeyboardFocused: isKeyboardFocused,
                     isDark: isDark
                 )
             }
             .buttonStyle(HimalayaPressButtonStyle())
             .focusEffectDisabled()
-            .onHover { isHovered = $0 }
+            .focused($isFocused)
+            .disabled(isDisabled || isLoading)
+            .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+            .onHover { hovering in
+                guard !isDisabled && !isLoading else {
+                    isHovered = false
+                    return
+                }
+                isHovered = hovering
+            }
+            .onChange(of: isFocused) { _, focused in
+                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+            }
         } else {
             StatusPillContent(
                 tone: tone,
@@ -66,6 +96,7 @@ public struct StatusPill: View {
                 isConfirmed: isConfirmed,
                 compact: compact,
                 isHovered: false,
+                isKeyboardFocused: false,
                 isDark: isDark
             )
         }
@@ -73,22 +104,21 @@ public struct StatusPill: View {
 }
 
 private struct StatusPillContent: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
     let tone: StatusDotTone
     let text: String
     let isLoading: Bool
     let isConfirmed: Bool
     let compact: Bool
     let isHovered: Bool
+    let isKeyboardFocused: Bool
     let isDark: Bool
 
     var body: some View {
         let shape = Capsule(style: .circular)
-        let dotColor: Color = switch tone {
-        case .green: HimalayaColor.statusGreen(isDark)
-        case .amber: HimalayaColor.statusAmber(isDark)
-        case .red: HimalayaColor.statusRed(isDark)
-        case .neutral: HimalayaColor.textTertiary(isDark)
-        }
+        let increasedContrast = colorSchemeContrast == .increased
+        let dotColor = tone.color(isDark: isDark)
 
         HStack(spacing: 6) {
             LeadingIndicatorSlot(
@@ -109,14 +139,21 @@ private struct StatusPillContent: View {
         .frame(minWidth: compact ? nil : 168, alignment: .leading)
         .frame(height: HimalayaControlHeight.standard)
         .background(
-            isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+            isHovered
+                ? HimalayaColor.controlSurfaceHover(isDark)
+                : HimalayaColor.controlSurface(isDark),
             in: shape
         )
         .overlay(
-            shape.strokeBorder(
-                isConfirmed ? HimalayaColor.statusGreen(isDark).opacity(0.65) : HimalayaColor.borderControl(isDark),
-                lineWidth: 1
-            )
+            ZStack {
+                shape.strokeBorder(
+                    isConfirmed
+                        ? HimalayaColor.statusGreen(isDark).opacity(0.65)
+                        : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                    lineWidth: 1
+                )
+                HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+            }
         )
         .frame(minHeight: HimalayaHitTarget.minimum)
         .contentShape(Rectangle())
@@ -127,6 +164,7 @@ private struct StatusPillContent: View {
 
 public struct ProtocolBadge: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     public let label: String
     public let reachable: Bool?
@@ -138,6 +176,7 @@ public struct ProtocolBadge: View {
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let shape = Capsule(style: .circular)
         let dotColor: Color = switch reachable {
         case .some(true): HimalayaColor.statusGreen(isDark)
@@ -156,6 +195,11 @@ public struct ProtocolBadge: View {
         .padding(.horizontal, 9)
         .frame(height: HimalayaControlHeight.badge)
         .background(HimalayaColor.segmentedTrack(isDark), in: shape)
-        .overlay(shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+        .overlay(
+            shape.strokeBorder(
+                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                lineWidth: 1
+            )
+        )
     }
 }

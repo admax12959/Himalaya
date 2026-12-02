@@ -8,14 +8,14 @@ public enum HimalayaPeakMarkStyle: Sendable, Equatable {
 
 /// Frameless geometric Real Everest North Face (Alpenglow Crest) brand mark.
 /// Rendered with pure `nonisolated` `Shape` paths so DisplayLink off-main rasterization never hits actor assertions.
-public struct HimalayaPeakMark: View, Equatable {
+public struct HimalayaPeakMark: View, Equatable, Sendable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
 
     public let style: HimalayaPeakMarkStyle
     public let size: CGFloat
 
-    public init(style: HimalayaPeakMarkStyle = .micro, size: CGFloat = 20) {
+    public nonisolated init(style: HimalayaPeakMarkStyle = .micro, size: CGFloat = 20) {
         self.style = style
         self.size = size
     }

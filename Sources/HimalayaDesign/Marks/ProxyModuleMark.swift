@@ -2,14 +2,14 @@ public import SwiftUI
 
 /// Custom 16x16pt monochrome geometric latitude/longitude globe mark for the Proxy module.
 /// Rendered with pure `nonisolated` `Shape` paths for GPU vector caching and DisplayLink safety.
-public struct ProxyModuleMark: View, Equatable {
+public struct ProxyModuleMark: View, Equatable, Sendable {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
 
     public let size: CGFloat
     public let isSelected: Bool
 
-    public init(size: CGFloat = 16, isSelected: Bool = false) {
+    public nonisolated init(size: CGFloat = 16, isSelected: Bool = false) {
         self.size = size
         self.isSelected = isSelected
     }

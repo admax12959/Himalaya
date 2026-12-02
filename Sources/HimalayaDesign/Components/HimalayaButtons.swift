@@ -17,6 +17,7 @@ public enum HimalayaPrimaryButtonSize: Sendable, Equatable {
 public struct HimalayaPrimaryButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let title: String
     public let systemImage: String?
@@ -28,6 +29,8 @@ public struct HimalayaPrimaryButton: View {
     public let action: () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     private var iconSize: CGFloat {
         size == .hero ? 14 : 12
@@ -58,6 +61,7 @@ public struct HimalayaPrimaryButton: View {
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let fillColor = isConfirmed ? HimalayaColor.statusGreen(isDark) : theme.accent
         let fgColor = isConfirmed ? Color.white : theme.accentForeground
+        let effectiveHovered = isHovered && !isDisabled && !isLoading
         let idleIndicator: LeadingIndicatorIdleContent = systemImage.map {
             .symbol(name: $0, size: iconSize)
         } ?? .none
@@ -81,16 +85,32 @@ public struct HimalayaPrimaryButton: View {
             .padding(.horizontal, size == .hero ? 18 : 14)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .frame(height: size.visualHeight)
-            .background(fillColor.opacity((isHovered && !isDisabled && !isLoading) ? 0.92 : 1.0), in: shape)
-            .overlay(shape.strokeBorder(Color.white.opacity(isDark ? 0.14 : 0.22), lineWidth: 1))
+            .background(fillColor.opacity(effectiveHovered ? 0.92 : 1.0), in: shape)
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(Color.white.opacity(isDark ? 0.14 : 0.22), lineWidth: 1)
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused, isSolidSurface: true)
+                }
+            )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
-        .onHover { isHovered = $0 }
+        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .onHover { hovering in
+            guard !isDisabled && !isLoading else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerAction() {
@@ -103,6 +123,8 @@ public struct HimalayaPrimaryButton: View {
 
 public struct HimalayaSecondaryButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let title: String
     public let systemImage: String?
@@ -113,6 +135,8 @@ public struct HimalayaSecondaryButton: View {
     public let action: () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     public init(
         _ title: String,
@@ -134,8 +158,10 @@ public struct HimalayaSecondaryButton: View {
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let green = HimalayaColor.statusGreen(isDark)
+        let effectiveHovered = isHovered && !isDisabled && !isLoading
         let idleIndicator: LeadingIndicatorIdleContent = systemImage.map {
             .symbol(name: $0, size: 12, color: HimalayaColor.textSecondary(isDark))
         } ?? .none
@@ -159,23 +185,41 @@ public struct HimalayaSecondaryButton: View {
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .frame(height: HimalayaControlHeight.standard)
             .background(
-                (isHovered && !isDisabled && !isLoading) ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                effectiveHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
                 in: shape
             )
             .overlay(
-                shape.strokeBorder(
-                    isConfirmed ? green.opacity(0.65) : HimalayaColor.borderControl(isDark),
-                    lineWidth: 1
-                )
+                ZStack {
+                    shape.strokeBorder(
+                        isConfirmed
+                            ? green.opacity(0.65)
+                            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
-        .onHover { isHovered = $0 }
+        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .onHover { hovering in
+            guard !isDisabled && !isLoading else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerAction() {
@@ -188,15 +232,20 @@ public struct HimalayaSecondaryButton: View {
 
 public struct QuickFillPillButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let title: String
     public let confirmedLabel: String?
     public let systemImage: String
     public let isLoading: Bool
     public let isConfirmed: Bool
+    public let isDisabled: Bool
     public let action: () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     public init(
         _ title: String,
@@ -204,6 +253,7 @@ public struct QuickFillPillButton: View {
         systemImage: String,
         isLoading: Bool = false,
         isConfirmed: Bool = false,
+        isDisabled: Bool = false,
         action: @escaping () -> Void
     ) {
         self.title = title
@@ -211,13 +261,16 @@ public struct QuickFillPillButton: View {
         self.systemImage = systemImage
         self.isLoading = isLoading
         self.isConfirmed = isConfirmed
+        self.isDisabled = isDisabled
         self.action = action
     }
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let green = HimalayaColor.statusGreen(isDark)
+        let effectiveHovered = isHovered && !isDisabled && !isLoading
 
         Button(action: triggerAction) {
             HStack(spacing: 6) {
@@ -250,23 +303,41 @@ public struct QuickFillPillButton: View {
             .padding(.horizontal, 10)
             .frame(height: HimalayaControlHeight.standard)
             .background(
-                (isHovered && !isLoading) ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                effectiveHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
                 in: shape
             )
             .overlay(
-                shape.strokeBorder(
-                    isConfirmed ? green.opacity(0.70) : HimalayaColor.borderControl(isDark),
-                    lineWidth: 1
-                )
+                ZStack {
+                    shape.strokeBorder(
+                        isConfirmed
+                            ? green.opacity(0.70)
+                            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
-        .disabled(isLoading)
-        .opacity(1.0) // Anti-flicker rule: never dim sibling or self during fast <150ms probe
-        .onHover { isHovered = $0 }
+        .focused($isFocused)
+        .disabled(isDisabled || isLoading)
+        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .onHover { hovering in
+            guard !isDisabled && !isLoading else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerAction() {
@@ -279,6 +350,8 @@ public struct QuickFillPillButton: View {
 
 public struct HimalayaIconButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let systemImage: String
     public let helpText: String
@@ -288,6 +361,8 @@ public struct HimalayaIconButton: View {
     public let action: () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     public init(
         systemImage: String,
@@ -307,8 +382,10 @@ public struct HimalayaIconButton: View {
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let green = HimalayaColor.statusGreen(isDark)
+        let effectiveHovered = isHovered && !isDisabled && !isLoading
 
         Button(action: triggerAction) {
             LeadingIndicatorSlot(
@@ -325,25 +402,43 @@ public struct HimalayaIconButton: View {
             )
             .frame(width: HimalayaControlHeight.standard, height: HimalayaControlHeight.standard)
             .background(
-                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                effectiveHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
                 in: shape
             )
             .overlay(
-                shape.strokeBorder(
-                    isConfirmed ? green.opacity(0.65) : HimalayaColor.borderControl(isDark),
-                    lineWidth: 1
-                )
+                ZStack {
+                    shape.strokeBorder(
+                        isConfirmed
+                            ? green.opacity(0.65)
+                            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
             )
             .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
+        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .accessibilityLabel(helpText)
         .help(helpText)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            guard !isDisabled && !isLoading else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerAction() {
@@ -356,26 +451,35 @@ public struct HimalayaIconButton: View {
 
 public struct HimalayaMenuButton<MenuContent: View>: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let title: String
     public let truncationMode: Text.TruncationMode
+    public let isDisabled: Bool
     private let menuContent: MenuContent
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     public init(
         _ title: String,
         truncationMode: Text.TruncationMode = .tail,
+        isDisabled: Bool = false,
         @ViewBuilder content: () -> MenuContent
     ) {
         self.title = title
         self.truncationMode = truncationMode
+        self.isDisabled = isDisabled
         self.menuContent = content()
     }
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let effectiveHovered = isHovered && !isDisabled
 
         Menu {
             menuContent
@@ -389,22 +493,47 @@ public struct HimalayaMenuButton<MenuContent: View>: View {
                 Spacer(minLength: 4)
                 HimalayaIcon("chevron.up.chevron.down", size: 10.5)
                     .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .accessibilityHidden(true)
             }
             .padding(.horizontal, 11)
             .frame(height: HimalayaControlHeight.standard)
             .background(
-                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                effectiveHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
                 in: shape
             )
-            .overlay(shape.strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1))
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
-        .buttonStyle(.plain)
+        .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
-        .onHover { isHovered = $0 }
+        .focused($isFocused)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .accessibilityLabel(title)
+        .onHover { hovering in
+            guard !isDisabled else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }
 
@@ -412,6 +541,8 @@ public struct HimalayaMenuButton<MenuContent: View>: View {
 
 public struct HimalayaIconMenuButton<MenuContent: View>: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let systemImage: String
     public let helpText: String
@@ -419,6 +550,8 @@ public struct HimalayaIconMenuButton<MenuContent: View>: View {
     private let menuContent: MenuContent
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     public init(
         systemImage: String,
@@ -434,7 +567,9 @@ public struct HimalayaIconMenuButton<MenuContent: View>: View {
 
     public var body: some View {
         let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let effectiveHovered = isHovered && !isDisabled
 
         Menu {
             menuContent
@@ -443,22 +578,43 @@ public struct HimalayaIconMenuButton<MenuContent: View>: View {
                 .foregroundStyle(HimalayaColor.textSecondary(isDark))
                 .frame(width: HimalayaControlHeight.standard, height: HimalayaControlHeight.standard)
                 .background(
-                    (isHovered && !isDisabled) ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                    effectiveHovered
+                        ? HimalayaColor.controlSurfaceHover(isDark)
+                        : HimalayaColor.controlSurface(isDark),
                     in: shape
                 )
-                .overlay(shape.strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1))
+                .overlay(
+                    ZStack {
+                        shape.strokeBorder(
+                            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                            lineWidth: 1
+                        )
+                        HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                    }
+                )
                 .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
                 .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
-        .buttonStyle(.plain)
+        .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .focused($isFocused)
         .disabled(isDisabled)
-        .opacity(isDisabled ? 0.48 : 1.0)
+        .opacity(isDisabled ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
         .accessibilityLabel(helpText)
         .help(helpText)
-        .onHover { isHovered = $0 }
+        .onHover { hovering in
+            guard !isDisabled else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }
 
@@ -471,6 +627,7 @@ public enum HimalayaDestructiveButtonStyle: Sendable, Equatable {
 
 public struct HimalayaDestructiveButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     public let title: String
     public let systemImage: String?
@@ -481,6 +638,8 @@ public struct HimalayaDestructiveButton: View {
     public let action: () -> Void
 
     @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     public init(
         _ title: String,
@@ -542,15 +701,35 @@ public struct HimalayaDestructiveButton: View {
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .frame(height: HimalayaControlHeight.standard)
             .background(bgColor, in: shape)
-            .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(borderColor, lineWidth: 1)
+                    HimalayaFocusRing(
+                        shape: shape,
+                        isVisible: isKeyboardFocused,
+                        isSolidSurface: prominence == .solid
+                    )
+                }
+            )
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .focused($isFocused)
         .disabled(isDisabled || isLoading)
-        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
-        .onHover { isHovered = $0 }
+        .opacity(isDisabled && !isLoading ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .onHover { hovering in
+            guard !isDisabled && !isLoading else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 
     private func triggerAction() {
