@@ -1247,6 +1247,178 @@ struct UpdaterContractTests {
         #expect(afterMtime > beforeMtime, "Expected sync-on-quit swap to refresh target bundle mtime")
     }
 
+    @Test("Process-wide Zero-Double-Swap mutex blocks duplicate and concurrent swaps for the same targetAppURL while releasing failed attempts")
+    func zeroDoubleSwapProcessMutexRegression() async throws {
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-double-swap-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        // 1. Sequential duplicate swap + lock release on failed verification + cross-path relaunch block
+        let liveApp = tempDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        try makeSignedMinimalApp(
+            at: liveApp,
+            version: "0.5.1",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+
+        let stagingDir1 = tempDir.appendingPathComponent("staged-1", isDirectory: true)
+        let stagedApp1 = stagingDir1.appendingPathComponent("bundles/v0.5.2/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: stagedApp1.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(
+            at: stagedApp1,
+            version: "0.5.2",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let hashes1 = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedApp1)
+
+        // 1a. A failed attempt (tampered hash) must release the mutex so a valid retry succeeds
+        var brokenHashes = hashes1
+        brokenHashes["Contents/Info.plist"] = String(repeating: "0", count: 64)
+        let brokenManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "a", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2/Himalaya.app",
+            criticalFileHashes: brokenHashes
+        )
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: brokenManifest,
+            stagedAppURL: stagedApp1,
+            stagingRootURL: stagingDir1,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
+        ))
+
+        // 1b. First valid swap succeeds and permanently claims `liveApp.path` for this process
+        let validManifest1 = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "b", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2/Himalaya.app",
+            criticalFileHashes: hashes1
+        )
+        #expect(GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: validManifest1,
+            stagedAppURL: stagedApp1,
+            stagingRootURL: stagingDir1,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
+        ))
+        let swappedPlist1 = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        #expect(swappedPlist1.contains("<string>0.5.2</string>"))
+
+        // 1c. Second valid sync-on-quit swap targeting the exact same `liveApp` MUST be blocked fail-closed
+        let stagingDir2 = tempDir.appendingPathComponent("staged-2", isDirectory: true)
+        let stagedApp2 = stagingDir2.appendingPathComponent("bundles/v0.5.3/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: stagedApp2.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(
+            at: stagedApp2,
+            version: "0.5.3",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let hashes2 = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: stagedApp2)
+        let validManifest2 = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.3"),
+            dmgSHA256: String(repeating: "c", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.3/Himalaya.app",
+            criticalFileHashes: hashes2
+        )
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: validManifest2,
+            stagedAppURL: stagedApp2,
+            stagingRootURL: stagingDir2,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.2"
+        ))
+        let stillV052 = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        #expect(stillV052.contains("<string>0.5.2</string>"))
+        #expect(fm.fileExists(atPath: stagedApp2.path))
+
+        // 1d. Relaunch swap targeting the already-swapped `liveApp` MUST throw swapScriptLaunchFailed without spawning
+        let scriptsDir = tempDir.appendingPathComponent("scripts", isDirectory: true)
+        await #expect(throws: GitHubReleaseUpdaterError.swapScriptLaunchFailed(
+            "An atomic update swap is already in progress or completed for this application bundle"
+        )) {
+            _ = try await GitHubReleaseUpdater.scheduleStagedRelaunchSwap(
+                manifest: validManifest2,
+                stagedAppURL: stagedApp2,
+                stagingRootURL: stagingDir2,
+                currentBundleURL: liveApp,
+                swapScriptsDirectoryURL: scriptsDir
+            )
+        }
+        let leftoverScripts = (try? fm.contentsOfDirectory(atPath: scriptsDir.path)) ?? []
+        #expect(leftoverScripts.isEmpty, "Blocked relaunch swap must not leave a swap script behind")
+
+        // 2. Concurrent sync-on-quit swaps targeting a separate isolated `targetAppURL` must allow strictly 1 swap
+        let concurrentLiveApp = tempDir.appendingPathComponent("ConcurrentHimalaya.app", isDirectory: true)
+        try makeSignedMinimalApp(
+            at: concurrentLiveApp,
+            version: "0.5.1",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+
+        let raceDirA = tempDir.appendingPathComponent("race-a", isDirectory: true)
+        let raceAppA = raceDirA.appendingPathComponent("bundles/v0.5.2/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: raceAppA.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(at: raceAppA, version: "0.5.2", bundleIdentifier: "dev.himalaya.macos", tempWorkDir: tempDir)
+        let raceManifestA = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "d", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2/Himalaya.app",
+            criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: raceAppA)
+        )
+
+        let raceDirB = tempDir.appendingPathComponent("race-b", isDirectory: true)
+        let raceAppB = raceDirB.appendingPathComponent("bundles/v0.5.3/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: raceAppB.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(at: raceAppB, version: "0.5.3", bundleIdentifier: "dev.himalaya.macos", tempWorkDir: tempDir)
+        let raceManifestB = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.3"),
+            dmgSHA256: String(repeating: "e", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.3/Himalaya.app",
+            criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: raceAppB)
+        )
+
+        let candidates: [(StagedUpdateManifest, URL, URL)] = [
+            (raceManifestA, raceAppA, raceDirA),
+            (raceManifestB, raceAppB, raceDirB)
+        ]
+
+        let outcomes: [Bool] = await withCheckedContinuation { continuation in
+            let startGate = DispatchSemaphore(value: 0)
+            let resultsLock = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+            let group = DispatchGroup()
+
+            for (manifest, appURL, rootURL) in candidates {
+                group.enter()
+                DispatchQueue.global(qos: .userInitiated).async {
+                    defer { group.leave() }
+                    startGate.wait()
+                    let swapped = GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                        manifest: manifest,
+                        stagedAppURL: appURL,
+                        stagingRootURL: rootURL,
+                        currentBundleURL: concurrentLiveApp,
+                        currentVersionString: "0.5.1"
+                    )
+                    resultsLock.withLock { $0.append(swapped) }
+                }
+            }
+            startGate.signal()
+            startGate.signal()
+            group.notify(queue: .global(qos: .userInitiated)) {
+                continuation.resume(returning: resultsLock.withLock { $0 })
+            }
+        }
+        #expect(outcomes.count == 2)
+        #expect(outcomes.filter { $0 }.count == 1, "Expected exactly 1 concurrent swap to succeed, got \(outcomes)")
+        #expect(outcomes.filter { !$0 }.count == 1, "Expected exactly 1 concurrent swap to be blocked, got \(outcomes)")
+    }
+
     // MARK: - GitHubReleaseUpdater Security Hardening Contracts
 
     @Test("GitHubReleaseUpdater hardens symlink parents, PlugIns/Resources/FIFO/framework-symlink manifests, sha256Hex O_NOFOLLOW, and fail-closed missing currentBundleURL")

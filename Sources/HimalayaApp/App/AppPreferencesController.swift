@@ -152,10 +152,35 @@ public final class AppPreferencesController {
 
         if enableDiskPersistence
             && overridePreferences == nil
-            && Bundle.main.bundlePath.hasSuffix(".app")
+            && Self.isEligibleForLaunchAtLoginReconciliation(bundleURL: Bundle.main.bundleURL)
         {
             reconcileLaunchAtLoginWithSystem(persistedEnabled: initial.launchAtLogin)
         }
+    }
+
+    internal static func isEligibleForLaunchAtLoginReconciliation(
+        bundleURL: URL,
+        homeDirectoryURL: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let standardized = bundleURL.standardizedFileURL
+        guard standardized.pathExtension.lowercased() == "app" else { return false }
+
+        let candidatePaths = [standardized.path, standardized.resolvingSymlinksInPath().path]
+        for path in candidatePaths {
+            if path == "/Volumes" || path.hasPrefix("/Volumes/") {
+                return false
+            }
+            if path.contains("/AppTranslocation/") || path.contains("/.build/") || path.contains("/DerivedData/") {
+                return false
+            }
+        }
+
+        let userApplicationsPrefix = homeDirectoryURL
+            .standardizedFileURL
+            .appendingPathComponent("Applications", isDirectory: true)
+            .path + "/"
+        let path = standardized.path
+        return path.hasPrefix("/Applications/") || path.hasPrefix(userApplicationsPrefix)
     }
 
     /// Computed immutable snapshot for disk serialization and `--cli-status`.

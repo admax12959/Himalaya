@@ -239,30 +239,56 @@ public final class AppUpdateViewModel {
     /// Resolves a concrete outbound route, running a lightweight local proxy probe (`1500ms`)
     /// when external proxy mode has not yet been probed (`probeMode == .manual` / `.unprobed` / `.stale`).
     public func resolveEffectiveRouteAsync() async -> ResolvedUpdateNetworkRoute {
-        let initialDecision = resolveUpdateNetworkRoute()
-        switch initialDecision {
-        case .systemProxy:
-            return .route(.systemProxy)
-        case .appProxy(let config, let transport):
-            return .route(.appProxy(config, transport: Self.mapTransport(transport)))
-        case .blockedFailClosed:
-            return .blockedFailClosed
-        case .needsExternalProbe(let config):
-            let probed = await ProxyHealthProbe.probe(config: config, timeoutMs: 1500)
-            let projected = Self.projectProbeReport(probed)
-            let resolvedDecision = resolveUpdateNetworkRoute(overrideProbeReport: projected)
-            switch resolvedDecision {
+        let maxProbeAttempts = 3
+        for attempt in 0..<maxProbeAttempts {
+            let initialDecision = resolveUpdateNetworkRoute()
+            switch initialDecision {
             case .systemProxy:
                 return .route(.systemProxy)
-            case .appProxy(let resolvedConfig, let transport):
-                return .route(.appProxy(resolvedConfig, transport: Self.mapTransport(transport)))
+            case .appProxy(let config, let transport):
+                return .route(.appProxy(config, transport: Self.mapTransport(transport)))
             case .blockedFailClosed:
                 return .blockedFailClosed
-            case .needsExternalProbe:
-                let policy = preferencesController?.updateProxyPolicy ?? .automatic
-                return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
+            case .needsExternalProbe(let config):
+                let probed = await ProxyHealthProbe.probe(config: config, timeoutMs: 1500)
+                if Task.isCancelled {
+                    let policy = preferencesController?.updateProxyPolicy ?? .automatic
+                    return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
+                }
+                // Do not apply a stale probe result from an older config if the user edited proxy config in-flight.
+                if proxyHub?.config != config {
+                    if attempt + 1 < maxProbeAttempts {
+                        continue
+                    }
+                    switch resolveUpdateNetworkRoute(overrideProbeReport: nil) {
+                    case .systemProxy:
+                        return .route(.systemProxy)
+                    case .appProxy(let currentConfig, let transport):
+                        return .route(.appProxy(currentConfig, transport: Self.mapTransport(transport)))
+                    case .blockedFailClosed:
+                        return .blockedFailClosed
+                    case .needsExternalProbe:
+                        let policy = preferencesController?.updateProxyPolicy ?? .automatic
+                        return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
+                    }
+                }
+                let projected = Self.projectProbeReport(probed)
+                let resolvedDecision = resolveUpdateNetworkRoute(overrideProbeReport: projected)
+                switch resolvedDecision {
+                case .systemProxy:
+                    return .route(.systemProxy)
+                case .appProxy(let resolvedConfig, let transport):
+                    return .route(.appProxy(resolvedConfig, transport: Self.mapTransport(transport)))
+                case .blockedFailClosed:
+                    return .blockedFailClosed
+                case .needsExternalProbe:
+                    let policy = preferencesController?.updateProxyPolicy ?? .automatic
+                    return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
+                }
             }
         }
+        let policy = preferencesController?.updateProxyPolicy ?? .automatic
+        return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
     }
 
     private static func projectProbeReport(_ report: ProxyHealthReport?) -> AppUpdateProxyProbeReport? {
@@ -346,12 +372,30 @@ public final class AppUpdateViewModel {
 
         Task { [weak self] in
             guard let self else { return }
-            await self.service.clearBackoff()
+            if hadProxyBlock {
+                await self.service.clearBackoff()
+            }
+
+            let backoffElapsed: Bool
+            if hadProxyBlock {
+                backoffElapsed = true
+            } else {
+                backoffElapsed = await self.service.isBackoffElapsed()
+            }
+
+            let isInBackoff: Bool
+            if case .backoff = self.machine.state {
+                isInBackoff = true
+            } else {
+                isInBackoff = false
+            }
 
             let autoCheck = self.preferencesController?.autoCheckForUpdates ?? true
             let autoDownload = self.preferencesController?.autoDownloadUpdates ?? true
             let shouldResumeDownload = autoCheck
                 && autoDownload
+                && backoffElapsed
+                && !isInBackoff
                 && !self.machine.isBusy
                 && !self.machine.state.isTerminalSwapLocked
                 && self.availableRelease != nil
@@ -460,6 +504,9 @@ public final class AppUpdateViewModel {
         let effect = machine.transition(event: .appWillTerminate(isPoweringOff: isSystemPoweringOff))
         syncSidebarBadgeTone()
         guard effect == .performSyncSwapOnQuit else { return }
+        activeTask?.cancel()
+        activeTask = nil
+        _ = nextGeneration()
         guard let manifest = stagedManifest, let stagedURL = stagedAppURL else { return }
 
         _ = GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
@@ -659,7 +706,6 @@ public final class AppUpdateViewModel {
                         self.execute(effect: nextEffect)
 
                     case .available(let release):
-                        self.clearUpToDateConfirmation()
                         self.errorMessage = nil
                         self.availableRelease = release
                         let autoDownloadEnabled = (self.preferencesController?.autoCheckForUpdates ?? true)
@@ -673,6 +719,11 @@ public final class AppUpdateViewModel {
                                 supersedesStaged: supersedesStaged
                             )
                         )
+                        if origin == .manual && alreadyStagedSameOrNewer && !supersedesStaged {
+                            self.flashUpToDateConfirmation()
+                        } else {
+                            self.clearUpToDateConfirmation()
+                        }
                         self.syncSidebarBadgeTone()
                         self.logApp(.info, "Update available: \(release.tagName) (\(release.dmgAsset.name))")
                         self.execute(effect: nextEffect)
