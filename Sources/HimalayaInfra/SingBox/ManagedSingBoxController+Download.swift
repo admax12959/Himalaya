@@ -9,7 +9,7 @@ extension ManagedSingBoxController {
 
     private static var appMarketingVersion: String {
         (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            .flatMap { $0.isEmpty ? nil : $0 } ?? "0.6.0"
+            .flatMap { $0.isEmpty ? nil : $0 } ?? "0.6.1"
     }
 
     private static var himalayaUserAgent: String {

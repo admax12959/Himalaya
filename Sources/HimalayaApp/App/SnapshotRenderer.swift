@@ -282,8 +282,8 @@ public enum SnapshotRenderer {
         )
         let updateVM = AppUpdateViewModel(
             enableIO: false,
-            overrideVersion: "0.6.0",
-            overrideBuild: "60"
+            overrideVersion: "0.6.1",
+            overrideBuild: "61"
         )
 
         let l10n = prefsCtrl.l10n

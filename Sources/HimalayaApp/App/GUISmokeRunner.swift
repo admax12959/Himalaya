@@ -195,8 +195,8 @@ private final class GUISmokeState {
         )
         self.appUpdateViewModel = AppUpdateViewModel(
             enableIO: false,
-            overrideVersion: "0.6.0",
-            overrideBuild: "60"
+            overrideVersion: "0.6.1",
+            overrideBuild: "61"
         )
         self.navigation = WorkspaceNavigationState()
     }
