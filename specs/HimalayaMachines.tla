@@ -2,176 +2,232 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 (*
-  Formal specification of Himalaya's 11 explicit finite state machines:
-    1. LaunchGateMachine
-    2. RuntimeBuildMachine
-    3. OriginalAppGuardMachine
-    4. ManagedSingBoxMachine
-    5. SidebarMachine
-    6. AppPresentationPolicyMachine
-    7. UsageTelemetryMachine
-    8. PricingCatalogMachine
-    9. AppUpdateMachine
-   10. InjectionTelemetryMachine
-   11. RuntimeUninstallMachine
+  Formal specification of Himalaya v2's 7 explicit finite state machines:
+    1. LaunchGateMachine (v2 single-instance + diagnostics-delegated gate)
+    2. SidebarMachine
+    3. AppPresentationPolicyMachine
+    4. UsageTelemetryMachine
+    5. PricingCatalogMachine
+    6. AppUpdateMachine
+    7. NetworkDiagnosticsMachine (5-probe pure network diagnostics FSM)
 
-  Mirrored exhaustively in Swift by Tests/HimalayaFormalTests/ExhaustiveBFSModelCheckerTests.swift.
+  Plus the Combined joint specification coupling LaunchGateMachine and
+  NetworkDiagnosticsMachine to prove launch-readiness verdict consistency.
+
+  Mirrored exhaustively in Swift by
+  Tests/HimalayaFormalTests/ExhaustiveBFSModelCheckerTests.swift.
 *)
 
 (***************************************************************************)
-(* 1. LaunchGateMachine                                                    *)
+(* 1. LaunchGateMachine (v2)                                               *)
 (***************************************************************************)
-MaxRetries == 3
 GateStates == {
     "idle",
-    "probingSocks5_1", "probingSocks5_2", "probingSocks5_3",
-    "probingInternet",
-    "readyToExec",
+    "checkingConflict",
+    "runningDiagnostics",
+    "readyToExecDirect",
+    "readyToExecGated",
     "blocked"
 }
-BlockReasons == {"unreachable", "httpOnlyPort", "authRequired", "internetFailed", "cancelled"}
+GateReadyStates == {"readyToExecDirect", "readyToExecGated"}
+BlockReasons == {
+    "unreachable",
+    "httpOnlyPort",
+    "authRequired",
+    "internetFailed",
+    "originalAppRunning",
+    "cancelled"
+}
+DiagRunIDs == {1, 2}
+GateEffects == {
+    "none",
+    "checkSingleInstanceConflict",
+    "triggerDiagnostics",
+    "cancelDiagnostics_and_reportBlocked",
+    "execTarget",
+    "reportBlocked"
+}
 
-VARIABLES gateState, gateExecEmitted, gateBlockReason
+VARIABLES
+    gateState,
+    gateActiveRunID,
+    gateExecEmitted,
+    gateBlockReason,
+    gateLastEffect,
+    gatePrevState,
+    gatePrevActiveRunID,
+    gateLastEvent
+
+GateVars == <<
+    gateState,
+    gateActiveRunID,
+    gateExecEmitted,
+    gateBlockReason,
+    gateLastEffect,
+    gatePrevState,
+    gatePrevActiveRunID,
+    gateLastEvent
+>>
 
 GateInit ==
     /\ gateState = "idle"
+    /\ gateActiveRunID = 0
     /\ gateExecEmitted = FALSE
     /\ gateBlockReason = "none"
+    /\ gateLastEffect = "none"
+    /\ gatePrevState = "idle"
+    /\ gatePrevActiveRunID = 0
+    /\ gateLastEvent = "init"
+
+RecordGatePrev ==
+    /\ gatePrevState' = gateState
+    /\ gatePrevActiveRunID' = gateActiveRunID
+
+GateNoOp(ev) ==
+    /\ RecordGatePrev
+    /\ UNCHANGED <<gateState, gateActiveRunID, gateBlockReason>>
+    /\ gateExecEmitted' = FALSE
+    /\ gateLastEffect' = "none"
+    /\ gateLastEvent' = ev
+
+GateReset ==
+    /\ RecordGatePrev
+    /\ gateState' = "idle"
+    /\ gateActiveRunID' = 0
+    /\ gateExecEmitted' = FALSE
+    /\ gateBlockReason' = "none"
+    /\ gateLastEffect' = "none"
+    /\ gateLastEvent' = "reset"
+
+GateStartLaunch(requireDiagnostics) ==
+    IF gateState \in {"idle", "blocked"} THEN
+        /\ RecordGatePrev
+        /\ gateState' = "checkingConflict"
+        /\ gateActiveRunID' = 0
+        /\ gateExecEmitted' = FALSE
+        /\ gateBlockReason' = "none"
+        /\ gateLastEffect' = "checkSingleInstanceConflict"
+        /\ gateLastEvent' = "startLaunch"
+    ELSE
+        GateNoOp("startLaunch")
+
+GateConflictDetected ==
+    IF gateState = "checkingConflict" THEN
+        /\ RecordGatePrev
+        /\ gateState' = "blocked"
+        /\ gateActiveRunID' = 0
+        /\ gateExecEmitted' = FALSE
+        /\ gateBlockReason' = "originalAppRunning"
+        /\ gateLastEffect' = "reportBlocked"
+        /\ gateLastEvent' = "conflictDetected"
+    ELSE
+        GateNoOp("conflictDetected")
+
+GateConflictCleared(requireDiagnostics, runID) ==
+    IF gateState = "checkingConflict" THEN
+        IF requireDiagnostics THEN
+            /\ RecordGatePrev
+            /\ gateState' = "runningDiagnostics"
+            /\ gateActiveRunID' = runID
+            /\ gateExecEmitted' = FALSE
+            /\ gateBlockReason' = "none"
+            /\ gateLastEffect' = "triggerDiagnostics"
+            /\ gateLastEvent' = "conflictCleared_diag"
+        ELSE
+            /\ RecordGatePrev
+            /\ gateState' = "readyToExecDirect"
+            /\ gateActiveRunID' = 0
+            /\ gateExecEmitted' = TRUE
+            /\ gateBlockReason' = "none"
+            /\ gateLastEffect' = "execTarget"
+            /\ gateLastEvent' = "conflictCleared_direct"
+    ELSE
+        GateNoOp(IF requireDiagnostics THEN "conflictCleared_diag" ELSE "conflictCleared_direct")
+
+GateDiagnosticsPassed(runID) ==
+    IF gateState = "runningDiagnostics" /\ runID = gateActiveRunID THEN
+        /\ RecordGatePrev
+        /\ gateState' = "readyToExecGated"
+        /\ gateActiveRunID' = 0
+        /\ gateExecEmitted' = TRUE
+        /\ gateBlockReason' = "none"
+        /\ gateLastEffect' = "execTarget"
+        /\ gateLastEvent' = "diagnosticsPassed"
+    ELSE
+        GateNoOp(IF gateState = "runningDiagnostics" THEN "staleDiagnosticsCallback" ELSE "diagnosticsPassed")
+
+GateDiagnosticsBlocked(runID, reason) ==
+    IF gateState = "runningDiagnostics" /\ runID = gateActiveRunID THEN
+        /\ RecordGatePrev
+        /\ gateState' = "blocked"
+        /\ gateActiveRunID' = 0
+        /\ gateExecEmitted' = FALSE
+        /\ gateBlockReason' = reason
+        /\ gateLastEffect' = "reportBlocked"
+        /\ gateLastEvent' = "diagnosticsBlocked"
+    ELSE
+        GateNoOp(IF gateState = "runningDiagnostics" THEN "staleDiagnosticsCallback" ELSE "diagnosticsBlocked")
+
+GateCancel ==
+    IF gateState = "checkingConflict" THEN
+        /\ RecordGatePrev
+        /\ gateState' = "blocked"
+        /\ gateActiveRunID' = 0
+        /\ gateExecEmitted' = FALSE
+        /\ gateBlockReason' = "cancelled"
+        /\ gateLastEffect' = "reportBlocked"
+        /\ gateLastEvent' = "cancel"
+    ELSE IF gateState = "runningDiagnostics" THEN
+        /\ RecordGatePrev
+        /\ gateState' = "blocked"
+        /\ gateActiveRunID' = 0
+        /\ gateExecEmitted' = FALSE
+        /\ gateBlockReason' = "cancelled"
+        /\ gateLastEffect' = "cancelDiagnostics_and_reportBlocked"
+        /\ gateLastEvent' = "cancel"
+    ELSE
+        GateNoOp("cancel")
+
+GateNext ==
+    \/ GateReset
+    \/ \E req \in BOOLEAN : GateStartLaunch(req)
+    \/ GateConflictDetected
+    \/ \E req \in BOOLEAN, id \in DiagRunIDs : GateConflictCleared(req, id)
+    \/ \E id \in DiagRunIDs : GateDiagnosticsPassed(id)
+    \/ \E id \in DiagRunIDs, r \in BlockReasons : GateDiagnosticsBlocked(id, r)
+    \/ GateCancel
+
+GateSpec == GateInit /\ [][GateNext]_GateVars
 
 GateSafetyInvariant ==
-    /\ (gateExecEmitted => gateState = "readyToExec")
+    /\ gateState \in GateStates
+    /\ gateActiveRunID \in ({0} \cup DiagRunIDs)
+    /\ gateBlockReason \in (BlockReasons \cup {"none"})
+    /\ gateLastEffect \in GateEffects
+    (* 1. Structural runID & blockReason consistency *)
+    /\ ((gateState = "runningDiagnostics") <=> (gateActiveRunID \in DiagRunIDs))
+    /\ ((gateState = "blocked") <=> (gateBlockReason \in BlockReasons))
+    (* 2. Single-instance conflict check is NEVER skipped *)
+    /\ ((gatePrevState \in {"idle", "blocked"} /\ gateLastEvent = "startLaunch")
+        => (gateState = "checkingConflict" /\ gateLastEffect = "checkSingleInstanceConflict"))
+    /\ ((gateState = "readyToExecDirect" /\ gatePrevState /= "readyToExecDirect")
+        => gatePrevState = "checkingConflict")
+    /\ ((gateState = "readyToExecGated" /\ gatePrevState /= "readyToExecGated")
+        => gatePrevState = "runningDiagnostics")
+    (* 3. Fail-closed effect soundness *)
+    /\ (gateExecEmitted => gateState \in GateReadyStates)
     /\ (gateState = "blocked" => ~gateExecEmitted)
-    /\ (gateState = "readyToExec" => gateBlockReason = "none")
+    /\ (gateState \in GateReadyStates => gateBlockReason = "none")
+    /\ (gateLastEffect = "triggerDiagnostics" => gateState = "runningDiagnostics")
+    /\ (gateLastEffect = "reportBlocked" => gateState = "blocked")
+    /\ (gateLastEffect = "cancelDiagnostics_and_reportBlocked"
+        => (gateState = "blocked" /\ gateBlockReason = "cancelled"))
+    (* 4. Stale runID isolation during diagnostics *)
+    /\ ((gatePrevState = "runningDiagnostics" /\ gateLastEvent = "staleDiagnosticsCallback")
+        => (gateState = gatePrevState /\ gateActiveRunID = gatePrevActiveRunID /\ gateLastEffect = "none"))
 
 (***************************************************************************)
-(* 2. RuntimeBuildMachine                                                  *)
-(***************************************************************************)
-BuildModes == {"standard", "clean"}
-BuildStages == {
-    "purgingExisting",
-    "stagingCopy",
-    "installingPayloads",
-    "rewritingPlists",
-    "signing",
-    "verifying",
-    "swapping"
-}
-
-VARIABLES buildState, buildMode, buildHadPreviousValid, buildPreservedValid
-
-BuildInit ==
-    /\ buildState = "notBuilt"
-    /\ buildMode = "standard"
-    /\ buildHadPreviousValid \in BOOLEAN
-    /\ buildPreservedValid = buildHadPreviousValid
-
-BuildVars == <<buildState, buildMode, buildHadPreviousValid, buildPreservedValid>>
-
-BuildNextStage(s) ==
-    CASE s = "purgingExisting"    -> "stagingCopy"
-      [] s = "stagingCopy"        -> "installingPayloads"
-      [] s = "installingPayloads" -> "rewritingPlists"
-      [] s = "rewritingPlists"    -> "signing"
-      [] s = "signing"            -> "verifying"
-      [] s = "verifying"          -> "swapping"
-      [] OTHER                    -> "done"
-
-BuildForceRebuild ==
-    /\ buildState \in {"notBuilt", "hotReady", "ready", "failed"}
-    /\ buildMode' = "standard"
-    /\ buildState' = "stagingCopy"
-    /\ buildHadPreviousValid' = IF buildState \in {"hotReady", "ready"} THEN TRUE ELSE IF buildState = "failed" THEN buildPreservedValid ELSE FALSE
-    /\ buildPreservedValid' = buildHadPreviousValid'
-
-BuildCleanRebuild ==
-    /\ buildState \in {"notBuilt", "hotReady", "ready", "failed"}
-    /\ buildMode' = "clean"
-    /\ buildState' = "purgingExisting"
-    /\ buildHadPreviousValid' = IF buildState \in {"hotReady", "ready"} THEN TRUE ELSE IF buildState = "failed" THEN buildPreservedValid ELSE FALSE
-    /\ buildPreservedValid' = FALSE
-
-BuildStageSucceeded ==
-    /\ buildState \in BuildStages
-    /\ IF BuildNextStage(buildState) = "done" THEN
-           /\ buildState' = "ready"
-           /\ buildMode' = buildMode
-           /\ buildHadPreviousValid' = TRUE
-           /\ buildPreservedValid' = TRUE
-       ELSE
-           /\ buildState' = BuildNextStage(buildState)
-           /\ buildMode' = buildMode
-           /\ buildHadPreviousValid' = IF buildMode = "clean" /\ buildState = "purgingExisting" THEN FALSE ELSE buildHadPreviousValid
-           /\ buildPreservedValid' = IF buildMode = "standard" THEN buildHadPreviousValid' ELSE FALSE
-
-BuildStageFailed ==
-    /\ buildState \in BuildStages
-    /\ buildState' = "failed"
-    /\ buildMode' = buildMode
-    /\ buildHadPreviousValid' = buildHadPreviousValid
-    /\ buildPreservedValid' = IF buildMode = "standard" THEN buildHadPreviousValid ELSE FALSE
-
-BuildInvalidate ==
-    /\ buildState' = "notBuilt"
-    /\ buildMode' = "standard"
-    /\ buildHadPreviousValid' = FALSE
-    /\ buildPreservedValid' = FALSE
-
-BuildNext ==
-    \/ BuildForceRebuild
-    \/ BuildCleanRebuild
-    \/ BuildStageSucceeded
-    \/ BuildStageFailed
-    \/ BuildInvalidate
-
-BuildSpec == BuildInit /\ [][BuildNext]_BuildVars
-
-BuildSafetyInvariant ==
-    (* 1. Standard rebuild failing at any stage preserves an existing valid runtime copy *)
-    /\ ((buildState = "failed" /\ buildMode = "standard" /\ buildHadPreviousValid) => buildPreservedValid)
-    (* 2. Clean rebuild failing never falsely claims a preserved previous copy *)
-    /\ ((buildState = "failed" /\ buildMode = "clean") => ~buildPreservedValid)
-
-(***************************************************************************)
-(* 3. OriginalAppGuardMachine                                              *)
-(***************************************************************************)
-AppKinds == {"originalTarget", "himalayaRuntimeCopy", "himalayaSelf", "unrelated"}
-
-VARIABLES guardState, guardSafeMode, guardKilledKinds, guardPreemptedWhileIntercepting
-
-GuardInit ==
-    /\ guardState = "disabled"
-    /\ guardSafeMode \in BOOLEAN
-    /\ guardKilledKinds = {}
-    /\ guardPreemptedWhileIntercepting = FALSE
-
-GuardSafetyInvariant ==
-    (* 1. Unconditional target isolation regardless of safeMode *)
-    /\ "himalayaRuntimeCopy" \notin guardKilledKinds
-    /\ "himalayaSelf" \notin guardKilledKinds
-    /\ "unrelated" \notin guardKilledKinds
-    (* 2. Single-flight protection when safeMode = TRUE *)
-    /\ (guardSafeMode => ~guardPreemptedWhileIntercepting)
-
-(***************************************************************************)
-(* 4. ManagedSingBoxMachine                                                *)
-(***************************************************************************)
-VARIABLES sbState, sbHasGoodConfig, sbManuallyPaused, sbStartedByWatchdog
-
-SingBoxInit ==
-    /\ sbState = "notInstalled"
-    /\ sbHasGoodConfig = FALSE
-    /\ sbManuallyPaused = FALSE
-    /\ sbStartedByWatchdog = FALSE
-
-SingBoxSafetyInvariant ==
-    (* 1. Running requires a valid config *)
-    /\ (sbState = "running" => sbHasGoodConfig)
-    (* 2. Watchdog never starts while manually paused or uninstalled or validating *)
-    /\ ((sbManuallyPaused \/ sbState \in {"notInstalled", "installing", "validating"})
-        => ~sbStartedByWatchdog)
-
-(***************************************************************************)
-(* 5. SidebarMachine                                                       *)
+(* 2. SidebarMachine                                                       *)
 (***************************************************************************)
 SidebarZones == {"below728", "midBelow740", "midAbove740", "above752"}
 SidebarStates == {
@@ -203,7 +259,7 @@ SidebarSafetyInvariant ==
         => (sidebarState /= "collapsed_auto"))
 
 (***************************************************************************)
-(* 6. AppPresentationPolicyMachine                                         *)
+(* 3. AppPresentationPolicyMachine                                         *)
 (***************************************************************************)
 PresentationStates == {"dockAndMenuBar", "dockOnly", "menuBarAccessoryOnly"}
 
@@ -229,7 +285,7 @@ PresentationSafetyInvariant ==
         => (presentationState = "dockOnly" /\ DockVisible(presentationState) /\ presentationPolicyEffect = "regular"))
 
 (***************************************************************************)
-(* 7. UsageTelemetryMachine                                                *)
+(* 4. UsageTelemetryMachine                                                *)
 (***************************************************************************)
 UsageSnapshotPresences == {"none", "empty", "populated"}
 UsageScanErrorKinds == {"directoryUnavailable", "storageCorrupted", "permissionDenied", "ioFailure"}
@@ -273,7 +329,7 @@ UsageTelemetrySafetyInvariant ==
         => (usageMode = "scanning" /\ usagePendingRescan = FALSE))
 
 (***************************************************************************)
-(* 8. PricingCatalogMachine                                                *)
+(* 5. PricingCatalogMachine                                                *)
 (***************************************************************************)
 PricingRemoteSources == {"modelsDev", "liteLLM"}
 PricingFailureKinds == {
@@ -340,7 +396,7 @@ PricingCatalogSafetyInvariant ==
         => (pricingMode = "refreshing" /\ pricingPendingForce = FALSE))
 
 (***************************************************************************)
-(* 9. AppUpdateMachine                                                     *)
+(* 6. AppUpdateMachine                                                     *)
 (***************************************************************************)
 UpdateOrigins == {"automatic", "manual"}
 UpdateBaselines == {
@@ -953,316 +1009,592 @@ AppUpdateSafetyInvariant ==
     /\ ((updatePrevMode = "downloading" /\ updateMode = "downloading" /\ updateLastEvent = "stageAdvanced")
         => StageIndex(updateStage) >= StageIndex(updatePrevStage))
 
-(* ========================================================================= *)
-(* 10. InjectionTelemetryMachine (Non-blocking AF_UNIX Observability FSM)    *)
-(* ========================================================================= *)
+(***************************************************************************)
+(* 7. NetworkDiagnosticsMachine (Bounded Equivalence Abstraction)          *)
+(***************************************************************************)
+DiagProbeIDs == 0..4
+DiagStates == {"untested", "running", "canceling", "completed", "stale"}
+DiagTriggers == {"manual", "preLaunchGate"}
+DiagInvalidationReasons == {"proxyConfigChanged", "targetAppChanged", "launchPolicyChanged"}
+DiagFailOutcomes == {
+    "fail_unreachable",
+    "fail_httpOnlyPort",
+    "fail_authRequired",
+    "fail_internetFailed",
+    "fail_originalAppRunning"
+}
+DiagFinishedOutcomes == {"pass", "warn", "skipped"} \cup DiagFailOutcomes
+DiagRowPhases == {"idle", "queued", "running"} \cup DiagFinishedOutcomes
+DiagVerdicts == {"none", "ready", "restricted", "blocked"}
+DiagEffects == {"none", "beginExecution", "cancelExecution", "notifyVerdict", "notifyCancelled"}
+
+DiagIsFinished(p) == p \in DiagFinishedOutcomes
+DiagIsFail(p) == p \in DiagFailOutcomes
+DiagAllFinished(rows) == \A i \in DiagProbeIDs : DiagIsFinished(rows[i])
+DiagIdleRows == [i \in DiagProbeIDs |-> "idle"]
+DiagInitialRunningRows == [i \in DiagProbeIDs |-> IF i = 0 THEN "running" ELSE "queued"]
+DiagToggleRunID(id) == IF id = 1 THEN 2 ELSE 1
+
+DiagFailPhaseForReason(br) ==
+    CASE br = "unreachable"        -> "fail_unreachable"
+      [] br = "httpOnlyPort"       -> "fail_httpOnlyPort"
+      [] br = "authRequired"       -> "fail_authRequired"
+      [] br = "originalAppRunning" -> "fail_originalAppRunning"
+      [] OTHER                     -> "fail_internetFailed"
+
+DiagCanonicalRowsForVerdict(v, br) ==
+    IF v = "ready" THEN
+        [i \in DiagProbeIDs |-> "pass"]
+    ELSE IF v = "restricted" THEN
+        [i \in DiagProbeIDs |-> IF i = 1 THEN "warn" ELSE "pass"]
+    ELSE IF v = "blocked" THEN
+        [i \in DiagProbeIDs |-> IF i = 0 THEN DiagFailPhaseForReason(br)
+                                ELSE IF i \in {1, 2, 3} THEN "skipped"
+                                ELSE "pass"]
+    ELSE
+        DiagIdleRows
+
+DiagReduceVerdict(rows) ==
+    IF \E i \in DiagProbeIDs : DiagIsFail(rows[i]) THEN "blocked"
+    ELSE IF \E i \in DiagProbeIDs : rows[i] = "warn" THEN "restricted"
+    ELSE "ready"
+
+DiagFirstFailReason(rows) ==
+    LET failIndices == {i \in DiagProbeIDs : DiagIsFail(rows[i])} IN
+    IF failIndices = {} THEN "none"
+    ELSE
+        LET firstIdx == CHOOSE i \in failIndices : \A j \in failIndices : i <= j
+            phase == rows[firstIdx]
+        IN CASE phase = "fail_unreachable"        -> "unreachable"
+             [] phase = "fail_httpOnlyPort"       -> "httpOnlyPort"
+             [] phase = "fail_authRequired"       -> "authRequired"
+             [] phase = "fail_internetFailed"     -> "internetFailed"
+             [] phase = "fail_originalAppRunning" -> "originalAppRunning"
+             [] OTHER                             -> "internetFailed"
 
 VARIABLES
-    telemState,       \* "stopped" | "binding" | "listening" | "paused" | "failed"
-    telemFailure,     \* "none" | "socketPathTooLong" | "insecureDirectory" | "bindFailed" | "tokenUnavailable"
-    telemSocketOpen,  \* BOOLEAN (whether receiver holds an active bound socket)
-    telemLastEffect   \* "none" | "bindSocket" | "unbindSocket"
+    diagState,
+    diagActiveRunID,
+    diagNextRunID,
+    diagTrigger,
+    diagRows,
+    diagInvalidatedDuringCancel,
+    diagHasPrevious,
+    diagPreviousVerdict,
+    diagPreviousBlockReason,
+    diagVerdict,
+    diagBlockReason,
+    diagLastEffect,
+    diagPrevState,
+    diagPrevActiveRunID,
+    diagPrevInvalidatedDuringCancel,
+    diagLastEvent,
+    diagLastEventRunID
 
-TelemVars == <<telemState, telemFailure, telemSocketOpen, telemLastEffect>>
-
-TelemStates == {"stopped", "binding", "listening", "paused", "failed"}
-TelemFailures == {"socketPathTooLong", "insecureDirectory", "bindFailed", "tokenUnavailable"}
-
-TelemInit ==
-    /\ telemState = "stopped"
-    /\ telemFailure = "none"
-    /\ telemSocketOpen = FALSE
-    /\ telemLastEffect = "none"
-
-TelemStart ==
-    IF telemState \in {"stopped", "failed"} THEN
-        /\ telemState' = "binding"
-        /\ telemFailure' = "none"
-        /\ telemSocketOpen' = TRUE
-        /\ telemLastEffect' = "bindSocket"
-    ELSE
-        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-
-TelemRetry ==
-    IF telemState = "failed" THEN
-        /\ telemState' = "binding"
-        /\ telemFailure' = "none"
-        /\ telemSocketOpen' = TRUE
-        /\ telemLastEffect' = "bindSocket"
-    ELSE
-        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-
-TelemBindSucceeded ==
-    IF telemState = "binding" THEN
-        /\ telemState' = "listening"
-        /\ telemFailure' = "none"
-        /\ telemSocketOpen' = TRUE
-        /\ telemLastEffect' = "none"
-    ELSE
-        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-
-TelemBindFailed(reason) ==
-    IF telemState \in {"binding", "listening", "paused"} THEN
-        /\ telemState' = "failed"
-        /\ telemFailure' = reason
-        /\ telemSocketOpen' = FALSE
-        /\ telemLastEffect' = "unbindSocket"
-    ELSE
-        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-
-TelemPause ==
-    IF telemState = "listening" THEN
-        /\ telemState' = "paused"
-        /\ UNCHANGED <<telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-    ELSE
-        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-
-TelemResume ==
-    IF telemState = "paused" THEN
-        /\ telemState' = "listening"
-        /\ UNCHANGED <<telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-    ELSE
-        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-
-TelemStop ==
-    IF telemState \in {"binding", "listening", "paused"} THEN
-        /\ telemState' = "stopped"
-        /\ telemFailure' = "none"
-        /\ telemSocketOpen' = FALSE
-        /\ telemLastEffect' = "unbindSocket"
-    ELSE IF telemState = "failed" THEN
-        /\ telemState' = "stopped"
-        /\ telemFailure' = "none"
-        /\ telemSocketOpen' = FALSE
-        /\ telemLastEffect' = "none"
-    ELSE
-        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
-        /\ telemLastEffect' = "none"
-
-TelemNext ==
-    \/ TelemStart
-    \/ TelemRetry
-    \/ TelemBindSucceeded
-    \/ \E r \in TelemFailures : TelemBindFailed(r)
-    \/ TelemPause
-    \/ TelemResume
-    \/ TelemStop
-
-TelemSpec == TelemInit /\ [][TelemNext]_TelemVars
-
-TelemSafetyInvariant ==
-    /\ telemState \in TelemStates
-    /\ ((telemState = "failed") <=> (telemFailure \in TelemFailures))
-    /\ (telemSocketOpen <=> (telemState \in {"binding", "listening", "paused"}))
-    /\ (telemLastEffect = "bindSocket" => telemState = "binding")
-    /\ (telemLastEffect = "unbindSocket" => telemState \in {"stopped", "failed"})
-
-(* ========================================================================= *)
-(* 11. RuntimeUninstallMachine (Inventory + Mandatory Confirm + Force Mode)  *)
-(* ========================================================================= *)
-
-UninstallModes == {"standard", "force"}
-UninstallStages == {
-    "terminatingProcesses",
-    "removingRuntimeBundle",
-    "removingRuntimeState",
-    "verifyingClean"
-}
-UninstallStates == {
-    "idle",
-    "scanning",
-    "awaitingConfirmation",
-    "executing",
-    "completed",
-    "failed"
-}
-UninstallEffects == {
-    "none",
-    "scanInventory",
-    "terminateProcessesGracefully",
-    "forceKillProcesses",
-    "removeRuntimeBundle_standard",
-    "removeRuntimeBundle_force",
-    "removeRuntimeState_standard",
-    "removeRuntimeState_force",
-    "verifyClean",
-    "notifyRuntimeInvalidated"
-}
-
-VARIABLES
-    uninstState,
-    uninstMode,
-    uninstStage,
-    uninstPrevState,
-    uninstLastEvent,
-    uninstLastEffect
-
-UninstallVars == <<
-    uninstState,
-    uninstMode,
-    uninstStage,
-    uninstPrevState,
-    uninstLastEvent,
-    uninstLastEffect
+DiagVars == <<
+    diagState,
+    diagActiveRunID,
+    diagNextRunID,
+    diagTrigger,
+    diagRows,
+    diagInvalidatedDuringCancel,
+    diagHasPrevious,
+    diagPreviousVerdict,
+    diagPreviousBlockReason,
+    diagVerdict,
+    diagBlockReason,
+    diagLastEffect,
+    diagPrevState,
+    diagPrevActiveRunID,
+    diagPrevInvalidatedDuringCancel,
+    diagLastEvent,
+    diagLastEventRunID
 >>
 
-UninstallInit ==
-    /\ uninstState = "idle"
-    /\ uninstMode = "standard"
-    /\ uninstStage = "terminatingProcesses"
-    /\ uninstPrevState = "idle"
-    /\ uninstLastEvent = "init"
-    /\ uninstLastEffect = "none"
+DiagInit ==
+    /\ diagState = "untested"
+    /\ diagActiveRunID = 0
+    /\ diagNextRunID = 1
+    /\ diagTrigger = "manual"
+    /\ diagRows = DiagIdleRows
+    /\ diagInvalidatedDuringCancel = FALSE
+    /\ diagHasPrevious = FALSE
+    /\ diagPreviousVerdict = "none"
+    /\ diagPreviousBlockReason = "none"
+    /\ diagVerdict = "none"
+    /\ diagBlockReason = "none"
+    /\ diagLastEffect = "none"
+    /\ diagPrevState = "untested"
+    /\ diagPrevActiveRunID = 0
+    /\ diagPrevInvalidatedDuringCancel = FALSE
+    /\ diagLastEvent = "init"
+    /\ diagLastEventRunID = 0
 
-UninstallStageEffect(st, m) ==
-    CASE st = "terminatingProcesses"  -> IF m = "force" THEN "forceKillProcesses" ELSE "terminateProcessesGracefully"
-      [] st = "removingRuntimeBundle" -> IF m = "force" THEN "removeRuntimeBundle_force" ELSE "removeRuntimeBundle_standard"
-      [] st = "removingRuntimeState"  -> IF m = "force" THEN "removeRuntimeState_force" ELSE "removeRuntimeState_standard"
-      [] OTHER                        -> "verifyClean"
+RecordDiagPrev ==
+    /\ diagPrevState' = diagState
+    /\ diagPrevActiveRunID' = diagActiveRunID
+    /\ diagPrevInvalidatedDuringCancel' = diagInvalidatedDuringCancel
 
-UninstallNextStage(st) ==
-    CASE st = "terminatingProcesses"  -> "removingRuntimeBundle"
-      [] st = "removingRuntimeBundle" -> "removingRuntimeState"
-      [] st = "removingRuntimeState"  -> "verifyingClean"
-      [] OTHER                        -> "done"
+DiagNoOp(ev, evRunID) ==
+    /\ RecordDiagPrev
+    /\ UNCHANGED <<
+           diagState,
+           diagActiveRunID,
+           diagNextRunID,
+           diagTrigger,
+           diagRows,
+           diagInvalidatedDuringCancel,
+           diagHasPrevious,
+           diagPreviousVerdict,
+           diagPreviousBlockReason,
+           diagVerdict,
+           diagBlockReason
+       >>
+    /\ diagLastEffect' = "none"
+    /\ diagLastEvent' = ev
+    /\ diagLastEventRunID' = evRunID
 
-UninstallRequest(m) ==
-    IF uninstState \in {"idle", "completed", "failed"} THEN
-        /\ uninstPrevState' = uninstState
-        /\ uninstState' = "scanning"
-        /\ uninstMode' = m
-        /\ uninstStage' = "terminatingProcesses"
-        /\ uninstLastEvent' = "requestUninstall"
-        /\ uninstLastEffect' = "scanInventory"
+DiagReset ==
+    /\ RecordDiagPrev
+    /\ diagState' = "untested"
+    /\ diagActiveRunID' = 0
+    /\ diagNextRunID' = diagNextRunID
+    /\ diagTrigger' = "manual"
+    /\ diagRows' = DiagIdleRows
+    /\ diagInvalidatedDuringCancel' = FALSE
+    /\ diagHasPrevious' = FALSE
+    /\ diagPreviousVerdict' = "none"
+    /\ diagPreviousBlockReason' = "none"
+    /\ diagVerdict' = "none"
+    /\ diagBlockReason' = "none"
+    /\ diagLastEffect' = "none"
+    /\ diagLastEvent' = "reset"
+    /\ diagLastEventRunID' = 0
+
+DiagStart(trigger) ==
+    IF diagState \in {"untested", "completed", "stale"} THEN
+        LET allocated == diagNextRunID
+            keepPrev  == (diagState = "completed")
+        IN
+        /\ RecordDiagPrev
+        /\ diagState' = "running"
+        /\ diagActiveRunID' = allocated
+        /\ diagNextRunID' = DiagToggleRunID(allocated)
+        /\ diagTrigger' = trigger
+        /\ diagRows' = DiagInitialRunningRows
+        /\ diagInvalidatedDuringCancel' = FALSE
+        /\ diagHasPrevious' = keepPrev
+        /\ diagPreviousVerdict' = IF keepPrev THEN diagVerdict ELSE "none"
+        /\ diagPreviousBlockReason' = IF keepPrev THEN diagBlockReason ELSE "none"
+        /\ diagVerdict' = "none"
+        /\ diagBlockReason' = "none"
+        /\ diagLastEffect' = "beginExecution"
+        /\ diagLastEvent' = "start"
+        /\ diagLastEventRunID' = allocated
     ELSE
-        /\ uninstPrevState' = uninstState
-        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "requestUninstall"
-        /\ uninstLastEffect' = "none"
+        DiagNoOp("start", 0)
 
-UninstallInventoryReady ==
-    IF uninstState = "scanning" THEN
-        /\ uninstPrevState' = uninstState
-        /\ uninstState' = "awaitingConfirmation"
-        /\ UNCHANGED <<uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "inventoryReady"
-        /\ uninstLastEffect' = "none"
+DiagProbeStarted(runID, probe) ==
+    IF diagState = "running" /\ runID = diagActiveRunID /\ ~DiagIsFinished(diagRows[probe]) THEN
+        /\ RecordDiagPrev
+        /\ diagState' = "running"
+        /\ diagActiveRunID' = diagActiveRunID
+        /\ diagNextRunID' = diagNextRunID
+        /\ diagTrigger' = diagTrigger
+        /\ diagRows' = [diagRows EXCEPT ![probe] = "running"]
+        /\ diagInvalidatedDuringCancel' = FALSE
+        /\ diagHasPrevious' = diagHasPrevious
+        /\ diagPreviousVerdict' = diagPreviousVerdict
+        /\ diagPreviousBlockReason' = diagPreviousBlockReason
+        /\ diagVerdict' = "none"
+        /\ diagBlockReason' = "none"
+        /\ diagLastEffect' = "none"
+        /\ diagLastEvent' = "probeStarted"
+        /\ diagLastEventRunID' = runID
     ELSE
-        /\ uninstPrevState' = uninstState
-        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "inventoryReady"
-        /\ uninstLastEffect' = "none"
+        DiagNoOp("probeStarted", runID)
 
-UninstallEscalateToForce ==
-    IF uninstState = "awaitingConfirmation" /\ uninstMode = "standard" THEN
-        /\ uninstPrevState' = uninstState
-        /\ uninstState' = "awaitingConfirmation"
-        /\ uninstMode' = "force"
-        /\ uninstStage' = uninstStage
-        /\ uninstLastEvent' = "escalateToForceConfirmation"
-        /\ uninstLastEffect' = "none"
+DiagProbeCompleted(runID, probe, outcome) ==
+    IF diagState = "running" /\ runID = diagActiveRunID /\ ~DiagIsFinished(diagRows[probe]) THEN
+        /\ RecordDiagPrev
+        /\ diagState' = "running"
+        /\ diagActiveRunID' = diagActiveRunID
+        /\ diagNextRunID' = diagNextRunID
+        /\ diagTrigger' = diagTrigger
+        /\ diagRows' = [diagRows EXCEPT ![probe] = outcome]
+        /\ diagInvalidatedDuringCancel' = FALSE
+        /\ diagHasPrevious' = diagHasPrevious
+        /\ diagPreviousVerdict' = diagPreviousVerdict
+        /\ diagPreviousBlockReason' = diagPreviousBlockReason
+        /\ diagVerdict' = "none"
+        /\ diagBlockReason' = "none"
+        /\ diagLastEffect' = "none"
+        /\ diagLastEvent' = "probeCompleted"
+        /\ diagLastEventRunID' = runID
     ELSE
-        /\ uninstPrevState' = uninstState
-        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "escalateToForceConfirmation"
-        /\ uninstLastEffect' = "none"
+        DiagNoOp("probeCompleted", runID)
 
-UninstallCancel ==
-    IF uninstState \in {"scanning", "awaitingConfirmation"} THEN
-        /\ uninstPrevState' = uninstState
-        /\ uninstState' = "idle"
-        /\ UNCHANGED <<uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "cancel"
-        /\ uninstLastEffect' = "none"
+DiagFinishRun(runID) ==
+    IF diagState = "running" /\ runID = diagActiveRunID /\ DiagAllFinished(diagRows) THEN
+        LET reduced == DiagReduceVerdict(diagRows)
+            reason  == DiagFirstFailReason(diagRows)
+        IN
+        /\ RecordDiagPrev
+        /\ diagState' = "completed"
+        /\ diagActiveRunID' = 0
+        /\ diagNextRunID' = diagNextRunID
+        /\ diagTrigger' = diagTrigger
+        /\ diagRows' = diagRows
+        /\ diagInvalidatedDuringCancel' = FALSE
+        /\ diagHasPrevious' = FALSE
+        /\ diagPreviousVerdict' = "none"
+        /\ diagPreviousBlockReason' = "none"
+        /\ diagVerdict' = reduced
+        /\ diagBlockReason' = reason
+        /\ diagLastEffect' = "notifyVerdict"
+        /\ diagLastEvent' = "finishRun"
+        /\ diagLastEventRunID' = runID
     ELSE
-        /\ uninstPrevState' = uninstState
-        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "cancel"
-        /\ uninstLastEffect' = "none"
+        DiagNoOp("finishRun", runID)
 
-UninstallConfirm ==
-    IF uninstState = "awaitingConfirmation" THEN
-        /\ uninstPrevState' = uninstState
-        /\ uninstState' = "executing"
-        /\ uninstMode' = uninstMode
-        /\ uninstStage' = "terminatingProcesses"
-        /\ uninstLastEvent' = "confirm"
-        /\ uninstLastEffect' = UninstallStageEffect("terminatingProcesses", uninstMode)
+DiagRequestCancel ==
+    IF diagState = "running" THEN
+        /\ RecordDiagPrev
+        /\ diagState' = "canceling"
+        /\ diagActiveRunID' = diagActiveRunID
+        /\ diagNextRunID' = diagNextRunID
+        /\ diagTrigger' = diagTrigger
+        /\ diagRows' = DiagIdleRows
+        /\ diagInvalidatedDuringCancel' = FALSE
+        /\ diagHasPrevious' = diagHasPrevious
+        /\ diagPreviousVerdict' = diagPreviousVerdict
+        /\ diagPreviousBlockReason' = diagPreviousBlockReason
+        /\ diagVerdict' = "none"
+        /\ diagBlockReason' = "none"
+        /\ diagLastEffect' = "cancelExecution"
+        /\ diagLastEvent' = "requestCancel"
+        /\ diagLastEventRunID' = diagActiveRunID
     ELSE
-        /\ uninstPrevState' = uninstState
-        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "confirm"
-        /\ uninstLastEffect' = "none"
+        DiagNoOp("requestCancel", 0)
 
-UninstallStageSucceeded ==
-    IF uninstState = "executing" THEN
-        IF UninstallNextStage(uninstStage) = "done" THEN
-            /\ uninstPrevState' = uninstState
-            /\ uninstState' = "completed"
-            /\ UNCHANGED <<uninstMode, uninstStage>>
-            /\ uninstLastEvent' = "stageSucceeded"
-            /\ uninstLastEffect' = "notifyRuntimeInvalidated"
+DiagCancelSettled(runID) ==
+    IF diagState = "canceling" /\ runID = diagActiveRunID THEN
+        IF ~diagInvalidatedDuringCancel /\ diagHasPrevious THEN
+            /\ RecordDiagPrev
+            /\ diagState' = "completed"
+            /\ diagActiveRunID' = 0
+            /\ diagNextRunID' = diagNextRunID
+            /\ diagTrigger' = diagTrigger
+            /\ diagRows' = DiagCanonicalRowsForVerdict(diagPreviousVerdict, diagPreviousBlockReason)
+            /\ diagInvalidatedDuringCancel' = FALSE
+            /\ diagHasPrevious' = FALSE
+            /\ diagPreviousVerdict' = "none"
+            /\ diagPreviousBlockReason' = "none"
+            /\ diagVerdict' = diagPreviousVerdict
+            /\ diagBlockReason' = diagPreviousBlockReason
+            /\ diagLastEffect' = "notifyCancelled"
+            /\ diagLastEvent' = "cancelSettled"
+            /\ diagLastEventRunID' = runID
         ELSE
-            /\ uninstPrevState' = uninstState
-            /\ uninstState' = "executing"
-            /\ uninstMode' = uninstMode
-            /\ uninstStage' = UninstallNextStage(uninstStage)
-            /\ uninstLastEvent' = "stageSucceeded"
-            /\ uninstLastEffect' = UninstallStageEffect(UninstallNextStage(uninstStage), uninstMode)
+            /\ RecordDiagPrev
+            /\ diagState' = "untested"
+            /\ diagActiveRunID' = 0
+            /\ diagNextRunID' = diagNextRunID
+            /\ diagTrigger' = "manual"
+            /\ diagRows' = DiagIdleRows
+            /\ diagInvalidatedDuringCancel' = FALSE
+            /\ diagHasPrevious' = FALSE
+            /\ diagPreviousVerdict' = "none"
+            /\ diagPreviousBlockReason' = "none"
+            /\ diagVerdict' = "none"
+            /\ diagBlockReason' = "none"
+            /\ diagLastEffect' = "notifyCancelled"
+            /\ diagLastEvent' = "cancelSettled"
+            /\ diagLastEventRunID' = runID
     ELSE
-        /\ uninstPrevState' = uninstState
-        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "stageSucceeded"
-        /\ uninstLastEffect' = "none"
+        DiagNoOp("cancelSettled", runID)
 
-UninstallStageFailed ==
-    IF uninstState = "executing" THEN
-        /\ uninstPrevState' = uninstState
-        /\ uninstState' = "failed"
-        /\ UNCHANGED <<uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "stageFailed"
-        /\ uninstLastEffect' = "none"
+DiagInvalidate(reason) ==
+    IF diagState = "untested" THEN
+        DiagNoOp("invalidate", 0)
+    ELSE IF diagState = "completed" THEN
+        /\ RecordDiagPrev
+        /\ diagState' = "stale"
+        /\ diagActiveRunID' = 0
+        /\ diagNextRunID' = diagNextRunID
+        /\ diagTrigger' = diagTrigger
+        /\ diagRows' = diagRows
+        /\ diagInvalidatedDuringCancel' = FALSE
+        /\ diagHasPrevious' = TRUE
+        /\ diagPreviousVerdict' = diagVerdict
+        /\ diagPreviousBlockReason' = diagBlockReason
+        /\ diagVerdict' = "none"
+        /\ diagBlockReason' = "none"
+        /\ diagLastEffect' = "none"
+        /\ diagLastEvent' = "invalidate"
+        /\ diagLastEventRunID' = 0
+    ELSE IF diagState = "stale" THEN
+        /\ RecordDiagPrev
+        /\ UNCHANGED <<
+               diagState,
+               diagActiveRunID,
+               diagNextRunID,
+               diagTrigger,
+               diagRows,
+               diagInvalidatedDuringCancel,
+               diagHasPrevious,
+               diagPreviousVerdict,
+               diagPreviousBlockReason,
+               diagVerdict,
+               diagBlockReason
+           >>
+        /\ diagLastEffect' = "none"
+        /\ diagLastEvent' = "invalidate"
+        /\ diagLastEventRunID' = 0
+    ELSE IF diagState = "running" THEN
+        /\ RecordDiagPrev
+        /\ diagState' = "canceling"
+        /\ diagActiveRunID' = diagActiveRunID
+        /\ diagNextRunID' = diagNextRunID
+        /\ diagTrigger' = diagTrigger
+        /\ diagRows' = DiagIdleRows
+        /\ diagInvalidatedDuringCancel' = TRUE
+        /\ diagHasPrevious' = FALSE
+        /\ diagPreviousVerdict' = "none"
+        /\ diagPreviousBlockReason' = "none"
+        /\ diagVerdict' = "none"
+        /\ diagBlockReason' = "none"
+        /\ diagLastEffect' = "cancelExecution"
+        /\ diagLastEvent' = "invalidate"
+        /\ diagLastEventRunID' = diagActiveRunID
     ELSE
-        /\ uninstPrevState' = uninstState
-        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
-        /\ uninstLastEvent' = "stageFailed"
-        /\ uninstLastEffect' = "none"
+        \* diagState = "canceling"
+        /\ RecordDiagPrev
+        /\ diagState' = "canceling"
+        /\ diagActiveRunID' = diagActiveRunID
+        /\ diagNextRunID' = diagNextRunID
+        /\ diagTrigger' = diagTrigger
+        /\ diagRows' = DiagIdleRows
+        /\ diagInvalidatedDuringCancel' = TRUE
+        /\ diagHasPrevious' = FALSE
+        /\ diagPreviousVerdict' = "none"
+        /\ diagPreviousBlockReason' = "none"
+        /\ diagVerdict' = "none"
+        /\ diagBlockReason' = "none"
+        /\ diagLastEffect' = "none"
+        /\ diagLastEvent' = "invalidate"
+        /\ diagLastEventRunID' = diagActiveRunID
 
-UninstallNext ==
-    \/ \E m \in UninstallModes : UninstallRequest(m)
-    \/ UninstallInventoryReady
-    \/ UninstallEscalateToForce
-    \/ UninstallCancel
-    \/ UninstallConfirm
-    \/ UninstallStageSucceeded
-    \/ UninstallStageFailed
+DiagNext ==
+    \/ DiagReset
+    \/ \E tr \in DiagTriggers : DiagStart(tr)
+    \/ \E id \in DiagRunIDs, p \in DiagProbeIDs : DiagProbeStarted(id, p)
+    \/ \E id \in DiagRunIDs, p \in DiagProbeIDs, o \in DiagFinishedOutcomes : DiagProbeCompleted(id, p, o)
+    \/ \E id \in DiagRunIDs : DiagFinishRun(id)
+    \/ DiagRequestCancel
+    \/ \E id \in DiagRunIDs : DiagCancelSettled(id)
+    \/ \E r \in DiagInvalidationReasons : DiagInvalidate(r)
 
-UninstallSpec == UninstallInit /\ [][UninstallNext]_UninstallVars
+DiagSpec == DiagInit /\ [][DiagNext]_DiagVars
 
-UninstallSafetyInvariant ==
-    /\ uninstState \in UninstallStates
-    /\ uninstMode \in UninstallModes
-    (* 1. Confirmation Gate: NEVER enter executing unless previously awaitingConfirmation and event = confirm *)
-    /\ ((uninstState = "executing" /\ uninstPrevState /= "executing")
-        => (uninstPrevState = "awaitingConfirmation" /\ uninstLastEvent = "confirm"))
-    (* 2. Force-Only Escalation: force kill & force removal effects are ONLY emitted in force mode *)
-    /\ (uninstLastEffect \in {"forceKillProcesses", "removeRuntimeBundle_force", "removeRuntimeState_force"}
-        => (uninstMode = "force" /\ uninstState = "executing"))
-    (* 3. Standard Gracefulness: standard mode NEVER emits force effects *)
-    /\ (uninstMode = "standard"
-        => uninstLastEffect \notin {"forceKillProcesses", "removeRuntimeBundle_force", "removeRuntimeState_force"})
-    (* 4. Single-Flight Execution: executing state rejects concurrent requests/cancels/confirms *)
-    /\ ((uninstPrevState = "executing" /\ uninstLastEvent \in {"requestUninstall", "cancel", "confirm", "escalateToForceConfirmation"})
-        => (uninstState = "executing" /\ uninstLastEffect = "none"))
-    (* 5. Clean Completion Invalidation: notifyRuntimeInvalidated only fires when entering completed *)
-    /\ (uninstLastEffect = "notifyRuntimeInvalidated" => uninstState = "completed")
+(* The 6 mandatory safety / liveness invariants for NetworkDiagnosticsMachine *)
+
+(* 1. Only .running and .canceling hold activeRunID /= 0; concurrent .start while busy is a no-op *)
+DiagAtMostOneActiveRun ==
+    /\ ((diagState \in {"running", "canceling"}) <=> (diagActiveRunID \in DiagRunIDs))
+    /\ ((diagState \notin {"running", "canceling"}) <=> (diagActiveRunID = 0))
+    /\ ((diagPrevState \in {"running", "canceling"} /\ diagLastEvent = "start")
+        => (diagState = diagPrevState /\ diagActiveRunID = diagPrevActiveRunID /\ diagLastEffect = "none"))
+
+(* 2. Any callback carrying runID /= prevActiveRunID leaves state unchanged and emits none *)
+DiagStaleCallbackRejected ==
+    ((diagLastEvent \in {"probeStarted", "probeCompleted", "finishRun", "cancelSettled"}
+        /\ diagLastEventRunID /= diagPrevActiveRunID)
+        => (diagState = diagPrevState /\ diagActiveRunID = diagPrevActiveRunID /\ diagLastEffect = "none"))
+
+(* 3. .canceling always settles on matching cancelSettled(activeRunID) to an inactive state *)
+DiagCancelAlwaysSettles ==
+    /\ ((diagPrevState = "canceling" /\ diagLastEvent = "cancelSettled" /\ diagLastEventRunID = diagPrevActiveRunID)
+        => (diagState \in {"untested", "completed"} /\ diagActiveRunID = 0 /\ diagLastEffect = "notifyCancelled"))
+    /\ ((diagPrevState = "canceling" /\ diagPrevInvalidatedDuringCancel
+            /\ diagLastEvent = "cancelSettled" /\ diagLastEventRunID = diagPrevActiveRunID)
+        => (diagState = "untested" /\ diagVerdict = "none"))
+
+(* 4. .canceling NEVER emits notifyVerdict or exposes a fresh verdict *)
+DiagNoVerdictWhileCanceling ==
+    /\ (diagPrevState = "canceling" => diagLastEffect /= "notifyVerdict")
+    /\ (diagState = "canceling" => (diagLastEffect /= "notifyVerdict" /\ diagVerdict = "none"))
+
+(* 5. After .invalidate, the machine is NEVER in a fresh .completed state *)
+DiagInvalidationClearsFreshness ==
+    /\ (diagLastEvent = "invalidate" => (diagState /= "completed" /\ diagVerdict = "none"))
+    /\ (diagState = "completed" => diagVerdict \in {"ready", "restricted", "blocked"})
+    /\ (diagState /= "completed" => diagVerdict = "none")
+
+(* 6. Every .running and .completed state holds exactly 5 rows indexed by 0..4 *)
+DiagFixedFiveRows ==
+    /\ DOMAIN diagRows = DiagProbeIDs
+    /\ Cardinality(DOMAIN diagRows) = 5
+    /\ (\A i \in DiagProbeIDs : diagRows[i] \in DiagRowPhases)
+    /\ (diagState = "completed" => DiagAllFinished(diagRows))
+    /\ (diagLastEffect = "notifyVerdict" => (diagState = "completed" /\ DiagAllFinished(diagRows)))
+
+DiagSafetyInvariant ==
+    /\ diagState \in DiagStates
+    /\ diagActiveRunID \in ({0} \cup DiagRunIDs)
+    /\ diagNextRunID \in DiagRunIDs
+    /\ diagTrigger \in DiagTriggers
+    /\ diagInvalidatedDuringCancel \in BOOLEAN
+    /\ diagHasPrevious \in BOOLEAN
+    /\ diagVerdict \in DiagVerdicts
+    /\ diagBlockReason \in (BlockReasons \cup {"none"})
+    /\ diagLastEffect \in DiagEffects
+    /\ DiagAtMostOneActiveRun
+    /\ DiagStaleCallbackRejected
+    /\ DiagCancelAlwaysSettles
+    /\ DiagNoVerdictWhileCanceling
+    /\ DiagInvalidationClearsFreshness
+    /\ DiagFixedFiveRows
+
+(* Liveness property under weak fairness on settlement *)
+DiagCancelLiveness == (diagState = "canceling") ~> (diagState \in {"untested", "completed"})
+
+(***************************************************************************)
+(* Combined Joint Model (LaunchGateMachine x NetworkDiagnosticsMachine)    *)
+(***************************************************************************)
+CombinedVars == <<GateVars, DiagVars>>
+
+CombinedInit ==
+    /\ GateInit
+    /\ DiagInit
+
+CombinedStartLaunch(req) ==
+    /\ diagState \notin {"running", "canceling"}
+    /\ GateStartLaunch(req)
+    /\ UNCHANGED DiagVars
+
+CombinedConflictDetected ==
+    /\ GateConflictDetected
+    /\ UNCHANGED DiagVars
+
+CombinedConflictClearedWithDiagnostics ==
+    /\ gateState = "checkingConflict"
+    /\ diagState \in {"untested", "completed", "stale"}
+    /\ DiagStart("preLaunchGate")
+    /\ GateConflictCleared(TRUE, diagNextRunID)
+
+CombinedConflictClearedDirect ==
+    /\ gateState = "checkingConflict"
+    /\ GateConflictCleared(FALSE, 1)
+    /\ UNCHANGED DiagVars
+
+CombinedManualDiagStart ==
+    /\ gateState \in {"idle", "blocked"}
+    /\ diagState \in {"untested", "completed", "stale"}
+    /\ DiagStart("manual")
+    /\ IF gateState = "blocked" THEN GateReset ELSE UNCHANGED GateVars
+
+CombinedDiagProbeStarted(id, p) ==
+    /\ DiagProbeStarted(id, p)
+    /\ UNCHANGED GateVars
+
+CombinedDiagProbeCompleted(id, p, o) ==
+    /\ DiagProbeCompleted(id, p, o)
+    /\ UNCHANGED GateVars
+
+CombinedDiagFinishRun(id) ==
+    IF diagState = "running" /\ id = diagActiveRunID /\ DiagAllFinished(diagRows) THEN
+        IF gateState = "runningDiagnostics" /\ gateActiveRunID = id THEN
+            /\ DiagFinishRun(id)
+            /\ IF DiagReduceVerdict(diagRows) \in {"ready", "restricted"} THEN
+                   GateDiagnosticsPassed(id)
+               ELSE
+                   GateDiagnosticsBlocked(id, DiagFirstFailReason(diagRows))
+        ELSE
+            /\ DiagFinishRun(id)
+            /\ UNCHANGED GateVars
+    ELSE
+        /\ DiagFinishRun(id)
+        /\ UNCHANGED GateVars
+
+CombinedGateCancel ==
+    IF gateState = "runningDiagnostics" THEN
+        /\ GateCancel
+        /\ IF diagState = "running" THEN DiagRequestCancel ELSE UNCHANGED DiagVars
+    ELSE
+        /\ GateCancel
+        /\ UNCHANGED DiagVars
+
+CombinedDiagManualCancel ==
+    /\ gateState /= "runningDiagnostics"
+    /\ DiagRequestCancel
+    /\ UNCHANGED GateVars
+
+CombinedDiagCancelSettled(id) ==
+    IF diagState = "canceling" /\ id = diagActiveRunID /\ gateState = "runningDiagnostics" /\ gateActiveRunID = id THEN
+        /\ DiagCancelSettled(id)
+        /\ GateReset
+    ELSE
+        /\ DiagCancelSettled(id)
+        /\ UNCHANGED GateVars
+
+CombinedInvalidate(reason) ==
+    /\ DiagInvalidate(reason)
+    /\ IF gateState \in {"blocked", "checkingConflict", "runningDiagnostics"} THEN
+           GateReset
+       ELSE
+           UNCHANGED GateVars
+
+CombinedGateReset ==
+    /\ gateState /= "runningDiagnostics"
+    /\ GateReset
+    /\ UNCHANGED DiagVars
+
+CombinedDiagReset ==
+    /\ gateState /= "runningDiagnostics"
+    /\ DiagReset
+    /\ UNCHANGED GateVars
+
+CombinedNext ==
+    \/ \E req \in BOOLEAN : CombinedStartLaunch(req)
+    \/ CombinedConflictDetected
+    \/ CombinedConflictClearedWithDiagnostics
+    \/ CombinedConflictClearedDirect
+    \/ CombinedManualDiagStart
+    \/ \E id \in DiagRunIDs, p \in DiagProbeIDs : CombinedDiagProbeStarted(id, p)
+    \/ \E id \in DiagRunIDs, p \in DiagProbeIDs, o \in DiagFinishedOutcomes : CombinedDiagProbeCompleted(id, p, o)
+    \/ \E id \in DiagRunIDs : CombinedDiagFinishRun(id)
+    \/ CombinedGateCancel
+    \/ CombinedDiagManualCancel
+    \/ \E id \in DiagRunIDs : CombinedDiagCancelSettled(id)
+    \/ \E r \in DiagInvalidationReasons : CombinedInvalidate(r)
+    \/ CombinedGateReset
+    \/ CombinedDiagReset
+
+CombinedSpec == CombinedInit /\ [][CombinedNext]_CombinedVars
+
+(* Joint coupling invariant:
+   1. Diagnostics-gated launch approval (`readyToExecGated`) NEVER coexists with a blocked diagnostics verdict;
+      direct launch (`readyToExecDirect`) intentionally bypasses diagnostics when pre-launch gate is off.
+   2. Active gate diagnostics MUST match the diagnostics machine's active `runID`. *)
+CombinedCouplingInvariant ==
+    /\ (gateState = "readyToExecGated" => diagVerdict \notin {"blocked"})
+    /\ (gateState = "runningDiagnostics"
+        => (diagState \in {"running", "canceling"} /\ gateActiveRunID = diagActiveRunID))
+
+CombinedSafetyInvariant ==
+    /\ GateSafetyInvariant
+    /\ DiagSafetyInvariant
+    /\ CombinedCouplingInvariant
+
+AllMachinesSafetyInvariant ==
+    /\ GateSafetyInvariant
+    /\ SidebarSafetyInvariant
+    /\ PresentationSafetyInvariant
+    /\ UsageTelemetrySafetyInvariant
+    /\ PricingCatalogSafetyInvariant
+    /\ AppUpdateSafetyInvariant
+    /\ DiagSafetyInvariant
+    /\ CombinedCouplingInvariant
 
 =============================================================================

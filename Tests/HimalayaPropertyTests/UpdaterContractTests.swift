@@ -403,10 +403,28 @@ struct UpdaterContractTests {
         #expect(trajectory.last?.displayPercent == 97)
     }
 
-    @Test("AppUpdateRouteResolver covers full matrix of policy x managedSingBox/external x probe states")
+    @Test("AppUpdateRouteResolver covers full external-proxy matrix of policy x config validity x probe states")
     func routeResolverFullMatrix() throws {
-        let managedConfig = ProxyConfig(
-            sourceMode: .managedSingBox,
+        let externalMixed = ProxyConfig(
+            preset: .clashVerge,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 7897,
+            socksPort: 7897,
+            httpPort: 7897,
+            httpsPort: 7897
+        )
+        let externalSplit = ProxyConfig(
+            preset: .v2ray,
+            portMode: .split,
+            host: "127.0.0.1",
+            mixedPort: 10808,
+            socksPort: 10808,
+            httpPort: 10809,
+            httpsPort: 10809
+        )
+        let externalSingBoxClient = ProxyConfig(
+            preset: .singBox,
             portMode: .mixed,
             host: "127.0.0.1",
             mixedPort: 2081,
@@ -414,161 +432,132 @@ struct UpdaterContractTests {
             httpPort: 2081,
             httpsPort: 2081
         )
-        let externalMixed = ProxyConfig(
-            sourceMode: .external,
-            portMode: .mixed,
-            host: "127.0.0.1",
-            mixedPort: 7890,
-            socksPort: 7890,
-            httpPort: 7890,
-            httpsPort: 7890
-        )
-        let externalSplit = ProxyConfig(
-            sourceMode: .external,
-            portMode: .split,
-            host: "127.0.0.1",
-            mixedPort: 2081,
-            socksPort: 10808,
-            httpPort: 10809,
-            httpsPort: 10809
-        )
-        let externalInvalid = ProxyConfig(
-            sourceMode: .external,
+        let externalInvalidHost = ProxyConfig(
             portMode: .mixed,
             host: "",
+            mixedPort: 7897,
+            socksPort: 7897,
+            httpPort: 7897,
+            httpsPort: 7897
+        )
+        let externalInvalidPort = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
             mixedPort: 0,
             socksPort: 0,
             httpPort: 0,
             httpsPort: 0
         )
 
-        // 1. nil config across all 3 policies
-        #expect(AppUpdateRouteResolver.resolve(policy: .systemDirect, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081) == .systemProxy)
-        #expect(AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: nil, singBoxRunning: true, singBoxRoutingMode: .smartRouting2081) == .blockedFailClosed)
-        #expect(AppUpdateRouteResolver.resolve(policy: .automatic, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081) == .systemProxy)
+        let healthySocks = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: true)
+        let splitSocksOnly = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: false)
+        let socksPrecedence = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: true, httpsReachable: true)
+        let httpConnectOnly = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: true)
+        let httpOnlyBroken = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: false)
+        let httpsWithoutHttpOnly = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: false, httpsReachable: true)
+        let deadProbe = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: false, httpsReachable: false)
 
-        // 2. .systemDirect always returns .systemProxy regardless of proxy config or probe state
-        for cfg in [managedConfig, externalMixed, externalSplit, externalInvalid] {
-            for running in [true, false] {
-                for routing in SingBoxRoutingMode.allCases {
-                    #expect(
-                        AppUpdateRouteResolver.resolve(
-                            policy: .systemDirect,
-                            config: cfg,
-                            singBoxRunning: running,
-                            singBoxRoutingMode: routing,
-                            probeCompletedReport: nil
-                        ) == .systemProxy
-                    )
-                }
+        let allProbes: [AppUpdateProxyProbeReport?] = [
+            nil,
+            healthySocks,
+            splitSocksOnly,
+            socksPrecedence,
+            httpConnectOnly,
+            httpOnlyBroken,
+            httpsWithoutHttpOnly,
+            deadProbe
+        ]
+
+        // 1. .systemDirect ALWAYS returns .systemProxy regardless of config validity or probe report
+        let allConfigs: [ProxyConfig?] = [
+            nil,
+            externalMixed,
+            externalSplit,
+            externalSingBoxClient,
+            externalInvalidHost,
+            externalInvalidPort
+        ]
+        for cfg in allConfigs {
+            for report in allProbes {
+                #expect(
+                    AppUpdateRouteResolver.resolve(
+                        policy: .systemDirect,
+                        config: cfg,
+                        probeCompletedReport: report
+                    ) == .systemProxy
+                )
             }
         }
 
-        // 3. .managedSingBox matrix (running / stopped + failClosed2081 / stopped + smartRouting2081)
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081)
-                == .appProxy(managedConfig, transport: .httpConnect)
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .smartRouting2081)
-                == .appProxy(managedConfig, transport: .httpConnect)
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081)
-                == .blockedFailClosed
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081)
-                == .systemProxy
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081)
-                == .appProxy(managedConfig, transport: .httpConnect)
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081)
-                == .blockedFailClosed
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081)
-                == .blockedFailClosed
-        )
+        // 2. nil or invalid external config:
+        //    - .appProxyOnly -> .blockedFailClosed
+        //    - .automatic -> .systemProxy
+        for invalidCfg in [nil, externalInvalidHost, externalInvalidPort] as [ProxyConfig?] {
+            for report in allProbes {
+                #expect(
+                    AppUpdateRouteResolver.resolve(
+                        policy: .appProxyOnly,
+                        config: invalidCfg,
+                        probeCompletedReport: report
+                    ) == .blockedFailClosed
+                )
+                #expect(
+                    AppUpdateRouteResolver.resolve(
+                        policy: .automatic,
+                        config: invalidCfg,
+                        probeCompletedReport: report
+                    ) == .systemProxy
+                )
+            }
+        }
 
-        // 4. .external matrix
-        // Invalid external config
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil)
-                == .blockedFailClosed
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil)
-                == .systemProxy
-        )
+        // 3. Valid external configs (mixed, split, external sing-box preset) across every probe outcome
+        for validCfg in [externalMixed, externalSplit, externalSingBoxClient] {
+            // Unprobed -> .needsExternalProbe(config)
+            #expect(
+                AppUpdateRouteResolver.resolve(policy: .automatic, config: validCfg, probeCompletedReport: nil)
+                    == .needsExternalProbe(validCfg)
+            )
+            #expect(
+                AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: validCfg, probeCompletedReport: nil)
+                    == .needsExternalProbe(validCfg)
+            )
 
-        // Unprobed external -> .needsExternalProbe
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil)
-                == .needsExternalProbe(externalMixed)
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil)
-                == .needsExternalProbe(externalMixed)
-        )
+            // SOCKS5 reachable (healthy, split SOCKS-only, or even with httpOnlyDetected) -> .appProxy(.socks5)
+            for socksOK in [healthySocks, splitSocksOnly, socksPrecedence] {
+                #expect(
+                    AppUpdateRouteResolver.resolve(policy: .automatic, config: validCfg, probeCompletedReport: socksOK)
+                        == .appProxy(validCfg, transport: .socks5)
+                )
+                #expect(
+                    AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: validCfg, probeCompletedReport: socksOK)
+                        == .appProxy(validCfg, transport: .socks5)
+                )
+            }
 
-        // Healthy SOCKS5 -> .appProxy(.socks5)
-        let healthySocks = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: true)
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: healthySocks)
-                == .appProxy(externalMixed, transport: .socks5)
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: healthySocks)
-                == .appProxy(externalMixed, transport: .socks5)
-        )
+            // HTTP-only detected && httpsReachable -> .appProxy(.httpConnect)
+            #expect(
+                AppUpdateRouteResolver.resolve(policy: .automatic, config: validCfg, probeCompletedReport: httpConnectOnly)
+                    == .appProxy(validCfg, transport: .httpConnect)
+            )
+            #expect(
+                AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: validCfg, probeCompletedReport: httpConnectOnly)
+                    == .appProxy(validCfg, transport: .httpConnect)
+            )
 
-        // Split mode: socksReachable == true while httpsReachable == false (simulating isHealthy == false on HTTP port) -> still selects .socks5
-        let splitSocksOnly = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: false)
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalSplit, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: splitSocksOnly)
-                == .appProxy(externalSplit, transport: .socks5)
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalSplit, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: splitSocksOnly)
-                == .appProxy(externalSplit, transport: .socks5)
-        )
-
-        // HTTP-only detected && httpsReachable -> .appProxy(.httpConnect)
-        let httpConnectOnly = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: true)
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpConnectOnly)
-                == .appProxy(externalMixed, transport: .httpConnect)
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpConnectOnly)
-                == .appProxy(externalMixed, transport: .httpConnect)
-        )
-
-        // HTTP-only detected without HTTPS CONNECT reachability -> dead fallback
-        let httpOnlyBroken = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: false)
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpOnlyBroken)
-                == .systemProxy
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: httpOnlyBroken)
-                == .blockedFailClosed
-        )
-
-        // Dead external proxy -> .systemProxy under .automatic, .blockedFailClosed under .appProxyOnly
-        let deadProbe = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: false, httpsReachable: false)
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .automatic, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: deadProbe)
-                == .systemProxy
-        )
-        #expect(
-            AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: externalMixed, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: deadProbe)
-                == .blockedFailClosed
-        )
+            // Unusable proxy reports (HTTP-only without HTTPS, non-SOCKS without HTTP-only, dead) ->
+            //   .automatic falls back to .systemProxy; .appProxyOnly fails closed to .blockedFailClosed
+            for unusable in [httpOnlyBroken, httpsWithoutHttpOnly, deadProbe] {
+                #expect(
+                    AppUpdateRouteResolver.resolve(policy: .automatic, config: validCfg, probeCompletedReport: unusable)
+                        == .systemProxy
+                )
+                #expect(
+                    AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: validCfg, probeCompletedReport: unusable)
+                        == .blockedFailClosed
+                )
+            }
+        }
     }
 
     // MARK: - GitHub Release JSON Parsing & Architecture Matching
@@ -1100,7 +1089,7 @@ struct UpdaterContractTests {
             try Data("<plist><dict><key>CFBundleShortVersionString</key><string>\(version)</string></dict></plist>".utf8)
                 .write(to: contents.appendingPathComponent("Info.plist"))
             try binaryPayload.write(to: macOS.appendingPathComponent("Himalaya"))
-            try Data("dylib-v\(version)".utf8).write(to: resources.appendingPathComponent("libhimalaya_proxy.dylib"))
+            try Data("dylib-v\(version)".utf8).write(to: resources.appendingPathComponent("libmock_resource.dylib"))
         }
 
         // Part A: Pure manifest tamper detection + unsigned bundle fail-closed rejection
@@ -1114,7 +1103,7 @@ struct UpdaterContractTests {
         let manifestHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: unsignedStagedApp)
         #expect(manifestHashes["Contents/Info.plist"] != nil)
         #expect(manifestHashes["Contents/MacOS/Himalaya"] != nil)
-        #expect(manifestHashes["Contents/Resources/libhimalaya_proxy.dylib"] != nil)
+        #expect(manifestHashes["Contents/Resources/libmock_resource.dylib"] != nil)
         try GitHubReleaseUpdater.verifyBundleIntegrityManifest(manifestHashes, at: unsignedStagedApp)
 
         // 1. Tampering 1 byte in Mach-O must fail-closed
@@ -2221,10 +2210,9 @@ struct UpdaterContractTests {
 
         // Verify HTTPProxyRoute configurations
         let splitProxy = ProxyConfig(
-            sourceMode: .external,
             portMode: .split,
             host: "localhost",
-            mixedPort: 2081,
+            mixedPort: 7897,
             socksPort: 10808,
             httpPort: 10809,
             httpsPort: 10809

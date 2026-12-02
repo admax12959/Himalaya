@@ -25,6 +25,32 @@ struct DesignSystemContractTests {
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
     }
 
+    private func swiftFilesRecursively(in directory: URL) throws -> [URL] {
+        let resolvedDir = directory.resolvingSymlinksInPath()
+        let enumerator = FileManager.default.enumerator(
+            at: resolvedDir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        var result: [URL] = []
+        while let url = enumerator?.nextObject() as? URL {
+            if url.pathExtension == "swift" {
+                result.append(url)
+            }
+        }
+        return result.sorted { $0.path < $1.path }
+    }
+
+    private func nonCommentLines(in source: String) -> [(lineNumber: Int, text: String)] {
+        source.components(separatedBy: .newlines).enumerated().compactMap { index, line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*") {
+                return nil
+            }
+            return (index + 1, line)
+        }
+    }
+
     private func structBlock(named marker: String, in source: String) -> String? {
         guard let startRange = source.range(of: marker) else {
             return nil
@@ -238,7 +264,12 @@ struct DesignSystemContractTests {
             "HimalayaStatusPill.swift",
             "HimalayaFormRows.swift",
             "FeatureExplainerPopover.swift",
-            "HimalayaScrollView.swift"
+            "HimalayaScrollView.swift",
+            "HimalayaPageScaffold.swift",
+            "HimalayaBadge.swift",
+            "HimalayaSheetChrome.swift",
+            "HimalayaStateViews.swift",
+            "HimalayaToast.swift"
         ]
         for expected in expectedFiles {
             #expect(filesByName[expected] != nil, "Missing expected modular component file: \(expected)")
@@ -340,9 +371,6 @@ struct DesignSystemContractTests {
         #expect(source.contains("viewWillMove(toWindow"))
         #expect(source.contains("deinit"))
         #expect(source.contains("DispatchQueue.main.async"))
-
-        // NOTE: Once log-ui-author finishes migrating Sources/HimalayaApp/** to HimalayaScrollView,
-        // enable the repo-wide zero-raw-ScrollView scan over Sources/HimalayaApp here.
     }
 
     @Test("HimalayaOverlayScroller enforces overlay style and survives preferredScrollerStyleDidChangeNotification")
@@ -699,78 +727,110 @@ struct DesignSystemContractTests {
         #expect(ov < ht, "SidebarNavItem: 44pt hit target MUST follow .overlay")
     }
 
-    @Test("Proxy Hub Plan A enforces pure header, 1:1 Source Deck, single telemetry truth, and zero duplicate status")
+    @Test("Proxy Hub Plan A enforces pure header, external-only 2-card flow, shared ProbingRevealPhase, and zero duplicate status")
     func verifyProxyHubPlanAContract() throws {
         let proxyDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy")
         let moduleSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubModuleView.swift"), encoding: .utf8)
         let telemetrySource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyTelemetryCardView.swift"), encoding: .utf8)
         let externalSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubExternalCard.swift"), encoding: .utf8)
-        let singBoxSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubSingBoxCards.swift"), encoding: .utf8)
+        let leadingSlotSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/LeadingIndicatorSlot.swift"),
+            encoding: .utf8
+        )
 
-        // 1. Pure header: zero duplicate StatusPill and zero top-right segmented mode switcher
-        #expect(!moduleSource.contains("StatusPill("), "ProxyHubModuleView must not render StatusPill (breaks duplicate-status & Antigravity homogenization)")
-        #expect(!moduleSource.contains("HimalayaSegmentedControl("), "ProxyHubModuleView must use ProxySourceDeckView instead of top-right segmented control")
-        #expect(moduleSource.contains("ProxySourceDeckView("), "ProxyHubModuleView must render 1:1 ProxySourceDeckView")
+        // Legacy managed sing-box UI file must remain deleted
+        let legacySingBoxCards = proxyDir.appendingPathComponent("ProxyHubSingBoxCards.swift")
+        #expect(!FileManager.default.fileExists(atPath: legacySingBoxCards.path), "Legacy ProxyHubSingBoxCards.swift must remain deleted")
+
+        // 1. Pure header & 2-card external architecture (Telemetry + External)
+        #expect(moduleSource.contains("HimalayaPageScaffold("), "ProxyHubModuleView must adopt HimalayaPageScaffold")
+        #expect(!moduleSource.contains("StatusPill("), "ProxyHubModuleView must not render StatusPill (Plan A pure header)")
+        #expect(!moduleSource.contains("HimalayaSegmentedControl("), "ProxyHubModuleView must not render top-right segmented mode switcher")
+        #expect(!moduleSource.contains("ProxySourceDeckView("), "ProxyHubModuleView must not retain legacy ProxySourceDeckView")
+        #expect(!moduleSource.contains("singBoxStatus"), "ProxyHubModuleView must not reference removed singBoxStatus")
         #expect(moduleSource.contains("ProxyTelemetryCardView("), "ProxyHubModuleView must render unified ProxyTelemetryCardView")
-        #expect(moduleSource.contains("!viewModel.singBoxStatus.isInstalled"), "ProxyHubModuleView must hide telemetry card when sing-box is not installed")
+        #expect(moduleSource.contains("ProxyHubExternalCard("), "ProxyHubModuleView must render ProxyHubExternalCard")
 
-        // 2. ProxySourceCardButton: strict modifier ordering, tactile feedback, zero status/endpoint duplication
-        let sourceCardBlock = try #require(structBlock(named: "private struct ProxySourceCardButton", in: moduleSource))
-        #expect(sourceCardBlock.contains("HimalayaPressButtonStyle()"), "ProxySourceCardButton must use HimalayaPressButtonStyle")
-        #expect(sourceCardBlock.contains(".focusEffectDisabled()"), "ProxySourceCardButton must disable focus ring")
-        #expect(!sourceCardBlock.contains("endpointDisplayString"), "ProxySourceCardButton must not duplicate live endpoints")
-        #expect(!sourceCardBlock.contains("statusGreen(") && !sourceCardBlock.contains("statusRed("), "ProxySourceCardButton must not duplicate live status dots")
+        // 2. Shared ProbingRevealPhase (taskID-keyed 150ms anti-flicker gate) exported by HimalayaDesign and consumed by telemetry
+        #expect(leadingSlotSource.contains("public enum ProbingRevealPhase"), "LeadingIndicatorSlot.swift must export ProbingRevealPhase")
+        #expect(leadingSlotSource.contains("case waiting(taskID: UInt64)"), "ProbingRevealPhase must key waiting state by taskID")
+        #expect(leadingSlotSource.contains("case revealed(taskID: UInt64)"), "ProbingRevealPhase must key revealed state by taskID")
+        #expect(ProbingRevealPhase.revealed(taskID: 7).isRevealed(for: 7))
+        #expect(!ProbingRevealPhase.revealed(taskID: 7).isRevealed(for: 8))
+        #expect(!ProbingRevealPhase.waiting(taskID: 7).isRevealed(for: 7))
+        #expect(!ProbingRevealPhase.hidden.isRevealed(for: 1))
 
-        let fh = try #require(sourceCardBlock.range(of: ".frame(height:")?.lowerBound)
-        let bg = try #require(sourceCardBlock.range(of: ".background(HimalayaColor.cardSurface")?.lowerBound)
-        let ov = try #require(sourceCardBlock.range(of: ".overlay(")?.lowerBound)
-        let ht = try #require(sourceCardBlock.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
-        #expect(fh < bg, "ProxySourceCardButton: visual height MUST precede .background")
-        #expect(bg < ov, "ProxySourceCardButton: .background MUST precede .overlay")
-        #expect(ov < ht, "ProxySourceCardButton: 44pt hit target MUST follow .overlay")
-
-        // 3. Single Telemetry Card: explicit state machines, 150ms anti-flicker, narrow-window truncation, split-mode badge deduplication
-        #expect(telemetrySource.contains("enum ProbingRevealPhase"))
-        #expect(telemetrySource.contains("enum ProxyTelemetryVisualState"))
+        #expect(!telemetrySource.contains("enum ProbingRevealPhase"), "ProxyTelemetryCardView must consume HimalayaDesign.ProbingRevealPhase instead of duplicating it")
+        #expect(telemetrySource.contains("ProbingRevealPhase"), "ProxyTelemetryCardView must consume ProbingRevealPhase")
+        #expect(telemetrySource.contains("enum ProbeProtocolIndicatorState"))
+        #expect(!telemetrySource.contains("enum ProxyTelemetryVisualState"), "ProxyTelemetryCardView must not retain unused ProxyTelemetryVisualState dead code")
+        #expect(telemetrySource.contains("l10n.sectionProxyStatus"), "Card 01 title must use l10n.sectionProxyStatus")
+        #expect(!telemetrySource.contains("sectionProxyTelemetry"), "Card 01 must not use deprecated sectionProxyTelemetry title")
+        #expect(!telemetrySource.contains("proxyCurrentEndpoint"), "Card 01 must not duplicate the endpoint address row shown in Card 02")
+        #expect(telemetrySource.contains("HimalayaLatencyCapsule("), "Card 01 must render latency via fixed-width HimalayaLatencyCapsule")
+        #expect(telemetrySource.contains("isDimmed: showCancelLabel"), "Card 01 latency capsule dimming must obey 150ms ProbingRevealPhase gate")
+        #expect(telemetrySource.contains("l10n.proxyLastCheckedHelp"), "Card 01 timestamp must expose last-checked tooltip")
+        #expect(telemetrySource.contains("LeadingIndicatorSlot("), "TelemetryProbeActionButton must host spinner inside fixed 14x14pt LeadingIndicatorSlot")
         #expect(telemetrySource.contains(".milliseconds(150)"))
-        #expect(telemetrySource.contains(".truncationMode(.middle)"))
-        #expect(telemetrySource.contains("viewModel.portMode == .mixed"))
         #expect(!telemetrySource.contains("Binding("), "ProxyTelemetryCardView must not construct inline Binding(get:set:)")
 
-        // 4. External card: zero duplicate status footer / protocol badges
+        // Gate single-flight fallback & stale-debounce recovery invariants
+        let vmSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubViewModel.swift"), encoding: .utf8)
+        let vmExtSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubViewModel+External.swift"), encoding: .utf8)
+        #expect(vmSource.contains("if Task.isCancelled {\n            return Self.cancelledHealthReport()"), "probeForGate must only return cancelled report when outer Task.isCancelled is true")
+        #expect(vmSource.contains("func resumeCommittedProbeIfStale()"), "ProxyHubViewModel must expose stale-recovery helper for invalid-draft rollbacks")
+        let staleResumeCount = vmExtSource.components(separatedBy: "resumeCommittedProbeIfStale()").count - 1
+        #expect(staleResumeCount == 3, "handleHostFieldChange, commitMixedPort, and commitSplitPort must all invoke resumeCommittedProbeIfStale() before equality early-return")
+
+        let probeButtonBlock = try #require(structBlock(named: "private struct TelemetryProbeActionButton", in: telemetrySource))
+        #expect(probeButtonBlock.contains("HimalayaPressButtonStyle()"))
+        #expect(probeButtonBlock.contains(".focusEffectDisabled()"))
+        let fh = try #require(probeButtonBlock.range(of: ".frame(height:")?.lowerBound)
+        let bg = try #require(probeButtonBlock.range(of: ".background(")?.lowerBound)
+        let ov = try #require(probeButtonBlock.range(of: ".overlay(")?.lowerBound)
+        let ht = try #require(probeButtonBlock.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
+        #expect(fh < bg, "TelemetryProbeActionButton: visual height MUST precede .background")
+        #expect(bg < ov, "TelemetryProbeActionButton: .background MUST precede .overlay")
+        #expect(ov < ht, "TelemetryProbeActionButton: 44pt hit target MUST follow .overlay")
+
+        // 3. External card: zero duplicate status footer / protocol badges, zero probeMode row, zero split-port green dots
         #expect(!externalSource.contains("ExternalProbeFooterView"), "ProxyHubExternalCard must not render duplicate bottom probe status footer")
         #expect(!externalSource.contains("ExternalProbeStatusStripView"), "ProxyHubExternalCard must not duplicate probe status strip")
         #expect(!externalSource.contains("ExternalProtocolBadge"), "ProxyHubExternalCard must not duplicate protocol badges")
         #expect(!externalSource.contains("StatusPill("), "ProxyHubExternalCard must not render StatusPill")
-        #expect(externalSource.contains("LabeledRow(l10n.probeModeLabel)"), "ProxyHubExternalCard must retain probeMode selector in config card")
+        #expect(externalSource.contains("viewModel.portMode == .mixed"), "ProxyHubExternalCard must support mixed/split port switching")
+        #expect(!externalSource.contains("ExternalProbeModeRowView"), "ProxyHubExternalCard must remove manual/auto Check Mode row")
+        #expect(!externalSource.contains("probeMode"), "ProxyHubExternalCard must not reference removed probeMode")
+        #expect(externalSource.contains("HimalayaFieldWidth.host"), "Host input must use HimalayaFieldWidth.host token")
+        #expect(externalSource.contains("HimalayaFieldWidth.port"), "Port input must use HimalayaFieldWidth.port token")
 
-        // 5. SingBox cards: consolidated 2-card config flow (Nodes + Routing & Startup), zero duplicate power/status UI
-        #expect(singBoxSource.contains("SingBoxNodesCardView("))
-        #expect(singBoxSource.contains("SingBoxEngineConfigCardView("))
-        #expect(!singBoxSource.contains("StatusPill("))
-        #expect(singBoxSource.contains("ForEach(rowItems) { @Sendable"))
+        let splitPortBlock = try #require(structBlock(named: "private struct SplitPortRowView", in: externalSource))
+        #expect(!splitPortBlock.contains("Circle()"), "SplitPortRowView must not render per-port green status dots")
     }
 
-    @Test("Usage module enforces HimalayaScrollView, DisplayLink safety, strict modifier ordering, and zero raw patterns")
+    @Test("Usage module enforces HimalayaPageScaffold, DisplayLink safety, strict modifier ordering, and zero raw patterns")
     func verifyUsageModuleDesignContract() throws {
         let usageDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage")
         let viewSource = try String(contentsOf: usageDir.appendingPathComponent("UsageModuleView.swift"), encoding: .utf8)
         let vmSource = try String(contentsOf: usageDir.appendingPathComponent("UsageViewModel.swift"), encoding: .utf8)
 
-        #expect(viewSource.contains("HimalayaScrollView {"))
+        // DESIGN.md §10.1 synchronized v2 architecture contracts (4 updated anchors)
+        #expect(viewSource.contains("HimalayaPageScaffold("), "UsageModuleView must adopt HimalayaPageScaffold")
+        #expect(viewSource.contains("WorkspaceModuleIconView(moduleID: .usage"), "UsageModuleView must render unified WorkspaceModuleIconView")
+        #expect(viewSource.contains("HimalayaHelpPopoverTrigger("), "UsageModuleView must use unified HimalayaHelpPopoverTrigger")
+        #expect(viewSource.contains("HimalayaErrorCardView("), "UsageModuleView must use standard HimalayaErrorCardView")
+
         #expect(!viewSource.contains("Canvas {"))
         #expect(!viewSource.contains("Canvas("))
         #expect(!viewSource.contains("Group {"))
         #expect(!viewSource.contains(".brightness("))
         #expect(!viewSource.contains("Binding("))
         #expect(viewSource.contains("ForEach(rows) { @Sendable"))
-        #expect(viewSource.contains("UsageModuleMark("))
 
         let rowBlock = try #require(structBlock(named: "private struct UsageModelRowView", in: viewSource))
         #expect(rowBlock.contains("nonisolated init("), "UsageModelRowView must declare nonisolated init for DisplayLink safety")
 
         let interactiveTargets = [
-            "private struct UsageMethodologyTrigger",
             "private struct UsageSortHeaderButton",
             "private struct UsageModelCostDisclosureTrigger"
         ]
@@ -806,7 +866,7 @@ struct DesignSystemContractTests {
             "viewModel.sortedModels",
             "viewModel.sortKey",
             "viewModel.selectedTimeRange",
-            "viewModel.isScanSpinnerVisible",
+            "viewModel.activeScanTaskID",
             "viewModel.isScanning",
             "viewModel.isScanConfirmed",
             "viewModel.localizedScanErrorBanner",
@@ -818,66 +878,300 @@ struct DesignSystemContractTests {
                 "UsageModuleView root body must stay @Observable-isolated and never read `\(forbidden)`"
             )
         }
-        #expect(rootBlock.contains("UsageHeaderSectionView("))
+        #expect(rootBlock.contains("HimalayaPageScaffold("))
+        #expect(rootBlock.contains("WorkspaceModuleIconView(moduleID: .usage"))
+        #expect(rootBlock.contains("UsageMethodologyHelpTrigger("))
         #expect(rootBlock.contains("UsageHeroMetricStripSection("))
         #expect(rootBlock.contains("UsageModelsTableContainerView("))
-        #expect(rootBlock.contains("UsageScanErrorSlotView("))
+        #expect(rootBlock.contains("UsageScanErrorCardContainerView("))
 
         let tableBlock = try #require(structBlock(named: "private struct UsageModelsTableSectionView", in: viewSource))
         #expect(tableBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageModelsTableSectionView must virtualize model rows with LazyVStack")
     }
 
-    @Test("Injection monitor drawer enforces zero raw ScrollView, 34pt/44pt order, fixed-height NSTableView, and DisplayLink safety")
-    func verifyInjectionMonitorDrawerContract() throws {
-        let drawerURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/InjectionMonitorDrawerView.swift")
-        let source = try String(contentsOf: drawerURL, encoding: .utf8)
+    @Test("All 5 workspace modules adopt HimalayaPageScaffold and zero ViewThatFits exists across HimalayaDesign and HimalayaApp")
+    func verifyUnifiedPageScaffoldAndZeroViewThatFits() throws {
+        let moduleViews: [(path: String, moduleID: String)] = [
+            ("Sources/HimalayaApp/Features/Proxy/ProxyHubModuleView.swift", ".proxy"),
+            ("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift", ".antigravity"),
+            ("Sources/HimalayaApp/Features/Usage/UsageModuleView.swift", ".usage"),
+            ("Sources/HimalayaApp/Features/Logs/LogsModuleView.swift", ".logs"),
+            ("Sources/HimalayaApp/Features/Settings/SettingsModuleView.swift", ".settings")
+        ]
 
-        let rawScrollPattern = try Regex(#"\bScrollView\s*[\(\{]"#)
-        #expect(source.firstMatch(of: rawScrollPattern) == nil, "Drawer must not use raw SwiftUI ScrollView")
-        #expect(!source.contains(".brightness("), "Drawer must not use .brightness()")
-        #expect(!source.contains("repeatForever"), "Drawer must not run unconditional repeatForever animations")
-        #expect(source.contains("HimalayaOverlayScroller.enforce"), "Drawer table must enforce overlay scrollers")
-        #expect(source.contains("usesAutomaticRowHeights = false"), "Drawer table must use fixed row heights")
-        #expect(source.contains("ForEach(filterOptions) { @Sendable"), "Filter menu ForEach must be @Sendable for DisplayLink safety")
-        #expect(source.contains("InjectionDrawerState"), "Drawer visibility must be governed by explicit InjectionDrawerState")
-        #expect(!source.contains("var isLoading"), "Drawer ViewModel must not use loose isLoading flags")
-        #expect(!source.contains("var hasError"), "Drawer ViewModel must not use loose hasError flags")
-
-        #expect(source.contains("CATransaction.setDisableActions(true)"), "Drawer table must disable implicit CALayer animations to prevent refresh/click flicker")
-        #expect(source.contains("tableView.beginUpdates()"), "Drawer table must use incremental beginUpdates() on live ticks")
-        #expect(source.contains("func copy(_ sender: Any?)"), "Drawer table must implement AppKit copy(_:) for Cmd+C")
-        #expect(source.contains("performKeyEquivalent(with event: NSEvent)"), "Drawer table must handle Cmd+C key equivalents")
-
-        for marker in ["struct InjectionMonitorTriggerButton", "private struct InjectionErrorsOnlyButton"] {
-            let block = try #require(structBlock(named: marker, in: source))
-            let fh = try #require(block.range(of: "height: HimalayaControlHeight.standard")?.lowerBound)
-            let bg = try #require(block.range(of: ".background(")?.lowerBound)
-            let ov = try #require(block.range(of: ".overlay(")?.lowerBound)
-            let ht = try #require(block.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
-            #expect(fh < bg, "\(marker): 34pt height MUST precede .background")
-            #expect(bg < ov, "\(marker): .background MUST precede .overlay")
-            #expect(ov < ht, "\(marker): 44pt hit target MUST follow .overlay")
-            #expect(block.contains(".focusEffectDisabled()"), "\(marker): must disable default focus ring")
+        for entry in moduleViews {
+            let fileURL = repoRoot.appendingPathComponent(entry.path)
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            #expect(
+                source.contains("HimalayaPageScaffold("),
+                "\(entry.path) must adopt unified HimalayaPageScaffold"
+            )
+            #expect(
+                source.contains("WorkspaceModuleIconView(moduleID: \(entry.moduleID)"),
+                "\(entry.path) must inject unified WorkspaceModuleIconView(moduleID: \(entry.moduleID), ...)"
+            )
         }
+
+        let roots = [
+            repoRoot.appendingPathComponent("Sources/HimalayaDesign"),
+            repoRoot.appendingPathComponent("Sources/HimalayaApp")
+        ]
+        let viewThatFitsRegex = try NSRegularExpression(pattern: #"\bViewThatFits\b"#)
+        var violations: [String] = []
+
+        for root in roots {
+            let files = try swiftFilesRecursively(in: root)
+            #expect(!files.isEmpty)
+            for file in files {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                let relativePath = file.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+                for (lineNumber, line) in nonCommentLines(in: source) {
+                    let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                    if viewThatFitsRegex.firstMatch(in: line, range: range) != nil {
+                        violations.append("\(relativePath):\(lineNumber): \(line.trimmingCharacters(in: .whitespaces))")
+                    }
+                }
+            }
+        }
+
+        #expect(
+            violations.isEmpty,
+            "ViewThatFits is forbidden across HimalayaDesign and HimalayaApp (use deterministic .onGeometryChange): \(violations.joined(separator: "; "))"
+        )
     }
 
-    @Test("Antigravity uninstall confirmation sheet enforces HimalayaScrollView, explicit state machine, and zero raw patterns")
-    func verifyAntigravityUninstallSheetContract() throws {
-        let sheetURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityUninstallSheetView.swift")
-        let source = try String(contentsOf: sheetURL, encoding: .utf8)
+    @Test("HimalayaDesign forbids borderlessButton menus, non-integer subpixel offsets, and ungated animations")
+    func verifyMenuStyleZeroSubpixelOffsetAndReduceMotion() throws {
+        let designRoot = repoRoot.appendingPathComponent("Sources/HimalayaDesign")
+        let allDesignFiles = try swiftFilesRecursively(in: designRoot)
+        #expect(!allDesignFiles.isEmpty)
 
-        let rawScrollPattern = try Regex(#"\bScrollView\s*[\(\{]"#)
-        #expect(source.firstMatch(of: rawScrollPattern) == nil, "Uninstall sheet must not use raw ScrollView")
-        #expect(source.contains("HimalayaScrollView {"), "Uninstall sheet must use HimalayaScrollView")
-        #expect(!source.contains(".brightness("), "Uninstall sheet must not use .brightness()")
-        #expect(!source.contains("Binding("), "Uninstall sheet must not construct inline Binding(get:set:)")
-        #expect(!source.contains("Group {"), "Uninstall sheet must not use redundant Group wrappers")
-        #expect(!source.contains("Canvas {"), "Uninstall sheet must not use Canvas")
-        #expect(source.contains("HimalayaDestructiveButton("), "Uninstall sheet must use design-system HimalayaDestructiveButton")
+        let subpixelOffsetRegex = try NSRegularExpression(pattern: #"\.offset\([^)]*(?:x|y):\s*-?\d+\.\d+"#)
+        var borderlessViolations: [String] = []
+        var subpixelViolations: [String] = []
 
-        let moduleURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift")
-        let moduleSource = try String(contentsOf: moduleURL, encoding: .utf8)
-        #expect(moduleSource.contains("HimalayaIconMenuButton("), "Antigravity runtime row must use HimalayaIconMenuButton for Clean Build / Uninstall")
-        #expect(moduleSource.contains("AntigravityUninstallSheetView("), "AntigravityModuleView must present AntigravityUninstallSheetView")
+        for file in allDesignFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let relativePath = file.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+            for (lineNumber, line) in nonCommentLines(in: source) {
+                if line.contains(".menuStyle(.borderlessButton)") {
+                    borderlessViolations.append("\(relativePath):\(lineNumber)")
+                }
+                let range = NSRange(line.startIndex..<line.endIndex, in: line)
+                if subpixelOffsetRegex.firstMatch(in: line, range: range) != nil {
+                    subpixelViolations.append("\(relativePath):\(lineNumber): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+        }
+
+        #expect(
+            borderlessViolations.isEmpty,
+            "HimalayaDesign must never use .menuStyle(.borderlessButton): \(borderlessViolations.joined(separator: ", "))"
+        )
+        #expect(
+            subpixelViolations.isEmpty,
+            "HimalayaDesign must never use non-integer subpixel .offset(x:/y:): \(subpixelViolations.joined(separator: "; "))"
+        )
+
+        // Every component file using animated curves, scaleEffect, or repeatForever must honor accessibilityReduceMotion
+        let componentsDir = designRoot.appendingPathComponent("Components")
+        let componentFiles = try swiftFiles(in: componentsDir)
+        let motionTokens = [".snappy(", ".smooth(", ".spring(", ".scaleEffect(", "repeatForever"]
+        var reduceMotionViolations: [String] = []
+
+        for file in componentFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let codeOnly = nonCommentLines(in: source).map(\.text).joined(separator: "\n")
+            let usesMotion = motionTokens.contains { codeOnly.contains($0) }
+            if usesMotion && !codeOnly.contains("accessibilityReduceMotion") {
+                reduceMotionViolations.append(file.lastPathComponent)
+            }
+        }
+
+        #expect(
+            reduceMotionViolations.isEmpty,
+            "Animated component files must read accessibilityReduceMotion: \(reduceMotionViolations.joined(separator: ", "))"
+        )
+
+        // Motion tokens in Tokens.swift must require explicit reduceMotion: Bool parameters
+        let tokensSource = try String(
+            contentsOf: designRoot.appendingPathComponent("Tokens/Tokens.swift"),
+            encoding: .utf8
+        )
+        #expect(tokensSource.contains("public static func press(reduceMotion: Bool) -> Animation?"))
+        #expect(tokensSource.contains("public static func fast(reduceMotion: Bool) -> Animation?"))
+        #expect(tokensSource.contains("public static func standard(reduceMotion: Bool) -> Animation?"))
+    }
+
+    @Test("Icon-only button components expose accessibilityLabel and Logs surfaces contain zero terminal metaphors")
+    func verifyIconAccessibilityAndNoTerminalLogs() throws {
+        let iconButtons: [(path: String, marker: String)] = [
+            ("Sources/HimalayaDesign/Components/HimalayaButtons.swift", "public struct HimalayaIconButton"),
+            ("Sources/HimalayaDesign/Components/HimalayaButtons.swift", "public struct HimalayaIconMenuButton"),
+            ("Sources/HimalayaApp/Shell/SidebarNavItem.swift", "struct SidebarToggleButton"),
+            ("Sources/HimalayaDesign/Components/FeatureExplainerPopover.swift", "public struct HimalayaHelpPopoverTrigger")
+        ]
+
+        for item in iconButtons {
+            let fileURL = repoRoot.appendingPathComponent(item.path)
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let block = try #require(
+                structBlock(named: item.marker, in: source),
+                "Missing expected icon button struct `\(item.marker)` in \(item.path)"
+            )
+            #expect(
+                block.contains(".accessibilityLabel("),
+                "\(item.marker) in \(item.path) must explicitly set .accessibilityLabel(...)"
+            )
+        }
+
+        let sourcesRoot = repoRoot.appendingPathComponent("Sources")
+        let allSourceFiles = try swiftFilesRecursively(in: sourcesRoot)
+        let logFiles = allSourceFiles.filter { url in
+            let name = url.lastPathComponent
+            return name.hasPrefix("Logs") || name.hasPrefix("LogStream")
+        }
+        #expect(
+            logFiles.contains { $0.lastPathComponent == "LogsModuleMark.swift" },
+            "Expected LogsModuleMark.swift in Logs* scan"
+        )
+        #expect(
+            logFiles.contains { $0.lastPathComponent == "LogsModuleView.swift" },
+            "Expected LogsModuleView.swift in Logs* scan"
+        )
+
+        var terminalViolations: [String] = []
+        for file in logFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let relativePath = file.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+            for (lineNumber, line) in nonCommentLines(in: source) {
+                if line.contains("apple.terminal") || line.contains(">_") {
+                    terminalViolations.append("\(relativePath):\(lineNumber): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+        }
+
+        #expect(
+            terminalViolations.isEmpty,
+            "Logs* files and LogsModuleMark.swift must never use terminal metaphors (`apple.terminal` or `>_`): \(terminalViolations.joined(separator: "; "))"
+        )
+    }
+
+    @Test("Non-singleton HimalayaToastCenter deallocates cleanly with zero retain cycle after presenting floating panel")
+    @MainActor
+    func verifyToastCenterZeroRetainCycle() {
+        // Ensure AppKit NSApp is initialized so ToastPanelController + NSHostingView<ToastStackHostView>
+        // are genuinely instantiated rather than bypassed by `guard NSApp != nil`.
+        _ = NSApplication.shared
+        #expect(NSApp != nil, "NSApp must be initialized to exercise ToastPanelController lifecycle")
+
+        weak var weakCenter: HimalayaToastCenter?
+        autoreleasepool {
+            var localCenter: HimalayaToastCenter? = HimalayaToastCenter(presentsPanel: true)
+            weakCenter = localCenter
+            #expect(weakCenter != nil)
+
+            _ = localCenter?.show("Retain-cycle verification toast", tone: .info)
+            localCenter?.updateTheme(HimalayaTheme(palette: .glacier, colorScheme: .dark))
+            localCenter?.dismissAll()
+            localCenter = nil
+        }
+
+        #expect(
+            weakCenter == nil,
+            "HimalayaToastCenter leaked via ToastPanelController -> NSHostingView -> ToastStackHostView strong reference cycle"
+        )
+    }
+
+    @Test("Sources/HimalayaApp custom controls using .focusEffectDisabled() pair every occurrence with HimalayaFocusRing")
+    func verifyAppCustomButtonsPairFocusRingWithFocusEffectDisabled() throws {
+        let appRoot = repoRoot.appendingPathComponent("Sources/HimalayaApp")
+        let files = try swiftFilesRecursively(in: appRoot)
+        #expect(!files.isEmpty, "Expected Swift files under Sources/HimalayaApp")
+
+        var violations: [String] = []
+        var scannedFilesWithFocusDisabled = 0
+
+        for file in files {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let codeOnly = nonCommentLines(in: source).map(\.text).joined(separator: "\n")
+            let disabledCount = codeOnly.components(separatedBy: ".focusEffectDisabled()").count - 1
+            guard disabledCount > 0 else { continue }
+
+            scannedFilesWithFocusDisabled += 1
+            let focusRingCount = codeOnly.components(separatedBy: "HimalayaFocusRing(").count - 1
+            if focusRingCount < disabledCount {
+                let relativePath = file.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+                violations.append(
+                    "\(relativePath): found \(disabledCount) `.focusEffectDisabled()` vs \(focusRingCount) `HimalayaFocusRing(`"
+                )
+            }
+        }
+
+        #expect(scannedFilesWithFocusDisabled >= 8, "Expected >= 8 custom-control files under Sources/HimalayaApp")
+        #expect(
+            violations.isEmpty,
+            "Every custom button in Sources/HimalayaApp/** that disables default focus ring MUST pair with HimalayaFocusRing: \(violations.joined(separator: "; "))"
+        )
+    }
+
+    @Test("Zero two-line setting rows: compile-time subtitle ban, single-line Proxy/Antigravity/Settings cards, and 2pt update rail")
+    func verifyZeroTwoLineSettingRows() throws {
+        // 1. Design tokens & HimalayaLatencyCapsule formatter invariants
+        #expect(HimalayaFieldWidth.host == 204)
+        #expect(HimalayaFieldWidth.port == 112)
+        #expect(HimalayaLatencyCapsule.defaultMinWidth == 82)
+        #expect(HimalayaLatencyCapsule.formatLatencyMs(0) == "<1 ms")
+        #expect(HimalayaLatencyCapsule.formatLatencyMs(14) == "14 ms")
+        #expect(HimalayaLatencyCapsule.formatLatencyMs(999) == "999 ms")
+        #expect(HimalayaLatencyCapsule.formatLatencyMs(1200) == "1.2 s")
+
+        // 2. HimalayaFormRows.swift compile-time lock: zero `subtitle` parameter on LabeledRow / HimalayaToggleRow
+        let formRowsFile = repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaFormRows.swift")
+        let formRowsSource = try String(contentsOf: formRowsFile, encoding: .utf8)
+        let labeledRowBlock = try #require(structBlock(named: "public struct LabeledRow", in: formRowsSource))
+        let toggleRowBlock = try #require(structBlock(named: "public struct HimalayaToggleRow", in: formRowsSource))
+
+        #expect(!labeledRowBlock.contains("subtitle"), "LabeledRow must not accept a subtitle parameter")
+        #expect(labeledRowBlock.contains("helpText: String? = nil"), "LabeledRow must expose helpText tooltip parameter")
+        #expect(!toggleRowBlock.contains("subtitle"), "HimalayaToggleRow must not accept a subtitle parameter")
+        #expect(toggleRowBlock.contains("helpText: String? = nil"), "HimalayaToggleRow must expose helpText tooltip parameter")
+        #expect(formRowsSource.contains("isWarning: Bool = false"), "himalayaInputChrome must support zero-shift amber warning stroke")
+
+        // 3. ProxyHubExternalCard.swift: zero subtitle rows, zero ExternalFieldRow, zero probeMode
+        let proxyExternalFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy/ProxyHubExternalCard.swift")
+        let proxyExternalSource = try String(contentsOf: proxyExternalFile, encoding: .utf8)
+        #expect(!proxyExternalSource.contains("subtitle:"), "ProxyHubExternalCard must not pass subtitle: to setting rows")
+        #expect(!proxyExternalSource.contains("ExternalFieldRow"), "ProxyHubExternalCard must reuse strict single-line LabeledRow")
+        #expect(!proxyExternalSource.contains("probeMode"), "ProxyHubExternalCard must contain zero probeMode references")
+
+        // 4. AntigravityModuleView.swift Card 02: single-line Effective Launch Arguments row without truncated 2nd line
+        let agModuleFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift")
+        let agModuleSource = try String(contentsOf: agModuleFile, encoding: .utf8)
+        let launchPolicyBlock = try #require(structBlock(named: "private struct AntigravityLaunchPolicyCard", in: agModuleSource))
+        #expect(launchPolicyBlock.contains("LabeledRow(l10n.agEffectiveArgumentsLabel"), "Card 02 effective arguments row must use single-line LabeledRow")
+        #expect(!launchPolicyBlock.contains("argsSummary"), "Card 02 effective arguments row must not render truncated two-line preview")
+        #expect(!launchPolicyBlock.contains("launchParametersSummary"), "Card 02 must not call launchParametersSummary")
+
+        // 5. AntigravityNetworkCheckCard.swift Card 01: 5 checklist rows strictly single-line 48pt key-value
+        let agCheckFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityNetworkCheckCard.swift")
+        let agCheckSource = try String(contentsOf: agCheckFile, encoding: .utf8)
+        let diagRowBlock = try #require(structBlock(named: "private struct DiagnosticChecklistRowView", in: agCheckSource))
+        #expect(!diagRowBlock.contains("VStack("), "DiagnosticChecklistRowView must be strict single-line key-value (no VStack)")
+        #expect(diagRowBlock.contains(".frame(height: HimalayaControlHeight.rowMin)"))
+        #expect(diagRowBlock.contains(".truncationMode(.middle)"))
+        #expect(diagRowBlock.contains(".help("))
+
+        // 6. SettingsModuleView.swift Card 03: constant 48pt single-line update row + 2pt bottom inner-rail progress bar
+        let settingsFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/SettingsModuleView.swift")
+        let settingsSource = try String(contentsOf: settingsFile, encoding: .utf8)
+        let updateRowBlock = try #require(structBlock(named: "private struct SettingsUpdateStatusRowView", in: settingsSource))
+        let progressBarBlock = try #require(structBlock(named: "private struct SettingsUpdateProgressBarView", in: settingsSource))
+        #expect(!updateRowBlock.contains("VStack("), "SettingsUpdateStatusRowView must be constant single-line (no two-line VStack)")
+        #expect(updateRowBlock.contains(".frame(height: HimalayaControlHeight.rowMin)"))
+        #expect(updateRowBlock.contains(".overlay(alignment: .bottom)"))
+        #expect(updateRowBlock.contains("l10n.settingsVersionLabel"))
+        #expect(progressBarBlock.contains(".frame(height: 2)"), "SettingsUpdateProgressBarView must render a 2pt bottom inner rail")
+        #expect(!settingsSource.contains("SettingsUpdateErrorSlotView"), "Settings Card 03 errors must stay inline via red status text + .help + Retry")
     }
 }

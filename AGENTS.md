@@ -1,5 +1,7 @@
 # Himalaya Engineering & Design Principles (`AGENTS.md`)
 
+> **规则优先级（Precedence）**：全局 `~/.gemini/GEMINI.md` 为最高工作方法论原则。当本文件中的流程条款（如开源调研深度、对抗性审计触发、全谱验证范围、固定模型路由偏好）与 `GEMINI.md` 的极简无损、最小错误面或工具选型原则存在冲突时，**以 `GEMINI.md` 为准**，按任务需求与风险等级裁剪执行；但本文件的 **中文回复（§0）** 与 **Hard Host Safety Red Lines（§3）** 属于不可豁免的领域硬约束。
+
 ## 0. Collaboration & Model Routing Rules
 - **中文回复（强制）**：所有面向用户的回复、说明、分析与总结**必须使用中文**。
 - **对抗性审计（强制）**：涉及设计评审、代码审查、安全与回归审计等场景，**必须使用 `Carbon` 进行对抗性审计**，多视角严格审查并暴露潜在盲点。
@@ -11,41 +13,35 @@
 ## 1. Product & Architecture Laws
 - **Open-Source First（开源优先调研，强制）**: 在进行任何设计或功能实现之前，**必须先检索成熟开源项目**，调研是否已存在相关功能或工程处理方案；优先评估直接复用、借鉴架构与处理方案、或在遵循开源许可证（必要时更新 `THIRD_PARTY_NOTICES.md`）的前提下直接移植/复用代码实现，拒绝闭门造车与重复造轮子。
 - **Module-Agnostic Shell**: `AppShellView` and the top title bar MUST NEVER hardcode any business feature (such as Proxy or Antigravity). New workspace modules attach purely through `WorkspaceModule`.
-- **Single Source of Truth**: `ProxyHubViewModel` owns the global `ProxyConfig` and `SingBoxProfileConfig`. Downstream modules (e.g. `Antigravity`) consume shared proxy state without duplicating proxy input fields.
-- **Explicit State Machines Only（禁止隐式状态机）**: **严禁使用隐式状态机**（如多个松散布尔标志 `isLoading` / `isReady` / `hasError` 隐式拼凑状态与转移）。所有状态驱动逻辑**必须使用显式状态机**（强类型 `enum` 状态 + 显式转移函数）；所有安全关键流程（`LaunchGateMachine`, `RuntimeBuildMachine`, `OriginalAppGuardMachine`, `ManagedSingBoxMachine`）必须为纯显式有限状态机，经穷举 BFS 模型检查（`HimalayaFormalTests`）验证并在 `specs/HimalayaMachines.tla` 中完整建模。
+- **Single Source of Truth**: `ProxyHubViewModel` owns the global `ProxyConfig` (external proxy endpoint, client presets, and live probe telemetry). Downstream modules (e.g. `Antigravity`, `Usage`, `Settings` updater) consume shared proxy state without duplicating proxy input fields.
+- **Explicit State Machines Only（禁止隐式状态机）**: **严禁使用隐式状态机**（如多个松散布尔标志 `isLoading` / `isReady` / `hasError` 隐式拼凑状态与转移）。所有状态驱动逻辑**必须使用显式状态机**（强类型 `enum` 状态 + 显式转移函数）；全部 7 台核心显式有限状态机（`LaunchGateMachine`、`NetworkDiagnosticsMachine`、`SidebarMachine`、`AppPresentationPolicyMachine`、`UsageTelemetryMachine`、`PricingCatalogMachine`、`AppUpdateMachine`）必须经穷举 BFS 模型检查（`HimalayaFormalTests`）验证并在 `specs/HimalayaMachines.tla` 中完整建模。
 - **Compile-Time Formal Verification & Full-Spectrum Testing**: 尽可能构建完备的验证体系——**形式化验证**（优先通过类型系统、不可达状态建模、静态约束与构建期检查，确保形式化错误在**编译时即报错阻断**）、**属性测试（Property-Based Testing）**、**单元测试（Unit Tests）**与 **E2E 测试**。
 
 ## 2. Visual & Interaction Restraint
-- **Minimalist Clarity**: No subtitles, explanatory paragraphs, redundant secondary captions, or nested box-in-box cards on primary views. Use hover-triggered progressive disclosure (`FeatureDemoTrigger`) for complex mechanisms.
-- **Unified `34pt` Control Height & Visual/Hit-Target Separation**:
-  - `HimalayaControlHeight.standard = 34`, `.hero = 40`, `.badge = 24`, `.rowMin = 48`, `HimalayaHitTarget.minimum = 44`.
-  - NEVER place `.frame(minHeight: 44)` before `.background(...)` or `.overlay(...)`.
-  - Mandatory modifier order on all interactive controls:
-    1. `.frame(height: HimalayaControlHeight.standard)` (or `.hero`)
+- **Single Source of Truth (`DESIGN.md`)**: [DESIGN.md](DESIGN.md) 为 Himalaya 全站 UI/UX、统一页壳、图标语义、五态动效、动作反馈分层、浮层保护及无障碍规范的**唯一权威真理源**；此处仅保留不可豁免的核心硬边界摘要，具体规格与门禁映射以 `DESIGN.md` 为准。
+- **Minimalist Clarity & Explicit UI State Machines**: 拒绝主视图副标题段落、冗余解释文案、箱中箱嵌套卡片与多 Bool 拼凑隐式状态机；复杂机制通过 `FeatureDemoTrigger` / `HimalayaHelpPopoverTrigger` 渐进披露。
+- **Unified `34pt` Control Height & 5-Step Modifier Order**:
+  - `HimalayaControlHeight.standard = 34`, `.hero = 40`, `.badge = 24`, `.rowMin = 48`, `HimalayaHitTarget.minimum = 44`。
+  - 严禁将 `.frame(minHeight: 44)` 置于 `.background(...)` 或 `.overlay(...)` 之前；所有交互控件必须严格遵循 5 步顺序：
+    1. `.frame(height: HimalayaControlHeight.standard)`（或 `.hero`）
     2. `.background(..., in: shape)`
-    3. `.overlay(shape.strokeBorder(...))`
+    3. `.overlay(shape.strokeBorder(...))`（含同心外扩 `2pt` `@FocusState` 焦点环）
     4. `.frame(minHeight: HimalayaHitTarget.minimum).contentShape(Rectangle())`
     5. `.focusEffectDisabled()`
-- **Tactile Feedback & Anti-Flicker**:
-  - Use `HimalayaPressButtonStyle` (transform + opacity only, `0.10s easeOut`, no `.brightness()`).
-  - Delay loading `ProgressView` spinners by `150ms` so `<150ms` actions never flicker.
-  - Show a `1.2s` green `✓` in-place confirmation for zero-delta actions (scan, import, validate, rebuild, probe).
-  - Use `Text(verbatim:)` + `.monospacedDigit()` for port numbers and latencies.
+- **Tactile Feedback, Zero-Displacement & Anti-Flicker**:
+  - 禁用 `.brightness()` 与非整数垂向 `offset`；动效时长严格 `< 250ms` 且必须遵循 `accessibilityReduceMotion` 与窗口失焦静默。
+  - `150ms` 异步 Spinner 防闪烁门槛；端口/延迟/计数强制 `Text(verbatim:)` + `.monospacedDigit()`；长任务与软件更新严禁推挤触发控件或造成版本号纵向跳动。
 - **Unified Overlay Scrolling (Zero Raw `ScrollView`)**:
-  - macOS switches `NSScrollView` to `.legacy` (rendering an opaque 15pt scrollbar gutter) whenever an external mouse is connected or "Show scroll bars: Always" is enabled.
-  - All scrollable containers in `Sources/HimalayaApp/**` MUST use `HimalayaScrollView` (and apply `.himalayaOverlayScrollers()` to native scroll-backed controls such as `TextEditor`); raw `ScrollView` is forbidden in app views.
-  - Guarded by both `DesignSystemContractTests` and `--gui-smoke` anti-regression checks.
-- **Persistent Collapsed Icon Rail（禁止 0pt 隐藏侧边栏）**:
-  - 侧边栏收起态严禁将左栏设为 `0pt`、`.opacity(0)`、`.allowsHitTesting(false)` 或隐藏全高竖直分割线。
-  - 收起态必须保留宽度不小于红绿灯安全区（`AppShellMetrics.collapsedRailWidth >= AppShellMetrics.trafficLightClearance`）的紧凑 Icon Rail 与 1px 100% 不透明 `shellDivider`，所有工作区模块图标（含底部设置）及状态圆点必须保持可见、可点击、带 tooltip，且展开/收起切换时图标水平中心严格锁定无跳动。
-  - 受 `DesignSystemContractTests` 静态契约与 `--gui-smoke` 真窗口运行时门禁双重阻断保护。
+  - `Sources/HimalayaApp/**` 严禁直接使用原生 `ScrollView`，所有滚动容器必须使用 `HimalayaScrollView`（原生滚动控件附加 `.himalayaOverlayScrollers()`），受 `DesignSystemContractTests` 与 `--gui-smoke` 双重阻断保护。
+- **Persistent Collapsed Icon Rail（禁止 `0pt` 隐藏侧边栏）**:
+  - 收起态必须保留 `collapsedRailWidth >= trafficLightClearance` 的紧凑 Icon Rail 与 `1px` 100% 不透明 `shellDivider`，严禁 `0pt` 隐藏、`.opacity(0)` 或禁用点击；展开/收起切换图标水平中心严格锁定无跳动，受 `DesignSystemContractTests` 与 `--gui-smoke` 双重阻断保护。
 
 ## 3. Hard Host Safety Red Lines
 - **NEVER** kill, modify, re-sign, or launch the host machine's installed `/Applications/Antigravity.app`, `~/Applications/Antigravity.app`, or any existing user proxy service (e.g., `sb-1`).
-- All runtime copy/re-sign tests MUST run inside isolated temporary directories and NEVER launch the real Antigravity binary.
-- All traffic interception / UDP blocking / gate launcher E2E tests MUST exclusively target our self-built `MockTarget.app` (`himalaya_test_target`).
-- Unit/contract tests MUST NEVER invoke `launchctl` against the host user's `~/Library/LaunchAgents`.
-- Zero swallowed exceptions, zero compiler warnings (`-warnings-as-errors`, `-Wall -Wextra -Werror`), Swift 6 strict concurrency everywhere.
+- All direct-launch, conflict-detection, and sandbox tests MUST run inside isolated temporary directories with injected test doubles and NEVER launch, inspect, or terminate the real host Antigravity binary.
+- All launch/diagnostics/conflict E2E tests MUST exclusively target ephemeral pure Swift/POSIX sandbox `MockTarget.app` bundles created inside temporary directories and local loopback sockets (`127.0.0.1:0`).
+- Production code and unit/contract/E2E tests MUST NEVER invoke `launchctl` or touch the host user's `~/Library/LaunchAgents`.
+- Zero swallowed exceptions, zero compiler warnings (`-warnings-as-errors`), Swift 6 strict concurrency everywhere.
 
 ## 4. Script-First Build & Artifact Hygiene
 - **脚本化构建（强制）**：所有构建、打包与验证流程**必须通过 `scripts/` 下的脚本执行**，禁止依赖零散手工命令。

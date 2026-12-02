@@ -1,6 +1,7 @@
 import CFNetwork
 import Darwin
 import Foundation
+import Network
 import os
 import Testing
 import HimalayaCore
@@ -135,7 +136,7 @@ final class EphemeralMockServer: @unchecked Sendable {
     }
 }
 
-@Suite("Infrastructure Isolated Contract Tests (18+ contracts)")
+@Suite("Infrastructure Isolated Contract Tests")
 struct InfraContractTests {
 
     private func makeTempDir(_ label: String) throws -> URL {
@@ -144,6 +145,53 @@ struct InfraContractTests {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         return dir
     }
+
+    private func makeSandboxConflictDetector(
+        in dir: URL,
+        runningApps: [RunningAppSnapshot] = [],
+        alivePIDs: Set<Int32> = []
+    ) -> OriginalAppConflictDetector {
+        OriginalAppConflictDetector(
+            singletonLockURL: dir.appendingPathComponent("SingletonLock", isDirectory: false),
+            runningAppsProvider: { runningApps },
+            isPIDAlive: { pid in alivePIDs.contains(pid) }
+        )
+    }
+
+    private func makeSandboxLogCenter(in dir: URL) -> AppLogCenter {
+        AppLogCenter(
+            paths: AppSupportPaths(rootURL: dir.appendingPathComponent("support", isDirectory: true)),
+            capacity: 200,
+            maxDiskBytes: 64 * 1024,
+            minimumLevel: .debug,
+            enableDiskPersistence: true
+        )
+    }
+
+    private func createMinimalMockBundle(in dir: URL, name: String = "Fake.app") throws -> URL {
+        let fm = FileManager.default
+        let fakeApp = dir.appendingPathComponent(name, isDirectory: true)
+        let macOSDir = fakeApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
+        let execName = (name as NSString).deletingPathExtension
+        let execURL = macOSDir.appendingPathComponent(execName)
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: execURL)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: execURL.path)
+        let plist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>\(execName)</string>
+            <key>CFBundleIdentifier</key><string>dev.himalaya.test.\(execName.lowercased())</string>
+            <key>CFBundleName</key><string>\(execName)</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+        </dict></plist>
+        """
+        try Data(plist.utf8).write(to: fakeApp.appendingPathComponent("Contents/Info.plist"))
+        return fakeApp
+    }
+
+    // MARK: - Storage & Persistence Contracts
 
     @Test("01. AtomicFileStore writes 0600 permissions atomically")
     func atomicWritePermissions() throws {
@@ -205,23 +253,80 @@ struct InfraContractTests {
         #expect(final == "50")
     }
 
-    @Test("05. AppSupportPaths isolated root never enters system LaunchAgents scope")
-    func isolatedPathsSafety() throws {
-        let dir = try makeTempDir("paths")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let paths = AppSupportPaths(rootURL: dir)
-        #expect(paths.isSystemLaunchAgentsScope == false)
-        try paths.ensureBaseDirectories()
-        #expect(FileManager.default.fileExists(atPath: paths.singBoxBinDirectoryURL.path))
-        #expect(FileManager.default.fileExists(atPath: paths.logsDirectoryURL.path))
+    @Test("05. AppSupportPaths creates v2 sandbox layout with 0700 permissions and never deletes pre-existing legacy directories")
+    func isolatedPathsV2LayoutAndLegacyPreservation() throws {
+        let fm = FileManager.default
+        let dir = try makeTempDir("paths-v2")
+        defer { try? fm.removeItem(at: dir) }
+
+        // 1. Fresh root: creates strictly the 5 v2 base directories with 0700 permissions
+        let freshRoot = dir.appendingPathComponent("fresh", isDirectory: true)
+        let freshPaths = AppSupportPaths(rootURL: freshRoot)
+        try freshPaths.ensureBaseDirectories()
+
+        let expectedDirs = [
+            freshPaths.rootURL,
+            freshPaths.logsDirectoryURL,
+            freshPaths.updatesDirectoryURL,
+            freshPaths.updateStagingDirectoryURL,
+            freshPaths.updateSwapScriptsDirectoryURL
+        ]
+        for expectedDir in expectedDirs {
+            var isDir: ObjCBool = false
+            #expect(fm.fileExists(atPath: expectedDir.path, isDirectory: &isDir) && isDir.boolValue)
+            var st = stat()
+            #expect(lstat(expectedDir.path, &st) == 0)
+            #expect((st.st_mode & 0o777) == 0o700)
+        }
+
+        // Verify v2 file URLs stay rooted strictly inside freshRoot
+        #expect(freshPaths.preferencesURL.path == freshPaths.rootURL.appendingPathComponent("preferences.json").path)
+        #expect(freshPaths.configURL.path == freshPaths.rootURL.appendingPathComponent("config.json").path)
+        #expect(freshPaths.appLogURL.path == freshPaths.logsDirectoryURL.appendingPathComponent("himalaya.log").path)
+        #expect(freshPaths.updateCacheURL.path == freshPaths.updatesDirectoryURL.appendingPathComponent("release-cache.json").path)
+        #expect(freshPaths.updateStagedManifestURL.path == freshPaths.updateStagingDirectoryURL.appendingPathComponent("staged-manifest.json").path)
+        #expect(freshPaths.updateLastSwapLogURL.path == freshPaths.updatesDirectoryURL.appendingPathComponent("last-swap.log").path)
+        #expect(freshPaths.updateLastSwapErrorURL.path == freshPaths.updatesDirectoryURL.appendingPathComponent("last-swap-error.txt").path)
+
+        // Fresh initialization MUST NOT create legacy sing-box/ or runtime/ directories
+        #expect(!fm.fileExists(atPath: freshRoot.appendingPathComponent("sing-box").path))
+        #expect(!fm.fileExists(atPath: freshRoot.appendingPathComponent("runtime").path))
+
+        // 2. Upgraded root with pre-existing legacy directories: ensureBaseDirectories() MUST leave them untouched
+        let legacyRoot = dir.appendingPathComponent("upgraded", isDirectory: true)
+        let legacySingBoxDir = legacyRoot.appendingPathComponent("sing-box/config", isDirectory: true)
+        let legacyRuntimeDir = legacyRoot.appendingPathComponent("runtime", isDirectory: true)
+        try fm.createDirectory(at: legacySingBoxDir, withIntermediateDirectories: true)
+        try fm.createDirectory(at: legacyRuntimeDir, withIntermediateDirectories: true)
+
+        let legacySingBoxSentinel = legacySingBoxDir.appendingPathComponent("old.json")
+        let legacyRuntimeSentinel = legacyRuntimeDir.appendingPathComponent("old-marker.txt")
+        try Data("{\"legacy\":true}".utf8).write(to: legacySingBoxSentinel)
+        try Data("keep-me".utf8).write(to: legacyRuntimeSentinel)
+
+        let upgradedPaths = AppSupportPaths(rootURL: legacyRoot)
+        try upgradedPaths.ensureBaseDirectories()
+
+        #expect(fm.fileExists(atPath: legacySingBoxSentinel.path))
+        #expect(fm.fileExists(atPath: legacyRuntimeSentinel.path))
+        #expect(try String(contentsOf: legacySingBoxSentinel, encoding: .utf8) == "{\"legacy\":true}")
+        #expect(try String(contentsOf: legacyRuntimeSentinel, encoding: .utf8) == "keep-me")
     }
+
+    // MARK: - Proxy Health, Auto-Detection & System Proxy Contracts
 
     @Test("06. ProxyHealthProbe succeeds against live SOCKS5 mock server")
     func healthProbeSocks5OK() async throws {
         let srv = try EphemeralMockServer(behavior: .socks5NoAuth)
         defer { srv.stop() }
-        var cfg = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: srv.port, socksPort: srv.port, httpPort: srv.port, httpsPort: srv.port)
-        cfg.sourceMode = .external
+        let cfg = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: srv.port,
+            socksPort: srv.port,
+            httpPort: srv.port,
+            httpsPort: srv.port
+        )
         let report = await ProxyHealthProbe.probe(config: cfg, timeoutMs: 800)
         #expect(report.isHealthy)
         #expect(report.socksReachable)
@@ -233,7 +338,14 @@ struct InfraContractTests {
     func healthProbeDetectsHTTPOnly() async throws {
         let srv = try EphemeralMockServer(behavior: .httpOnly)
         defer { srv.stop() }
-        let cfg = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: srv.port, socksPort: srv.port, httpPort: srv.port, httpsPort: srv.port)
+        let cfg = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: srv.port,
+            socksPort: srv.port,
+            httpPort: srv.port,
+            httpsPort: srv.port
+        )
         let report = await ProxyHealthProbe.probe(config: cfg, timeoutMs: 800)
         #expect(!report.isHealthy)
         #expect(report.httpOnlyDetected)
@@ -243,15 +355,33 @@ struct InfraContractTests {
     func healthProbeDetectsAuthRequired() async throws {
         let srv = try EphemeralMockServer(behavior: .socks5AuthRequired)
         defer { srv.stop() }
-        let cfg = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: srv.port, socksPort: srv.port, httpPort: srv.port, httpsPort: srv.port)
+        let cfg = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: srv.port,
+            socksPort: srv.port,
+            httpPort: srv.port,
+            httpsPort: srv.port
+        )
         let report = await ProxyHealthProbe.probe(config: cfg, timeoutMs: 800)
         #expect(!report.isHealthy)
         #expect(report.authRequired)
     }
 
     @Test("09. ProxyHealthProbe reports unreachable on dead port")
-    func healthProbeDeadPort() async {
-        let cfg = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: 65432, socksPort: 65432, httpPort: 65432, httpsPort: 65432)
+    func healthProbeDeadPort() async throws {
+        let closedServer = try EphemeralMockServer(behavior: .immediateClose)
+        let deadPort = closedServer.port
+        closedServer.stop()
+
+        let cfg = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: deadPort,
+            socksPort: deadPort,
+            httpPort: deadPort,
+            httpsPort: deadPort
+        )
         let report = await ProxyHealthProbe.probe(config: cfg, timeoutMs: 300)
         #expect(!report.isHealthy)
         #expect(!report.socksReachable)
@@ -265,12 +395,19 @@ struct InfraContractTests {
         defer { srvB.stop() }
         let lowPort = min(srvA.port, srvB.port)
         let highPort = max(srvA.port, srvB.port)
-        let deadPorts = [65430, 65431, 65433, 65434].filter { $0 != lowPort && $0 != highPort }
+
+        let deadSrv1 = try EphemeralMockServer(behavior: .immediateClose)
+        let deadPort1 = deadSrv1.port
+        deadSrv1.stop()
+        let deadSrv2 = try EphemeralMockServer(behavior: .immediateClose)
+        let deadPort2 = deadSrv2.port
+        deadSrv2.stop()
+
         let specs = [
             ProxyAutoDetector.ProbeSpec(preset: .singBox, portMode: .mixed, socksPort: highPort, httpPort: highPort, httpsPort: highPort),
-            ProxyAutoDetector.ProbeSpec(preset: .mihomo, portMode: .mixed, socksPort: deadPorts[0], httpPort: deadPorts[0], httpsPort: deadPorts[0]),
+            ProxyAutoDetector.ProbeSpec(preset: .mihomo, portMode: .mixed, socksPort: deadPort1, httpPort: deadPort1, httpsPort: deadPort1),
             ProxyAutoDetector.ProbeSpec(preset: .clashVerge, portMode: .mixed, socksPort: lowPort, httpPort: lowPort, httpsPort: lowPort),
-            ProxyAutoDetector.ProbeSpec(preset: .surge, portMode: .mixed, socksPort: deadPorts[1], httpPort: deadPorts[1], httpsPort: deadPorts[1])
+            ProxyAutoDetector.ProbeSpec(preset: .surge, portMode: .mixed, socksPort: deadPort2, httpPort: deadPort2, httpsPort: deadPort2)
         ]
         let t0 = CFAbsoluteTimeGetCurrent()
         let found = await ProxyAutoDetector.scan(specs: specs, timeoutMs: 800)
@@ -278,7 +415,7 @@ struct InfraContractTests {
         #expect(found.count == 2)
         #expect(found.map(\.socksPort) == [lowPort, highPort])
         #expect(found.map(\.preset) == [.clashVerge, .singBox])
-        // Generous upper bound absorbs 3-vCPU CI cooperative pool contention while still guarding against hangs.
+        // Generous upper bound absorbs CI cooperative pool contention while still guarding against hangs.
         #expect(elapsedMs < 10_000.0)
     }
 
@@ -287,14 +424,14 @@ struct InfraContractTests {
         let mixedDict: NSDictionary = [
             kCFNetworkProxiesSOCKSEnable as String: 1,
             kCFNetworkProxiesSOCKSProxy as String: "127.0.0.1",
-            kCFNetworkProxiesSOCKSPort as String: 2081,
+            kCFNetworkProxiesSOCKSPort as String: 7897,
             kCFNetworkProxiesHTTPEnable as String: 1,
             kCFNetworkProxiesHTTPProxy as String: "127.0.0.1",
-            kCFNetworkProxiesHTTPPort as String: 2081
+            kCFNetworkProxiesHTTPPort as String: 7897
         ]
         let mixed = SystemProxyReader.parse(settings: mixedDict)
         #expect(mixed?.portMode == .mixed)
-        #expect(mixed?.socksPort == 2081)
+        #expect(mixed?.socksPort == 7897)
 
         let splitDict: NSDictionary = [
             kCFNetworkProxiesSOCKSEnable as String: 1,
@@ -320,124 +457,9 @@ struct InfraContractTests {
         #expect(SystemProxyReader.parse(settings: [:]) == nil)
     }
 
-    @Test("12. ManagedSingBoxController public IPv4 filter excludes private/CGNAT/FakeIP")
-    func publicIPv4Filter() {
-        #expect(ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("1.1.1.1")!))
-        #expect(ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("8.8.8.8")!))
-        #expect(!ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("127.0.0.1")!))
-        #expect(!ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("10.0.0.1")!))
-        #expect(!ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("172.16.5.1")!))
-        #expect(!ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("192.168.1.1")!))
-        #expect(!ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("100.64.1.1")!))
-        #expect(!ManagedSingBoxController.isPublicIPv4(NoProxyMatcher.parseIPv4("198.18.0.5")!))
-    }
+    // MARK: - App Discovery & DirectOriginalEngine Contracts
 
-    @Test("13. ManagedSingBoxController LaunchAgent plist uses 0600, Umask=63, RunAtLoad & KeepAlive")
-    func launchAgentPlistContract() async throws {
-        let dir = try makeTempDir("launchagent")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let paths = AppSupportPaths(rootURL: dir)
-        let ctrl = ManagedSingBoxController(paths: paths)
-
-        try await ctrl.setAutoStartOnLogin(true)
-        let plistURL = paths.singBoxLaunchAgentPlistURL
-        #expect(FileManager.default.fileExists(atPath: plistURL.path))
-
-        var st = stat()
-        #expect(lstat(plistURL.path, &st) == 0)
-        #expect((st.st_mode & 0o777) == 0o600)
-
-        let data = try AtomicFileStore.readData(at: plistURL)
-        let dict = try PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any]
-        #expect(dict?["Label"] as? String == AppSupportPaths.singBoxLaunchAgentLabel)
-        #expect(dict?["Umask"] as? Int == 63)
-        #expect(dict?["RunAtLoad"] as? Bool == true)
-        let keepAlive = dict?["KeepAlive"] as? [String: Any]
-        #expect(keepAlive?["SuccessfulExit"] as? Bool == false)
-
-        try await ctrl.setAutoStartOnLogin(false)
-        #expect(!FileManager.default.fileExists(atPath: plistURL.path))
-    }
-
-    @Test("14. ManagedSingBoxController config check promotes good config & preserves last-good on failure")
-    func singBoxConfigCheckAndPreservation() async throws {
-        let dir = try makeTempDir("sb-check")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let paths = AppSupportPaths(rootURL: dir)
-        try paths.ensureBaseDirectories()
-
-        // Install a mock sing-box script that succeeds on valid JSON without "REJECT_ME"
-        let mockScript = """
-        #!/bin/sh
-        if [ "$1" = "version" ]; then
-            echo "sing-box version 1.14.0"
-            exit 0
-        fi
-        if [ "$1" = "check" ]; then
-            if grep -q "REJECT_ME" "$3"; then
-                echo "simulated syntax failure" >&2
-                exit 1
-            fi
-            exit 0
-        fi
-        exit 0
-        """
-        try AtomicFileStore.writeAtomically(Data(mockScript.utf8), to: paths.singBoxBinaryURL, permissions: 0o755)
-
-        let ctrl = ManagedSingBoxController(paths: paths)
-        let nodes = SingBoxSubscriptionParser.parse("anytls://pw@1.1.1.1:443#N1")
-        let goodProfile = SingBoxProfileConfig(listenPort: 2081, parsedNodes: nodes)
-
-        let firstJSON = try await ctrl.compileValidateAndInstallConfig(profile: goodProfile)
-        #expect(firstJSON.contains("N1"))
-        #expect(await ctrl.readCurrentConfigText() == firstJSON)
-
-        // Second compilation fails check -> original config.json MUST remain untouched!
-        var badProfile = goodProfile
-        badProfile.customTemplateJSON = "{\"inbounds\":[],\"outbounds\":[\"REJECT_ME\",\"{{SUBSCRIPTION_OUTBOUNDS}}\"]}"
-        await #expect(throws: ManagedSingBoxError.self) {
-            _ = try await ctrl.compileValidateAndInstallConfig(profile: badProfile)
-        }
-        #expect(await ctrl.readCurrentConfigText() == firstJSON)
-    }
-
-    @Test("15. ManagedSingBoxController zero-restart log rotation keeps tail in .log.1 and truncates active log")
-    func logRotationContract() async throws {
-        let dir = try makeTempDir("logrot")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let paths = AppSupportPaths(rootURL: dir)
-        try paths.ensureBaseDirectories()
-
-        let ctrl = ManagedSingBoxController(paths: paths, logMaxBytes: 1024, logRetainBytes: 256)
-        let payload = String(repeating: "A", count: 1500) + String(repeating: "Z", count: 256)
-        try AtomicFileStore.writeAtomically(Data(payload.utf8), to: paths.singBoxLogURL, permissions: 0o600)
-
-        try await ctrl.rotateLogIfNeeded()
-
-        let active = try AtomicFileStore.readData(at: paths.singBoxLogURL)
-        let rotated = try AtomicFileStore.readData(at: paths.singBoxRotatedLogURL)
-        #expect(active.count == 0)
-        #expect(rotated.count == 256)
-        #expect(String(data: rotated, encoding: .utf8) == String(repeating: "Z", count: 256))
-    }
-
-    @Test("16. ManagedSingBoxController read-only local binary import never modifies original")
-    func localBinaryImportContract() async throws {
-        let dir = try makeTempDir("import-bin")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let paths = AppSupportPaths(rootURL: dir.appendingPathComponent("app-support", isDirectory: true))
-        let externalBin = dir.appendingPathComponent("external-sing-box")
-        let script = "#!/bin/sh\necho 'sing-box version 1.13.8'\n"
-        try AtomicFileStore.writeAtomically(Data(script.utf8), to: externalBin, permissions: 0o755)
-
-        let ctrl = ManagedSingBoxController(paths: paths, localCandidatePaths: [externalBin.path])
-        let version = try await ctrl.importLocalBinary()
-        #expect(version == SingBoxVersion(major: 1, minor: 13, patch: 8))
-        #expect(FileManager.default.fileExists(atPath: externalBin.path))
-        #expect(FileManager.default.isExecutableFile(atPath: paths.singBoxBinaryURL.path))
-    }
-
-    @Test("17. AppDiscovery discovers valid .app bundles in custom directories")
+    @Test("12. AppDiscovery discovers valid .app bundles in custom directories")
     func appDiscoveryContract() throws {
         let dir = try makeTempDir("discover")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -461,118 +483,110 @@ struct InfraContractTests {
         #expect(found[0].version == "1.2.3")
     }
 
-    @Test("18. ProxyEngineStrategy builds isolated hot proxy.env & direct Chromium flags")
-    func engineStrategiesContract() throws {
-        let dir = try makeTempDir("engine")
+    @Test("13. DirectOriginalEngine builds exact Chromium switches, 8 POSIX proxy env vars, split ports & IPv6 bracket escaping")
+    func directOriginalEngineLaunchPlanContract() throws {
+        let dir = try makeTempDir("direct-engine")
         defer { try? FileManager.default.removeItem(at: dir) }
-        let paths = AppSupportPaths(rootURL: dir)
+        let fakeApp = try createMinimalMockBundle(in: dir, name: "Fake.app")
+        let expectedExecutable = fakeApp.appendingPathComponent("Contents/MacOS/Fake").standardizedFileURL
+        let engine = DirectOriginalEngine()
 
-        let fakeApp = dir.appendingPathComponent("Fake.app", isDirectory: true)
-        let macOSDir = fakeApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
-        try FileManager.default.createDirectory(at: macOSDir, withIntermediateDirectories: true)
-        try Data("#!/bin/sh\n".utf8).write(to: macOSDir.appendingPathComponent("Fake"))
-        let plist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0"><dict>
-            <key>CFBundleExecutable</key><string>Fake</string>
-        </dict></plist>
-        """
-        try Data(plist.utf8).write(to: fakeApp.appendingPathComponent("Contents/Info.plist"))
-
-        var cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7890, socksPort: 7890, httpPort: 7890, httpsPort: 7890, blockUDP: true)
-        let isoPlan = try IsolatedCopyEngine().prepareLaunchPlan(sourceAppURL: fakeApp, runtimeAppURL: fakeApp, config: cfg, paths: paths)
-        #expect(isoPlan.environment["HIMALAYA_ENV_FILE"] == paths.proxyEnvURL.path)
-        let envText = try String(data: AtomicFileStore.readData(at: paths.proxyEnvURL), encoding: .utf8) ?? ""
-        #expect(envText.contains("HIMALAYA_PROXY_PORT=7890"))
-
-        let directPlanUDPOn = try DirectOriginalEngine().prepareLaunchPlan(sourceAppURL: fakeApp, runtimeAppURL: fakeApp, config: cfg, paths: paths)
-        #expect(directPlanUDPOn.arguments.contains("--disable-quic"))
-        #expect(directPlanUDPOn.arguments.contains("--proxy-server=socks5://127.0.0.1:7890"))
-
-        cfg.blockUDP = false
-        let directPlanUDPOff = try DirectOriginalEngine().prepareLaunchPlan(sourceAppURL: fakeApp, runtimeAppURL: fakeApp, config: cfg, paths: paths)
-        #expect(!directPlanUDPOff.arguments.contains("--disable-quic"))
-    }
-
-    @Test("19. Real sing-box binary validates failClosed2081 & smartRouting2081 across all 6 protocols with dns-remote DoH")
-    func realSingBoxCheckContract() async throws {
-        let fm = FileManager.default
-        let candidatePaths = [
-            "/opt/homebrew/bin/sing-box",
-            "/usr/local/bin/sing-box"
-        ]
-        let binaryURL: URL? = candidatePaths
-            .first(where: { fm.isExecutableFile(atPath: $0) })
-            .map { URL(fileURLWithPath: $0) }
-            ?? {
-                let which = AsyncProcessRunner.runSync(
-                    executable: URL(fileURLWithPath: "/usr/bin/which"),
-                    arguments: ["sing-box"],
-                    timeout: .seconds(5)
-                )
-                let path = which.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-                return (which.exitCode == 0 && !path.isEmpty && fm.isExecutableFile(atPath: path))
-                    ? URL(fileURLWithPath: path)
-                    : nil
-            }()
-
-        guard let binaryURL else {
-            return
-        }
-
-        let dir = try makeTempDir("real-singbox-check")
-        defer { try? fm.removeItem(at: dir) }
-
-        let versionOut = await AsyncProcessRunner.run(
-            executable: binaryURL,
-            arguments: ["version"],
-            timeout: .seconds(5)
+        // 1. Mixed mode + blockUDP = true
+        let customNoProxy = "localhost,127.0.0.1,::1,*.local"
+        let mixedCfg = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 7897,
+            socksPort: 7897,
+            httpPort: 7897,
+            httpsPort: 7897,
+            noProxy: customNoProxy,
+            blockUDP: true
         )
-        #expect(versionOut.exitCode == 0)
-        let version = SingBoxVersion.parse(from: versionOut.stdout + "\n" + versionOut.stderr) ?? .v1_13
+        let mixedPlan = try engine.prepareLaunchPlan(sourceAppURL: fakeApp, config: mixedCfg)
+        #expect(mixedPlan.executableURL == expectedExecutable)
+        #expect(
+            mixedPlan.arguments == [
+                "--proxy-server=socks5://127.0.0.1:7897",
+                "--proxy-bypass-list=localhost;127.0.0.1;::1;*.local",
+                "--disable-quic",
+                "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
+            ]
+        )
+        #expect(mixedPlan.environment.count == 8)
+        #expect(mixedPlan.environment["ALL_PROXY"] == "socks5h://127.0.0.1:7897")
+        #expect(mixedPlan.environment["all_proxy"] == "socks5h://127.0.0.1:7897")
+        #expect(mixedPlan.environment["HTTP_PROXY"] == "http://127.0.0.1:7897")
+        #expect(mixedPlan.environment["http_proxy"] == "http://127.0.0.1:7897")
+        #expect(mixedPlan.environment["HTTPS_PROXY"] == "http://127.0.0.1:7897")
+        #expect(mixedPlan.environment["https_proxy"] == "http://127.0.0.1:7897")
+        #expect(mixedPlan.environment["NO_PROXY"] == customNoProxy)
+        #expect(mixedPlan.environment["no_proxy"] == customNoProxy)
 
-        let rawSubscription = """
-        anytls://anytlspass@anytls.example.com:443?sni=anytls.example.com&fp=chrome#AnyTLS-Node
-        vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=reality&flow=xtls-rprx-vision&pbk=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA&sid=abcd&sni=cdn.example.com&fp=chrome#VLESS-Reality
-        hysteria2://hy2pass@hy2.example.com:8443?sni=hy2.example.com&mport=20000-30000&obfs=salamander&obfs-password=obfpass&pinSHA256=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef#Hy2-Full
-        trojan://trojanpass@trojan.example.com:443?sni=trojan.example.com&fp=chrome#Trojan-Node
-        ss://YWVzLTI1Ni1nY206c3NwYXNz@ss.example.com:8388#SS-Node
-        tuic://11111111-2222-3333-4444-555555555555:tuicpass@tuic.example.com:8443?sni=tuic.example.com&congestion_control=bbr&alpn=h3#TUIC-Node
-        """
+        // 2. Split mode + blockUDP = false
+        let splitCfg = ProxyConfig(
+            portMode: .split,
+            host: "127.0.0.1",
+            mixedPort: 7897,
+            socksPort: 1080,
+            httpPort: 8080,
+            httpsPort: 8443,
+            noProxy: "localhost,127.0.0.1",
+            blockUDP: false
+        )
+        let splitPlan = try engine.prepareLaunchPlan(sourceAppURL: fakeApp, config: splitCfg)
+        #expect(
+            splitPlan.arguments == [
+                "--proxy-server=socks5://127.0.0.1:1080",
+                "--proxy-bypass-list=localhost;127.0.0.1"
+            ]
+        )
+        #expect(!splitPlan.arguments.contains("--disable-quic"))
+        #expect(!splitPlan.arguments.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp"))
+        #expect(splitPlan.environment["ALL_PROXY"] == "socks5h://127.0.0.1:1080")
+        #expect(splitPlan.environment["all_proxy"] == "socks5h://127.0.0.1:1080")
+        #expect(splitPlan.environment["HTTP_PROXY"] == "http://127.0.0.1:8080")
+        #expect(splitPlan.environment["http_proxy"] == "http://127.0.0.1:8080")
+        #expect(splitPlan.environment["HTTPS_PROXY"] == "http://127.0.0.1:8443")
+        #expect(splitPlan.environment["https_proxy"] == "http://127.0.0.1:8443")
 
-        let nodes = SingBoxSubscriptionParser.parse(rawSubscription, singBoxVersion: version)
-        #expect(nodes.count == 6)
-
-        for mode in [SingBoxRoutingMode.failClosed2081, SingBoxRoutingMode.smartRouting2081] {
-            let profile = SingBoxProfileConfig(
-                listenPort: 2081,
-                routingMode: mode,
-                parsedNodes: nodes
+        // 3. IPv6 bracket escaping (both raw "::1" and already-bracketed "[fd00::1]")
+        for (rawHost, expectedBracketed) in [("::1", "[::1]"), ("[::1]", "[::1]"), ("fd00::1", "[fd00::1]")] {
+            let v6Cfg = ProxyConfig(
+                portMode: .split,
+                host: rawHost,
+                mixedPort: 7897,
+                socksPort: 1088,
+                httpPort: 8088,
+                httpsPort: 8448,
+                noProxy: "localhost,::1",
+                blockUDP: true
             )
-            let compiled = try SingBoxTemplateCompiler.compile(
-                profile: profile,
-                singBoxVersion: version
-            )
-            #expect(compiled.contains("\"dns-remote\""))
-            #expect(!compiled.contains("\"node-hosts\""))
+            let v6Plan = try engine.prepareLaunchPlan(sourceAppURL: fakeApp, config: v6Cfg)
+            #expect(v6Plan.arguments.contains("--proxy-server=socks5://\(expectedBracketed):1088"))
+            #expect(v6Plan.environment["ALL_PROXY"] == "socks5h://\(expectedBracketed):1088")
+            #expect(v6Plan.environment["all_proxy"] == "socks5h://\(expectedBracketed):1088")
+            #expect(v6Plan.environment["HTTP_PROXY"] == "http://\(expectedBracketed):8088")
+            #expect(v6Plan.environment["http_proxy"] == "http://\(expectedBracketed):8088")
+            #expect(v6Plan.environment["HTTPS_PROXY"] == "http://\(expectedBracketed):8448")
+            #expect(v6Plan.environment["https_proxy"] == "http://\(expectedBracketed):8448")
+        }
 
-            let cfgURL = dir.appendingPathComponent("config-\(mode.rawValue).json")
-            try AtomicFileStore.writeAtomically(Data(compiled.utf8), to: cfgURL, permissions: 0o600)
-
-            let check = await AsyncProcessRunner.run(
-                executable: binaryURL,
-                arguments: ["check", "-c", cfgURL.path],
-                timeout: .seconds(10)
-            )
-            #expect(
-                check.exitCode == 0,
-                "sing-box check failed for \(mode.rawValue) (v\(version.displayString)): \(check.stderr)\(check.stdout)"
-            )
+        // 4. Error boundaries: invalid config & missing bundle executable
+        let invalidCfg = ProxyConfig(host: "", mixedPort: 7897)
+        #expect(throws: DirectOriginalEngineError.invalidProxyConfiguration(.emptyHost)) {
+            _ = try engine.prepareLaunchPlan(sourceAppURL: fakeApp, config: invalidCfg)
+        }
+        let emptyDir = dir.appendingPathComponent("NotAnApp.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: emptyDir, withIntermediateDirectories: true)
+        #expect(throws: DirectOriginalEngineError.missingBundleExecutable(emptyDir.path)) {
+            _ = try engine.prepareLaunchPlan(sourceAppURL: emptyDir, config: mixedCfg)
         }
     }
 
-    @Test("20. AppLogCenter dynamic minimumLevel, 0600 disk persistence, circular overwrite reload & clear")
+    // MARK: - AppLogCenter & File Safety Contracts
+
+    @Test("14. AppLogCenter dynamic minimumLevel, 0600 disk persistence, legacy category & corrupt JSONL resilience, circular overwrite & clear")
     func appLogCenterContract() async throws {
         let dir = try makeTempDir("applog")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -591,19 +605,19 @@ struct InfraContractTests {
             observerCount.withLock { $0 += 1 }
         }
 
-        // Dynamic minimumLevel filtering
+        // Dynamic minimumLevel filtering using v2 categories (.app, .proxy, .antigravity, .diagnostics)
         center.log(.debug, category: .app, source: "UnitTest", "debug-dropped")
         center.log(.info, category: .app, source: "UnitTest", "info-1")
         center.log(.warning, category: .proxy, source: "UnitTest", "warn-2")
         #expect(center.snapshot().entries.map(\.message) == ["info-1", "warn-2"])
 
         center.minimumLevel = .debug
-        center.log(.debug, category: .runtime, source: "UnitTest", "debug-3")
+        center.log(.debug, category: .antigravity, source: "UnitTest", "debug-3")
         #expect(center.snapshot().entries.map(\.message) == ["info-1", "warn-2", "debug-3"])
 
         center.minimumLevel = .error
-        center.log(.warning, category: .singBox, source: "UnitTest", "warn-dropped")
-        center.log(.error, category: .singBox, source: "UnitTest", "error-4")
+        center.log(.warning, category: .diagnostics, source: "UnitTest", "warn-dropped")
+        center.log(.error, category: .diagnostics, source: "UnitTest", "error-4")
         #expect(center.snapshot().entries.map(\.message) == ["info-1", "warn-2", "debug-3", "error-4"])
 
         await center.flushPersistence()
@@ -647,6 +661,32 @@ struct InfraContractTests {
 
         let exported = reloaded.exportPlainText(entries: reloadedSnap.entries)
         #expect(exported.contains("[INF] [system] Stress: entry-18-"))
+
+        // Legacy JSONL compatibility: historical "singBox" -> .proxy, "runtime" -> .antigravity, unknown -> .app,
+        // and corrupted / truncated lines are skipped without interrupting reload.
+        let legacyPaths = AppSupportPaths(rootURL: dir.appendingPathComponent("legacy-log", isDirectory: true))
+        try legacyPaths.ensureBaseDirectories()
+        let mixedJSONL = """
+        {"category":"singBox","id":1,"level":1,"message":"legacy-sb","source":"Old","timestamp":"2026-01-01T00:00:01.000Z"}
+        {not valid json at all
+        {"category":"runtime","id":2,"level":2,"message":"legacy-rt","source":"Old","timestamp":"2026-01-01T00:00:02.000Z"}
+        {"category":"nonexistentFutureCat","id":3,"level":1,"message":"unknown-cat","source":"Old","timestamp":"2026-01-01T00:00:03.000Z"}
+        {"id":4,"truncated":true
+        {"category":"diagnostics","id":5,"level":1,"message":"v2-diag","source":"New","timestamp":"2026-01-01T00:00:04.000Z"}
+        """ + "\n"
+        try AtomicFileStore.writeAtomically(Data(mixedJSONL.utf8), to: legacyPaths.appLogURL, permissions: 0o600)
+
+        let legacyLoaded = AppLogCenter(
+            paths: legacyPaths,
+            capacity: 20,
+            maxDiskBytes: 4096,
+            minimumLevel: .debug,
+            enableDiskPersistence: true
+        )
+        let legacyEntries = legacyLoaded.snapshot().entries
+        #expect(legacyEntries.count == 4)
+        #expect(legacyEntries.map(\.message) == ["legacy-sb", "legacy-rt", "unknown-cat", "v2-diag"])
+        #expect(legacyEntries.map(\.category) == [.proxy, .antigravity, .app, .diagnostics])
 
         // Byte-size circular cap verification (small maxDiskBytes forces byte-based eviction below entry capacity)
         let tightCenter = AppLogCenter(
@@ -695,7 +735,7 @@ struct InfraContractTests {
         #expect(reloadedAfterClear.snapshot().entries.isEmpty)
     }
 
-    @Test("21. AtomicFileStore rejects FIFO named pipe without hanging, rejects ancestor symlinks, and AppSupportPaths tightens 0700")
+    @Test("15. AtomicFileStore rejects FIFO named pipe without hanging, rejects ancestor symlinks, and AppSupportPaths tightens 0700")
     func atomicFileStoreFIFOAndAncestorSymlinkContract() throws {
         let dir = try makeTempDir("fifo-ancestor")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -745,14 +785,14 @@ struct InfraContractTests {
         #expect((st.st_mode & 0o777) == 0o700)
     }
 
-    @Test("22. AppLogRedactor scrubs credentials/query secrets/Bearer and AppLogCenter.shared disables disk persistence in tests")
+    @Test("16. AppLogRedactor scrubs credentials/query secrets/Bearer and AppLogCenter.shared disables disk persistence in tests")
     func appLogRedactorAndSharedTestIsolationContract() async throws {
         // Test environment isolation: AppLogCenter.shared MUST NOT write to host himalaya.log
         #expect(AppLogCenter.isNonInteractiveOrTestEnvironment == true)
         #expect(AppLogCenter.shared.enableDiskPersistence == false)
 
         // URL credentials + query parameters + Bearer token redaction
-        let sensitive = "GET https://alice:s3cr3t@sub.example.com/feed?token=tok123&password=pw99&api_key=k_abc&secret=s_xyz&auth=a_777&port=2081 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
+        let sensitive = "GET https://alice:s3cr3t@sub.example.com/feed?token=tok123&password=pw99&api_key=k_abc&secret=s_xyz&auth=a_777&port=7897 Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig"
         let redacted = AppLogRedactor.redact(sensitive)
         #expect(!redacted.contains("alice:s3cr3t"))
         #expect(!redacted.contains("tok123"))
@@ -767,7 +807,7 @@ struct InfraContractTests {
         #expect(redacted.contains("api_key=***"))
         #expect(redacted.contains("secret=***"))
         #expect(redacted.contains("auth=***"))
-        #expect(redacted.contains("port=2081"))
+        #expect(redacted.contains("port=7897"))
         #expect(redacted.contains("Bearer ***"))
 
         let proxyURI = "Imported anytls://my:colon:pass@node.example.com:443?obfs-password=obfsecret#HK"
@@ -777,7 +817,7 @@ struct InfraContractTests {
         #expect(redactedURI.contains("anytls://***@node.example.com:443"))
         #expect(redactedURI.contains("obfs-password=***"))
 
-        let benign = "Connected to 127.0.0.1:2081 (contact ops@example.com)"
+        let benign = "Connected to 127.0.0.1:7897 (contact ops@example.com)"
         #expect(AppLogRedactor.redact(benign) == benign)
 
         // AppLogCenter.log applies redaction to both memory and background-encoded JSONL disk persistence
@@ -790,14 +830,13 @@ struct InfraContractTests {
             minimumLevel: .debug,
             enableDiskPersistence: true
         )
-        center.info(category: .singBox, source: "Sub", "Fetching https://u:p@host.test/s?token=topsecret Bearer xyz987")
+        center.info(category: .proxy, source: "ProxyCheck", "Fetching https://u:p@host.test/s?token=topsecret Bearer xyz987")
         await center.flushPersistence()
 
         let entry = try #require(center.snapshot().entries.first)
         #expect(!entry.message.contains("u:p"))
         #expect(!entry.message.contains("topsecret"))
         #expect(!entry.message.contains("xyz987"))
-
         let diskText = String(data: try AtomicFileStore.readData(at: center.paths.appLogURL), encoding: .utf8) ?? ""
         #expect(!diskText.contains("topsecret"))
         #expect(!diskText.contains("xyz987"))
@@ -805,498 +844,471 @@ struct InfraContractTests {
         #expect(diskText.contains("Bearer ***"))
     }
 
-    @Test("23. RuntimeBuilder Mach-O classification, manifest freshness, app-update.yml deletion, stale staging sweep & bundled payload guard")
-    func runtimeBuilderManifestAndMachOContract() async throws {
-        let dir = try makeTempDir("runtime-manifest")
+    // MARK: - NetworkDiagnosticsService Offline Deterministic Contracts
+
+    @Test("17. NetworkDiagnosticsService offline contract: ready, restricted region, allowlist, fail-closed session & zero plaintext IP logging")
+    func networkDiagnosticsReadyRestrictedAllowlistAndPrivacyContract() async throws {
+        let dir = try makeTempDir("diag-ready")
         defer { try? FileManager.default.removeItem(at: dir) }
+        let logCenter = makeSandboxLogCenter(in: dir)
+        let conflictDetector = makeSandboxConflictDetector(in: dir)
+        let cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897, blockUDP: true)
+
+        // 0. Static allowlist & ProxyAwareHTTPClient fail-closed (allowFailover == false) contract
+        #expect(NetworkDiagnosticsService.egressAllowedHosts == ["cloudflare.com", "ipinfo.io"])
+        #expect(NetworkDiagnosticsService.upstreamTLSAllowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
+
+        let socksSession = try ProxyAwareHTTPClient.makeEphemeralSession(
+            route: .appProxy(cfg, transport: .socks5),
+            allowedHosts: NetworkDiagnosticsService.egressAllowedHosts
+        )
+        defer { socksSession.invalidateAndCancel() }
+        #expect(socksSession.configuration.proxyConfigurations.count == 1)
+        #expect(socksSession.configuration.proxyConfigurations.first?.allowFailover == false)
+        #expect(socksSession.configuration.proxyConfigurations.first?.excludedDomains.isEmpty == true)
+
+        let combinedAllowlist = NetworkDiagnosticsService.egressAllowedHosts.union(NetworkDiagnosticsService.upstreamTLSAllowedHosts)
+        let redirectDelegate = HTTPSOnlyRedirectDelegate(allowedHosts: combinedAllowlist)
+        #expect(redirectDelegate.isAllowedURL(URL(string: "https://cloudflare.com/cdn-cgi/trace")))
+        #expect(redirectDelegate.isAllowedURL(URL(string: "https://ipinfo.io/json")))
+        #expect(redirectDelegate.isAllowedURL(URL(string: "https://connectivitycheck.gstatic.com/generate_204")))
+        #expect(redirectDelegate.isAllowedURL(URL(string: "https://www.googleapis.com/generate_204")))
+        #expect(!redirectDelegate.isAllowedURL(URL(string: "http://cloudflare.com/cdn-cgi/trace")))
+        #expect(!redirectDelegate.isAllowedURL(URL(string: "https://evil.example.com/")))
+
+        // 1. Scenario A: All 5 probes pass -> .ready; capture every HTTP request's route & allowedHosts
+        struct CapturedHTTPRequest: Sendable {
+            let url: URL?
+            let route: HTTPProxyRoute
+            let allowedHosts: Set<String>
+        }
+        let capturedRequests = OSAllocatedUnfairLock<[CapturedHTTPRequest]>(initialState: [])
+        let secretPublicIPv4 = "203.0.113.42"
+
+        let readyService = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(
+                    isHealthy: true,
+                    latencyMs: 14,
+                    socksReachable: true,
+                    httpReachable: true,
+                    httpsReachable: true
+                )
+            },
+            httpTransport: { request, route, allowedHosts, _, _ in
+                capturedRequests.withLock {
+                    $0.append(CapturedHTTPRequest(url: request.url, route: route, allowedHosts: allowedHosts))
+                }
+                guard let host = request.url?.host else {
+                    throw HTTPClientError.invalidHTTPResponse
+                }
+                switch host {
+                case "cloudflare.com":
+                    let trace = "fl=123f4\nh=cloudflare.com\nip=\(secretPublicIPv4)\nloc=US\n"
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(trace.utf8))
+                case "connectivitycheck.gstatic.com", "www.googleapis.com":
+                    return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+                default:
+                    throw HTTPClientError.insecureURL(request.url?.absoluteString ?? "")
+                }
+            },
+            systemProxyProvider: {
+                SystemProxySnapshot(host: "127.0.0.1", portMode: .mixed, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+            },
+            logCenter: logCenter
+        )
+
+        let startedOrder = OSAllocatedUnfairLock<[DiagnosticProbeID]>(initialState: [])
+        let completedOrder = OSAllocatedUnfairLock<[DiagnosticProbeID]>(initialState: [])
+
+        let readyOutput = try await readyService.runDiagnostics(
+            context: NetworkDiagnosticsContext(config: cfg),
+            onProbeStarted: { probe in
+                startedOrder.withLock { $0.append(probe) }
+            },
+            onProbeCompleted: { result in
+                completedOrder.withLock { $0.append(result.probe) }
+            }
+        )
+
+        #expect(startedOrder.withLock { $0 } == DiagnosticProbeID.allCases)
+        #expect(completedOrder.withLock { $0 } == DiagnosticProbeID.allCases)
+        #expect(readyOutput.rows.count == 5)
+        #expect(readyOutput.rows.allSatisfy { $0.severity == .pass })
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: readyOutput.rows) == .ready)
+
+        let probe2 = readyOutput.rows[DiagnosticProbeID.egressGeo.rawValue]
+        #expect(probe2.egressIP == secretPublicIPv4)
+        #expect(probe2.egressCountryCode == "US")
+        #expect(probe2.detailLines.contains(where: { $0.contains("203.0.•••.•••") }))
+        #expect(readyOutput.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue].summary == "4 / 4")
+        #expect(readyOutput.rows[DiagnosticProbeID.singleInstance.rawValue].summary == "可启动")
+
+        // Verify all HTTP requests used strict allowlists and fail-closed .appProxy(..., transport: .socks5)
+        let recorded = capturedRequests.withLock { $0 }
+        #expect(recorded.count == 3)
+        for req in recorded {
+            #expect(req.route == .appProxy(cfg, transport: .socks5))
+        }
+        #expect(recorded[0].allowedHosts == ["cloudflare.com", "ipinfo.io"])
+        #expect(recorded[1].allowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
+        #expect(recorded[2].allowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
+
+        // Privacy hard-rule assertion: plaintext public IP MUST NEVER appear in detailLines, summaries, or AppLogCenter logs
+        await logCenter.flushPersistence()
+        for row in readyOutput.rows {
+            #expect(!row.summary.contains(secretPublicIPv4))
+            for line in row.detailLines {
+                #expect(!line.contains(secretPublicIPv4), "Plaintext egress IP leaked in detailLines: \(line)")
+            }
+        }
+        for entry in logCenter.snapshot().entries {
+            #expect(!entry.message.contains(secretPublicIPv4), "Plaintext egress IP leaked in memory log: \(entry.message)")
+        }
+        let diskLogText = String(data: try AtomicFileStore.readData(at: logCenter.paths.appLogURL), encoding: .utf8) ?? ""
+        #expect(!diskLogText.contains(secretPublicIPv4), "Plaintext egress IP leaked in disk log")
+        #expect(diskLogText.contains("region=US"))
+
+        // 2. Scenario B: Restricted region (CN via ipinfo.io fallback with IPv6 address) -> .restricted (warn, not blocked)
+        let secretPublicIPv6 = "2001:db8:85a3::42"
+        let restrictedService = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 18, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, allowedHosts, _, _ in
+                switch request.url?.host {
+                case "cloudflare.com":
+                    #expect(allowedHosts == ["cloudflare.com", "ipinfo.io"])
+                    return HTTPByteResponse(statusCode: 503, etag: nil, data: Data())
+                case "ipinfo.io":
+                    #expect(allowedHosts == ["cloudflare.com", "ipinfo.io"])
+                    let json = "{\"ip\":\"\(secretPublicIPv6)\",\"country\":\"CN\"}"
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(json.utf8))
+                case "connectivitycheck.gstatic.com", "www.googleapis.com":
+                    #expect(allowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
+                    return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+                default:
+                    throw HTTPClientError.insecureURL(request.url?.absoluteString ?? "")
+                }
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+
+        let restrictedOutput = try await restrictedService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: restrictedOutput.rows) == .restricted)
+        let restrictedProbe2 = restrictedOutput.rows[DiagnosticProbeID.egressGeo.rawValue]
+        #expect(restrictedProbe2.severity == .warn)
+        #expect(restrictedProbe2.egressCountryCode == "CN")
+        #expect(restrictedProbe2.egressIP == secretPublicIPv6)
+        #expect(restrictedProbe2.detailLines.contains(where: { $0.contains("2001:db8:••••:••••") }))
+
+        await logCenter.flushPersistence()
+        for row in restrictedOutput.rows {
+            #expect(!row.summary.contains(secretPublicIPv6))
+            #expect(row.detailLines.allSatisfy { !$0.contains(secretPublicIPv6) })
+        }
+        let diskLogAfterRestricted = String(data: try AtomicFileStore.readData(at: logCenter.paths.appLogURL), encoding: .utf8) ?? ""
+        #expect(!diskLogAfterRestricted.contains(secretPublicIPv6))
+        #expect(diskLogAfterRestricted.contains("region=CN"))
+    }
+
+    @Test("18. NetworkDiagnosticsService offline contract: unreachable short-circuit skips 2-4 in order & still runs 5, HTTP-only blocks + DNS fail/warn, single-instance conflict blocks")
+    func networkDiagnosticsFailureAndShortCircuitContract() async throws {
+        let dir = try makeTempDir("diag-fail")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logCenter = makeSandboxLogCenter(in: dir)
+        let clearDetector = makeSandboxConflictDetector(in: dir)
+        let cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897, blockUDP: true)
+
+        // Scenario C: Probe 1 unreachable -> explicitly emits probes 2, 3, 4 as .skipped in strict order, NEVER calls HTTP, still executes probe 5
+        let httpCallsWhenUnreachable = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let completedSequence = OSAllocatedUnfairLock<[DiagnosticProbeResult]>(initialState: [])
+
+        let unreachableService = NetworkDiagnosticsService(
+            conflictDetector: clearDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(
+                    isHealthy: false,
+                    latencyMs: nil,
+                    socksReachable: false,
+                    httpReachable: false,
+                    httpsReachable: false,
+                    errorSummary: "Proxy unreachable"
+                )
+            },
+            httpTransport: { _, _, _, _, _ in
+                httpCallsWhenUnreachable.withLock { $0 += 1 }
+                throw HTTPClientError.networkFailed("HTTP transport must not execute when proxy is unreachable")
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+
+        let unreachableOut = try await unreachableService.runDiagnostics(
+            context: NetworkDiagnosticsContext(config: cfg),
+            onProbeStarted: { _ in },
+            onProbeCompleted: { res in
+                completedSequence.withLock { $0.append(res) }
+            }
+        )
+        #expect(httpCallsWhenUnreachable.withLock { $0 } == 0)
+        let emitted = completedSequence.withLock { $0 }
+        #expect(emitted.map(\.probe) == DiagnosticProbeID.allCases)
+        #expect(emitted[0].severity == .fail && emitted[0].blockReason == .unreachable)
+        #expect(emitted[1].severity == .skipped)
+        #expect(emitted[2].severity == .skipped)
+        #expect(emitted[3].severity == .skipped)
+        #expect(emitted[4].severity == .pass)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: unreachableOut.rows) == .blocked(.unreachable))
+
+        // Scenario D1: HTTP-only port -> Probe 1 .fail(.httpOnlyPort), Probes 2/3 run via .httpConnect, Probe 4 .fail(.httpOnlyPort)
+        let observedTransports = OSAllocatedUnfairLock<[AppProxyTransport]>(initialState: [])
+        let httpOnlyService = NetworkDiagnosticsService(
+            conflictDetector: clearDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(
+                    isHealthy: false,
+                    latencyMs: nil,
+                    socksReachable: false,
+                    httpReachable: true,
+                    httpsReachable: true,
+                    httpOnlyDetected: true,
+                    errorSummary: "HTTP-only port detected"
+                )
+            },
+            httpTransport: { request, route, _, _, _ in
+                if case .appProxy(_, let transport) = route {
+                    observedTransports.withLock { $0.append(transport) }
+                }
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=198.51.100.10\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+
+        let httpOnlyOut = try await httpOnlyService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        #expect(httpOnlyOut.rows[DiagnosticProbeID.localProxyHandshake.rawValue].severity == .fail)
+        #expect(httpOnlyOut.rows[DiagnosticProbeID.localProxyHandshake.rawValue].blockReason == .httpOnlyPort)
+        #expect(httpOnlyOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue].severity == .fail)
+        #expect(httpOnlyOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue].blockReason == .httpOnlyPort)
+        #expect(observedTransports.withLock { $0 } == [.httpConnect, .httpConnect, .httpConnect])
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: httpOnlyOut.rows) == .blocked(.httpOnlyPort))
+
+        // Scenario D2: SOCKS5 works, but blockUDP=false & NO_PROXY accidentally covers googleapis.com -> Probe 4 .warn
+        var leakyCfg = cfg
+        leakyCfg.blockUDP = false
+        leakyCfg.noProxy = "localhost,127.0.0.1,.googleapis.com"
+        let dnsWarnService = NetworkDiagnosticsService(
+            conflictDetector: clearDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=198.51.100.20\nloc=JP\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let dnsWarnOut = try await dnsWarnService.runDiagnostics(context: NetworkDiagnosticsContext(config: leakyCfg))
+        let probe4Warn = dnsWarnOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue]
+        #expect(probe4Warn.severity == .warn)
+        #expect(probe4Warn.detailLines.contains(where: { $0.contains("NO_PROXY conflict") && $0.contains("googleapis.com") }))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: dnsWarnOut.rows) == .restricted)
+
+        // Scenario E: Single-instance conflict -> Probes 1-4 pass, Probe 5 fails with .originalAppRunning
+        let conflictDetector = makeSandboxConflictDetector(
+            in: dir,
+            runningApps: [
+                RunningAppSnapshot(
+                    pid: 55123,
+                    bundleIdentifier: "com.google.antigravity",
+                    bundleURL: dir.appendingPathComponent("Antigravity.app", isDirectory: true)
+                )
+            ]
+        )
+        let conflictService = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 11, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=198.51.100.30\nloc=SG\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let conflictOut = try await conflictService.runDiagnostics(
+            context: NetworkDiagnosticsContext(
+                config: cfg,
+                sourceBundleIdentifier: "com.google.antigravity"
+            )
+        )
+        #expect(conflictOut.rows[0].severity == .pass)
+        #expect(conflictOut.rows[1].severity == .pass)
+        #expect(conflictOut.rows[2].severity == .pass)
+        #expect(conflictOut.rows[3].severity == .pass)
+        #expect(conflictOut.rows[4].severity == .fail)
+        #expect(conflictOut.rows[4].blockReason == .originalAppRunning)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: conflictOut.rows) == .blocked(.originalAppRunning))
+    }
+
+    @Test("19. NetworkDiagnosticsService cancels promptly on Task.cancel() and throws CancellationError")
+    func networkDiagnosticsCancellationContract() async throws {
+        let dir = try makeTempDir("diag-cancel")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logCenter = makeSandboxLogCenter(in: dir)
+        let clearDetector = makeSandboxConflictDetector(in: dir)
+        let cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+
+        let enteredHTTP = AsyncStream<Void>.makeStream()
+        let service = NetworkDiagnosticsService(
+            conflictDetector: clearDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 5, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { _, _, _, _, _ in
+                enteredHTTP.continuation.yield(())
+                try await Task.sleep(for: .seconds(10))
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+
+        let t0 = ContinuousClock.now
+        let task = Task {
+            try await service.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        }
+
+        // Wait deterministically until Probe 2 enters httpTransport, then cancel
+        var iterator = enteredHTTP.stream.makeAsyncIterator()
+        _ = await iterator.next()
+        task.cancel()
+
+        await #expect(throws: CancellationError.self) {
+            _ = try await task.value
+        }
+        let elapsed = t0.duration(to: ContinuousClock.now)
+        #expect(elapsed < .seconds(2), "Cancellation took too long: \(elapsed)")
+    }
+
+    // MARK: - OriginalAppConflictDetector Unit Contracts
+
+    @Test("20. OriginalAppConflictDetector strictly uses injected lock/apps/PID checks, distinguishes external vs managed vs stale, and never mutates SingletonLock")
+    func originalAppConflictDetectorUnitContract() throws {
         let fm = FileManager.default
+        let dir = try makeTempDir("conflict-unit")
+        defer { try? fm.removeItem(at: dir) }
 
-        // 1. Packaged .app MUST NEVER fall back to CWD ./build/c
-        let emptyResources = dir.appendingPathComponent("empty-res", isDirectory: true)
-        try fm.createDirectory(at: emptyResources, withIntermediateDirectories: true)
-        let fakeCwd = dir.appendingPathComponent("fake-cwd", isDirectory: true)
-        let fakeBuildC = fakeCwd.appendingPathComponent("build/c", isDirectory: true)
-        try fm.createDirectory(at: fakeBuildC, withIntermediateDirectories: true)
-        try AtomicFileStore.writeAtomically(Data("dylib".utf8), to: fakeBuildC.appendingPathComponent("libhimalaya_proxy.dylib"), permissions: 0o755)
-        try AtomicFileStore.writeAtomically(Data("#!/bin/sh\n".utf8), to: fakeBuildC.appendingPathComponent("HimalayaGateLauncher"), permissions: 0o755)
+        let lockURL = dir.appendingPathComponent("SingletonLock", isDirectory: false)
+        let mockBundleURL = try createMinimalMockBundle(in: dir, name: "Antigravity.app")
+        let mockExecURL = mockBundleURL.appendingPathComponent("Contents/MacOS/Antigravity")
+        let targetBundleID = "dev.himalaya.test.antigravity"
 
-        #expect(
-            RuntimePayloads.locateDefault(
-                bundlePath: "/Applications/Himalaya.app",
-                resourceURL: emptyResources,
-                currentDirectoryPath: fakeCwd.path
-            ) == nil
-        )
-        #expect(
-            RuntimePayloads.locateDefault(
-                bundlePath: "/tmp/himalaya-cli",
-                resourceURL: emptyResources,
-                currentDirectoryPath: fakeCwd.path
-            ) != nil
-        )
-
-        // 2. Locate real built C11 payloads from repo root (built by scripts/build_c.sh)
-        let repoRoot = URL(fileURLWithPath: #filePath)
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-            .deletingLastPathComponent()
-        let buildCDir = repoRoot.appendingPathComponent("build/c", isDirectory: true)
-        let dylibURL = buildCDir.appendingPathComponent("libhimalaya_proxy.dylib")
-        let launcherURL = buildCDir.appendingPathComponent("HimalayaGateLauncher")
-        let testTargetURL = buildCDir.appendingPathComponent("himalaya_test_target")
-        guard fm.fileExists(atPath: dylibURL.path),
-              fm.isExecutableFile(atPath: launcherURL.path),
-              fm.isExecutableFile(atPath: testTargetURL.path)
-        else {
-            Issue.record("Missing C11 payloads in build/c; run bash scripts/build_c.sh first")
-            return
+        // Helper: verify SingletonLock symlink target & inode are completely untouched
+        func readSymlinkTarget(_ url: URL) -> String? {
+            var buf = [CChar](repeating: 0, count: Int(PATH_MAX))
+            let len = Darwin.readlink(url.path, &buf, buf.count - 1)
+            guard len > 0 else { return nil }
+            return String(bytes: buf.prefix(len).map { UInt8(bitPattern: $0) }, encoding: .utf8)
         }
 
-        // Verify Mach-O classifier distinguishes MH_EXECUTE, MH_DYLIB, JS script (+x), and symlinks
-        #expect(RuntimeBuilder.classifyMachO(at: launcherURL) == .execute)
-        #expect(RuntimeBuilder.classifyMachO(at: testTargetURL) == .execute)
-        #expect(RuntimeBuilder.classifyMachO(at: dylibURL) == .dylibOrBundle)
-
-        let jsScript = dir.appendingPathComponent("chrome-devtools.js")
-        try AtomicFileStore.writeAtomically(Data("#!/usr/bin/env node\nconsole.log('ok');\n".utf8), to: jsScript, permissions: 0o755)
-        #expect(RuntimeBuilder.classifyMachO(at: jsScript) == .nonMachO)
-
-        let symExec = dir.appendingPathComponent("symlink-exec")
-        try fm.createSymbolicLink(at: symExec, withDestinationURL: launcherURL)
-        #expect(RuntimeBuilder.classifyMachO(at: symExec) == .nonMachO)
-
-        // 3. Build an isolated mock .app with Resources/app-update.yml + Resources/bin/* (exec + js)
-        let sourceApp = dir.appendingPathComponent("MockTarget.app", isDirectory: true)
-        let macOSDir = sourceApp.appendingPathComponent("Contents/MacOS", isDirectory: true)
-        let resourcesBinDir = sourceApp.appendingPathComponent("Contents/Resources/bin", isDirectory: true)
-        try fm.createDirectory(at: macOSDir, withIntermediateDirectories: true)
-        try fm.createDirectory(at: resourcesBinDir, withIntermediateDirectories: true)
-
-        let sourceExec = macOSDir.appendingPathComponent("MockTarget")
-        try fm.copyItem(at: testTargetURL, to: sourceExec)
-        try fm.copyItem(at: testTargetURL, to: resourcesBinDir.appendingPathComponent("helper-bin"))
-        try fm.copyItem(at: jsScript, to: resourcesBinDir.appendingPathComponent("chrome-devtools.js"))
-        try Data("provider: generic\nurl: https://example.com\n".utf8)
-            .write(to: sourceApp.appendingPathComponent("Contents/Resources/app-update.yml"))
-
-        let infoPlist = """
-        <?xml version="1.0" encoding="UTF-8"?>
-        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
-        <plist version="1.0"><dict>
-            <key>CFBundleExecutable</key><string>MockTarget</string>
-            <key>CFBundleIdentifier</key><string>dev.himalaya.mock.runtime</string>
-            <key>CFBundleName</key><string>MockTarget</string>
-            <key>CFBundlePackageType</key><string>APPL</string>
-            <key>CFBundleShortVersionString</key><string>1.2.3</string>
-            <key>CFBundleVersion</key><string>42</string>
-        </dict></plist>
-        """
-        try Data(infoPlist.utf8).write(to: sourceApp.appendingPathComponent("Contents/Info.plist"))
-
-        let supportPaths = AppSupportPaths(rootURL: dir.appendingPathComponent("support", isDirectory: true))
-        try supportPaths.ensureBaseDirectories()
-
-        // Plant a stale .staging-* orphan directory to confirm prepareStaging sweeps it
-        let staleStaging = supportPaths.runtimeDirectoryURL.appendingPathComponent(".staging-orphan-old", isDirectory: true)
-        try fm.createDirectory(at: staleStaging, withIntermediateDirectories: true)
-
-        let builder = RuntimeBuilder(paths: supportPaths)
-        let payloads = RuntimePayloads(interposeDylibURL: dylibURL, gateLauncherURL: launcherURL)
-        let runtimeApp = try await builder.buildIsolatedCopyAsync(sourceAppURL: sourceApp, payloads: payloads)
-
-        // Stale staging swept
-        #expect(!fm.fileExists(atPath: staleStaging.path))
-        // app-update.yml completely deleted (not 0-byte)
-        #expect(!fm.fileExists(atPath: runtimeApp.appendingPathComponent("Contents/Resources/app-update.yml").path))
-        // JS script untouched
-        let copiedJS = try String(contentsOf: runtimeApp.appendingPathComponent("Contents/Resources/bin/chrome-devtools.js"), encoding: .utf8)
-        #expect(copiedJS.contains("console.log('ok')"))
-
-        // Manifest written with schemaVersion == 3, hostAppVersion & payloadsDigest
-        let manifestURL = runtimeApp.appendingPathComponent("Contents/Resources/\(RuntimeBuilder.runtimeManifestFileName)")
-        let manifest = try AtomicFileStore.readJSON(RuntimeManifest.self, from: manifestURL)
-        let expectedPayloadsDigest = try #require(RuntimeBuilder.computePayloadsDigest(for: payloads))
-        #expect(manifest.schemaVersion == RuntimeBuilder.runtimeManifestSchemaVersion)
-        #expect(manifest.schemaVersion == 3)
-        #expect(manifest.sourceShortVersion == "1.2.3")
-        #expect(manifest.sourceBundleVersion == "42")
-        #expect(manifest.hostAppVersion == RuntimeBuilder.currentHostAppVersion())
-        #expect(manifest.payloadsDigest == expectedPayloadsDigest)
-        #expect(manifest.payloadsDigest.count == 64)
-
-        // Real executable bound to original CFBundleIdentifier
-        let realExecURL = runtimeApp.appendingPathComponent("Contents/MacOS/MockTarget.real")
-        let codesignInfo = await AsyncProcessRunner.run(
-            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
-            arguments: ["-dvv", realExecURL.path],
-            timeout: .seconds(10)
+        // 1. Clean state (no running apps, no SingletonLock) -> .clear
+        let cleanDetector = OriginalAppConflictDetector(
+            singletonLockURL: lockURL,
+            runningAppsProvider: { [] },
+            isPIDAlive: { _ in false }
         )
-        #expect(codesignInfo.exitCode == 0)
-        #expect((codesignInfo.stderr + codesignInfo.stdout).contains("Identifier=dev.himalaya.mock.runtime"))
+        #expect(cleanDetector.detect(sourceAppURL: mockBundleURL, bundleIdentifier: targetBundleID) == .clear)
 
-        // Freshness check returns true while source, hostAppVersion, and payloads are unchanged
-        #expect(await builder.isRuntimeUpToDate(sourceAppURL: sourceApp, runtimeAppURL: runtimeApp) == true)
-        #expect(await builder.isRuntimeUpToDate(sourceAppURL: sourceApp, runtimeAppURL: runtimeApp, payloads: payloads) == true)
-
-        // Updating hostAppVersion (simulating Himalaya self-update) invalidates freshness check
-        #expect(
-            await builder.isRuntimeUpToDate(
-                sourceAppURL: sourceApp,
-                runtimeAppURL: runtimeApp,
-                payloads: payloads,
-                hostAppVersion: "9.9.9+999"
-            ) == false
+        // 2. External running app matched by bundleIdentifier -> .externalConflict(.runningApplication)
+        let runningDetector = OriginalAppConflictDetector(
+            singletonLockURL: lockURL,
+            runningAppsProvider: {
+                [
+                    RunningAppSnapshot(pid: 9001, bundleIdentifier: "com.other.unrelated", bundleURL: dir.appendingPathComponent("Other.app")),
+                    RunningAppSnapshot(pid: 9002, bundleIdentifier: targetBundleID, bundleURL: mockBundleURL, isTerminated: true),
+                    RunningAppSnapshot(pid: 9003, bundleIdentifier: targetBundleID, bundleURL: mockBundleURL, executableURL: mockExecURL)
+                ]
+            },
+            isPIDAlive: { $0 == 9003 }
         )
+        let runningConflict = runningDetector.detect(sourceAppURL: mockBundleURL, bundleIdentifier: targetBundleID)
+        #expect(runningConflict.hasConflict)
+        #expect(runningConflict.conflictDetail?.pid == 9003)
+        #expect(runningConflict.conflictDetail?.source == .runningApplication)
 
-        // Updating either C11 payload (simulating dylib/launcher update) invalidates freshness check
-        let mutatedDylibURL = dir.appendingPathComponent("mutated_libhimalaya_proxy.dylib")
-        var mutatedDylibData = try Data(contentsOf: dylibURL)
-        mutatedDylibData.append(0x5A)
-        try AtomicFileStore.writeAtomically(mutatedDylibData, to: mutatedDylibURL, permissions: 0o755)
-        let mutatedDylibPayloads = RuntimePayloads(interposeDylibURL: mutatedDylibURL, gateLauncherURL: launcherURL)
-        #expect(RuntimeBuilder.computePayloadsDigest(for: mutatedDylibPayloads) != expectedPayloadsDigest)
-        #expect(
-            await builder.isRuntimeUpToDate(
-                sourceAppURL: sourceApp,
-                runtimeAppURL: runtimeApp,
-                payloads: mutatedDylibPayloads
-            ) == false
+        // 3. Only managedPID alive in runningApps -> .managedInstanceRunning(pid:)
+        let managedResult = runningDetector.detect(
+            sourceAppURL: mockBundleURL,
+            bundleIdentifier: targetBundleID,
+            managedPID: 9003
         )
+        #expect(!managedResult.hasConflict)
+        #expect(managedResult == .managedInstanceRunning(pid: 9003))
 
-        let mutatedLauncherURL = dir.appendingPathComponent("mutated_HimalayaGateLauncher")
-        var mutatedLauncherData = try Data(contentsOf: launcherURL)
-        mutatedLauncherData.append(0xA5)
-        try AtomicFileStore.writeAtomically(mutatedLauncherData, to: mutatedLauncherURL, permissions: 0o755)
-        let mutatedLauncherPayloads = RuntimePayloads(interposeDylibURL: dylibURL, gateLauncherURL: mutatedLauncherURL)
-        #expect(RuntimeBuilder.computePayloadsDigest(for: mutatedLauncherPayloads) != expectedPayloadsDigest)
-        #expect(
-            await builder.isRuntimeUpToDate(
-                sourceAppURL: sourceApp,
-                runtimeAppURL: runtimeApp,
-                payloads: mutatedLauncherPayloads
-            ) == false
-        )
+        // 4. Live PID in temporary SingletonLock symlink -> .externalConflict(.singletonLock), lock untouched
+        let lockTargetAlive = "macbook-sandbox-42424"
+        #expect(Darwin.symlink(lockTargetAlive, lockURL.path) == 0)
+        var statBefore = stat()
+        #expect(lstat(lockURL.path, &statBefore) == 0)
 
-        // Updating source executable mtime invalidates freshness check
-        let futureDate = Date().addingTimeInterval(10)
-        try fm.setAttributes([.modificationDate: futureDate], ofItemAtPath: sourceExec.path)
-        #expect(await builder.isRuntimeUpToDate(sourceAppURL: sourceApp, runtimeAppURL: runtimeApp) == false)
-    }
-
-    @Test("24. ManagedSingBoxController enforces HTTPS/loopback, streaming 2MB cap, fail-closed proxy, SHA-256 & exact argv0 matching")
-    func singBoxDownloadSecurityAndProcessMatchingContract() async throws {
-        // 1. URL scheme validation
-        #expect(throws: ManagedSingBoxError.self) {
-            _ = try ManagedSingBoxController.validateSubscriptionURL("http://example.com/sub")
-        }
-        #expect(throws: ManagedSingBoxError.self) {
-            _ = try ManagedSingBoxController.validateSubscriptionURL("file:///etc/passwd")
-        }
-        #expect(try ManagedSingBoxController.validateSubscriptionURL("https://sub.example.com/feed").scheme == "https")
-        #expect(try ManagedSingBoxController.validateSubscriptionURL("http://127.0.0.1:8080/sub").host == "127.0.0.1")
-        #expect(try ManagedSingBoxController.validateSubscriptionURL("http://localhost:8080/sub").host == "localhost")
-        #expect(try ManagedSingBoxController.validateSubscriptionURL("http://[::1]:8080/sub").scheme == "http")
-
-        // 2. SHA-256 verification (known SHA-256 of empty Data)
-        let sample = Data("sing-box-archive-payload".utf8)
-        let expectedHex = "229e5a972404fd48215c2905dc77df9699194213191d179b0b12a216736026fd"
-        let emptySHA = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        #expect(
-            ManagedSingBoxController.verifySHA256Checksum(
-                data: Data(),
-                checksumFileText: "\(emptySHA)  sing-box-1.13.0-darwin-arm64.tar.gz\n",
-                expectedFilename: "sing-box-1.13.0-darwin-arm64.tar.gz"
-            )
-        )
-        #expect(
-            !ManagedSingBoxController.verifySHA256Checksum(
-                data: sample,
-                checksumFileText: "\(emptySHA)  sing-box-1.13.0-darwin-arm64.tar.gz\n",
-                expectedFilename: "sing-box-1.13.0-darwin-arm64.tar.gz"
-            )
-        )
-        #expect(
-            !ManagedSingBoxController.verifySHA256Checksum(
-                data: Data(),
-                checksumFileText: "\(expectedHex)  other-file.tar.gz\n",
-                expectedFilename: "sing-box-1.13.0-darwin-arm64.tar.gz"
-            )
-        )
-
-        // 3. Exact argv[0]/comm matching (supports spaces in Application Support, rejects substring matches)
-        let bin = "/Users/max/Library/Application Support/Himalaya/sing-box/bin/sing-box"
-        let cfg = "/Users/max/Library/Application Support/Himalaya/sing-box/config/config.json"
-        #expect(
-            ManagedSingBoxController.matchesManagedSingBoxCommand(
-                comm: bin,
-                args: "\(bin) run -c \(cfg)",
-                binaryPath: bin,
-                configPath: cfg
-            )
-        )
-        #expect(
-            !ManagedSingBoxController.matchesManagedSingBoxCommand(
-                comm: "/usr/bin/grep",
-                args: "grep \(bin) -c \(cfg)",
-                binaryPath: bin,
-                configPath: cfg
-            )
-        )
-        #expect(
-            !ManagedSingBoxController.matchesManagedSingBoxCommand(
-                comm: "\(bin)-other",
-                args: "\(bin)-other run -c \(cfg)",
-                binaryPath: bin,
-                configPath: cfg
-            )
-        )
-        #expect(
-            !ManagedSingBoxController.matchesManagedSingBoxCommand(
-                comm: bin,
-                args: "\(bin) run -c \(cfg).bak",
-                binaryPath: bin,
-                configPath: cfg
-            )
-        )
-
-        // 4. Local HTTP server for Fail-Closed proxy test + streaming >2MB rejection
-        final class OneShotHTTPServer: @unchecked Sendable {
-            let port: Int
-            private let listenFD: Int32
-            private let payload: Data
-
-            init(payload: Data) throws {
-                self.payload = payload
-                let fd = socket(AF_INET, SOCK_STREAM, 0)
-                guard fd >= 0 else { throw NSError(domain: "HTTPMock", code: 1) }
-                var one: Int32 = 1
-                _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
-                var sin = sockaddr_in()
-                sin.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-                sin.sin_family = sa_family_t(AF_INET)
-                sin.sin_port = 0
-                sin.sin_addr.s_addr = inet_addr("127.0.0.1")
-                let rc = withUnsafePointer(to: &sin) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
-                    }
-                }
-                guard rc == 0, listen(fd, 8) == 0 else {
-                    _ = close(fd)
-                    throw NSError(domain: "HTTPMock", code: 2)
-                }
-                var bound = sockaddr_in()
-                var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-                _ = withUnsafeMutablePointer(to: &bound) {
-                    $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                        getsockname(fd, $0, &len)
-                    }
-                }
-                self.listenFD = fd
-                self.port = Int(UInt16(bigEndian: bound.sin_port))
-
-                let ready = DispatchSemaphore(value: 0)
-                Thread { [fd, payload] in
-                    ready.signal()
-                    while true {
-                        let client = accept(fd, nil, nil)
-                        if client < 0 { break }
-                        var noSigPipe: Int32 = 1
-                        _ = setsockopt(client, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-                        var reqBuf = [UInt8](repeating: 0, count: 1024)
-                        _ = recv(client, &reqBuf, reqBuf.count, 0)
-                        // Deliberately omit Content-Length (Transfer-Encoding: chunked or EOF-delimited) to test streaming cap
-                        let header = Data("HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n".utf8)
-                        let full = header + payload
-                        full.withUnsafeBytes { raw in
-                            guard let base = raw.baseAddress else { return }
-                            var off = 0
-                            while off < raw.count {
-                                let n = send(client, base.advanced(by: off), raw.count - off, 0)
-                                if n <= 0 { break }
-                                off += n
-                            }
-                        }
-                        _ = close(client)
-                    }
-                }.start()
-                ready.wait()
+        let probedPIDs = OSAllocatedUnfairLock<[Int32]>(initialState: [])
+        let lockAliveDetector = OriginalAppConflictDetector(
+            singletonLockURL: lockURL,
+            runningAppsProvider: { [] },
+            isPIDAlive: { pid in
+                probedPIDs.withLock { $0.append(pid) }
+                return pid == 42424
             }
-
-            func stop() {
-                _ = shutdown(listenFD, SHUT_RDWR)
-                _ = close(listenFD)
-            }
-        }
-
-        let dir = try makeTempDir("sub-sec")
-        defer { try? FileManager.default.removeItem(at: dir) }
-        let ctrl = ManagedSingBoxController(paths: AppSupportPaths(rootURL: dir))
-
-        // 4a. Small loopback subscription succeeds directly, but MUST fail-closed when dead proxy is configured
-        let smallServer = try OneShotHTTPServer(payload: Data("anytls://pw@1.1.1.1:443#OK\n".utf8))
-        defer { smallServer.stop() }
-        let directText = try await ctrl.fetchRemoteSubscription(
-            urlString: "http://127.0.0.1:\(smallServer.port)/sub",
-            proxyConfig: nil
         )
-        #expect(directText.contains("anytls://"))
+        let lockConflict = lockAliveDetector.detect(sourceAppURL: mockBundleURL, bundleIdentifier: targetBundleID)
+        #expect(lockConflict.hasConflict)
+        #expect(lockConflict.conflictDetail?.pid == 42424)
+        #expect(lockConflict.conflictDetail?.source == .singletonLock)
+        #expect(lockConflict.conflictDetail?.lockTarget == lockTargetAlive)
+        #expect(probedPIDs.withLock { $0 } == [42424])
 
-        let deadProxy = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: 65439, socksPort: 65439, httpPort: 65439, httpsPort: 65439)
-        await #expect(throws: ManagedSingBoxError.self) {
-            _ = try await ctrl.fetchRemoteSubscription(
-                urlString: "http://127.0.0.1:\(smallServer.port)/sub",
-                proxyConfig: deadProxy
-            )
-        }
+        // Only managedPID matches SingletonLock -> .managedInstanceRunning
+        let lockManaged = lockAliveDetector.detect(
+            sourceAppURL: mockBundleURL,
+            bundleIdentifier: targetBundleID,
+            managedPID: 42424
+        )
+        #expect(lockManaged == .managedInstanceRunning(pid: 42424))
 
-        // 4b. Oversized (> 2 MB) streaming response is aborted immediately
-        let oversizedServer = try OneShotHTTPServer(payload: Data(repeating: 0x41, count: ManagedSingBoxController.maxSubscriptionBytes + 8192))
-        defer { oversizedServer.stop() }
-        await #expect(throws: ManagedSingBoxError.self) {
-            _ = try await ctrl.fetchRemoteSubscription(
-                urlString: "http://127.0.0.1:\(oversizedServer.port)/big",
-                proxyConfig: nil
-            )
-        }
-    }
+        // 5. Stale / dead PID in SingletonLock -> .clear, AND lock symlink MUST NOT be modified or deleted!
+        let lockDeadDetector = OriginalAppConflictDetector(
+            singletonLockURL: lockURL,
+            runningAppsProvider: { [] },
+            isPIDAlive: { _ in false }
+        )
+        #expect(lockDeadDetector.detect(sourceAppURL: mockBundleURL, bundleIdentifier: targetBundleID) == .clear)
 
-    @Test("InterposeTelemetryReceiver lifecycle, pause/resume/clear/retry, symlink/long-path hardening, stopSync unlink & TokenStore concurrency")
-    func verifyInterposeTelemetryReceiverAndTokenStoreContracts() async throws {
-        let dir = try makeTempDir("telem-rx")
-        defer { try? FileManager.default.removeItem(at: dir) }
+        var statAfter = stat()
+        #expect(lstat(lockURL.path, &statAfter) == 0)
+        #expect(statAfter.st_ino == statBefore.st_ino, "Detector must never replace SingletonLock")
+        #expect(readSymlinkTarget(lockURL) == lockTargetAlive, "Detector must never modify SingletonLock target")
 
-        // 1. TokenStore: 0-byte file self-heal + concurrent convergence + symlink rejection
-        let tokenURL = dir.appendingPathComponent("telemetry.token")
-        try Data().write(to: tokenURL) // Simulate crash-created 0-byte leftover
-        let healed = try InterposeTelemetryTokenStore.loadOrCreate(at: tokenURL)
-        #expect(healed != 0)
-
-        let freshTokenURL = dir.appendingPathComponent("concurrent.token")
-        let concurrentTokens = await withTaskGroup(of: UInt64?.self) { group in
-            for _ in 0..<12 {
-                group.addTask {
-                    try? InterposeTelemetryTokenStore.loadOrCreate(at: freshTokenURL)
-                }
-            }
-            var out: [UInt64] = []
-            for await val in group {
-                if let val { out.append(val) }
-            }
-            return out
-        }
-        #expect(concurrentTokens.count == 12)
-        #expect(Set(concurrentTokens).count == 1, "All concurrent TokenStore callers MUST converge on 1 token")
-
-        let symlinkToken = dir.appendingPathComponent("sym.token")
-        try FileManager.default.createSymbolicLink(at: symlinkToken, withDestinationURL: freshTokenURL)
-        #expect(throws: AtomicFileStoreError.self) {
-            _ = try InterposeTelemetryTokenStore.loadOrCreate(at: symlinkToken)
-        }
-
-        // 2. Socket path > 103 bytes fails cleanly with .socketPathTooLong
-        let longPath = URL(fileURLWithPath: "/" + String(repeating: "x", count: 110) + ".sock")
-        let longRx = InterposeTelemetryReceiver(socketURL: longPath, fixedToken: 0x1234)
-        longRx.start()
-        for _ in 0..<40 where longRx.currentSnapshotSync().receiverState != .failed(.socketPathTooLong) {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(longRx.currentSnapshotSync().receiverState == .failed(.socketPathTooLong))
-        longRx.stopSync()
-
-        // 3. Regular file at socketURL fails with .insecureDirectory, then recovers via retry() once removed
-        let paths = AppSupportPaths(rootURL: dir)
-        let sockURL = paths.interposeTelemetrySocketURL
-        try? FileManager.default.removeItem(at: sockURL)
-        try Data("not-a-socket".utf8).write(to: sockURL)
-        defer { try? FileManager.default.removeItem(at: sockURL) }
-
-        let rx = InterposeTelemetryReceiver(socketURL: sockURL, fixedToken: healed, capacity: 100)
-        rx.start()
-        for _ in 0..<40 where rx.currentSnapshotSync().receiverState != .failed(.insecureDirectory) {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(rx.currentSnapshotSync().receiverState == .failed(.insecureDirectory))
-
-        try FileManager.default.removeItem(at: sockURL)
-        rx.retry()
-        for _ in 0..<40 where rx.currentSnapshotSync().receiverState != .listening {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(rx.currentSnapshotSync().receiverState == .listening)
-
-        // Helper to send a valid 256B binary datagram to sockURL
-        func sendTestPacket(kind: InjectionTelemetryKind, target: String) {
-            let pkt = InjectionTelemetryPacketCodec.encode(
-                InjectionTelemetryEvent(
-                    id: 0,
-                    timestamp: Date(),
-                    kind: kind,
-                    phase: kind == .tcpError ? .socks5Handshake : .none,
-                    pid: 123,
-                    errNo: kind == .tcpError ? ECONNREFUSED : 0,
-                    port: 443,
-                    processName: "TestProc",
-                    target: target
-                ),
-                token: healed
-            )
-            let fd = socket(AF_UNIX, SOCK_DGRAM, 0)
-            guard fd >= 0 else { return }
-            defer { _ = close(fd) }
-            var sun = sockaddr_un()
-            sun.sun_family = sa_family_t(AF_UNIX)
-            sun.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
-            let bytes = Array(sockURL.path.utf8)
-            withUnsafeMutableBytes(of: &sun.sun_path) { raw in
-                raw.initializeMemory(as: UInt8.self, repeating: 0)
-                for (idx, b) in bytes.enumerated() { raw[idx] = b }
-            }
-            pkt.withUnsafeBytes { buf in
-                withUnsafePointer(to: &sun) { ptr in
-                    ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                        _ = sendto(fd, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
-                    }
-                }
-            }
-        }
-
-        // 4. Pause freezes visible entries while background stats & pendingWhilePausedCount keep incrementing
-        sendTestPacket(kind: .tcpProxy, target: "before-pause.example")
-        for _ in 0..<40 where rx.currentSnapshotSync().entries.count < 1 {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(rx.currentSnapshotSync().entries.count == 1)
-
-        rx.pause()
-        for _ in 0..<40 where rx.currentSnapshotSync().receiverState != .paused {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        sendTestPacket(kind: .tcpError, target: "during-pause.example")
-        for _ in 0..<40 where rx.currentSnapshotSync().pendingWhilePausedCount < 1 {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        let pausedSnap = rx.currentSnapshotSync()
-        #expect(pausedSnap.entries.count == 1, "Paused snapshot MUST freeze visible entries")
-        #expect(pausedSnap.pendingWhilePausedCount == 1)
-        #expect(pausedSnap.stats.errorCount == 1, "Error stats MUST keep updating while paused")
-
-        rx.resume()
-        for _ in 0..<40 where rx.currentSnapshotSync().entries.count < 2 {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(rx.currentSnapshotSync().entries.count == 2)
-        #expect(rx.currentSnapshotSync().pendingWhilePausedCount == 0)
-
-        rx.clear()
-        for _ in 0..<40 where !rx.currentSnapshotSync().entries.isEmpty {
-            try await Task.sleep(for: .milliseconds(5))
-        }
-        #expect(rx.currentSnapshotSync().stats.totalEvents == 0)
-
-        // 5. stopSync() synchronously unlinks socket before returning
-        rx.stopSync()
-        #expect(rx.currentSnapshotSync().receiverState == .stopped)
-        #expect(!FileManager.default.fileExists(atPath: sockURL.path), "stopSync() MUST synchronously unlink bound socket")
+        // 6. Malformed SingletonLock targets safely yield .clear
+        #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-12345") == 12345)
+        #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "my-multi-dash-host-777") == 777)
+        #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "no-pid-here") == nil)
+        #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-0") == nil)
+        #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-") == nil)
+        #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-abc") == nil)
+        #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-999999999999") == nil)
     }
 }

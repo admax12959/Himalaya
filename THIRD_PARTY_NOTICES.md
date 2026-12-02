@@ -2,14 +2,21 @@
 
 Himalaya is licensed under the MIT License.
 
-## sing-box (Optional External Subprocess)
-- Project: https://github.com/SagerNet/sing-box
-- License: GNU General Public License v3.0 (GPL-3.0) with Additional Terms
-- Usage: Himalaya does NOT bundle, statically link, or dynamically link `sing-box`. When requested by the user, Himalaya downloads or copies a standalone `sing-box` executable into `~/Library/Application Support/Himalaya/sing-box/bin/sing-box` and communicates with it strictly as an independent subprocess over local configuration files and standard sockets/signals.
+Himalaya v2 is built purely with Swift 6, SwiftUI, and AppKit. It does **not** bundle, download, link, or manage any third-party proxy daemon binary (such as `sing-box`, Clash, or Mihomo). Client names shown in Proxy Hub presets (including Clash Verge, Mihomo, Surge, `sing-box` (External), and V2Ray) refer solely to optional default local ports for standalone external proxy clients independently installed and operated by the user.
+
+## Public Network Diagnostic Endpoints
+
+When the user explicitly runs the Antigravity network environment check (`NetworkDiagnosticsService`), Himalaya routes lightweight, read-only public network probes strictly through the user's configured external proxy with an explicit host allowlist and zero private Antigravity APIs, OAuth tokens, cookies, or account credentials:
+
+- **Cloudflare Trace** (`https://cloudflare.com/cdn-cgi/trace`): Primary public egress IP and ISO country-code echo.
+- **ipinfo.io** (`https://ipinfo.io/json`): Secondary fallback public egress IP and country-code echo.
+- **Google Connectivity Check** (`https://connectivitycheck.gstatic.com/generate_204`) & **Google APIs Public 204 Endpoint** (`https://www.googleapis.com/generate_204`): Public HTTP `204` and HTTPS/TLS handshake connectivity checks.
+
+Public egress IP addresses are masked by default in the UI and are never written in plaintext to application logs.
 
 ## Open-Source References & Pricing Data Sources (MIT License)
 
-Himalaya's model usage telemetry and dynamic pricing engine incorporates architecture insights, normalization patterns, and public pricing catalog schemas from the following MIT-licensed open-source projects:
+Himalaya's local read-only model usage telemetry and dynamic pricing engine incorporates architecture insights, normalization patterns, and public pricing catalog schemas from the following MIT-licensed open-source projects:
 
 ### models.dev
 - Project: https://github.com/sst/models.dev

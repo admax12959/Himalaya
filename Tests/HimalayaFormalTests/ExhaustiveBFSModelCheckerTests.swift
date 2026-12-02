@@ -1,7 +1,7 @@
 import Testing
 import HimalayaCore
 
-@Suite("Exhaustive BFS Model Checker (11 Formal State Machines)")
+@Suite("Exhaustive BFS Model Checker (7 Formal State Machines)")
 struct ExhaustiveBFSModelCheckerTests {
 
     private func runBFS<State: Hashable, Event>(
@@ -34,384 +34,127 @@ struct ExhaustiveBFSModelCheckerTests {
         return (visited.count, edges, violations)
     }
 
-    @Test("LaunchGateMachine exhaustive BFS invariants")
-    func verifyLaunchGateMachine() {
-        let events: [LaunchGateMachine.Event] = [
-            .startGate(requireInternetProbe: false),
-            .startGate(requireInternetProbe: true),
-            .socks5Succeeded(requireInternetProbe: false),
-            .socks5Succeeded(requireInternetProbe: true),
-            .socks5TransientFailure,
-            .socks5HttpOnlyDetected,
-            .socks5AuthRequired,
-            .internetSucceeded,
-            .internetFailed,
+    // MARK: - 1. LaunchGateMachine (v2)
+
+    private static var launchGateEvents: [LaunchGateMachine.Event] {
+        var events: [LaunchGateMachine.Event] = [
+            .startLaunch(requireDiagnostics: false),
+            .startLaunch(requireDiagnostics: true),
+            .conflictDetected,
+            .conflictCleared(requireDiagnostics: false, diagnosticsRunID: 0),
+            .conflictCleared(requireDiagnostics: true, diagnosticsRunID: 1),
+            .conflictCleared(requireDiagnostics: true, diagnosticsRunID: 2),
+            .diagnosticsPassed(runID: 1),
+            .diagnosticsPassed(runID: 2),
             .cancel,
             .reset
         ]
+        for reason in LaunchBlockReason.allCases {
+            events.append(.diagnosticsBlocked(runID: 1, reason: reason))
+            events.append(.diagnosticsBlocked(runID: 2, reason: reason))
+        }
+        return events
+    }
+
+    @Test("LaunchGateMachine v2 exhaustive BFS invariants & 100% LaunchBlockReason reachability")
+    func verifyLaunchGateMachine() {
+        let events = Self.launchGateEvents
+        var reachedBlockReasons = Set<LaunchBlockReason>()
+        var reachedRunningRunIDs = Set<UInt64>()
+        var reachedReadyViaDirect = false
+        var reachedReadyViaDiagnostics = false
 
         let result = runBFS(
             initialStates: [LaunchGateMachine.State.idle],
             events: events
         ) { state, event in
-            var m = LaunchGateMachine(maxAttempts: 3, initialState: state)
+            var m = LaunchGateMachine(initialState: state)
             let effects = m.transition(event: event)
+            let next = m.state
+
+            if case .blocked(let reason) = next {
+                reachedBlockReasons.insert(reason)
+            }
+            if case .runningDiagnostics(let runID) = next {
+                reachedRunningRunIDs.insert(runID)
+            }
+            if state == .checkingConflict, next == .readyToExec(viaDiagnosticsGate: false) {
+                reachedReadyViaDirect = true
+            }
+            if case .runningDiagnostics = state, next == .readyToExec(viaDiagnosticsGate: true) {
+                reachedReadyViaDiagnostics = true
+            }
+
             let emittedExec = effects.contains(.execTarget)
 
-            // Safety Invariant 1: execTarget may ONLY be emitted when transitioning into readyToExec
-            let inv1 = !emittedExec || (m.state == .readyToExec)
-            // Safety Invariant 2: blocked state never emits execTarget
-            let inv2: Bool = {
-                if case .blocked = m.state { return !emittedExec }
-                return true
-            }()
-            // Safety Invariant 3: httpOnly / authRequired / cancel during probing MUST fail-closed into blocked
-            let inv3: Bool = {
-                if case .probingSocks5 = state {
-                    if event == .socks5HttpOnlyDetected { return m.state == .blocked(reason: .httpOnlyPort) }
-                    if event == .socks5AuthRequired { return m.state == .blocked(reason: .authRequired) }
-                    if event == .cancel { return m.state == .blocked(reason: .cancelled) }
-                }
-                return true
-            }()
-            // Safety Invariant 4: attempt 3 transient failure MUST block as unreachable
-            let inv4: Bool = {
-                if state == .probingSocks5(attempt: 3), event == .socks5TransientFailure {
-                    return m.state == .blocked(reason: .unreachable)
-                }
-                return true
-            }()
-
-            return (m.state, inv1 && inv2 && inv3 && inv4)
-        }
-
-        #expect(result.violations == 0)
-        #expect(result.statesVisited >= 10)
-        #expect(result.edgesExplored >= 110)
-    }
-
-    @Test("RuntimeBuildMachine exhaustive BFS invariants (standard & clean modes)")
-    func verifyRuntimeBuildMachine() {
-        let events: [RuntimeBuildMachine.Event] = [
-            .checkRuntime,
-            .runtimeUpToDate,
-            .runtimeNeedsRebuild,
-            .forceRebuild,
-            .cleanRebuild,
-            .stageSucceeded,
-            .stageFailed,
-            .invalidate
-        ]
-
-        let result = runBFS(
-            initialStates: [RuntimeBuildMachine.State.notBuilt, .ready],
-            events: events
-        ) { state, event in
-            var m = RuntimeBuildMachine(initialState: state)
-            let effects = m.transition(event: event)
-
-            // Safety Invariant 1: stages progress strictly in monotonic order (+1)
+            // Invariant 1 (Single-instance check NEVER skipped & entry path exactness):
+            // `.startLaunch` from `.idle` or `.blocked` ALWAYS enters `.checkingConflict` first,
+            // regardless of `requireDiagnostics`.
+            // Entering `.readyToExec(viaDiagnosticsGate: false)` is ONLY valid from `.checkingConflict`;
+            // entering `.readyToExec(viaDiagnosticsGate: true)` is ONLY valid from `.runningDiagnostics`.
             let inv1: Bool = {
-                if case .rebuilding(let fromMode, let fromStage, _) = state,
-                   event == .stageSucceeded,
-                   case .rebuilding(let toMode, let toStage, _) = m.state {
-                    return fromMode == toMode && toStage.rawValue == fromStage.rawValue + 1
+                if case .startLaunch = event {
+                    switch state {
+                    case .idle, .blocked:
+                        return next == .checkingConflict && effects == [.checkSingleInstanceConflict]
+                    case .checkingConflict, .runningDiagnostics, .readyToExec:
+                        return next == state && effects == [.none]
+                    }
                 }
-                return true
-            }()
-
-            // Safety Invariant 2: Standard rebuild failure preserves previous valid copy;
-            // Clean rebuild failure NEVER falsely claims a preserved previous copy.
-            let inv2: Bool = {
-                if case .rebuilding(let mode, _, let hadValid) = state, event == .stageFailed {
-                    let expectedPreserved = (mode == .standard) ? hadValid : false
-                    return m.state == .failed(preservedValid: expectedPreserved)
-                        && m.hasUsableRuntime == expectedPreserved
-                        && effects == [.cleanupStagingAndPreservePrevious(expectedPreserved)]
+                if next == .readyToExec(viaDiagnosticsGate: false) && state != .readyToExec(viaDiagnosticsGate: false) {
+                    return state == .checkingConflict
                 }
-                return true
-            }()
-
-            // Safety Invariant 3: Clean rebuild clears hadPreviousValid immediately after purgingExisting
-            let inv3: Bool = {
-                if case .rebuilding(.clean, .purgingExisting, _) = state,
-                   event == .stageSucceeded {
-                    if case .rebuilding(.clean, .stagingCopy, let nextHadValid) = m.state {
-                        return !nextHadValid
+                if next == .readyToExec(viaDiagnosticsGate: true) && state != .readyToExec(viaDiagnosticsGate: true) {
+                    if case .runningDiagnostics = state {
+                        return true
                     }
                     return false
                 }
                 return true
             }()
 
-            // Safety Invariant 4: Mode start-stage soundness & single-flight exclusion while rebuilding
-            let inv4: Bool = {
-                if case .rebuilding = state,
-                   (event == .forceRebuild || event == .cleanRebuild || event == .checkRuntime) {
-                    return m.state == state && effects == [.none]
-                }
-                if case .rebuilding(let mode, let stage, _) = m.state,
-                   mode == .standard {
-                    return stage != .purgingExisting
-                }
-                return true
-            }()
-
-            return (m.state, inv1 && inv2 && inv3 && inv4)
-        }
-
-        #expect(result.violations == 0)
-        #expect(result.statesVisited >= 26)
-        #expect(result.edgesExplored >= 200)
-    }
-
-    @Test("RuntimeUninstallMachine exhaustive BFS invariants (confirmation gate, force escalation, single-flight)")
-    func verifyRuntimeUninstallMachine() {
-        let events: [RuntimeUninstallMachine.Event] = [
-            .requestUninstall(mode: .standard),
-            .requestUninstall(mode: .force),
-            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: false),
-            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: true),
-            .inventoryReady(hasRunningProcesses: true, hasRemovableArtifacts: true),
-            .escalateToForceConfirmation,
-            .cancel,
-            .confirm,
-            .stageSucceeded,
-            .stageFailed,
-            .reset
-        ]
-
-        let result = runBFS(
-            initialStates: [RuntimeUninstallMachine.State.idle],
-            events: events
-        ) { state, event in
-            var m = RuntimeUninstallMachine(initialState: state)
-            let effects = m.transition(event: event)
-            let next = m.state
-
-            // Invariant 1 (Mandatory Confirmation Gate): NEVER enter .executing unless previously .awaitingConfirmation on .confirm
-            if case .executing = next {
-                if case .executing = state {
-                    // Stage advance or no-op inside executing is valid
-                } else {
-                    guard case .awaitingConfirmation = state, event == .confirm else {
-                        return (next, false)
-                    }
-                }
-            }
-
-            // Invariant 2 (Force-Only Escalation): force kill / force delete effects ONLY in .force mode
-            let hasForceEffect = effects.contains(.forceKillProcesses)
-                || effects.contains(.removeRuntimeBundle(force: true))
-                || effects.contains(.removeRuntimeState(force: true))
-            if hasForceEffect {
-                guard case .executing(.force, _) = next else {
-                    return (next, false)
-                }
-            }
-
-            // Invariant 3 (Standard Gracefulness): standard execution NEVER emits force effects
-            if case .executing(.standard, _) = next {
-                guard !hasForceEffect else {
-                    return (next, false)
-                }
-            }
-
-            // Invariant 4 (Single-Flight Execution): while executing, concurrent requests/cancels/confirms/escalations are strict no-ops
-            if case .executing = state {
-                switch event {
-                case .requestUninstall, .cancel, .confirm, .escalateToForceConfirmation, .reset:
-                    guard next == state && effects == [.none] else {
-                        return (next, false)
-                    }
-                default:
-                    break
-                }
-            }
-
-            // Invariant 5 (Monotonic Stage Progression & Completion Notification Soundness)
-            if case .executing(let fromMode, let fromStage) = state,
-               event == .stageSucceeded,
-               case .executing(let toMode, let toStage) = next {
-                guard fromMode == toMode && toStage.rawValue == fromStage.rawValue + 1 else {
-                    return (next, false)
-                }
-            }
-            if effects.contains(.notifyRuntimeInvalidated) {
-                guard case .completed = next else {
-                    return (next, false)
-                }
-            }
-
-            return (next, true)
-        }
-
-        #expect(result.violations == 0)
-        #expect(result.statesVisited >= 18)
-        #expect(result.edgesExplored >= 190)
-    }
-
-    @Test("OriginalAppGuardMachine exhaustive BFS invariants (safeMode true & false)")
-    func verifyOriginalAppGuardMachine() {
-        let events: [OriginalAppGuardMachine.Event] = [
-            .enable,
-            .disable,
-            .appLaunched(pid: 1001, kind: .originalTarget),
-            .appLaunched(pid: 1002, kind: .originalTarget),
-            .appLaunched(pid: 1003, kind: .himalayaRuntimeCopy),
-            .appLaunched(pid: 1004, kind: .himalayaSelf),
-            .appLaunched(pid: 1005, kind: .unrelated),
-            .appLaunched(pid: 0, kind: .originalTarget),
-            .appLaunched(pid: -7, kind: .originalTarget),
-            .interceptionCompleted
-        ]
-
-        // 1. safeMode == true: unconditional target isolation + strict single-flight interception
-        let safeResult = runBFS(
-            initialStates: [OriginalAppGuardMachine.State.disabled],
-            events: events
-        ) { state, event in
-            var m = OriginalAppGuardMachine(safeMode: true, initialState: state)
-            let effects = m.transition(event: event)
-
-            let killed = effects.contains { effect in
-                if case .terminateOriginalAndRelaunchIsolated = effect { return true }
-                return false
-            }
-
-            // Invariant 1: NEVER terminates runtime copy, self, unrelated apps, or pid <= 0
-            let inv1: Bool = {
-                if case .appLaunched(let pid, let kind) = event {
-                    if kind != .originalTarget || pid <= 0 {
-                        return !killed
-                    }
-                }
-                return true
-            }()
-
-            // Invariant 2: Single-flight protection — while already intercepting, NEVER preempts or re-terminates
+            // Invariant 2 (Fail-closed effect soundness):
+            // `.execTarget` ONLY on entering `.readyToExec(viaDiagnosticsGate:)`; `.blocked` NEVER emits `.execTarget`;
+            // `.reportBlocked(r)` matches `.blocked(reason: r)` exactly;
+            // `.triggerDiagnostics(id)` matches `.runningDiagnostics(runID: id)`.
             let inv2: Bool = {
-                if case .intercepting(let activePid) = state, case .appLaunched = event {
-                    return !killed && m.state == .intercepting(pid: activePid)
+                if emittedExec && !next.isReadyToExec { return false }
+                if case .blocked = next, emittedExec { return false }
+                for eff in effects {
+                    switch eff {
+                    case .none:
+                        break
+                    case .checkSingleInstanceConflict:
+                        guard next == .checkingConflict else { return false }
+                    case .triggerDiagnostics(let runID):
+                        guard next == .runningDiagnostics(runID: runID) else { return false }
+                    case .cancelDiagnostics(let runID):
+                        guard state == .runningDiagnostics(runID: runID),
+                              next == .blocked(reason: .cancelled),
+                              effects.contains(.reportBlocked(.cancelled))
+                        else { return false }
+                    case .execTarget:
+                        guard next.isReadyToExec else { return false }
+                    case .reportBlocked(let reason):
+                        guard next == .blocked(reason: reason) else { return false }
+                    }
                 }
                 return true
             }()
 
-            // Invariant 3: Disabled state NEVER terminates anything
+            // Invariant 3 (Stale runID isolation):
+            // `.diagnosticsPassed` / `.diagnosticsBlocked` with mismatched `runID` are strict no-ops.
             let inv3: Bool = {
-                if state == .disabled { return !killed }
-                return true
-            }()
-
-            return (m.state, inv1 && inv2 && inv3)
-        }
-
-        #expect(safeResult.violations == 0)
-        #expect(safeResult.statesVisited == 4)
-        #expect(safeResult.edgesExplored == 40)
-
-        // 2. safeMode == false: unconditional target isolation still holds; distinct originalTarget PID may preempt
-        let permissiveResult = runBFS(
-            initialStates: [OriginalAppGuardMachine.State.disabled],
-            events: events
-        ) { state, event in
-            var m = OriginalAppGuardMachine(safeMode: false, initialState: state)
-            let effects = m.transition(event: event)
-
-            let killed = effects.contains { effect in
-                if case .terminateOriginalAndRelaunchIsolated = effect { return true }
-                return false
-            }
-
-            // Invariant 1: Unconditional red line — NEVER terminates runtime copy, self, unrelated, or pid <= 0
-            let inv1: Bool = {
-                if case .appLaunched(let pid, let kind) = event {
-                    if kind != .originalTarget || pid <= 0 {
-                        return !killed
-                    }
-                }
-                return true
-            }()
-
-            // Invariant 2: Never double-terminates the SAME active PID while already intercepting it
-            let inv2: Bool = {
-                if case .intercepting(let activePid) = state,
-                   case .appLaunched(let pid, .originalTarget) = event {
-                    if pid == activePid {
-                        return !killed && m.state == .intercepting(pid: activePid)
-                    } else if pid > 0 {
-                        return effects == [.terminateOriginalAndRelaunchIsolated(pid: pid)]
-                            && m.state == .intercepting(pid: pid)
-                    }
-                }
-                return true
-            }()
-
-            return (m.state, inv1 && inv2)
-        }
-
-        #expect(permissiveResult.violations == 0)
-        #expect(permissiveResult.statesVisited == 4)
-        #expect(permissiveResult.edgesExplored == 40)
-
-        // Prove safeMode carries real non-dead semantics on overlapping originalTarget launch
-        var safeGuard = OriginalAppGuardMachine(safeMode: true, initialState: .intercepting(pid: 1001))
-        let safeEffects = safeGuard.transition(event: .appLaunched(pid: 1002, kind: .originalTarget))
-        #expect(safeEffects == [.none])
-        #expect(safeGuard.state == .intercepting(pid: 1001))
-
-        var permissiveGuard = OriginalAppGuardMachine(safeMode: false, initialState: .intercepting(pid: 1001))
-        let permissiveEffects = permissiveGuard.transition(event: .appLaunched(pid: 1002, kind: .originalTarget))
-        #expect(permissiveEffects == [.terminateOriginalAndRelaunchIsolated(pid: 1002)])
-        #expect(permissiveGuard.state == .intercepting(pid: 1002))
-    }
-
-    @Test("ManagedSingBoxMachine exhaustive BFS invariants")
-    func verifyManagedSingBoxMachine() {
-        let events: [ManagedSingBoxMachine.Event] = [
-            .beginInstall,
-            .installSucceeded(hasExistingConfig: false),
-            .installSucceeded(hasExistingConfig: true),
-            .installFailed,
-            .beginValidate,
-            .validationSucceeded,
-            .validationFailed,
-            .startRequested(pid: 500, port: 2081),
-            .startFailed,
-            .stopRequested,
-            .processExited(unexpected: false),
-            .processExited(unexpected: true),
-            .watchdogTick(pid: 501, port: 2081),
-            .binaryRemoved
-        ]
-
-        let result = runBFS(
-            initialStates: [ManagedSingBoxMachine.State.notInstalled],
-            events: events
-        ) { state, event in
-            var m = ManagedSingBoxMachine(initialState: state)
-            let effects = m.transition(event: event)
-            let spawned = effects.contains { eff in
-                if case .spawnProcess = eff { return true }
-                return false
-            }
-
-            // Invariant 1: validationFailed NEVER loses hadPreviousGood
-            let inv1: Bool = {
-                if case .validating(let hadGood) = state, event == .validationFailed {
-                    return m.state == .failed(hadPreviousGood: hadGood, reason: .validationFailed)
-                }
-                return true
-            }()
-
-            // Invariant 2: watchdogTick NEVER starts when manuallyPaused, notInstalled, installing, or validating
-            let inv2: Bool = {
-                if case .watchdogTick = event {
-                    switch state {
-                    case .notInstalled, .installing, .validating:
-                        return !spawned
-                    case .stopped(_, true):
-                        return !spawned
+                if case .runningDiagnostics(let activeID) = state {
+                    switch event {
+                    case .diagnosticsPassed(let runID) where runID != activeID:
+                        return next == state && effects == [.none]
+                    case .diagnosticsBlocked(let runID, _) where runID != activeID:
+                        return next == state && effects == [.none]
+                    case .diagnosticsPassed(let runID) where runID == activeID:
+                        return next == .readyToExec(viaDiagnosticsGate: true) && effects == [.execTarget]
+                    case .diagnosticsBlocked(let runID, let reason) where runID == activeID:
+                        return next == .blocked(reason: reason) && effects == [.reportBlocked(reason)]
                     default:
                         return true
                     }
@@ -419,21 +162,57 @@ struct ExhaustiveBFSModelCheckerTests {
                 return true
             }()
 
-            // Invariant 3: running is ONLY reachable with valid config
-            let inv3: Bool = {
-                if case .running = m.state {
-                    return m.hasValidConfig
+            // Invariant 4 (Conflict detection & cancellation fail-closed):
+            let inv4: Bool = {
+                if state == .checkingConflict && event == .conflictDetected {
+                    return next == .blocked(reason: .originalAppRunning)
+                        && effects == [.reportBlocked(.originalAppRunning)]
+                }
+                if state == .checkingConflict && event == .cancel {
+                    return next == .blocked(reason: .cancelled)
+                        && effects == [.reportBlocked(.cancelled)]
+                }
+                if case .runningDiagnostics(let activeID) = state, event == .cancel {
+                    return next == .blocked(reason: .cancelled)
+                        && effects == [.cancelDiagnostics(runID: activeID), .reportBlocked(.cancelled)]
                 }
                 return true
             }()
 
-            return (m.state, inv1 && inv2 && inv3)
+            // Invariant 5 (Reset always returns cleanly to `.idle` with zero deadlock):
+            let inv5: Bool = {
+                if event == .reset {
+                    return next == .idle && effects == [.none]
+                }
+                return true
+            }()
+
+            return (next, inv1 && inv2 && inv3 && inv4 && inv5)
         }
 
         #expect(result.violations == 0)
-        #expect(result.statesVisited >= 14)
-        #expect(result.edgesExplored >= 196)
+        // 1 idle + 1 checkingConflict + 2 runningDiagnostics(runID: 1,2) + 2 readyToExec(direct/gated) + 6 blocked = 12 states
+        #expect(result.statesVisited == 12)
+        // 12 states x 22 events = 264 edges
+        #expect(result.edgesExplored == 264)
+
+        // Explicit 100% LaunchBlockReason.allCases reachability proof (all 6 cases)
+        #expect(LaunchBlockReason.allCases.count == 6)
+        #expect(reachedBlockReasons == Set(LaunchBlockReason.allCases))
+        #expect(reachedRunningRunIDs == [1, 2])
+        #expect(reachedReadyViaDirect)
+        #expect(reachedReadyViaDiagnostics)
+
+        // DirectLaunchProcessState explicit lifecycle value checks
+        let notRunning = DirectLaunchProcessState.notRunning
+        let launching = DirectLaunchProcessState.launching
+        let running = DirectLaunchProcessState.running(pid: 4242)
+        #expect(!notRunning.isRunning && !notRunning.isLaunching && notRunning.pid == nil)
+        #expect(!launching.isRunning && launching.isLaunching && launching.pid == nil)
+        #expect(running.isRunning && !running.isLaunching && running.pid == 4242)
     }
+
+    // MARK: - 2. SidebarMachine
 
     @Test("SidebarMachine exhaustive BFS invariants & hysteresis recovery")
     func verifySidebarMachine() {
@@ -557,6 +336,8 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(pinned.isCollapsed)
     }
 
+    // MARK: - 3. AppPresentationPolicyMachine
+
     @Test("AppPresentationPolicyMachine exhaustive BFS invariants (anti-ghost process)")
     func verifyAppPresentationPolicyMachine() {
         // Type-level check across every representable state
@@ -652,6 +433,8 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.statesVisited == 3)
         #expect(result.edgesExplored == 15)
     }
+
+    // MARK: - 4. UsageTelemetryMachine
 
     @Test("UsageTelemetryMachine exhaustive BFS invariants")
     func verifyUsageTelemetryMachine() {
@@ -750,6 +533,8 @@ struct ExhaustiveBFSModelCheckerTests {
         // 21 states x 8 events = 168 transitions
         #expect(result.edgesExplored == 168)
     }
+
+    // MARK: - 5. PricingCatalogMachine
 
     @Test("PricingCatalogMachine exhaustive BFS invariants")
     func verifyPricingCatalogMachine() {
@@ -873,8 +658,9 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored == 810)
     }
 
-    @Test("AppUpdateMachine exhaustive BFS invariants (staged non-degradation, silence, two-phase relaunch & zero double-swap)")
-    func verifyAppUpdateMachine() {
+    // MARK: - 6. AppUpdateMachine & Pure Update Models
+
+    private static var appUpdateEvents: [AppUpdateMachine.Event] {
         var events: [AppUpdateMachine.Event] = [
             .hydrateStagedReady,
             .invalidateStaged,
@@ -908,6 +694,12 @@ struct ExhaustiveBFSModelCheckerTests {
             events.append(.downloadFailed(reason: kind))
             events.append(.relaunchSwapFailed(reason: kind))
         }
+        return events
+    }
+
+    @Test("AppUpdateMachine exhaustive BFS invariants (staged non-degradation, silence, two-phase relaunch & zero double-swap)")
+    func verifyAppUpdateMachine() {
+        let events = Self.appUpdateEvents
 
         let result = runBFS(
             initialStates: [AppUpdateMachine.State.idle(baseline: .none)],
@@ -1105,7 +897,7 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(result.edgesExplored >= 4000)
     }
 
-    @Test("AppUpdateProgressSnapshot monotonicity and AppUpdateRouteResolver exhaustive policy matrix")
+    @Test("AppUpdateProgressSnapshot monotonicity and AppUpdateRouteResolver exhaustive external-only truth table")
     func verifyAppUpdatePureModels() {
         // 1. Progress snapshot indeterminate & monotonic invariants
         let indeterminate = AppUpdateProgressSnapshot(stage: .downloading, stageFraction: nil, receivedBytes: 524_288, expectedBytes: nil)
@@ -1143,181 +935,737 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(AppUpdateProgressSnapshot(stage: .stagingApp).displayPercent == 92)
         #expect(AppUpdateProgressSnapshot(stage: .schedulingSwap).displayPercent == 97)
 
-        // 2. Route resolver exhaustive policy matrix
-        let managedConfig = ProxyConfig(sourceMode: .managedSingBox, host: "127.0.0.1", mixedPort: 2081)
-        let externalValid = ProxyConfig(sourceMode: .external, portMode: .split, host: "127.0.0.1", socksPort: 1080, httpPort: 8080, httpsPort: 8080)
-        let externalInvalid = ProxyConfig(sourceMode: .external, host: "", mixedPort: 0)
+        // 2. Exhaustive truth table for v2 external-only AppUpdateRouteResolver:
+        //    3 policies x 6 config variants x 9 probe states (nil + 2^3 boolean combinations) = 162 cells
+        let validMixed = ProxyConfig(preset: .clashVerge, portMode: .mixed, host: "127.0.0.1", mixedPort: 7897)
+        let validSplit = ProxyConfig(preset: .v2ray, portMode: .split, host: "127.0.0.1", socksPort: 10808, httpPort: 10809, httpsPort: 10809)
+        let validExternalSingBox = ProxyConfig(preset: .singBox, portMode: .mixed, host: "127.0.0.1", mixedPort: 2081, socksPort: 2081, httpPort: 2081, httpsPort: 2081)
+        let invalidEmptyHost = ProxyConfig(host: "", mixedPort: 7897)
+        let invalidZeroPort = ProxyConfig(host: "127.0.0.1", mixedPort: 0, socksPort: 0, httpPort: 0, httpsPort: 0)
 
-        let socksOnlyReport = AppUpdateProxyProbeReport(socksReachable: true, httpOnlyDetected: false, httpsReachable: false)
-        let httpOnlyReport = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: true)
-        let httpOnlyDeadHttpsReport = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: true, httpsReachable: false)
-        let unreachableReport = AppUpdateProxyProbeReport(socksReachable: false, httpOnlyDetected: false, httpsReachable: false)
+        let configCases: [(label: String, config: ProxyConfig?, isValid: Bool)] = [
+            ("nil", nil, false),
+            ("invalidEmptyHost", invalidEmptyHost, false),
+            ("invalidZeroPort", invalidZeroPort, false),
+            ("validMixed", validMixed, true),
+            ("validSplit", validSplit, true),
+            ("validExternalSingBox", validExternalSingBox, true)
+        ]
 
-        // `.systemDirect` always routes via system proxy regardless of sing-box or probe state
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .systemDirect, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .systemProxy)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .systemDirect, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .systemProxy)
+        var probeCases: [AppUpdateProxyProbeReport?] = [nil]
+        for socks in [false, true] {
+            for httpOnly in [false, true] {
+                for https in [false, true] {
+                    probeCases.append(
+                        AppUpdateProxyProbeReport(
+                            socksReachable: socks,
+                            httpOnlyDetected: httpOnly,
+                            httpsReachable: https
+                        )
+                    )
+                }
+            }
+        }
 
-        // `.appProxyOnly`
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: nil, singBoxRunning: true, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil
-        ) == .blockedFailClosed)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .appProxy(managedConfig, transport: .httpConnect))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil
-        ) == .blockedFailClosed)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .blockedFailClosed)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .needsExternalProbe(externalValid))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: socksOnlyReport
-        ) == .appProxy(externalValid, transport: .socks5))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: httpOnlyReport
-        ) == .appProxy(externalValid, transport: .httpConnect))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: httpOnlyDeadHttpsReport
-        ) == .blockedFailClosed)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .appProxyOnly, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: unreachableReport
-        ) == .blockedFailClosed)
+        var cellsVerified = 0
+        for policy in AppUpdateProxyPolicy.allCases {
+            for entry in configCases {
+                for report in probeCases {
+                    cellsVerified += 1
+                    let actual = AppUpdateRouteResolver.resolve(
+                        policy: policy,
+                        config: entry.config,
+                        probeCompletedReport: report
+                    )
 
-        // `.automatic`
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: nil, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .systemProxy)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: managedConfig, singBoxRunning: true, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .appProxy(managedConfig, transport: .httpConnect))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .blockedFailClosed)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: managedConfig, singBoxRunning: false, singBoxRoutingMode: .smartRouting2081, probeCompletedReport: nil
-        ) == .systemProxy)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: externalInvalid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .systemProxy)
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: nil
-        ) == .needsExternalProbe(externalValid))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: socksOnlyReport
-        ) == .appProxy(externalValid, transport: .socks5))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: httpOnlyReport
-        ) == .appProxy(externalValid, transport: .httpConnect))
-        #expect(AppUpdateRouteResolver.resolve(
-            policy: .automatic, config: externalValid, singBoxRunning: false, singBoxRoutingMode: .failClosed2081, probeCompletedReport: unreachableReport
-        ) == .systemProxy)
+                    let expected: AppUpdateRouteDecision = {
+                        switch policy {
+                        case .systemDirect:
+                            return .systemProxy
+                        case .appProxyOnly:
+                            guard let cfg = entry.config, entry.isValid else {
+                                return .blockedFailClosed
+                            }
+                            guard let r = report else {
+                                return .needsExternalProbe(cfg)
+                            }
+                            if r.socksReachable {
+                                return .appProxy(cfg, transport: .socks5)
+                            }
+                            if r.httpOnlyDetected && r.httpsReachable {
+                                return .appProxy(cfg, transport: .httpConnect)
+                            }
+                            return .blockedFailClosed
+                        case .automatic:
+                            guard let cfg = entry.config, entry.isValid else {
+                                return .systemProxy
+                            }
+                            guard let r = report else {
+                                return .needsExternalProbe(cfg)
+                            }
+                            if r.socksReachable {
+                                return .appProxy(cfg, transport: .socks5)
+                            }
+                            if r.httpOnlyDetected && r.httpsReachable {
+                                return .appProxy(cfg, transport: .httpConnect)
+                            }
+                            return .systemProxy
+                        }
+                    }()
+
+                    #expect(
+                        actual == expected,
+                        "Mismatch for policy=\(policy.rawValue), cfg=\(entry.label), report=\(String(describing: report)): got \(actual), expected \(expected)"
+                    )
+                }
+            }
+        }
+        #expect(cellsVerified == 3 * 6 * 9)
     }
 
-    @Test("Combined 9-machine state space meets formal coverage floor (220+ states / 6000+ edges)")
+    // MARK: - 7. NetworkDiagnosticsMachine (Bounded Equivalence Abstraction BFS)
+
+    private enum ProjectedProbeOutcome: CaseIterable, Hashable {
+        case pass
+        case warn
+        case failUnreachable
+        case failHttpOnlyPort
+        case failOriginalAppRunning
+        case skipped
+
+        func result(for probe: DiagnosticProbeID) -> DiagnosticProbeResult {
+            switch self {
+            case .pass:
+                return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+            case .warn:
+                return DiagnosticProbeResult(probe: probe, severity: .warn, summary: "warn")
+            case .failUnreachable:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "unreachable", blockReason: .unreachable)
+            case .failHttpOnlyPort:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "httpOnly", blockReason: .httpOnlyPort)
+            case .failOriginalAppRunning:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "conflict", blockReason: .originalAppRunning)
+            case .skipped:
+                return .skipped(probe: probe, summary: "skipped")
+            }
+        }
+    }
+
+    /// Exact bisimulation quotient key for bounded BFS over `NetworkDiagnosticsMachine`.
+    /// Because `reduceVerdict` is an associative monoid homomorphism (first failure > warn > pass/skipped),
+    /// any two finished prefixes of length `k` with the same accumulated verdict exhibit identical transitions.
+    private enum DiagnosticBFSKey: Hashable {
+        case untested(nextRunID: UInt64)
+        case running(
+            runID: UInt64,
+            trigger: DiagnosticRunTrigger,
+            activeProbe: DiagnosticProbeID,
+            finishedCount: Int,
+            nextRowIsRunning: Bool,
+            accumulatedVerdict: DiagnosticVerdict,
+            previousVerdict: DiagnosticVerdict?,
+            nextRunID: UInt64
+        )
+        case canceling(
+            runID: UInt64,
+            invalidatedDuringCancel: Bool,
+            previousVerdict: DiagnosticVerdict?,
+            nextRunID: UInt64
+        )
+        case completed(
+            verdict: DiagnosticVerdict,
+            trigger: DiagnosticRunTrigger,
+            nextRunID: UInt64
+        )
+        case stale(
+            previousVerdict: DiagnosticVerdict,
+            reason: DiagnosticInvalidationReason,
+            nextRunID: UInt64
+        )
+
+        init(state: NetworkDiagnosticsMachine.State, nextRunID: UInt64) {
+            switch state {
+            case .untested:
+                self = .untested(nextRunID: nextRunID)
+            case .running(let runID, let trigger, let activeProbe, let rows, let previous):
+                let finishedResults = rows.compactMap(\.result)
+                let finishedCount = finishedResults.count
+                let nextRowIsRunning: Bool = {
+                    guard finishedCount < rows.count else { return false }
+                    if case .running = rows[finishedCount] { return true }
+                    return false
+                }()
+                let accumulatedVerdict = NetworkDiagnosticsMachine.reduceVerdict(from: finishedResults)
+                self = .running(
+                    runID: runID,
+                    trigger: trigger,
+                    activeProbe: activeProbe,
+                    finishedCount: finishedCount,
+                    nextRowIsRunning: nextRowIsRunning,
+                    accumulatedVerdict: accumulatedVerdict,
+                    previousVerdict: previous?.verdict,
+                    nextRunID: nextRunID
+                )
+            case .canceling(let runID, let invalidated, let previous):
+                self = .canceling(
+                    runID: runID,
+                    invalidatedDuringCancel: invalidated,
+                    previousVerdict: previous?.verdict,
+                    nextRunID: nextRunID
+                )
+            case .completed(let session):
+                self = .completed(verdict: session.verdict, trigger: session.trigger, nextRunID: nextRunID)
+            case .stale(let previous, let reason):
+                self = .stale(previousVerdict: previous.verdict, reason: reason, nextRunID: nextRunID)
+            }
+        }
+    }
+
+    private struct DiagnosticBFSNode {
+        let state: NetworkDiagnosticsMachine.State
+        let nextRunID: UInt64 // bounded in {1, 2}
+    }
+
+    private static func boundedNextRunID(from rawNextRunID: UInt64) -> UInt64 {
+        rawNextRunID % 2 == 1 ? 1 : 2
+    }
+
+    private static func diagnosticEventsForState(
+        _ state: NetworkDiagnosticsMachine.State
+    ) -> [NetworkDiagnosticsMachine.Event] {
+        var events: [NetworkDiagnosticsMachine.Event] = [
+            .start(trigger: .manual),
+            .start(trigger: .preLaunchGate),
+            .requestCancel,
+            .invalidate(.proxyConfigChanged),
+            .invalidate(.targetAppChanged),
+            .invalidate(.launchPolicyChanged),
+            .reset
+        ]
+
+        let active = state.activeRunID
+        let staleRunID: UInt64 = (active == 1) ? 2 : 1
+
+        switch state {
+        case .running(_, _, _, let rows, _):
+            let nextProbe = DiagnosticProbeID.allCases.first(where: { !rows[$0.rawValue].isFinished })
+                ?? .singleInstance
+
+            // Active runID events + explicit stale runID injection
+            events.append(.probeStarted(runID: active, probe: nextProbe))
+            events.append(.probeStarted(runID: staleRunID, probe: nextProbe))
+
+            // Also probe idempotence on an already-finished row when present
+            if let finishedProbe = DiagnosticProbeID.allCases.first(where: { rows[$0.rawValue].isFinished }) {
+                events.append(.probeStarted(runID: active, probe: finishedProbe))
+                events.append(.probeCompleted(runID: active, result: ProjectedProbeOutcome.pass.result(for: finishedProbe)))
+            }
+
+            for outcome in ProjectedProbeOutcome.allCases {
+                events.append(.probeCompleted(runID: active, result: outcome.result(for: nextProbe)))
+                events.append(.probeCompleted(runID: staleRunID, result: outcome.result(for: nextProbe)))
+            }
+
+            // FinishRun tested both prematurely (<5 finished) and when all 5 finished, plus stale runID
+            events.append(.finishRun(runID: active, endpointSummary: "127.0.0.1:7897", elapsedMs: 42))
+            events.append(.finishRun(runID: staleRunID, endpointSummary: "127.0.0.1:7897", elapsedMs: 42))
+            events.append(.cancelSettled(runID: active))
+            events.append(.cancelSettled(runID: staleRunID))
+
+        case .canceling:
+            // Active + stale callbacks while canceling (verifies DiagNoVerdictWhileCanceling & DiagCancelAlwaysSettles)
+            events.append(.probeStarted(runID: active, probe: .localProxyHandshake))
+            events.append(.probeStarted(runID: staleRunID, probe: .localProxyHandshake))
+            events.append(.probeCompleted(runID: active, result: ProjectedProbeOutcome.pass.result(for: .localProxyHandshake)))
+            events.append(.probeCompleted(runID: staleRunID, result: ProjectedProbeOutcome.pass.result(for: .localProxyHandshake)))
+            events.append(.finishRun(runID: active, endpointSummary: "127.0.0.1:7897", elapsedMs: 42))
+            events.append(.finishRun(runID: staleRunID, endpointSummary: "127.0.0.1:7897", elapsedMs: 42))
+            events.append(.cancelSettled(runID: active))
+            events.append(.cancelSettled(runID: staleRunID))
+
+        case .untested, .completed, .stale:
+            // Stale asynchronous callbacks arriving while idle (activeRunID == 0)
+            for staleID: UInt64 in [1, 2] {
+                events.append(.probeStarted(runID: staleID, probe: .localProxyHandshake))
+                events.append(.probeCompleted(runID: staleID, result: ProjectedProbeOutcome.pass.result(for: .localProxyHandshake)))
+                events.append(.finishRun(runID: staleID, endpointSummary: "127.0.0.1:7897", elapsedMs: 42))
+                events.append(.cancelSettled(runID: staleID))
+            }
+        }
+
+        return events
+    }
+
+    private static func checkDiagnosticInvariants(
+        before: NetworkDiagnosticsMachine.State,
+        event: NetworkDiagnosticsMachine.Event,
+        after: NetworkDiagnosticsMachine.State,
+        effects: [NetworkDiagnosticsMachine.Effect]
+    ) -> Bool {
+        // 1. DiagAtMostOneActiveRun
+        let activeMatchesBusy = (after.isRunning || after.isCanceling) == (after.activeRunID != 0)
+        guard activeMatchesBusy else { return false }
+        if before.isBusy, case .start = event {
+            guard after == before && effects == [.none] else { return false }
+        }
+
+        // 2. DiagStaleCallbackRejected
+        let eventRunID: UInt64? = {
+            switch event {
+            case .probeStarted(let id, _),
+                 .probeCompleted(let id, _),
+                 .finishRun(let id, _, _),
+                 .cancelSettled(let id):
+                return id
+            case .start, .requestCancel, .invalidate, .reset:
+                return nil
+            }
+        }()
+        if let eventRunID, eventRunID != before.activeRunID {
+            guard after == before && effects == [.none] else { return false }
+        }
+
+        // 3. DiagCancelAlwaysSettles
+        if case .canceling(let activeID, let invalidated, let prev) = before,
+           case .cancelSettled(let id) = event,
+           id == activeID
+        {
+            guard effects == [.notifyCancelled(runID: activeID)],
+                  after.activeRunID == 0,
+                  !after.isBusy
+            else { return false }
+            if !invalidated, let prev {
+                guard after == .completed(prev) else { return false }
+            } else {
+                guard after == .untested else { return false }
+            }
+        }
+
+        // 4. DiagNoVerdictWhileCanceling
+        let emittedVerdict = effects.contains { eff in
+            if case .notifyVerdict = eff { return true }
+            return false
+        }
+        if before.isCanceling || after.isCanceling {
+            guard !emittedVerdict else { return false }
+        }
+        if after.isCanceling {
+            guard after.verdict == nil else { return false }
+        }
+
+        // 5. DiagInvalidationClearsFreshness
+        if case .invalidate(let reason) = event {
+            guard after.freshResult == nil && after.verdict == nil else { return false }
+            switch before {
+            case .untested:
+                guard after == .untested && effects == [.none] else { return false }
+            case .completed(let result):
+                guard after == .stale(previous: result, reason: reason) && effects == [.none] else { return false }
+            case .stale(let prev, _):
+                guard after == .stale(previous: prev, reason: reason) && effects == [.none] else { return false }
+            case .running(let activeID, _, _, _, _):
+                guard after == .canceling(runID: activeID, invalidatedDuringCancel: true, previous: nil)
+                    && effects == [.cancelExecution(runID: activeID)]
+                else { return false }
+            case .canceling(let activeID, _, _):
+                guard after == .canceling(runID: activeID, invalidatedDuringCancel: true, previous: nil)
+                    && effects == [.none]
+                else { return false }
+            }
+        }
+
+        // 6. DiagFixedFiveRows & premature finishRun rejection
+        guard after.displayRows.count == NetworkDiagnosticsMachine.probeCount else { return false }
+        switch after {
+        case .running(_, _, _, let rows, _):
+            guard rows.count == NetworkDiagnosticsMachine.probeCount else { return false }
+        case .completed(let session):
+            guard session.rows.count == NetworkDiagnosticsMachine.probeCount,
+                  session.rows.map(\.probe) == DiagnosticProbeID.allCases,
+                  session.verdict == NetworkDiagnosticsMachine.reduceVerdict(from: session.rows)
+            else { return false }
+        case .untested, .canceling, .stale:
+            break
+        }
+        if case .running(let activeID, _, _, let rows, _) = before,
+           case .finishRun(let id, _, _) = event,
+           id == activeID
+        {
+            if rows.allSatisfy(\.isFinished) {
+                guard case .completed(let session) = after,
+                      effects == [.notifyVerdict(runID: activeID, result: session)]
+                else { return false }
+            } else {
+                guard after == before && effects == [.none] else { return false }
+            }
+        }
+
+        return true
+    }
+
+    private func exploreNetworkDiagnosticsBFS() -> (
+        statesVisited: Int,
+        edgesExplored: Int,
+        violations: Int,
+        reachedVerdicts: Set<DiagnosticVerdict>,
+        staleCallbacksRejected: Int,
+        prematureFinishesRejected: Int,
+        cancelSettledToPrevious: Int,
+        cancelSettledToUntested: Int,
+        deadlocksFound: Int
+    ) {
+        let initial = DiagnosticBFSNode(state: .untested, nextRunID: 1)
+        var visited = Set<DiagnosticBFSKey>([DiagnosticBFSKey(state: initial.state, nextRunID: initial.nextRunID)])
+        var queue: [DiagnosticBFSNode] = [initial]
+        var head = 0
+        var edges = 0
+        var violations = 0
+        var reachedVerdicts = Set<DiagnosticVerdict>()
+        var staleCallbacksRejected = 0
+        var prematureFinishesRejected = 0
+        var cancelSettledToPrevious = 0
+        var cancelSettledToUntested = 0
+        var deadlocksFound = 0
+
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+
+            let events = Self.diagnosticEventsForState(current.state)
+            var hasProgressTransition = false
+
+            for event in events {
+                edges += 1
+                var machine = NetworkDiagnosticsMachine(initialState: current.state, nextRunID: current.nextRunID)
+                let effects = machine.transition(event)
+                let nextState = machine.state
+                let boundedNext = Self.boundedNextRunID(from: machine.nextRunID)
+
+                if !Self.checkDiagnosticInvariants(
+                    before: current.state,
+                    event: event,
+                    after: nextState,
+                    effects: effects
+                ) {
+                    violations += 1
+                }
+
+                if nextState != current.state {
+                    hasProgressTransition = true
+                }
+                if case .completed(let session) = nextState {
+                    reachedVerdicts.insert(session.verdict)
+                }
+
+                // Track key edge-case coverage
+                switch event {
+                case .probeStarted(let id, _),
+                     .probeCompleted(let id, _),
+                     .finishRun(let id, _, _),
+                     .cancelSettled(let id):
+                    if id != current.state.activeRunID {
+                        staleCallbacksRejected += 1
+                    }
+                default:
+                    break
+                }
+                if case .running(let activeID, _, _, let rows, _) = current.state,
+                   case .finishRun(let id, _, _) = event,
+                   id == activeID,
+                   !rows.allSatisfy(\.isFinished)
+                {
+                    prematureFinishesRejected += 1
+                }
+                if case .canceling(let activeID, _, _) = current.state,
+                   case .cancelSettled(let id) = event,
+                   id == activeID
+                {
+                    if case .completed = nextState {
+                        cancelSettledToPrevious += 1
+                    } else if nextState == .untested {
+                        cancelSettledToUntested += 1
+                    }
+                }
+
+                let nextKey = DiagnosticBFSKey(state: nextState, nextRunID: boundedNext)
+                if !visited.contains(nextKey) {
+                    visited.insert(nextKey)
+                    queue.append(DiagnosticBFSNode(state: nextState, nextRunID: boundedNext))
+                }
+            }
+
+            // Deadlock check: every reachable state MUST have at least one outgoing state-changing edge
+            if !hasProgressTransition {
+                deadlocksFound += 1
+            }
+        }
+
+        return (
+            statesVisited: visited.count,
+            edgesExplored: edges,
+            violations: violations,
+            reachedVerdicts: reachedVerdicts,
+            staleCallbacksRejected: staleCallbacksRejected,
+            prematureFinishesRejected: prematureFinishesRejected,
+            cancelSettledToPrevious: cancelSettledToPrevious,
+            cancelSettledToUntested: cancelSettledToUntested,
+            deadlocksFound: deadlocksFound
+        )
+    }
+
+    @Test("NetworkDiagnosticsMachine exhaustive bounded BFS verifies all 6 invariants & zero deadlock")
+    func verifyNetworkDiagnosticsMachineExhaustiveBFS() {
+        let report = exploreNetworkDiagnosticsBFS()
+
+        #expect(report.violations == 0)
+        #expect(report.deadlocksFound == 0)
+        // Measured bounded quotient: 1,170 reachable states / 30,750 explored edges (~85% floor: 995 / 26,138)
+        #expect(report.statesVisited >= 995, "Expected >= 995 bounded states, got \(report.statesVisited)")
+        #expect(report.edgesExplored >= 26_138, "Expected >= 26,138 explored edges, got \(report.edgesExplored)")
+
+        // All 5 projected verdicts must be reached
+        let expectedVerdicts: Set<DiagnosticVerdict> = [
+            .ready,
+            .restricted,
+            .blocked(.unreachable),
+            .blocked(.httpOnlyPort),
+            .blocked(.originalAppRunning)
+        ]
+        #expect(report.reachedVerdicts == expectedVerdicts)
+
+        // All critical adversarial paths genuinely explored
+        #expect(report.staleCallbacksRejected > 0)
+        #expect(report.prematureFinishesRejected > 0)
+        #expect(report.cancelSettledToPrevious > 0)
+        #expect(report.cancelSettledToUntested > 0)
+    }
+
+    // MARK: - Coupled LaunchGateMachine x NetworkDiagnosticsMachine BFS
+
+    @Test("Coupled LaunchGateMachine x NetworkDiagnosticsMachine BFS enforces readyToExec(viaDiagnosticsGate: true) => diagVerdict != blocked")
+    func verifyLaunchGateDiagnosticsCouplingBFS() {
+        struct CoupledKey: Hashable {
+            let gate: LaunchGateMachine.State
+            let diag: DiagnosticBFSKey
+        }
+        struct CoupledNode {
+            let gate: LaunchGateMachine.State
+            let diag: NetworkDiagnosticsMachine.State
+            let nextRunID: UInt64
+        }
+
+        enum CoupledEvent {
+            case startLaunch(requireDiagnostics: Bool)
+            case conflictDetected
+            case conflictClearedWithDiagnostics
+            case conflictClearedDirect
+            case manualDiagStart
+            case diagProbeComplete(ProjectedProbeOutcome)
+            case diagFinishRun
+            case diagStaleFinishRun
+            case gateCancel
+            case diagManualCancel
+            case diagCancelSettled
+            case invalidate(DiagnosticInvalidationReason)
+            case gateReset
+            case diagReset
+        }
+
+        let coupledEvents: [CoupledEvent] = [
+            .startLaunch(requireDiagnostics: true),
+            .startLaunch(requireDiagnostics: false),
+            .conflictDetected,
+            .conflictClearedWithDiagnostics,
+            .conflictClearedDirect,
+            .manualDiagStart,
+            .diagProbeComplete(.pass),
+            .diagProbeComplete(.warn),
+            .diagProbeComplete(.failUnreachable),
+            .diagProbeComplete(.failHttpOnlyPort),
+            .diagProbeComplete(.failOriginalAppRunning),
+            .diagProbeComplete(.skipped),
+            .diagFinishRun,
+            .diagStaleFinishRun,
+            .gateCancel,
+            .diagManualCancel,
+            .diagCancelSettled,
+            .invalidate(.proxyConfigChanged),
+            .invalidate(.launchPolicyChanged),
+            .gateReset,
+            .diagReset
+        ]
+
+        let start = CoupledNode(gate: .idle, diag: .untested, nextRunID: 1)
+        var visited = Set<CoupledKey>([CoupledKey(gate: start.gate, diag: DiagnosticBFSKey(state: start.diag, nextRunID: 1))])
+        var queue = [start]
+        var head = 0
+        var violations = 0
+        var edges = 0
+        var reachedApprovedWithReady = false
+        var reachedApprovedWithRestricted = false
+        var reachedGateBlockedByDiag = false
+        var reachedDirectLaunchWhileDiagBlocked = false
+
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+
+            for event in coupledEvents {
+                edges += 1
+                var gate = LaunchGateMachine(initialState: current.gate)
+                var diag = NetworkDiagnosticsMachine(initialState: current.diag, nextRunID: current.nextRunID)
+
+                switch event {
+                case .startLaunch(let req):
+                    if !diag.isBusy {
+                        _ = gate.transition(event: .startLaunch(requireDiagnostics: req))
+                    }
+                case .conflictDetected:
+                    _ = gate.transition(event: .conflictDetected)
+                case .conflictClearedWithDiagnostics:
+                    if gate.state == .checkingConflict && !diag.isBusy {
+                        let diagEffects = diag.transition(.start(trigger: .preLaunchGate))
+                        if case .beginExecution(let runID, _) = diagEffects.first {
+                            _ = gate.transition(event: .conflictCleared(requireDiagnostics: true, diagnosticsRunID: runID))
+                        }
+                    }
+                case .conflictClearedDirect:
+                    // Matches production AntigravityViewModel exactly: when preLaunchGateEnabled == false,
+                    // conflictCleared(requireDiagnostics: false) proceeds directly to .readyToExec(viaDiagnosticsGate: false)
+                    // without checking prior manual diagnostics verdict.
+                    if gate.state == .checkingConflict {
+                        _ = gate.transition(event: .conflictCleared(requireDiagnostics: false, diagnosticsRunID: 0))
+                    }
+                case .manualDiagStart:
+                    if (gate.state == .idle || gate.blockReason != nil) && !diag.isBusy {
+                        if case .blocked = gate.state {
+                            _ = gate.transition(event: .reset)
+                        }
+                        _ = diag.transition(.start(trigger: .manual))
+                    }
+                case .diagProbeComplete(let outcome):
+                    if case .running(let activeID, _, _, let rows, _) = diag.state,
+                       let nextProbe = DiagnosticProbeID.allCases.first(where: { !rows[$0.rawValue].isFinished })
+                    {
+                        _ = diag.transition(.probeCompleted(runID: activeID, result: outcome.result(for: nextProbe)))
+                    }
+                case .diagFinishRun:
+                    let activeID = diag.activeRunID
+                    if activeID != 0 {
+                        let diagEffects = diag.transition(.finishRun(runID: activeID, endpointSummary: "127.0.0.1:7897", elapsedMs: 30))
+                        for eff in diagEffects {
+                            if case .notifyVerdict(let runID, let result) = eff,
+                               gate.activeDiagnosticsRunID == runID
+                            {
+                                switch result.verdict {
+                                case .ready:
+                                    _ = gate.transition(event: .diagnosticsPassed(runID: runID))
+                                    reachedApprovedWithReady = true
+                                case .restricted:
+                                    _ = gate.transition(event: .diagnosticsPassed(runID: runID))
+                                    reachedApprovedWithRestricted = true
+                                case .blocked(let reason):
+                                    _ = gate.transition(event: .diagnosticsBlocked(runID: runID, reason: reason))
+                                    reachedGateBlockedByDiag = true
+                                }
+                            }
+                        }
+                    }
+                case .diagStaleFinishRun:
+                    let staleID: UInt64 = (diag.activeRunID == 1) ? 2 : 1
+                    _ = diag.transition(.finishRun(runID: staleID, endpointSummary: "127.0.0.1:7897", elapsedMs: 30))
+                    _ = gate.transition(event: .diagnosticsPassed(runID: staleID))
+                case .gateCancel:
+                    let gateEffects = gate.transition(event: .cancel)
+                    if gateEffects.contains(where: { if case .cancelDiagnostics = $0 { return true }; return false }) {
+                        _ = diag.transition(.requestCancel)
+                    }
+                case .diagManualCancel:
+                    if gate.activeDiagnosticsRunID == nil {
+                        _ = diag.transition(.requestCancel)
+                    }
+                case .diagCancelSettled:
+                    let activeID = diag.activeRunID
+                    if activeID != 0 {
+                        let diagEffects = diag.transition(.cancelSettled(runID: activeID))
+                        if diagEffects.contains(.notifyCancelled(runID: activeID)),
+                           gate.activeDiagnosticsRunID == activeID
+                        {
+                            _ = gate.transition(event: .reset)
+                        }
+                    }
+                case .invalidate(let reason):
+                    _ = diag.transition(.invalidate(reason))
+                    switch gate.state {
+                    case .blocked:
+                        _ = gate.transition(event: .reset)
+                    case .checkingConflict, .runningDiagnostics:
+                        _ = gate.transition(event: .cancel)
+                        _ = gate.transition(event: .reset)
+                    case .idle, .readyToExec:
+                        break
+                    }
+                case .gateReset:
+                    if gate.activeDiagnosticsRunID == nil {
+                        _ = gate.transition(event: .reset)
+                    }
+                case .diagReset:
+                    if gate.activeDiagnosticsRunID == nil {
+                        _ = diag.transition(.reset)
+                    }
+                }
+
+                // CombinedCouplingInvariant 1: gateState == .readyToExec(viaDiagnosticsGate: true) => diagVerdict != .blocked
+                if gate.state == .readyToExec(viaDiagnosticsGate: true) {
+                    if case .blocked = diag.verdict {
+                        violations += 1
+                    }
+                }
+                if gate.state == .readyToExec(viaDiagnosticsGate: false), case .blocked = diag.verdict {
+                    reachedDirectLaunchWhileDiagBlocked = true
+                }
+                // CombinedCouplingInvariant 2: gate .runningDiagnostics(id) => diag isBusy && activeRunID == id
+                if case .runningDiagnostics(let gateRunID) = gate.state {
+                    if !diag.isBusy || diag.activeRunID != gateRunID {
+                        violations += 1
+                    }
+                }
+
+                let nextRunID = Self.boundedNextRunID(from: diag.nextRunID)
+                let key = CoupledKey(gate: gate.state, diag: DiagnosticBFSKey(state: diag.state, nextRunID: nextRunID))
+                if !visited.contains(key) {
+                    visited.insert(key)
+                    queue.append(CoupledNode(gate: gate.state, diag: diag.state, nextRunID: nextRunID))
+                }
+            }
+        }
+
+        #expect(violations == 0)
+        #expect(visited.count >= 500)
+        #expect(edges >= 10_000)
+        #expect(reachedApprovedWithReady)
+        #expect(reachedApprovedWithRestricted)
+        #expect(reachedGateBlockedByDiag)
+        #expect(reachedDirectLaunchWhileDiagBlocked)
+    }
+
+    // MARK: - Combined 7-Machine Formal Coverage Floor
+
+    @Test("Combined 7-machine state space meets tight ~85% formal coverage floor (1,164+ states / 31,858+ edges)")
     func verifyCombinedStateSpaceFloor() {
         var totalStates = 0
         var totalEdges = 0
 
-        // 1. LaunchGateMachine (maxAttempts = 3)
-        let gateEvents: [LaunchGateMachine.Event] = [
-            .startGate(requireInternetProbe: false), .startGate(requireInternetProbe: true),
-            .socks5Succeeded(requireInternetProbe: false), .socks5Succeeded(requireInternetProbe: true),
-            .socks5TransientFailure, .socks5HttpOnlyDetected, .socks5AuthRequired,
-            .internetSucceeded, .internetFailed, .cancel, .reset
-        ]
-        let g = runBFS(initialStates: [LaunchGateMachine.State.idle], events: gateEvents) { s, e in
-            var m = LaunchGateMachine(maxAttempts: 3, initialState: s)
+        // 1. LaunchGateMachine (v2)
+        let g = runBFS(initialStates: [LaunchGateMachine.State.idle], events: Self.launchGateEvents) { s, e in
+            var m = LaunchGateMachine(initialState: s)
             _ = m.transition(event: e)
             return (m.state, true)
         }
         totalStates += g.statesVisited
         totalEdges += g.edgesExplored
 
-        // 2. RuntimeBuildMachine
-        let buildEvents: [RuntimeBuildMachine.Event] = [
-            .checkRuntime, .runtimeUpToDate, .runtimeNeedsRebuild,
-            .forceRebuild, .cleanRebuild, .stageSucceeded, .stageFailed, .invalidate
-        ]
-        let b = runBFS(initialStates: [RuntimeBuildMachine.State.notBuilt, .ready], events: buildEvents) { s, e in
-            var m = RuntimeBuildMachine(initialState: s)
-            _ = m.transition(event: e)
-            return (m.state, true)
-        }
-        totalStates += b.statesVisited
-        totalEdges += b.edgesExplored
-
-        // 3. OriginalAppGuardMachine (with 2 distinct target PIDs, safeMode true & false)
-        let guardEvents: [OriginalAppGuardMachine.Event] = [
-            .enable, .disable,
-            .appLaunched(pid: 1001, kind: .originalTarget),
-            .appLaunched(pid: 1002, kind: .originalTarget),
-            .appLaunched(pid: 1003, kind: .himalayaRuntimeCopy),
-            .appLaunched(pid: 1004, kind: .himalayaSelf),
-            .appLaunched(pid: 1005, kind: .unrelated),
-            .interceptionCompleted
-        ]
-        let ag = runBFS(initialStates: [OriginalAppGuardMachine.State.disabled], events: guardEvents) { s, e in
-            var m = OriginalAppGuardMachine(safeMode: true, initialState: s)
-            _ = m.transition(event: e)
-            return (m.state, true)
-        }
-        totalStates += ag.statesVisited
-        totalEdges += ag.edgesExplored
-
-        let agUnsafe = runBFS(initialStates: [OriginalAppGuardMachine.State.disabled], events: guardEvents) { s, e in
-            var m = OriginalAppGuardMachine(safeMode: false, initialState: s)
-            _ = m.transition(event: e)
-            return (m.state, true)
-        }
-        totalStates += agUnsafe.statesVisited
-        totalEdges += agUnsafe.edgesExplored
-
-        // 4. ManagedSingBoxMachine (with 3 ports & distinct PIDs)
-        let sbEvents: [ManagedSingBoxMachine.Event] = [
-            .beginInstall,
-            .installSucceeded(hasExistingConfig: false),
-            .installSucceeded(hasExistingConfig: true),
-            .installFailed,
-            .beginValidate,
-            .validationSucceeded,
-            .validationFailed,
-            .startRequested(pid: 500, port: 2081),
-            .startRequested(pid: 501, port: 7890),
-            .startRequested(pid: 504, port: 7897),
-            .startFailed,
-            .stopRequested,
-            .processExited(unexpected: false),
-            .processExited(unexpected: true),
-            .watchdogTick(pid: 502, port: 2081),
-            .watchdogTick(pid: 503, port: 7890),
-            .watchdogTick(pid: 505, port: 7897),
-            .binaryRemoved
-        ]
-        let sb = runBFS(initialStates: [ManagedSingBoxMachine.State.notInstalled], events: sbEvents) { s, e in
-            var m = ManagedSingBoxMachine(initialState: s)
-            _ = m.transition(event: e)
-            return (m.state, true)
-        }
-        totalStates += sb.statesVisited
-        totalEdges += sb.edgesExplored
-
-        // Extended LaunchGateMachine (maxAttempts = 5) for full retry depth
-        let g5 = runBFS(initialStates: [LaunchGateMachine.State.idle], events: gateEvents) { s, e in
-            var m = LaunchGateMachine(maxAttempts: 5, initialState: s)
-            _ = m.transition(event: e)
-            return (m.state, true)
-        }
-        totalStates += g5.statesVisited
-        totalEdges += g5.edgesExplored
-
-        // 5. SidebarMachine (4 states x 17 events = 68 edges)
+        // 2. SidebarMachine (4 states x 17 events = 68 edges)
         var sidebarEvents: [SidebarMachine.Event] = [.toggleCommand]
         for zone in SidebarWidthZone.allCases {
             for enabled in [false, true] {
@@ -1333,7 +1681,7 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += side.statesVisited
         totalEdges += side.edgesExplored
 
-        // 6. AppPresentationPolicyMachine (3 states x 5 events = 15 edges)
+        // 3. AppPresentationPolicyMachine (3 states x 5 events = 15 edges)
         let presentationEvents: [AppPresentationPolicyMachine.Event] = [
             .mainWindowVisibilityChanged(isVisible: true),
             .mainWindowVisibilityChanged(isVisible: false),
@@ -1349,7 +1697,7 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += pres.statesVisited
         totalEdges += pres.edgesExplored
 
-        // 7. UsageTelemetryMachine (21 states x 8 events = 168 edges)
+        // 4. UsageTelemetryMachine (21 states x 8 events = 168 edges)
         var usageEvents: [UsageTelemetryMachine.Event] = [
             .scanRequested,
             .scanSucceeded(isEmpty: true),
@@ -1367,7 +1715,7 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += usage.statesVisited
         totalEdges += usage.edgesExplored
 
-        // 8. PricingCatalogMachine (45 states x 18 events = 810 edges)
+        // 5. PricingCatalogMachine (45 states x 18 events = 810 edges)
         var pricingEvents: [PricingCatalogMachine.Event] = [
             .hydratedFromDisk(source: .modelsDev, isStale: false),
             .hydratedFromDisk(source: .modelsDev, isStale: true),
@@ -1393,41 +1741,8 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += pricing.statesVisited
         totalEdges += pricing.edgesExplored
 
-        // 9. AppUpdateMachine
-        var updateEvents: [AppUpdateMachine.Event] = [
-            .hydrateStagedReady,
-            .invalidateStaged,
-            .autoCheckRequested,
-            .manualCheckRequested,
-            .checkUpToDate,
-            .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: false),
-            .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: false),
-            .checkFoundUpdate(autoDownloadEnabled: false, supersedesStaged: true),
-            .checkFoundUpdate(autoDownloadEnabled: true, supersedesStaged: true),
-            .manualInstallRequested,
-            .downloadStagedReady(relaunchImmediately: false),
-            .downloadStagedReady(relaunchImmediately: true),
-            .downloadOpenedInstaller,
-            .downloadSkippedNonWritableTarget,
-            .cancelRequested(automaticOnly: true),
-            .cancelRequested(automaticOnly: false),
-            .relaunchStagedRequested,
-            .relaunchSwapScriptLaunched,
-            .appWillTerminate(isPoweringOff: false),
-            .appWillTerminate(isPoweringOff: true),
-            .proxyRouteRecovered,
-            .backoffElapsed,
-            .reset
-        ]
-        for stage in AppUpdateInstallStage.allCases {
-            updateEvents.append(.stageAdvanced(stage))
-        }
-        for kind in AppUpdateFailureKind.allCases {
-            updateEvents.append(.checkFailed(reason: kind))
-            updateEvents.append(.downloadFailed(reason: kind))
-            updateEvents.append(.relaunchSwapFailed(reason: kind))
-        }
-        let upd = runBFS(initialStates: [AppUpdateMachine.State.idle(baseline: .none)], events: updateEvents) { s, e in
+        // 6. AppUpdateMachine
+        let upd = runBFS(initialStates: [AppUpdateMachine.State.idle(baseline: .none)], events: Self.appUpdateEvents) { s, e in
             var m = AppUpdateMachine(initialState: s)
             _ = m.transition(event: e)
             return (m.state, true)
@@ -1435,144 +1750,17 @@ struct ExhaustiveBFSModelCheckerTests {
         totalStates += upd.statesVisited
         totalEdges += upd.edgesExplored
 
-        // 10. InjectionTelemetryMachine
-        var telemEvents: [InjectionTelemetryMachine.Event] = [
-            .start,
-            .bindSucceeded,
-            .pause,
-            .resume,
-            .stop,
-            .retry
-        ]
-        for reason in TelemetryReceiverFailure.allCases {
-            telemEvents.append(.bindFailed(reason))
-        }
-        let telem = runBFS(initialStates: [InjectionTelemetryMachine.State.stopped], events: telemEvents) { s, e in
-            var m = InjectionTelemetryMachine(initialState: s)
-            _ = m.transition(event: e)
-            return (m.state, true)
-        }
-        totalStates += telem.statesVisited
-        totalEdges += telem.edgesExplored
+        // 7. NetworkDiagnosticsMachine (bounded equivalence abstraction)
+        let diag = exploreNetworkDiagnosticsBFS()
+        #expect(diag.violations == 0)
+        totalStates += diag.statesVisited
+        totalEdges += diag.edgesExplored
 
-        // 11. RuntimeUninstallMachine
-        let uninstallEvents: [RuntimeUninstallMachine.Event] = [
-            .requestUninstall(mode: .standard),
-            .requestUninstall(mode: .force),
-            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: false),
-            .inventoryReady(hasRunningProcesses: false, hasRemovableArtifacts: true),
-            .inventoryReady(hasRunningProcesses: true, hasRemovableArtifacts: true),
-            .escalateToForceConfirmation,
-            .cancel,
-            .confirm,
-            .stageSucceeded,
-            .stageFailed,
-            .reset
-        ]
-        let uninst = runBFS(initialStates: [RuntimeUninstallMachine.State.idle], events: uninstallEvents) { s, e in
-            var m = RuntimeUninstallMachine(initialState: s)
-            _ = m.transition(event: e)
-            return (m.state, true)
-        }
-        totalStates += uninst.statesVisited
-        totalEdges += uninst.edgesExplored
-
-        #expect(totalStates >= 245, "Expected >= 245 states, got \(totalStates)")
-        #expect(totalEdges >= 6250, "Expected >= 6250 edges, got \(totalEdges)")
-    }
-
-    @Test("InjectionTelemetryMachine exhaustive BFS: fail-open, idempotent bind, pause continuity & clean unbind")
-    func verifyInjectionTelemetryMachine() {
-        var events: [InjectionTelemetryMachine.Event] = [
-            .start,
-            .bindSucceeded,
-            .pause,
-            .resume,
-            .stop,
-            .retry
-        ]
-        for reason in TelemetryReceiverFailure.allCases {
-            events.append(.bindFailed(reason))
-        }
-
-        let stats = runBFS(
-            initialStates: [InjectionTelemetryMachine.State.stopped],
-            events: events
-        ) { state, event in
-            var machine = InjectionTelemetryMachine(initialState: state)
-            let effects = machine.transition(event: event)
-            let next = machine.state
-
-            // Invariant 1 (Fail-Open): telemetry state NEVER blocks LaunchGateMachine
-            guard !next.blocksLaunchGate else { return (next, false) }
-
-            // Invariant 2 (Idempotent Bind): active states NEVER re-emit .bindSocket on duplicate .start/.retry
-            if state.isSocketActive && (event == .start || event == .retry) {
-                guard next == state && effects == [.none] else { return (next, false) }
-            }
-
-            // Invariant 3 (Effect soundness): .bindSocket only lands in .binding; .unbindSocket only lands in .stopped/.failed
-            if effects.contains(.bindSocket) {
-                guard next == .binding else { return (next, false) }
-            }
-            if effects.contains(.unbindSocket) {
-                guard !next.isSocketActive else { return (next, false) }
-            }
-
-            // Invariant 4 (Pause continuity): pausing from .listening keeps socket active without unbind
-            if state == .listening && event == .pause {
-                guard next == .paused && next.isSocketActive && effects == [.none] else { return (next, false) }
-            }
-
-            // Invariant 5 (Clean stop): stopping always lands in .stopped and unbinds iff socket was active
-            if event == .stop {
-                let expectedEffect: [InjectionTelemetryMachine.Effect] = state.isSocketActive ? [.unbindSocket] : [.none]
-                guard next == .stopped && effects == expectedEffect else { return (next, false) }
-            }
-
-            // Invariant 6 (Distinct .retry vs .start in .stopped & recovery from .failed)
-            if state == .stopped && event == .retry {
-                guard next == .stopped && effects == [.none] else { return (next, false) }
-            }
-            if state == .stopped && event == .start {
-                guard next == .binding && effects == [.bindSocket] else { return (next, false) }
-            }
-            if case .failed = state, (event == .retry || event == .start) {
-                guard next == .binding && effects == [.bindSocket] else { return (next, false) }
-            }
-
-            // Invariant 7 (Resume symmetry): resuming from .paused returns to .listening with [.none]
-            if state == .paused && event == .resume {
-                guard next == .listening && effects == [.none] else { return (next, false) }
-            }
-
-            // Invariant 8 (Failure unbind): .bindFailed while active transitions to .failed(r) + [.unbindSocket]; inactive is no-op
-            if case .bindFailed(let reason) = event {
-                if state.isSocketActive {
-                    guard next == .failed(reason) && effects == [.unbindSocket] else { return (next, false) }
-                } else {
-                    guard next == state && effects == [.none] else { return (next, false) }
-                }
-            }
-
-            return (next, true)
-        }
-
-        #expect(stats.violations == 0)
-        // 1 stopped + 1 binding + 1 listening + 1 paused + 4 failed = 8 reachable states
-        #expect(stats.statesVisited == 8, "Expected 8 reachable states, got \(stats.statesVisited)")
-
-        // Exhaustive InjectionDrawerState check
-        for initial in InjectionDrawerState.allCases {
-            for ev in [InjectionDrawerState.Event.open, .close, .toggle] {
-                var d = initial
-                d.transition(event: ev)
-                switch ev {
-                case .open: #expect(d == .open)
-                case .close: #expect(d == .closed)
-                case .toggle: #expect(d != initial)
-                }
-            }
-        }
+        // Tight ~85% anti-regression ratchet calibrated from measured 7-machine totals:
+        // LaunchGate(12/264) + Sidebar(4/68) + Presentation(3/15) + Usage(21/168)
+        // + Pricing(45/810) + AppUpdate(115/5405) + NetworkDiagnostics(1170/30750)
+        // = 1,370 states / 37,480 edges -> ~85% floor = 1,164 states / 31,858 edges.
+        #expect(totalStates >= 1164, "Expected >= 1164 states across 7 FSMs, got \(totalStates)")
+        #expect(totalEdges >= 31_858, "Expected >= 31858 edges across 7 FSMs, got \(totalEdges)")
     }
 }

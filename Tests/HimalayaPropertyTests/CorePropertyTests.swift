@@ -2,24 +2,75 @@ import Foundation
 import Testing
 import HimalayaCore
 
-@Suite("Core Property-Based Tests (12,300+ deterministic SplitMix64 cases)")
+@Suite("Core Property-Based Tests (8,700+ deterministic SplitMix64 cases)")
 struct CorePropertyTests {
 
-    @Test("ProxyConfig validation & JSON backward-compatible round-trip (1,500 cases)")
+    // MARK: - ProxyConfig v2 Defaults, Validation & Round-Trip
+
+    @Test("ProxyConfig v2 defaults, validation & JSON round-trip (1,500 cases)")
     func proxyConfigProperties() throws {
-        var rng = SplitMix64(seed: 0xC0DE_0001)
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
 
+        // 1. Clean v2 default configuration (Clash Verge external mixed 127.0.0.1:7897)
+        let defaults = ProxyConfig()
+        #expect(defaults.preset == .clashVerge)
+        #expect(defaults.portMode == .mixed)
+        #expect(defaults.host == "127.0.0.1")
+        #expect(defaults.mixedPort == 7897)
+        #expect(defaults.socksPort == 7897)
+        #expect(defaults.httpPort == 7897)
+        #expect(defaults.httpsPort == 7897)
+        #expect(defaults.effectiveSocksPort == 7897)
+        #expect(defaults.effectiveHttpPort == 7897)
+        #expect(defaults.effectiveHttpsPort == 7897)
+        #expect(defaults.noProxy == ProxyConfig.defaultNoProxy)
+        #expect(defaults.selectedSourceAppPath == nil)
+        #expect(defaults.preLaunchGateEnabled == true)
+        #expect(defaults.blockUDP == true)
+        try defaults.validate()
+
+        // Encoded JSON emits ONLY clean v2 keys (zero v1 legacy keys and zero removed probeMode)
+        let encodedDefaultData = try encoder.encode(defaults)
+        let encodedDefaultObj = try #require(
+            try JSONSerialization.jsonObject(with: encodedDefaultData) as? [String: Any]
+        )
+        #expect(encodedDefaultObj["sourceMode"] == nil)
+        #expect(encodedDefaultObj["savedExternalProfile"] == nil)
+        #expect(encodedDefaultObj["engineMode"] == nil)
+        #expect(encodedDefaultObj["guardOriginalApp"] == nil)
+        #expect(encodedDefaultObj["port"] == nil)
+        #expect(encodedDefaultObj["probeMode"] == nil)
+        #expect(encodedDefaultObj["preset"] as? String == ProxyPreset.clashVerge.rawValue)
+        #expect(encodedDefaultObj["mixedPort"] as? Int == 7897)
+
+        // External presets (including external user-run sing-box client preset) apply cleanly
+        for preset in ProxyPreset.allCases {
+            var presetCfg = ProxyConfig()
+            presetCfg.apply(preset: preset)
+            #expect(presetCfg.preset == preset)
+            try presetCfg.validate()
+            if let spec = preset.defaults {
+                #expect(presetCfg.portMode == spec.portMode)
+                #expect(presetCfg.host == spec.host)
+                #expect(presetCfg.mixedPort == spec.mixedPort)
+                #expect(presetCfg.socksPort == spec.socksPort)
+                #expect(presetCfg.httpPort == spec.httpPort)
+                #expect(presetCfg.httpsPort == spec.httpsPort)
+            }
+        }
+
+        // 2. 1,500 deterministic SplitMix64 round-trip & validation cases
+        var rng = SplitMix64(seed: 0xC0DE_0001)
         for i in 0..<1500 {
             let mode: ProxyPortMode = rng.nextBool() ? .mixed : .split
             let p1 = rng.nextInt(in: 1...65535)
             let p2 = rng.nextInt(in: 1...65535)
             let p3 = rng.nextInt(in: 1...65535)
             let host = rng.nextBool() ? "127.0.0.1" : (rng.nextBool() ? "::1" : "\(rng.alphaNumString(length: 6)).local")
+            let selectedPath: String? = rng.nextBool() ? "/Applications/Antigravity.app" : nil
 
             let cfg = ProxyConfig(
-                sourceMode: rng.nextBool() ? .managedSingBox : .external,
                 preset: rng.pick(from: ProxyPreset.allCases),
                 portMode: mode,
                 host: host,
@@ -27,141 +78,199 @@ struct CorePropertyTests {
                 socksPort: p1,
                 httpPort: p2,
                 httpsPort: p3,
-                probeMode: rng.pick(from: ProxyProbeMode.allCases),
+                selectedSourceAppPath: selectedPath,
                 preLaunchGateEnabled: rng.nextBool(),
-                blockUDP: rng.nextBool(),
-                guardOriginalApp: rng.nextBool()
+                blockUDP: rng.nextBool()
             )
             try cfg.validate()
+
+            if host == "::1" {
+                #expect(cfg.formattedHostForURL == "[::1]")
+            } else {
+                #expect(cfg.formattedHostForURL == cfg.normalizedHost)
+            }
 
             let data = try encoder.encode(cfg)
             let decoded = try decoder.decode(ProxyConfig.self, from: data)
             #expect(decoded == cfg)
 
-            // Backward compatibility: legacy JSON with only `"port"` and no `"probeMode"` decodes cleanly
+            // Backward compatibility: legacy JSON with only `"port"` decodes cleanly
             if i < 200 {
                 let legacy = Data("{\"host\":\"127.0.0.1\",\"port\":\(p1)}".utf8)
                 let legacyDecoded = try decoder.decode(ProxyConfig.self, from: legacy)
                 #expect(legacyDecoded.mixedPort == p1)
                 #expect(legacyDecoded.effectiveSocksPort == p1)
-                #expect(legacyDecoded.probeMode == .manual)
+                #expect(legacyDecoded.effectiveHttpPort == p1)
+                #expect(legacyDecoded.effectiveHttpsPort == p1)
+                try legacyDecoded.validate()
             }
         }
 
-        // Explicit ProxyProbeMode Codable round-trip & missing-key default (.manual)
-        for mode in ProxyProbeMode.allCases {
-            let modeData = try encoder.encode(mode)
-            let decodedMode = try decoder.decode(ProxyProbeMode.self, from: modeData)
-            #expect(decodedMode == mode)
-
-            var cfg = ProxyConfig(sourceMode: .external, probeMode: mode)
-            cfg.mixedPort = 7897
-            let cfgData = try encoder.encode(cfg)
-            let decodedCfg = try decoder.decode(ProxyConfig.self, from: cfgData)
-            #expect(decodedCfg.probeMode == mode)
-            #expect(decodedCfg == cfg)
-        }
-        let missingProbeModeJSON = Data(#"{"sourceMode":"external","host":"127.0.0.1","mixedPort":7897}"#.utf8)
-        let missingProbeModeDecoded = try decoder.decode(ProxyConfig.self, from: missingProbeModeJSON)
-        #expect(missingProbeModeDecoded.sourceMode == .external)
-        #expect(missingProbeModeDecoded.mixedPort == 7897)
-        #expect(missingProbeModeDecoded.probeMode == .manual)
-
-        // Invalid ports must always throw
+        // 3. Invalid ports and hosts MUST throw exact validation errors
         for badPort in [0, -1, 65536, 99999] {
+            var badMixed = ProxyConfig()
+            badMixed.mixedPort = badPort
+            #expect(throws: ProxyConfigValidationError.invalidSocksPort(badPort)) {
+                try badMixed.validate()
+            }
+
+            var badSplitHTTP = ProxyConfig(portMode: .split, socksPort: 10808, httpPort: badPort, httpsPort: 10809)
+            #expect(throws: ProxyConfigValidationError.invalidHttpPort(badPort)) {
+                try badSplitHTTP.validate()
+            }
+            badSplitHTTP.httpPort = 10809
+            badSplitHTTP.httpsPort = badPort
+            #expect(throws: ProxyConfigValidationError.invalidHttpsPort(badPort)) {
+                try badSplitHTTP.validate()
+            }
+        }
+
+        for emptyHost in ["", "   ", "\n\t"] {
             var bad = ProxyConfig()
-            bad.mixedPort = badPort
-            #expect(throws: ProxyConfigValidationError.self) {
+            bad.host = emptyHost
+            #expect(throws: ProxyConfigValidationError.emptyHost) {
+                try bad.validate()
+            }
+        }
+        for dirtyHost in ["127.0.0.1/path", "user@127.0.0.1", "bad host", "127.0.0.1\n8.8.8.8"] {
+            var bad = ProxyConfig()
+            bad.host = dirtyHost
+            #expect(throws: ProxyConfigValidationError.invalidHostCharacters) {
                 try bad.validate()
             }
         }
     }
 
-    @Test("ProxyConfig preserves external profile across managedSingBox switches and JSON persistence")
-    func proxyConfigExternalProfilePreservation() throws {
+    // MARK: - Legacy probeMode JSON Backward Compatibility Regression
+
+    @Test("ProxyConfig decodes legacy JSON carrying probeMode (manual/auto) without crashing and omits probeMode on re-encode")
+    func proxyConfigLegacyProbeModeBackwardCompatibility() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        let legacyValues = ["manual", "auto"]
+        for mode in legacyValues {
+            let payload = """
+            {
+              "preset": "mihomo",
+              "portMode": "mixed",
+              "host": "127.0.0.1",
+              "mixedPort": 7890,
+              "socksPort": 7890,
+              "httpPort": 7890,
+              "httpsPort": 7890,
+              "noProxy": "localhost,127.0.0.1",
+              "probeMode": "\(mode)",
+              "preLaunchGateEnabled": true,
+              "blockUDP": true
+            }
+            """
+            let decoded = try decoder.decode(ProxyConfig.self, from: Data(payload.utf8))
+            #expect(decoded.preset == .mihomo)
+            #expect(decoded.portMode == .mixed)
+            #expect(decoded.host == "127.0.0.1")
+            #expect(decoded.mixedPort == 7890)
+            #expect(decoded.noProxy == "localhost,127.0.0.1")
+            try decoded.validate()
+
+            let reencoded = try encoder.encode(decoded)
+            let jsonString = String(decoding: reencoded, as: UTF8.self)
+            #expect(!jsonString.contains("probeMode"), "Re-encoded ProxyConfig JSON must not emit removed probeMode key")
+            let obj = try #require(try JSONSerialization.jsonObject(with: reencoded) as? [String: Any])
+            #expect(obj["probeMode"] == nil)
+        }
+    }
+
+    // MARK: - ProxyConfig v1 -> v2 Migration Regressions (3 Mandatory Classes)
+
+    @Test("ProxyConfig v1 migration: managedSingBox+savedExternalProfile, managedSingBox without saved profile (no dead 2081), and legacy/invalid field safe fallback")
+    func proxyConfigV1MigrationRegressions() throws {
         let encoder = JSONEncoder()
         let decoder = JSONDecoder()
 
-        // 1. Canonical scenario: external custom split-port config -> syncManagedSingBox(2081) -> JSON -> restore
-        var cfg = ProxyConfig(
-            sourceMode: .external,
-            preset: .custom,
-            portMode: .split,
-            host: "192.168.31.123",
-            mixedPort: 7890,
-            socksPort: 7891,
-            httpPort: 7892,
-            httpsPort: 7893
+        // -----------------------------------------------------------------
+        // Class 1: v1 `managedSingBox` + valid `savedExternalProfile`
+        //          -> accurately restores the user's prior external config
+        // -----------------------------------------------------------------
+        let v1ManagedWithSplitExternal = """
+        {
+          "sourceMode": "managedSingBox",
+          "preset": "sing-box",
+          "portMode": "mixed",
+          "host": "127.0.0.1",
+          "mixedPort": 2081,
+          "socksPort": 2081,
+          "httpPort": 2081,
+          "httpsPort": 2081,
+          "savedExternalProfile": {
+            "preset": "custom",
+            "portMode": "split",
+            "host": "192.168.31.123",
+            "mixedPort": 7890,
+            "socksPort": 7891,
+            "httpPort": 7892,
+            "httpsPort": 7893
+          },
+          "noProxy": "localhost,127.0.0.1,.corp.local",
+          "probeMode": "auto",
+          "preLaunchGateEnabled": true,
+          "blockUDP": false,
+          "engineMode": "isolatedCopy",
+          "guardOriginalApp": true
+        }
+        """
+        let restoredSplit = try decoder.decode(ProxyConfig.self, from: Data(v1ManagedWithSplitExternal.utf8))
+        #expect(restoredSplit.preset == .custom)
+        #expect(restoredSplit.portMode == .split)
+        #expect(restoredSplit.host == "192.168.31.123")
+        #expect(restoredSplit.mixedPort == 7890)
+        #expect(restoredSplit.socksPort == 7891)
+        #expect(restoredSplit.httpPort == 7892)
+        #expect(restoredSplit.httpsPort == 7893)
+        #expect(restoredSplit.effectiveSocksPort == 7891)
+        #expect(restoredSplit.effectiveHttpPort == 7892)
+        #expect(restoredSplit.effectiveHttpsPort == 7893)
+        #expect(restoredSplit.noProxy == "localhost,127.0.0.1,.corp.local")
+        #expect(restoredSplit.preLaunchGateEnabled == true)
+        #expect(restoredSplit.blockUDP == false)
+        try restoredSplit.validate()
+
+        // Re-encoding after migration must emit pure v2 schema with all legacy keys stripped
+        let reencodedObj = try #require(
+            try JSONSerialization.jsonObject(with: try encoder.encode(restoredSplit)) as? [String: Any]
         )
-        let expectedSnapshot = ExternalProxyProfile(
-            preset: .custom,
-            portMode: .split,
-            host: "192.168.31.123",
-            mixedPort: 7890,
-            socksPort: 7891,
-            httpPort: 7892,
-            httpsPort: 7893
-        )
+        #expect(reencodedObj["sourceMode"] == nil)
+        #expect(reencodedObj["savedExternalProfile"] == nil)
+        #expect(reencodedObj["engineMode"] == nil)
+        #expect(reencodedObj["guardOriginalApp"] == nil)
+        #expect(reencodedObj["probeMode"] == nil)
 
-        cfg.syncManagedSingBox(port: 2081)
-        #expect(cfg.sourceMode == .managedSingBox)
-        #expect(cfg.preset == .singBox)
-        #expect(cfg.portMode == .mixed)
-        #expect(cfg.host == "127.0.0.1")
-        #expect(cfg.mixedPort == 2081)
-        #expect(cfg.socksPort == 2081)
-        #expect(cfg.httpPort == 2081)
-        #expect(cfg.httpsPort == 2081)
-        #expect(cfg.savedExternalProfile == expectedSnapshot)
+        // Mixed savedExternalProfile (Mihomo 7890)
+        let v1ManagedWithMixedExternal = """
+        {
+          "sourceMode": "managedSingBox",
+          "preset": "sing-box",
+          "host": "127.0.0.1",
+          "mixedPort": 2081,
+          "savedExternalProfile": {
+            "preset": "mihomo",
+            "portMode": "mixed",
+            "host": "127.0.0.1",
+            "mixedPort": 7890,
+            "socksPort": 7890,
+            "httpPort": 7890,
+            "httpsPort": 7890
+          }
+        }
+        """
+        let restoredMixed = try decoder.decode(ProxyConfig.self, from: Data(v1ManagedWithMixedExternal.utf8))
+        #expect(restoredMixed.preset == .mihomo)
+        #expect(restoredMixed.portMode == .mixed)
+        #expect(restoredMixed.host == "127.0.0.1")
+        #expect(restoredMixed.mixedPort == 7890)
+        try restoredMixed.validate()
 
-        // Repeated syncManagedSingBox while already in .managedSingBox MUST NOT clobber savedExternalProfile
-        cfg.syncManagedSingBox(port: 2082)
-        #expect(cfg.mixedPort == 2082)
-        #expect(cfg.savedExternalProfile == expectedSnapshot)
-
-        // Survives JSON encode/decode (app restart while in managedSingBox mode)
-        let encoded = try encoder.encode(cfg)
-        var decoded = try decoder.decode(ProxyConfig.self, from: encoded)
-        #expect(decoded == cfg)
-        #expect(decoded.savedExternalProfile == expectedSnapshot)
-
-        // Restore brings back 100% of external fields losslessly
-        decoded.restoreExternalProfile()
-        #expect(decoded.sourceMode == .external)
-        #expect(decoded.preset == .custom)
-        #expect(decoded.portMode == .split)
-        #expect(decoded.host == "192.168.31.123")
-        #expect(decoded.mixedPort == 7890)
-        #expect(decoded.socksPort == 7891)
-        #expect(decoded.httpPort == 7892)
-        #expect(decoded.httpsPort == 7893)
-
-        // Invalid intermediate external state MUST NOT clobber an existing valid savedExternalProfile
-        decoded.host = ""
-        decoded.syncManagedSingBox(port: 2081)
-        #expect(decoded.sourceMode == .managedSingBox)
-        #expect(decoded.savedExternalProfile == expectedSnapshot)
-        decoded.restoreExternalProfile()
-        #expect(decoded.sourceMode == .external)
-        #expect(decoded.currentExternalProfileSnapshot() == expectedSnapshot)
-
-        decoded.host = "bad host/path"
-        decoded.socksPort = 0
-        decoded.syncManagedSingBox(port: 2081)
-        #expect(decoded.savedExternalProfile == expectedSnapshot)
-        decoded.restoreExternalProfile()
-        #expect(decoded.currentExternalProfileSnapshot() == expectedSnapshot)
-
-        // 2. Backward compatibility: legacy JSON without savedExternalProfile decodes nil and keeps fields on restore
-        let legacyJSON = Data(#"{"sourceMode":"managedSingBox","host":"127.0.0.1","mixedPort":2081}"#.utf8)
-        var legacyDecoded = try decoder.decode(ProxyConfig.self, from: legacyJSON)
-        #expect(legacyDecoded.savedExternalProfile == nil)
-        legacyDecoded.restoreExternalProfile()
-        #expect(legacyDecoded.sourceMode == .external)
-        #expect(legacyDecoded.host == "127.0.0.1")
-        #expect(legacyDecoded.mixedPort == 2081)
-
-        // 3. Property-based lossless round-trip across 200 randomized external profiles
+        // 200 randomized v1 managedSingBox + valid savedExternalProfile migration cases
         var rng = SplitMix64(seed: 0xC0DE_0010)
         for _ in 0..<200 {
             let preset = rng.pick(from: ProxyPreset.allCases)
@@ -171,30 +280,224 @@ struct CorePropertyTests {
             let socks = rng.nextInt(in: 1024...65535)
             let http = rng.nextInt(in: 1024...65535)
             let https = rng.nextInt(in: 1024...65535)
-            let managedPort = rng.nextInt(in: 2000...2099)
 
-            var original = ProxyConfig(
-                sourceMode: .external,
-                preset: preset,
-                portMode: portMode,
-                host: host,
-                mixedPort: mixed,
-                socksPort: socks,
-                httpPort: http,
-                httpsPort: https
-            )
-            let expected = original.currentExternalProfileSnapshot()
+            let payload = """
+            {
+              "sourceMode": "managedSingBox",
+              "preset": "sing-box",
+              "portMode": "mixed",
+              "host": "127.0.0.1",
+              "mixedPort": 2081,
+              "socksPort": 2081,
+              "httpPort": 2081,
+              "httpsPort": 2081,
+              "savedExternalProfile": {
+                "preset": "\(preset.rawValue)",
+                "portMode": "\(portMode.rawValue)",
+                "host": "\(host)",
+                "mixedPort": \(mixed),
+                "socksPort": \(socks),
+                "httpPort": \(http),
+                "httpsPort": \(https)
+              }
+            }
+            """
+            let migrated = try decoder.decode(ProxyConfig.self, from: Data(payload.utf8))
+            #expect(migrated.preset == preset)
+            #expect(migrated.portMode == portMode)
+            #expect(migrated.host == host)
+            #expect(migrated.mixedPort == mixed)
+            #expect(migrated.socksPort == socks)
+            #expect(migrated.httpPort == http)
+            #expect(migrated.httpsPort == https)
+            try migrated.validate()
+        }
 
-            original.syncManagedSingBox(port: managedPort)
-            original.syncManagedSingBox(port: managedPort + 1)
-            let data = try encoder.encode(original)
-            var restored = try decoder.decode(ProxyConfig.self, from: data)
-            restored.restoreExternalProfile()
+        // -----------------------------------------------------------------
+        // Class 2: v1 `managedSingBox` + NO valid `savedExternalProfile`
+        //          (top-level residual `sing-box` / `2081`)
+        //          -> safely migrates to v2 default `127.0.0.1:7897` (NEVER dead 2081)
+        // -----------------------------------------------------------------
+        let v1ManagedNoSavedProfileCases: [String] = [
+            // Missing savedExternalProfile completely, top-level stuck on sing-box:2081
+            """
+            {
+              "sourceMode": "managedSingBox",
+              "preset": "sing-box",
+              "portMode": "mixed",
+              "host": "127.0.0.1",
+              "mixedPort": 2081,
+              "socksPort": 2081,
+              "httpPort": 2081,
+              "httpsPort": 2081,
+              "preLaunchGateEnabled": false,
+              "blockUDP": true
+            }
+            """,
+            // Explicit null savedExternalProfile
+            """
+            {
+              "sourceMode": "managedSingBox",
+              "preset": "sing-box",
+              "host": "127.0.0.1",
+              "mixedPort": 2081,
+              "savedExternalProfile": null
+            }
+            """,
+            // Corrupted savedExternalProfile (port 0)
+            """
+            {
+              "sourceMode": "managedSingBox",
+              "preset": "sing-box",
+              "host": "127.0.0.1",
+              "mixedPort": 2081,
+              "savedExternalProfile": {
+                "preset": "custom",
+                "portMode": "mixed",
+                "host": "127.0.0.1",
+                "mixedPort": 0
+              }
+            }
+            """,
+            // Corrupted savedExternalProfile (invalid host)
+            """
+            {
+              "sourceMode": "managedSingBox",
+              "preset": "sing-box",
+              "host": "127.0.0.1",
+              "mixedPort": 2081,
+              "savedExternalProfile": {
+                "preset": "clash-verge",
+                "portMode": "mixed",
+                "host": "bad host/path",
+                "mixedPort": 7890
+              }
+            }
+            """,
+            // Corrupted savedExternalProfile (split mode missing httpPort)
+            """
+            {
+              "sourceMode": "managedSingBox",
+              "preset": "sing-box",
+              "host": "127.0.0.1",
+              "mixedPort": 2081,
+              "savedExternalProfile": {
+                "preset": "v2ray",
+                "portMode": "split",
+                "host": "127.0.0.1",
+                "socksPort": 10808
+              }
+            }
+            """
+        ]
 
-            #expect(restored.sourceMode == .external)
-            #expect(restored.currentExternalProfileSnapshot() == expected)
+        for json in v1ManagedNoSavedProfileCases {
+            let migrated = try decoder.decode(ProxyConfig.self, from: Data(json.utf8))
+            #expect(migrated.preset == .clashVerge)
+            #expect(migrated.portMode == .mixed)
+            #expect(migrated.host == "127.0.0.1")
+            #expect(migrated.mixedPort == 7897)
+            #expect(migrated.socksPort == 7897)
+            #expect(migrated.httpPort == 7897)
+            #expect(migrated.httpsPort == 7897)
+            #expect(migrated.effectiveSocksPort != 2081)
+            try migrated.validate()
+        }
+
+        // -----------------------------------------------------------------
+        // Class 3: Legacy `engineMode` / `guardOriginalApp` + invalid ports/hosts
+        //          -> zero-crash safe fallback & passes `validate()`
+        // -----------------------------------------------------------------
+        let v1LegacyAndInvalidCases: [String] = [
+            """
+            {
+              "sourceMode": "external",
+              "engineMode": "isolatedCopy",
+              "guardOriginalApp": true,
+              "preset": "unknown-legacy-preset",
+              "portMode": "weird-mode",
+              "host": "",
+              "mixedPort": 0,
+              "socksPort": -5,
+              "httpPort": 70000,
+              "httpsPort": 99999,
+              "probeMode": "continuous-legacy"
+            }
+            """,
+            """
+            {
+              "engineMode": "directOriginal",
+              "guardOriginalApp": false,
+              "host": "user@evil.host/path",
+              "port": -42,
+              "mixedPort": 65536
+            }
+            """,
+            """
+            {
+              "sourceMode": "external",
+              "engineMode": "isolatedCopy",
+              "guardOriginalApp": true,
+              "portMode": "split",
+              "host": "   ",
+              "socksPort": 0,
+              "httpPort": 70001,
+              "httpsPort": -1
+            }
+            """
+        ]
+
+        for json in v1LegacyAndInvalidCases {
+            let decoded = try decoder.decode(ProxyConfig.self, from: Data(json.utf8))
+            #expect(decoded.host == "127.0.0.1")
+            #expect(decoded.mixedPort == 7897)
+            #expect(decoded.socksPort == 7897)
+            #expect(decoded.httpPort == 7897)
+            #expect(decoded.httpsPort == 7897)
+            try decoded.validate()
+        }
+
+        // 200 randomized adversarial v1 payloads with out-of-range ports, bad hosts & removed keys
+        let badHosts = ["", "  ", "bad host", "a/b", "user@127.0.0.1", "127.0.0.1", "::1"]
+        let candidatePorts = [-999, -1, 0, 1, 7890, 7897, 2081, 65535, 65536, 99999]
+        let candidateModes = ["mixed", "split", "unknown"]
+        let candidateSourceModes = ["external", "managedSingBox", "legacyUnknown"]
+
+        for _ in 0..<200 {
+            let src = rng.pick(from: candidateSourceModes)
+            let pm = rng.pick(from: candidateModes)
+            let h = rng.pick(from: badHosts)
+            let mp = rng.pick(from: candidatePorts)
+            let sp = rng.pick(from: candidatePorts)
+            let hp = rng.pick(from: candidatePorts)
+            let hsp = rng.pick(from: candidatePorts)
+            let guardFlag = rng.nextBool() ? "true" : "false"
+
+            let payload = """
+            {
+              "sourceMode": "\(src)",
+              "engineMode": "isolatedCopy",
+              "guardOriginalApp": \(guardFlag),
+              "portMode": "\(pm)",
+              "host": "\(h)",
+              "mixedPort": \(mp),
+              "socksPort": \(sp),
+              "httpPort": \(hp),
+              "httpsPort": \(hsp)
+            }
+            """
+            let decoded = try decoder.decode(ProxyConfig.self, from: Data(payload.utf8))
+            try decoded.validate()
+            if src == "managedSingBox" {
+                // Without savedExternalProfile, MUST always land on clean 127.0.0.1:7897
+                #expect(decoded.host == "127.0.0.1")
+                #expect(decoded.mixedPort == 7897)
+                #expect(decoded.preset == .clashVerge)
+            }
         }
     }
+
+    // MARK: - ProxyURLParser & NoProxyMatcher
 
     @Test("ProxyURLParser round-trip, IPv6, and rejection invariants (2,000 cases)")
     func proxyURLParserProperties() {
@@ -226,40 +529,8 @@ struct CorePropertyTests {
         for _ in 0..<400 {
             let badPort = rng.nextBool() ? 0 : rng.nextInt(in: 65536...99999)
             #expect(ProxyURLParser.parse("socks5://127.0.0.1:\(badPort)") == nil)
-            #expect(ProxyURLParser.parse("ftp://127.0.0.1:2081") == nil)
+            #expect(ProxyURLParser.parse("ftp://127.0.0.1:7897") == nil)
             #expect(ProxyURLParser.parse("127.0.0.1") == nil)
-        }
-    }
-
-    @Test("ProxyEnvCodec lossless round-trip & injection sanitization (1,500 cases)")
-    func proxyEnvCodecProperties() {
-        var rng = SplitMix64(seed: 0xC0DE_0003)
-
-        for _ in 0..<1500 {
-            let portMode: ProxyPortMode = rng.nextBool() ? .mixed : .split
-            let p1 = rng.nextInt(in: 1...65535)
-            let p2 = rng.nextInt(in: 1...65535)
-            let p3 = rng.nextInt(in: 1...65535)
-            let cfg = ProxyConfig(
-                portMode: portMode,
-                host: rng.nextBool() ? "127.0.0.1" : "::1",
-                mixedPort: p1,
-                socksPort: p1,
-                httpPort: p2,
-                httpsPort: p3,
-                noProxy: "localhost,127.0.0.1,\(rng.alphaNumString(length: 5)).internal",
-                preLaunchGateEnabled: rng.nextBool(),
-                blockUDP: rng.nextBool()
-            )
-            let encoded = ProxyEnvCodec.encode(config: cfg)
-            let decoded = ProxyEnvCodec.decode(encoded)
-
-            #expect(decoded["HIMALAYA_PROXY_HOST"] == cfg.normalizedHost)
-            #expect(decoded["HIMALAYA_PROXY_PORT"] == String(cfg.effectiveSocksPort))
-            #expect(decoded["HIMALAYA_HTTP_PORT"] == String(cfg.effectiveHttpPort))
-            #expect(decoded["HIMALAYA_HTTPS_PORT"] == String(cfg.effectiveHttpsPort))
-            #expect(decoded["HIMALAYA_GATE_ENABLED"] == (cfg.preLaunchGateEnabled ? "1" : "0"))
-            #expect(decoded["HIMALAYA_BLOCK_UDP"] == (cfg.blockUDP ? "1" : "0"))
         }
     }
 
@@ -293,276 +564,74 @@ struct CorePropertyTests {
         }
     }
 
-    @Test("FakeIPTable 198.18.0.0/15 range, bijection & wraparound (1,500 cases)")
-    func fakeIPTableProperties() {
-        var rng = SplitMix64(seed: 0xC0DE_0005)
-        var table = FakeIPTable(capacity: 256)
+    @Test("NoProxyMatcher unwraps IPv4-mapped IPv6 against IPv4 literals & CIDRs")
+    func noProxyMatcherIPv4MappedIPv6() {
+        let matcher = NoProxyMatcher(raw: "127.0.0.1,10.0.0.0/8,192.168.0.0/16,[::1]/128")
 
-        for i in 0..<1500 {
-            let host = "host-\(i % 400)-\(rng.alphaNumString(length: 4)).example.com"
-            let ip = table.allocate(for: host)
-            #expect(FakeIPTable.isFakeIP(ip))
-            #expect(table.lookupHost(for: ip) == host.lowercased())
-            #expect(table.lookupIP(for: host) == ip)
-            #expect(table.count <= 256)
+        // Dotted-quad and pure-hex IPv4-mapped IPv6 forms
+        #expect(matcher.matches(host: "::ffff:192.168.1.5"))
+        #expect(matcher.matches(host: "::ffff:192.168.1.1"))
+        #expect(matcher.matches(host: "::ffff:127.0.0.1"))
+        #expect(matcher.matches(host: "::ffff:c0a8:0101"))
+        #expect(matcher.matches(host: "[::FFFF:10.24.0.9]"))
+        #expect(matcher.matches(host: "0:0:0:0:0:ffff:192.168.99.2"))
 
-            // Idempotency for existing host
-            let ipAgain = table.allocate(for: host.uppercased())
-            #expect(ipAgain == ip)
-        }
+        // Non-matching public IPv4-mapped IPv6 must NOT match private IPv4 rules
+        #expect(!matcher.matches(host: "::ffff:8.8.8.8"))
+        #expect(!matcher.matches(host: "::ffff:0101:0101"))
+
+        // Regular IPv6 ::1 still matches [::1]/128 and does NOT unwrap as IPv4
+        #expect(matcher.matches(host: "::1"))
+        let ipv4OnlyMatcher = NoProxyMatcher(raw: "127.0.0.1,0.0.0.0/8")
+        #expect(!ipv4OnlyMatcher.matches(host: "::1"))
+        #expect(ipv4OnlyMatcher.matches(host: "::ffff:127.0.0.1"))
     }
 
-    @Test("SingBoxSubscriptionParser protocols, pinSHA256, multi-URI & security sanitization (2,000 cases)")
-    func subscriptionParserProperties() {
-        var rng = SplitMix64(seed: 0xC0DE_0006)
+    // MARK: - CircularLogBuffer & v2 AppLogCategory Migration
 
-        // 1. pinSHA256 normalization: 32-byte hex/colons/hyphens/sha256:/base64url -> strict 44-char padded standard Base64
-        for _ in 0..<600 {
-            let rawBytes = rng.randomBytes(count: 32)
-            let expectedB64 = Data(rawBytes).base64EncodedString()
-            let hex = rawBytes.map { String(format: "%02x", $0) }.joined()
-            let colonHex = rawBytes.map { String(format: "%02X", $0) }.joined(separator: ":")
-            let b64url = expectedB64
-                .replacingOccurrences(of: "+", with: "-")
-                .replacingOccurrences(of: "/", with: "_")
-                .replacingOccurrences(of: "=", with: "")
-
-            #expect(SingBoxSubscriptionParser.normalizePinSHA256(hex) == expectedB64)
-            #expect(SingBoxSubscriptionParser.normalizePinSHA256("sha256:\(colonHex)") == expectedB64)
-            #expect(SingBoxSubscriptionParser.normalizePinSHA256(b64url) == expectedB64)
-
-            // Invalid lengths MUST return nil (never pass broken pin to sing-box)
-            let shortHex = String(hex.prefix(30))
-            #expect(SingBoxSubscriptionParser.normalizePinSHA256(shortHex) == nil)
-        }
-
-        // 2. VLESS Reality + AnyTLS + Hysteria2 + Trojan + SS + TUIC + flattened multi-URI with spaces in #tag
-        for i in 0..<1400 {
-            let uuid = "11111111-2222-3333-4444-\(rng.hexString(bytes: 6))"
-            let port = rng.nextInt(in: 1000...60000)
-            let pbk = rng.alphaNumString(length: 43)
-            let pinHex = rng.hexString(bytes: 32)
-            let ver: SingBoxVersion = (i % 2 == 0) ? .v1_14 : .v1_13
-
-            let vless = "vless://\(uuid)@v\(i).example.com:\(port)?security=reality&flow=xtls-rprx-vision&pbk=\(pbk)&sid=abcd&sni=cdn.example.com&fp=chrome&allowInsecure=1#Node \(i) VLESS"
-            let anytls = "anytls://secret\(i)@a\(i).example.com:\(port)?sni=a.example.com&insecure=1#Node \(i) AnyTLS"
-            let hy2 = "hy2://pass\(i)@h\(i).example.com:\(port)?mport=20000-30000&obfs=salamander&obfs-password=obf&pinSHA256=sha256:\(pinHex)&insecure=1#Node \(i) Hy2"
-
-            // Flatten onto single line separated by single spaces while #tags ALSO contain spaces!
-            let flattened = "\(vless) \(anytls) \(hy2)"
-            let nodes = SingBoxSubscriptionParser.parse(flattened, singBoxVersion: ver)
-
-            #expect(nodes.count == 3)
-            #expect(nodes[0].tag == "Node \(i) VLESS")
-            #expect(nodes[1].tag == "Node \(i) AnyTLS")
-            #expect(nodes[2].tag == "Node \(i) Hy2")
-
-            // AnyTLS keepalive invariant
-            #expect(nodes[1].outboundJSON["min_idle_session"] == .int(8))
-            #expect(nodes[1].outboundJSON["idle_session_timeout"] == .string("5m"))
-            #expect(nodes[1].outboundJSON["tcp_keep_alive"] == .string("45s"))
-
-            // Hysteria2 version gating for bbr_profile
-            if ver >= .v1_14 {
-                #expect(nodes[2].outboundJSON["bbr_profile"] == .string("standard"))
-            } else {
-                #expect(nodes[2].outboundJSON["bbr_profile"] == nil)
-            }
-
-            // Security invariant: tls.insecure MUST be stripped everywhere
-            for node in nodes {
-                if case .object(let tls) = node.outboundJSON["tls"] {
-                    #expect(tls["insecure"] == nil)
-                }
-            }
-
-            // VLESS Reality without pbk MUST be rejected
-            let badReality = "vless://\(uuid)@bad.example.com:443?security=reality&sni=a.com#Bad"
-            #expect(SingBoxSubscriptionParser.parse(badReality).isEmpty)
-        }
-    }
-
-    @Test("SingBoxTemplateCompiler placeholders, TCP-only safety, UDP degradation & insecure stripping (1,500 cases)")
-    func templateCompilerProperties() throws {
-        var rng = SplitMix64(seed: 0xC0DE_0007)
-
-        for i in 0..<1500 {
-            let allUDP = (i % 5 == 0)
-            let ver: SingBoxVersion = (i % 3 == 0) ? .v1_13 : .v1_14
-            let mode: SingBoxRoutingMode = rng.nextBool() ? .failClosed2081 : .smartRouting2081
-
-            var rawLines: [String] = []
-            if !allUDP {
-                rawLines.append("anytls://pw@a\(i).example.com:443#AT-\(i)")
-                rawLines.append("vless://11111111-2222-3333-4444-555555555555@v\(i).example.com:443?security=tls&sni=v.example.com#VL-\(i)")
-            }
-            rawLines.append("hysteria2://pw@h\(i).example.com:8443?sni=h.example.com#HY-\(i)")
-
-            let nodes = SingBoxSubscriptionParser.parse(rawLines.joined(separator: "\n"), singBoxVersion: ver)
-            var profile = SingBoxProfileConfig(
-                listenPort: 2081,
-                routingMode: mode,
-                parsedNodes: nodes
-            )
-
-            // Inject malicious insecure:true into custom template on every 4th iteration to verify stripping
-            if i % 4 == 0 {
-                let base = SingBoxTemplateCompiler.defaultTemplateJSON(for: profile)
-                profile.customTemplateJSON = base.replacingOccurrences(
-                    of: "\"strategy\" : \"ipv4_only\"",
-                    with: "\"strategy\" : \"ipv4_only\", \"tls\" : { \"insecure\" : true }"
-                )
-            }
-
-            let compiledStr = try SingBoxTemplateCompiler.compile(
-                profile: profile,
-                resolvedNodeHosts: ["a\(i).example.com": ["1.2.3.4"]],
-                singBoxVersion: ver
-            )
-            let ast = try JSONValue.parse(compiledStr)
-
-            // Never contains tls.insecure anywhere
-            #expect(!compiledStr.contains("\"insecure\""))
-
-            guard case .object(let root) = ast,
-                  case .array(let outbounds) = root["outbounds"]
-            else {
-                Issue.record("Missing outbounds array")
-                return
-            }
-
-            // sing-box 1.13/1.14 DNS & route.default_domain_resolver invariants
-            if case .object(let routeObj) = root["route"] {
-                #expect(routeObj["default_domain_resolver"] == .string("dns-local"))
-            } else {
-                Issue.record("Missing route object")
-            }
-            if case .object(let dnsObj) = root["dns"] {
-                #expect(dnsObj["final"] == .string("dns-remote"))
-                if case .array(let servers) = dnsObj["servers"] {
-                    let hasRemote = servers.contains { srv in
-                        guard case .object(let s) = srv else { return false }
-                        return s["tag"] == .string("dns-remote")
-                            && s["type"] == .string("https")
-                            && s["server"] == .string("1.1.1.1")
-                            && s["server_port"] == .int(443)
-                            && s["path"] == .string("/dns-query")
-                            && s["detour"] == .string("proxy")
-                    }
-                    let hasLocal = servers.contains { srv in
-                        guard case .object(let s) = srv else { return false }
-                        return s["tag"] == .string("dns-local") && s["type"] == .string("local")
-                    }
-                    #expect(hasRemote)
-                    #expect(hasLocal)
-                } else {
-                    Issue.record("Missing dns.servers array")
-                }
-                if case .array(let dnsRules) = dnsObj["rules"],
-                   case .object(let firstRule) = dnsRules.first,
-                   case .array(let domains) = firstRule["domain"] {
-                    #expect(firstRule["server"] == .string("node-hosts"))
-                    #expect(domains.contains(.string("a\(i).example.com")))
-                    if mode == .smartRouting2081 {
-                        let hasCNRule = dnsRules.contains { rule in
-                            guard case .object(let r) = rule,
-                                  case .array(let rs) = r["rule_set"] else { return false }
-                            return rs.contains(.string("geosite-cn")) && r["server"] == .string("dns-local")
-                        }
-                        #expect(hasCNRule)
-                    }
-                } else {
-                    Issue.record("Missing node-hosts DNS rule when resolvedNodeHosts is non-empty")
-                }
-            } else {
-                Issue.record("Missing dns object")
-            }
-
-            let proxyOutbound = outbounds.first { item in
-                if case .object(let o) = item, case .string("proxy") = o["tag"] { return true }
-                return false
-            }
-            let autoTCP = outbounds.first { item in
-                if case .object(let o) = item, case .string("auto-tcp") = o["tag"] { return true }
-                return false
-            }
-            let autoAll = outbounds.first { item in
-                if case .object(let o) = item, case .string("auto-all") = o["tag"] { return true }
-                return false
-            }
-
-            guard case .object(let proxyObj) = proxyOutbound,
-                  case .array(let proxyMembers) = proxyObj["outbounds"],
-                  case .object(let autoAllObj) = autoAll,
-                  case .array(let autoAllMembers) = autoAllObj["outbounds"]
-            else {
-                Issue.record("Missing proxy or auto-all outbound")
-                return
-            }
-
-            #expect(autoAllObj["type"] == .string("urltest"))
-            #expect(autoAllMembers.contains(.string("HY-\(i)")))
-            #expect(proxyMembers.contains(.string("auto-all")))
-
-            if allUDP {
-                // Empty TCP urltest is pruned; proxy defaults to auto-all covering all UDP nodes
-                #expect(autoTCP == nil)
-                #expect(!proxyMembers.contains(.string("auto-tcp")))
-                #expect(autoAllMembers == [.string("HY-\(i)")])
-                #expect(proxyObj["default"] == .string("auto-all"))
-            } else {
-                guard case .object(let autoObj) = autoTCP,
-                      case .array(let memberTags) = autoObj["outbounds"]
-                else {
-                    Issue.record("Missing auto-tcp outbound for mixed subscription")
-                    return
-                }
-                // Strictly TCP-only in auto-tcp urltest (NEVER contains HY-i), while auto-all has all nodes
-                #expect(autoObj["type"] == .string("urltest"))
-                #expect(!memberTags.contains(.string("HY-\(i)")))
-                #expect(memberTags.contains(.string("AT-\(i)")))
-                #expect(memberTags.contains(.string("VL-\(i)")))
-                #expect(autoAllMembers.contains(.string("AT-\(i)")))
-                #expect(autoAllMembers.contains(.string("VL-\(i)")))
-                #expect(proxyMembers.contains(.string("auto-tcp")))
-                #expect(proxyObj["default"] == .string("auto-tcp"))
-            }
-        }
-    }
-
-    @Test("EntitlementsMerger preserves existing keys & enforces DYLD keys (500 cases)")
-    func entitlementsMergerProperties() throws {
-        var rng = SplitMix64(seed: 0xC0DE_0008)
-
-        for i in 0..<500 {
-            let customKey = "com.example.custom.\(rng.alphaNumString(length: 6)).\(i)"
-            let existing: [String: Any] = [
-                customKey: true,
-                "com.apple.security.network.client": true,
-                "com.apple.application-identifier": "TEAM.com.old.app",
-                "com.apple.developer.team-identifier": "TEAM123456"
-            ]
-            let plistData = try PropertyListSerialization.data(fromPropertyList: existing, format: .xml, options: 0)
-            let merged = try EntitlementsMerger.merge(existingPlistData: plistData)
-            let keys = try EntitlementsMerger.extractKeys(from: merged)
-
-            #expect(keys[customKey] == true)
-            #expect(keys["com.apple.security.network.client"] == true)
-            #expect(keys["com.apple.security.cs.allow-dyld-environment-variables"] == true)
-            #expect(keys["com.apple.security.cs.disable-library-validation"] == true)
-
-            let rawDict = try PropertyListSerialization.propertyList(from: merged, format: nil) as? [String: Any]
-            #expect(rawDict?["com.apple.application-identifier"] == nil)
-            #expect(rawDict?["com.apple.developer.team-identifier"] == nil)
-        }
-    }
-
-    @Test("CircularLogBuffer capacity bound, FIFO overwrite, filtering & clear invariants (1,200 cases)")
+    @Test("CircularLogBuffer capacity bound, FIFO overwrite, filtering, .diagnostics category & v1 category fallback (1,200 cases)")
     func circularLogBufferProperties() throws {
+        // Exact v2 6-category set (no .singBox, no .runtime; includes .diagnostics)
+        #expect(AppLogCategory.allCases == [.app, .proxy, .diagnostics, .antigravity, .storage, .system])
+        #expect(AppLogCategory.diagnostics.rawValue == "diagnostics")
+        #expect(AppLogCategory.diagnostics.displayName == "Diagnostics")
+
+        // Codable round-trip for all 6 v2 categories + deterministic v1 legacy deserialization mapping
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+        for category in AppLogCategory.allCases {
+            let encoded = try encoder.encode(category)
+            let decoded = try decoder.decode(AppLogCategory.self, from: encoded)
+            #expect(decoded == category)
+        }
+
+        // Legacy v1 category string fallback mappings:
+        // "singBox" -> .proxy, "runtime" -> .antigravity, unknown -> .app
+        #expect(try decoder.decode(AppLogCategory.self, from: Data(#""singBox""#.utf8)) == .proxy)
+        #expect(try decoder.decode(AppLogCategory.self, from: Data(#""runtime""#.utf8)) == .antigravity)
+        for unknownRaw in ["", "unknown", "legacyTelemetry", "futureCategory_v9"] {
+            let decodedUnknown = try decoder.decode(AppLogCategory.self, from: Data("\"\(unknownRaw)\"".utf8))
+            #expect(decodedUnknown == .app, "Expected unknown category '\(unknownRaw)' to fall back to .app")
+        }
+
+        // Full AppLogEntry JSONL record decoding with legacy category strings
+        let legacySingBoxEntryJSON = #"{"id":1,"timestamp":1700000000,"level":1,"category":"singBox","source":"Legacy","message":"old proxy log"}"#
+        let decodedSingBoxEntry = try decoder.decode(AppLogEntry.self, from: Data(legacySingBoxEntryJSON.utf8))
+        #expect(decodedSingBoxEntry.category == .proxy)
+
+        let legacyRuntimeEntryJSON = #"{"id":2,"timestamp":1700000001,"level":2,"category":"runtime","source":"Legacy","message":"old runtime log"}"#
+        let decodedRuntimeEntry = try decoder.decode(AppLogEntry.self, from: Data(legacyRuntimeEntryJSON.utf8))
+        #expect(decodedRuntimeEntry.category == .antigravity)
+
+        let legacyUnknownEntryJSON = #"{"id":3,"timestamp":1700000002,"level":3,"category":"obsoleteChannel","source":"Legacy","message":"unknown channel"}"#
+        let decodedUnknownEntry = try decoder.decode(AppLogEntry.self, from: Data(legacyUnknownEntryJSON.utf8))
+        #expect(decodedUnknownEntry.category == .app)
+
+        // 1,200 randomized FIFO, eviction, filtering & clear property cases
         var rng = SplitMix64(seed: 0xC0DE_0009)
         let levels = AppLogLevel.allCases
         let categories = AppLogCategory.allCases
-        let tokens = ["alpha", "beta", "gamma", "singbox", "proxy", "timeout"]
+        let tokens = ["alpha", "beta", "gamma", "diagnostics", "proxy", "timeout"]
 
         for caseIndex in 0..<1200 {
             let capacity = rng.nextInt(in: 1...35)
@@ -627,674 +696,311 @@ struct CorePropertyTests {
 
         // AppPreferences backward-compatible logLevel decoding
         let legacyJSON = Data(#"{"appearance":"dark","language":"en"}"#.utf8)
-        let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
+        let decodedLegacy = try decoder.decode(AppPreferences.self, from: legacyJSON)
         #expect(decodedLegacy.logLevel == .info)
 
         let customPrefs = AppPreferences(appearance: .dark, logLevel: .debug)
-        let encodedPrefs = try JSONEncoder().encode(customPrefs)
-        let decodedPrefs = try JSONDecoder().decode(AppPreferences.self, from: encodedPrefs)
+        let encodedPrefs = try encoder.encode(customPrefs)
+        let decodedPrefs = try decoder.decode(AppPreferences.self, from: encodedPrefs)
         #expect(decodedPrefs == customPrefs)
     }
 
-    @Test("NoProxyMatcher unwraps IPv4-mapped IPv6 against IPv4 literals & CIDRs")
-    func noProxyMatcherIPv4MappedIPv6() {
-        let matcher = NoProxyMatcher(raw: "127.0.0.1,10.0.0.0/8,192.168.0.0/16,[::1]/128")
+    // MARK: - NetworkDiagnosticsMachine Randomized Sequence Property Test (>= 2,000 steps)
 
-        // Dotted-quad and pure-hex IPv4-mapped IPv6 forms
-        #expect(matcher.matches(host: "::ffff:192.168.1.5"))
-        #expect(matcher.matches(host: "::ffff:192.168.1.1"))
-        #expect(matcher.matches(host: "::ffff:127.0.0.1"))
-        #expect(matcher.matches(host: "::ffff:c0a8:0101"))
-        #expect(matcher.matches(host: "[::FFFF:10.24.0.9]"))
-        #expect(matcher.matches(host: "0:0:0:0:0:ffff:192.168.99.2"))
+    @Test("NetworkDiagnosticsMachine randomized 3,000-step sequence property test asserts all 6 invariants at every step")
+    func networkDiagnosticsMachineRandomSequenceProperties() {
+        var rng = SplitMix64(seed: 0xD1A6_F511_2026)
+        var machine = NetworkDiagnosticsMachine()
+        var previousRunIDs: [UInt64] = [0]
+        var highestAllocatedRunID: UInt64 = 0
 
-        // Non-matching public IPv4-mapped IPv6 must NOT match private IPv4 rules
-        #expect(!matcher.matches(host: "::ffff:8.8.8.8"))
-        #expect(!matcher.matches(host: "::ffff:0101:0101"))
+        // Coverage counters proving all adversarial branches are genuinely exercised
+        var completedReadyCount = 0
+        var completedRestrictedCount = 0
+        var completedBlockedCount = 0
+        var staleCallbacksRejected = 0
+        var prematureFinishesRejected = 0
+        var cancelSettledToPrevious = 0
+        var cancelSettledToUntested = 0
+        var invalidatedFromCompleted = 0
+        var invalidatedFromRunning = 0
+        var invalidatedFromCanceling = 0
 
-        // Regular IPv6 ::1 still matches [::1]/128 and does NOT unwrap as IPv4
-        #expect(matcher.matches(host: "::1"))
-        let ipv4OnlyMatcher = NoProxyMatcher(raw: "127.0.0.1,0.0.0.0/8")
-        #expect(!ipv4OnlyMatcher.matches(host: "::1"))
-        #expect(ipv4OnlyMatcher.matches(host: "::ffff:127.0.0.1"))
-    }
+        let triggers = DiagnosticRunTrigger.allCases
+        let invalidationReasons = DiagnosticInvalidationReason.allCases
+        let allProbes = DiagnosticProbeID.allCases
+        let failReasons: [LaunchBlockReason?] = [
+            .unreachable,
+            .httpOnlyPort,
+            .authRequired,
+            .internetFailed,
+            .originalAppRunning,
+            nil
+        ]
 
-    @Test("ProxyEnvCodec pure SOCKS5 zero HTTP/HTTPS port compatibility & sanitization")
-    func proxyEnvCodecPureSocks5AndSanitization() {
-        let pureSocks = ProxyConfig(
-            portMode: .split,
-            host: "127.0.0.1",
-            mixedPort: 2081,
-            socksPort: 1080,
-            httpPort: 0,
-            httpsPort: 0,
-            noProxy: "localhost,\"bad\"\n127.0.0.1"
-        )
-        let encoded = ProxyEnvCodec.encode(config: pureSocks)
-        let decoded = ProxyEnvCodec.decode(encoded)
-
-        #expect(decoded["HIMALAYA_PROXY_PORT"] == "1080")
-        #expect(decoded["HIMALAYA_HTTP_PORT"] == "0")
-        #expect(decoded["HIMALAYA_HTTPS_PORT"] == "0")
-        #expect(decoded["ALL_PROXY"] == "socks5h://127.0.0.1:1080")
-        #expect(decoded["HTTP_PROXY"] == nil)
-        #expect(decoded["HTTPS_PROXY"] == nil)
-        #expect(decoded["HIMALAYA_NO_PROXY"] == "localhost,bad127.0.0.1")
-    }
-
-    @Test("SingBoxSubscriptionParser colon passwords, SS /?plugin, WS ?ed=2048 & reserved tag avoidance")
-    func subscriptionParserHardeningCases() {
-        // 1. Passwords containing colons in AnyTLS / Hysteria2 / Trojan
-        let colonURIs = """
-        anytls://user:sec:ret@anytls.example.com:443?sni=anytls.example.com#AT-Colon
-        hysteria2://hy2user:p:a:s:s@hy2.example.com:8443?sni=hy2.example.com#HY-Colon
-        trojan://tr%3Auser:tr:pass@trojan.example.com:443?sni=trojan.example.com#TR-Colon
-        """
-        let colonNodes = SingBoxSubscriptionParser.parse(colonURIs, singBoxVersion: .v1_14)
-        #expect(colonNodes.count == 3)
-        #expect(colonNodes[0].outboundJSON["password"] == .string("user:sec:ret"))
-        #expect(colonNodes[1].outboundJSON["password"] == .string("hy2user:p:a:s:s"))
-        #expect(colonNodes[2].outboundJSON["password"] == .string("tr:user:tr:pass"))
-
-        // 2. SIP002 Shadowsocks with trailing / before ?plugin= (including Base64 containing '/' and IPv6 host)
-        // "aes-256-gcm:a?b/c" base64 = "YWVzLTI1Ni1nY206YT9iL2M="
-        let ssURIs = """
-        ss://YWVzLTI1Ni1nY206c3NwYXNz@ss.example.com:8388/?plugin=v2ray-plugin%3Btls#SS-Plugin
-        ss://YWVzLTI1Ni1nY206YT9iL2M=@[2001:db8::1]:8388/?plugin=obfs-local#SS-IPv6-Plugin
-        """
-        let ssNodes = SingBoxSubscriptionParser.parse(ssURIs)
-        #expect(ssNodes.count == 2)
-        #expect(ssNodes[0].server == "ss.example.com")
-        #expect(ssNodes[0].serverPort == 8388)
-        #expect(ssNodes[0].outboundJSON["method"] == .string("aes-256-gcm"))
-        #expect(ssNodes[0].outboundJSON["password"] == .string("sspass"))
-        #expect(ssNodes[1].server == "2001:db8::1")
-        #expect(ssNodes[1].serverPort == 8388)
-        #expect(ssNodes[1].outboundJSON["password"] == .string("a?b/c"))
-
-        // 3. WebSocket Early Data (?ed=2048) on VLESS & Trojan
-        let wsURIs = """
-        vless://11111111-2222-3333-4444-555555555555@ws1.example.com:443?security=tls&type=ws&host=ws1.example.com&path=%2Fws%3Fed%3D2048#VL-WS-ED
-        trojan://pw@ws2.example.com:443?type=ws&host=ws2.example.com&path=%2Fchat%3Ffoo%3Dbar%26ed%3D2560#TR-WS-ED
-        """
-        let wsNodes = SingBoxSubscriptionParser.parse(wsURIs)
-        #expect(wsNodes.count == 2)
-        if case .object(let t1) = wsNodes[0].outboundJSON["transport"] {
-            #expect(t1["type"] == .string("ws"))
-            #expect(t1["path"] == .string("/ws"))
-            #expect(t1["max_early_data"] == .int(2048))
-            #expect(t1["early_data_header_name"] == .string("Sec-WebSocket-Protocol"))
-        } else {
-            Issue.record("Missing VLESS ws transport")
-        }
-        if case .object(let t2) = wsNodes[1].outboundJSON["transport"] {
-            #expect(t2["type"] == .string("ws"))
-            #expect(t2["path"] == .string("/chat?foo=bar"))
-            #expect(t2["max_early_data"] == .int(2560))
-            #expect(t2["early_data_header_name"] == .string("Sec-WebSocket-Protocol"))
-        } else {
-            Issue.record("Missing Trojan ws transport")
+        func pickCandidateRunID(active: UInt64, staleBiasPercent: Int) -> UInt64 {
+            let roll = rng.nextInt(in: 0...99)
+            if active != 0 && roll >= staleBiasPercent {
+                return active
+            }
+            // Inject stale runID: either an older runID, 0, or a future unallocated ID
+            let staleChoice = rng.nextInt(in: 0...2)
+            if staleChoice == 0 {
+                return 0
+            } else if staleChoice == 1, let old = previousRunIDs.last(where: { $0 != active }) {
+                return old
+            } else {
+                return active &+ UInt64(rng.nextInt(in: 1...3))
+            }
         }
 
-        // 4. Reserved template tag collision avoidance (URI & native JSON, case-insensitive)
-        let reservedURIs = """
-        anytls://p1@n1.example.com:443#proxy
-        anytls://p2@n2.example.com:443#PROXY
-        anytls://p3@n3.example.com:443#direct
-        anytls://p4@n4.example.com:443#auto-tcp
-        anytls://p5@n5.example.com:443#auto-all
-        anytls://p6@n6.example.com:443#block
-        anytls://p7@n7.example.com:443#dns-out
-        """
-        let reservedNodes = SingBoxSubscriptionParser.parse(reservedURIs)
-        #expect(reservedNodes.map(\.tag) == [
-            "proxy-2",
-            "PROXY-3",
-            "direct-2",
-            "auto-tcp-2",
-            "auto-all-2",
-            "block-2",
-            "dns-out-2"
-        ])
-        for node in reservedNodes {
-            #expect(node.outboundJSON["tag"] == .string(node.tag))
-            #expect(!SingBoxSubscriptionParser.reservedOutboundTags.contains(node.tag.lowercased()))
+        func makeRandomProbeResult(for probe: DiagnosticProbeID) -> DiagnosticProbeResult {
+            let sevRoll = rng.nextInt(in: 0...99)
+            if sevRoll < 52 {
+                return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "pass", latencyMs: rng.nextInt(in: 5...180))
+            } else if sevRoll < 72 {
+                return DiagnosticProbeResult(probe: probe, severity: .warn, summary: "warn", latencyMs: rng.nextInt(in: 200...900))
+            } else if sevRoll < 88 {
+                let reason = rng.pick(from: failReasons)
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "fail", blockReason: reason)
+            } else {
+                return .skipped(probe: probe, summary: "skipped")
+            }
         }
 
-        let nativeJSON = """
-        {
-          "outbounds": [
-            { "type": "vless", "tag": "proxy", "server": "a.example.com", "server_port": 443, "uuid": "11111111-2222-3333-4444-555555555555" },
-            { "type": "trojan", "tag": "direct", "server": "b.example.com", "server_port": 443, "password": "secret" }
-          ]
-        }
-        """
-        let jsonNodes = SingBoxSubscriptionParser.parse(nativeJSON)
-        #expect(jsonNodes.map(\.tag) == ["proxy-2", "direct-2"])
-        #expect(jsonNodes[0].outboundJSON["tag"] == .string("proxy-2"))
-        #expect(jsonNodes[1].outboundJSON["tag"] == .string("direct-2"))
-    }
+        for step in 0..<3000 {
+            let before = machine.state
+            let beforeActive = before.activeRunID
 
-    @Test("SingBoxTemplateCompiler dns-remote, smartRouting2081 DNS rule & outboundPolicy")
-    func templateCompilerDNSAndOutboundPolicy() throws {
-        let raw = """
-        anytls://a:b@anytls.example.com:443?sni=anytls.example.com#AnyTLS-1
-        vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=tls&type=ws&path=%2Fws%3Fed%3D2048&sni=vless.example.com#VLESS-1
-        hysteria2://u:p@hy2.example.com:8443?sni=hy2.example.com#Hy2-1
-        """
-        let nodes = SingBoxSubscriptionParser.parse(raw, singBoxVersion: .v1_14)
-        #expect(nodes.count == 3)
+            // Generate state-aware adversarial event mix so all lifecycle transitions get dense coverage
+            let event: NetworkDiagnosticsMachine.Event = {
+                let roll = rng.nextInt(in: 0...99)
+                switch before {
+                case .untested, .completed, .stale:
+                    if roll < 45 {
+                        return .start(trigger: rng.pick(from: triggers))
+                    } else if roll < 65 {
+                        return .invalidate(rng.pick(from: invalidationReasons))
+                    } else if roll < 80 {
+                        let staleID = pickCandidateRunID(active: 0, staleBiasPercent: 100)
+                        let probe = rng.pick(from: allProbes)
+                        return rng.nextBool()
+                            ? .probeCompleted(runID: staleID, result: makeRandomProbeResult(for: probe))
+                            : .finishRun(runID: staleID, endpointSummary: "127.0.0.1:7897", elapsedMs: 12)
+                    } else if roll < 90 {
+                        let staleID = pickCandidateRunID(active: 0, staleBiasPercent: 100)
+                        return rng.nextBool()
+                            ? .probeStarted(runID: staleID, probe: rng.pick(from: allProbes))
+                            : .cancelSettled(runID: staleID)
+                    } else if roll < 95 {
+                        return .requestCancel
+                    } else {
+                        return .reset
+                    }
 
-        // 1. autoTCPFirst on mixed subscription -> proxy.default == "auto-tcp", auto-all contains all 3
-        let autoProfile = SingBoxProfileConfig(
-            listenPort: 2081,
-            routingMode: .smartRouting2081,
-            outboundPolicy: .autoTCPFirst,
-            parsedNodes: nodes
-        )
-        let autoAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: autoProfile, singBoxVersion: .v1_14))
-        guard case .object(let autoRoot) = autoAST,
-              case .object(let dnsObj) = autoRoot["dns"],
-              case .array(let dnsRules) = dnsObj["rules"],
-              case .array(let outbounds) = autoRoot["outbounds"]
-        else {
-            Issue.record("Invalid compiled AST")
-            return
-        }
-        #expect(dnsObj["final"] == .string("dns-remote"))
-        #expect(dnsRules.contains { rule in
-            guard case .object(let r) = rule, case .array(let rs) = r["rule_set"] else { return false }
-            return rs == [.string("geosite-cn")] && r["server"] == .string("dns-local")
-        })
-        if case .object(let proxy) = outbounds.first(where: {
-            if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
-            return false
-        }) {
-            #expect(proxy["default"] == .string("auto-tcp"))
-            #expect(proxy["outbounds"] == .array([
-                .string("auto-tcp"),
-                .string("auto-all"),
-                .string("AnyTLS-1"),
-                .string("VLESS-1"),
-                .string("Hy2-1")
-            ]))
-        } else {
-            Issue.record("Missing proxy selector")
-        }
+                case .running(_, _, _, let rows, _):
+                    let nextUnfinished = allProbes.first(where: { !rows[$0.rawValue].isFinished })
+                    if roll < 12 {
+                        // Start next probe (or stale/already-finished probe)
+                        let id = pickCandidateRunID(active: beforeActive, staleBiasPercent: 25)
+                        let probe = nextUnfinished ?? rng.pick(from: allProbes)
+                        return .probeStarted(runID: id, probe: probe)
+                    } else if roll < 56 {
+                        // Complete next unfinished probe (or inject stale/duplicate probeCompleted)
+                        let id = pickCandidateRunID(active: beforeActive, staleBiasPercent: 20)
+                        let probe = (rng.nextInt(in: 0...9) < 8) ? (nextUnfinished ?? rng.pick(from: allProbes)) : rng.pick(from: allProbes)
+                        return .probeCompleted(runID: id, result: makeRandomProbeResult(for: probe))
+                    } else if roll < 76 {
+                        // Attempt finishRun (hits both complete 5/5 and premature <5/5, plus stale runID)
+                        let id = pickCandidateRunID(active: beforeActive, staleBiasPercent: 20)
+                        return .finishRun(runID: id, endpointSummary: "127.0.0.1:7897", elapsedMs: rng.nextInt(in: 1...500))
+                    } else if roll < 84 {
+                        return .requestCancel
+                    } else if roll < 90 {
+                        return .invalidate(rng.pick(from: invalidationReasons))
+                    } else if roll < 95 {
+                        // Concurrent start while busy (must be rejected)
+                        return .start(trigger: rng.pick(from: triggers))
+                    } else if roll < 98 {
+                        // Spurious cancelSettled while running (must be rejected)
+                        let id = pickCandidateRunID(active: beforeActive, staleBiasPercent: 50)
+                        return .cancelSettled(runID: id)
+                    } else {
+                        return .reset
+                    }
 
-        // 2. manualSelector with valid selectedNodeTag (UDP node Hy2-1) -> proxy.default == "Hy2-1"
-        let manualProfile = SingBoxProfileConfig(
-            listenPort: 2081,
-            routingMode: .failClosed2081,
-            outboundPolicy: .manualSelector,
-            selectedNodeTag: "Hy2-1",
-            parsedNodes: nodes
-        )
-        let manualAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: manualProfile, singBoxVersion: .v1_14))
-        if case .object(let manualRoot) = manualAST,
-           case .array(let manualOutbounds) = manualRoot["outbounds"],
-           case .object(let proxy) = manualOutbounds.first(where: {
-               if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
-               return false
-           }) {
-            #expect(proxy["default"] == .string("Hy2-1"))
-        } else {
-            Issue.record("Missing proxy selector in manualSelector mode")
-        }
+                case .canceling:
+                    if roll < 42 {
+                        let id = pickCandidateRunID(active: beforeActive, staleBiasPercent: 25)
+                        return .cancelSettled(runID: id)
+                    } else if roll < 58 {
+                        return .invalidate(rng.pick(from: invalidationReasons))
+                    } else if roll < 74 {
+                        // Late finishRun while canceling (must NEVER emit notifyVerdict)
+                        let id = pickCandidateRunID(active: beforeActive, staleBiasPercent: 50)
+                        return .finishRun(runID: id, endpointSummary: "127.0.0.1:7897", elapsedMs: 50)
+                    } else if roll < 86 {
+                        let id = pickCandidateRunID(active: beforeActive, staleBiasPercent: 50)
+                        return .probeCompleted(runID: id, result: makeRandomProbeResult(for: rng.pick(from: allProbes)))
+                    } else if roll < 94 {
+                        return .start(trigger: rng.pick(from: triggers))
+                    } else if roll < 98 {
+                        return .requestCancel
+                    } else {
+                        return .reset
+                    }
+                }
+            }()
 
-        // 3. manualSelector with stale/nonexistent selectedNodeTag -> falls back to preferred TCP node (AnyTLS-1)
-        let staleManualProfile = SingBoxProfileConfig(
-            listenPort: 2081,
-            routingMode: .failClosed2081,
-            outboundPolicy: .manualSelector,
-            selectedNodeTag: "Deleted-Node",
-            parsedNodes: nodes
-        )
-        let staleAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: staleManualProfile, singBoxVersion: .v1_14))
-        if case .object(let staleRoot) = staleAST,
-           case .array(let staleOutbounds) = staleRoot["outbounds"],
-           case .object(let proxy) = staleOutbounds.first(where: {
-               if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
-               return false
-           }) {
-            #expect(proxy["default"] == .string("AnyTLS-1"))
-        } else {
-            Issue.record("Missing proxy selector in stale manualSelector mode")
-        }
+            let effects = machine.transition(event)
+            let after = machine.state
 
-        // 4. All-UDP subscription with autoTCPFirst -> proxy.default == "auto-all" and auto-tcp omitted
-        let udpOnlyNodes = SingBoxSubscriptionParser.parse(
-            "hysteria2://u:p@hy2.example.com:8443?sni=hy2.example.com#Hy2-Only\ntuic://11111111-2222-3333-4444-555555555555:pw@tuic.example.com:8443?sni=tuic.example.com#TUIC-Only"
-        )
-        let udpProfile = SingBoxProfileConfig(
-            listenPort: 2081,
-            routingMode: .failClosed2081,
-            outboundPolicy: .autoTCPFirst,
-            parsedNodes: udpOnlyNodes
-        )
-        let udpAST = try JSONValue.parse(try SingBoxTemplateCompiler.compile(profile: udpProfile, singBoxVersion: .v1_14))
-        if case .object(let udpRoot) = udpAST,
-           case .array(let udpOutbounds) = udpRoot["outbounds"],
-           case .object(let proxy) = udpOutbounds.first(where: {
-               if case .object(let o) = $0, o["tag"] == .string("proxy") { return true }
-               return false
-           }) {
-            #expect(proxy["default"] == .string("auto-all"))
-            #expect(proxy["outbounds"] == .array([
-                .string("auto-all"),
-                .string("Hy2-Only"),
-                .string("TUIC-Only")
-            ]))
-            #expect(!udpOutbounds.contains {
-                if case .object(let o) = $0, o["tag"] == .string("auto-tcp") { return true }
+            // Track newly allocated runIDs for monotonicity & stale-ID injection
+            if case .beginExecution(let allocatedID, _) = effects.first {
+                #expect(allocatedID > highestAllocatedRunID, "Step \(step): runID must increase strictly")
+                highestAllocatedRunID = allocatedID
+                previousRunIDs.append(allocatedID)
+                if previousRunIDs.count > 16 {
+                    previousRunIDs.removeFirst()
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // Invariant 1: DiagAtMostOneActiveRun
+            // -----------------------------------------------------------------
+            #expect(
+                (after.isRunning || after.isCanceling) == (after.activeRunID != 0),
+                "Step \(step): activeRunID must be non-zero iff running or canceling"
+            )
+            if before.isBusy, case .start = event {
+                #expect(after == before && effects == [.none], "Step \(step): concurrent .start while busy must be rejected")
+            }
+
+            // -----------------------------------------------------------------
+            // Invariant 2: DiagStaleCallbackRejected
+            // -----------------------------------------------------------------
+            let callbackRunID: UInt64? = {
+                switch event {
+                case .probeStarted(let id, _),
+                     .probeCompleted(let id, _),
+                     .finishRun(let id, _, _),
+                     .cancelSettled(let id):
+                    return id
+                case .start, .requestCancel, .invalidate, .reset:
+                    return nil
+                }
+            }()
+            if let callbackRunID, callbackRunID != beforeActive {
+                #expect(
+                    after == before && effects == [.none],
+                    "Step \(step): stale callback runID=\(callbackRunID) (active=\(beforeActive)) must be ignored"
+                )
+                staleCallbacksRejected += 1
+            }
+
+            // -----------------------------------------------------------------
+            // Invariant 3: DiagCancelAlwaysSettles
+            // -----------------------------------------------------------------
+            if case .canceling(let activeID, let invalidated, let prev) = before,
+               case .cancelSettled(let id) = event,
+               id == activeID
+            {
+                #expect(effects == [.notifyCancelled(runID: activeID)], "Step \(step): cancelSettled must emit notifyCancelled")
+                #expect(after.activeRunID == 0 && !after.isBusy, "Step \(step): cancelSettled must settle to inactive state")
+                if !invalidated, let prev {
+                    #expect(after == .completed(prev), "Step \(step): uninvalidated cancel must atomically restore previous result")
+                    cancelSettledToPrevious += 1
+                } else {
+                    #expect(after == .untested, "Step \(step): invalidated or fresh cancel must settle to .untested")
+                    cancelSettledToUntested += 1
+                }
+            }
+
+            // -----------------------------------------------------------------
+            // Invariant 4: DiagNoVerdictWhileCanceling
+            // -----------------------------------------------------------------
+            let emittedVerdict = effects.contains { eff in
+                if case .notifyVerdict = eff { return true }
                 return false
-            })
-        } else {
-            Issue.record("Missing proxy selector in UDP-only mode")
-        }
-
-        // 5. SingBoxProfileConfig JSON round-trip & backward compatibility for selectedNodeTag
-        let encoded = try JSONEncoder().encode(manualProfile)
-        let decoded = try JSONDecoder().decode(SingBoxProfileConfig.self, from: encoded)
-        #expect(decoded == manualProfile)
-        #expect(decoded.selectedNodeTag == "Hy2-1")
-
-        let legacyProfileJSON = Data(#"{"listenPort":2081,"routingMode":"failClosed2081"}"#.utf8)
-        let legacyDecoded = try JSONDecoder().decode(SingBoxProfileConfig.self, from: legacyProfileJSON)
-        #expect(legacyDecoded.selectedNodeTag == nil)
-        #expect(legacyDecoded.outboundPolicy == .autoTCPFirst)
-    }
-
-    @Test("Real sing-box check validates compiled failClosed2081 & smartRouting2081 across all 6 protocols")
-    func realSingBoxBinaryCheckCompiledTemplates() throws {
-        let singBoxPath = "/opt/homebrew/bin/sing-box"
-        guard FileManager.default.isExecutableFile(atPath: singBoxPath) else {
-            return
-        }
-
-        // Detect installed sing-box version
-        let versionProc = Process()
-        versionProc.executableURL = URL(fileURLWithPath: singBoxPath)
-        versionProc.arguments = ["version"]
-        let verPipe = Pipe()
-        versionProc.standardOutput = verPipe
-        versionProc.standardError = verPipe
-        try versionProc.run()
-        versionProc.waitUntilExit()
-        #expect(versionProc.terminationStatus == 0)
-        let versionText = String(data: verPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        let detectedVersion = SingBoxVersion.parse(from: versionText) ?? .v1_13
-
-        // All 6 protocols mixed, exercising colon passwords, SS /?plugin, WS ?ed=2048, and #proxy reserved tag collision
-        let rawSubscription = """
-        anytls://user:sec:ret@anytls.example.com:443?sni=anytls.example.com&fp=chrome#proxy
-        vless://11111111-2222-3333-4444-555555555555@vless.example.com:443?security=tls&type=ws&host=vless.example.com&path=%2Fws%3Fed%3D2048&sni=vless.example.com&fp=chrome#VLESS-WS-ED
-        hysteria2://hy2user:pass:word@hy2.example.com:8443?sni=hy2.example.com&mport=20000-30000&obfs=salamander&obfs-password=obfpass&pinSHA256=sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef#Hy2-Full
-        trojan://tr:pass:1@trojan.example.com:443?sni=trojan.example.com&type=ws&host=trojan.example.com&path=%2Ftr%3Fed%3D2048&fp=chrome#Trojan-WS
-        ss://YWVzLTI1Ni1nY206c3NwYXNz@ss.example.com:8388/?plugin=v2ray-plugin%3Btls#SS-Plugin
-        tuic://11111111-2222-3333-4444-555555555555:tuic:pass@tuic.example.com:8443?sni=tuic.example.com&congestion_control=bbr&alpn=h3#TUIC-Node
-        """
-
-        let allNodes = SingBoxSubscriptionParser.parse(rawSubscription, singBoxVersion: detectedVersion)
-        #expect(allNodes.count == 6)
-        #expect(allNodes[0].tag == "proxy-2")
-
-        let udpOnlyNodes = allNodes.filter(\.isUDPOnly)
-        #expect(udpOnlyNodes.count == 2)
-
-        let scenarios: [(String, SingBoxProfileConfig)] = [
-            ("failClosed-autoTCPFirst", SingBoxProfileConfig(listenPort: 2081, routingMode: .failClosed2081, outboundPolicy: .autoTCPFirst, parsedNodes: allNodes)),
-            ("smartRouting-autoTCPFirst", SingBoxProfileConfig(listenPort: 2081, routingMode: .smartRouting2081, outboundPolicy: .autoTCPFirst, parsedNodes: allNodes)),
-            ("failClosed-manualSelector", SingBoxProfileConfig(listenPort: 2081, routingMode: .failClosed2081, outboundPolicy: .manualSelector, selectedNodeTag: "Hy2-Full", parsedNodes: allNodes)),
-            ("smartRouting-manualSelector", SingBoxProfileConfig(listenPort: 2081, routingMode: .smartRouting2081, outboundPolicy: .manualSelector, selectedNodeTag: "SS-Plugin", parsedNodes: allNodes)),
-            ("failClosed-allUDP", SingBoxProfileConfig(listenPort: 2081, routingMode: .failClosed2081, outboundPolicy: .autoTCPFirst, parsedNodes: udpOnlyNodes)),
-            ("smartRouting-allUDP", SingBoxProfileConfig(listenPort: 2081, routingMode: .smartRouting2081, outboundPolicy: .autoTCPFirst, parsedNodes: udpOnlyNodes))
-        ]
-
-        for (label, profile) in scenarios {
-            let compiled = try SingBoxTemplateCompiler.compile(profile: profile, singBoxVersion: detectedVersion)
-            let proc = Process()
-            proc.executableURL = URL(fileURLWithPath: singBoxPath)
-            proc.arguments = ["check", "-c", "/dev/stdin"]
-            let inPipe = Pipe()
-            let errPipe = Pipe()
-            proc.standardInput = inPipe
-            proc.standardOutput = Pipe()
-            proc.standardError = errPipe
-            try proc.run()
-            inPipe.fileHandleForWriting.write(Data(compiled.utf8))
-            inPipe.fileHandleForWriting.closeFile()
-            proc.waitUntilExit()
-
-            let stderrStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-            #expect(proc.terminationStatus == 0, "sing-box check failed for \(label): \(stderrStr)")
-            #expect(stderrStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Unexpected stderr for \(label): \(stderrStr)")
-        }
-    }
-
-    @Test("InjectionTelemetryPacketCodec round-trip, token auth & BiDi/control sanitization (500 cases)")
-    func verifyInjectionTelemetryPacketCodecProperties() {
-        var rng = SplitMix64(seed: 0xD1A6_50C5_1001)
-        let kinds = InjectionTelemetryKind.allCases
-        let phases = InjectionTelemetryPhase.allCases
-
-        for i in 0..<500 {
-            let token = rng.next() | 1
-            let kind = kinds[Int(rng.next() % UInt64(kinds.count))]
-            let phase = phases[Int(rng.next() % UInt64(phases.count))]
-            let dirtyTarget = "api\u{202E}evil\u{0007}\n.example-\(i).com"
-            let event = InjectionTelemetryEvent(
-                id: UInt64(i + 1),
-                timestamp: Date(timeIntervalSince1970: Double(1_700_000_000 + i)),
-                kind: kind,
-                phase: phase,
-                isConnectX: (i % 3) == 0,
-                hasFakeIP: (i % 2) == 0,
-                pid: Int32(1000 + i),
-                errNo: kind.isError ? ECONNREFUSED : 0,
-                latencyMs: UInt32(i % 250),
-                suppressedCount: UInt32(i % 7),
-                fakeIPv4: 0xC612_0001 + UInt32(i),
-                port: UInt16((i % 60000) + 1),
-                processName: "Worker\u{2066}\u{001B}",
-                target: dirtyTarget,
-                detail: "ctx-\(i)\u{202D}\r\t"
-            )
-
-            let encoded = InjectionTelemetryPacketCodec.encode(event, token: token)
-            #expect(encoded.count == InjectionTelemetryPacketCodec.packetSize)
-
-            // Correct token decodes cleanly with BiDi & control chars stripped
-            let decoded = InjectionTelemetryPacketCodec.decode(encoded, expectedToken: token, sequenceID: event.id)
-            #expect(decoded != nil)
-            if let decoded {
-                #expect(decoded.kind == kind)
-                #expect(decoded.phase == phase)
-                #expect(decoded.isConnectX == event.isConnectX)
-                #expect(decoded.hasFakeIP == event.hasFakeIP)
-                #expect(decoded.pid == event.pid)
-                #expect(decoded.errNo == event.errNo)
-                #expect(decoded.latencyMs == event.latencyMs)
-                #expect(decoded.suppressedCount == event.suppressedCount)
-                #expect(decoded.fakeIPv4 == event.fakeIPv4)
-                #expect(decoded.port == event.port)
-                #expect(decoded.processName == "Worker")
-                #expect(decoded.target == "apievile.example-\(i).com".replacingOccurrences(of: "evile", with: "evil"))
-                #expect(decoded.detail == "ctx-\(i)")
+            }
+            if before.isCanceling || after.isCanceling {
+                #expect(!emittedVerdict, "Step \(step): notifyVerdict must NEVER be emitted while canceling")
+            }
+            if after.isCanceling {
+                #expect(after.verdict == nil, "Step \(step): canceling state must never expose a fresh verdict")
             }
 
-            // Wrong token MUST be rejected
-            #expect(InjectionTelemetryPacketCodec.decode(encoded, expectedToken: token ^ 0xFF) == nil)
-        }
-
-        // Corrupted length / magic / version rejected
-        #expect(InjectionTelemetryPacketCodec.decode(Data(repeating: 0, count: 128)) == nil)
-        #expect(InjectionTelemetryPacketCodec.decode(Data(repeating: 0, count: 256)) == nil)
-
-        // Exact UTF-8 boundary (23 bytes = maxLength - 1 for procName) and multibyte truncation safety
-        let exact23 = String(repeating: "a", count: 20) + "中" // 20 + 3 = 23 UTF-8 bytes
-        let over24 = String(repeating: "中", count: 12)        // 36 UTF-8 bytes -> truncates cleanly to 7 chars (21 bytes)
-        let utf8Evt = InjectionTelemetryEvent(
-            id: 99,
-            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
-            kind: .tcpProxy,
-            phase: .none,
-            pid: 1,
-            processName: exact23,
-            target: over24,
-            detail: String(repeating: "🚀", count: 20)         // 4-byte emoji truncation to 55 bytes -> 13 emojis (52 bytes)
-        )
-        let utf8Decoded = InjectionTelemetryPacketCodec.decode(
-            InjectionTelemetryPacketCodec.encode(utf8Evt, token: 0xABCD),
-            expectedToken: 0xABCD,
-            sequenceID: 99
-        )
-        #expect(utf8Decoded?.processName == exact23)
-        #expect(utf8Decoded?.target == String(repeating: "中", count: 12))
-        #expect(utf8Decoded?.detail == String(repeating: "🚀", count: 13))
-
-        // C1 controls (U+0085, U+009B, U+009D), line/para separators (U+2028/2029), and zero-width formatters stripped
-        let adversarial = "host\u{0085}\u{009B}31m\u{009D}\u{2028}\u{2029}\u{200B}\u{FEFF}\u{00AD}.example.com"
-        #expect(InjectionTelemetryPacketCodec.sanitizeText(adversarial) == "host31m.example.com")
-
-        // Diagnosis keys & category/query matching coverage
-        let v6Evt = InjectionTelemetryEvent(
-            id: 100,
-            timestamp: Date(),
-            kind: .tcpProxy,
-            phase: .socks5Handshake,
-            isConnectX: true,
-            hasFakeIP: true,
-            pid: 777,
-            fakeIPv4: 0xC612_000A,
-            port: 443,
-            processName: "Helper",
-            target: "2001:db8::1",
-            detail: "dualstack"
-        )
-        #expect(v6Evt.displayTarget == "[2001:db8::1]:443")
-        #expect(v6Evt.formattedFakeIP == "198.18.0.10")
-        #expect(v6Evt.syscallLabel == "connectx")
-        #expect(v6Evt.diagnosisKey == .tcpProxiedOK)
-        #expect(v6Evt.matches(category: .tcp, trimmedQuery: "198.18.0.10"))
-        #expect(v6Evt.matches(category: .all, trimmedQuery: "777"))
-        #expect(!v6Evt.matches(category: .dns, trimmedQuery: ""))
-    }
-
-    @Test("InjectionEventBuffer FIFO eviction, counters, filtering & ProxyEnvCodec telemetry bounds")
-    func verifyInjectionEventBufferAndEnvCodec() {
-        var buffer = InjectionEventBuffer(capacity: 4)
-        for i in 1...6 {
-            let kind: InjectionTelemetryKind = switch i {
-            case 1, 2: .tcpProxy
-            case 3: .udpBlocked
-            case 4: .tcpError
-            case 5: .execStripped
-            default: .dnsFakeIP
+            // -----------------------------------------------------------------
+            // Invariant 5: DiagInvalidationClearsFreshness
+            // -----------------------------------------------------------------
+            if case .invalidate(let reason) = event {
+                #expect(after.freshResult == nil && after.verdict == nil, "Step \(step): invalidate must clear freshness")
+                switch before {
+                case .untested:
+                    #expect(after == .untested && effects == [.none])
+                case .completed(let result):
+                    #expect(after == .stale(previous: result, reason: reason) && effects == [.none])
+                    invalidatedFromCompleted += 1
+                case .stale(let prev, _):
+                    #expect(after == .stale(previous: prev, reason: reason) && effects == [.none])
+                case .running(let activeID, _, _, _, _):
+                    #expect(after == .canceling(runID: activeID, invalidatedDuringCancel: true, previous: nil))
+                    #expect(effects == [.cancelExecution(runID: activeID)])
+                    invalidatedFromRunning += 1
+                case .canceling(let activeID, _, _):
+                    #expect(after == .canceling(runID: activeID, invalidatedDuringCancel: true, previous: nil))
+                    #expect(effects == [.none])
+                    invalidatedFromCanceling += 1
+                }
             }
-            buffer.append(
-                InjectionTelemetryEvent(
-                    id: 0,
-                    timestamp: Date(timeIntervalSince1970: Double(1_700_000_000 + i)),
-                    kind: kind,
-                    phase: kind == .tcpError ? .socks5Handshake : .none,
-                    pid: Int32(42 + i),
-                    errNo: kind == .tcpError ? ETIMEDOUT : 0,
-                    suppressedCount: i == 3 ? 5 : 0,
-                    port: 443,
-                    processName: "Antigravity",
-                    target: "host-\(i).example.com"
-                )
-            )
-        }
 
-        #expect(buffer.count == 4)
-        #expect(buffer.evictedCount == 2)
-        #expect(buffer.stats.totalEvents == 6)
-        #expect(buffer.stats.proxiedCount == 2)
-        #expect(buffer.stats.udpBlockedCount == 1)
-        #expect(buffer.stats.errorCount == 1)
-        #expect(buffer.stats.execStrippedCount == 1)
-        #expect(buffer.stats.dnsCount == 1)
-        #expect(buffer.stats.suppressedCount == 5)
+            // -----------------------------------------------------------------
+            // Invariant 6: DiagFixedFiveRows & premature finishRun rejection
+            // -----------------------------------------------------------------
+            #expect(after.displayRows.count == 5, "Step \(step): displayRows must always have 5 rows")
+            switch after {
+            case .running(_, _, _, let rows, _):
+                #expect(rows.count == 5, "Step \(step): running rows must always have 5 elements")
+            case .completed(let session):
+                #expect(session.rows.count == 5, "Step \(step): completed session must always have 5 rows")
+                #expect(session.rows.map(\.probe) == DiagnosticProbeID.allCases)
+                #expect(session.verdict == NetworkDiagnosticsMachine.reduceVerdict(from: session.rows))
+            case .untested, .canceling, .stale:
+                break
+            }
 
-        // Newest-first ordering
-        let newest = buffer.entriesNewestFirst
-        #expect(newest.map(\.id) == [6, 5, 4, 3])
-        #expect(newest.filter { $0.matches(category: .errors, query: "") }.count == 1)
-        #expect(newest.filter { $0.matches(category: .all, query: "host-5") }.count == 1)
-
-        buffer.clear()
-        #expect(buffer.isEmpty)
-        #expect(buffer.stats.totalEvents == 0)
-
-        // ProxyEnvCodec telemetry fields round-trip & reject >103-byte sun_path
-        let cfg = ProxyConfig()
-        let tokenHex = ProxyEnvCodec.formatTelemetryToken(0x0123_4567_89AB_CDEF)
-        #expect(tokenHex == "0123456789abcdef")
-        #expect(ProxyEnvCodec.parseTelemetryToken(tokenHex) == 0x0123_4567_89AB_CDEF)
-
-        let shortSock = "/tmp/hm-t.sock"
-        let encodedOK = ProxyEnvCodec.encode(config: cfg, telemetrySocketPath: shortSock, telemetryTokenHex: tokenHex)
-        let decodedOK = ProxyEnvCodec.decode(encodedOK)
-        #expect(decodedOK["HIMALAYA_TELEMETRY_SOCK"] == shortSock)
-        #expect(decodedOK["HIMALAYA_TELEMETRY_TOKEN"] == tokenHex)
-
-        let tooLongSock = "/" + String(repeating: "a", count: 105) + ".sock"
-        let encodedTooLong = ProxyEnvCodec.encode(config: cfg, telemetrySocketPath: tooLongSock, telemetryTokenHex: tokenHex)
-        let decodedTooLong = ProxyEnvCodec.decode(encodedTooLong)
-        #expect(decodedTooLong["HIMALAYA_TELEMETRY_SOCK"] == nil)
-        #expect(decodedTooLong["HIMALAYA_TELEMETRY_TOKEN"] == nil)
-    }
-
-    @Test("RuntimeCleanupPathGuard strictly blocks host apps, user data, configs, traversal & allows exact allowlist")
-    func verifyRuntimeCleanupPathGuardBoundaries() {
-        let root = "/Users/tester/Library/Application Support/Himalaya"
-        let runtimeApp = "\(root)/runtime/Antigravity.app"
-        let sock = "/var/folders/xx/yy/T/hm-t.sock"
-        let protectedSources = [
-            "/Applications/Antigravity.app",
-            "/Users/tester/Applications/Antigravity.app",
-            "/Users/tester/CustomApps/Antigravity.app"
-        ]
-
-        // 1. Exact allowlist targets MUST pass
-        #expect(
-            RuntimeCleanupPathGuard.validate(
-                candidatePath: runtimeApp,
-                kind: .runtimeBundle,
-                allowedRootPath: root,
-                expectedRuntimeAppPath: runtimeApp,
-                allowedSocketPath: sock,
-                protectedSourcePaths: protectedSources
-            ) == .allowed
-        )
-        #expect(
-            RuntimeCleanupPathGuard.validate(
-                candidatePath: "\(root)/runtime/.staging-1234-ABCD",
-                kind: .stagingDirectory,
-                allowedRootPath: root,
-                expectedRuntimeAppPath: runtimeApp,
-                allowedSocketPath: sock,
-                protectedSourcePaths: protectedSources
-            ) == .allowed
-        )
-        #expect(
-            RuntimeCleanupPathGuard.validate(
-                candidatePath: "\(root)/proxy.env",
-                kind: .proxyEnv,
-                allowedRootPath: root,
-                expectedRuntimeAppPath: runtimeApp,
-                allowedSocketPath: sock,
-                protectedSourcePaths: protectedSources
-            ) == .allowed
-        )
-        #expect(
-            RuntimeCleanupPathGuard.validate(
-                candidatePath: "\(root)/telemetry.token",
-                kind: .telemetryToken,
-                allowedRootPath: root,
-                expectedRuntimeAppPath: runtimeApp,
-                allowedSocketPath: sock,
-                protectedSourcePaths: protectedSources
-            ) == .allowed
-        )
-        #expect(
-            RuntimeCleanupPathGuard.validate(
-                candidatePath: sock,
-                kind: .telemetrySocket,
-                allowedRootPath: root,
-                expectedRuntimeAppPath: runtimeApp,
-                allowedSocketPath: sock,
-                protectedSourcePaths: protectedSources
-            ) == .allowed
-        )
-        #expect(
-            RuntimeCleanupPathGuard.validate(
-                candidatePath: "\(root)/logs/gate-last-error.json",
-                kind: .gateLastError,
-                allowedRootPath: root,
-                expectedRuntimeAppPath: runtimeApp,
-                allowedSocketPath: sock,
-                protectedSourcePaths: protectedSources
-            ) == .allowed
-        )
-
-        // 2. Host apps, user Antigravity data, Himalaya configs/sing-box/logs, traversal & wrong names MUST be rejected across ALL kinds
-        let forbiddenCandidates: [String] = [
-            "",
-            "relative/path/Antigravity.app",
-            "/Applications/Antigravity.app",
-            "/applications/Antigravity.app",
-            "/APPLICATIONS/antigravity.app/Contents",
-            "/Applications/Antigravity.app/Contents",
-            "/Users/tester/Applications/Antigravity.app",
-            "/Users/tester/applications/ANTIGRAVITY.APP",
-            "/Users/tester/CustomApps/Antigravity.app",
-            "/Users/tester/customapps/antigravity.app",
-            "/Users/tester/Library/Application Support/Antigravity",
-            "/Users/tester/Library/application support/ANTIGRAVITY",
-            "/Users/tester/Library/Application Support/Antigravity/SingletonLock",
-            "/Users/tester/Library/LaunchAgents/dev.himalaya.singbox.plist",
-            "/Users/tester/library/launchagents/dev.himalaya.singbox.plist",
-            root,
-            "\(root)/config.json",
-            "\(root)/Config.JSON",
-            "\(root)/preferences.json",
-            "\(root)/PREFERENCES.json",
-            "\(root)/sing-box",
-            "\(root)/SING-BOX/config/config.json",
-            "\(root)/sing-box/config/config.json",
-            "\(root)/updates",
-            "\(root)/logs/himalaya.log",
-            "\(root)/logs/Himalaya.LOG",
-            "\(root)/runtime/../config.json",
-            "\(root)/runtime/.staging-",
-            "\(root)/runtime/Other.app",
-            "/tmp/evil.sock",
-            "/System/Library/CoreServices/Finder.app"
-        ]
-
-        for candidate in forbiddenCandidates {
-            for kind in RuntimeCleanupTargetKind.allCases {
-                let verdict = RuntimeCleanupPathGuard.validate(
-                    candidatePath: candidate,
-                    kind: kind,
-                    allowedRootPath: root,
-                    expectedRuntimeAppPath: runtimeApp,
-                    allowedSocketPath: sock,
-                    protectedSourcePaths: protectedSources
-                )
-                #expect(!verdict.isAllowed, "Guard MUST reject \(candidate) for kind \(kind.rawValue)")
+            if case .running(let activeID, _, _, let rows, _) = before,
+               case .finishRun(let id, _, _) = event,
+               id == activeID
+            {
+                if rows.allSatisfy(\.isFinished) {
+                    guard case .completed(let session) = after else {
+                        Issue.record("Step \(step): expected .completed after all 5 probes finished")
+                        return
+                    }
+                    #expect(effects == [.notifyVerdict(runID: activeID, result: session)])
+                    switch session.verdict {
+                    case .ready: completedReadyCount += 1
+                    case .restricted: completedRestrictedCount += 1
+                    case .blocked: completedBlockedCount += 1
+                    }
+                } else {
+                    #expect(after == before && effects == [.none], "Step \(step): premature finishRun must be rejected")
+                    prematureFinishesRejected += 1
+                }
             }
         }
 
-        // Hidden .staging-*.app MUST NEVER be accepted as a runtimeBundle (prevents bundle/staging double-match)
-        #expect(
-            !RuntimeCleanupPathGuard.validate(
-                candidatePath: "\(root)/runtime/.staging-evil.app",
-                kind: .runtimeBundle,
-                allowedRootPath: root,
-                expectedRuntimeAppPath: "\(root)/runtime/.staging-evil.app",
-                allowedSocketPath: sock,
-                protectedSourcePaths: protectedSources
-            ).isAllowed
-        )
-
-        // 3. Empty/relative allowedRootPath and invalid runtime app names MUST be rejected
-        #expect(
-            !RuntimeCleanupPathGuard.validate(
-                candidatePath: runtimeApp,
-                kind: .runtimeBundle,
-                allowedRootPath: "",
-                expectedRuntimeAppPath: runtimeApp,
-                allowedSocketPath: sock
-            ).isAllowed
-        )
-        #expect(RuntimeCleanupPathGuard.isValidRuntimeAppName("Antigravity.app"))
-        #expect(RuntimeCleanupPathGuard.isValidRuntimeAppName("MockTarget.app"))
-        for badName in ["", ".", "..", ".app", ".staging-foo.app", "../sing-box", "a/b.app", "Antigravity"] {
-            #expect(!RuntimeCleanupPathGuard.isValidRuntimeAppName(badName), "Expected invalid app name: \(badName)")
-        }
+        // Assert genuine branch coverage across all lifecycle paths
+        #expect(completedReadyCount > 0)
+        #expect(completedRestrictedCount > 0)
+        #expect(completedBlockedCount > 0)
+        #expect(staleCallbacksRejected > 0)
+        #expect(prematureFinishesRejected > 0)
+        #expect(cancelSettledToPrevious > 0)
+        #expect(cancelSettledToUntested > 0)
+        #expect(invalidatedFromCompleted > 0)
+        #expect(invalidatedFromRunning > 0)
+        #expect(invalidatedFromCanceling > 0)
     }
 }
