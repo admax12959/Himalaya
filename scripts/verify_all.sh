@@ -34,16 +34,13 @@ for arg in "$@"; do
     esac
 done
 
-echo "=== Stage 1/6: Build C11 zero-TUN engine (-Wall -Wextra -Werror) ==="
-bash "${ROOT_DIR}/scripts/build_c.sh"
-
-echo "=== Stage 2/6: Generate Dark & Light app icons + menu bar templates ==="
+echo "=== Stage 1/5: Generate Dark & Light app icons + menu bar templates ==="
 swift "${ROOT_DIR}/scripts/generate_icon.swift" "${ROOT_DIR}/build/icons"
 
-echo "=== Stage 3/6: Swift 6 strict build (-warnings-as-errors) ==="
+echo "=== Stage 2/5: Swift 6 strict build (-warnings-as-errors) ==="
 swift build -Xswiftc -warnings-as-errors
 
-echo "=== Stage 4/6: Run Formal, Property, Contract & E2E tests ==="
+echo "=== Stage 3/5: Run Formal, Property, Contract & E2E tests ==="
 TEST_FLAGS=(-Xswiftc -warnings-as-errors)
 CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks"
 if [[ -d "${CLT_FRAMEWORKS}" ]]; then
@@ -51,10 +48,10 @@ if [[ -d "${CLT_FRAMEWORKS}" ]]; then
 fi
 swift test "${TEST_FLAGS[@]}"
 
-echo "=== Stage 5/6: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
+echo "=== Stage 4/5: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
 bash "${ROOT_DIR}/scripts/bundle.sh" ${EXTRA_BUNDLE_ARGS[@]+"${EXTRA_BUNDLE_ARGS[@]}"}
 
-echo "=== Stage 6/6: Verify signature, DisplayLink formal safety gate & --cli-status JSON contract ==="
+echo "=== Stage 5/5: Verify signature, DisplayLink formal safety gate & --cli-status JSON contract ==="
 codesign --verify --deep --strict "${APP_DIR}"
 bash "${ROOT_DIR}/scripts/check_displaylink_safety.sh" "${APP_EXEC}"
 
@@ -77,4 +74,4 @@ assert report.get("allOverlayScrollersOK") is True, f"allOverlayScrollersOK != T
     bash "${ROOT_DIR}/scripts/compile_and_run.sh" --auto-stop
 fi
 
-echo "=== ALL 6 STAGES PASSED ==="
+echo "=== ALL 5 STAGES PASSED ==="

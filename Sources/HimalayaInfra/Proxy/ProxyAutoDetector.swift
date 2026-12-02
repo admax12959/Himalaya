@@ -56,11 +56,12 @@ public enum ProxyAutoDetector {
         }
     }
 
+    /// Default probe specs for independent external local proxy clients (including external sing-box).
     public static let defaultSpecs: [ProbeSpec] = [
-        ProbeSpec(preset: .singBox, portMode: .mixed, socksPort: 2081, httpPort: 2081, httpsPort: 2081),
-        ProbeSpec(preset: .mihomo, portMode: .mixed, socksPort: 7890, httpPort: 7890, httpsPort: 7890),
         ProbeSpec(preset: .clashVerge, portMode: .mixed, socksPort: 7897, httpPort: 7897, httpsPort: 7897),
+        ProbeSpec(preset: .mihomo, portMode: .mixed, socksPort: 7890, httpPort: 7890, httpsPort: 7890),
         ProbeSpec(preset: .surge, portMode: .split, socksPort: 6153, httpPort: 6152, httpsPort: 6152),
+        ProbeSpec(preset: .singBox, portMode: .mixed, socksPort: 2081, httpPort: 2081, httpsPort: 2081),
         ProbeSpec(preset: .v2ray, portMode: .split, socksPort: 10808, httpPort: 10809, httpsPort: 10809)
     ]
 

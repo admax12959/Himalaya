@@ -51,18 +51,10 @@ else
     ARCH_LIST=("${HOST_ARCH}")
 fi
 
-C_ARGS=()
-if [[ "${#ARCH_LIST[@]}" -gt 1 ]]; then
-    C_ARGS+=(--universal)
-fi
-
-echo "[bundle] 1/5 Ensuring C11 artifacts..."
-bash "${ROOT_DIR}/scripts/build_c.sh" ${C_ARGS[@]+"${C_ARGS[@]}"}
-
-echo "[bundle] 2/5 Ensuring icon assets..."
+echo "[bundle] 1/4 Ensuring icon assets..."
 swift "${ROOT_DIR}/scripts/generate_icon.swift" "${BUILD_DIR}/icons"
 
-echo "[bundle] 3/5 Building ${APP_NAME} (${BUILD_CONFIG}, arches: ${ARCH_LIST[*]})..."
+echo "[bundle] 2/4 Building ${APP_NAME} (${BUILD_CONFIG}, arches: ${ARCH_LIST[*]})..."
 BUILT_BINARIES=()
 if [[ "${#ARCH_LIST[@]}" -eq 1 && -z "${ARCHES:-}" && "${UNIVERSAL}" -eq 0 ]]; then
     swift build -c "${BUILD_CONFIG}" -Xswiftc -warnings-as-errors
@@ -84,7 +76,7 @@ else
     done
 fi
 
-echo "[bundle] 4/5 Assembling ${APP_DIR}..."
+echo "[bundle] 3/4 Assembling ${APP_DIR}..."
 rm -rf "${APP_DIR}"
 mkdir -p "${APP_DIR}/Contents/MacOS" "${APP_DIR}/Contents/Resources" "${APP_DIR}/Contents/Frameworks"
 
@@ -103,11 +95,6 @@ for ARCH in "${ARCH_LIST[@]}"; do
         exit 1
     fi
 done
-
-# Embed C11 engine payloads inside Resources for RuntimeBuilder & runtime launching
-cp "${BUILD_DIR}/c/libhimalaya_proxy.dylib" "${APP_DIR}/Contents/Resources/libhimalaya_proxy.dylib"
-cp "${BUILD_DIR}/c/HimalayaGateLauncher" "${APP_DIR}/Contents/Resources/HimalayaGateLauncher"
-chmod 755 "${APP_DIR}/Contents/Resources/libhimalaya_proxy.dylib" "${APP_DIR}/Contents/Resources/HimalayaGateLauncher"
 
 # Embed icons
 cp "${BUILD_DIR}/icons/Himalaya.icns" "${APP_DIR}/Contents/Resources/Himalaya.icns"
@@ -159,7 +146,7 @@ cat > "${APP_DIR}/Contents/Info.plist" <<EOF
 </plist>
 EOF
 
-echo "[bundle] 5/5 Stripping xattrs & inside-out ad-hoc signing (TN2206) ${APP_DIR}..."
+echo "[bundle] 4/4 Stripping xattrs & inside-out ad-hoc signing (TN2206) ${APP_DIR}..."
 chmod -R u+w "${APP_DIR}"
 xattr -cr "${APP_DIR}"
 find "${APP_DIR}" -name '._*' -delete
@@ -174,8 +161,6 @@ if compgen -G "${APP_DIR}/Contents/Frameworks/*.framework" >/dev/null; then
     done
 fi
 
-codesign --force --sign - --options runtime "${APP_DIR}/Contents/Resources/libhimalaya_proxy.dylib"
-codesign --force --sign - --options runtime "${APP_DIR}/Contents/Resources/HimalayaGateLauncher"
 codesign --force --sign - --options runtime "${APP_DIR}"
 
 codesign --verify --deep --strict "${APP_DIR}"

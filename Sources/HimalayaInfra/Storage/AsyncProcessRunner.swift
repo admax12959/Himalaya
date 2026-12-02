@@ -140,7 +140,7 @@ public enum AsyncProcessRunner {
     }
 
     /// Synchronous subprocess execution with concurrent stdout/stderr pipe draining (no 64 KB pipe deadlock).
-    /// Intended only for synchronous APIs (such as `RuntimeBuilder.buildIsolatedCopy`) that run outside the cooperative pool.
+    /// Intended only for synchronous call sites that run outside the Swift cooperative pool.
     public static func runSync(
         executable: URL,
         arguments: [String] = [],

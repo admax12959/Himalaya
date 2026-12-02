@@ -281,13 +281,19 @@ public enum ProxyAwareHTTPClient {
             requestTimeout: requestTimeout,
             resourceTimeout: resourceTimeout
         )
-        defer { session.finishTasksAndInvalidate() }
-        return try await fetchBytesLimited(
-            request: request,
-            using: session,
-            allowedHosts: allowedHosts,
-            maxBytes: maxBytes
-        )
+        do {
+            let response = try await fetchBytesLimited(
+                request: request,
+                using: session,
+                allowedHosts: allowedHosts,
+                maxBytes: maxBytes
+            )
+            session.finishTasksAndInvalidate()
+            return response
+        } catch {
+            session.invalidateAndCancel()
+            throw error
+        }
     }
 
     /// Streams an HTTPS response on a caller-provided `URLSession` using chunked
@@ -744,6 +750,8 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
             lock.unlock()
             if wasCancelled {
                 cont.resume(throwing: CancellationError())
+            } else if let urlError = error as? URLError {
+                cont.resume(throwing: HTTPClientError.networkFailed("URLError(\(urlError.errorCode)): \(urlError.localizedDescription)"))
             } else {
                 cont.resume(throwing: HTTPClientError.networkFailed(error.localizedDescription))
             }
@@ -1068,6 +1076,8 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
             Self.closeAndRemove(handle: handle, fileURL: destinationURL)
             if wasCancelled {
                 cont.resume(throwing: CancellationError())
+            } else if let urlError = error as? URLError {
+                cont.resume(throwing: HTTPClientError.networkFailed("URLError(\(urlError.errorCode)): \(urlError.localizedDescription)"))
             } else {
                 cont.resume(throwing: HTTPClientError.networkFailed(error.localizedDescription))
             }

@@ -399,7 +399,7 @@ public final class AppLogCenter: Sendable {
         iso8601FractionalStyle.format(date)
     }
 
-    private static func decodeEntryLine(_ data: Data) -> AppLogEntry? {
+    private static func makeLogLineDecoder() -> JSONDecoder {
         let decoder = JSONDecoder()
         decoder.dateDecodingStrategy = .custom { decoder in
             let container = try decoder.singleValueContainer()
@@ -416,7 +416,7 @@ public final class AppLogCenter: Sendable {
             }
             throw DecodingError.dataCorruptedError(in: container, debugDescription: "Invalid timestamp in app log entry")
         }
-        return try? decoder.decode(AppLogEntry.self, from: data)
+        return decoder
     }
 
     private struct LoadedDiskLog {
@@ -441,16 +441,23 @@ public final class AppLogCenter: Sendable {
             return LoadedDiskLog(entries: [], lines: [], totalBytes: 0)
         }
 
+        let decoder = makeLogLineDecoder()
         var decodedPairs: [(entry: AppLogEntry, lineData: Data)] = []
+        var skippedCorruptLines = 0
         let newline: UInt8 = 0x0A
         for slice in rawData.split(separator: newline, omittingEmptySubsequences: true) {
             let lineWithoutNewline = Data(slice)
-            guard let entry = decodeEntryLine(lineWithoutNewline) else {
+            guard let entry = try? decoder.decode(AppLogEntry.self, from: lineWithoutNewline) else {
+                skippedCorruptLines += 1
                 continue
             }
             var lineWithNewline = lineWithoutNewline
             lineWithNewline.append(newline)
             decodedPairs.append((entry, lineWithNewline))
+        }
+
+        if skippedCorruptLines > 0 {
+            internalLogger.warning("Skipped \(skippedCorruptLines) corrupted line(s) while loading persisted app log")
         }
 
         var retained = decodedPairs

@@ -9,7 +9,7 @@ public enum PricingNetworkPolicy: Sendable, Equatable {
     case useProxy(ProxyConfig)
     /// Connect directly via HTTPS without proxy.
     case direct
-    /// Fail-closed policy (e.g. managed sing-box stopped in `failClosed2081` mode):
+    /// Fail-closed policy (when proxy routing is strictly required and unavailable):
     /// MUST NOT issue any network request; immediately throws `PricingRefreshError.blockedFailClosed`.
     case blockedFailClosed
 }

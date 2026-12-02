@@ -1,6 +1,7 @@
 public import Foundation
 public import HimalayaCore
 import Darwin
+import os
 
 public struct ProxyHealthReport: Codable, Sendable, Equatable {
     public let isHealthy: Bool
@@ -44,6 +45,12 @@ public enum ProxyHealthProbe {
         case unreachable
     }
 
+    private static let probeQueue = DispatchQueue(
+        label: "dev.himalaya.infra.proxy.probe",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
+
     public static func probe(config: ProxyConfig, timeoutMs: Int = 1200) async -> ProxyHealthReport {
         do {
             try config.validate()
@@ -77,6 +84,17 @@ public enum ProxyHealthProbe {
         let socksResult = await socksTask
         let httpOK = await httpTask
         let httpsOK = await separateHttpsTask ?? httpOK
+
+        if Task.isCancelled {
+            return ProxyHealthReport(
+                isHealthy: false,
+                latencyMs: nil,
+                socksReachable: false,
+                httpReachable: false,
+                httpsReachable: false,
+                errorSummary: "Cancelled"
+            )
+        }
 
         switch socksResult {
         case .reachable(let latency):
@@ -156,47 +174,166 @@ public enum ProxyHealthProbe {
     }
 
     public static func probeSocks5(host: String, port: Int, timeoutMs: Int = 1000) async -> SocksProbeOutcome {
-        await Task.detached(priority: .userInitiated) {
-            probeSocks5Sync(host: host, port: port, timeoutMs: timeoutMs)
-        }.value
+        let cancelPipe = ProbeCancelPipe()
+        if Task.isCancelled {
+            cancelPipe.cancel()
+            cancelPipe.close()
+            return .unreachable
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                probeQueue.async {
+                    defer { cancelPipe.close() }
+                    let outcome = probeSocks5Sync(
+                        host: host,
+                        port: port,
+                        timeoutMs: timeoutMs,
+                        cancelPipe: cancelPipe
+                    )
+                    continuation.resume(returning: outcome)
+                }
+            }
+        } onCancel: {
+            cancelPipe.cancel()
+        }
     }
 
     public static func probeTCP(host: String, port: Int, timeoutMs: Int = 800) async -> Bool {
-        await Task.detached(priority: .userInitiated) {
-            guard let fd = connectWithTimeout(host: host, port: port, timeoutMs: timeoutMs) else {
-                return false
+        let cancelPipe = ProbeCancelPipe()
+        if Task.isCancelled {
+            cancelPipe.cancel()
+            cancelPipe.close()
+            return false
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                probeQueue.async {
+                    defer { cancelPipe.close() }
+                    let deadline = CFAbsoluteTimeGetCurrent() + Double(max(1, timeoutMs)) / 1000.0
+                    guard let fd = connectWithTimeout(
+                        host: host,
+                        port: port,
+                        deadline: deadline,
+                        cancelPipe: cancelPipe
+                    ) else {
+                        continuation.resume(returning: false)
+                        return
+                    }
+                    _ = Darwin.close(fd)
+                    continuation.resume(returning: true)
+                }
             }
-            _ = close(fd)
-            return true
-        }.value
+        } onCancel: {
+            cancelPipe.cancel()
+        }
+    }
+
+    // MARK: - Cooperative Cancel Wake Pipe
+
+    private final class ProbeCancelPipe: Sendable {
+        private struct State: Sendable {
+            var readFD: Int32
+            var writeFD: Int32
+            var cancelled: Bool
+        }
+
+        private let state: OSAllocatedUnfairLock<State>
+
+        init() {
+            var fds: [Int32] = [-1, -1]
+            if Darwin.pipe(&fds) == 0 {
+                for fd in fds {
+                    let flags = fcntl(fd, F_GETFL, 0)
+                    if flags >= 0 {
+                        _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+                    }
+                    _ = fcntl(fd, F_SETFD, FD_CLOEXEC)
+                }
+                self.state = OSAllocatedUnfairLock(
+                    initialState: State(readFD: fds[0], writeFD: fds[1], cancelled: false)
+                )
+            } else {
+                self.state = OSAllocatedUnfairLock(
+                    initialState: State(readFD: -1, writeFD: -1, cancelled: false)
+                )
+            }
+        }
+
+        var isCancelled: Bool {
+            state.withLock { $0.cancelled }
+        }
+
+        var readFD: Int32 {
+            state.withLock { $0.readFD }
+        }
+
+        func cancel() {
+            state.withLock { st in
+                st.cancelled = true
+                if st.writeFD >= 0 {
+                    var byte: UInt8 = 1
+                    _ = Darwin.write(st.writeFD, &byte, 1)
+                }
+            }
+        }
+
+        func close() {
+            state.withLock { st in
+                if st.writeFD >= 0 {
+                    _ = Darwin.close(st.writeFD)
+                    st.writeFD = -1
+                }
+                if st.readFD >= 0 {
+                    _ = Darwin.close(st.readFD)
+                    st.readFD = -1
+                }
+            }
+        }
+
+        deinit {
+            close()
+        }
     }
 
     // MARK: - Synchronous POSIX Socket Probing
 
-    private static func probeSocks5Sync(host: String, port: Int, timeoutMs: Int) -> SocksProbeOutcome {
+    private static func probeSocks5Sync(
+        host: String,
+        port: Int,
+        timeoutMs: Int,
+        cancelPipe: ProbeCancelPipe
+    ) -> SocksProbeOutcome {
+        guard !cancelPipe.isCancelled else { return .unreachable }
+        let clampedTimeoutMs = max(1, timeoutMs)
         let start = CFAbsoluteTimeGetCurrent()
-        guard let fd = connectWithTimeout(host: host, port: port, timeoutMs: timeoutMs) else {
+        let deadline = start + Double(clampedTimeoutMs) / 1000.0
+
+        guard let fd = connectWithTimeout(host: host, port: port, deadline: deadline, cancelPipe: cancelPipe) else {
             return .unreachable
         }
-        defer { _ = close(fd) }
+        defer { _ = Darwin.close(fd) }
 
         var greeting: [UInt8] = [0x05, 0x01, 0x00]
-        guard sendAll(fd: fd, bytes: &greeting, timeoutMs: timeoutMs) else {
+        guard sendAll(fd: fd, bytes: &greeting, deadline: deadline, cancelPipe: cancelPipe) else {
             return .unreachable
         }
 
         var reply = [UInt8](repeating: 0, count: 2)
-        guard recvExact(fd: fd, into: &reply, timeoutMs: timeoutMs) else {
+        guard recvExact(fd: fd, into: &reply, deadline: deadline, cancelPipe: cancelPipe) else {
+            guard !cancelPipe.isCancelled else { return .unreachable }
             // Some HTTP-only proxies close or stall on binary SOCKS5 greeting; test HTTP probe to distinguish
-            if isLikelyHTTPProxy(host: host, port: port, timeoutMs: min(timeoutMs, 500)) {
+            let fallbackDeadline = CFAbsoluteTimeGetCurrent() + Double(min(clampedTimeoutMs, 500)) / 1000.0
+            if isLikelyHTTPProxy(host: host, port: port, deadline: fallbackDeadline, cancelPipe: cancelPipe) {
                 return .httpOnlyPort
             }
             return .unreachable
         }
 
         if reply[0] != 0x05 {
+            guard !cancelPipe.isCancelled else { return .unreachable }
+            let fallbackDeadline = CFAbsoluteTimeGetCurrent() + Double(min(clampedTimeoutMs, 500)) / 1000.0
             if reply[0] == UInt8(ascii: "H") || reply[0] == UInt8(ascii: "<") ||
-               isLikelyHTTPProxy(host: host, port: port, timeoutMs: min(timeoutMs, 500)) {
+               isLikelyHTTPProxy(host: host, port: port, deadline: fallbackDeadline, cancelPipe: cancelPipe) {
                 return .httpOnlyPort
             }
             return .unreachable
@@ -209,20 +346,31 @@ public enum ProxyHealthProbe {
         return .reachable(latencyMs: elapsedMs)
     }
 
-    private static func isLikelyHTTPProxy(host: String, port: Int, timeoutMs: Int) -> Bool {
-        guard let fd = connectWithTimeout(host: host, port: port, timeoutMs: timeoutMs) else {
+    private static func isLikelyHTTPProxy(
+        host: String,
+        port: Int,
+        deadline: CFAbsoluteTime,
+        cancelPipe: ProbeCancelPipe
+    ) -> Bool {
+        guard !cancelPipe.isCancelled else { return false }
+        guard let fd = connectWithTimeout(host: host, port: port, deadline: deadline, cancelPipe: cancelPipe) else {
             return false
         }
-        defer { _ = close(fd) }
+        defer { _ = Darwin.close(fd) }
         var req = Array("GET http://localhost/ HTTP/1.0\r\nHost: localhost\r\n\r\n".utf8)
-        guard sendAll(fd: fd, bytes: &req, timeoutMs: timeoutMs) else { return false }
+        guard sendAll(fd: fd, bytes: &req, deadline: deadline, cancelPipe: cancelPipe) else { return false }
         var header = [UInt8](repeating: 0, count: 4)
-        guard recvExact(fd: fd, into: &header, timeoutMs: timeoutMs) else { return false }
+        guard recvExact(fd: fd, into: &header, deadline: deadline, cancelPipe: cancelPipe) else { return false }
         return String(bytes: header, encoding: .ascii) == "HTTP"
     }
 
-    private static func connectWithTimeout(host: String, port: Int, timeoutMs: Int) -> Int32? {
-        guard (1...65535).contains(port) else { return nil }
+    private static func connectWithTimeout(
+        host: String,
+        port: Int,
+        deadline: CFAbsoluteTime,
+        cancelPipe: ProbeCancelPipe
+    ) -> Int32? {
+        guard !cancelPipe.isCancelled, (1...65535).contains(port) else { return nil }
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
         hints.ai_family = AF_UNSPEC
@@ -238,6 +386,9 @@ public enum ProxyHealthProbe {
 
         var cur: UnsafeMutablePointer<addrinfo>? = first
         while let info = cur {
+            if cancelPipe.isCancelled || CFAbsoluteTimeGetCurrent() >= deadline {
+                return nil
+            }
             let fd = socket(info.pointee.ai_family, info.pointee.ai_socktype, info.pointee.ai_protocol)
             if fd >= 0 {
                 var one: Int32 = 1
@@ -251,7 +402,7 @@ public enum ProxyHealthProbe {
                     return fd
                 }
                 if errno == EINPROGRESS {
-                    if waitPoll(fd: fd, events: Int16(POLLOUT), timeoutMs: timeoutMs) {
+                    if waitPoll(fd: fd, events: Int16(POLLOUT), deadline: deadline, cancelPipe: cancelPipe) {
                         var soErr: Int32 = 0
                         var len = socklen_t(MemoryLayout<Int32>.size)
                         if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0 {
@@ -260,37 +411,83 @@ public enum ProxyHealthProbe {
                         }
                     }
                 }
-                _ = close(fd)
+                _ = Darwin.close(fd)
             }
             cur = info.pointee.ai_next
         }
         return nil
     }
 
-    private static func waitPoll(fd: Int32, events: Int16, timeoutMs: Int) -> Bool {
-        var pfd = pollfd(fd: fd, events: events, revents: 0)
+    private static func waitPoll(
+        fd: Int32,
+        events: Int16,
+        deadline: CFAbsoluteTime,
+        cancelPipe: ProbeCancelPipe
+    ) -> Bool {
+        let cancelFD = cancelPipe.readFD
         while true {
-            let rc = poll(&pfd, 1, Int32(timeoutMs))
-            if rc < 0 {
-                if errno == EINTR { continue }
+            if cancelPipe.isCancelled {
                 return false
             }
-            if rc == 0 { return false }
-            if (pfd.revents & Int16(POLLERR | POLLNVAL)) != 0 { return false }
-            if (events & Int16(POLLIN)) != 0 {
-                return (pfd.revents & Int16(POLLIN | POLLHUP)) != 0
+            let remainingSeconds = deadline - CFAbsoluteTimeGetCurrent()
+            if remainingSeconds <= 0 {
+                return false
             }
-            if (events & Int16(POLLOUT)) != 0 {
-                return (pfd.revents & Int16(POLLOUT)) != 0 && (pfd.revents & Int16(POLLHUP)) == 0
+            let remainingMs = Int32(min(Double(Int32.max), max(1.0, ceil(remainingSeconds * 1000.0))))
+
+            if cancelFD >= 0 {
+                var pfds: [pollfd] = [
+                    pollfd(fd: fd, events: events, revents: 0),
+                    pollfd(fd: cancelFD, events: Int16(POLLIN), revents: 0)
+                ]
+                let rc = poll(&pfds, nfds_t(pfds.count), remainingMs)
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if rc == 0 { return false }
+                if pfds[1].revents != 0 || cancelPipe.isCancelled {
+                    return false
+                }
+                return evaluatePollRevents(pfds[0].revents, requested: events)
+            } else {
+                var pfd = pollfd(fd: fd, events: events, revents: 0)
+                let sliceMs = min(remainingMs, 50)
+                let rc = poll(&pfd, 1, sliceMs)
+                if rc < 0 {
+                    if errno == EINTR { continue }
+                    return false
+                }
+                if rc == 0 {
+                    continue
+                }
+                return evaluatePollRevents(pfd.revents, requested: events)
             }
-            return false
         }
     }
 
-    private static func sendAll(fd: Int32, bytes: inout [UInt8], timeoutMs: Int) -> Bool {
+    private static func evaluatePollRevents(_ revents: Int16, requested events: Int16) -> Bool {
+        if (revents & Int16(POLLERR | POLLNVAL)) != 0 { return false }
+        if (events & Int16(POLLIN)) != 0 {
+            return (revents & Int16(POLLIN | POLLHUP)) != 0
+        }
+        if (events & Int16(POLLOUT)) != 0 {
+            return (revents & Int16(POLLOUT)) != 0 && (revents & Int16(POLLHUP)) == 0
+        }
+        return false
+    }
+
+    private static func sendAll(
+        fd: Int32,
+        bytes: inout [UInt8],
+        deadline: CFAbsoluteTime,
+        cancelPipe: ProbeCancelPipe
+    ) -> Bool {
         var sent = 0
         while sent < bytes.count {
-            guard waitPoll(fd: fd, events: Int16(POLLOUT), timeoutMs: timeoutMs) else { return false }
+            guard waitPoll(fd: fd, events: Int16(POLLOUT), deadline: deadline, cancelPipe: cancelPipe) else {
+                return false
+            }
             let n = bytes.withUnsafeBytes { ptr in
                 send(fd, ptr.baseAddress!.advanced(by: sent), bytes.count - sent, 0)
             }
@@ -304,11 +501,18 @@ public enum ProxyHealthProbe {
         return true
     }
 
-    private static func recvExact(fd: Int32, into buffer: inout [UInt8], timeoutMs: Int) -> Bool {
+    private static func recvExact(
+        fd: Int32,
+        into buffer: inout [UInt8],
+        deadline: CFAbsoluteTime,
+        cancelPipe: ProbeCancelPipe
+    ) -> Bool {
         let total = buffer.count
         var got = 0
         while got < total {
-            guard waitPoll(fd: fd, events: Int16(POLLIN), timeoutMs: timeoutMs) else { return false }
+            guard waitPoll(fd: fd, events: Int16(POLLIN), deadline: deadline, cancelPipe: cancelPipe) else {
+                return false
+            }
             let n = buffer.withUnsafeMutableBytes { ptr in
                 recv(fd, ptr.baseAddress!.advanced(by: got), total - got, 0)
             }

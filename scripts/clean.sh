@@ -19,7 +19,7 @@ Usage: $(basename "$0") [--keep-app | --all] [--dry-run] [--help]
 Clean intermediate build artifacts to keep local disk usage lean (AGENTS.md §4).
 
 Options:
-  --keep-app   (default) Remove .build/, build/c/, build/icons/, build/snapshots/, build/dmg_stage/
+  --keep-app   (default) Remove .build/, build/icons/, build/snapshots/, build/dmg_stage/
                while preserving build/${APP_NAME}.app and build/${APP_NAME}.dmg*.
   --all        Remove all build artifacts including build/${APP_NAME}.app and build/${APP_NAME}.dmg*.
   --dry-run    Show what would be removed and estimated reclaimable space without deleting.
@@ -89,7 +89,6 @@ if [[ "${MODE}" == "all" ]]; then
 else
     TARGETS=(
         "${ROOT_DIR}/.build"
-        "${BUILD_DIR}/c"
         "${BUILD_DIR}/icons"
         "${BUILD_DIR}/snapshots"
         "${BUILD_DIR}/dmg_stage"
