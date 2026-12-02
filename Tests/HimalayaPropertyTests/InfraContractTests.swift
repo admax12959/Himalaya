@@ -905,13 +905,17 @@ struct InfraContractTests {
         let copiedJS = try String(contentsOf: runtimeApp.appendingPathComponent("Contents/Resources/bin/chrome-devtools.js"), encoding: .utf8)
         #expect(copiedJS.contains("console.log('ok')"))
 
-        // Manifest written with schemaVersion == 2
+        // Manifest written with schemaVersion == 3, hostAppVersion & payloadsDigest
         let manifestURL = runtimeApp.appendingPathComponent("Contents/Resources/\(RuntimeBuilder.runtimeManifestFileName)")
         let manifest = try AtomicFileStore.readJSON(RuntimeManifest.self, from: manifestURL)
+        let expectedPayloadsDigest = try #require(RuntimeBuilder.computePayloadsDigest(for: payloads))
         #expect(manifest.schemaVersion == RuntimeBuilder.runtimeManifestSchemaVersion)
-        #expect(manifest.schemaVersion == 2)
+        #expect(manifest.schemaVersion == 3)
         #expect(manifest.sourceShortVersion == "1.2.3")
         #expect(manifest.sourceBundleVersion == "42")
+        #expect(manifest.hostAppVersion == RuntimeBuilder.currentHostAppVersion())
+        #expect(manifest.payloadsDigest == expectedPayloadsDigest)
+        #expect(manifest.payloadsDigest.count == 64)
 
         // Real executable bound to original CFBundleIdentifier
         let realExecURL = runtimeApp.appendingPathComponent("Contents/MacOS/MockTarget.real")
@@ -923,8 +927,48 @@ struct InfraContractTests {
         #expect(codesignInfo.exitCode == 0)
         #expect((codesignInfo.stderr + codesignInfo.stdout).contains("Identifier=dev.himalaya.mock.runtime"))
 
-        // Freshness check returns true while source is unchanged
+        // Freshness check returns true while source, hostAppVersion, and payloads are unchanged
         #expect(await builder.isRuntimeUpToDate(sourceAppURL: sourceApp, runtimeAppURL: runtimeApp) == true)
+        #expect(await builder.isRuntimeUpToDate(sourceAppURL: sourceApp, runtimeAppURL: runtimeApp, payloads: payloads) == true)
+
+        // Updating hostAppVersion (simulating Himalaya self-update) invalidates freshness check
+        #expect(
+            await builder.isRuntimeUpToDate(
+                sourceAppURL: sourceApp,
+                runtimeAppURL: runtimeApp,
+                payloads: payloads,
+                hostAppVersion: "9.9.9+999"
+            ) == false
+        )
+
+        // Updating either C11 payload (simulating dylib/launcher update) invalidates freshness check
+        let mutatedDylibURL = dir.appendingPathComponent("mutated_libhimalaya_proxy.dylib")
+        var mutatedDylibData = try Data(contentsOf: dylibURL)
+        mutatedDylibData.append(0x5A)
+        try AtomicFileStore.writeAtomically(mutatedDylibData, to: mutatedDylibURL, permissions: 0o755)
+        let mutatedDylibPayloads = RuntimePayloads(interposeDylibURL: mutatedDylibURL, gateLauncherURL: launcherURL)
+        #expect(RuntimeBuilder.computePayloadsDigest(for: mutatedDylibPayloads) != expectedPayloadsDigest)
+        #expect(
+            await builder.isRuntimeUpToDate(
+                sourceAppURL: sourceApp,
+                runtimeAppURL: runtimeApp,
+                payloads: mutatedDylibPayloads
+            ) == false
+        )
+
+        let mutatedLauncherURL = dir.appendingPathComponent("mutated_HimalayaGateLauncher")
+        var mutatedLauncherData = try Data(contentsOf: launcherURL)
+        mutatedLauncherData.append(0xA5)
+        try AtomicFileStore.writeAtomically(mutatedLauncherData, to: mutatedLauncherURL, permissions: 0o755)
+        let mutatedLauncherPayloads = RuntimePayloads(interposeDylibURL: dylibURL, gateLauncherURL: mutatedLauncherURL)
+        #expect(RuntimeBuilder.computePayloadsDigest(for: mutatedLauncherPayloads) != expectedPayloadsDigest)
+        #expect(
+            await builder.isRuntimeUpToDate(
+                sourceAppURL: sourceApp,
+                runtimeAppURL: runtimeApp,
+                payloads: mutatedLauncherPayloads
+            ) == false
+        )
 
         // Updating source executable mtime invalidates freshness check
         let futureDate = Date().addingTimeInterval(10)

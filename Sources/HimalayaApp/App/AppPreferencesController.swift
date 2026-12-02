@@ -149,6 +149,13 @@ public final class AppPreferencesController {
         if enableDiskPersistence {
             AppLogCenter.shared.minimumLevel = initial.logLevel
         }
+
+        if enableDiskPersistence
+            && overridePreferences == nil
+            && Bundle.main.bundlePath.hasSuffix(".app")
+        {
+            reconcileLaunchAtLoginWithSystem(persistedEnabled: initial.launchAtLogin)
+        }
     }
 
     /// Computed immutable snapshot for disk serialization and `--cli-status`.
@@ -231,6 +238,87 @@ public final class AppPreferencesController {
             launchAtLoginError = error.localizedDescription
             launchAtLogin = lastCommittedLaunchAtLogin
         }
+    }
+
+    /// Reconciles persisted `launchAtLogin` with `SMAppService.mainApp` inside a real `.app` bundle.
+    /// Ad-hoc self-updates change the app CDHash and can silently invalidate the macOS login item;
+    /// attempts one automatic re-registration and never masquerades as enabled if repair fails.
+    private func reconcileLaunchAtLoginWithSystem(persistedEnabled: Bool) {
+        let systemEnabled = systemBridge.isLaunchAtLoginEnabled()
+        guard systemEnabled != persistedEnabled else { return }
+
+        isApplyingLaunchAtLogin = true
+        defer { isApplyingLaunchAtLogin = false }
+
+        if persistedEnabled {
+            switch systemBridge.setLaunchAtLogin(true) {
+            case .success:
+                if systemBridge.isLaunchAtLoginEnabled() {
+                    launchAtLogin = true
+                    lastCommittedLaunchAtLogin = true
+                    launchAtLoginError = nil
+                    Self.logger.info("Re-registered launch at login with SMAppService after status drift")
+                    AppLogCenter.shared.info(
+                        category: .system,
+                        source: "AppPreferencesController",
+                        "Launch at login re-registered automatically after SMAppService status mismatch"
+                    )
+                } else {
+                    launchAtLogin = false
+                    lastCommittedLaunchAtLogin = false
+                    launchAtLoginError = launchAtLoginReconcileFailureMessage(detail: nil)
+                    Self.logger.warning(
+                        "Launch at login re-registration did not reach .enabled status; resetting toggle to false"
+                    )
+                    AppLogCenter.shared.warning(
+                        category: .system,
+                        source: "AppPreferencesController",
+                        "Launch at login remained inactive after re-registration attempt (requires System Settings approval)"
+                    )
+                }
+            case .failure(let error):
+                launchAtLogin = false
+                lastCommittedLaunchAtLogin = false
+                launchAtLoginError = launchAtLoginReconcileFailureMessage(detail: error.localizedDescription)
+                Self.logger.warning(
+                    "Launch at login re-registration failed after status drift: \(error.localizedDescription, privacy: .public)"
+                )
+                AppLogCenter.shared.warning(
+                    category: .system,
+                    source: "AppPreferencesController",
+                    "Launch at login re-registration failed after SMAppService status mismatch: \(error.localizedDescription)"
+                )
+            }
+        } else {
+            launchAtLogin = true
+            lastCommittedLaunchAtLogin = true
+            launchAtLoginError = nil
+            Self.logger.info("Synced launch at login preference to enabled to match SMAppService status")
+            AppLogCenter.shared.info(
+                category: .system,
+                source: "AppPreferencesController",
+                "Launch at login synced to enabled from macOS SMAppService status"
+            )
+        }
+    }
+
+    private func launchAtLoginReconcileFailureMessage(detail: String?) -> String {
+        let base: String = switch ResolvedLanguage.resolve(language) {
+        case .en:
+            "Launch at login could not be restored automatically after update. Please re-enable it in Settings or macOS Login Items."
+        case .zhHans:
+            "更新后未能自动恢复开机自启，请重新开启或在系统设置的「登录项」中允许 Himalaya。"
+        case .zhHant:
+            "更新後未能自動恢復開機自啟，請重新開啟或在系統設定的「登入項目」中允許 Himalaya。"
+        case .ja:
+            "アップデート後にログイン時の自動起動を復元できませんでした。設定または macOS のログイン項目で再度有効にしてください。"
+        case .de:
+            "Anmeldeobjekt konnte nach dem Update nicht automatisch wiederhergestellt werden. Bitte in den Einstellungen oder macOS-Anmeldeobjekten erneut aktivieren."
+        }
+        guard let detail, !detail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+            return base
+        }
+        return "\(base) (\(detail))"
     }
 
     private func applyLogLevelChange(from oldValue: AppLogLevel, to newValue: AppLogLevel) {

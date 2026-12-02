@@ -1,5 +1,6 @@
 public import Foundation
 public import HimalayaCore
+import CryptoKit
 import Darwin
 import os
 
@@ -63,19 +64,25 @@ public struct RuntimeManifest: Codable, Sendable, Equatable {
     public let sourceShortVersion: String
     public let sourceBundleVersion: String
     public let sourceExecutableMtime: Double
+    public let hostAppVersion: String
+    public let payloadsDigest: String
 
     public init(
         schemaVersion: Int,
         sourcePath: String,
         sourceShortVersion: String,
         sourceBundleVersion: String,
-        sourceExecutableMtime: Double
+        sourceExecutableMtime: Double,
+        hostAppVersion: String,
+        payloadsDigest: String
     ) {
         self.schemaVersion = schemaVersion
         self.sourcePath = sourcePath
         self.sourceShortVersion = sourceShortVersion
         self.sourceBundleVersion = sourceBundleVersion
         self.sourceExecutableMtime = sourceExecutableMtime
+        self.hostAppVersion = hostAppVersion
+        self.payloadsDigest = payloadsDigest
     }
 }
 
@@ -101,7 +108,7 @@ public enum RuntimeBuilderError: Error, Sendable, Equatable, LocalizedError {
 /// 64 KB pipe deadlocks. Hot proxy updates write only external `proxy.env`, keeping
 /// `codesign --verify --deep --strict` permanently valid.
 public struct RuntimeBuilder: Sendable {
-    public static let runtimeManifestSchemaVersion = 2
+    public static let runtimeManifestSchemaVersion = 3
     public static let runtimeManifestFileName = "himalaya-runtime-manifest.json"
 
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "RuntimeBuilder")
@@ -109,6 +116,68 @@ public struct RuntimeBuilder: Sendable {
 
     public init(paths: AppSupportPaths = AppSupportPaths()) {
         self.paths = paths
+    }
+
+    /// Returns the current host app version identifier (`<CFBundleShortVersionString>+<CFBundleVersion>`)
+    /// recorded in `RuntimeManifest` so Himalaya self-updates automatically invalidate stale runtime copies.
+    public static func currentHostAppVersion(bundle: Bundle = .main) -> String {
+        let rawShort = (bundle.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let shortVersion = (rawShort?.isEmpty == false) ? rawShort! : "dev"
+        let rawBuild = (bundle.object(forInfoDictionaryKey: "CFBundleVersion") as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        let buildNumber = (rawBuild?.isEmpty == false) ? rawBuild! : "0"
+        return "\(shortVersion)+\(buildNumber)"
+    }
+
+    /// Computes a combined streaming SHA-256 hex digest over `libhimalaya_proxy.dylib` and `HimalayaGateLauncher`.
+    /// Domain-separates each file with its label and byte length so content boundaries are unambiguous.
+    public static func computePayloadsDigest(for payloads: RuntimePayloads) -> String? {
+        var hasher = SHA256()
+        let entries: [(label: String, url: URL)] = [
+            ("libhimalaya_proxy.dylib", payloads.interposeDylibURL),
+            ("HimalayaGateLauncher", payloads.gateLauncherURL)
+        ]
+
+        for entry in entries {
+            hasher.update(data: Data(entry.label.utf8))
+            hasher.update(data: Data([0]))
+
+            do {
+                let handle = try FileHandle(forReadingFrom: entry.url)
+                defer {
+                    do {
+                        try handle.close()
+                    } catch {
+                        Self.logger.debug(
+                            "Failed closing payload file handle \(entry.url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                        )
+                    }
+                }
+
+                var byteCount: UInt64 = 0
+                while true {
+                    guard let chunk = try handle.read(upToCount: 65_536), !chunk.isEmpty else {
+                        break
+                    }
+                    hasher.update(data: chunk)
+                    byteCount &+= UInt64(chunk.count)
+                }
+
+                var bigEndianCount = byteCount.bigEndian
+                withUnsafeBytes(of: &bigEndianCount) { raw in
+                    hasher.update(bufferPointer: raw)
+                }
+            } catch {
+                Self.logger.warning(
+                    "Failed computing SHA-256 digest for runtime payload \(entry.label, privacy: .public) at \(entry.url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+                return nil
+            }
+        }
+
+        let digest = hasher.finalize()
+        return digest.map { String(format: "%02x", $0) }.joined()
     }
 
     public func buildIsolatedCopy(
@@ -141,9 +210,15 @@ public struct RuntimeBuilder: Sendable {
         )
     }
 
-    /// Checks whether the isolated runtime copy is fresh, carries valid merged entitlements
-    /// (preserving `allow-jit` whenever the source app requires it), and passes strict signature verification.
-    public func isRuntimeUpToDate(sourceAppURL: URL, runtimeAppURL: URL) async -> Bool {
+    /// Checks whether the isolated runtime copy is fresh (matching both source app metadata and
+    /// host app version / C11 payloads digest), carries valid merged entitlements (preserving
+    /// `allow-jit` whenever the source app requires it), and passes strict signature verification.
+    public func isRuntimeUpToDate(
+        sourceAppURL: URL,
+        runtimeAppURL: URL,
+        payloads: RuntimePayloads? = RuntimePayloads.locateDefault(),
+        hostAppVersion: String = RuntimeBuilder.currentHostAppVersion()
+    ) async -> Bool {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sourceAppURL.path),
               fm.fileExists(atPath: runtimeAppURL.path)
@@ -157,7 +232,12 @@ public struct RuntimeBuilder: Sendable {
 
         guard let manifest = try? AtomicFileStore.readJSON(RuntimeManifest.self, from: manifestURL),
               manifest.schemaVersion == Self.runtimeManifestSchemaVersion,
-              let expected = buildManifest(for: sourceAppURL)
+              !manifest.payloadsDigest.isEmpty,
+              let expected = buildManifest(
+                  for: sourceAppURL,
+                  payloads: payloads,
+                  hostAppVersion: hostAppVersion
+              )
         else {
             return false
         }
@@ -165,8 +245,17 @@ public struct RuntimeBuilder: Sendable {
         guard manifest.sourcePath == expected.sourcePath,
               manifest.sourceShortVersion == expected.sourceShortVersion,
               manifest.sourceBundleVersion == expected.sourceBundleVersion,
-              abs(manifest.sourceExecutableMtime - expected.sourceExecutableMtime) < 0.001
+              abs(manifest.sourceExecutableMtime - expected.sourceExecutableMtime) < 0.001,
+              manifest.hostAppVersion == expected.hostAppVersion
         else {
+            return false
+        }
+
+        if payloads != nil {
+            guard manifest.payloadsDigest == expected.payloadsDigest else {
+                return false
+            }
+        } else if Bundle.main.bundlePath.hasSuffix(".app") {
             return false
         }
 
@@ -414,7 +503,8 @@ public struct RuntimeBuilder: Sendable {
             let entTempDir = try prepareStage3Artifacts(
                 sourceAppURL: sourceAppURL,
                 stagedAppURL: prep.stagedAppURL,
-                stagingDir: prep.stagingDir
+                stagingDir: prep.stagingDir,
+                payloads: payloads
             )
             _ = machine.transition(event: .stageSucceeded)
 
@@ -509,7 +599,8 @@ public struct RuntimeBuilder: Sendable {
             let entTempDir = try prepareStage3Artifacts(
                 sourceAppURL: sourceAppURL,
                 stagedAppURL: prep.stagedAppURL,
-                stagingDir: prep.stagingDir
+                stagingDir: prep.stagingDir,
+                payloads: payloads
             )
             _ = machine.transition(event: .stageSucceeded)
 
@@ -815,7 +906,8 @@ public struct RuntimeBuilder: Sendable {
     private func prepareStage3Artifacts(
         sourceAppURL: URL,
         stagedAppURL: URL,
-        stagingDir: URL
+        stagingDir: URL,
+        payloads: RuntimePayloads
     ) throws -> URL {
         let fm = FileManager.default
         let entTempDir = stagingDir.appendingPathComponent("entitlements", isDirectory: true)
@@ -835,7 +927,11 @@ public struct RuntimeBuilder: Sendable {
             )
         }
 
-        if let manifest = buildManifest(for: sourceAppURL) {
+        if let manifest = buildManifest(
+            for: sourceAppURL,
+            payloads: payloads,
+            hostAppVersion: Self.currentHostAppVersion()
+        ) {
             let manifestURL = resourcesDir.appendingPathComponent(Self.runtimeManifestFileName, isDirectory: false)
             try AtomicFileStore.writeJSON(manifest, to: manifestURL, permissions: 0o644)
         }
@@ -843,7 +939,11 @@ public struct RuntimeBuilder: Sendable {
         return entTempDir
     }
 
-    private func buildManifest(for sourceAppURL: URL) -> RuntimeManifest? {
+    private func buildManifest(
+        for sourceAppURL: URL,
+        payloads: RuntimePayloads?,
+        hostAppVersion: String
+    ) -> RuntimeManifest? {
         guard let meta = readInfoPlistMetadata(at: sourceAppURL) else {
             return nil
         }
@@ -855,12 +955,25 @@ public struct RuntimeBuilder: Sendable {
         else {
             return nil
         }
+
+        let payloadsDigest: String
+        if let payloads {
+            guard let computed = Self.computePayloadsDigest(for: payloads) else {
+                return nil
+            }
+            payloadsDigest = computed
+        } else {
+            payloadsDigest = ""
+        }
+
         return RuntimeManifest(
             schemaVersion: Self.runtimeManifestSchemaVersion,
             sourcePath: sourceAppURL.standardizedFileURL.path,
             sourceShortVersion: meta.shortVersion,
             sourceBundleVersion: meta.bundleVersion,
-            sourceExecutableMtime: mtime.timeIntervalSince1970
+            sourceExecutableMtime: mtime.timeIntervalSince1970,
+            hostAppVersion: hostAppVersion,
+            payloadsDigest: payloadsDigest
         )
     }
 

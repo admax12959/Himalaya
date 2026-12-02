@@ -70,6 +70,18 @@ public struct AppSupportPaths: Sendable, Equatable {
         updateStagingDirectoryURL.appendingPathComponent("staged-manifest.json", isDirectory: false)
     }
 
+    public var updateSwapScriptsDirectoryURL: URL {
+        updatesDirectoryURL.appendingPathComponent("swap-scripts", isDirectory: true)
+    }
+
+    public var updateLastSwapLogURL: URL {
+        updatesDirectoryURL.appendingPathComponent("last-swap.log", isDirectory: false)
+    }
+
+    public var updateLastSwapErrorURL: URL {
+        updatesDirectoryURL.appendingPathComponent("last-swap-error.txt", isDirectory: false)
+    }
+
     public func runtimeAppURL(appName: String = "Antigravity.app") -> URL {
         runtimeDirectoryURL.appendingPathComponent(appName, isDirectory: true)
     }
@@ -136,6 +148,7 @@ public struct AppSupportPaths: Sendable, Equatable {
             logsDirectoryURL,
             updatesDirectoryURL,
             updateStagingDirectoryURL,
+            updateSwapScriptsDirectoryURL,
             singBoxRootURL,
             singBoxBinDirectoryURL,
             singBoxConfigDirectoryURL,
