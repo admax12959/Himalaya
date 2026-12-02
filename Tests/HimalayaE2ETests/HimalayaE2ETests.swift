@@ -1403,6 +1403,24 @@ struct HimalayaE2ETests {
             #expect(dump.ALL_PROXY == expectedAllProxy)
         }
 
+        // 2d. Explicit envp == NULL MUST pass empty environment and NEVER leak parent's environ (DYLD_INSERT_LIBRARIES & ALL_PROXY both UNSET)
+        let nullEnvCases: [(mode: String, target: String)] = [
+            ("posix_spawn_null_env", externalTool.path),
+            ("posix_spawnp_null_env", "external_tool"),
+            ("execve_null_env", externalTool.path)
+        ]
+        for testCase in nullEnvCases {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", testCase.mode, testCase.target, "dump-dyld"],
+                env: envWithExternalPath
+            )
+            #expect(rc == 0, "Null-env \(testCase.mode) failed (rc=\(rc)): \(err)")
+            let dump = try decodeDyldDump(out)
+            #expect(dump.DYLD_INSERT_LIBRARIES == "UNSET", "Expected DYLD_INSERT_LIBRARIES UNSET for \(testCase.mode), got: \(dump.DYLD_INSERT_LIBRARIES)")
+            #expect(dump.ALL_PROXY == "UNSET", "Expected ALL_PROXY UNSET (no parent env leak) for \(testCase.mode), got: \(dump.ALL_PROXY)")
+        }
+
         // 3. System arm64e binaries (/bin/sh, /bin/cat) and in-bundle #!/bin/sh script MUST exit 0 (never 134) with UNSET
         for (mode, shTarget) in [("posix_spawn", "/bin/sh"), ("posix_spawnp", "sh"), ("execve", "/bin/sh"), ("execvp", "sh")] {
             let (rc, out, err) = try runProcess(

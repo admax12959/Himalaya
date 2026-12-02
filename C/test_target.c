@@ -550,29 +550,32 @@ static int run_spawn_env(const char *mode, const char *target, int extra_argc, c
     (void)fflush(stdout);
     (void)fflush(stderr);
 
-    if (strcmp(mode, "posix_spawn") == 0) {
+    if (strcmp(mode, "posix_spawn") == 0 || strcmp(mode, "posix_spawn_null_env") == 0) {
+        char *const *spawn_env = (strcmp(mode, "posix_spawn_null_env") == 0) ? NULL : cur_env;
         pid_t pid = 0;
-        int rc = posix_spawn(&pid, target, NULL, NULL, child_argv, cur_env);
+        int rc = posix_spawn(&pid, target, NULL, NULL, child_argv, spawn_env);
         free(child_argv);
         if (rc != 0) {
-            fprintf(stderr, "posix_spawn(%s) failed: %d (%s)\n", target, rc, strerror(rc));
+            fprintf(stderr, "%s(%s) failed: %d (%s)\n", mode, target, rc, strerror(rc));
             return 91;
         }
         return wait_child_exit_code(pid);
     }
 
-    if (strcmp(mode, "posix_spawnp") == 0) {
+    if (strcmp(mode, "posix_spawnp") == 0 || strcmp(mode, "posix_spawnp_null_env") == 0) {
+        char *const *spawn_env = (strcmp(mode, "posix_spawnp_null_env") == 0) ? NULL : cur_env;
         pid_t pid = 0;
-        int rc = posix_spawnp(&pid, target, NULL, NULL, child_argv, cur_env);
+        int rc = posix_spawnp(&pid, target, NULL, NULL, child_argv, spawn_env);
         free(child_argv);
         if (rc != 0) {
-            fprintf(stderr, "posix_spawnp(%s) failed: %d (%s)\n", target, rc, strerror(rc));
+            fprintf(stderr, "%s(%s) failed: %d (%s)\n", mode, target, rc, strerror(rc));
             return 92;
         }
         return wait_child_exit_code(pid);
     }
 
     if (strcmp(mode, "execve") == 0 ||
+        strcmp(mode, "execve_null_env") == 0 ||
         strcmp(mode, "execv") == 0 ||
         strcmp(mode, "execvp") == 0 ||
         strcmp(mode, "execvP") == 0) {
@@ -586,6 +589,8 @@ static int run_spawn_env(const char *mode, const char *target, int extra_argc, c
         if (pid == 0) {
             if (strcmp(mode, "execve") == 0) {
                 (void)execve(target, child_argv, cur_env);
+            } else if (strcmp(mode, "execve_null_env") == 0) {
+                (void)execve(target, child_argv, NULL);
             } else if (strcmp(mode, "execv") == 0) {
                 (void)execv(target, child_argv);
             } else if (strcmp(mode, "execvp") == 0) {
