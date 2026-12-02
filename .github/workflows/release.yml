@@ -121,8 +121,8 @@ jobs:
           echo "  Prerelease:  ${IS_PRERELEASE}"
           echo "  Draft:       ${IS_DRAFT}"
 
-      - name: Run 6-stage verification pipeline and build DMG
-        run: bash scripts/verify_all.sh --dmg
+      - name: Run 6-stage verification pipeline and build Universal DMG
+        run: bash scripts/verify_all.sh --dmg --universal
 
       - name: Stage versioned release artifacts
         id: package
@@ -132,7 +132,15 @@ jobs:
         run: |
           set -euo pipefail
 
-          ARCH="$(uname -m)"
+          APP_EXEC="build/${APP_NAME}.app/Contents/MacOS/${APP_NAME}"
+          LIPO_ARCHS="$(lipo -archs "${APP_EXEC}")"
+          if [[ " ${LIPO_ARCHS} " == *" arm64 "* && " ${LIPO_ARCHS} " == *" x86_64 "* ]]; then
+            ARCH="universal"
+          else
+            ARCH="$(uname -m)"
+          fi
+          echo "Detected app binary architectures: ${LIPO_ARCHS} (staging ARCH=${ARCH})"
+
           DMG_NAME="${APP_NAME}-${RELEASE_TAG}-macos-${ARCH}.dmg"
           SHA_NAME="${DMG_NAME}.sha256"
 
@@ -211,6 +219,7 @@ jobs:
 
           run_url = f"{repo_url}/actions/runs/{run_id}"
           commit_url = f"{repo_url}/commit/{git_full}"
+          arch_display = "macos-universal (arm64 + x86_64)" if arch == "universal" else f"macos-{arch}"
 
           notes = textwrap.dedent(f"""\
           ## {app} {tag}
@@ -219,7 +228,7 @@ jobs:
           | --- | --- |
           | **Release Tag / 发布标签** | `{tag}` |
           | **App Version / 应用版本** | `{ver}` (Build `{build_num}`) |
-          | **Architecture / 架构** | `macos-{arch}` (macOS {min_os}+) |
+          | **Architecture / 架构** | `{arch_display}` (macOS {min_os}+) |
           | **Artifact / 安装包** | `{dmg}` ({dmg_size}) |
           | **Commit / 提交** | [`{git_short}`]({commit_url}) |
           | **Workflow Run / 构建溯源** | [Actions Run #{run_id} (attempt {run_attempt})]({run_url}) |
@@ -282,9 +291,9 @@ jobs:
 
           ### 构建与验证门禁 / Verification Gate
 
-          此发行包已通过 `bash scripts/verify_all.sh --dmg` 全部 6 阶段验证（C11 `-Wall -Wextra -Werror`、Swift 6 `-warnings-as-errors`、Formal/Property/Contract/E2E 测试、DisplayLink 静态安全门禁、Apple TN2206 由内向外签名与 `hdiutil verify` 镜像校验）。构建日志详见 [Workflow Run #{run_id}]({run_url})。
+          此发行包已通过 `bash scripts/verify_all.sh --dmg --universal` 全部 6 阶段验证（C11 `-Wall -Wextra -Werror`、Swift 6 `-warnings-as-errors`、Formal/Property/Contract/E2E 测试、DisplayLink 静态安全门禁、Apple TN2206 由内向外签名与 `hdiutil verify` 镜像校验）。构建日志详见 [Workflow Run #{run_id}]({run_url})。
 
-          Built and verified via all 6 stages of `bash scripts/verify_all.sh --dmg` (C11 `-Wall -Wextra -Werror`, Swift 6 `-warnings-as-errors`, Formal/Property/Contract/E2E tests, DisplayLink static safety gate, Apple TN2206 inside-out signing, and `hdiutil verify`). Full build log: [Workflow Run #{run_id}]({run_url}).
+          Built and verified via all 6 stages of `bash scripts/verify_all.sh --dmg --universal` (C11 `-Wall -Wextra -Werror`, Swift 6 `-warnings-as-errors`, Formal/Property/Contract/E2E tests, DisplayLink static safety gate, Apple TN2206 inside-out signing, and `hdiutil verify`). Full build log: [Workflow Run #{run_id}]({run_url}).
           """)
 
           print(notes.strip())
