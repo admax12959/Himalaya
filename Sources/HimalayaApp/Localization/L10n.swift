@@ -1,5 +1,6 @@
 import Foundation
 import HimalayaCore
+import HimalayaInfra
 import SwiftUI
 
 public enum ResolvedLanguage: String, Sendable, Equatable {
@@ -380,6 +381,17 @@ public struct L10n: Sendable, Equatable {
     public var updateReadyToRelaunch: String { t(en: "Relaunching…", zhHans: "即将重启更新…", zhHant: "即將重啟更新…", ja: "再起動しています…", de: "Neustart…") }
     public var updateInstallerOpened: String { t(en: "Verified DMG revealed in Finder", zhHans: "已在 Finder 中定位校验后的安装包", zhHant: "已在 Finder 中定位驗證後的安裝包", ja: "検証済み DMG を Finder で表示しました", de: "Geprüfte DMG im Finder angezeigt") }
     public var openReleaseNotes: String { t(en: "Open GitHub Releases", zhHans: "打开 GitHub 发布页", zhHant: "開啟 GitHub 發佈頁", ja: "GitHub リリースを開く", de: "GitHub-Releases öffnen") }
+    public var cancelUpdate: String { t(en: "Cancel Update", zhHans: "取消更新", zhHant: "取消更新", ja: "更新をキャンセル", de: "Update abbrechen") }
+    public var updateProgressAccessibilityLabel: String { t(en: "Update progress", zhHans: "更新进度", zhHant: "更新進度", ja: "アップデート進捗", de: "Update-Fortschritt") }
+    public var updateStagedArtifactMissing: String {
+        t(
+            en: "Staged update package is missing. Please check for updates again.",
+            zhHans: "暂存更新包缺失，请重新检查更新。",
+            zhHant: "暫存更新套件遺失，請重新檢查更新。",
+            ja: "準備済みアップデートが見つかりません。再度確認してください。",
+            de: "Vorbereitetes Update-Paket fehlt. Bitte erneut nach Updates suchen."
+        )
+    }
     public var updateProxyBlockedError: String {
         t(
             en: "App proxy is not running; start proxy or switch Update Network",
@@ -400,6 +412,16 @@ public struct L10n: Sendable, Equatable {
         )
     }
 
+    public func updateNewerAvailable(stagedTag: String, latestTag: String) -> String {
+        t(
+            en: "Newer \(latestTag) available (\(stagedTag) ready)",
+            zhHans: "发现更高版本 \(latestTag)（已就绪 \(stagedTag)）",
+            zhHant: "發現更高版本 \(latestTag)（已就緒 \(stagedTag)）",
+            ja: "新しいバージョン \(latestTag)（\(stagedTag) 準備完了）",
+            de: "Neueres Update \(latestTag) (\(stagedTag) bereit)"
+        )
+    }
+
     public func updateStagedReady(_ tag: String) -> String {
         t(
             en: "Ready to install \(tag)",
@@ -408,6 +430,164 @@ public struct L10n: Sendable, Equatable {
             ja: "\(tag) の準備完了",
             de: "Bereit für \(tag)"
         )
+    }
+
+    public func updateReadyToRelaunchVersion(_ tag: String) -> String {
+        t(
+            en: "Relaunching to install \(tag)…",
+            zhHans: "即将重启更新 \(tag)…",
+            zhHant: "即將重啟更新 \(tag)…",
+            ja: "\(tag) へ再起動しています…",
+            de: "Neustart für \(tag)…"
+        )
+    }
+
+    public func restartToUpdateVersion(_ tag: String) -> String {
+        t(
+            en: "Restart to install \(tag)",
+            zhHans: "重启以安装 \(tag)",
+            zhHant: "重啟以安裝 \(tag)",
+            ja: "再起動して \(tag) を適用",
+            de: "Neu starten für \(tag)"
+        )
+    }
+
+    public func updatePreviousSwapFailed(_ detail: String) -> String {
+        t(
+            en: "Previous update could not be applied and was rolled back: \(detail)",
+            zhHans: "上次更新替换失败并已自动回滚：\(detail)",
+            zhHant: "上次更新替換失敗並已自動回滾：\(detail)",
+            ja: "前回の更新適用に失敗しロールバックされました：\(detail)",
+            de: "Letztes Update fehlgeschlagen und zurückgesetzt: \(detail)"
+        )
+    }
+
+    public func updateErrorMessage(_ error: GitHubReleaseUpdaterError) -> String {
+        switch error {
+        case .invalidVersion(let raw):
+            return t(
+                en: "Invalid version format: \(raw)",
+                zhHans: "版本号格式无效：\(raw)",
+                zhHant: "版本號格式無效：\(raw)",
+                ja: "バージョン形式が無効です：\(raw)",
+                de: "Ungültiges Versionsformat: \(raw)"
+            )
+        case .invalidRepository(let repo):
+            return t(
+                en: "Invalid update repository: \(repo)",
+                zhHans: "更新仓库配置无效：\(repo)",
+                zhHant: "更新倉庫設定無效：\(repo)",
+                ja: "更新リポジトリ設定が無効です：\(repo)",
+                de: "Ungültiges Update-Repository: \(repo)"
+            )
+        case .invalidReleasePayload(let detail):
+            return t(
+                en: "Release metadata could not be parsed: \(detail)",
+                zhHans: "发布信息解析失败：\(detail)",
+                zhHant: "發佈資訊解析失敗：\(detail)",
+                ja: "リリース情報の解析に失敗しました：\(detail)",
+                de: "Release-Metadaten ungültig: \(detail)"
+            )
+        case .rateLimited(let retryAfterSeconds):
+            if let retryAfterSeconds, retryAfterSeconds > 0 {
+                let seconds = Int(retryAfterSeconds.rounded(.up))
+                return t(
+                    en: "GitHub API rate limit exceeded; retry in \(seconds)s",
+                    zhHans: "GitHub 请求频率受限，请 \(seconds) 秒后重试",
+                    zhHant: "GitHub 請求頻率受限，請 \(seconds) 秒後重試",
+                    ja: "GitHub API のレート制限に達しました（\(seconds) 秒後に再試行）",
+                    de: "GitHub-API-Ratenlimit erreicht; in \(seconds) s erneut versuchen"
+                )
+            }
+            return t(
+                en: "GitHub API rate limit exceeded; please retry later",
+                zhHans: "GitHub 请求频率受限，请稍后重试",
+                zhHant: "GitHub 請求頻率受限，請稍後重試",
+                ja: "GitHub API のレート制限に達しました。しばらくしてから再試行してください",
+                de: "GitHub-API-Ratenlimit erreicht; bitte später erneut versuchen"
+            )
+        case .networkFailed(let detail):
+            return t(
+                en: "Update network request failed: \(detail)",
+                zhHans: "更新网络请求失败：\(detail)",
+                zhHant: "更新網路請求失敗：\(detail)",
+                ja: "更新の通信に失敗しました：\(detail)",
+                de: "Update-Netzwerkanfrage fehlgeschlagen: \(detail)"
+            )
+        case .noMatchingAsset(let architecture):
+            return t(
+                en: "No compatible macOS package found for \(architecture)",
+                zhHans: "未找到适用于 \(architecture) 的 macOS 安装包",
+                zhHant: "找不到適用於 \(architecture) 的 macOS 安裝包",
+                ja: "\(architecture) 向けの macOS パッケージが見つかりません",
+                de: "Kein kompatibles macOS-Paket für \(architecture) gefunden"
+            )
+        case .insecureDownloadURL(let url):
+            return t(
+                en: "Blocked untrusted download URL: \(url)",
+                zhHans: "已拦截不受信任的下载地址：\(url)",
+                zhHant: "已攔截不受信任的下載位址：\(url)",
+                ja: "信頼できないダウンロード URL を遮断しました：\(url)",
+                de: "Nicht vertrauenswürdige Download-URL blockiert: \(url)"
+            )
+        case .downloadSizeExceeded(let limitBytes):
+            let limitMB = max(1, Int((Double(limitBytes) / 1_048_576.0).rounded()))
+            return t(
+                en: "Update package exceeds the \(limitMB) MB safety limit",
+                zhHans: "更新包超出 \(limitMB) MB 安全大小上限",
+                zhHant: "更新套件超出 \(limitMB) MB 安全大小上限",
+                ja: "更新パッケージが \(limitMB) MB の安全上限を超えています",
+                de: "Update-Paket überschreitet das \(limitMB)-MB-Sicherheitslimit"
+            )
+        case .checksumVerificationFailed(let detail):
+            return t(
+                en: "SHA-256 verification failed: \(detail)",
+                zhHans: "SHA-256 完整性校验失败：\(detail)",
+                zhHant: "SHA-256 完整性驗證失敗：\(detail)",
+                ja: "SHA-256 整合性検証に失敗しました：\(detail)",
+                de: "SHA-256-Prüfung fehlgeschlagen: \(detail)"
+            )
+        case .dmgMountFailed(let detail):
+            return t(
+                en: "Could not mount update disk image: \(detail)",
+                zhHans: "挂载更新镜像失败：\(detail)",
+                zhHant: "掛載更新映像檔失敗：\(detail)",
+                ja: "更新ディスクイメージのマウントに失敗しました：\(detail)",
+                de: "Update-Image konnte nicht eingebunden werden: \(detail)"
+            )
+        case .appNotFoundInDMG(let detail):
+            return t(
+                en: "Himalaya.app not found inside update image: \(detail)",
+                zhHans: "更新镜像中未找到 Himalaya.app：\(detail)",
+                zhHant: "更新映像檔中找不到 Himalaya.app：\(detail)",
+                ja: "更新イメージ内に Himalaya.app が見つかりません：\(detail)",
+                de: "Himalaya.app im Update-Image nicht gefunden: \(detail)"
+            )
+        case .codeSignatureVerificationFailed(let detail):
+            return t(
+                en: "Code signature verification failed: \(detail)",
+                zhHans: "应用代码签名校验未通过：\(detail)",
+                zhHant: "應用程式碼簽章驗證未通過：\(detail)",
+                ja: "コード署名検証に失敗しました：\(detail)",
+                de: "Codesignatur-Prüfung fehlgeschlagen: \(detail)"
+            )
+        case .appStagingFailed(let detail):
+            return t(
+                en: "Could not prepare update bundle: \(detail)",
+                zhHans: "准备更新应用包失败：\(detail)",
+                zhHant: "準備更新應用包失敗：\(detail)",
+                ja: "更新バンドルの準備に失敗しました：\(detail)",
+                de: "Update-Paket konnte nicht vorbereitet werden: \(detail)"
+            )
+        case .swapScriptLaunchFailed(let detail):
+            return t(
+                en: "Could not launch update installer helper: \(detail)",
+                zhHans: "启动更新替换助手失败：\(detail)",
+                zhHant: "啟動更新替換助手失敗：\(detail)",
+                ja: "更新置換ヘルパーの起動に失敗しました：\(detail)",
+                de: "Update-Austauschhelfer konnte nicht gestartet werden: \(detail)"
+            )
+        }
     }
 
     public func updateStageTitle(_ stage: AppUpdateInstallStage) -> String {
