@@ -39,17 +39,20 @@ public struct HydratedUpdateState: Sendable, Equatable {
     public let stagedAppURL: URL?
     public let lastCheckedAt: Date?
     public let backoffUntil: Date?
+    public let lastSwapError: String?
 
     public init(
         stagedManifest: StagedUpdateManifest?,
         stagedAppURL: URL?,
         lastCheckedAt: Date?,
-        backoffUntil: Date?
+        backoffUntil: Date?,
+        lastSwapError: String? = nil
     ) {
         self.stagedManifest = stagedManifest
         self.stagedAppURL = stagedAppURL
         self.lastCheckedAt = lastCheckedAt
         self.backoffUntil = backoffUntil
+        self.lastSwapError = lastSwapError
     }
 }
 
@@ -60,6 +63,7 @@ public actor AppUpdateService {
 
     public static let defaultCheckInterval: TimeInterval = 24 * 60 * 60
     public static let defaultBackoffInterval: TimeInterval = 30 * 60
+    private static let swapScriptExpirationInterval: TimeInterval = 5 * 60
 
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "AppUpdateService")
     private static let logSource = "AppUpdateService"
@@ -101,48 +105,72 @@ public actor AppUpdateService {
         self.checkTransport = checkTransport
     }
 
-    /// Hydrates persisted check metadata & verifies any staged update bundle on disk.
-    /// Automatically purges stale (`stagedVersion <= currentVersion`) or integrity-damaged staged bundles.
+    /// Hydrates persisted check metadata, consumes any previous swap error marker, sweeps orphaned
+    /// work directories / expired swap scripts, and verifies any staged update bundle on disk.
+    /// Automatically purges stale (`stagedVersion <= currentVersion`), unparseable-version, orphaned,
+    /// or integrity-damaged staged bundles.
     public func hydrateAndCleanup(
         currentVersionString: String,
+        currentBundleURL: URL? = nil,
         now: Date = Date()
     ) -> HydratedUpdateState {
         hydrateCacheIfNeeded()
         sweepOrphanedWorkDirectories()
+        sweepExpiredSwapScripts(now: now)
+        let lastSwapError = consumeLastSwapError()
 
         let currentVersion = AppSemanticVersion(parsing: currentVersionString)
         let manifestURL = paths.updateStagedManifestURL
         var validManifest: StagedUpdateManifest?
         var validStagedAppURL: URL?
 
-        if FileManager.default.fileExists(atPath: manifestURL.path) {
-            do {
-                let manifest = try AtomicFileStore.readJSON(StagedUpdateManifest.self, from: manifestURL)
-                let stagedAppURL = paths.updateStagingDirectoryURL
-                    .appendingPathComponent(manifest.stagedAppRelativePath, isDirectory: true)
-                    .standardizedFileURL
+        if currentVersion == nil {
+            Self.logger.warning(
+                "Invalid current app version '\(currentVersionString, privacy: .public)'; purging staged update directory fail-closed"
+            )
+            AppLogCenter.shared.warning(
+                category: .app,
+                source: Self.logSource,
+                "Invalid current app version '\(currentVersionString)'; purging staged update directory fail-closed"
+            )
+            clearStagingDirectory()
+        } else if let currentBundleURL, !GitHubReleaseUpdater.canPerformInPlaceSwap(for: currentBundleURL) {
+            Self.logger.debug(
+                "Skipping staged update hydration for non-swappable bundle path: \(currentBundleURL.path, privacy: .public)"
+            )
+        } else if let currentVersion {
+            let fm = FileManager.default
+            if fm.fileExists(atPath: manifestURL.path) {
+                do {
+                    let manifest = try AtomicFileStore.readJSON(StagedUpdateManifest.self, from: manifestURL)
+                    let stagedAppURL = paths.updateStagingDirectoryURL
+                        .appendingPathComponent(manifest.stagedAppRelativePath, isDirectory: true)
+                        .standardizedFileURL
 
-                if let currentVersion, manifest.release.version <= currentVersion {
-                    AppLogCenter.shared.info(
-                        category: .app,
-                        source: Self.logSource,
-                        "Purging obsolete staged update \(manifest.release.tagName) (running v\(currentVersion))"
-                    )
-                    clearStagingDirectory()
-                } else if manifest.schemaVersion == StagedUpdateManifest.currentSchemaVersion,
-                          stagedAppURL.path.hasPrefix(paths.updateStagingDirectoryURL.standardizedFileURL.path + "/") {
-                    try GitHubReleaseUpdater.verifyBundleIntegrityManifest(
-                        manifest.criticalFileHashes,
-                        at: stagedAppURL
-                    )
-                    validManifest = manifest
-                    validStagedAppURL = stagedAppURL
-                } else {
+                    if manifest.release.version <= currentVersion {
+                        AppLogCenter.shared.info(
+                            category: .app,
+                            source: Self.logSource,
+                            "Purging obsolete staged update \(manifest.release.tagName) (running v\(currentVersion))"
+                        )
+                        clearStagingDirectory()
+                    } else if manifest.schemaVersion == StagedUpdateManifest.currentSchemaVersion,
+                              stagedAppURL.path.hasPrefix(paths.updateStagingDirectoryURL.standardizedFileURL.path + "/") {
+                        try GitHubReleaseUpdater.verifyBundleIntegrityManifest(
+                            manifest.criticalFileHashes,
+                            at: stagedAppURL
+                        )
+                        validManifest = manifest
+                        validStagedAppURL = stagedAppURL
+                    } else {
+                        clearStagingDirectory()
+                    }
+                } catch {
+                    Self.logger.warning("Clearing invalid/corrupted staged update: \(error.localizedDescription, privacy: .public)")
                     clearStagingDirectory()
                 }
-            } catch {
-                Self.logger.warning("Clearing invalid/corrupted staged update: \(error.localizedDescription, privacy: .public)")
-                clearStagingDirectory()
+            } else {
+                cleanupResidualStagingWithoutManifest()
             }
         }
 
@@ -157,7 +185,8 @@ public actor AppUpdateService {
             stagedManifest: validManifest,
             stagedAppURL: validStagedAppURL,
             lastCheckedAt: inMemoryCache?.lastCheckedAt,
-            backoffUntil: activeBackoffUntil
+            backoffUntil: activeBackoffUntil,
+            lastSwapError: lastSwapError
         )
     }
 
@@ -171,6 +200,58 @@ public actor AppUpdateService {
             return false
         }
         return now.timeIntervalSince(cache.lastCheckedAt) >= checkInterval
+    }
+
+    /// Persists a backoff window after a download or staging failure so automatic retries respect cooldown.
+    public func recordDownloadFailureBackoff(
+        backoffSeconds: TimeInterval? = nil,
+        now: Date = Date()
+    ) {
+        hydrateCacheIfNeeded()
+        let normalizedRepo: String
+        do {
+            normalizedRepo = try GitHubReleaseUpdater.validateRepository(repository)
+        } catch {
+            Self.logger.warning(
+                "Invalid repository '\(self.repository, privacy: .public)' during backoff recording: \(error.localizedDescription, privacy: .public)"
+            )
+            normalizedRepo = repository.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        let previousCache = matchingCache(repository: normalizedRepo)
+        let interval = max(0, backoffSeconds ?? defaultBackoffInterval)
+        recordFailureBackoff(
+            repository: normalizedRepo,
+            previousCache: previousCache,
+            backoffSeconds: interval,
+            now: now
+        )
+    }
+
+    /// Returns `true` when no active backoff window is blocking automatic checks/downloads at `now`.
+    public func isBackoffElapsed(now: Date = Date()) -> Bool {
+        hydrateCacheIfNeeded()
+        guard let backoffUntil = inMemoryCache?.backoffUntil else {
+            return true
+        }
+        return now >= backoffUntil
+    }
+
+    /// Explicitly clears any persisted backoff window (e.g. when proxy health recovers or network policy changes).
+    public func clearBackoff(now: Date = Date()) {
+        hydrateCacheIfNeeded()
+        guard let cache = inMemoryCache, cache.backoffUntil != nil else {
+            return
+        }
+        let updated = PersistedUpdateCheckCache(
+            schemaVersion: cache.schemaVersion,
+            repository: cache.repository,
+            architecture: cache.architecture,
+            etag: cache.etag,
+            cachedRelease: cache.cachedRelease,
+            lastCheckedAt: cache.lastCheckedAt,
+            backoffUntil: nil
+        )
+        persistCache(updated)
     }
 
     /// Queries GitHub Releases `latest` endpoint with conditional `If-None-Match` (`ETag`) caching.
@@ -319,6 +400,23 @@ public actor AppUpdateService {
         )
     }
 
+    public func stageUpdate(
+        release: GitHubReleaseInfo,
+        currentBundleURL: URL,
+        route: HTTPProxyRoute,
+        origin: AppUpdateTriggerOrigin,
+        onProgress: @escaping @Sendable (AppUpdateInstallStage, HTTPFileDownloadProgress?) -> Void
+    ) async throws -> AppUpdateStageOutcome {
+        try await GitHubReleaseUpdater.stageUpdate(
+            release: release,
+            currentBundleURL: currentBundleURL,
+            stagingRootURL: paths.updateStagingDirectoryURL,
+            route: route,
+            origin: origin,
+            onProgress: onProgress
+        )
+    }
+
     public func scheduleRelaunchSwap(
         manifest: StagedUpdateManifest,
         stagedAppURL: URL,
@@ -328,7 +426,10 @@ public actor AppUpdateService {
             manifest: manifest,
             stagedAppURL: stagedAppURL,
             stagingRootURL: paths.updateStagingDirectoryURL,
-            currentBundleURL: currentBundleURL
+            currentBundleURL: currentBundleURL,
+            swapScriptsDirectoryURL: paths.updateSwapScriptsDirectoryURL,
+            logFileURL: paths.updateLastSwapLogURL,
+            errorMarkerURL: paths.updateLastSwapErrorURL
         )
     }
 
@@ -347,11 +448,20 @@ public actor AppUpdateService {
     private func sweepOrphanedWorkDirectories() {
         let fm = FileManager.default
         let stagingDir = paths.updateStagingDirectoryURL
-        guard let entries = try? fm.contentsOfDirectory(
-            at: stagingDir,
-            includingPropertiesForKeys: nil,
-            options: []
-        ) else {
+        guard fm.fileExists(atPath: stagingDir.path) else {
+            return
+        }
+        let entries: [URL]
+        do {
+            entries = try fm.contentsOfDirectory(
+                at: stagingDir,
+                includingPropertiesForKeys: nil,
+                options: []
+            )
+        } catch {
+            Self.logger.warning(
+                "Failed enumerating update staging directory for orphaned work dirs: \(error.localizedDescription, privacy: .public)"
+            )
             return
         }
         for entry in entries where entry.lastPathComponent.hasPrefix("work-") {
@@ -363,6 +473,101 @@ public actor AppUpdateService {
                 )
             }
         }
+    }
+
+    /// Sweeps leftover staged bundle payloads when `staged-manifest.json` is absent.
+    private func cleanupResidualStagingWithoutManifest() {
+        let fm = FileManager.default
+        let stagingDir = paths.updateStagingDirectoryURL
+        guard fm.fileExists(atPath: stagingDir.path) else {
+            return
+        }
+        do {
+            let entries = try fm.contentsOfDirectory(
+                at: stagingDir,
+                includingPropertiesForKeys: nil,
+                options: []
+            )
+            if !entries.isEmpty {
+                Self.logger.warning(
+                    "Clearing residual update staging entries without staged-manifest.json (count=\(entries.count))"
+                )
+                clearStagingDirectory()
+            }
+        } catch {
+            Self.logger.warning(
+                "Failed inspecting staging directory for residual files: \(error.localizedDescription, privacy: .public)"
+            )
+        }
+    }
+
+    /// Sweeps swap helper scripts older than 5 minutes under `updates/swap-scripts/`.
+    private func sweepExpiredSwapScripts(now: Date) {
+        let fm = FileManager.default
+        let scriptsDir = paths.updateSwapScriptsDirectoryURL
+        guard fm.fileExists(atPath: scriptsDir.path) else {
+            return
+        }
+        let entries: [URL]
+        do {
+            entries = try fm.contentsOfDirectory(
+                at: scriptsDir,
+                includingPropertiesForKeys: [.contentModificationDateKey],
+                options: []
+            )
+        } catch {
+            Self.logger.warning(
+                "Failed enumerating update swap-scripts directory: \(error.localizedDescription, privacy: .public)"
+            )
+            return
+        }
+        for entry in entries {
+            do {
+                let values = try entry.resourceValues(forKeys: [.contentModificationDateKey])
+                if let modifiedAt = values.contentModificationDate,
+                   now.timeIntervalSince(modifiedAt) > Self.swapScriptExpirationInterval
+                {
+                    try fm.removeItem(at: entry)
+                }
+            } catch {
+                Self.logger.warning(
+                    "Failed sweeping expired swap script \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+    }
+
+    /// Reads and consumes `updates/last-swap-error.txt` written by a rolled-back swap helper.
+    private func consumeLastSwapError() -> String? {
+        let fm = FileManager.default
+        let errorURL = paths.updateLastSwapErrorURL
+        guard fm.fileExists(atPath: errorURL.path) else {
+            return nil
+        }
+
+        var message: String?
+        do {
+            let data = try AtomicFileStore.readData(at: errorURL)
+            if let raw = String(data: data, encoding: .utf8) {
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                if !trimmed.isEmpty {
+                    message = trimmed
+                }
+            }
+        } catch {
+            Self.logger.warning(
+                "Failed reading last swap error marker: \(error.localizedDescription, privacy: .public)"
+            )
+        }
+
+        do {
+            try fm.removeItem(at: errorURL)
+        } catch {
+            Self.logger.warning(
+                "Failed removing consumed swap error marker: \(error.localizedDescription, privacy: .public)"
+            )
+        }
+        return message
     }
 
     // MARK: - Helpers

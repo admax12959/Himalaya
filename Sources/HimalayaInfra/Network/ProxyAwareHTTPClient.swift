@@ -1,6 +1,7 @@
 public import Foundation
 public import HimalayaCore
 import CryptoKit
+import Darwin
 import Network
 import os
 
@@ -66,6 +67,34 @@ public struct HTTPByteResponse: Sendable, Equatable {
         self.data = data
         self.retryAfterSeconds = retryAfterSeconds
         self.rateLimitResetEpoch = rateLimitResetEpoch
+    }
+}
+
+/// Streaming file download progress snapshot supporting both determinate transfers (`expectedBytes != nil`)
+/// and indeterminate chunked transfers (`expectedBytes == nil`, `fraction == nil`).
+public struct HTTPFileDownloadProgress: Sendable, Equatable {
+    public let receivedBytes: Int64
+    public let expectedBytes: Int64?
+    public var fraction: Double?
+
+    public init(
+        receivedBytes: Int64,
+        expectedBytes: Int64?,
+        fraction: Double? = nil
+    ) {
+        let clampedReceived = max(0, receivedBytes)
+        self.receivedBytes = clampedReceived
+        if let expectedBytes, expectedBytes > 0 {
+            self.expectedBytes = expectedBytes
+            if let fraction, fraction.isFinite {
+                self.fraction = min(max(fraction, 0.0), 1.0)
+            } else {
+                self.fraction = min(max(Double(clampedReceived) / Double(expectedBytes), 0.0), 1.0)
+            }
+        } else {
+            self.expectedBytes = nil
+            self.fraction = nil
+        }
     }
 }
 
@@ -306,6 +335,36 @@ public enum ProxyAwareHTTPClient {
         resourceTimeout: TimeInterval = 600,
         onProgress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> HTTPFileDownloadResult {
+        try await downloadFileLimited(
+            request: request,
+            to: destinationURL,
+            route: route,
+            allowedHosts: allowedHosts,
+            expectedAssetSize: expectedAssetSize,
+            maxBytes: maxBytes,
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout,
+            onTransferProgress: { progress in
+                if let fraction = progress.fraction {
+                    onProgress(fraction)
+                }
+            }
+        )
+    }
+
+    /// Streams an HTTPS response directly to a file on disk, emitting structured byte + fraction progress
+    /// updates for both determinate and indeterminate chunked transfers.
+    public static func downloadFileLimited(
+        request: URLRequest,
+        to destinationURL: URL,
+        route: HTTPProxyRoute,
+        allowedHosts: Set<String>? = nil,
+        expectedAssetSize: Int64 = 0,
+        maxBytes: Int64,
+        requestTimeout: TimeInterval = 30,
+        resourceTimeout: TimeInterval = 600,
+        onTransferProgress: @escaping @Sendable (HTTPFileDownloadProgress) -> Void
+    ) async throws -> HTTPFileDownloadResult {
         try validateHTTPSRequest(request, allowedHosts: allowedHosts)
         let session = try makeEphemeralSession(
             route: route,
@@ -321,7 +380,7 @@ public enum ProxyAwareHTTPClient {
             allowedHosts: allowedHosts,
             expectedAssetSize: expectedAssetSize,
             maxBytes: maxBytes,
-            onProgress: onProgress
+            onTransferProgress: onTransferProgress
         )
     }
 
@@ -335,6 +394,32 @@ public enum ProxyAwareHTTPClient {
         maxBytes: Int64,
         onProgress: @escaping @Sendable (Double) -> Void = { _ in }
     ) async throws -> HTTPFileDownloadResult {
+        try await downloadFileLimited(
+            request: request,
+            to: destinationURL,
+            using: session,
+            allowedHosts: allowedHosts,
+            expectedAssetSize: expectedAssetSize,
+            maxBytes: maxBytes,
+            onTransferProgress: { progress in
+                if let fraction = progress.fraction {
+                    onProgress(fraction)
+                }
+            }
+        )
+    }
+
+    /// Streams an HTTPS response directly to `destinationURL` on a caller-provided `URLSession`,
+    /// emitting structured `HTTPFileDownloadProgress` updates for both known and unknown content lengths.
+    public static func downloadFileLimited(
+        request: URLRequest,
+        to destinationURL: URL,
+        using session: URLSession,
+        allowedHosts: Set<String>? = nil,
+        expectedAssetSize: Int64 = 0,
+        maxBytes: Int64,
+        onTransferProgress: @escaping @Sendable (HTTPFileDownloadProgress) -> Void
+    ) async throws -> HTTPFileDownloadResult {
         try validateHTTPSRequest(request, allowedHosts: allowedHosts)
         try Task.checkCancellation()
 
@@ -343,17 +428,24 @@ public enum ProxyAwareHTTPClient {
         if fm.fileExists(atPath: destinationURL.path) {
             try fm.removeItem(at: destinationURL)
         }
-        guard fm.createFile(atPath: destinationURL.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
-            throw HTTPClientError.networkFailed("Failed creating download file at \(destinationURL.lastPathComponent)")
-        }
+        try AtomicFileStore.rejectIfSymlink(at: destinationURL)
 
-        let handle: FileHandle
-        do {
-            handle = try FileHandle(forWritingTo: destinationURL)
-        } catch {
-            Self.removePartialFile(at: destinationURL)
-            throw HTTPClientError.networkFailed("Failed opening download file handle: \(error.localizedDescription)")
+        let fd = Darwin.open(destinationURL.path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else {
+            let err = errno
+            throw HTTPClientError.networkFailed(
+                "Failed creating download file at \(destinationURL.lastPathComponent) (errno \(err))"
+            )
         }
+        if Darwin.fchmod(fd, 0o600) != 0 {
+            let err = errno
+            _ = Darwin.close(fd)
+            Self.removePartialFile(at: destinationURL)
+            throw HTTPClientError.networkFailed(
+                "Failed securing download file permissions at \(destinationURL.lastPathComponent) (errno \(err))"
+            )
+        }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
 
         var sanitizedRequest = request
         sanitizedRequest.cachePolicy = .reloadIgnoringLocalCacheData
@@ -364,7 +456,7 @@ public enum ProxyAwareHTTPClient {
             expectedAssetSize: max(0, expectedAssetSize),
             maxBytes: max(0, maxBytes),
             allowedHosts: allowedHosts,
-            onProgress: onProgress
+            onTransferProgress: onTransferProgress
         )
 
         return try await withTaskCancellationHandler {
@@ -508,9 +600,27 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
     ) {
         if ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts) {
             completionHandler(request)
-        } else {
-            completionHandler(nil)
+            return
         }
+
+        lock.lock()
+        guard !isFinished else {
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        let cont = continuation
+        continuation = nil
+        let active = activeTask
+        activeTask = nil
+        buffer = Data()
+        isFinished = true
+        lock.unlock()
+
+        active?.cancel()
+        task.cancel()
+        cont?.resume(throwing: HTTPClientError.insecureURL(request.url?.absoluteString ?? ""))
+        completionHandler(nil)
     }
 
     // MARK: - URLSessionDataDelegate
@@ -669,11 +779,13 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
 /// Chunked streaming `URLSessionDataDelegate` that writes chunks directly to disk and computes
 /// SHA-256 on the fly with strict HTTPS/host redirect gating, 2xx status gating, and `maxBytes` caps.
 private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private static let indeterminateReportByteStep: Int64 = 262_144
+
     private let destinationURL: URL
     private let expectedAssetSize: Int64
     private let maxBytes: Int64
     private let allowedHosts: Set<String>?
-    private let onProgress: @Sendable (Double) -> Void
+    private let onTransferProgress: @Sendable (HTTPFileDownloadProgress) -> Void
     private let lock = NSLock()
 
     private var fileHandle: FileHandle?
@@ -684,6 +796,8 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
     private var totalExpectedBytes: Int64
     private var receivedBytes: Int64 = 0
     private var lastReportedProgress: Double = 0.0
+    private var hasReportedIndeterminateProgress: Bool = false
+    private var lastReportedIndeterminateBytes: Int64 = 0
     private var isCancelled: Bool = false
     private var isFinished: Bool = false
 
@@ -693,7 +807,7 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         expectedAssetSize: Int64,
         maxBytes: Int64,
         allowedHosts: Set<String>?,
-        onProgress: @escaping @Sendable (Double) -> Void
+        onTransferProgress: @escaping @Sendable (HTTPFileDownloadProgress) -> Void
     ) {
         self.fileHandle = fileHandle
         self.destinationURL = destinationURL
@@ -701,7 +815,7 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         self.totalExpectedBytes = expectedAssetSize
         self.maxBytes = maxBytes
         self.allowedHosts = allowedHosts.map { Set($0.map { $0.lowercased() }) }
-        self.onProgress = onProgress
+        self.onTransferProgress = onTransferProgress
         super.init()
     }
 
@@ -762,9 +876,29 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
     ) {
         if ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts) {
             completionHandler(request)
-        } else {
-            completionHandler(nil)
+            return
         }
+
+        lock.lock()
+        guard !isFinished else {
+            lock.unlock()
+            completionHandler(nil)
+            return
+        }
+        let cont = continuation
+        continuation = nil
+        let active = activeTask
+        activeTask = nil
+        let handle = fileHandle
+        fileHandle = nil
+        isFinished = true
+        lock.unlock()
+
+        active?.cancel()
+        task.cancel()
+        Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+        cont?.resume(throwing: HTTPClientError.insecureURL(request.url?.absoluteString ?? ""))
+        completionHandler(nil)
     }
 
     func urlSession(
@@ -833,7 +967,7 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
-        var progressToReport: Double?
+        var progressToReport: HTTPFileDownloadProgress?
         lock.lock()
         if isFinished || continuation == nil {
             lock.unlock()
@@ -889,16 +1023,30 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         receivedBytes = nextTotal
 
         if totalExpectedBytes > 0 {
-            let progress = min(Double(receivedBytes) / Double(totalExpectedBytes), 0.999)
-            if progress - lastReportedProgress >= 0.01 {
-                lastReportedProgress = progress
-                progressToReport = progress
+            let fraction = min(Double(receivedBytes) / Double(totalExpectedBytes), 0.999)
+            if fraction - lastReportedProgress >= 0.01 {
+                lastReportedProgress = fraction
+                progressToReport = HTTPFileDownloadProgress(
+                    receivedBytes: receivedBytes,
+                    expectedBytes: totalExpectedBytes,
+                    fraction: fraction
+                )
+            }
+        } else if receivedBytes > 0 {
+            let delta = receivedBytes - lastReportedIndeterminateBytes
+            if !hasReportedIndeterminateProgress || delta >= Self.indeterminateReportByteStep {
+                hasReportedIndeterminateProgress = true
+                lastReportedIndeterminateBytes = receivedBytes
+                progressToReport = HTTPFileDownloadProgress(
+                    receivedBytes: receivedBytes,
+                    expectedBytes: nil
+                )
             }
         }
         lock.unlock()
 
         if let progressToReport {
-            onProgress(progressToReport)
+            onTransferProgress(progressToReport)
         }
     }
 

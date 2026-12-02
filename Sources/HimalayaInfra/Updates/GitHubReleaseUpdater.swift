@@ -3,6 +3,7 @@ import Darwin
 public import Foundation
 public import HimalayaCore
 import os
+import Security
 
 public enum AppUpdateCheckResult: Sendable, Equatable {
     case upToDate(current: AppSemanticVersion, latestTag: String)
@@ -419,7 +420,7 @@ public enum GitHubReleaseUpdater {
     // MARK: - Download, Verify & Stage (Split Pipeline)
 
     /// Downloads, verifies (single-pass SHA-256 + strict `codesign` + BundleID/TeamID parity),
-    /// and stages a verified `Himalaya.app` bundle + critical-file SHA-256 manifest under `stagingRootURL`.
+    /// and stages a verified `Himalaya.app` bundle + full-bundle SHA-256 manifest under `stagingRootURL`.
     ///
     /// Never launches a swap script or terminates the process.
     public static func stageUpdate(
@@ -429,6 +430,51 @@ public enum GitHubReleaseUpdater {
         route: HTTPProxyRoute,
         origin: AppUpdateTriggerOrigin,
         onStage: @escaping @Sendable (AppUpdateInstallStage, Double) -> Void
+    ) async throws -> AppUpdateStageOutcome {
+        try await stageUpdateCore(
+            release: release,
+            currentBundleURL: currentBundleURL,
+            stagingRootURL: stagingRootURL,
+            route: route,
+            origin: origin,
+            onStageFraction: { stage, fraction in
+                if let fraction {
+                    onStage(stage, fraction)
+                }
+            },
+            onProgress: { _, _ in }
+        )
+    }
+
+    /// Downloads, verifies, and stages an update while emitting structured `HTTPFileDownloadProgress`
+    /// snapshots (supporting both determinate and unknown-length chunked downloads).
+    public static func stageUpdate(
+        release: GitHubReleaseInfo,
+        currentBundleURL: URL,
+        stagingRootURL: URL,
+        route: HTTPProxyRoute,
+        origin: AppUpdateTriggerOrigin,
+        onProgress: @escaping @Sendable (AppUpdateInstallStage, HTTPFileDownloadProgress?) -> Void
+    ) async throws -> AppUpdateStageOutcome {
+        try await stageUpdateCore(
+            release: release,
+            currentBundleURL: currentBundleURL,
+            stagingRootURL: stagingRootURL,
+            route: route,
+            origin: origin,
+            onStageFraction: { _, _ in },
+            onProgress: onProgress
+        )
+    }
+
+    private static func stageUpdateCore(
+        release: GitHubReleaseInfo,
+        currentBundleURL: URL,
+        stagingRootURL: URL,
+        route: HTTPProxyRoute,
+        origin: AppUpdateTriggerOrigin,
+        onStageFraction: @escaping @Sendable (AppUpdateInstallStage, Double?) -> Void,
+        onProgress: @escaping @Sendable (AppUpdateInstallStage, HTTPFileDownloadProgress?) -> Void
     ) async throws -> AppUpdateStageOutcome {
         guard isAllowedGitHubAssetURL(release.dmgAsset.downloadURL) else {
             throw GitHubReleaseUpdaterError.insecureDownloadURL(release.dmgAsset.downloadURL.absoluteString)
@@ -492,7 +538,16 @@ public enum GitHubReleaseUpdater {
         let dmgFileURL = workDir.appendingPathComponent(safeDMGName, isDirectory: false)
 
         // Stage 1: Chunked streaming DMG download with single-pass SHA-256 computation
-        onStage(.downloading, 0.0)
+        let initialExpectedBytes: Int64? = release.dmgAsset.size > 0 ? release.dmgAsset.size : nil
+        onStageFraction(.downloading, 0.0)
+        onProgress(
+            .downloading,
+            HTTPFileDownloadProgress(
+                receivedBytes: 0,
+                expectedBytes: initialExpectedBytes,
+                fraction: initialExpectedBytes != nil ? 0.0 : nil
+            )
+        )
         AppLogCenter.shared.info(
             category: .app,
             source: logSource,
@@ -511,10 +566,12 @@ public enum GitHubReleaseUpdater {
                 using: session,
                 allowedHosts: allowedGitHubHosts,
                 expectedAssetSize: release.dmgAsset.size,
-                maxBytes: maxDownloadBytes
-            ) { progress in
-                onStage(.downloading, progress)
-            }
+                maxBytes: maxDownloadBytes,
+                onTransferProgress: { transferProgress in
+                    onStageFraction(.downloading, transferProgress.fraction)
+                    onProgress(.downloading, transferProgress)
+                }
+            )
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as HTTPClientError {
@@ -527,10 +584,19 @@ public enum GitHubReleaseUpdater {
                 throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
             }
         }
-        onStage(.downloading, 1.0)
+        onStageFraction(.downloading, 1.0)
+        onProgress(
+            .downloading,
+            HTTPFileDownloadProgress(
+                receivedBytes: downloadResult.bytesWritten,
+                expectedBytes: downloadResult.bytesWritten > 0 ? downloadResult.bytesWritten : initialExpectedBytes,
+                fraction: 1.0
+            )
+        )
 
         // Stage 2: Fail-closed SHA-256 checksum verification (reusing single-pass digest)
-        onStage(.verifyingChecksum, 0.0)
+        onStageFraction(.verifyingChecksum, 0.0)
+        onProgress(.verifyingChecksum, nil)
         AppLogCenter.shared.info(
             category: .app,
             source: logSource,
@@ -575,18 +641,21 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.checksumVerificationFailed("Digest mismatch for \(release.dmgAsset.name)")
         }
         AppLogCenter.shared.info(category: .app, source: logSource, "SHA-256 verified for \(safeDMGName)")
-        onStage(.verifyingChecksum, 1.0)
+        onStageFraction(.verifyingChecksum, 1.0)
 
-        // Stage 3: Mount DMG read-only (-nobrowse -readonly -plist)
-        onStage(.mountingDMG, 0.0)
+        // Stage 3: Mount DMG read-only (-nobrowse -readonly -plist) with cancellation-safe detach
+        onStageFraction(.mountingDMG, 0.0)
+        onProgress(.mountingDMG, nil)
         AppLogCenter.shared.info(category: .app, source: logSource, "Mounting disk image \(safeDMGName)")
         let mountPoint = try await mountDMGReadOnly(at: dmgFileURL)
-        onStage(.mountingDMG, 1.0)
+        onStageFraction(.mountingDMG, 1.0)
 
         let stagedBundleInWorkDir = workDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        var mountDetached = false
         do {
             // Stage 4: Locate Himalaya.app and verify strict code signature + signing identity
-            onStage(.verifyingSignature, 0.0)
+            onStageFraction(.verifyingSignature, 0.0)
+            onProgress(.verifyingSignature, nil)
             let mountedAppURL = try locateAppBundle(in: mountPoint)
             AppLogCenter.shared.info(
                 category: .app,
@@ -594,66 +663,100 @@ public enum GitHubReleaseUpdater {
                 "Verifying code signature of \(mountedAppURL.lastPathComponent)"
             )
             try await verifyCodeSignature(of: mountedAppURL, currentBundleURL: standardizedBundleURL)
-            onStage(.verifyingSignature, 1.0)
+            onStageFraction(.verifyingSignature, 1.0)
+
+            // Non-writable / dev / /Volumes fallback (manual trigger only; automatic returned earlier).
+            // Checked BEFORE ditto to avoid a pointless full-bundle copy on the installer-DMG path.
+            if !canSwapInPlace {
+                await detachDMG(at: mountPoint)
+                mountDetached = true
+                let installerURL = try preserveVerifiedDMG(
+                    from: dmgFileURL,
+                    filename: safeDMGName,
+                    stagedAppURL: nil,
+                    preserveWorkDir: &preserveWorkDir
+                )
+                AppLogCenter.shared.info(
+                    category: .app,
+                    source: logSource,
+                    "Prepared verified installer DMG at \(installerURL.path)"
+                )
+                return .openedInstaller(dmgURL: installerURL)
+            }
 
             // Stage 5: Stage via ditto and strip quarantine attribute
-            onStage(.stagingApp, 0.0)
+            onStageFraction(.stagingApp, 0.0)
+            onProgress(.stagingApp, nil)
             try await stageAppBundle(from: mountedAppURL, to: stagedBundleInWorkDir)
-            onStage(.stagingApp, 1.0)
         } catch {
-            await detachDMG(at: mountPoint)
+            if !mountDetached {
+                await detachDMG(at: mountPoint)
+            }
             throw error
         }
 
-        await detachDMG(at: mountPoint)
-
-        // Non-writable / dev / /Volumes fallback (manual trigger only; automatic returned earlier)
-        if !canSwapInPlace {
-            let installerURL = try preserveVerifiedDMG(
-                from: dmgFileURL,
-                filename: safeDMGName,
-                stagedAppURL: stagedBundleInWorkDir,
-                preserveWorkDir: &preserveWorkDir
-            )
-            AppLogCenter.shared.info(
-                category: .app,
-                source: logSource,
-                "Prepared verified installer DMG at \(installerURL.path)"
-            )
-            return .openedInstaller(dmgURL: installerURL)
+        if !mountDetached {
+            await detachDMG(at: mountPoint)
         }
 
-        // Compute critical-file SHA-256 manifest to defeat TOCTOU tampering between staging and apply.
+        // Compute full-bundle SHA-256 manifest to defeat TOCTOU tampering between staging and apply.
         let criticalHashes = try computeBundleIntegrityManifest(at: stagedBundleInWorkDir)
-        let manifest = StagedUpdateManifest(
-            release: release,
-            dmgSHA256: downloadResult.sha256Hex,
-            stagedAppRelativePath: "Himalaya.app",
-            criticalFileHashes: criticalHashes
+
+        // Stage into a versioned directory (`bundles/<safeTag>-<UUID>/Himalaya.app`) before atomically
+        // swapping `staged-manifest.json`, eliminating bundle/manifest tear windows.
+        let bundlesRootURL = stagingRootURL.appendingPathComponent("bundles", isDirectory: true)
+        try AtomicFileStore.rejectIfSymlink(at: bundlesRootURL)
+        try fm.createDirectory(
+            at: bundlesRootURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
+        )
+        try AtomicFileStore.rejectIfSymlink(at: bundlesRootURL)
+
+        let safeTag = sanitizedPathComponent(release.tagName, fallback: "release")
+        let versionDirName = "\(safeTag)-\(UUID().uuidString)"
+        let versionDirURL = bundlesRootURL.appendingPathComponent(versionDirName, isDirectory: true)
+        try AtomicFileStore.rejectIfSymlink(at: versionDirURL)
+        try fm.createDirectory(
+            at: versionDirURL,
+            withIntermediateDirectories: true,
+            attributes: [.posixPermissions: 0o700]
         )
 
-        // Atomically promote verified app bundle into `stagingRootURL/Himalaya.app` and persist manifest.
-        let finalAppURL = stagingRootURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let finalAppURL = versionDirURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let stagedRelativePath = "bundles/\(versionDirName)/Himalaya.app"
         let manifestURL = stagingRootURL.appendingPathComponent("staged-manifest.json", isDirectory: false)
         try AtomicFileStore.rejectIfSymlink(at: finalAppURL)
         try AtomicFileStore.rejectIfSymlink(at: manifestURL)
 
-        if fm.fileExists(atPath: finalAppURL.path) {
-            _ = try fm.replaceItemAt(
-                finalAppURL,
-                withItemAt: stagedBundleInWorkDir,
-                backupItemName: nil,
-                options: [.usingNewMetadataOnly]
-            )
-        } else {
+        let manifest = StagedUpdateManifest(
+            release: release,
+            dmgSHA256: downloadResult.sha256Hex,
+            stagedAppRelativePath: stagedRelativePath,
+            criticalFileHashes: criticalHashes
+        )
+
+        do {
             try fm.moveItem(at: stagedBundleInWorkDir, to: finalAppURL)
+            try AtomicFileStore.writeJSON(manifest, to: manifestURL, permissions: 0o600)
+        } catch {
+            removeItemIfExists(at: versionDirURL, label: "aborted versioned staged bundle")
+            throw error
         }
-        try AtomicFileStore.writeJSON(manifest, to: manifestURL, permissions: 0o600)
+
+        pruneSupersededStagedBundles(
+            in: stagingRootURL,
+            bundlesRootURL: bundlesRootURL,
+            activeVersionDirName: versionDirName
+        )
+
+        // Report staging completion strictly AFTER detach, full integrity hashing, and atomic manifest commit.
+        onStageFraction(.stagingApp, 1.0)
 
         AppLogCenter.shared.info(
             category: .app,
             source: logSource,
-            "Staged verified update \(release.tagName) with \(criticalHashes.count) hashed critical files"
+            "Staged verified update \(release.tagName) with \(criticalHashes.count) hashed bundle entries"
         )
         return .staged(manifest: manifest, stagedAppURL: finalAppURL, stagingRootURL: stagingRootURL)
     }
@@ -712,20 +815,52 @@ public enum GitHubReleaseUpdater {
     /// Performs a synchronous, microsecond-level same-volume atomic swap during clean app exit
     /// (`applicationWillTerminate`, when the system is NOT shutting down).
     ///
-    /// Zero background shell scripts, zero race with immediate relaunch, zero power-off bricking.
-    /// Returns `true` if replacement completed atomically, or `false` if skipped (e.g. cross-volume or non-writable).
+    /// Enforces staging-root containment, optional strict version monotonicity, full-bundle SHA-256
+    /// integrity verification, and short-timeout synchronous `codesign --verify --deep --strict` +
+    /// signing-origin parity before atomically replacing `currentBundleURL`.
+    /// Returns `true` if replacement completed atomically, or `false` if skipped or rejected.
     @discardableResult
     public static func applyStagedUpdateSyncOnQuit(
         manifest: StagedUpdateManifest,
         stagedAppURL: URL,
         stagingRootURL: URL,
-        currentBundleURL: URL
+        currentBundleURL: URL,
+        currentVersionString: String? = nil
     ) -> Bool {
         let targetAppURL = currentBundleURL.standardizedFileURL
+        let standardizedStagedURL = stagedAppURL.standardizedFileURL
+        let standardizedStagingRoot = stagingRootURL.standardizedFileURL
+
         guard canPerformInPlaceSwap(for: targetAppURL) else {
             return false
         }
-        guard isSameVolume(stagedAppURL, targetAppURL.deletingLastPathComponent()) else {
+        guard standardizedStagedURL.path.hasPrefix(standardizedStagingRoot.path + "/") else {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "Refused sync-on-quit swap: staged bundle path escapes staging root"
+            )
+            return false
+        }
+        if let currentVersionString {
+            guard let currentVersion = AppSemanticVersion(parsing: currentVersionString) else {
+                AppLogCenter.shared.error(
+                    category: .app,
+                    source: logSource,
+                    "Refused sync-on-quit swap: invalid current version '\(currentVersionString)'"
+                )
+                return false
+            }
+            guard manifest.release.version > currentVersion else {
+                AppLogCenter.shared.info(
+                    category: .app,
+                    source: logSource,
+                    "Skipped sync-on-quit swap: staged version \(manifest.release.version) is not newer than v\(currentVersion)"
+                )
+                return false
+            }
+        }
+        guard isSameVolume(standardizedStagedURL, targetAppURL.deletingLastPathComponent()) else {
             AppLogCenter.shared.info(
                 category: .app,
                 source: logSource,
@@ -735,18 +870,23 @@ public enum GitHubReleaseUpdater {
         }
 
         do {
-            try AtomicFileStore.rejectIfSymlink(at: stagedAppURL)
+            try AtomicFileStore.rejectIfSymlink(at: standardizedStagingRoot)
+            try AtomicFileStore.rejectIfSymlink(at: standardizedStagedURL)
             try AtomicFileStore.rejectIfSymlink(at: targetAppURL)
-            try verifyBundleIntegrityManifest(manifest.criticalFileHashes, at: stagedAppURL)
+            try verifyBundleIntegrityManifest(manifest.criticalFileHashes, at: standardizedStagedURL)
+            try verifyCodeSignatureSync(of: standardizedStagedURL, currentBundleURL: targetAppURL)
 
             let fm = FileManager.default
             _ = try fm.replaceItemAt(
                 targetAppURL,
-                withItemAt: stagedAppURL,
+                withItemAt: standardizedStagedURL,
                 backupItemName: nil,
                 options: [.usingNewMetadataOnly]
             )
-            removeItemIfExists(at: stagingRootURL, label: "consumed update staging directory")
+            if Darwin.utimes(targetAppURL.path, nil) != 0 {
+                logger.debug("utimes failed after sync-on-quit swap (errno \(errno))")
+            }
+            removeItemIfExists(at: standardizedStagingRoot, label: "consumed update staging directory")
             AppLogCenter.shared.info(
                 category: .app,
                 source: logSource,
@@ -764,32 +904,42 @@ public enum GitHubReleaseUpdater {
     }
 
     /// Re-verifies the staged bundle, guarantees same-volume staging, and launches a detached
-    /// rollback-safe atomic swap + relaunch script.
+    /// (`POSIX_SPAWN_SETSID`) rollback-safe atomic swap + relaunch script.
     public static func scheduleStagedRelaunchSwap(
         manifest: StagedUpdateManifest,
         stagedAppURL: URL,
         stagingRootURL: URL,
-        currentBundleURL: URL
+        currentBundleURL: URL,
+        swapScriptsDirectoryURL: URL? = nil,
+        logFileURL: URL? = nil,
+        errorMarkerURL: URL? = nil
     ) async throws -> URL {
         let targetAppURL = currentBundleURL.standardizedFileURL
+        let standardizedStagedURL = stagedAppURL.standardizedFileURL
+        let standardizedStagingRoot = stagingRootURL.standardizedFileURL
+
         guard canPerformInPlaceSwap(for: targetAppURL) else {
             throw GitHubReleaseUpdaterError.appStagingFailed("Target application bundle is not writable for in-place swap")
         }
+        guard standardizedStagedURL.path.hasPrefix(standardizedStagingRoot.path + "/") else {
+            throw GitHubReleaseUpdaterError.appStagingFailed("Staged application bundle escapes staging root directory")
+        }
 
+        try AtomicFileStore.rejectIfSymlink(at: standardizedStagingRoot)
         try AtomicFileStore.rejectIfSymlink(at: targetAppURL)
         let backupURL = URL(fileURLWithPath: targetAppURL.path + ".himalaya-backup", isDirectory: true)
         try AtomicFileStore.rejectIfSymlink(at: backupURL)
         try await verifyStagedBundleBeforeApply(
             manifest: manifest,
-            stagedAppURL: stagedAppURL,
+            stagedAppURL: standardizedStagedURL,
             currentBundleURL: targetAppURL
         )
 
         // Ensure the final `mv "$STAGED" "$APP"` operates strictly within the same APFS volume
         // so it executes as an atomic rename instead of a cross-volume copy.
         let fm = FileManager.default
-        let swapWorkDir: URL
         let swapStagedAppURL: URL
+        let scriptWorkDirForCleanup: URL?
         var crossVolumeTempDir: URL?
         var swapLaunched = false
         defer {
@@ -798,9 +948,11 @@ public enum GitHubReleaseUpdater {
             }
         }
 
-        if isSameVolume(stagedAppURL, targetAppURL.deletingLastPathComponent()) {
-            swapWorkDir = stagingRootURL
-            swapStagedAppURL = stagedAppURL
+        if isSameVolume(standardizedStagedURL, targetAppURL.deletingLastPathComponent()) {
+            // Same-volume: never ask the swap script to delete `stagingRootURL` so it cannot race
+            // with the relaunched app's cold-start `hydrateAndCleanup`.
+            swapStagedAppURL = standardizedStagedURL
+            scriptWorkDirForCleanup = nil
         } else {
             let sameVolDir = targetAppURL
                 .deletingLastPathComponent()
@@ -809,25 +961,50 @@ public enum GitHubReleaseUpdater {
             try fm.createDirectory(at: sameVolDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
             crossVolumeTempDir = sameVolDir
             let sameVolApp = sameVolDir.appendingPathComponent("Himalaya.app", isDirectory: true)
-            try await stageAppBundle(from: stagedAppURL, to: sameVolApp)
+            try await stageAppBundle(from: standardizedStagedURL, to: sameVolApp)
             try verifyBundleIntegrityManifest(manifest.criticalFileHashes, at: sameVolApp)
-            swapWorkDir = sameVolDir
             swapStagedAppURL = sameVolApp
+            scriptWorkDirForCleanup = sameVolDir
+        }
+
+        let scriptURL: URL
+        if let swapScriptsDirectoryURL {
+            let standardizedScriptsDir = swapScriptsDirectoryURL.standardizedFileURL
+            try AtomicFileStore.rejectIfSymlink(at: standardizedScriptsDir)
+            try fm.createDirectory(
+                at: standardizedScriptsDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try AtomicFileStore.rejectIfSymlink(at: standardizedScriptsDir)
+            scriptURL = standardizedScriptsDir.appendingPathComponent("swap-\(UUID().uuidString).sh", isDirectory: false)
+        } else if let crossVolumeTempDir {
+            scriptURL = crossVolumeTempDir.appendingPathComponent("swap-\(UUID().uuidString).sh", isDirectory: false)
+        } else {
+            scriptURL = fm.temporaryDirectory.appendingPathComponent("himalaya-swap-\(UUID().uuidString).sh", isDirectory: false)
+        }
+
+        if let errorMarkerURL {
+            try AtomicFileStore.rejectIfSymlink(at: errorMarkerURL)
+            removeItemIfExists(at: errorMarkerURL, label: "previous swap error marker")
         }
 
         let scriptText = buildSwapScript(
             pid: ProcessInfo.processInfo.processIdentifier,
             targetAppURL: targetAppURL,
             stagedAppURL: swapStagedAppURL,
-            workDirURL: swapWorkDir,
-            relaunch: true
+            workDirURL: scriptWorkDirForCleanup,
+            relaunch: true,
+            logFileURL: logFileURL,
+            errorMarkerURL: errorMarkerURL,
+            scriptSelfURL: scriptURL
         )
-        let scriptURL = swapWorkDir.appendingPathComponent("himalaya-swap.sh", isDirectory: false)
         do {
             try AtomicFileStore.writeAtomically(Data(scriptText.utf8), to: scriptURL, permissions: 0o700)
-            try launchDetachedShellScript(at: scriptURL)
+            try launchDetachedShellScript(at: scriptURL, logFileURL: logFileURL)
             swapLaunched = true
         } catch {
+            removeItemIfExists(at: scriptURL, label: "failed swap script")
             AppLogCenter.shared.error(
                 category: .app,
                 source: logSource,
@@ -837,7 +1014,7 @@ public enum GitHubReleaseUpdater {
         }
 
         if crossVolumeTempDir != nil {
-            removeItemIfExists(at: stagingRootURL, label: "consumed cross-volume staging directory")
+            removeItemIfExists(at: standardizedStagingRoot, label: "consumed cross-volume staging directory")
         }
 
         AppLogCenter.shared.info(
@@ -850,44 +1027,74 @@ public enum GitHubReleaseUpdater {
 
     // MARK: - Integrity Verification Helpers (Public & Testable)
 
-    /// Computes lowercase hex SHA-256 digest of a file using bounded chunked streaming.
+    /// Computes lowercase hex SHA-256 digest of a regular file using TOCTOU-hardened
+    /// `O_RDONLY | O_NOFOLLOW | O_NONBLOCK` + `fstat(S_IFREG)` chunked streaming.
     public static func sha256Hex(ofFileAt fileURL: URL) throws -> String {
-        let handle: FileHandle
+        let standardized = fileURL.standardizedFileURL
         do {
-            handle = try FileHandle(forReadingFrom: fileURL)
+            try AtomicFileStore.rejectIfSymlink(at: standardized)
         } catch {
             throw GitHubReleaseUpdaterError.checksumVerificationFailed(
-                "Unable to open file for hashing: \(error.localizedDescription)"
+                "Refused symbolic link during hashing: \(error.localizedDescription)"
             )
         }
-        defer {
-            do {
-                try handle.close()
-            } catch {
-                logger.debug("Failed closing hash file handle: \(error.localizedDescription, privacy: .public)")
+
+        let fd = Darwin.open(standardized.path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)
+        guard fd >= 0 else {
+            let err = errno
+            if err == ELOOP {
+                throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                    "Refused symbolic link while opening file for hashing: \(standardized.lastPathComponent)"
+                )
             }
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Unable to open file for hashing (errno \(err)): \(standardized.lastPathComponent)"
+            )
+        }
+        defer { _ = Darwin.close(fd) }
+
+        var st = stat()
+        guard Darwin.fstat(fd, &st) == 0 else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Unable to stat file during hashing (errno \(errno)): \(standardized.lastPathComponent)"
+            )
+        }
+        guard (st.st_mode & S_IFMT) == S_IFREG else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Refused non-regular file during hashing: \(standardized.lastPathComponent)"
+            )
         }
 
         var hasher = SHA256()
+        var buffer = [UInt8](repeating: 0, count: streamChunkSize)
         while true {
-            let chunk: Data?
-            do {
-                chunk = try handle.read(upToCount: streamChunkSize)
-            } catch {
+            let bytesRead = Darwin.read(fd, &buffer, buffer.count)
+            if bytesRead < 0 {
+                if errno == EINTR { continue }
                 throw GitHubReleaseUpdaterError.checksumVerificationFailed(
-                    "Unable to read file during hashing: \(error.localizedDescription)"
+                    "Unable to read file during hashing (errno \(errno)): \(standardized.lastPathComponent)"
                 )
             }
-            guard let data = chunk, !data.isEmpty else { break }
-            hasher.update(data: data)
+            if bytesRead == 0 {
+                break
+            }
+            buffer.withUnsafeBufferPointer { ptr in
+                if let base = ptr.baseAddress {
+                    hasher.update(bufferPointer: UnsafeRawBufferPointer(start: base, count: bytesRead))
+                }
+            }
         }
 
         let digest = hasher.finalize()
         return digest.map { String(format: "%02x", $0) }.joined()
     }
 
-    /// Computes a deterministic SHA-256 manifest covering `Info.plist`, `_CodeSignature/CodeResources`,
-    /// all binaries in `Contents/MacOS`, and executable/dylib files in `Contents/Resources` & `Contents/Frameworks`.
+    /// Computes a deterministic SHA-256 manifest covering the entire `Contents/` directory tree
+    /// (every regular file except `.DS_Store`, plus validated internal relative symlinks strictly
+    /// inside `Contents/Frameworks/*.framework/`).
+    ///
+    /// Fails closed on any FIFO/socket/device node, escaping or unexpected symbolic link, or
+    /// missing `Contents/Info.plist` / `Contents/MacOS` executable.
     public static func computeBundleIntegrityManifest(at appURL: URL) throws -> [String: String] {
         let standardizedApp = appURL.standardizedFileURL
         try AtomicFileStore.rejectIfSymlink(at: standardizedApp)
@@ -899,58 +1106,85 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged app bundle is missing Contents directory")
         }
 
+        let rootPrefix = standardizedApp.path + "/"
         var hashes: [String: String] = [:]
+        var dirStack: [URL] = [contentsURL]
 
-        func hashSingleFile(relativePath: String, required: Bool) throws {
-            let url = standardizedApp.appendingPathComponent(relativePath, isDirectory: false)
-            try AtomicFileStore.rejectIfSymlink(at: url)
-            if fm.fileExists(atPath: url.path) {
-                hashes[relativePath] = try sha256Hex(ofFileAt: url)
-            } else if required {
-                throw GitHubReleaseUpdaterError.checksumVerificationFailed("Missing required bundle file: \(relativePath)")
+        while let currentDir = dirStack.popLast() {
+            let children: [URL]
+            do {
+                // Do NOT pass `.skipsHiddenFiles` so hidden dotfiles/executables/symlinks cannot bypass auditing.
+                children = try fm.contentsOfDirectory(
+                    at: currentDir,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+            } catch {
+                throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                    "Unable to enumerate staged bundle directory \(currentDir.lastPathComponent): \(error.localizedDescription)"
+                )
+            }
+
+            for child in children.sorted(by: { $0.path < $1.path }) {
+                let standardizedChild = child.standardizedFileURL
+                guard standardizedChild.path.hasPrefix(rootPrefix) else {
+                    throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged file path escaped bundle root")
+                }
+                let relPath = String(standardizedChild.path.dropFirst(rootPrefix.count))
+
+                var st = stat()
+                guard Darwin.lstat(standardizedChild.path, &st) == 0 else {
+                    throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                        "Unable to lstat staged bundle entry \(relPath) (errno \(errno))"
+                    )
+                }
+
+                switch st.st_mode & S_IFMT {
+                case S_IFDIR:
+                    dirStack.append(standardizedChild)
+
+                case S_IFREG:
+                    if standardizedChild.lastPathComponent == ".DS_Store" {
+                        continue
+                    }
+                    hashes[relPath] = try sha256Hex(ofFileAt: standardizedChild)
+
+                case S_IFLNK:
+                    let symlinkHash = try validateAndHashFrameworkSymlink(
+                        at: standardizedChild,
+                        relativePath: relPath,
+                        bundleRoot: standardizedApp
+                    )
+                    hashes[relPath] = symlinkHash
+
+                default:
+                    throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                        "Refused special non-regular file inside staged bundle: \(relPath)"
+                    )
+                }
             }
         }
 
-        try hashSingleFile(relativePath: "Contents/Info.plist", required: true)
-        try hashSingleFile(relativePath: "Contents/_CodeSignature/CodeResources", required: false)
+        guard let infoHash = hashes["Contents/Info.plist"], !infoHash.hasPrefix("symlink:") else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed("Missing required bundle file: Contents/Info.plist")
+        }
 
         let macOSDir = contentsURL.appendingPathComponent("MacOS", isDirectory: true)
-        try AtomicFileStore.rejectIfSymlink(at: macOSDir)
         guard isNonSymlinkDirectory(at: macOSDir) else {
             throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged app bundle is missing Contents/MacOS")
         }
-        let macOSFiles = try collectRegularFiles(under: macOSDir, relativeTo: standardizedApp)
-        guard !macOSFiles.isEmpty else {
+        let hasMacOSBinary = hashes.contains { key, value in
+            key.hasPrefix("Contents/MacOS/") && !value.hasPrefix("symlink:")
+        }
+        guard hasMacOSBinary else {
             throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged app bundle contains no executable in Contents/MacOS")
-        }
-        for (relPath, fileURL) in macOSFiles {
-            hashes[relPath] = try sha256Hex(ofFileAt: fileURL)
-        }
-
-        let frameworksDir = contentsURL.appendingPathComponent("Frameworks", isDirectory: true)
-        try AtomicFileStore.rejectIfSymlink(at: frameworksDir)
-        if isNonSymlinkDirectory(at: frameworksDir) {
-            for (relPath, fileURL) in try collectRegularFiles(under: frameworksDir, relativeTo: standardizedApp) {
-                hashes[relPath] = try sha256Hex(ofFileAt: fileURL)
-            }
-        }
-
-        let resourcesDir = contentsURL.appendingPathComponent("Resources", isDirectory: true)
-        try AtomicFileStore.rejectIfSymlink(at: resourcesDir)
-        if isNonSymlinkDirectory(at: resourcesDir) {
-            for (relPath, fileURL) in try collectRegularFiles(under: resourcesDir, relativeTo: standardizedApp) {
-                let ext = fileURL.pathExtension.lowercased()
-                if ext == "dylib" || ext == "sh" || ext == "so" || fm.isExecutableFile(atPath: fileURL.path) {
-                    hashes[relPath] = try sha256Hex(ofFileAt: fileURL)
-                }
-            }
         }
 
         return hashes
     }
 
-    /// Recomputes and verifies the critical-file SHA-256 manifest of a staged bundle fail-closed.
-    /// Detects both modified bytes AND newly injected executables/dylibs.
+    /// Recomputes and verifies the full-bundle SHA-256 manifest of a staged bundle fail-closed.
+    /// Detects modified bytes, tampered framework symlinks, and newly injected files anywhere under `Contents/`.
     public static func verifyBundleIntegrityManifest(
         _ expectedHashes: [String: String],
         at appURL: URL
@@ -966,43 +1200,96 @@ public enum GitHubReleaseUpdater {
         }
     }
 
-    private static func collectRegularFiles(
-        under directoryURL: URL,
-        relativeTo bundleRoot: URL
-    ) throws -> [(String, URL)] {
-        let fm = FileManager.default
-        let rootPrefix = bundleRoot.standardizedFileURL.path + "/"
-        var results: [(String, URL)] = []
-
-        // Do NOT pass `.skipsHiddenFiles` so hidden dotfiles/executables/symlinks cannot bypass integrity hashing.
-        guard let enumerator = fm.enumerator(
-            at: directoryURL,
-            includingPropertiesForKeys: [.isRegularFileKey, .isSymbolicLinkKey],
-            options: []
-        ) else {
-            return []
+    /// Validates that a symbolic link is strictly inside `Contents/Frameworks/*.framework/` and
+    /// uses a relative target resolving strictly within its enclosing `.framework` directory.
+    /// Returns a domain-separated `"symlink:<sha256>"` digest binding the link target into the manifest.
+    private static func validateAndHashFrameworkSymlink(
+        at symlinkURL: URL,
+        relativePath: String,
+        bundleRoot: URL
+    ) throws -> String {
+        let frameworksPrefix = "Contents/Frameworks/"
+        guard relativePath.hasPrefix(frameworksPrefix) else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Refused unexpected symbolic link inside staged bundle: \(relativePath)"
+            )
         }
 
-        while let item = enumerator.nextObject() as? URL {
-            let standardized = item.standardizedFileURL
-            let values = try standardized.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey])
-            if values.isSymbolicLink == true {
-                throw GitHubReleaseUpdaterError.checksumVerificationFailed(
-                    "Refused unexpected symbolic link inside staged bundle: \(standardized.lastPathComponent)"
-                )
-            }
-            if values.isRegularFile == true {
-                if standardized.lastPathComponent == ".DS_Store" {
-                    continue
-                }
-                guard standardized.path.hasPrefix(rootPrefix) else {
-                    throw GitHubReleaseUpdaterError.checksumVerificationFailed("Staged file path escaped bundle root")
-                }
-                let relPath = String(standardized.path.dropFirst(rootPrefix.count))
-                results.append((relPath, standardized))
+        let subPath = String(relativePath.dropFirst(frameworksPrefix.count))
+        let components = subPath.split(separator: "/", omittingEmptySubsequences: false).map(String.init)
+        // Must have at least `<Name>.framework/<entry>` — a `.framework` itself or top-level dylib symlink is refused.
+        guard components.count >= 2 else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Refused symbolic link outside framework directory: \(relativePath)"
+            )
+        }
+
+        // Locate the innermost enclosing `.framework` ancestor component (before the symlink itself).
+        var enclosingFrameworkIndex: Int?
+        for idx in 0..<(components.count - 1) {
+            if components[idx].lowercased().hasSuffix(".framework") {
+                enclosingFrameworkIndex = idx
             }
         }
-        return results.sorted { $0.0 < $1.0 }
+        guard let frameworkIdx = enclosingFrameworkIndex else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Refused symbolic link not enclosed by a .framework bundle: \(relativePath)"
+            )
+        }
+
+        let frameworkRelComponents = components[0...frameworkIdx].joined(separator: "/")
+        let frameworkRootURL = bundleRoot
+            .appendingPathComponent(frameworksPrefix + frameworkRelComponents, isDirectory: true)
+            .standardizedFileURL
+        let frameworkRootPrefix = frameworkRootURL.path + "/"
+
+        var linkBuf = [CChar](repeating: 0, count: Int(PATH_MAX))
+        let linkLen = Darwin.readlink(symlinkURL.path, &linkBuf, linkBuf.count - 1)
+        guard linkLen > 0 else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Unable to read symbolic link target at \(relativePath) (errno \(errno))"
+            )
+        }
+        let linkBytes = linkBuf.prefix(linkLen).map { UInt8(bitPattern: $0) }
+        guard let linkTarget = String(bytes: linkBytes, encoding: .utf8),
+              !linkTarget.isEmpty
+        else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Invalid UTF-8 symbolic link target at \(relativePath)"
+            )
+        }
+
+        // Only relative targets are permitted inside framework bundles.
+        guard !linkTarget.hasPrefix("/") else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Refused absolute symbolic link inside framework: \(relativePath) -> \(linkTarget)"
+            )
+        }
+
+        // Lexical containment check relative to symlink's parent directory.
+        let lexicalResolved = URL(
+            fileURLWithPath: linkTarget,
+            relativeTo: symlinkURL.deletingLastPathComponent()
+        ).standardizedFileURL
+        guard lexicalResolved.path.hasPrefix(frameworkRootPrefix) else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Refused escaping framework symbolic link: \(relativePath) -> \(linkTarget)"
+            )
+        }
+
+        // Real-path containment check to defeat multi-hop symlink escapes.
+        let frameworkRealRoot = frameworkRootURL.resolvingSymlinksInPath().path + "/"
+        let realResolved = symlinkURL.resolvingSymlinksInPath().path
+        guard realResolved.hasPrefix(frameworkRealRoot) else {
+            throw GitHubReleaseUpdaterError.checksumVerificationFailed(
+                "Refused framework symbolic link resolving outside framework boundary: \(relativePath)"
+            )
+        }
+
+        let targetDigest = SHA256.hash(data: Data("symlink:\(linkTarget)".utf8))
+            .map { String(format: "%02x", $0) }
+            .joined()
+        return "symlink:\(targetDigest)"
     }
 
     /// Verifies a file's SHA-256 digest against a `.sha256` / `.sha256sum` file text.
@@ -1135,7 +1422,7 @@ public enum GitHubReleaseUpdater {
         return nil
     }
 
-    /// Returns `true` when `bundleURL` is a writable `.app` bundle outside `/Volumes`,
+    /// Returns `true` when `bundleURL` is a writable, symlink-free `.app` bundle outside `/Volumes`,
     /// macOS AppTranslocation, `.build`, and `DerivedData`.
     public static func canPerformInPlaceSwap(for bundleURL: URL) -> Bool {
         let standardized = bundleURL.standardizedFileURL
@@ -1145,6 +1432,9 @@ public enum GitHubReleaseUpdater {
             return false
         }
         if path.contains("/AppTranslocation/") || path.contains("/.build/") || path.contains("/DerivedData/") {
+            return false
+        }
+        guard (try? AtomicFileStore.rejectIfSymlink(at: standardized)) != nil else {
             return false
         }
         let fm = FileManager.default
@@ -1174,22 +1464,63 @@ public enum GitHubReleaseUpdater {
         return lhsID.isEqual(rhsID)
     }
 
-    /// Builds a POSIX `/bin/sh` atomic swap script with symlink guards, rollback, and single-quoted escaping.
+    /// Builds a POSIX `/bin/sh` anti-strand atomic swap script with timestamped logging, 30s PID wait
+    /// (preserving staged artifacts on timeout), symlink/staged/backup assertions, automatic rollback +
+    /// old-app relaunch on any post-exit or launch failure, and single-quoted shell escaping.
     public static func buildSwapScript(
         pid: Int32,
         targetAppURL: URL,
         stagedAppURL: URL,
-        workDirURL: URL,
-        relaunch: Bool = true
+        workDirURL: URL? = nil,
+        relaunch: Bool = true,
+        logFileURL: URL? = nil,
+        errorMarkerURL: URL? = nil,
+        scriptSelfURL: URL? = nil
     ) -> String {
         let targetPath = targetAppURL.standardizedFileURL.path
         let backupPath = targetPath + ".himalaya-backup"
         let stagedPath = stagedAppURL.standardizedFileURL.path
-        let workDirPath = workDirURL.standardizedFileURL.path
+        let workDirPath = workDirURL?.standardizedFileURL.path ?? ""
+        let logFilePath = logFileURL?.standardizedFileURL.path ?? ""
+        let errorMarkerPath = errorMarkerURL?.standardizedFileURL.path ?? ""
+        let scriptSelfPath = scriptSelfURL?.standardizedFileURL.path ?? ""
 
-        let relaunchBlock = relaunch
-            ? "/usr/bin/open -n \"$APP\" >/dev/null 2>&1 || true\n"
-            : ""
+        let launchAndVerifyBlock: String
+        if relaunch {
+            launchAndVerifyBlock = """
+                if ! /usr/bin/open -n "$APP"; then
+                    log_msg "Relaunch of updated app failed; rolling back to previous version"
+                    if [ -d "$BACKUP" ] && [ ! -L "$BACKUP" ]; then
+                        FAILED_NEW="${APP}.himalaya-failed-$$"
+                        /bin/rm -rf "$FAILED_NEW" 2>/dev/null || true
+                        mv "$APP" "$FAILED_NEW" 2>/dev/null || /bin/rm -rf "$APP" 2>/dev/null || true
+                        if mv "$BACKUP" "$APP"; then
+                            /usr/bin/touch "$APP" 2>/dev/null || true
+                            /bin/rm -rf "$FAILED_NEW" 2>/dev/null || true
+                        else
+                            log_msg "CRITICAL: rollback restore from backup failed"
+                        fi
+                    fi
+                    recover_and_fail "Updated app failed to launch; rolled back to previous version"
+                fi
+                log_msg "Updated app launched successfully; waiting 2s before cleanup"
+                /bin/sleep 2
+            """
+        } else {
+            launchAndVerifyBlock = ""
+        }
+
+        let recoveryRelaunchBlock: String
+        if relaunch {
+            recoveryRelaunchBlock = """
+                if [ -d "$APP" ] && [ ! -L "$APP" ]; then
+                    log_msg "Relaunching previous app so user is not stranded"
+                    /usr/bin/open -n "$APP" || true
+                fi
+            """
+        } else {
+            recoveryRelaunchBlock = ""
+        }
 
         return """
         #!/bin/sh
@@ -1200,51 +1531,112 @@ public enum GitHubReleaseUpdater {
         BACKUP=\(shellSingleQuote(backupPath))
         STAGED=\(shellSingleQuote(stagedPath))
         WORKDIR=\(shellSingleQuote(workDirPath))
+        LOGFILE=\(shellSingleQuote(logFilePath))
+        ERRORFILE=\(shellSingleQuote(errorMarkerPath))
+        SCRIPT_SELF=\(shellSingleQuote(scriptSelfPath))
 
-        WAIT_COUNT=0
-        while kill -0 "$PID" 2>/dev/null; do
-            if [ "$WAIT_COUNT" -ge 150 ]; then
-                break
+        log_msg() {
+            TS=$(/bin/date -u '+%Y-%m-%dT%H:%M:%SZ' 2>/dev/null || echo 'unknown-time')
+            MSG="[$TS] [himalaya-swap] $1"
+            if [ -n "$LOGFILE" ]; then
+                if [ ! -L "$LOGFILE" ]; then
+                    printf '%s\\n' "$MSG" >> "$LOGFILE" 2>/dev/null || true
+                fi
+            else
+                printf '%s\\n' "$MSG" >&2
             fi
-            sleep 0.1
-            WAIT_COUNT=$((WAIT_COUNT + 1))
-        done
+        }
 
-        if kill -0 "$PID" 2>/dev/null; then
-            rm -rf "$WORKDIR" 2>/dev/null || true
-            exit 1
-        fi
+        write_error_marker() {
+            if [ -n "$ERRORFILE" ] && [ ! -L "$ERRORFILE" ]; then
+                printf '%s\\n' "$1" > "$ERRORFILE" 2>/dev/null || true
+                /bin/chmod 600 "$ERRORFILE" 2>/dev/null || true
+            fi
+        }
 
-        if [ -L "$APP" ] || [ -L "$STAGED" ] || [ -L "$BACKUP" ]; then
-            rm -rf "$WORKDIR" 2>/dev/null || true
-            exit 1
-        fi
+        cleanup_self_script() {
+            if [ -n "$SCRIPT_SELF" ] && [ ! -L "$SCRIPT_SELF" ]; then
+                /bin/rm -f "$SCRIPT_SELF" 2>/dev/null || true
+            fi
+        }
 
-        if [ -e "$BACKUP" ]; then
-            rm -rf "$BACKUP" 2>/dev/null || true
-        fi
+        run_swap() {
+            log_msg "Starting atomic swap for PID=$PID target=$APP"
 
-        if [ -e "$APP" ]; then
-            if ! mv "$APP" "$BACKUP"; then
-                rm -rf "$WORKDIR" 2>/dev/null || true
+            WAIT_COUNT=0
+            while kill -0 "$PID" 2>/dev/null; do
+                if [ "$WAIT_COUNT" -ge 300 ]; then
+                    break
+                fi
+                /bin/sleep 0.1
+                WAIT_COUNT=$((WAIT_COUNT + 1))
+            done
+
+            if kill -0 "$PID" 2>/dev/null; then
+                log_msg "Timed out after 30s waiting for PID=$PID to exit; preserving staged update and aborting"
+                cleanup_self_script
                 exit 1
             fi
-        fi
 
-        if ! mv "$STAGED" "$APP"; then
-            if [ -e "$BACKUP" ]; then
-                rm -rf "$APP" 2>/dev/null || true
-                mv "$BACKUP" "$APP" 2>/dev/null || true
+            if [ -L "$APP" ] || [ -L "$STAGED" ] || [ -L "$BACKUP" ]; then
+                recover_and_fail "Refused symbolic link at target, staged, or backup app path"
             fi
-            rm -rf "$WORKDIR" 2>/dev/null || true
-            exit 1
-        fi
 
-        /usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
-        /usr/bin/touch "$APP" 2>/dev/null || true
-        \(relaunchBlock)
-        rm -rf "$BACKUP" "$WORKDIR" 2>/dev/null || true
-        exit 0
+            if [ ! -d "$STAGED" ] || [ -L "$STAGED" ]; then
+                recover_and_fail "Staged app bundle is missing or invalid before swap"
+            fi
+
+            if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
+                /bin/rm -rf "$BACKUP" 2>/dev/null || true
+            fi
+            if [ -e "$BACKUP" ] || [ -L "$BACKUP" ]; then
+                recover_and_fail "Failed clearing existing backup path before swap"
+            fi
+
+            if [ -e "$APP" ]; then
+                if ! mv "$APP" "$BACKUP"; then
+                    recover_and_fail "Failed moving current app to backup path"
+                fi
+            fi
+
+            if ! mv "$STAGED" "$APP"; then
+                if [ -e "$BACKUP" ]; then
+                    /bin/rm -rf "$APP" 2>/dev/null || true
+                    mv "$BACKUP" "$APP" 2>/dev/null || true
+                    /usr/bin/touch "$APP" 2>/dev/null || true
+                fi
+                recover_and_fail "Failed moving staged app into target location; restored previous version"
+            fi
+
+            /usr/bin/xattr -dr com.apple.quarantine "$APP" 2>/dev/null || true
+            /usr/bin/touch "$APP" 2>/dev/null || true
+        \(launchAndVerifyBlock)
+            /bin/rm -rf "$BACKUP" 2>/dev/null || true
+            if [ -n "$WORKDIR" ] && [ ! -L "$WORKDIR" ]; then
+                /bin/rm -rf "$WORKDIR" 2>/dev/null || true
+            fi
+            cleanup_self_script
+            log_msg "Atomic swap completed successfully"
+            exit 0
+        }
+
+        recover_and_fail() {
+            REASON="$1"
+            log_msg "ERROR: $REASON"
+            if [ ! -d "$APP" ] && [ -d "$BACKUP" ] && [ ! -L "$BACKUP" ]; then
+                mv "$BACKUP" "$APP" 2>/dev/null || true
+                /usr/bin/touch "$APP" 2>/dev/null || true
+            fi
+            write_error_marker "$REASON"
+        \(recoveryRelaunchBlock)
+            if [ -n "$WORKDIR" ] && [ ! -L "$WORKDIR" ]; then
+                /bin/rm -rf "$WORKDIR" 2>/dev/null || true
+            fi
+            cleanup_self_script
+            exit 1
+        }
+
+        run_swap
         """
     }
 
@@ -1272,20 +1664,36 @@ public enum GitHubReleaseUpdater {
     }
 
     private static func mountDMGReadOnly(at dmgURL: URL) async throws -> URL {
-        let result = await AsyncProcessRunner.run(
-            executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
-            arguments: ["attach", "-nobrowse", "-readonly", "-plist", dmgURL.path],
-            timeout: .seconds(60)
-        )
+        try Task.checkCancellation()
+        let dmgPath = dmgURL.path
+        // Run `hdiutil attach` detached from parent task cancellation so a late cancellation cannot
+        // leave a mounted volume orphaned; immediately detach if cancelled upon return.
+        let result = await Task.detached(priority: .userInitiated) {
+            await AsyncProcessRunner.run(
+                executable: URL(fileURLWithPath: "/usr/bin/hdiutil"),
+                arguments: ["attach", "-nobrowse", "-readonly", "-plist", dmgPath],
+                timeout: .seconds(60)
+            )
+        }.value
+
+        if result.exitCode == 0, let mountPoint = parseMountPoint(fromHdiutilPlist: result.stdout) {
+            if Task.isCancelled {
+                await detachDMG(at: mountPoint)
+                throw CancellationError()
+            }
+            return mountPoint
+        }
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
+
         guard result.exitCode == 0 else {
             let detail = result.timedOut ? "hdiutil attach timed out" : (result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
             AppLogCenter.shared.error(category: .app, source: logSource, "DMG mount failed: \(detail)")
             throw GitHubReleaseUpdaterError.dmgMountFailed(detail)
         }
-        guard let mountPoint = parseMountPoint(fromHdiutilPlist: result.stdout) else {
-            throw GitHubReleaseUpdaterError.dmgMountFailed("Could not parse mount point from hdiutil plist")
-        }
-        return mountPoint
+        throw GitHubReleaseUpdaterError.dmgMountFailed("Could not parse mount point from hdiutil plist")
     }
 
     private static func detachDMG(at mountPoint: URL) async {
@@ -1335,15 +1743,151 @@ public enum GitHubReleaseUpdater {
         return (st.st_mode & S_IFMT) == S_IFDIR
     }
 
+    private static func extractCurrentProcessSigningMetadata() -> (bundleIdentifier: String?, teamIdentifier: String?)? {
+        var selfCode: SecCode?
+        let copyStatus = SecCodeCopySelf(SecCSFlags(), &selfCode)
+        guard copyStatus == errSecSuccess, let selfCode else {
+            return nil
+        }
+
+        var staticCode: SecStaticCode?
+        let staticStatus = SecCodeCopyStaticCode(selfCode, SecCSFlags(), &staticCode)
+        guard staticStatus == errSecSuccess, let staticCode else {
+            return nil
+        }
+
+        var infoCF: CFDictionary?
+        let infoStatus = SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoCF
+        )
+        guard infoStatus == errSecSuccess,
+              let info = infoCF as? [String: Any]
+        else {
+            return nil
+        }
+
+        let identifier = normalizedIdentifier(info[kSecCodeInfoIdentifier as String] as? String)
+        let teamIdentifier = normalizedTeamIdentifier(info[kSecCodeInfoTeamIdentifier as String] as? String)
+        guard identifier != nil else {
+            return nil
+        }
+        return (identifier, teamIdentifier)
+    }
+
+    private static func readBundleIdentifierFromInfoPlist(of bundleURL: URL) throws -> String? {
+        let infoPlistURL = bundleURL
+            .appendingPathComponent("Contents", isDirectory: true)
+            .appendingPathComponent("Info.plist", isDirectory: false)
+        guard FileManager.default.fileExists(atPath: infoPlistURL.path) else {
+            return nil
+        }
+        let data: Data
+        do {
+            data = try AtomicFileStore.readData(at: infoPlistURL)
+        } catch {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Unable to read Info.plist for \(bundleURL.lastPathComponent): \(error.localizedDescription)"
+            )
+        }
+        let parsedPlist: Any
+        do {
+            parsedPlist = try PropertyListSerialization.propertyList(from: data, options: [], format: nil)
+        } catch {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Malformed Info.plist for \(bundleURL.lastPathComponent): \(error.localizedDescription)"
+            )
+        }
+        guard let plist = parsedPlist as? [String: Any] else {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Malformed Info.plist root dictionary for \(bundleURL.lastPathComponent)"
+            )
+        }
+        return normalizedIdentifier(plist["CFBundleIdentifier"] as? String)
+    }
+
+    private static func resolveMissingBundleSigningMetadata(
+        standardizedURL: URL,
+        failClosedOnInspectFailure: Bool
+    ) throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
+        if standardizedURL == Bundle.main.bundleURL.standardizedFileURL,
+           let selfMetadata = extractCurrentProcessSigningMetadata()
+        {
+            return selfMetadata
+        }
+        if failClosedOnInspectFailure {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Bundle not found for signing inspection: \(standardizedURL.lastPathComponent)"
+            )
+        }
+        return (nil, nil)
+    }
+
+    private static func parseAndValidateCodesignMetadata(
+        result: SubprocessOutput,
+        standardizedURL: URL,
+        failClosedOnInspectFailure: Bool
+    ) throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
+        guard result.exitCode == 0 else {
+            let detail = result.timedOut
+                ? "codesign -dvv timed out for \(standardizedURL.lastPathComponent)"
+                : "codesign -dvv exited \(result.exitCode) for \(standardizedURL.lastPathComponent)"
+            if failClosedOnInspectFailure {
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
+            }
+            logger.debug("\(detail, privacy: .public)")
+            return (nil, nil)
+        }
+
+        let combinedOutput = result.stderr + "\n" + result.stdout
+        let sealedIdentifier = parseSigningIdentifier(fromCodesignOutput: combinedOutput)
+        let teamIdentifier = parseTeamIdentifier(fromCodesignOutput: combinedOutput)
+        let plistBundleIdentifier = try readBundleIdentifierFromInfoPlist(of: standardizedURL)
+
+        if standardizedURL.pathExtension.lowercased() == "app" {
+            guard let sealedIdentifier else {
+                if failClosedOnInspectFailure {
+                    throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                        "Missing sealed Identifier in codesign metadata for \(standardizedURL.lastPathComponent)"
+                    )
+                }
+                return (plistBundleIdentifier, teamIdentifier)
+            }
+            guard let plistBundleIdentifier else {
+                if failClosedOnInspectFailure {
+                    throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                        "Missing CFBundleIdentifier in Info.plist for \(standardizedURL.lastPathComponent)"
+                    )
+                }
+                return (sealedIdentifier, teamIdentifier)
+            }
+            guard sealedIdentifier == plistBundleIdentifier else {
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                    "Sealed codesign Identifier (\(sealedIdentifier)) does not match Info.plist CFBundleIdentifier (\(plistBundleIdentifier))"
+                )
+            }
+            return (sealedIdentifier, teamIdentifier)
+        }
+
+        if let sealedIdentifier, let plistBundleIdentifier, sealedIdentifier != plistBundleIdentifier {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Sealed codesign Identifier (\(sealedIdentifier)) does not match Info.plist CFBundleIdentifier (\(plistBundleIdentifier))"
+            )
+        }
+        return (sealedIdentifier ?? plistBundleIdentifier, teamIdentifier)
+    }
+
     private static func extractSigningMetadata(
         of bundleURL: URL,
         failClosedOnInspectFailure: Bool
     ) async throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
         let standardizedURL = bundleURL.standardizedFileURL
-        let bundleIdentifier = normalizedIdentifier(Bundle(url: standardizedURL)?.bundleIdentifier)
-
         guard FileManager.default.fileExists(atPath: standardizedURL.path) else {
-            return (bundleIdentifier, nil)
+            return try resolveMissingBundleSigningMetadata(
+                standardizedURL: standardizedURL,
+                failClosedOnInspectFailure: failClosedOnInspectFailure
+            )
         }
 
         let result = await AsyncProcessRunner.run(
@@ -1351,20 +1895,47 @@ public enum GitHubReleaseUpdater {
             arguments: ["-dvv", standardizedURL.path],
             timeout: .seconds(15)
         )
-        guard result.exitCode == 0 else {
-            let detail = result.timedOut
-                ? "codesign -dvv timed out for \(standardizedURL.lastPathComponent)"
-                : "codesign -dvv exited \(result.exitCode) for \(standardizedURL.lastPathComponent)"
-            if failClosedOnInspectFailure && standardizedURL.pathExtension.lowercased() == "app" {
-                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
-            }
-            logger.debug("\(detail, privacy: .public)")
-            return (bundleIdentifier, nil)
+        return try parseAndValidateCodesignMetadata(
+            result: result,
+            standardizedURL: standardizedURL,
+            failClosedOnInspectFailure: failClosedOnInspectFailure
+        )
+    }
+
+    private static func extractSigningMetadataSync(
+        of bundleURL: URL,
+        failClosedOnInspectFailure: Bool
+    ) throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
+        let standardizedURL = bundleURL.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: standardizedURL.path) else {
+            return try resolveMissingBundleSigningMetadata(
+                standardizedURL: standardizedURL,
+                failClosedOnInspectFailure: failClosedOnInspectFailure
+            )
         }
 
-        let combinedOutput = result.stderr + "\n" + result.stdout
-        let teamIdentifier = parseTeamIdentifier(fromCodesignOutput: combinedOutput)
-        return (bundleIdentifier, teamIdentifier)
+        let result = AsyncProcessRunner.runSync(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["-dvv", standardizedURL.path],
+            timeout: .seconds(3)
+        )
+        return try parseAndValidateCodesignMetadata(
+            result: result,
+            standardizedURL: standardizedURL,
+            failClosedOnInspectFailure: failClosedOnInspectFailure
+        )
+    }
+
+    private static func parseSigningIdentifier(fromCodesignOutput output: String) -> String? {
+        for line in output.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("Identifier=") {
+                let rawValue = String(trimmed.dropFirst("Identifier=".count))
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                return rawValue.isEmpty ? nil : rawValue
+            }
+        }
+        return nil
     }
 
     private static func parseTeamIdentifier(fromCodesignOutput output: String) -> String? {
@@ -1437,6 +2008,37 @@ public enum GitHubReleaseUpdater {
         }
     }
 
+    private static func verifyCodeSignatureSync(
+        of appURL: URL,
+        currentBundleURL: URL
+    ) throws {
+        let result = AsyncProcessRunner.runSync(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["--verify", "--deep", "--strict", appURL.path],
+            timeout: .seconds(5)
+        )
+        guard result.exitCode == 0 else {
+            let detail = result.timedOut ? "codesign verify timed out" : (result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
+            AppLogCenter.shared.error(category: .app, source: logSource, "Sync code signature verification failed: \(detail)")
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
+        }
+
+        let currentMetadata = try extractSigningMetadataSync(
+            of: currentBundleURL,
+            failClosedOnInspectFailure: true
+        )
+        let candidateMetadata = try extractSigningMetadataSync(
+            of: appURL,
+            failClosedOnInspectFailure: true
+        )
+        try validateUpdateSigningIdentity(
+            currentBundleIdentifier: currentMetadata.bundleIdentifier,
+            candidateBundleIdentifier: candidateMetadata.bundleIdentifier,
+            currentTeamIdentifier: currentMetadata.teamIdentifier,
+            candidateTeamIdentifier: candidateMetadata.teamIdentifier
+        )
+    }
+
     private static func stageAppBundle(from sourceAppURL: URL, to stagedAppURL: URL) async throws {
         let dittoResult = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: "/usr/bin/ditto"),
@@ -1476,22 +2078,127 @@ public enum GitHubReleaseUpdater {
         }
     }
 
-    private static func launchDetachedShellScript(at scriptURL: URL) throws {
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = [scriptURL.path]
+    private static func launchDetachedShellScript(
+        at scriptURL: URL,
+        logFileURL: URL? = nil
+    ) throws {
+        let fm = FileManager.default
+        let resolvedLogPath: String
+        if let logFileURL {
+            let standardizedLogURL = logFileURL.standardizedFileURL
+            try AtomicFileStore.rejectIfSymlink(at: standardizedLogURL)
+            let logDir = standardizedLogURL.deletingLastPathComponent()
+            try fm.createDirectory(
+                at: logDir,
+                withIntermediateDirectories: true,
+                attributes: [.posixPermissions: 0o700]
+            )
+            try AtomicFileStore.rejectIfSymlink(at: logDir)
+            try AtomicFileStore.rejectIfSymlink(at: standardizedLogURL)
+
+            // Pre-create/truncate with strict 0600 permissions before spawning so umask cannot weaken it.
+            let preFD = Darwin.open(
+                standardizedLogURL.path,
+                O_WRONLY | O_CREAT | O_TRUNC | O_NOFOLLOW,
+                0o600
+            )
+            guard preFD >= 0 else {
+                throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(
+                    "Failed preparing swap log file (errno \(errno))"
+                )
+            }
+            let chmodStatus = Darwin.fchmod(preFD, 0o600)
+            let chmodErrno = errno
+            _ = Darwin.close(preFD)
+            guard chmodStatus == 0 else {
+                throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(
+                    "Failed setting permissions on swap log file (errno \(chmodErrno))"
+                )
+            }
+            resolvedLogPath = standardizedLogURL.path
+        } else {
+            resolvedLogPath = "/dev/null"
+        }
+
+        var attr: posix_spawnattr_t?
+        let attrInitStatus = posix_spawnattr_init(&attr)
+        guard attrInitStatus == 0 else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed("posix_spawnattr_init failed (\(attrInitStatus))")
+        }
+        defer { _ = posix_spawnattr_destroy(&attr) }
+
+        let flagsStatus = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+        guard flagsStatus == 0 else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed("posix_spawnattr_setflags(SETSID) failed (\(flagsStatus))")
+        }
+
+        var fileActions: posix_spawn_file_actions_t?
+        let actionsInitStatus = posix_spawn_file_actions_init(&fileActions)
+        guard actionsInitStatus == 0 else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed("posix_spawn_file_actions_init failed (\(actionsInitStatus))")
+        }
+        defer { _ = posix_spawn_file_actions_destroy(&fileActions) }
+
+        let stdinStatus = posix_spawn_file_actions_addopen(&fileActions, STDIN_FILENO, "/dev/null", O_RDONLY, 0)
+        guard stdinStatus == 0 else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed("posix_spawn stdin redirect failed (\(stdinStatus))")
+        }
+
+        let logOpenFlags: Int32 = (logFileURL != nil)
+            ? (O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW)
+            : O_WRONLY
+        let logMode: mode_t = (logFileURL != nil) ? 0o600 : 0
+        let stdoutStatus = posix_spawn_file_actions_addopen(
+            &fileActions,
+            STDOUT_FILENO,
+            resolvedLogPath,
+            logOpenFlags,
+            logMode
+        )
+        guard stdoutStatus == 0 else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed("posix_spawn stdout redirect failed (\(stdoutStatus))")
+        }
+
+        let stderrStatus = posix_spawn_file_actions_adddup2(&fileActions, STDOUT_FILENO, STDERR_FILENO)
+        guard stderrStatus == 0 else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed("posix_spawn stderr redirect failed (\(stderrStatus))")
+        }
+
         // Minimal clean environment to prevent DYLD_* or caller PATH injection.
-        proc.environment = ["PATH": "/usr/bin:/bin"]
-        proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
-        try proc.run()
+        var argv: [UnsafeMutablePointer<CChar>?] = [
+            strdup("/bin/sh"),
+            strdup(scriptURL.path),
+            nil
+        ]
+        var envp: [UnsafeMutablePointer<CChar>?] = [
+            strdup("PATH=/usr/bin:/bin"),
+            nil
+        ]
+        defer {
+            for ptr in argv where ptr != nil { free(ptr) }
+            for ptr in envp where ptr != nil { free(ptr) }
+        }
+
+        var childPID: pid_t = 0
+        let spawnStatus = Darwin.posix_spawn(
+            &childPID,
+            "/bin/sh",
+            &fileActions,
+            &attr,
+            &argv,
+            &envp
+        )
+        guard spawnStatus == 0 else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(
+                "posix_spawn failed with errno \(spawnStatus)"
+            )
+        }
     }
 
     private static func preserveVerifiedDMG(
         from dmgFileURL: URL,
         filename: String,
-        stagedAppURL: URL,
+        stagedAppURL: URL?,
         preserveWorkDir: inout Bool
     ) throws -> URL {
         let fm = FileManager.default
@@ -1510,9 +2217,57 @@ public enum GitHubReleaseUpdater {
             }
         }
 
-        removeItemIfExists(at: stagedAppURL, label: "staged app directory")
+        if let stagedAppURL {
+            removeItemIfExists(at: stagedAppURL, label: "staged app directory")
+        }
         preserveWorkDir = true
         return dmgFileURL
+    }
+
+    private static func pruneSupersededStagedBundles(
+        in stagingRootURL: URL,
+        bundlesRootURL: URL,
+        activeVersionDirName: String
+    ) {
+        let fm = FileManager.default
+        if fm.fileExists(atPath: bundlesRootURL.path) {
+            do {
+                let entries = try fm.contentsOfDirectory(
+                    at: bundlesRootURL,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                for entry in entries where entry.lastPathComponent != activeVersionDirName {
+                    removeItemIfExists(at: entry, label: "superseded staged bundle directory")
+                }
+            } catch {
+                logger.warning(
+                    "Failed enumerating staged bundles for cleanup: \(error.localizedDescription, privacy: .public)"
+                )
+            }
+        }
+
+        // Remove legacy unversioned `stagingRootURL/Himalaya.app` if migrating from an older staging layout.
+        let legacyAppURL = stagingRootURL.appendingPathComponent("Himalaya.app", isDirectory: true)
+        removeItemIfExists(at: legacyAppURL, label: "legacy staged app bundle")
+    }
+
+    private static func sanitizedPathComponent(_ raw: String, fallback: String) -> String {
+        let mapped = raw.unicodeScalars.map { scalar -> Character in
+            if (scalar >= "0" && scalar <= "9")
+                || (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || scalar == "." || scalar == "_" || scalar == "-"
+            {
+                return Character(scalar)
+            }
+            return "_"
+        }
+        let candidate = String(mapped).trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        guard !candidate.isEmpty, candidate != ".", candidate != ".." else {
+            return fallback
+        }
+        return candidate
     }
 
     private static func isValidSHA256Hex(_ value: String) -> Bool {
