@@ -1225,19 +1225,29 @@ struct CorePropertyTests {
             "",
             "relative/path/Antigravity.app",
             "/Applications/Antigravity.app",
+            "/applications/Antigravity.app",
+            "/APPLICATIONS/antigravity.app/Contents",
             "/Applications/Antigravity.app/Contents",
             "/Users/tester/Applications/Antigravity.app",
+            "/Users/tester/applications/ANTIGRAVITY.APP",
             "/Users/tester/CustomApps/Antigravity.app",
+            "/Users/tester/customapps/antigravity.app",
             "/Users/tester/Library/Application Support/Antigravity",
+            "/Users/tester/Library/application support/ANTIGRAVITY",
             "/Users/tester/Library/Application Support/Antigravity/SingletonLock",
             "/Users/tester/Library/LaunchAgents/dev.himalaya.singbox.plist",
+            "/Users/tester/library/launchagents/dev.himalaya.singbox.plist",
             root,
             "\(root)/config.json",
+            "\(root)/Config.JSON",
             "\(root)/preferences.json",
+            "\(root)/PREFERENCES.json",
             "\(root)/sing-box",
+            "\(root)/SING-BOX/config/config.json",
             "\(root)/sing-box/config/config.json",
             "\(root)/updates",
             "\(root)/logs/himalaya.log",
+            "\(root)/logs/Himalaya.LOG",
             "\(root)/runtime/../config.json",
             "\(root)/runtime/.staging-",
             "\(root)/runtime/Other.app",
@@ -1257,6 +1267,34 @@ struct CorePropertyTests {
                 )
                 #expect(!verdict.isAllowed, "Guard MUST reject \(candidate) for kind \(kind.rawValue)")
             }
+        }
+
+        // Hidden .staging-*.app MUST NEVER be accepted as a runtimeBundle (prevents bundle/staging double-match)
+        #expect(
+            !RuntimeCleanupPathGuard.validate(
+                candidatePath: "\(root)/runtime/.staging-evil.app",
+                kind: .runtimeBundle,
+                allowedRootPath: root,
+                expectedRuntimeAppPath: "\(root)/runtime/.staging-evil.app",
+                allowedSocketPath: sock,
+                protectedSourcePaths: protectedSources
+            ).isAllowed
+        )
+
+        // 3. Empty/relative allowedRootPath and invalid runtime app names MUST be rejected
+        #expect(
+            !RuntimeCleanupPathGuard.validate(
+                candidatePath: runtimeApp,
+                kind: .runtimeBundle,
+                allowedRootPath: "",
+                expectedRuntimeAppPath: runtimeApp,
+                allowedSocketPath: sock
+            ).isAllowed
+        )
+        #expect(RuntimeCleanupPathGuard.isValidRuntimeAppName("Antigravity.app"))
+        #expect(RuntimeCleanupPathGuard.isValidRuntimeAppName("MockTarget.app"))
+        for badName in ["", ".", "..", ".app", ".staging-foo.app", "../sing-box", "a/b.app", "Antigravity"] {
+            #expect(!RuntimeCleanupPathGuard.isValidRuntimeAppName(badName), "Expected invalid app name: \(badName)")
         }
     }
 }

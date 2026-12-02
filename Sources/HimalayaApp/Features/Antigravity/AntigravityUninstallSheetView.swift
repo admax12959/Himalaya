@@ -95,15 +95,7 @@ struct AntigravityUninstallSheetView: View {
     // MARK: - Scanning State
 
     private func scanningBody(isDark: Bool) -> some View {
-        VStack(spacing: 12) {
-            ProgressView()
-                .controlSize(.regular)
-            Text(l10n.uninstallScanningLabel)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-        }
-        .frame(maxWidth: .infinity, minHeight: 220)
-        .padding(24)
+        UninstallScanningSpinnerView(label: l10n.uninstallScanningLabel, isDark: isDark)
     }
 
     // MARK: - Standard Interactive Inventory Confirmation
@@ -400,7 +392,37 @@ private struct UninstallSelectableRow: View {
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
+        .disabled(!isAvailable)
         .opacity(isAvailable ? 1.0 : 0.55)
+    }
+}
+
+private struct UninstallScanningSpinnerView: View {
+    let label: String
+    let isDark: Bool
+
+    @State private var showSpinner = false
+
+    var body: some View {
+        VStack(spacing: 12) {
+            if showSpinner {
+                ProgressView()
+                    .controlSize(.regular)
+                Text(label)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+            }
+        }
+        .frame(maxWidth: .infinity, minHeight: 220)
+        .padding(24)
+        .task {
+            do {
+                try await Task.sleep(for: .milliseconds(150))
+            } catch {
+                return
+            }
+            showSpinner = true
+        }
     }
 }
 

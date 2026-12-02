@@ -36,7 +36,10 @@ public struct AntigravityModuleView: View {
                             AntigravityOperationStepperCardView(
                                 operation: operation,
                                 l10n: l10n,
-                                onOpenLogs: onOpenLogs
+                                onOpenLogs: onOpenLogs,
+                                onForceUninstall: operation.canEscalateToForceUninstall ? {
+                                    viewModel.requestUninstall(mode: .force)
+                                } : nil
                             ) {
                                 viewModel.dismissActiveOperation()
                             }
@@ -80,6 +83,7 @@ private struct AntigravityOperationStepperCardView: View {
     let operation: AntigravityOperationRun
     let l10n: L10n
     let onOpenLogs: (() -> Void)?
+    let onForceUninstall: (() -> Void)?
     let onDismiss: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -122,6 +126,15 @@ private struct AntigravityOperationStepperCardView: View {
                     }
 
                     if operation.isFinished {
+                        if !operation.succeeded, let onForceUninstall {
+                            HimalayaDestructiveButton(
+                                l10n.forceUninstallMenuItem,
+                                systemImage: "bolt.slash",
+                                prominence: .subtle,
+                                action: onForceUninstall
+                            )
+                        }
+
                         if let onOpenLogs {
                             HimalayaSecondaryButton(
                                 l10n.viewLogs,

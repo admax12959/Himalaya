@@ -1,7 +1,7 @@
 import Testing
 import HimalayaCore
 
-@Suite("Exhaustive BFS Model Checker (10 Formal State Machines)")
+@Suite("Exhaustive BFS Model Checker (11 Formal State Machines)")
 struct ExhaustiveBFSModelCheckerTests {
 
     private func runBFS<State: Hashable, Event>(

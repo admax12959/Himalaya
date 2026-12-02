@@ -1772,22 +1772,22 @@ struct HimalayaE2ETests {
                 }
             }
 
-            func terminateGracefully(pid: Int32) async -> Bool {
-                gracefulCalls.append(pid)
+            func terminateGracefully(handle: RuntimeProcessHandle) async -> Bool {
+                gracefulCalls.append(handle.pid)
                 if !ignoreGraceful {
-                    alivePIDs.remove(pid)
+                    alivePIDs.remove(handle.pid)
                 }
                 return true
             }
 
-            func forceKill(pid: Int32) async -> Bool {
-                forceKillCalls.append(pid)
-                alivePIDs.remove(pid)
+            func forceKill(handle: RuntimeProcessHandle) async -> Bool {
+                forceKillCalls.append(handle.pid)
+                alivePIDs.remove(handle.pid)
                 return true
             }
 
-            func isProcessAlive(pid: Int32) async -> Bool {
-                alivePIDs.contains(pid)
+            func isProcessAlive(handle: RuntimeProcessHandle) async -> Bool {
+                alivePIDs.contains(handle.pid)
             }
         }
 
@@ -1942,5 +1942,82 @@ struct HimalayaE2ETests {
             protectedSourcePaths: [mockSourceApp.path]
         )
         #expect(FileManager.default.fileExists(atPath: mockSourceApp.path))
+
+        // 7. Invalid appName injection defense (C3/H2)
+        var badNameBlocked = false
+        do {
+            _ = try await builder.buildIsolatedCopyAsync(
+                sourceAppURL: mockSourceApp,
+                payloads: payloads,
+                targetAppName: "../sing-box",
+                mode: .standard,
+                processController: mockProc
+            )
+        } catch RuntimeBuilderError.stageFailed(.stagingCopy, _) {
+            badNameBlocked = true
+        }
+        #expect(badNameBlocked, "RuntimeBuilder must reject path-traversal targetAppName")
+
+        // 8. Parent directory symlink escape defense (C3): replacing runtime/ with symlink to protected dir MUST fail closed
+        let fakeHostAppsDir = tempRoot.appendingPathComponent("fake-host-apps", isDirectory: true)
+        let fakeHostApp = fakeHostAppsDir.appendingPathComponent("MockTarget.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHostApp, withIntermediateDirectories: true)
+        try Data("host-sentinel".utf8).write(to: fakeHostApp.appendingPathComponent("sentinel.txt"))
+
+        try FileManager.default.removeItem(at: paths.runtimeDirectoryURL)
+        try FileManager.default.createSymbolicLink(at: paths.runtimeDirectoryURL, withDestinationURL: fakeHostAppsDir)
+
+        var parentSymlinkBlocked = false
+        do {
+            _ = try await service.executeUninstall(
+                appName: "MockTarget.app",
+                mode: .force,
+                selection: .forceAll,
+                protectedSourcePaths: [mockSourceApp.path]
+            )
+        } catch RuntimeMaintenanceError.symlinkEscapeDetected {
+            parentSymlinkBlocked = true
+        }
+        #expect(parentSymlinkBlocked, "Force uninstall must block when runtime/ parent directory itself is a symlink")
+        #expect(FileManager.default.fileExists(atPath: fakeHostApp.appendingPathComponent("sentinel.txt").path))
+
+        // Restore real runtime directory for telemetry rebind check
+        _ = unlink(paths.runtimeDirectoryURL.path)
+        try paths.ensureBaseDirectories()
+
+        // 9. Telemetry receiver suspend -> external purge -> resume rebind check (C1)
+        let receiver = InterposeTelemetryReceiver(
+            socketURL: paths.interposeTelemetrySocketURL,
+            tokenURL: paths.telemetryTokenURL,
+            capacity: 32
+        )
+        receiver.start()
+        defer { receiver.stopSync() }
+        for _ in 0..<50 where receiver.currentSnapshotSync().receiverState != .listening {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(receiver.currentSnapshotSync().receiverState == .listening)
+        let tokenBefore = try InterposeTelemetryTokenStore.loadOrCreate(at: paths.telemetryTokenURL)
+
+        let wasPaused = receiver.suspendForExternalPurgeSync()
+        #expect(!wasPaused)
+        _ = try await service.executeUninstall(
+            appName: "MockTarget.app",
+            mode: .force,
+            selection: .forceAll,
+            protectedSourcePaths: [mockSourceApp.path]
+        )
+        #expect(!FileManager.default.fileExists(atPath: paths.telemetryTokenURL.path))
+        #expect(!FileManager.default.fileExists(atPath: paths.interposeTelemetrySocketURL.path))
+
+        receiver.resumeAfterExternalPurge(wasPaused: wasPaused)
+        for _ in 0..<50 where receiver.currentSnapshotSync().receiverState != .listening {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(receiver.currentSnapshotSync().receiverState == .listening)
+        let tokenAfter = try InterposeTelemetryTokenStore.loadOrCreate(at: paths.telemetryTokenURL)
+        #expect(tokenAfter != 0)
+        #expect(tokenAfter != tokenBefore)
+        #expect(FileManager.default.fileExists(atPath: paths.interposeTelemetrySocketURL.path))
     }
 }

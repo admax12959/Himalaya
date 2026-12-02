@@ -65,6 +65,66 @@ BuildInit ==
     /\ buildHadPreviousValid \in BOOLEAN
     /\ buildPreservedValid = buildHadPreviousValid
 
+BuildVars == <<buildState, buildMode, buildHadPreviousValid, buildPreservedValid>>
+
+BuildNextStage(s) ==
+    CASE s = "purgingExisting"    -> "stagingCopy"
+      [] s = "stagingCopy"        -> "installingPayloads"
+      [] s = "installingPayloads" -> "rewritingPlists"
+      [] s = "rewritingPlists"    -> "signing"
+      [] s = "signing"            -> "verifying"
+      [] s = "verifying"          -> "swapping"
+      [] OTHER                    -> "done"
+
+BuildForceRebuild ==
+    /\ buildState \in {"notBuilt", "hotReady", "ready", "failed"}
+    /\ buildMode' = "standard"
+    /\ buildState' = "stagingCopy"
+    /\ buildHadPreviousValid' = IF buildState \in {"hotReady", "ready"} THEN TRUE ELSE IF buildState = "failed" THEN buildPreservedValid ELSE FALSE
+    /\ buildPreservedValid' = buildHadPreviousValid'
+
+BuildCleanRebuild ==
+    /\ buildState \in {"notBuilt", "hotReady", "ready", "failed"}
+    /\ buildMode' = "clean"
+    /\ buildState' = "purgingExisting"
+    /\ buildHadPreviousValid' = IF buildState \in {"hotReady", "ready"} THEN TRUE ELSE IF buildState = "failed" THEN buildPreservedValid ELSE FALSE
+    /\ buildPreservedValid' = FALSE
+
+BuildStageSucceeded ==
+    /\ buildState \in BuildStages
+    /\ IF BuildNextStage(buildState) = "done" THEN
+           /\ buildState' = "ready"
+           /\ buildMode' = buildMode
+           /\ buildHadPreviousValid' = TRUE
+           /\ buildPreservedValid' = TRUE
+       ELSE
+           /\ buildState' = BuildNextStage(buildState)
+           /\ buildMode' = buildMode
+           /\ buildHadPreviousValid' = IF buildMode = "clean" /\ buildState = "purgingExisting" THEN FALSE ELSE buildHadPreviousValid
+           /\ buildPreservedValid' = IF buildMode = "standard" THEN buildHadPreviousValid' ELSE FALSE
+
+BuildStageFailed ==
+    /\ buildState \in BuildStages
+    /\ buildState' = "failed"
+    /\ buildMode' = buildMode
+    /\ buildHadPreviousValid' = buildHadPreviousValid
+    /\ buildPreservedValid' = IF buildMode = "standard" THEN buildHadPreviousValid ELSE FALSE
+
+BuildInvalidate ==
+    /\ buildState' = "notBuilt"
+    /\ buildMode' = "standard"
+    /\ buildHadPreviousValid' = FALSE
+    /\ buildPreservedValid' = FALSE
+
+BuildNext ==
+    \/ BuildForceRebuild
+    \/ BuildCleanRebuild
+    \/ BuildStageSucceeded
+    \/ BuildStageFailed
+    \/ BuildInvalidate
+
+BuildSpec == BuildInit /\ [][BuildNext]_BuildVars
+
 BuildSafetyInvariant ==
     (* 1. Standard rebuild failing at any stage preserves an existing valid runtime copy *)
     /\ ((buildState = "failed" /\ buildMode = "standard" /\ buildHadPreviousValid) => buildPreservedValid)
@@ -1061,6 +1121,131 @@ UninstallInit ==
     /\ uninstPrevState = "idle"
     /\ uninstLastEvent = "init"
     /\ uninstLastEffect = "none"
+
+UninstallStageEffect(st, m) ==
+    CASE st = "terminatingProcesses"  -> IF m = "force" THEN "forceKillProcesses" ELSE "terminateProcessesGracefully"
+      [] st = "removingRuntimeBundle" -> IF m = "force" THEN "removeRuntimeBundle_force" ELSE "removeRuntimeBundle_standard"
+      [] st = "removingRuntimeState"  -> IF m = "force" THEN "removeRuntimeState_force" ELSE "removeRuntimeState_standard"
+      [] OTHER                        -> "verifyClean"
+
+UninstallNextStage(st) ==
+    CASE st = "terminatingProcesses"  -> "removingRuntimeBundle"
+      [] st = "removingRuntimeBundle" -> "removingRuntimeState"
+      [] st = "removingRuntimeState"  -> "verifyingClean"
+      [] OTHER                        -> "done"
+
+UninstallRequest(m) ==
+    IF uninstState \in {"idle", "completed", "failed"} THEN
+        /\ uninstPrevState' = uninstState
+        /\ uninstState' = "scanning"
+        /\ uninstMode' = m
+        /\ uninstStage' = "terminatingProcesses"
+        /\ uninstLastEvent' = "requestUninstall"
+        /\ uninstLastEffect' = "scanInventory"
+    ELSE
+        /\ uninstPrevState' = uninstState
+        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "requestUninstall"
+        /\ uninstLastEffect' = "none"
+
+UninstallInventoryReady ==
+    IF uninstState = "scanning" THEN
+        /\ uninstPrevState' = uninstState
+        /\ uninstState' = "awaitingConfirmation"
+        /\ UNCHANGED <<uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "inventoryReady"
+        /\ uninstLastEffect' = "none"
+    ELSE
+        /\ uninstPrevState' = uninstState
+        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "inventoryReady"
+        /\ uninstLastEffect' = "none"
+
+UninstallEscalateToForce ==
+    IF uninstState = "awaitingConfirmation" /\ uninstMode = "standard" THEN
+        /\ uninstPrevState' = uninstState
+        /\ uninstState' = "awaitingConfirmation"
+        /\ uninstMode' = "force"
+        /\ uninstStage' = uninstStage
+        /\ uninstLastEvent' = "escalateToForceConfirmation"
+        /\ uninstLastEffect' = "none"
+    ELSE
+        /\ uninstPrevState' = uninstState
+        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "escalateToForceConfirmation"
+        /\ uninstLastEffect' = "none"
+
+UninstallCancel ==
+    IF uninstState \in {"scanning", "awaitingConfirmation"} THEN
+        /\ uninstPrevState' = uninstState
+        /\ uninstState' = "idle"
+        /\ UNCHANGED <<uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "cancel"
+        /\ uninstLastEffect' = "none"
+    ELSE
+        /\ uninstPrevState' = uninstState
+        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "cancel"
+        /\ uninstLastEffect' = "none"
+
+UninstallConfirm ==
+    IF uninstState = "awaitingConfirmation" THEN
+        /\ uninstPrevState' = uninstState
+        /\ uninstState' = "executing"
+        /\ uninstMode' = uninstMode
+        /\ uninstStage' = "terminatingProcesses"
+        /\ uninstLastEvent' = "confirm"
+        /\ uninstLastEffect' = UninstallStageEffect("terminatingProcesses", uninstMode)
+    ELSE
+        /\ uninstPrevState' = uninstState
+        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "confirm"
+        /\ uninstLastEffect' = "none"
+
+UninstallStageSucceeded ==
+    IF uninstState = "executing" THEN
+        IF UninstallNextStage(uninstStage) = "done" THEN
+            /\ uninstPrevState' = uninstState
+            /\ uninstState' = "completed"
+            /\ UNCHANGED <<uninstMode, uninstStage>>
+            /\ uninstLastEvent' = "stageSucceeded"
+            /\ uninstLastEffect' = "notifyRuntimeInvalidated"
+        ELSE
+            /\ uninstPrevState' = uninstState
+            /\ uninstState' = "executing"
+            /\ uninstMode' = uninstMode
+            /\ uninstStage' = UninstallNextStage(uninstStage)
+            /\ uninstLastEvent' = "stageSucceeded"
+            /\ uninstLastEffect' = UninstallStageEffect(UninstallNextStage(uninstStage), uninstMode)
+    ELSE
+        /\ uninstPrevState' = uninstState
+        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "stageSucceeded"
+        /\ uninstLastEffect' = "none"
+
+UninstallStageFailed ==
+    IF uninstState = "executing" THEN
+        /\ uninstPrevState' = uninstState
+        /\ uninstState' = "failed"
+        /\ UNCHANGED <<uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "stageFailed"
+        /\ uninstLastEffect' = "none"
+    ELSE
+        /\ uninstPrevState' = uninstState
+        /\ UNCHANGED <<uninstState, uninstMode, uninstStage>>
+        /\ uninstLastEvent' = "stageFailed"
+        /\ uninstLastEffect' = "none"
+
+UninstallNext ==
+    \/ \E m \in UninstallModes : UninstallRequest(m)
+    \/ UninstallInventoryReady
+    \/ UninstallEscalateToForce
+    \/ UninstallCancel
+    \/ UninstallConfirm
+    \/ UninstallStageSucceeded
+    \/ UninstallStageFailed
+
+UninstallSpec == UninstallInit /\ [][UninstallNext]_UninstallVars
 
 UninstallSafetyInvariant ==
     /\ uninstState \in UninstallStates
