@@ -11,7 +11,7 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
-      - name: Run 6-stage verification pipeline
+      - name: Run 5-stage verification pipeline
         run: bash scripts/verify_all.sh --dmg
       - name: Stage versioned release artifacts
         run: |

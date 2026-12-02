@@ -139,6 +139,10 @@ fi
 echo "[clean] Build footprint after:  $(format_kb "${AFTER_KB}")"
 echo "[clean] Disk space freed:       $(format_kb "${FREED_KB}")"
 if [[ "${MODE}" == "keep-app" ]]; then
-    [[ -d "${BUILD_DIR}/${APP_NAME}.app" ]] && echo "[clean] Preserved: build/${APP_NAME}.app"
-    [[ -f "${BUILD_DIR}/${APP_NAME}.dmg" ]] && echo "[clean] Preserved: build/${APP_NAME}.dmg"
+    if [[ -d "${BUILD_DIR}/${APP_NAME}.app" ]]; then
+        echo "[clean] Preserved: build/${APP_NAME}.app"
+    fi
+    if [[ -f "${BUILD_DIR}/${APP_NAME}.dmg" ]]; then
+        echo "[clean] Preserved: build/${APP_NAME}.dmg"
+    fi
 fi

@@ -121,7 +121,7 @@ jobs:
           echo "  Prerelease:  ${IS_PRERELEASE}"
           echo "  Draft:       ${IS_DRAFT}"
 
-      - name: Run 6-stage verification pipeline and build Universal DMG
+      - name: Run 5-stage verification pipeline and build Universal DMG
         run: bash scripts/verify_all.sh --dmg --universal
 
       - name: Stage versioned release artifacts
@@ -291,9 +291,9 @@ jobs:
 
           ### 构建与验证门禁 / Verification Gate
 
-          此发行包已通过 `bash scripts/verify_all.sh --dmg --universal` 全部 6 阶段验证（C11 `-Wall -Wextra -Werror`、Swift 6 `-warnings-as-errors`、Formal/Property/Contract/E2E 测试、DisplayLink 静态安全门禁、Apple TN2206 由内向外签名与 `hdiutil verify` 镜像校验）。构建日志详见 [Workflow Run #{run_id}]({run_url})。
+          此发行包已通过 `bash scripts/verify_all.sh --dmg --universal` 全部 5 阶段验证（Swift 6 `-warnings-as-errors`、Formal/Property/Contract/E2E 全谱测试、DisplayLink 静态安全门禁、Apple TN2206 由内向外签名与 `hdiutil verify` 镜像校验）。构建日志详见 [Workflow Run #{run_id}]({run_url})。
 
-          Built and verified via all 6 stages of `bash scripts/verify_all.sh --dmg --universal` (C11 `-Wall -Wextra -Werror`, Swift 6 `-warnings-as-errors`, Formal/Property/Contract/E2E tests, DisplayLink static safety gate, Apple TN2206 inside-out signing, and `hdiutil verify`). Full build log: [Workflow Run #{run_id}]({run_url}).
+          Built and verified via all 5 stages of `bash scripts/verify_all.sh --dmg --universal` (Swift 6 `-warnings-as-errors`, Formal/Property/Contract/E2E tests, DisplayLink static safety gate, Apple TN2206 inside-out signing, and `hdiutil verify`). Full build log: [Workflow Run #{run_id}]({run_url}).
           """)
 
           print(notes.strip())
