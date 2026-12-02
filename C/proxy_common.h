@@ -7,6 +7,7 @@
 #include <ctype.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <poll.h>
@@ -35,6 +36,7 @@
 #define HIMALAYA_ENV_FILE "HIMALAYA_ENV_FILE"
 #define HIMALAYA_ENV_TARGET_BIN "HIMALAYA_TARGET_BIN"
 #define HIMALAYA_ENV_DYLIB_PATH "HIMALAYA_DYLIB_PATH"
+#define HIMALAYA_ENV_APP_BUNDLE_ROOT "HIMALAYA_APP_BUNDLE_ROOT"
 #define HIMALAYA_ENV_SKIP_CHROMIUM_FLAGS "HIMALAYA_SKIP_CHROMIUM_FLAGS"
 #define HIMALAYA_ENV_LAUNCH_ID "HIMALAYA_LAUNCH_ID"
 
@@ -735,6 +737,41 @@ static inline int himalaya_socks5_connect_on_fd(
         return -1;
     }
     return 0;
+}
+
+static inline bool himalaya_extract_app_bundle_root(
+    const char *exec_path,
+    char *out,
+    size_t out_cap
+) {
+    if (exec_path == NULL || out == NULL || out_cap == 0) {
+        return false;
+    }
+    out[0] = '\0';
+    const char *marker = strstr(exec_path, ".app/Contents/");
+    if (marker == NULL || marker == exec_path || marker[-1] == '/') {
+        return false;
+    }
+    size_t root_len = (size_t)(marker - exec_path) + 4u; /* include ".app" */
+    if (root_len >= PATH_MAX || root_len >= out_cap) {
+        return false;
+    }
+    char raw_root[PATH_MAX];
+    memcpy(raw_root, exec_path, root_len);
+    raw_root[root_len] = '\0';
+
+    char resolved[PATH_MAX];
+    const char *src = (realpath(raw_root, resolved) != NULL) ? resolved : raw_root;
+    size_t slen = strlen(src);
+    while (slen > 1u && src[slen - 1u] == '/') {
+        slen--;
+    }
+    if (slen <= 1u || slen >= out_cap) {
+        return false;
+    }
+    memcpy(out, src, slen);
+    out[slen] = '\0';
+    return true;
 }
 
 #endif /* HIMALAYA_PROXY_COMMON_H */

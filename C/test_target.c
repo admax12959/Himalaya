@@ -1,7 +1,10 @@
 #include "proxy_common.h"
 
+#include <crt_externs.h>
+#include <spawn.h>
 #include <sys/event.h>
 #include <sys/uio.h>
+#include <sys/wait.h>
 
 /*
  * himalaya_test_target
@@ -468,8 +471,158 @@ static int run_dump_args(int argc, char **argv) {
     return 0;
 }
 
+static void print_json_escaped(const char *s) {
+    putchar('"');
+    for (const unsigned char *p = (const unsigned char *)s; *p != '\0'; p++) {
+        unsigned char c = *p;
+        if (c == '"') {
+            fputs("\\\"", stdout);
+        } else if (c == '\\') {
+            fputs("\\\\", stdout);
+        } else if (c == '\b') {
+            fputs("\\b", stdout);
+        } else if (c == '\f') {
+            fputs("\\f", stdout);
+        } else if (c == '\n') {
+            fputs("\\n", stdout);
+        } else if (c == '\r') {
+            fputs("\\r", stdout);
+        } else if (c == '\t') {
+            fputs("\\t", stdout);
+        } else if (c < 0x20u) {
+            printf("\\u%04x", (unsigned)c);
+        } else {
+            putchar((int)c);
+        }
+    }
+    putchar('"');
+}
+
+static int run_dump_dyld(void) {
+    const char *dyld = getenv("DYLD_INSERT_LIBRARIES");
+    const char *all_proxy = getenv("ALL_PROXY");
+    fputs("{\"DYLD_INSERT_LIBRARIES\":", stdout);
+    print_json_escaped(dyld != NULL ? dyld : "UNSET");
+    fputs(",\"ALL_PROXY\":", stdout);
+    print_json_escaped(all_proxy != NULL ? all_proxy : "UNSET");
+    fputs("}\n", stdout);
+    (void)fflush(stdout);
+    return 0;
+}
+
+static int wait_child_exit_code(pid_t pid) {
+    int status = 0;
+    for (;;) {
+        pid_t w = waitpid(pid, &status, 0);
+        if (w < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "waitpid failed errno=%d\n", errno);
+            return 98;
+        }
+        break;
+    }
+    if (WIFEXITED(status)) {
+        return WEXITSTATUS(status);
+    }
+    if (WIFSIGNALED(status)) {
+        return 128 + WTERMSIG(status);
+    }
+    return 99;
+}
+
+static int run_spawn_env(const char *mode, const char *target, int extra_argc, char **extra_argv) {
+    size_t child_argc = (size_t)extra_argc + 1u;
+    char **child_argv = (char **)calloc(child_argc + 1u, sizeof(char *));
+    if (child_argv == NULL) {
+        return 90;
+    }
+    child_argv[0] = (char *)target;
+    for (int i = 0; i < extra_argc; i++) {
+        child_argv[i + 1] = extra_argv[i];
+    }
+    child_argv[child_argc] = NULL;
+
+    char ***env_ptr = _NSGetEnviron();
+    char **cur_env = (env_ptr != NULL) ? *env_ptr : NULL;
+
+    (void)fflush(stdout);
+    (void)fflush(stderr);
+
+    if (strcmp(mode, "posix_spawn") == 0 || strcmp(mode, "posix_spawn_null_env") == 0) {
+        char *const *spawn_env = (strcmp(mode, "posix_spawn_null_env") == 0) ? NULL : cur_env;
+        pid_t pid = 0;
+        int rc = posix_spawn(&pid, target, NULL, NULL, child_argv, spawn_env);
+        free(child_argv);
+        if (rc != 0) {
+            fprintf(stderr, "%s(%s) failed: %d (%s)\n", mode, target, rc, strerror(rc));
+            return 91;
+        }
+        return wait_child_exit_code(pid);
+    }
+
+    if (strcmp(mode, "posix_spawnp") == 0 || strcmp(mode, "posix_spawnp_null_env") == 0) {
+        char *const *spawn_env = (strcmp(mode, "posix_spawnp_null_env") == 0) ? NULL : cur_env;
+        pid_t pid = 0;
+        int rc = posix_spawnp(&pid, target, NULL, NULL, child_argv, spawn_env);
+        free(child_argv);
+        if (rc != 0) {
+            fprintf(stderr, "%s(%s) failed: %d (%s)\n", mode, target, rc, strerror(rc));
+            return 92;
+        }
+        return wait_child_exit_code(pid);
+    }
+
+    if (strcmp(mode, "execve") == 0 ||
+        strcmp(mode, "execve_null_env") == 0 ||
+        strcmp(mode, "execv") == 0 ||
+        strcmp(mode, "execvp") == 0 ||
+        strcmp(mode, "execvP") == 0) {
+        pid_t pid = fork();
+        if (pid < 0) {
+            int err = errno;
+            free(child_argv);
+            fprintf(stderr, "fork failed: %d (%s)\n", err, strerror(err));
+            return 93;
+        }
+        if (pid == 0) {
+            if (strcmp(mode, "execve") == 0) {
+                (void)execve(target, child_argv, cur_env);
+            } else if (strcmp(mode, "execve_null_env") == 0) {
+                (void)execve(target, child_argv, NULL);
+            } else if (strcmp(mode, "execv") == 0) {
+                (void)execv(target, child_argv);
+            } else if (strcmp(mode, "execvp") == 0) {
+                (void)execvp(target, child_argv);
+            } else {
+                const char *sp = getenv("PATH");
+                (void)execvP(target, sp != NULL ? sp : "/usr/bin:/bin", child_argv);
+            }
+            _exit(127);
+        }
+        free(child_argv);
+        return wait_child_exit_code(pid);
+    }
+
+    free(child_argv);
+    fprintf(stderr, "unknown spawn-env mode: %s\n", mode);
+    return 94;
+}
+
 int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "dump-dyld") == 0 || strcmp(argv[i], "--dump-dyld") == 0) {
+            return run_dump_dyld();
+        }
+        if ((strcmp(argv[i], "spawn-env") == 0 || strcmp(argv[i], "--spawn-env") == 0) && i + 2 < argc) {
+            return run_spawn_env(
+                argv[i + 1],
+                argv[i + 2],
+                argc - (i + 3),
+                (i + 3 < argc) ? &argv[i + 3] : NULL
+            );
+        }
         if (strcmp(argv[i], "--dump-args") == 0) {
             return run_dump_args(argc, argv);
         }
@@ -502,7 +655,7 @@ int main(int argc, char **argv) {
         stderr,
         "Usage: himalaya_test_target [--tcp ip port | --tcp-v4mapped ip port | --resolve-tcp host port | "
         "--v4mapped-fakeip host port | --connectx ip port | --udp ip port | --udp-lan-dns ip port | "
-        "--check-gai host port | --dump-args]\n"
+        "--check-gai host port | --dump-args | dump-dyld | spawn-env mode target [args...]]\n"
     );
     return 1;
 }

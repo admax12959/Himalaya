@@ -1243,4 +1243,223 @@ struct HimalayaE2ETests {
             #expect(verifyRCD == 0)
         }
     }
+
+    @Test("E2E 14: Process boundary strips libhimalaya_proxy.dylib for out-of-bundle binaries, arm64e system tools, and in-bundle scripts while preserving in-bundle Mach-O children")
+    func e2eProcessBoundaryDyldIsolation() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-e2e-boundary-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let server = try E2ESocks5MockServer()
+        defer { server.stop() }
+        let expectedAllProxy = "socks5h://127.0.0.1:\(server.port)"
+
+        // Build isolated MockTarget.app via RuntimeBuilder
+        let mockSourceApp = try createMockTargetApp(in: tempRoot, withNestedHelper: false)
+        let paths = AppSupportPaths(rootURL: tempRoot.appendingPathComponent("support", isDirectory: true))
+        let payloads = RuntimePayloads(
+            interposeDylibURL: cArtifact("libhimalaya_proxy.dylib"),
+            gateLauncherURL: cArtifact("HimalayaGateLauncher")
+        )
+        let builder = RuntimeBuilder(paths: paths)
+        let runtimeApp = try builder.buildIsolatedCopy(
+            sourceAppURL: mockSourceApp,
+            payloads: payloads,
+            targetAppName: "MockTarget.app",
+            onStage: { _ in }
+        )
+
+        let cfg = ProxyConfig(
+            host: "127.0.0.1",
+            mixedPort: server.port,
+            socksPort: server.port,
+            httpPort: 0,
+            httpsPort: 0,
+            preLaunchGateEnabled: true,
+            blockUDP: true
+        )
+        let plan = try IsolatedCopyEngine().prepareLaunchPlan(
+            sourceAppURL: mockSourceApp,
+            runtimeAppURL: runtimeApp,
+            config: cfg,
+            paths: paths
+        )
+
+        struct DyldDumpPayload: Decodable {
+            let DYLD_INSERT_LIBRARIES: String
+            let ALL_PROXY: String
+        }
+
+        func decodeDyldDump(_ stdout: String) throws -> DyldDumpPayload {
+            let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            return try JSONDecoder().decode(DyldDumpPayload.self, from: Data(trimmed.utf8))
+        }
+
+        // 1. In-bundle Mach-O child MUST preserve libhimalaya_proxy.dylib injection
+        let innerHelper = runtimeApp.appendingPathComponent("Contents/Resources/inner_helper")
+        try fm.copyItem(at: cArtifact("himalaya_test_target"), to: innerHelper)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: innerHelper.path)
+        let (innerSignRC, _, innerSignErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--force", "--sign", "-", innerHelper.path],
+            env: [:]
+        )
+        #expect(innerSignRC == 0, "Failed ad-hoc signing inner_helper: \(innerSignErr)")
+
+        for mode in ["posix_spawn", "execve"] {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", mode, innerHelper.path, "dump-dyld"],
+                env: plan.environment
+            )
+            #expect(rc == 0, "In-bundle \(mode) failed (rc=\(rc)): \(err)")
+            let dump = try decodeDyldDump(out)
+            #expect(dump.DYLD_INSERT_LIBRARIES.contains("libhimalaya_proxy.dylib"), "Expected dylib preserved for in-bundle \(mode), got: \(dump.DYLD_INSERT_LIBRARIES)")
+            #expect(dump.ALL_PROXY == expectedAllProxy)
+        }
+
+        // 2. Out-of-bundle Mach-O child MUST strip libhimalaya_proxy.dylib across all spawn/exec paths while preserving ALL_PROXY
+        let externalBinDir = tempRoot.appendingPathComponent("external-bin", isDirectory: true)
+        try fm.createDirectory(at: externalBinDir, withIntermediateDirectories: true)
+        let externalTool = externalBinDir.appendingPathComponent("external_tool")
+        try fm.copyItem(at: cArtifact("himalaya_test_target"), to: externalTool)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: externalTool.path)
+        let (extSignRC, _, extSignErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--force", "--sign", "-", externalTool.path],
+            env: [:]
+        )
+        #expect(extSignRC == 0, "Failed ad-hoc signing external_tool: \(extSignErr)")
+
+        var envWithExternalPath = plan.environment
+        let basePath = ProcessInfo.processInfo.environment["PATH"] ?? "/usr/bin:/bin"
+        envWithExternalPath["PATH"] = "\(externalBinDir.path):\(basePath)"
+
+        let externalCases: [(mode: String, target: String)] = [
+            ("posix_spawn", externalTool.path),
+            ("posix_spawnp", "external_tool"),
+            ("execve", externalTool.path),
+            ("execv", externalTool.path),
+            ("execvp", "external_tool"),
+            ("execvP", "external_tool")
+        ]
+        for testCase in externalCases {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", testCase.mode, testCase.target, "dump-dyld"],
+                env: envWithExternalPath
+            )
+            #expect(rc == 0, "Out-of-bundle \(testCase.mode) failed (rc=\(rc)): \(err)")
+            let dump = try decodeDyldDump(out)
+            #expect(dump.DYLD_INSERT_LIBRARIES == "UNSET", "Expected DYLD_INSERT_LIBRARIES stripped for \(testCase.mode), got: \(dump.DYLD_INSERT_LIBRARIES)")
+            #expect(dump.ALL_PROXY == expectedAllProxy, "Expected ALL_PROXY preserved for \(testCase.mode), got: \(dump.ALL_PROXY)")
+        }
+
+        // 2b. Symlink inside bundle pointing outside bundle MUST resolve via F_GETPATH and strip injection
+        let escapeLink = runtimeApp.appendingPathComponent("Contents/Resources/escape_external_link")
+        try fm.createSymbolicLink(at: escapeLink, withDestinationURL: externalTool)
+        for mode in ["posix_spawn", "execve"] {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", mode, escapeLink.path, "dump-dyld"],
+                env: plan.environment
+            )
+            #expect(rc == 0, "Symlink-escape \(mode) failed (rc=\(rc)): \(err)")
+            let dump = try decodeDyldDump(out)
+            #expect(dump.DYLD_INSERT_LIBRARIES == "UNSET", "Symlink pointing outside bundle must strip dylib (\(mode)), got: \(dump.DYLD_INSERT_LIBRARIES)")
+            #expect(dump.ALL_PROXY == expectedAllProxy)
+        }
+
+        // 2c. Partial stripping: remove ONLY libhimalaya_proxy.dylib while preserving another user dylib
+        let dummySrc = tempRoot.appendingPathComponent("other_dummy.c")
+        let dummyDylib = tempRoot.appendingPathComponent("libother_dummy.dylib")
+        try Data("void himalaya_e2e_other_dummy(void) {}\n".utf8).write(to: dummySrc)
+        let (ccDummyRC, _, ccDummyErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/clang"),
+            args: ["-dynamiclib", "-O0", dummySrc.path, "-o", dummyDylib.path],
+            env: [:]
+        )
+        #expect(ccDummyRC == 0, "Failed building harmless dummy dylib: \(ccDummyErr)")
+        let (signDummyRC, _, signDummyErr) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--force", "--sign", "-", dummyDylib.path],
+            env: [:]
+        )
+        #expect(signDummyRC == 0, "Failed signing harmless dummy dylib: \(signDummyErr)")
+
+        var envWithOtherDylib = plan.environment
+        envWithOtherDylib["DYLD_INSERT_LIBRARIES"] = dummyDylib.path
+        for mode in ["posix_spawn", "execve"] {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", mode, externalTool.path, "dump-dyld"],
+                env: envWithOtherDylib
+            )
+            #expect(rc == 0, "Partial-strip \(mode) failed (rc=\(rc)): \(err)")
+            let dump = try decodeDyldDump(out)
+            #expect(dump.DYLD_INSERT_LIBRARIES == dummyDylib.path, "Expected only libother_dummy.dylib preserved (\(mode)), got: \(dump.DYLD_INSERT_LIBRARIES)")
+            #expect(!dump.DYLD_INSERT_LIBRARIES.contains("libhimalaya_proxy.dylib"))
+            #expect(dump.ALL_PROXY == expectedAllProxy)
+        }
+
+        // 2d. Explicit envp == NULL MUST pass empty environment and NEVER leak parent's environ (DYLD_INSERT_LIBRARIES & ALL_PROXY both UNSET)
+        let nullEnvCases: [(mode: String, target: String)] = [
+            ("posix_spawn_null_env", externalTool.path),
+            ("posix_spawnp_null_env", "external_tool"),
+            ("execve_null_env", externalTool.path)
+        ]
+        for testCase in nullEnvCases {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", testCase.mode, testCase.target, "dump-dyld"],
+                env: envWithExternalPath
+            )
+            #expect(rc == 0, "Null-env \(testCase.mode) failed (rc=\(rc)): \(err)")
+            let dump = try decodeDyldDump(out)
+            #expect(dump.DYLD_INSERT_LIBRARIES == "UNSET", "Expected DYLD_INSERT_LIBRARIES UNSET for \(testCase.mode), got: \(dump.DYLD_INSERT_LIBRARIES)")
+            #expect(dump.ALL_PROXY == "UNSET", "Expected ALL_PROXY UNSET (no parent env leak) for \(testCase.mode), got: \(dump.ALL_PROXY)")
+        }
+
+        // 3. System arm64e binaries (/bin/sh, /bin/cat) and in-bundle #!/bin/sh script MUST exit 0 (never 134) with UNSET
+        for (mode, shTarget) in [("posix_spawn", "/bin/sh"), ("posix_spawnp", "sh"), ("execve", "/bin/sh"), ("execvp", "sh")] {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", mode, shTarget, "-c", "printf '%s' \"${DYLD_INSERT_LIBRARIES:-UNSET}\""],
+                env: plan.environment
+            )
+            #expect(rc == 0, "/bin/sh via \(mode) exited \(rc) (err=\(err))")
+            #expect(out == "UNSET", "/bin/sh via \(mode) saw unexpected DYLD_INSERT_LIBRARIES: \(out)")
+        }
+
+        let sampleFile = tempRoot.appendingPathComponent("cat-sample.txt")
+        try Data("himalaya-arm64e-cat-ok\n".utf8).write(to: sampleFile)
+        for (mode, catTarget) in [("posix_spawn", "/bin/cat"), ("execvp", "cat")] {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", mode, catTarget, sampleFile.path],
+                env: plan.environment
+            )
+            #expect(rc == 0, "/bin/cat via \(mode) exited \(rc) (err=\(err))")
+            #expect(out == "himalaya-arm64e-cat-ok\n")
+        }
+
+        let hookScript = runtimeApp.appendingPathComponent("Contents/Resources/precommit-hook.sh")
+        let hookBody = """
+        #!/bin/sh
+        printf "HOOK_OK:%s" "${DYLD_INSERT_LIBRARIES:-UNSET}"
+        """
+        try Data((hookBody + "\n").utf8).write(to: hookScript)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: hookScript.path)
+
+        for mode in ["posix_spawn", "execve"] {
+            let (rc, out, err) = try runProcess(
+                plan.executableURL,
+                args: ["spawn-env", mode, hookScript.path],
+                env: plan.environment
+            )
+            #expect(rc == 0, "In-bundle #!/bin/sh script via \(mode) exited \(rc) (err=\(err))")
+            #expect(out == "HOOK_OK:UNSET", "In-bundle script via \(mode) leaked DYLD_INSERT_LIBRARIES: \(out)")
+        }
+    }
 }

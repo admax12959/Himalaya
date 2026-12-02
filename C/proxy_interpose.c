@@ -1,6 +1,11 @@
 #include "proxy_common.h"
 
+#include <crt_externs.h>
+#include <dlfcn.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
+#include <spawn.h>
+#include <sys/stat.h>
 #include <sys/uio.h>
 
 /*
@@ -36,6 +41,589 @@ static SynthAddrInfoSlot g_synth_slots[SYNTH_AI_SLOTS];
 static size_t g_synth_cursor = 0;
 
 static _Thread_local int g_in_interpose = 0;
+
+/* ===================== Process Boundary Isolation State ===================== */
+
+static char g_self_dylib_path[PATH_MAX];
+static size_t g_self_dylib_path_len = 0;
+static char g_self_dylib_raw_path[PATH_MAX];
+static size_t g_self_dylib_raw_path_len = 0;
+static char g_self_dylib_alias[PATH_MAX];
+static size_t g_self_dylib_alias_len = 0;
+static char g_env_dylib_path[PATH_MAX];
+static size_t g_env_dylib_path_len = 0;
+static char g_self_dylib_basename[256] = "libhimalaya_proxy.dylib";
+static size_t g_self_dylib_basename_len = sizeof("libhimalaya_proxy.dylib") - 1u;
+
+static char g_bundle_root[PATH_MAX];
+static size_t g_bundle_root_len = 0;
+static char g_allowed_target_bin[PATH_MAX];
+static size_t g_allowed_target_bin_len = 0;
+
+static const char kDyldInsertPrefix[] = "DYLD_INSERT_LIBRARIES=";
+#define DYLD_INSERT_PREFIX_LEN (sizeof(kDyldInsertPrefix) - 1u)
+
+static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrlen);
+
+static size_t copy_str_bounded(char *dst, size_t dst_cap, const char *src) {
+    if (dst == NULL || dst_cap == 0) {
+        return 0;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t len = strlen(src);
+    if (len >= dst_cap) {
+        len = dst_cap - 1u;
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return len;
+}
+
+__attribute__((constructor))
+static void himalaya_interpose_init(void) {
+    int saved_errno = errno;
+
+    /* 1. Cache self dylib canonical path & basename once at load time (zero dladdr/malloc in exec*) */
+    const char *env_dylib = getenv(HIMALAYA_ENV_DYLIB_PATH);
+    if (env_dylib != NULL && env_dylib[0] != '\0') {
+        g_env_dylib_path_len = copy_str_bounded(g_env_dylib_path, sizeof(g_env_dylib_path), env_dylib);
+    }
+
+    Dl_info info;
+    memset(&info, 0, sizeof(info));
+    if (dladdr((const void *)himalaya_connect, &info) != 0 &&
+        info.dli_fname != NULL && info.dli_fname[0] != '\0') {
+        g_self_dylib_raw_path_len = copy_str_bounded(
+            g_self_dylib_raw_path, sizeof(g_self_dylib_raw_path), info.dli_fname
+        );
+        char resolved[PATH_MAX];
+        if (realpath(info.dli_fname, resolved) != NULL) {
+            g_self_dylib_path_len = copy_str_bounded(
+                g_self_dylib_path, sizeof(g_self_dylib_path), resolved
+            );
+        } else {
+            g_self_dylib_path_len = copy_str_bounded(
+                g_self_dylib_path, sizeof(g_self_dylib_path), info.dli_fname
+            );
+        }
+    } else if (g_env_dylib_path[0] != '\0') {
+        char resolved[PATH_MAX];
+        if (realpath(g_env_dylib_path, resolved) != NULL) {
+            g_self_dylib_path_len = copy_str_bounded(
+                g_self_dylib_path, sizeof(g_self_dylib_path), resolved
+            );
+        } else {
+            g_self_dylib_path_len = copy_str_bounded(
+                g_self_dylib_path, sizeof(g_self_dylib_path), g_env_dylib_path
+            );
+        }
+    }
+
+    if (g_self_dylib_path[0] != '\0') {
+        const char *slash = strrchr(g_self_dylib_path, '/');
+        const char *base = (slash != NULL) ? (slash + 1) : g_self_dylib_path;
+        if (base[0] != '\0') {
+            g_self_dylib_basename_len = copy_str_bounded(
+                g_self_dylib_basename, sizeof(g_self_dylib_basename), base
+            );
+        }
+
+        const char *init_dyld = getenv("DYLD_INSERT_LIBRARIES");
+        if (init_dyld != NULL && init_dyld[0] != '\0') {
+            const char *p = init_dyld;
+            while (*p != '\0') {
+                const char *colon = strchr(p, ':');
+                size_t tok_len = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+                if (tok_len > 0 && tok_len < PATH_MAX) {
+                    char tok_buf[PATH_MAX];
+                    memcpy(tok_buf, p, tok_len);
+                    tok_buf[tok_len] = '\0';
+                    char resolved[PATH_MAX];
+                    if (realpath(tok_buf, resolved) != NULL &&
+                        strcmp(resolved, g_self_dylib_path) == 0 &&
+                        strcmp(tok_buf, g_self_dylib_path) != 0 &&
+                        (g_self_dylib_raw_path_len == 0 || strcmp(tok_buf, g_self_dylib_raw_path) != 0)) {
+                        g_self_dylib_alias_len = copy_str_bounded(
+                            g_self_dylib_alias, sizeof(g_self_dylib_alias), tok_buf
+                        );
+                        break;
+                    }
+                }
+                if (colon == NULL) {
+                    break;
+                }
+                p = colon + 1;
+            }
+        }
+    }
+
+    /* 2. Cache allowed .app bundle root (canonicalized via realpath) */
+    const char *env_root = getenv(HIMALAYA_ENV_APP_BUNDLE_ROOT);
+    if (env_root != NULL && env_root[0] != '\0') {
+        char resolved[PATH_MAX];
+        const char *src = (realpath(env_root, resolved) != NULL) ? resolved : env_root;
+        size_t len = copy_str_bounded(g_bundle_root, sizeof(g_bundle_root), src);
+        while (len > 1u && g_bundle_root[len - 1u] == '/') {
+            g_bundle_root[--len] = '\0';
+        }
+        if (len <= 1u) {
+            g_bundle_root[0] = '\0';
+            g_bundle_root_len = 0;
+        } else {
+            g_bundle_root_len = len;
+        }
+    } else {
+        char exec_buf[4096];
+        uint32_t exec_sz = (uint32_t)sizeof(exec_buf);
+        if (_NSGetExecutablePath(exec_buf, &exec_sz) == 0) {
+            char real_exec[PATH_MAX];
+            const char *src_exec = (realpath(exec_buf, real_exec) != NULL) ? real_exec : exec_buf;
+            if (himalaya_extract_app_bundle_root(src_exec, g_bundle_root, sizeof(g_bundle_root))) {
+                g_bundle_root_len = strlen(g_bundle_root);
+            }
+        }
+    }
+
+    /* 3. Loose-binary launcher compatibility: ONLY when outside any .app bundle */
+    if (g_bundle_root_len == 0) {
+        const char *env_target = getenv(HIMALAYA_ENV_TARGET_BIN);
+        if (env_target != NULL && env_target[0] != '\0') {
+            char resolved[PATH_MAX];
+            const char *src = (realpath(env_target, resolved) != NULL) ? resolved : env_target;
+            g_allowed_target_bin_len = copy_str_bounded(
+                g_allowed_target_bin, sizeof(g_allowed_target_bin), src
+            );
+        }
+    }
+
+    errno = saved_errno;
+}
+
+static bool is_macho_fd(int fd) {
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    uint8_t hdr[4];
+    size_t got = 0;
+    while (got < sizeof(hdr)) {
+        ssize_t n = read(fd, hdr + got, sizeof(hdr) - got);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return false;
+        }
+        if (n == 0) {
+            return false;
+        }
+        got += (size_t)n;
+    }
+    uint32_t magic = 0;
+    memcpy(&magic, hdr, sizeof(magic));
+    return magic == 0xFEEDFACEu ||
+           magic == 0xCEFAEDFEu ||
+           magic == 0xFEEDFACFu ||
+           magic == 0xCFFAEDFEu ||
+           magic == 0xCAFEBABEu ||
+           magic == 0xBEBAFECAu ||
+           magic == 0xCAFEBABFu ||
+           magic == 0xBFBAFECAu;
+}
+
+static bool is_within_bundle_root(const char *resolved_path) {
+    if (resolved_path == NULL || resolved_path[0] == '\0') {
+        return false;
+    }
+    if (g_bundle_root_len > 1u) {
+        return strncmp(resolved_path, g_bundle_root, g_bundle_root_len) == 0 &&
+               resolved_path[g_bundle_root_len] == '/';
+    }
+    if (g_allowed_target_bin_len > 0 && strcmp(resolved_path, g_allowed_target_bin) == 0) {
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Pure Darwin syscall, fork-safe, zero-malloc boundary check.
+ * Preserves libhimalaya_proxy.dylib ONLY for Mach-O binaries strictly inside g_bundle_root.
+ * Excludes all out-of-bundle binaries and all #! scripts (including in-bundle scripts).
+ */
+static bool should_preserve_dylib(const char *candidate_path) {
+    int saved_errno = errno;
+    bool preserve = false;
+
+    if (candidate_path != NULL && candidate_path[0] != '\0') {
+        int fd = -1;
+        do {
+            fd = open(candidate_path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        } while (fd < 0 && errno == EINTR);
+        if (fd >= 0) {
+            char resolved[PATH_MAX];
+            if (fcntl(fd, F_GETPATH, resolved) == 0 &&
+                is_within_bundle_root(resolved) &&
+                is_macho_fd(fd)) {
+                preserve = true;
+            }
+            (void)close(fd);
+        }
+    }
+
+    errno = saved_errno;
+    return preserve;
+}
+
+static const char *find_env_value(char *const *envp, const char *key, size_t key_len) {
+    if (envp == NULL) {
+        return NULL;
+    }
+    for (size_t i = 0; envp[i] != NULL; i++) {
+        const char *entry = envp[i];
+        if (strncmp(entry, key, key_len) == 0 && entry[key_len] == '=') {
+            return entry + key_len + 1u;
+        }
+    }
+    return NULL;
+}
+
+static bool is_executable_regular_file(const char *path) {
+    struct stat st;
+    if (stat(path, &st) != 0 || !S_ISREG(st.st_mode)) {
+        return false;
+    }
+    return faccessat(AT_FDCWD, path, X_OK, AT_EACCESS) == 0;
+}
+
+static bool resolve_executable_in_path(
+    const char *file,
+    const char *search_path,
+    bool use_env_path,
+    char *out_path,
+    size_t out_cap
+) {
+    if (file == NULL || file[0] == '\0' || out_path == NULL || out_cap == 0) {
+        return false;
+    }
+    out_path[0] = '\0';
+
+    if (strchr(file, '/') != NULL) {
+        size_t flen = strlen(file);
+        if (flen >= out_cap) {
+            return false;
+        }
+        memcpy(out_path, file, flen + 1u);
+        return true;
+    }
+
+    const char *path_list = search_path;
+    if (use_env_path) {
+        char ***env_ptr = _NSGetEnviron();
+        char *const *cur_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
+        path_list = find_env_value(cur_env, "PATH", 4u);
+        if (path_list == NULL) {
+            path_list = "/usr/bin:/bin";
+        }
+    } else if (path_list == NULL) {
+        return false;
+    }
+
+    size_t file_len = strlen(file);
+    const char *p = path_list;
+    for (;;) {
+        const char *colon = strchr(p, ':');
+        size_t dir_len = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+
+        char cand[PATH_MAX];
+        size_t pos = 0;
+        bool ok_len = true;
+        if (dir_len == 0) {
+            if (file_len + 2u >= sizeof(cand)) {
+                ok_len = false;
+            } else {
+                cand[0] = '.';
+                cand[1] = '/';
+                memcpy(cand + 2u, file, file_len);
+                pos = file_len + 2u;
+                cand[pos] = '\0';
+            }
+        } else {
+            bool need_slash = (p[dir_len - 1u] != '/');
+            size_t total = dir_len + (need_slash ? 1u : 0u) + file_len;
+            if (total >= sizeof(cand)) {
+                ok_len = false;
+            } else {
+                memcpy(cand, p, dir_len);
+                pos = dir_len;
+                if (need_slash) {
+                    cand[pos++] = '/';
+                }
+                memcpy(cand + pos, file, file_len);
+                pos += file_len;
+                cand[pos] = '\0';
+            }
+        }
+
+        if (ok_len && pos < out_cap && is_executable_regular_file(cand)) {
+            memcpy(out_path, cand, pos + 1u);
+            return true;
+        }
+
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+    return false;
+}
+
+static bool is_self_dylib_token(const char *tok, size_t len) {
+    if (len == 0) {
+        return false;
+    }
+    if (g_self_dylib_path_len == len && len > 0 &&
+        memcmp(tok, g_self_dylib_path, len) == 0) {
+        return true;
+    }
+    if (g_self_dylib_raw_path_len == len && len > 0 &&
+        memcmp(tok, g_self_dylib_raw_path, len) == 0) {
+        return true;
+    }
+    if (g_self_dylib_alias_len == len && len > 0 &&
+        memcmp(tok, g_self_dylib_alias, len) == 0) {
+        return true;
+    }
+    if (g_env_dylib_path_len == len && len > 0 &&
+        memcmp(tok, g_env_dylib_path, len) == 0) {
+        return true;
+    }
+    const char *base = tok + len;
+    while (base > tok && base[-1] != '/') {
+        base--;
+    }
+    size_t base_len = (size_t)((tok + len) - base);
+    static const char kDefaultName[] = "libhimalaya_proxy.dylib";
+    if (base_len == sizeof(kDefaultName) - 1u &&
+        memcmp(base, kDefaultName, base_len) == 0) {
+        return true;
+    }
+    if (g_self_dylib_basename_len == base_len && base_len > 0 &&
+        memcmp(base, g_self_dylib_basename, base_len) == 0) {
+        return true;
+    }
+    return false;
+}
+
+/*
+ * Strip self dylib entries from `val` (after "DYLD_INSERT_LIBRARIES=").
+ * Returns:
+ *   0 -> no self dylib entry present (keep original entry untouched)
+ *   1 -> self dylib stripped; remaining entries written as "DYLD_INSERT_LIBRARIES=<rest>" into out_entry
+ *   2 -> self dylib stripped and no entries remain (omit DYLD_INSERT_LIBRARIES completely)
+ */
+static int strip_self_from_dyld_value(
+    const char *val,
+    char *out_entry,
+    size_t out_cap,
+    size_t *out_written_len
+) {
+    bool removed_any = false;
+    bool has_remaining = false;
+    size_t pos = 0;
+    bool overflowed = false;
+
+    if (out_cap > DYLD_INSERT_PREFIX_LEN) {
+        memcpy(out_entry, kDyldInsertPrefix, DYLD_INSERT_PREFIX_LEN);
+        pos = DYLD_INSERT_PREFIX_LEN;
+    } else {
+        overflowed = true;
+    }
+
+    const char *p = val;
+    while (*p != '\0') {
+        const char *colon = strchr(p, ':');
+        size_t tok_len = (colon != NULL) ? (size_t)(colon - p) : strlen(p);
+
+        if (tok_len > 0) {
+            if (is_self_dylib_token(p, tok_len)) {
+                removed_any = true;
+            } else {
+                size_t need = (has_remaining ? 1u : 0u) + tok_len;
+                if (!overflowed && pos + need < out_cap) {
+                    if (has_remaining) {
+                        out_entry[pos++] = ':';
+                    }
+                    memcpy(out_entry + pos, p, tok_len);
+                    pos += tok_len;
+                    has_remaining = true;
+                } else {
+                    overflowed = true;
+                }
+            }
+        }
+
+        if (colon == NULL) {
+            break;
+        }
+        p = colon + 1;
+    }
+
+    if (!removed_any) {
+        return 0;
+    }
+    if (!has_remaining || overflowed) {
+        return 2;
+    }
+    out_entry[pos] = '\0';
+    if (out_written_len != NULL) {
+        *out_written_len = pos + 1u;
+    }
+    return 1;
+}
+
+static size_t count_env_and_check_dyld(char *const *envp, bool *has_dyld_out) {
+    bool has_dyld = false;
+    size_t count = 0;
+    if (envp != NULL) {
+        while (envp[count] != NULL) {
+            if (!has_dyld && strncmp(envp[count], kDyldInsertPrefix, DYLD_INSERT_PREFIX_LEN) == 0) {
+                has_dyld = true;
+            }
+            count++;
+        }
+    }
+    if (has_dyld_out != NULL) {
+        *has_dyld_out = has_dyld;
+    }
+    return count;
+}
+
+static bool filter_env_array(
+    char *const *src_env,
+    char **dst_env,
+    size_t dst_cap,
+    char *dyld_buf,
+    size_t dyld_buf_cap,
+    bool *truncated_out
+) {
+    if (truncated_out != NULL) {
+        *truncated_out = false;
+    }
+    if (src_env == NULL || dst_env == NULL || dst_cap == 0) {
+        return false;
+    }
+    bool modified = false;
+    bool truncated = false;
+    size_t out_idx = 0;
+    size_t dyld_off = 0;
+
+    for (size_t i = 0; src_env[i] != NULL; i++) {
+        char *entry = src_env[i];
+        if (strncmp(entry, kDyldInsertPrefix, DYLD_INSERT_PREFIX_LEN) == 0) {
+            size_t written = 0;
+            int status = strip_self_from_dyld_value(
+                entry + DYLD_INSERT_PREFIX_LEN,
+                dyld_buf + dyld_off,
+                (dyld_off < dyld_buf_cap) ? (dyld_buf_cap - dyld_off) : 0u,
+                &written
+            );
+            if (status == 2) {
+                modified = true;
+                continue;
+            }
+            if (status == 1) {
+                modified = true;
+                if (out_idx + 1u < dst_cap) {
+                    dst_env[out_idx++] = dyld_buf + dyld_off;
+                } else {
+                    truncated = true;
+                }
+                dyld_off += written;
+                continue;
+            }
+        }
+        if (out_idx + 1u < dst_cap) {
+            dst_env[out_idx++] = entry;
+        } else {
+            truncated = true;
+        }
+    }
+    dst_env[out_idx] = NULL;
+    if (truncated_out != NULL) {
+        *truncated_out = truncated;
+    }
+    return modified;
+}
+
+static __attribute__((noinline)) int execve_sh_fallback_slow(
+    const char *path,
+    char *const argv[],
+    char *const envp[]
+) {
+    size_t argc = 0;
+    if (argv != NULL) {
+        while (argv[argc] != NULL && argc < 1020u) {
+            argc++;
+        }
+    }
+    char *sh_argv[1024];
+    size_t idx = 0;
+    sh_argv[idx++] = (char *)"/bin/sh";
+    sh_argv[idx++] = (char *)path;
+    for (size_t i = 1u; i < argc && idx + 1u < 1024u; i++) {
+        sh_argv[idx++] = argv[i];
+    }
+    sh_argv[idx] = NULL;
+    return execve("/bin/sh", sh_argv, envp);
+}
+
+static int execve_with_sh_fallback(const char *path, char *const argv[], char *const envp[]) {
+    int rc = execve(path, argv, envp);
+    if (rc < 0 && errno == ENOEXEC) {
+        return execve_sh_fallback_slow(path, argv, envp);
+    }
+    return rc;
+}
+
+static __attribute__((noinline)) int execve_filtered_slow(
+    const char *path,
+    char *const argv[],
+    char *const src_env[],
+    bool use_sh_fallback,
+    bool *executed_out
+) {
+    char *stack_env[2048];
+    char dyld_buf[8192];
+    bool truncated = false;
+    bool modified = filter_env_array(
+        src_env,
+        stack_env,
+        sizeof(stack_env) / sizeof(stack_env[0]),
+        dyld_buf,
+        sizeof(dyld_buf),
+        &truncated
+    );
+    if (!modified) {
+        if (executed_out != NULL) {
+            *executed_out = false;
+        }
+        return 0;
+    }
+    if (executed_out != NULL) {
+        *executed_out = true;
+    }
+    if (truncated) {
+        errno = E2BIG;
+        return -1;
+    }
+    if (use_sh_fallback) {
+        return execve_with_sh_fallback(path, argv, stack_env);
+    }
+    return execve(path, argv, stack_env);
+}
 
 static bool normalize_fqdn(const char *hostname, char *out, size_t cap) {
     if (hostname == NULL || out == NULL || cap < 2) {
@@ -725,6 +1313,209 @@ static ssize_t himalaya_sendmsg_x(int fd, const struct himalaya_msghdr_x *msgp, 
     return sendmsg_x(fd, msgp, cnt, flags);
 }
 
+static int himalaya_posix_spawn(
+    pid_t * restrict pid,
+    const char * restrict path,
+    const posix_spawn_file_actions_t *file_actions,
+    const posix_spawnattr_t * restrict attrp,
+    char *const argv[restrict],
+    char *const envp[restrict]
+) {
+    if (envp == NULL || should_preserve_dylib(path)) {
+        return posix_spawn(pid, path, file_actions, attrp, argv, envp);
+    }
+
+    bool has_dyld = false;
+    size_t count = count_env_and_check_dyld(envp, &has_dyld);
+    if (!has_dyld) {
+        return posix_spawn(pid, path, file_actions, attrp, argv, envp);
+    }
+
+    char *stack_env[1024];
+    char **target_env = stack_env;
+    size_t target_cap = 1024u;
+    char **heap_env = NULL;
+
+    if (count + 1u > target_cap) {
+        heap_env = (char **)malloc((count + 1u) * sizeof(char *));
+        if (heap_env == NULL) {
+            return ENOMEM;
+        }
+        target_env = heap_env;
+        target_cap = count + 1u;
+    }
+
+    char dyld_buf[8192];
+    bool modified = filter_env_array(envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL);
+    char *const *call_env = modified ? (char *const *)target_env : envp;
+
+    int rc = posix_spawn(pid, path, file_actions, attrp, argv, call_env);
+    if (heap_env != NULL) {
+        int saved_errno = errno;
+        free(heap_env);
+        errno = saved_errno;
+    }
+    return rc;
+}
+
+static int himalaya_posix_spawnp(
+    pid_t * restrict pid,
+    const char * restrict file,
+    const posix_spawn_file_actions_t *file_actions,
+    const posix_spawnattr_t * restrict attrp,
+    char *const argv[restrict],
+    char *const envp[restrict]
+) {
+    if (envp == NULL) {
+        return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
+    }
+
+    int saved_errno = errno;
+    char candidate[PATH_MAX];
+    bool found = resolve_executable_in_path(file, NULL, true, candidate, sizeof(candidate));
+    bool preserve = found && should_preserve_dylib(candidate);
+    errno = saved_errno;
+
+    if (preserve) {
+        return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
+    }
+
+    bool has_dyld = false;
+    size_t count = count_env_and_check_dyld(envp, &has_dyld);
+    if (!has_dyld) {
+        return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
+    }
+
+    char *stack_env[1024];
+    char **target_env = stack_env;
+    size_t target_cap = 1024u;
+    char **heap_env = NULL;
+
+    if (count + 1u > target_cap) {
+        heap_env = (char **)malloc((count + 1u) * sizeof(char *));
+        if (heap_env == NULL) {
+            return ENOMEM;
+        }
+        target_env = heap_env;
+        target_cap = count + 1u;
+    }
+
+    char dyld_buf[8192];
+    bool modified = filter_env_array(envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL);
+    char *const *call_env = modified ? (char *const *)target_env : envp;
+
+    int rc = posix_spawnp(pid, file, file_actions, attrp, argv, call_env);
+    if (heap_env != NULL) {
+        int err_after = errno;
+        free(heap_env);
+        errno = err_after;
+    }
+    return rc;
+}
+
+static int himalaya_execve(const char *path, char *const argv[], char *const envp[]) {
+    if (envp == NULL || should_preserve_dylib(path)) {
+        return execve(path, argv, envp);
+    }
+
+    bool has_dyld = false;
+    (void)count_env_and_check_dyld(envp, &has_dyld);
+    if (!has_dyld) {
+        return execve(path, argv, envp);
+    }
+
+    bool executed = false;
+    int rc = execve_filtered_slow(path, argv, envp, false, &executed);
+    if (executed) {
+        return rc;
+    }
+    return execve(path, argv, envp);
+}
+
+static int himalaya_execv(const char *path, char *const argv[]) {
+    if (should_preserve_dylib(path)) {
+        return execv(path, argv);
+    }
+
+    char ***env_ptr = _NSGetEnviron();
+    char *const *src_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
+
+    bool has_dyld = false;
+    (void)count_env_and_check_dyld(src_env, &has_dyld);
+    if (!has_dyld) {
+        return execv(path, argv);
+    }
+
+    bool executed = false;
+    int rc = execve_filtered_slow(path, argv, src_env, false, &executed);
+    if (executed) {
+        return rc;
+    }
+    return execv(path, argv);
+}
+
+static int himalaya_execvp(const char *file, char *const argv[]) {
+    int saved_errno = errno;
+    char candidate[PATH_MAX];
+    bool found = resolve_executable_in_path(file, NULL, true, candidate, sizeof(candidate));
+    if (!found) {
+        errno = saved_errno;
+        return execvp(file, argv);
+    }
+    if (should_preserve_dylib(candidate)) {
+        errno = saved_errno;
+        return execvp(file, argv);
+    }
+    errno = saved_errno;
+
+    char ***env_ptr = _NSGetEnviron();
+    char *const *src_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
+
+    bool has_dyld = false;
+    (void)count_env_and_check_dyld(src_env, &has_dyld);
+    if (!has_dyld) {
+        return execvp(file, argv);
+    }
+
+    bool executed = false;
+    int rc = execve_filtered_slow(candidate, argv, src_env, true, &executed);
+    if (executed) {
+        return rc;
+    }
+    return execvp(file, argv);
+}
+
+static int himalaya_execvP(const char *file, const char *search_path, char *const argv[]) {
+    int saved_errno = errno;
+    char candidate[PATH_MAX];
+    bool found = resolve_executable_in_path(file, search_path, false, candidate, sizeof(candidate));
+    if (!found) {
+        errno = saved_errno;
+        return execvP(file, search_path, argv);
+    }
+    if (should_preserve_dylib(candidate)) {
+        errno = saved_errno;
+        return execvP(file, search_path, argv);
+    }
+    errno = saved_errno;
+
+    char ***env_ptr = _NSGetEnviron();
+    char *const *src_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
+
+    bool has_dyld = false;
+    (void)count_env_and_check_dyld(src_env, &has_dyld);
+    if (!has_dyld) {
+        return execvP(file, search_path, argv);
+    }
+
+    bool executed = false;
+    int rc = execve_filtered_slow(candidate, argv, src_env, true, &executed);
+    if (executed) {
+        return rc;
+    }
+    return execvP(file, search_path, argv);
+}
+
 /* Mach-O __DATA,__interpose table */
 typedef struct {
     const void *replacement;
@@ -739,5 +1530,11 @@ static const HimalayaInterposeEntry g_himalaya_interpose_table[] = {
     { (const void *)himalaya_freeaddrinfo, (const void *)freeaddrinfo },
     { (const void *)himalaya_sendto, (const void *)sendto },
     { (const void *)himalaya_sendmsg, (const void *)sendmsg },
-    { (const void *)himalaya_sendmsg_x, (const void *)sendmsg_x }
+    { (const void *)himalaya_sendmsg_x, (const void *)sendmsg_x },
+    { (const void *)himalaya_posix_spawn, (const void *)posix_spawn },
+    { (const void *)himalaya_posix_spawnp, (const void *)posix_spawnp },
+    { (const void *)himalaya_execve, (const void *)execve },
+    { (const void *)himalaya_execv, (const void *)execv },
+    { (const void *)himalaya_execvp, (const void *)execvp },
+    { (const void *)himalaya_execvP, (const void *)execvP }
 };
