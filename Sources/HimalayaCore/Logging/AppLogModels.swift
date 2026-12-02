@@ -34,9 +34,8 @@ public enum AppLogLevel: Int, Codable, CaseIterable, Comparable, Sendable, Equat
 public enum AppLogCategory: String, Codable, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
     case app
     case proxy
-    case singBox
+    case diagnostics
     case antigravity
-    case runtime
     case storage
     case system
 
@@ -46,12 +45,34 @@ public enum AppLogCategory: String, Codable, CaseIterable, Sendable, Equatable, 
         switch self {
         case .app: return "App"
         case .proxy: return "Proxy"
-        case .singBox: return "sing-box"
+        case .diagnostics: return "Diagnostics"
         case .antigravity: return "Antigravity"
-        case .runtime: return "Runtime"
         case .storage: return "Storage"
         case .system: return "System"
         }
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let rawValue = try container.decode(String.self)
+        if let decoded = AppLogCategory(rawValue: rawValue) {
+            self = decoded
+            return
+        }
+        // Backward-compatible deterministic fallback for historical v1 JSONL log records.
+        switch rawValue {
+        case "singBox":
+            self = .proxy
+        case "runtime":
+            self = .antigravity
+        default:
+            self = .app
+        }
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var container = encoder.singleValueContainer()
+        try container.encode(rawValue)
     }
 }
 

@@ -375,13 +375,11 @@ public enum AppUpdateRouteDecision: Sendable, Equatable {
     case blockedFailClosed
 }
 
-/// Single-source-of-truth pure route resolver for Himalaya's in-app updater.
+/// Single-source-of-truth pure route resolver for Himalaya's in-app updater (external proxy only).
 public enum AppUpdateRouteResolver {
     public static func resolve(
         policy: AppUpdateProxyPolicy,
         config: ProxyConfig?,
-        singBoxRunning: Bool,
-        singBoxRoutingMode: SingBoxRoutingMode,
         probeCompletedReport: AppUpdateProxyProbeReport? = nil
     ) -> AppUpdateRouteDecision {
         switch policy {
@@ -389,60 +387,34 @@ public enum AppUpdateRouteResolver {
             return .systemProxy
 
         case .appProxyOnly:
-            guard let config else {
+            guard let config, (try? config.validate()) != nil else {
                 return .blockedFailClosed
             }
-            switch config.sourceMode {
-            case .managedSingBox:
-                return singBoxRunning
-                    ? .appProxy(config, transport: .httpConnect)
-                    : .blockedFailClosed
-
-            case .external:
-                guard (try? config.validate()) != nil else {
-                    return .blockedFailClosed
-                }
-                guard let report = probeCompletedReport else {
-                    return .needsExternalProbe(config)
-                }
-                if report.socksReachable {
-                    return .appProxy(config, transport: .socks5)
-                }
-                if report.httpOnlyDetected && report.httpsReachable {
-                    return .appProxy(config, transport: .httpConnect)
-                }
-                return .blockedFailClosed
+            guard let report = probeCompletedReport else {
+                return .needsExternalProbe(config)
             }
+            if report.socksReachable {
+                return .appProxy(config, transport: .socks5)
+            }
+            if report.httpOnlyDetected && report.httpsReachable {
+                return .appProxy(config, transport: .httpConnect)
+            }
+            return .blockedFailClosed
 
         case .automatic:
-            guard let config else {
+            guard let config, (try? config.validate()) != nil else {
                 return .systemProxy
             }
-            switch config.sourceMode {
-            case .managedSingBox:
-                if singBoxRunning {
-                    return .appProxy(config, transport: .httpConnect)
-                }
-                if singBoxRoutingMode == .failClosed2081 {
-                    return .blockedFailClosed
-                }
-                return .systemProxy
-
-            case .external:
-                guard (try? config.validate()) != nil else {
-                    return .systemProxy
-                }
-                guard let report = probeCompletedReport else {
-                    return .needsExternalProbe(config)
-                }
-                if report.socksReachable {
-                    return .appProxy(config, transport: .socks5)
-                }
-                if report.httpOnlyDetected && report.httpsReachable {
-                    return .appProxy(config, transport: .httpConnect)
-                }
-                return .systemProxy
+            guard let report = probeCompletedReport else {
+                return .needsExternalProbe(config)
             }
+            if report.socksReachable {
+                return .appProxy(config, transport: .socks5)
+            }
+            if report.httpOnlyDetected && report.httpsReachable {
+                return .appProxy(config, transport: .httpConnect)
+            }
+            return .systemProxy
         }
     }
 }

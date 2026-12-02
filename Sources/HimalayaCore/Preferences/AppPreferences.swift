@@ -34,10 +34,9 @@ public enum AppLanguage: String, Codable, CaseIterable, Sendable, Equatable, Has
 }
 
 public enum AppUpdateProxyPolicy: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
-    /// Respects Himalaya's active proxy configuration (fail-closed under managed sing-box `failClosed2081`,
-    /// uses app proxy when available, otherwise falls back to system network).
+    /// Uses Himalaya's configured external proxy when healthy, otherwise falls back to system network.
     case automatic
-    /// Strictly routes update traffic through Himalaya's configured proxy (fail-closed; never leaks direct).
+    /// Strictly routes update traffic through Himalaya's configured external proxy (fail-closed; never leaks direct).
     case appProxyOnly
     /// Ignores Himalaya's proxy and follows macOS system proxy / direct network settings.
     case systemDirect
