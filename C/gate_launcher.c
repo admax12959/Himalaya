@@ -529,10 +529,17 @@ int main(int argc, char **argv) {
         (void)setenv("no_proxy", no_proxy, 1);
     }
 
-    /* 4. Locate, canonicalize via realpath(), deduplicate & inject libhimalaya_proxy.dylib */
+    /* 4. Export canonical .app bundle root (when launched inside an .app bundle),
+     *    locate, canonicalize via realpath(), deduplicate & inject libhimalaya_proxy.dylib */
+    char bundle_root[PATH_MAX];
+    if (himalaya_extract_app_bundle_root(real_exec, bundle_root, sizeof(bundle_root))) {
+        (void)setenv(HIMALAYA_ENV_APP_BUNDLE_ROOT, bundle_root, 1);
+    }
+
     char dylib_path[4096];
     dylib_path[0] = '\0';
     const char *env_dylib = getenv(HIMALAYA_ENV_DYLIB_PATH);
+    bool env_dylib_was_set = (env_dylib != NULL && env_dylib[0] != '\0');
     if (file_exists(env_dylib)) {
         strncpy(dylib_path, env_dylib, sizeof(dylib_path) - 1);
         dylib_path[sizeof(dylib_path) - 1] = '\0';
@@ -554,6 +561,9 @@ int main(int argc, char **argv) {
         if (realpath(dylib_path, real_dylib) != NULL) {
             strncpy(dylib_path, real_dylib, sizeof(dylib_path) - 1);
             dylib_path[sizeof(dylib_path) - 1] = '\0';
+        }
+        if (!env_dylib_was_set) {
+            (void)setenv(HIMALAYA_ENV_DYLIB_PATH, dylib_path, 1);
         }
         const char *existing_dyld = getenv("DYLD_INSERT_LIBRARIES");
         if (existing_dyld != NULL && existing_dyld[0] != '\0') {
