@@ -2,7 +2,7 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 (*
-  Formal specification of Himalaya's 9 explicit finite state machines:
+  Formal specification of Himalaya's 11 explicit finite state machines:
     1. LaunchGateMachine
     2. RuntimeBuildMachine
     3. OriginalAppGuardMachine
@@ -12,6 +12,8 @@ EXTENDS Naturals, Sequences, FiniteSets
     7. UsageTelemetryMachine
     8. PricingCatalogMachine
     9. AppUpdateMachine
+   10. InjectionTelemetryMachine
+   11. RuntimeUninstallMachine
 
   Mirrored exhaustively in Swift by Tests/HimalayaFormalTests/ExhaustiveBFSModelCheckerTests.swift.
 *)
@@ -44,7 +46,9 @@ GateSafetyInvariant ==
 (***************************************************************************)
 (* 2. RuntimeBuildMachine                                                  *)
 (***************************************************************************)
+BuildModes == {"standard", "clean"}
 BuildStages == {
+    "purgingExisting",
     "stagingCopy",
     "installingPayloads",
     "rewritingPlists",
@@ -53,16 +57,19 @@ BuildStages == {
     "swapping"
 }
 
-VARIABLES buildState, buildHadPreviousValid, buildPreservedValid
+VARIABLES buildState, buildMode, buildHadPreviousValid, buildPreservedValid
 
 BuildInit ==
     /\ buildState = "notBuilt"
+    /\ buildMode = "standard"
     /\ buildHadPreviousValid \in BOOLEAN
     /\ buildPreservedValid = buildHadPreviousValid
 
 BuildSafetyInvariant ==
-    (* Failing at any stage must preserve an existing valid runtime copy *)
-    (buildState = "failed" /\ buildHadPreviousValid) => buildPreservedValid
+    (* 1. Standard rebuild failing at any stage preserves an existing valid runtime copy *)
+    /\ ((buildState = "failed" /\ buildMode = "standard" /\ buildHadPreviousValid) => buildPreservedValid)
+    (* 2. Clean rebuild failing never falsely claims a preserved previous copy *)
+    /\ ((buildState = "failed" /\ buildMode = "clean") => ~buildPreservedValid)
 
 (***************************************************************************)
 (* 3. OriginalAppGuardMachine                                              *)
@@ -885,5 +892,192 @@ AppUpdateSafetyInvariant ==
     /\ (updateLastEffect = "performSyncSwapOnQuit" => updateMode = "installOnQuitCompleted")
     /\ ((updatePrevMode = "downloading" /\ updateMode = "downloading" /\ updateLastEvent = "stageAdvanced")
         => StageIndex(updateStage) >= StageIndex(updatePrevStage))
+
+(* ========================================================================= *)
+(* 10. InjectionTelemetryMachine (Non-blocking AF_UNIX Observability FSM)    *)
+(* ========================================================================= *)
+
+VARIABLES
+    telemState,       \* "stopped" | "binding" | "listening" | "paused" | "failed"
+    telemFailure,     \* "none" | "socketPathTooLong" | "insecureDirectory" | "bindFailed" | "tokenUnavailable"
+    telemSocketOpen,  \* BOOLEAN (whether receiver holds an active bound socket)
+    telemLastEffect   \* "none" | "bindSocket" | "unbindSocket"
+
+TelemVars == <<telemState, telemFailure, telemSocketOpen, telemLastEffect>>
+
+TelemStates == {"stopped", "binding", "listening", "paused", "failed"}
+TelemFailures == {"socketPathTooLong", "insecureDirectory", "bindFailed", "tokenUnavailable"}
+
+TelemInit ==
+    /\ telemState = "stopped"
+    /\ telemFailure = "none"
+    /\ telemSocketOpen = FALSE
+    /\ telemLastEffect = "none"
+
+TelemStart ==
+    IF telemState \in {"stopped", "failed"} THEN
+        /\ telemState' = "binding"
+        /\ telemFailure' = "none"
+        /\ telemSocketOpen' = TRUE
+        /\ telemLastEffect' = "bindSocket"
+    ELSE
+        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+
+TelemRetry ==
+    IF telemState = "failed" THEN
+        /\ telemState' = "binding"
+        /\ telemFailure' = "none"
+        /\ telemSocketOpen' = TRUE
+        /\ telemLastEffect' = "bindSocket"
+    ELSE
+        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+
+TelemBindSucceeded ==
+    IF telemState = "binding" THEN
+        /\ telemState' = "listening"
+        /\ telemFailure' = "none"
+        /\ telemSocketOpen' = TRUE
+        /\ telemLastEffect' = "none"
+    ELSE
+        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+
+TelemBindFailed(reason) ==
+    IF telemState \in {"binding", "listening", "paused"} THEN
+        /\ telemState' = "failed"
+        /\ telemFailure' = reason
+        /\ telemSocketOpen' = FALSE
+        /\ telemLastEffect' = "unbindSocket"
+    ELSE
+        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+
+TelemPause ==
+    IF telemState = "listening" THEN
+        /\ telemState' = "paused"
+        /\ UNCHANGED <<telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+    ELSE
+        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+
+TelemResume ==
+    IF telemState = "paused" THEN
+        /\ telemState' = "listening"
+        /\ UNCHANGED <<telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+    ELSE
+        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+
+TelemStop ==
+    IF telemState \in {"binding", "listening", "paused"} THEN
+        /\ telemState' = "stopped"
+        /\ telemFailure' = "none"
+        /\ telemSocketOpen' = FALSE
+        /\ telemLastEffect' = "unbindSocket"
+    ELSE IF telemState = "failed" THEN
+        /\ telemState' = "stopped"
+        /\ telemFailure' = "none"
+        /\ telemSocketOpen' = FALSE
+        /\ telemLastEffect' = "none"
+    ELSE
+        /\ UNCHANGED <<telemState, telemFailure, telemSocketOpen>>
+        /\ telemLastEffect' = "none"
+
+TelemNext ==
+    \/ TelemStart
+    \/ TelemRetry
+    \/ TelemBindSucceeded
+    \/ \E r \in TelemFailures : TelemBindFailed(r)
+    \/ TelemPause
+    \/ TelemResume
+    \/ TelemStop
+
+TelemSpec == TelemInit /\ [][TelemNext]_TelemVars
+
+TelemSafetyInvariant ==
+    /\ telemState \in TelemStates
+    /\ ((telemState = "failed") <=> (telemFailure \in TelemFailures))
+    /\ (telemSocketOpen <=> (telemState \in {"binding", "listening", "paused"}))
+    /\ (telemLastEffect = "bindSocket" => telemState = "binding")
+    /\ (telemLastEffect = "unbindSocket" => telemState \in {"stopped", "failed"})
+
+(* ========================================================================= *)
+(* 11. RuntimeUninstallMachine (Inventory + Mandatory Confirm + Force Mode)  *)
+(* ========================================================================= *)
+
+UninstallModes == {"standard", "force"}
+UninstallStages == {
+    "terminatingProcesses",
+    "removingRuntimeBundle",
+    "removingRuntimeState",
+    "verifyingClean"
+}
+UninstallStates == {
+    "idle",
+    "scanning",
+    "awaitingConfirmation",
+    "executing",
+    "completed",
+    "failed"
+}
+UninstallEffects == {
+    "none",
+    "scanInventory",
+    "terminateProcessesGracefully",
+    "forceKillProcesses",
+    "removeRuntimeBundle_standard",
+    "removeRuntimeBundle_force",
+    "removeRuntimeState_standard",
+    "removeRuntimeState_force",
+    "verifyClean",
+    "notifyRuntimeInvalidated"
+}
+
+VARIABLES
+    uninstState,
+    uninstMode,
+    uninstStage,
+    uninstPrevState,
+    uninstLastEvent,
+    uninstLastEffect
+
+UninstallVars == <<
+    uninstState,
+    uninstMode,
+    uninstStage,
+    uninstPrevState,
+    uninstLastEvent,
+    uninstLastEffect
+>>
+
+UninstallInit ==
+    /\ uninstState = "idle"
+    /\ uninstMode = "standard"
+    /\ uninstStage = "terminatingProcesses"
+    /\ uninstPrevState = "idle"
+    /\ uninstLastEvent = "init"
+    /\ uninstLastEffect = "none"
+
+UninstallSafetyInvariant ==
+    /\ uninstState \in UninstallStates
+    /\ uninstMode \in UninstallModes
+    (* 1. Confirmation Gate: NEVER enter executing unless previously awaitingConfirmation and event = confirm *)
+    /\ ((uninstState = "executing" /\ uninstPrevState /= "executing")
+        => (uninstPrevState = "awaitingConfirmation" /\ uninstLastEvent = "confirm"))
+    (* 2. Force-Only Escalation: force kill & force removal effects are ONLY emitted in force mode *)
+    /\ (uninstLastEffect \in {"forceKillProcesses", "removeRuntimeBundle_force", "removeRuntimeState_force"}
+        => (uninstMode = "force" /\ uninstState = "executing"))
+    (* 3. Standard Gracefulness: standard mode NEVER emits force effects *)
+    /\ (uninstMode = "standard"
+        => uninstLastEffect \notin {"forceKillProcesses", "removeRuntimeBundle_force", "removeRuntimeState_force"})
+    (* 4. Single-Flight Execution: executing state rejects concurrent requests/cancels/confirms *)
+    /\ ((uninstPrevState = "executing" /\ uninstLastEvent \in {"requestUninstall", "cancel", "confirm", "escalateToForceConfirmation"})
+        => (uninstState = "executing" /\ uninstLastEffect = "none"))
+    (* 5. Clean Completion Invalidation: notifyRuntimeInvalidated only fires when entering completed *)
+    /\ (uninstLastEffect = "notifyRuntimeInvalidated" => uninstState = "completed")
 
 =============================================================================

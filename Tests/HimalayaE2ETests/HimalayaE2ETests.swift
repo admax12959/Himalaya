@@ -526,7 +526,7 @@ struct HimalayaE2ETests {
             onStage: { stageBox.append($0) }
         )
 
-        #expect(stageBox.all() == RuntimeBuildStage.allCases)
+        #expect(stageBox.all() == RuntimeBuildStage.standardStages)
         #expect(builder.verifySignature(at: runtimeApp))
 
         // Regression guard: original main-binary Electron entitlements (allow-jit, apple-events) MUST
@@ -1461,5 +1461,486 @@ struct HimalayaE2ETests {
             #expect(rc == 0, "In-bundle #!/bin/sh script via \(mode) exited \(rc) (err=\(err))")
             #expect(out == "HOOK_OK:UNSET", "In-bundle script via \(mode) leaked DYLD_INSERT_LIBRARIES: \(out)")
         }
+    }
+
+    @Test("E2E: Non-blocking AF_UNIX injection telemetry captures DNS/TCP/UDP/Exec/Error, enforces token auth, strips out-of-bundle credentials & stays Fail-Open")
+    func testInjectionTelemetryEndToEnd() throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("HimalayaE2E-Telem-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let paths = AppSupportPaths(rootURL: tempRoot.appendingPathComponent("AppSupport", isDirectory: true))
+        try paths.ensureBaseDirectories()
+
+        let sockURL = paths.interposeTelemetrySocketURL
+        #expect(sockURL.path.utf8.count <= 103, "Socket path must fit Darwin sun_path (103 bytes): \(sockURL.path)")
+        let token = try InterposeTelemetryTokenStore.loadOrCreate(at: paths.telemetryTokenURL)
+        #expect(token != 0)
+
+        let receiver = InterposeTelemetryReceiver(
+            socketURL: sockURL,
+            tokenURL: paths.telemetryTokenURL,
+            capacity: 500
+        )
+        receiver.start()
+        defer { receiver.stop() }
+
+        // Wait briefly for async bind on serial queue
+        var bound = false
+        for _ in 0..<50 {
+            if receiver.currentSnapshotSync().receiverState == .listening {
+                bound = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        #expect(bound, "InterposeTelemetryReceiver failed to enter .listening state")
+
+        // Build isolated MockTarget.app + mock SOCKS5 proxy
+        let mockSourceApp = try createMockTargetApp(in: tempRoot, withNestedHelper: false)
+        let payloads = RuntimePayloads(
+            interposeDylibURL: cArtifact("libhimalaya_proxy.dylib"),
+            gateLauncherURL: cArtifact("HimalayaGateLauncher")
+        )
+        let builder = RuntimeBuilder(paths: paths)
+        let runtimeApp = try builder.buildIsolatedCopy(
+            sourceAppURL: mockSourceApp,
+            payloads: payloads,
+            targetAppName: "MockTarget.app",
+            onStage: { _ in }
+        )
+
+        let socks = try E2ESocks5MockServer()
+        defer { socks.stop() }
+
+        let cfg = ProxyConfig(
+            host: "127.0.0.1",
+            mixedPort: socks.port,
+            socksPort: socks.port,
+            httpPort: 0,
+            httpsPort: 0,
+            noProxy: "localhost,127.0.0.1",
+            preLaunchGateEnabled: true,
+            blockUDP: true
+        )
+        let plan = try IsolatedCopyEngine().prepareLaunchPlan(
+            sourceAppURL: mockSourceApp,
+            runtimeAppURL: runtimeApp,
+            config: cfg,
+            paths: paths
+        )
+
+        // 1. Trigger getaddrinfo (FakeIP) + connect (SOCKS5 TCP)
+        let (rc1, _, err1) = try runProcess(
+            plan.executableURL,
+            args: ["--resolve-tcp", "telemetry-check.example.test", "443"],
+            env: plan.environment
+        )
+        #expect(rc1 == 0, "--resolve-tcp failed: \(err1)")
+
+        // 2. Trigger UDP/443 (QUIC) block (himalaya_test_target exits 42 on EACCES block)
+        let (rc2, _, _) = try runProcess(
+            plan.executableURL,
+            args: ["--udp", "1.1.1.1", "443"],
+            env: plan.environment
+        )
+        #expect(rc2 == 42, "--udp expected blocked EACCES (exit 42), got \(rc2)")
+
+        // 2b. Trigger connectx TCP + UDP/53 LAN DNS block + IPv6 AAAA block + in-bundle EXEC_PRESERVED
+        let (rc2b, _, err2b) = try runProcess(
+            plan.executableURL,
+            args: ["--connectx", "93.184.216.34", "443"],
+            env: plan.environment
+        )
+        #expect(rc2b == 0, "--connectx failed: \(err2b)")
+
+        let (rc2c, _, _) = try runProcess(
+            plan.executableURL,
+            args: ["--udp-lan-dns", "10.0.0.1", "53"],
+            env: plan.environment
+        )
+        #expect(rc2c == 42, "--udp-lan-dns expected blocked EACCES (exit 42), got \(rc2c)")
+
+        let (rc2d, _, _) = try runProcess(
+            plan.executableURL,
+            args: ["--check-gai", "aaaa-block.example.test", "443"],
+            env: plan.environment
+        )
+        #expect(rc2d == 0, "--check-gai failed")
+
+        let innerHelper = runtimeApp.appendingPathComponent("Contents/Resources/telem_inner_helper")
+        try fm.copyItem(at: cArtifact("himalaya_test_target"), to: innerHelper)
+        try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: innerHelper.path)
+        let (signInnerRC, _, _) = try runProcess(
+            URL(fileURLWithPath: "/usr/bin/codesign"),
+            args: ["--force", "--sign", "-", innerHelper.path],
+            env: [:]
+        )
+        #expect(signInnerRC == 0)
+        let (rc2e, _, err2e) = try runProcess(
+            plan.executableURL,
+            args: ["spawn-env", "posix_spawn", innerHelper.path, "dump-dyld"],
+            env: plan.environment
+        )
+        #expect(rc2e == 0, "in-bundle posix_spawn failed: \(err2e)")
+
+        // 3. Trigger out-of-bundle posix_spawn (/bin/sh) -> verify BOTH EXEC_STRIPPED telemetry AND stripped credentials in child env
+        let (rc3, out3, err3) = try runProcess(
+            plan.executableURL,
+            args: [
+                "spawn-env", "posix_spawn", "/bin/sh", "-c",
+                "printf '%s|%s|%s' \"${DYLD_INSERT_LIBRARIES:-UNSET}\" \"${HIMALAYA_TELEMETRY_SOCK:-UNSET}\" \"${HIMALAYA_TELEMETRY_TOKEN:-UNSET}\""
+            ],
+            env: plan.environment
+        )
+        #expect(rc3 == 0, "posix_spawn /bin/sh failed: \(err3)")
+        #expect(out3 == "UNSET|UNSET|UNSET", "Out-of-bundle child MUST NOT inherit DYLD or telemetry credentials, got: \(out3)")
+
+        // 4. Send a spoofed datagram with wrong token -> receiver MUST reject it
+        let spoofed = InjectionTelemetryPacketCodec.encode(
+            InjectionTelemetryEvent(
+                id: 0,
+                timestamp: Date(),
+                kind: .tcpError,
+                phase: .socks5Handshake,
+                pid: 99999,
+                errNo: ECONNREFUSED,
+                port: 443,
+                processName: "spoof",
+                target: "spoofed.invalid"
+            ),
+            token: token ^ 0xDEAD_BEEF
+        )
+        let spoofFD = socket(AF_UNIX, SOCK_DGRAM, 0)
+        #expect(spoofFD >= 0)
+        if spoofFD >= 0 {
+            var sun = sockaddr_un()
+            sun.sun_family = sa_family_t(AF_UNIX)
+            sun.sun_len = UInt8(MemoryLayout<sockaddr_un>.size)
+            let pathBytes = Array(sockURL.path.utf8)
+            withUnsafeMutableBytes(of: &sun.sun_path) { raw in
+                raw.initializeMemory(as: UInt8.self, repeating: 0)
+                for (idx, b) in pathBytes.enumerated() { raw[idx] = b }
+            }
+            spoofed.withUnsafeBytes { buf in
+                withUnsafePointer(to: &sun) { saPtr in
+                    saPtr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                        _ = sendto(spoofFD, buf.baseAddress, buf.count, 0, sa, socklen_t(MemoryLayout<sockaddr_un>.size))
+                    }
+                }
+            }
+            _ = close(spoofFD)
+        }
+
+        // 5. Trigger TCP error against closed SOCKS5 port (gate disabled so connect runs directly)
+        let tempClosed = try E2ESocks5MockServer()
+        let closedPort = tempClosed.port
+        tempClosed.stop()
+        let brokenCfg = ProxyConfig(
+            host: "127.0.0.1",
+            mixedPort: closedPort,
+            socksPort: closedPort,
+            httpPort: 0,
+            httpsPort: 0,
+            noProxy: "localhost,127.0.0.1",
+            preLaunchGateEnabled: false,
+            blockUDP: true
+        )
+        let brokenPlan = try IsolatedCopyEngine().prepareLaunchPlan(
+            sourceAppURL: mockSourceApp,
+            runtimeAppURL: runtimeApp,
+            config: brokenCfg,
+            paths: paths
+        )
+        let (rc4, _, _) = try runProcess(
+            brokenPlan.executableURL,
+            args: ["--tcp", "93.184.216.34", "443"],
+            env: brokenPlan.environment
+        )
+        #expect(rc4 != 0, "Expected --tcp against closed proxy port to fail")
+
+        // Poll snapshot briefly for all real event categories
+        var snapshot = receiver.currentSnapshotSync()
+        for _ in 0..<50 {
+            snapshot = receiver.currentSnapshotSync()
+            let kinds = Set(snapshot.entries.map(\.kind))
+            if kinds.contains(.dnsFakeIP)
+                && kinds.contains(.dnsBlockedV6)
+                && kinds.contains(.tcpProxy)
+                && kinds.contains(.udpBlocked)
+                && kinds.contains(.execPreserved)
+                && kinds.contains(.execStripped)
+                && kinds.contains(.tcpError) {
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.02)
+        }
+
+        let entries = snapshot.entries
+        let hasDNS = entries.contains { $0.kind == .dnsFakeIP && $0.target == "telemetry-check.example.test" && $0.hasFakeIP }
+        let hasV6Block = entries.contains { $0.kind == .dnsBlockedV6 && $0.target == "aaaa-block.example.test" }
+        let hasTCP = entries.contains { $0.kind == .tcpProxy && $0.target == "telemetry-check.example.test" && $0.port == 443 }
+        let hasConnectX = entries.contains { $0.kind == .tcpProxy && $0.isConnectX && $0.port == 443 }
+        let hasUDPQuic = entries.contains { $0.kind == .udpBlocked && $0.phase == .udpQuic && $0.port == 443 }
+        let hasUDPDns53 = entries.contains { $0.kind == .udpBlocked && $0.phase == .udpDns53 && $0.port == 53 }
+        let hasPreserved = entries.contains { $0.kind == .execPreserved && $0.target == "telem_inner_helper" }
+        let hasStrip = entries.contains { $0.kind == .execStripped && $0.target == "sh" }
+        let hasTCPErr = entries.contains { $0.kind == .tcpError && $0.phase == .proxyTcpConnect && $0.errNo == ECONNREFUSED }
+        let hasSpoof = entries.contains { $0.target == "spoofed.invalid" }
+        #expect(hasDNS, "Expected DNS_FAKEIP telemetry event")
+        #expect(hasV6Block, "Expected DNS_BLOCKED_V6 telemetry event")
+        #expect(hasTCP, "Expected TCP_PROXY telemetry event")
+        #expect(hasConnectX, "Expected connectx TCP_PROXY telemetry event")
+        #expect(hasUDPQuic, "Expected UDP_BLOCKED (QUIC) telemetry event")
+        #expect(hasUDPDns53, "Expected UDP_BLOCKED (DNS53) telemetry event")
+        #expect(hasPreserved, "Expected EXEC_PRESERVED telemetry event")
+        #expect(hasStrip, "Expected EXEC_STRIPPED telemetry event")
+        #expect(hasTCPErr, "Expected TCP_ERROR (ECONNREFUSED) telemetry event")
+        #expect(!hasSpoof, "Spoofed token packet MUST be dropped")
+
+        // 6. Fail-Open check: after stopping receiver (socket unlinked), MockTarget still proxies TCP cleanly
+        receiver.stop()
+        for _ in 0..<50 where receiver.currentSnapshotSync().receiverState != .stopped {
+            Thread.sleep(forTimeInterval: 0.01)
+        }
+        let okPlan = try IsolatedCopyEngine().prepareLaunchPlan(
+            sourceAppURL: mockSourceApp,
+            runtimeAppURL: runtimeApp,
+            config: cfg,
+            paths: paths
+        )
+        let (rc5, _, err5) = try runProcess(
+            okPlan.executableURL,
+            args: ["--resolve-tcp", "fail-open-after-stop.example.test", "443"],
+            env: okPlan.environment
+        )
+        #expect(rc5 == 0, "Proxy routing MUST remain Fail-Open when telemetry receiver is stopped: \(err5)")
+    }
+
+    @Test("E2E Clean Build, freshness diagnostics, interactive uninstall, force uninstall & host safety isolation")
+    func testCleanBuildAndUninstallLifecycle() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-e2e-clean-uninst-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let mockSourceApp = try createMockTargetApp(in: tempRoot, withNestedHelper: true)
+        let paths = AppSupportPaths(rootURL: tempRoot.appendingPathComponent("support", isDirectory: true))
+        try paths.ensureBaseDirectories()
+
+        // Seed protected Himalaya user files that MUST NEVER be deleted by Clean Build or Force Uninstall
+        let protectedConfig = Data("{\"host\":\"127.0.0.1\"}".utf8)
+        let protectedPrefs = Data("{\"appearance\":\"dark\"}".utf8)
+        let protectedSingBox = Data("{\"inbounds\":[]}".utf8)
+        let protectedLog = Data("himalaya-main-log\n".utf8)
+        try protectedConfig.write(to: paths.configURL)
+        try protectedPrefs.write(to: paths.preferencesURL)
+        try protectedSingBox.write(to: paths.singBoxConfigURL)
+        try protectedLog.write(to: paths.appLogURL)
+
+        let payloads = RuntimePayloads(
+            interposeDylibURL: cArtifact("libhimalaya_proxy.dylib"),
+            gateLauncherURL: cArtifact("HimalayaGateLauncher")
+        )
+
+        actor MockProcessController: RuntimeProcessController {
+            private var alivePIDs: Set<Int32>
+            private var ignoreGraceful: Bool
+            private var gracefulCalls: [Int32] = []
+            private var forceKillCalls: [Int32] = []
+
+            init(pids: [Int32], ignoreGraceful: Bool) {
+                self.alivePIDs = Set(pids)
+                self.ignoreGraceful = ignoreGraceful
+            }
+
+            func reset(pids: [Int32], ignoreGraceful: Bool) {
+                self.alivePIDs = Set(pids)
+                self.ignoreGraceful = ignoreGraceful
+                self.gracefulCalls = []
+                self.forceKillCalls = []
+            }
+
+            func snapshotCalls() -> (graceful: [Int32], forceKill: [Int32]) {
+                (gracefulCalls, forceKillCalls)
+            }
+
+            func runningIsolatedProcesses(for runtimeAppURL: URL, protectedSourcePaths: [String]) async -> [RuntimeProcessHandle] {
+                alivePIDs.sorted().map {
+                    RuntimeProcessHandle(pid: $0, bundlePath: runtimeAppURL.standardizedFileURL.path, localizedName: "MockTarget")
+                }
+            }
+
+            func terminateGracefully(pid: Int32) async -> Bool {
+                gracefulCalls.append(pid)
+                if !ignoreGraceful {
+                    alivePIDs.remove(pid)
+                }
+                return true
+            }
+
+            func forceKill(pid: Int32) async -> Bool {
+                forceKillCalls.append(pid)
+                alivePIDs.remove(pid)
+                return true
+            }
+
+            func isProcessAlive(pid: Int32) async -> Bool {
+                alivePIDs.contains(pid)
+            }
+        }
+
+        final class StageRecorder<S: Sendable>: @unchecked Sendable {
+            private let lock = NSLock()
+            private var items: [S] = []
+            func append(_ s: S) {
+                lock.lock()
+                items.append(s)
+                lock.unlock()
+            }
+            func all() -> [S] {
+                lock.lock()
+                defer { lock.unlock() }
+                return items
+            }
+        }
+
+        let builder = RuntimeBuilder(paths: paths)
+        let mockProc = MockProcessController(pids: [], ignoreGraceful: false)
+
+        // 1. Standard Build -> up-to-date diagnosis
+        let standardStages = StageRecorder<RuntimeBuildStage>()
+        let runtimeApp = try await builder.buildIsolatedCopyAsync(
+            sourceAppURL: mockSourceApp,
+            payloads: payloads,
+            targetAppName: "MockTarget.app",
+            mode: .standard,
+            processController: mockProc,
+            onStage: { standardStages.append($0) }
+        )
+        #expect(standardStages.all() == RuntimeBuildStage.standardStages)
+        let freshDiag = await builder.diagnoseRuntimeFreshness(
+            sourceAppURL: mockSourceApp,
+            runtimeAppURL: runtimeApp,
+            payloads: payloads
+        )
+        #expect(freshDiag.reason == .upToDate)
+        #expect((freshDiag.bundleSizeBytes ?? 0) > 0)
+
+        // 2. Freshness diagnostics: corrupt manifest & invalid signature detection
+        let manifestURL = runtimeApp.appendingPathComponent("Contents/Resources/\(RuntimeBuilder.runtimeManifestFileName)")
+        try Data("{broken".utf8).write(to: manifestURL)
+        let corruptDiag = await builder.diagnoseRuntimeFreshness(
+            sourceAppURL: mockSourceApp,
+            runtimeAppURL: runtimeApp,
+            payloads: payloads
+        )
+        #expect(corruptDiag.reason == .manifestMissingOrCorrupt)
+
+        // 3. Seed stale staging folder + transient runtime state files + running isolated mock PID -> Clean Build
+        let staleStaging = paths.runtimeDirectoryURL.appendingPathComponent(".staging-stale-e2e", isDirectory: true)
+        try FileManager.default.createDirectory(at: staleStaging, withIntermediateDirectories: true)
+        try Data("stale".utf8).write(to: staleStaging.appendingPathComponent("junk.txt"))
+        try Data("HIMALAYA_PROXY_PORT=2081\n".utf8).write(to: paths.proxyEnvURL)
+        try Data("0123456789abcdef\n".utf8).write(to: paths.telemetryTokenURL)
+        let gateErrURL = paths.logsDirectoryURL.appendingPathComponent("gate-last-error.json")
+        try Data("{\"reason\":\"unreachable\"}".utf8).write(to: gateErrURL)
+
+        await mockProc.reset(pids: [42001], ignoreGraceful: false)
+        let cleanStages = StageRecorder<RuntimeBuildStage>()
+        let rebuiltApp = try await builder.buildIsolatedCopyAsync(
+            sourceAppURL: mockSourceApp,
+            payloads: payloads,
+            targetAppName: "MockTarget.app",
+            mode: .clean,
+            processController: mockProc,
+            onStage: { cleanStages.append($0) }
+        )
+        #expect(cleanStages.all() == RuntimeBuildStage.cleanStages)
+        #expect(await mockProc.snapshotCalls().graceful == [42001])
+        #expect(!FileManager.default.fileExists(atPath: staleStaging.path))
+        #expect(!FileManager.default.fileExists(atPath: paths.proxyEnvURL.path))
+        #expect(!FileManager.default.fileExists(atPath: paths.telemetryTokenURL.path))
+        #expect(!FileManager.default.fileExists(atPath: gateErrURL.path))
+        #expect(await builder.verifySignatureAsync(at: rebuiltApp))
+        #expect(await builder.diagnoseRuntimeFreshness(sourceAppURL: mockSourceApp, runtimeAppURL: rebuiltApp, payloads: payloads).reason == .upToDate)
+
+        // 4. Interactive Standard Uninstall: stubborn process MUST reject gracefully (never SIGKILL)
+        let service = RuntimeMaintenanceService(
+            paths: paths,
+            processController: mockProc,
+            gracefulTimeoutMs: 120,
+            forceGracefulTimeoutMs: 80,
+            forceKillTimeoutMs: 120
+        )
+        try Data("HIMALAYA_PROXY_PORT=2081\n".utf8).write(to: paths.proxyEnvURL)
+        await mockProc.reset(pids: [42002], ignoreGraceful: true)
+
+        var caughtStubborn = false
+        do {
+            _ = try await service.executeUninstall(
+                appName: "MockTarget.app",
+                mode: .standard,
+                selection: .standardDefault,
+                protectedSourcePaths: [mockSourceApp.path]
+            )
+        } catch RuntimeMaintenanceError.processesStillRunning(let pids) {
+            caughtStubborn = (pids == [42002])
+        }
+        #expect(caughtStubborn, "Standard uninstall must fail gracefully without SIGKILL on stubborn processes")
+        #expect(await mockProc.snapshotCalls().forceKill.isEmpty)
+        #expect(FileManager.default.fileExists(atPath: rebuiltApp.path))
+
+        // 5. Force Uninstall: escalates SIGKILL, repairs read-only permissions, purges bundle + state, preserves protected files
+        let lockedFile = rebuiltApp.appendingPathComponent("Contents/Resources/readonly-lock.txt")
+        try Data("locked".utf8).write(to: lockedFile)
+        _ = chmod(lockedFile.path, 0o400)
+
+        let forceStages = StageRecorder<RuntimeUninstallStage>()
+        let forceReport = try await service.executeUninstall(
+            appName: "MockTarget.app",
+            mode: .force,
+            selection: .standardDefault,
+            protectedSourcePaths: [mockSourceApp.path],
+            onStage: { forceStages.append($0) }
+        )
+        #expect(forceStages.all() == RuntimeUninstallStage.allCases)
+        #expect(forceReport.forceKilledPIDs == [42002])
+        #expect(forceReport.isCleanAfterwards)
+        #expect(!FileManager.default.fileExists(atPath: rebuiltApp.path))
+        #expect(!FileManager.default.fileExists(atPath: paths.proxyEnvURL.path))
+
+        // Protected source app & Himalaya configs/logs MUST survive 100% intact
+        #expect(FileManager.default.fileExists(atPath: mockSourceApp.path))
+        #expect((try? Data(contentsOf: paths.configURL)) == protectedConfig)
+        #expect((try? Data(contentsOf: paths.preferencesURL)) == protectedPrefs)
+        #expect((try? Data(contentsOf: paths.singBoxConfigURL)) == protectedSingBox)
+        #expect((try? Data(contentsOf: paths.appLogURL)) == protectedLog)
+
+        // 6. Symlink escape guard: planting a symlink at runtimeApp pointing to mockSourceApp MUST NEVER touch mockSourceApp
+        try FileManager.default.createSymbolicLink(at: rebuiltApp, withDestinationURL: mockSourceApp)
+        var symlinkRejected = false
+        do {
+            _ = try await service.executeUninstall(
+                appName: "MockTarget.app",
+                mode: .standard,
+                selection: .standardDefault,
+                protectedSourcePaths: [mockSourceApp.path]
+            )
+        } catch RuntimeMaintenanceError.symlinkEscapeDetected {
+            symlinkRejected = true
+        }
+        #expect(symlinkRejected, "Standard uninstall must reject symlink target")
+        #expect(FileManager.default.fileExists(atPath: mockSourceApp.path))
+
+        // Force mode unlinks ONLY the symlink itself without touching mockSourceApp
+        _ = try await service.executeUninstall(
+            appName: "MockTarget.app",
+            mode: .force,
+            selection: .forceAll,
+            protectedSourcePaths: [mockSourceApp.path]
+        )
+        #expect(FileManager.default.fileExists(atPath: mockSourceApp.path))
     }
 }

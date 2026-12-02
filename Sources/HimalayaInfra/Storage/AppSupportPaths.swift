@@ -40,6 +40,33 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("proxy.env", isDirectory: false)
     }
 
+    public var telemetryTokenURL: URL {
+        rootURL.appendingPathComponent("telemetry.token", isDirectory: false)
+    }
+
+    /// Short per-user AF_UNIX SOCK_DGRAM path strictly below Darwin's 104-byte `sun_path` limit.
+    /// Production uses `hm-t.sock`; isolated custom roots use a deterministic 8-hex suffix to avoid collisions.
+    public var interposeTelemetrySocketURL: URL {
+        let userTemp = FileManager.default.temporaryDirectory.standardizedFileURL
+        let fileName: String
+        if isSystemLaunchAgentsScope {
+            fileName = "hm-t.sock"
+        } else {
+            let hash = Self.fnv1a32Hex(rootURL.path)
+            fileName = "hm-\(hash).sock"
+        }
+        return userTemp.appendingPathComponent(fileName, isDirectory: false)
+    }
+
+    private static func fnv1a32Hex(_ input: String) -> String {
+        var hash: UInt32 = 0x811C_9DC5
+        for byte in input.utf8 {
+            hash ^= UInt32(byte)
+            hash = hash &* 0x0100_0193
+        }
+        return String(format: "%08x", hash)
+    }
+
     public var runtimeDirectoryURL: URL {
         rootURL.appendingPathComponent("runtime", isDirectory: true)
     }

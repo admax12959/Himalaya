@@ -36,7 +36,14 @@ public struct IsolatedCopyEngine: ProxyEngineStrategy {
         paths: AppSupportPaths
     ) throws -> LaunchPlan {
         // Hot-update external proxy.env without touching the signed runtime bundle
-        let envContent = ProxyEnvCodec.encode(config: config)
+        let telemetryToken = InterposeTelemetryTokenStore.loadOrCreateFailOpen(at: paths.telemetryTokenURL)
+        let telemetrySocketPath = telemetryToken != nil ? paths.interposeTelemetrySocketURL.path : nil
+        let telemetryTokenHex = telemetryToken.map(ProxyEnvCodec.formatTelemetryToken)
+        let envContent = ProxyEnvCodec.encode(
+            config: config,
+            telemetrySocketPath: telemetrySocketPath,
+            telemetryTokenHex: telemetryTokenHex
+        )
         try AtomicFileStore.writeAtomically(Data(envContent.utf8), to: paths.proxyEnvURL, permissions: 0o600)
 
         let bundle = Bundle(url: runtimeAppURL)

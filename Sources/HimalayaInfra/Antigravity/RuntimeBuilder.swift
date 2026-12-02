@@ -86,6 +86,26 @@ public struct RuntimeManifest: Codable, Sendable, Equatable {
     }
 }
 
+public struct RuntimeFreshnessDiagnosis: Sendable, Equatable {
+    public let reason: RuntimeFreshnessReason
+    public let manifest: RuntimeManifest?
+    public let bundleSizeBytes: UInt64?
+
+    public init(
+        reason: RuntimeFreshnessReason,
+        manifest: RuntimeManifest? = nil,
+        bundleSizeBytes: UInt64? = nil
+    ) {
+        self.reason = reason
+        self.manifest = manifest
+        self.bundleSizeBytes = bundleSizeBytes
+    }
+
+    public var isUpToDate: Bool {
+        reason.isUpToDate
+    }
+}
+
 public enum RuntimeBuilderError: Error, Sendable, Equatable, LocalizedError {
     case missingSourceApp(String)
     case missingPayloads
@@ -196,17 +216,124 @@ public struct RuntimeBuilder: Sendable {
 
     /// Non-blocking async variant that runs all external tools (`ditto`, `xattr`, `codesign`) via `AsyncProcessRunner.run`
     /// without occupying Swift's Cooperative Thread Pool.
+    /// Supports both rollback-safe `.standard` rebuild and full `.clean` rebuild.
     public func buildIsolatedCopyAsync(
         sourceAppURL: URL,
         payloads: RuntimePayloads,
         targetAppName: String? = nil,
+        mode: RuntimeBuildMode = .standard,
+        protectedSourcePaths: [String] = [],
+        processController: any RuntimeProcessController = WorkspaceRuntimeProcessController(),
         onStage: (@Sendable (RuntimeBuildStage) -> Void)? = nil
     ) async throws -> URL {
         try await executeBuildAsync(
             sourceAppURL: sourceAppURL,
             payloads: payloads,
             targetAppName: targetAppName,
+            mode: mode,
+            protectedSourcePaths: protectedSourcePaths,
+            processController: processController,
             onStage: onStage
+        )
+    }
+
+    /// Diagnoses whether the isolated runtime copy is fresh, returning the exact invalidation reason,
+    /// parsed manifest (if present), and on-disk bundle size.
+    public func diagnoseRuntimeFreshness(
+        sourceAppURL: URL,
+        runtimeAppURL: URL,
+        payloads: RuntimePayloads? = RuntimePayloads.locateDefault(),
+        hostAppVersion: String = RuntimeBuilder.currentHostAppVersion()
+    ) async -> RuntimeFreshnessDiagnosis {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: runtimeAppURL.path) else {
+            return RuntimeFreshnessDiagnosis(reason: .notBuilt)
+        }
+
+        let bundleSize = RuntimeMaintenanceService.computeItemSizeBytes(at: runtimeAppURL)
+        guard fm.fileExists(atPath: sourceAppURL.path) else {
+            return RuntimeFreshnessDiagnosis(reason: .sourceAppChanged, manifest: nil, bundleSizeBytes: bundleSize)
+        }
+
+        let manifestURL = runtimeAppURL
+            .appendingPathComponent("Contents/Resources", isDirectory: true)
+            .appendingPathComponent(Self.runtimeManifestFileName, isDirectory: false)
+
+        guard let manifest = try? AtomicFileStore.readJSON(RuntimeManifest.self, from: manifestURL),
+              manifest.schemaVersion == Self.runtimeManifestSchemaVersion,
+              !manifest.payloadsDigest.isEmpty
+        else {
+            return RuntimeFreshnessDiagnosis(reason: .manifestMissingOrCorrupt, manifest: nil, bundleSizeBytes: bundleSize)
+        }
+
+        guard let expected = buildManifest(
+            for: sourceAppURL,
+            payloads: payloads,
+            hostAppVersion: hostAppVersion
+        ) else {
+            return RuntimeFreshnessDiagnosis(reason: .sourceAppChanged, manifest: manifest, bundleSizeBytes: bundleSize)
+        }
+
+        guard manifest.sourcePath == expected.sourcePath,
+              manifest.sourceShortVersion == expected.sourceShortVersion,
+              manifest.sourceBundleVersion == expected.sourceBundleVersion,
+              abs(manifest.sourceExecutableMtime - expected.sourceExecutableMtime) < 0.001
+        else {
+            return RuntimeFreshnessDiagnosis(reason: .sourceAppChanged, manifest: manifest, bundleSizeBytes: bundleSize)
+        }
+
+        guard manifest.hostAppVersion == expected.hostAppVersion else {
+            return RuntimeFreshnessDiagnosis(reason: .hostAppUpdated, manifest: manifest, bundleSizeBytes: bundleSize)
+        }
+
+        if payloads != nil {
+            guard manifest.payloadsDigest == expected.payloadsDigest else {
+                return RuntimeFreshnessDiagnosis(reason: .payloadsChanged, manifest: manifest, bundleSizeBytes: bundleSize)
+            }
+        } else if Bundle.main.bundlePath.hasSuffix(".app") {
+            return RuntimeFreshnessDiagnosis(reason: .payloadsChanged, manifest: manifest, bundleSizeBytes: bundleSize)
+        }
+
+        guard let execName = readInfoPlistMetadata(at: sourceAppURL)?.executableName else {
+            return RuntimeFreshnessDiagnosis(reason: .executableMissing, manifest: manifest, bundleSizeBytes: bundleSize)
+        }
+
+        let sourceExecURL = sourceAppURL
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent(execName, isDirectory: false)
+        let realExecURL = runtimeAppURL
+            .appendingPathComponent("Contents/MacOS", isDirectory: true)
+            .appendingPathComponent("\(execName).real", isDirectory: false)
+
+        guard fm.isExecutableFile(atPath: realExecURL.path) else {
+            return RuntimeFreshnessDiagnosis(reason: .executableMissing, manifest: manifest, bundleSizeBytes: bundleSize)
+        }
+
+        let realEntData = parseEntitlementsOutput(
+            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", realExecURL.path])
+        )
+        guard let realEntData,
+              let realKeys = try? EntitlementsMerger.extractKeys(from: realEntData),
+              realKeys["com.apple.security.cs.allow-dyld-environment-variables"] == true
+        else {
+            return RuntimeFreshnessDiagnosis(reason: .entitlementsDrifted, manifest: manifest, bundleSizeBytes: bundleSize)
+        }
+
+        if let sourceEntData = parseEntitlementsOutput(
+            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", sourceExecURL.path])
+        ),
+           let sourceKeys = try? EntitlementsMerger.extractKeys(from: sourceEntData),
+           sourceKeys["com.apple.security.cs.allow-jit"] == true {
+            guard realKeys["com.apple.security.cs.allow-jit"] == true else {
+                return RuntimeFreshnessDiagnosis(reason: .entitlementsDrifted, manifest: manifest, bundleSizeBytes: bundleSize)
+            }
+        }
+
+        let signatureValid = await verifySignatureAsync(at: runtimeAppURL)
+        return RuntimeFreshnessDiagnosis(
+            reason: signatureValid ? .upToDate : .signatureInvalid,
+            manifest: manifest,
+            bundleSizeBytes: bundleSize
         )
     }
 
@@ -219,82 +346,12 @@ public struct RuntimeBuilder: Sendable {
         payloads: RuntimePayloads? = RuntimePayloads.locateDefault(),
         hostAppVersion: String = RuntimeBuilder.currentHostAppVersion()
     ) async -> Bool {
-        let fm = FileManager.default
-        guard fm.fileExists(atPath: sourceAppURL.path),
-              fm.fileExists(atPath: runtimeAppURL.path)
-        else {
-            return false
-        }
-
-        let manifestURL = runtimeAppURL
-            .appendingPathComponent("Contents/Resources", isDirectory: true)
-            .appendingPathComponent(Self.runtimeManifestFileName, isDirectory: false)
-
-        guard let manifest = try? AtomicFileStore.readJSON(RuntimeManifest.self, from: manifestURL),
-              manifest.schemaVersion == Self.runtimeManifestSchemaVersion,
-              !manifest.payloadsDigest.isEmpty,
-              let expected = buildManifest(
-                  for: sourceAppURL,
-                  payloads: payloads,
-                  hostAppVersion: hostAppVersion
-              )
-        else {
-            return false
-        }
-
-        guard manifest.sourcePath == expected.sourcePath,
-              manifest.sourceShortVersion == expected.sourceShortVersion,
-              manifest.sourceBundleVersion == expected.sourceBundleVersion,
-              abs(manifest.sourceExecutableMtime - expected.sourceExecutableMtime) < 0.001,
-              manifest.hostAppVersion == expected.hostAppVersion
-        else {
-            return false
-        }
-
-        if payloads != nil {
-            guard manifest.payloadsDigest == expected.payloadsDigest else {
-                return false
-            }
-        } else if Bundle.main.bundlePath.hasSuffix(".app") {
-            return false
-        }
-
-        guard let execName = readInfoPlistMetadata(at: sourceAppURL)?.executableName else {
-            return false
-        }
-
-        let sourceExecURL = sourceAppURL
-            .appendingPathComponent("Contents/MacOS", isDirectory: true)
-            .appendingPathComponent(execName, isDirectory: false)
-        let realExecURL = runtimeAppURL
-            .appendingPathComponent("Contents/MacOS", isDirectory: true)
-            .appendingPathComponent("\(execName).real", isDirectory: false)
-
-        guard fm.isExecutableFile(atPath: realExecURL.path) else {
-            return false
-        }
-
-        let realEntData = parseEntitlementsOutput(
-            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", realExecURL.path])
-        )
-        guard let realEntData,
-              let realKeys = try? EntitlementsMerger.extractKeys(from: realEntData),
-              realKeys["com.apple.security.cs.allow-dyld-environment-variables"] == true
-        else {
-            return false
-        }
-
-        if let sourceEntData = parseEntitlementsOutput(
-            await runToolAsync("/usr/bin/codesign", ["-d", "--entitlements", "-", "--xml", sourceExecURL.path])
-        ),
-           let sourceKeys = try? EntitlementsMerger.extractKeys(from: sourceEntData),
-           sourceKeys["com.apple.security.cs.allow-jit"] == true {
-            guard realKeys["com.apple.security.cs.allow-jit"] == true else {
-                return false
-            }
-        }
-
-        return await verifySignatureAsync(at: runtimeAppURL)
+        await diagnoseRuntimeFreshness(
+            sourceAppURL: sourceAppURL,
+            runtimeAppURL: runtimeAppURL,
+            payloads: payloads,
+            hostAppVersion: hostAppVersion
+        ).isUpToDate
     }
 
     public func verifySignature(at appURL: URL) -> Bool {
@@ -563,20 +620,59 @@ public struct RuntimeBuilder: Sendable {
         sourceAppURL: URL,
         payloads: RuntimePayloads,
         targetAppName: String?,
+        mode: RuntimeBuildMode,
+        protectedSourcePaths: [String],
+        processController: any RuntimeProcessController,
         onStage: (@Sendable (RuntimeBuildStage) -> Void)?
     ) async throws -> URL {
-        let prep = try prepareStaging(sourceAppURL: sourceAppURL, payloads: payloads, targetAppName: targetAppName)
-        var machine = RuntimeBuildMachine(initialState: prep.hadPreviousValid ? .hotReady : .notBuilt)
-        _ = machine.transition(event: .forceRebuild)
+        // Pre-flight check BEFORE any purge so clean build never deletes an existing runtime
+        // when the source app or C11 payloads are missing.
+        try validateBuildInputs(sourceAppURL: sourceAppURL, payloads: payloads)
+        try paths.ensureBaseDirectories()
 
-        defer { cleanupStagingDir(prep.stagingDir) }
+        let appName = targetAppName ?? sourceAppURL.lastPathComponent
+        guard RuntimeCleanupPathGuard.isValidRuntimeAppName(appName) else {
+            throw RuntimeBuilderError.stageFailed(.stagingCopy, "Invalid runtime app name: \(appName)")
+        }
+        let finalAppURL = paths.runtimeAppURL(appName: appName)
+        let hadPreviousBeforeStart = FileManager.default.fileExists(atPath: finalAppURL.path)
+        let effectiveProtectedPaths = [sourceAppURL.standardizedFileURL.path] + protectedSourcePaths
+        let maintenance = RuntimeMaintenanceService(paths: paths, processController: processController)
+
+        var machine = RuntimeBuildMachine(initialState: hadPreviousBeforeStart ? .hotReady : .notBuilt)
+        _ = machine.transition(event: mode == .clean ? .cleanRebuild : .forceRebuild)
+
+        var stagingDirToCleanup: URL? = nil
+        defer {
+            if let stagingDirToCleanup {
+                cleanupStagingDir(stagingDirToCleanup)
+            }
+        }
 
         do {
             AppLogCenter.shared.info(
                 category: .runtime,
                 source: "RuntimeBuilder",
-                "Starting isolated runtime async build for \(sourceAppURL.lastPathComponent)"
+                "Starting isolated runtime async build (mode=\(mode.rawValue)) for \(sourceAppURL.lastPathComponent)"
             )
+
+            // Stage 0 (Clean Build only): purge existing runtime copy, stale staging dirs, and transient runtime state
+            if mode == .clean {
+                onStage?(.purgingExisting)
+                AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 0/6: purgingExisting")
+                do {
+                    _ = try await maintenance.purgeForCleanBuild(
+                        appName: appName,
+                        protectedSourcePaths: effectiveProtectedPaths
+                    )
+                } catch {
+                    throw RuntimeBuilderError.stageFailed(.purgingExisting, error.localizedDescription)
+                }
+                _ = machine.transition(event: .stageSucceeded)
+            }
+
+            let prep = try prepareStaging(sourceAppURL: sourceAppURL, payloads: payloads, targetAppName: appName)
+            stagingDirToCleanup = prep.stagingDir
 
             // Stage 1: stagingCopy
             onStage?(.stagingCopy)
@@ -627,27 +723,38 @@ public struct RuntimeBuilder: Sendable {
             }
             _ = machine.transition(event: .stageSucceeded)
 
-            // Stage 6: swapping
+            // Stage 6: swapping (gracefully stop running isolated copy before atomic swap)
             onStage?(.swapping)
             AppLogCenter.shared.debug(category: .runtime, source: "RuntimeBuilder", "Stage 6/6: swapping")
+            if mode == .standard {
+                do {
+                    _ = try await maintenance.stopIsolatedProcesses(
+                        appName: appName,
+                        mode: .standard,
+                        protectedSourcePaths: effectiveProtectedPaths
+                    )
+                } catch {
+                    throw RuntimeBuilderError.stageFailed(.swapping, error.localizedDescription)
+                }
+            }
             try swapStagedApp(stagedAppURL: prep.stagedAppURL, finalAppURL: prep.finalAppURL)
             _ = machine.transition(event: .stageSucceeded)
 
             AppLogCenter.shared.info(
                 category: .runtime,
                 source: "RuntimeBuilder",
-                "Completed isolated runtime async build for \(prep.finalAppURL.lastPathComponent)"
+                "Completed isolated runtime async build (mode=\(mode.rawValue)) for \(prep.finalAppURL.lastPathComponent)"
             )
             return prep.finalAppURL
         } catch {
             _ = machine.transition(event: .stageFailed)
             Self.logger.error(
-                "Isolated runtime async build failed (preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription, privacy: .public)"
+                "Isolated runtime async build failed (mode=\(mode.rawValue), preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription, privacy: .public)"
             )
             AppLogCenter.shared.error(
                 category: .runtime,
                 source: "RuntimeBuilder",
-                "Isolated runtime async build failed (preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription)"
+                "Isolated runtime async build failed (mode=\(mode.rawValue), preservedPrevious=\(machine.hasUsableRuntime)): \(error.localizedDescription)"
             )
             throw error
         }
@@ -846,11 +953,10 @@ public struct RuntimeBuilder: Sendable {
         let bundleVersion: String
     }
 
-    private func prepareStaging(
+    private func validateBuildInputs(
         sourceAppURL: URL,
-        payloads: RuntimePayloads,
-        targetAppName: String?
-    ) throws -> StagingPrep {
+        payloads: RuntimePayloads
+    ) throws {
         let fm = FileManager.default
         guard fm.fileExists(atPath: sourceAppURL.path) else {
             throw RuntimeBuilderError.missingSourceApp(sourceAppURL.path)
@@ -860,11 +966,23 @@ public struct RuntimeBuilder: Sendable {
         else {
             throw RuntimeBuilderError.missingPayloads
         }
+    }
+
+    private func prepareStaging(
+        sourceAppURL: URL,
+        payloads: RuntimePayloads,
+        targetAppName: String?
+    ) throws -> StagingPrep {
+        let fm = FileManager.default
+        try validateBuildInputs(sourceAppURL: sourceAppURL, payloads: payloads)
 
         try paths.ensureBaseDirectories()
         sweepStaleStagingDirectories()
 
         let appName = targetAppName ?? sourceAppURL.lastPathComponent
+        guard RuntimeCleanupPathGuard.isValidRuntimeAppName(appName) else {
+            throw RuntimeBuilderError.stageFailed(.stagingCopy, "Invalid runtime app name: \(appName)")
+        }
         let finalAppURL = paths.runtimeAppURL(appName: appName)
         let hadPreviousValid = fm.fileExists(atPath: finalAppURL.path)
         let stagingDir = paths.runtimeDirectoryURL
@@ -1011,9 +1129,32 @@ public struct RuntimeBuilder: Sendable {
     }
 
     private func swapStagedApp(stagedAppURL: URL, finalAppURL: URL) throws {
+        try AtomicFileStore.rejectIfSymlink(at: paths.rootURL)
+        try AtomicFileStore.rejectIfSymlink(at: paths.runtimeDirectoryURL)
+
+        let verdict = RuntimeCleanupPathGuard.validate(
+            candidatePath: finalAppURL.standardizedFileURL.path,
+            kind: .runtimeBundle,
+            allowedRootPath: paths.rootURL.standardizedFileURL.path,
+            expectedRuntimeAppPath: finalAppURL.standardizedFileURL.path,
+            allowedSocketPath: paths.interposeTelemetrySocketURL.standardizedFileURL.path
+        )
+        guard verdict.isAllowed else {
+            throw RuntimeBuilderError.stageFailed(.swapping, "Blocked unsafe runtime swap destination: \(finalAppURL.path)")
+        }
+
         let fm = FileManager.default
-        if fm.fileExists(atPath: finalAppURL.path) {
-            _ = try fm.replaceItemAt(finalAppURL, withItemAt: stagedAppURL, backupItemName: nil, options: [])
+        var st = stat()
+        if lstat(finalAppURL.path, &st) == 0 {
+            if (st.st_mode & S_IFMT) == S_IFLNK {
+                // Remove stale/broken symlink itself without traversing its target before placing the new runtime bundle.
+                guard unlink(finalAppURL.path) == 0 || errno == ENOENT else {
+                    throw RuntimeBuilderError.stageFailed(.swapping, "Failed unlinking stale symlink at \(finalAppURL.path)")
+                }
+                try fm.moveItem(at: stagedAppURL, to: finalAppURL)
+            } else {
+                _ = try fm.replaceItemAt(finalAppURL, withItemAt: stagedAppURL, backupItemName: nil, options: [])
+            }
         } else {
             try fm.moveItem(at: stagedAppURL, to: finalAppURL)
         }

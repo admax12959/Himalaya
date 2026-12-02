@@ -233,7 +233,7 @@ private struct MenuBarPopoverView: View {
                 systemImage: "play.fill",
                 size: .standard,
                 isLoading: antigravityViewModel.isLaunching,
-                isDisabled: antigravityViewModel.discoveredApps.isEmpty,
+                isDisabled: antigravityViewModel.discoveredApps.isEmpty || (antigravityViewModel.isBusy && !antigravityViewModel.isLaunching),
                 fullWidth: true
             ) {
                 if preferencesController.isIOEnabled {

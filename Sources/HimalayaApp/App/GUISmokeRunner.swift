@@ -724,19 +724,45 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             self.window?.displayIfNeeded()
         }
 
-        // Step 2: Audit .proxy:external scrollers, then switch to .antigravity
+        // Step 2: Audit .proxy:external scrollers, then switch to .antigravity and open Injection Monitor drawer
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.44) { [weak self] in
             guard let self else { return }
             self.auditOverlayScrollers(context: "proxy:external")
             self.state.navigation.selectModule(.antigravity)
-            self.modulesVisited.append("antigravity")
+            let sampleEvent = InjectionTelemetryEvent(
+                id: 1,
+                timestamp: Date(),
+                kind: .tcpProxy,
+                phase: .socks5Handshake,
+                hasFakeIP: true,
+                pid: 4242,
+                latencyMs: 12,
+                fakeIPv4: 0xC612_0001,
+                port: 443,
+                processName: "Antigravity",
+                target: "api.example.invalid"
+            )
+            var sampleStats = InjectionTelemetryStats()
+            sampleStats.totalEvents = 1
+            sampleStats.proxiedCount = 1
+            self.state.antigravityViewModel.injectionMonitor.applySnapshotForTesting(
+                InterposeTelemetrySnapshot(
+                    generation: 1,
+                    receiverState: .listening,
+                    entries: [sampleEvent],
+                    stats: sampleStats
+                )
+            )
+            self.state.antigravityViewModel.injectionMonitor.openDrawer()
+            self.modulesVisited.append("antigravity:drawer")
             self.window?.displayIfNeeded()
         }
 
-        // Step 3: Audit .antigravity scrollers, then switch to .usage
+        // Step 3: Audit .antigravity + Injection Monitor drawer scrollers, close drawer, then switch to .usage
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.66) { [weak self] in
             guard let self else { return }
-            self.auditOverlayScrollers(context: "antigravity")
+            self.auditOverlayScrollers(context: "antigravity:drawer")
+            self.state.antigravityViewModel.injectionMonitor.closeDrawer()
             self.state.navigation.selectModule(.usage)
             self.modulesVisited.append("usage")
             self.window?.displayIfNeeded()

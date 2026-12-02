@@ -971,4 +971,292 @@ struct CorePropertyTests {
             #expect(stderrStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, "Unexpected stderr for \(label): \(stderrStr)")
         }
     }
+
+    @Test("InjectionTelemetryPacketCodec round-trip, token auth & BiDi/control sanitization (500 cases)")
+    func verifyInjectionTelemetryPacketCodecProperties() {
+        var rng = SplitMix64(seed: 0xD1A6_50C5_1001)
+        let kinds = InjectionTelemetryKind.allCases
+        let phases = InjectionTelemetryPhase.allCases
+
+        for i in 0..<500 {
+            let token = rng.next() | 1
+            let kind = kinds[Int(rng.next() % UInt64(kinds.count))]
+            let phase = phases[Int(rng.next() % UInt64(phases.count))]
+            let dirtyTarget = "api\u{202E}evil\u{0007}\n.example-\(i).com"
+            let event = InjectionTelemetryEvent(
+                id: UInt64(i + 1),
+                timestamp: Date(timeIntervalSince1970: Double(1_700_000_000 + i)),
+                kind: kind,
+                phase: phase,
+                isConnectX: (i % 3) == 0,
+                hasFakeIP: (i % 2) == 0,
+                pid: Int32(1000 + i),
+                errNo: kind.isError ? ECONNREFUSED : 0,
+                latencyMs: UInt32(i % 250),
+                suppressedCount: UInt32(i % 7),
+                fakeIPv4: 0xC612_0001 + UInt32(i),
+                port: UInt16((i % 60000) + 1),
+                processName: "Worker\u{2066}\u{001B}",
+                target: dirtyTarget,
+                detail: "ctx-\(i)\u{202D}\r\t"
+            )
+
+            let encoded = InjectionTelemetryPacketCodec.encode(event, token: token)
+            #expect(encoded.count == InjectionTelemetryPacketCodec.packetSize)
+
+            // Correct token decodes cleanly with BiDi & control chars stripped
+            let decoded = InjectionTelemetryPacketCodec.decode(encoded, expectedToken: token, sequenceID: event.id)
+            #expect(decoded != nil)
+            if let decoded {
+                #expect(decoded.kind == kind)
+                #expect(decoded.phase == phase)
+                #expect(decoded.isConnectX == event.isConnectX)
+                #expect(decoded.hasFakeIP == event.hasFakeIP)
+                #expect(decoded.pid == event.pid)
+                #expect(decoded.errNo == event.errNo)
+                #expect(decoded.latencyMs == event.latencyMs)
+                #expect(decoded.suppressedCount == event.suppressedCount)
+                #expect(decoded.fakeIPv4 == event.fakeIPv4)
+                #expect(decoded.port == event.port)
+                #expect(decoded.processName == "Worker")
+                #expect(decoded.target == "apievile.example-\(i).com".replacingOccurrences(of: "evile", with: "evil"))
+                #expect(decoded.detail == "ctx-\(i)")
+            }
+
+            // Wrong token MUST be rejected
+            #expect(InjectionTelemetryPacketCodec.decode(encoded, expectedToken: token ^ 0xFF) == nil)
+        }
+
+        // Corrupted length / magic / version rejected
+        #expect(InjectionTelemetryPacketCodec.decode(Data(repeating: 0, count: 128)) == nil)
+        #expect(InjectionTelemetryPacketCodec.decode(Data(repeating: 0, count: 256)) == nil)
+
+        // Exact UTF-8 boundary (23 bytes = maxLength - 1 for procName) and multibyte truncation safety
+        let exact23 = String(repeating: "a", count: 20) + "中" // 20 + 3 = 23 UTF-8 bytes
+        let over24 = String(repeating: "中", count: 12)        // 36 UTF-8 bytes -> truncates cleanly to 7 chars (21 bytes)
+        let utf8Evt = InjectionTelemetryEvent(
+            id: 99,
+            timestamp: Date(timeIntervalSince1970: 1_700_000_000),
+            kind: .tcpProxy,
+            phase: .none,
+            pid: 1,
+            processName: exact23,
+            target: over24,
+            detail: String(repeating: "🚀", count: 20)         // 4-byte emoji truncation to 55 bytes -> 13 emojis (52 bytes)
+        )
+        let utf8Decoded = InjectionTelemetryPacketCodec.decode(
+            InjectionTelemetryPacketCodec.encode(utf8Evt, token: 0xABCD),
+            expectedToken: 0xABCD,
+            sequenceID: 99
+        )
+        #expect(utf8Decoded?.processName == exact23)
+        #expect(utf8Decoded?.target == String(repeating: "中", count: 12))
+        #expect(utf8Decoded?.detail == String(repeating: "🚀", count: 13))
+
+        // C1 controls (U+0085, U+009B, U+009D), line/para separators (U+2028/2029), and zero-width formatters stripped
+        let adversarial = "host\u{0085}\u{009B}31m\u{009D}\u{2028}\u{2029}\u{200B}\u{FEFF}\u{00AD}.example.com"
+        #expect(InjectionTelemetryPacketCodec.sanitizeText(adversarial) == "host31m.example.com")
+
+        // Diagnosis keys & category/query matching coverage
+        let v6Evt = InjectionTelemetryEvent(
+            id: 100,
+            timestamp: Date(),
+            kind: .tcpProxy,
+            phase: .socks5Handshake,
+            isConnectX: true,
+            hasFakeIP: true,
+            pid: 777,
+            fakeIPv4: 0xC612_000A,
+            port: 443,
+            processName: "Helper",
+            target: "2001:db8::1",
+            detail: "dualstack"
+        )
+        #expect(v6Evt.displayTarget == "[2001:db8::1]:443")
+        #expect(v6Evt.formattedFakeIP == "198.18.0.10")
+        #expect(v6Evt.syscallLabel == "connectx")
+        #expect(v6Evt.diagnosisKey == .tcpProxiedOK)
+        #expect(v6Evt.matches(category: .tcp, trimmedQuery: "198.18.0.10"))
+        #expect(v6Evt.matches(category: .all, trimmedQuery: "777"))
+        #expect(!v6Evt.matches(category: .dns, trimmedQuery: ""))
+    }
+
+    @Test("InjectionEventBuffer FIFO eviction, counters, filtering & ProxyEnvCodec telemetry bounds")
+    func verifyInjectionEventBufferAndEnvCodec() {
+        var buffer = InjectionEventBuffer(capacity: 4)
+        for i in 1...6 {
+            let kind: InjectionTelemetryKind = switch i {
+            case 1, 2: .tcpProxy
+            case 3: .udpBlocked
+            case 4: .tcpError
+            case 5: .execStripped
+            default: .dnsFakeIP
+            }
+            buffer.append(
+                InjectionTelemetryEvent(
+                    id: 0,
+                    timestamp: Date(timeIntervalSince1970: Double(1_700_000_000 + i)),
+                    kind: kind,
+                    phase: kind == .tcpError ? .socks5Handshake : .none,
+                    pid: Int32(42 + i),
+                    errNo: kind == .tcpError ? ETIMEDOUT : 0,
+                    suppressedCount: i == 3 ? 5 : 0,
+                    port: 443,
+                    processName: "Antigravity",
+                    target: "host-\(i).example.com"
+                )
+            )
+        }
+
+        #expect(buffer.count == 4)
+        #expect(buffer.evictedCount == 2)
+        #expect(buffer.stats.totalEvents == 6)
+        #expect(buffer.stats.proxiedCount == 2)
+        #expect(buffer.stats.udpBlockedCount == 1)
+        #expect(buffer.stats.errorCount == 1)
+        #expect(buffer.stats.execStrippedCount == 1)
+        #expect(buffer.stats.dnsCount == 1)
+        #expect(buffer.stats.suppressedCount == 5)
+
+        // Newest-first ordering
+        let newest = buffer.entriesNewestFirst
+        #expect(newest.map(\.id) == [6, 5, 4, 3])
+        #expect(newest.filter { $0.matches(category: .errors, query: "") }.count == 1)
+        #expect(newest.filter { $0.matches(category: .all, query: "host-5") }.count == 1)
+
+        buffer.clear()
+        #expect(buffer.isEmpty)
+        #expect(buffer.stats.totalEvents == 0)
+
+        // ProxyEnvCodec telemetry fields round-trip & reject >103-byte sun_path
+        let cfg = ProxyConfig()
+        let tokenHex = ProxyEnvCodec.formatTelemetryToken(0x0123_4567_89AB_CDEF)
+        #expect(tokenHex == "0123456789abcdef")
+        #expect(ProxyEnvCodec.parseTelemetryToken(tokenHex) == 0x0123_4567_89AB_CDEF)
+
+        let shortSock = "/tmp/hm-t.sock"
+        let encodedOK = ProxyEnvCodec.encode(config: cfg, telemetrySocketPath: shortSock, telemetryTokenHex: tokenHex)
+        let decodedOK = ProxyEnvCodec.decode(encodedOK)
+        #expect(decodedOK["HIMALAYA_TELEMETRY_SOCK"] == shortSock)
+        #expect(decodedOK["HIMALAYA_TELEMETRY_TOKEN"] == tokenHex)
+
+        let tooLongSock = "/" + String(repeating: "a", count: 105) + ".sock"
+        let encodedTooLong = ProxyEnvCodec.encode(config: cfg, telemetrySocketPath: tooLongSock, telemetryTokenHex: tokenHex)
+        let decodedTooLong = ProxyEnvCodec.decode(encodedTooLong)
+        #expect(decodedTooLong["HIMALAYA_TELEMETRY_SOCK"] == nil)
+        #expect(decodedTooLong["HIMALAYA_TELEMETRY_TOKEN"] == nil)
+    }
+
+    @Test("RuntimeCleanupPathGuard strictly blocks host apps, user data, configs, traversal & allows exact allowlist")
+    func verifyRuntimeCleanupPathGuardBoundaries() {
+        let root = "/Users/tester/Library/Application Support/Himalaya"
+        let runtimeApp = "\(root)/runtime/Antigravity.app"
+        let sock = "/var/folders/xx/yy/T/hm-t.sock"
+        let protectedSources = [
+            "/Applications/Antigravity.app",
+            "/Users/tester/Applications/Antigravity.app",
+            "/Users/tester/CustomApps/Antigravity.app"
+        ]
+
+        // 1. Exact allowlist targets MUST pass
+        #expect(
+            RuntimeCleanupPathGuard.validate(
+                candidatePath: runtimeApp,
+                kind: .runtimeBundle,
+                allowedRootPath: root,
+                expectedRuntimeAppPath: runtimeApp,
+                allowedSocketPath: sock,
+                protectedSourcePaths: protectedSources
+            ) == .allowed
+        )
+        #expect(
+            RuntimeCleanupPathGuard.validate(
+                candidatePath: "\(root)/runtime/.staging-1234-ABCD",
+                kind: .stagingDirectory,
+                allowedRootPath: root,
+                expectedRuntimeAppPath: runtimeApp,
+                allowedSocketPath: sock,
+                protectedSourcePaths: protectedSources
+            ) == .allowed
+        )
+        #expect(
+            RuntimeCleanupPathGuard.validate(
+                candidatePath: "\(root)/proxy.env",
+                kind: .proxyEnv,
+                allowedRootPath: root,
+                expectedRuntimeAppPath: runtimeApp,
+                allowedSocketPath: sock,
+                protectedSourcePaths: protectedSources
+            ) == .allowed
+        )
+        #expect(
+            RuntimeCleanupPathGuard.validate(
+                candidatePath: "\(root)/telemetry.token",
+                kind: .telemetryToken,
+                allowedRootPath: root,
+                expectedRuntimeAppPath: runtimeApp,
+                allowedSocketPath: sock,
+                protectedSourcePaths: protectedSources
+            ) == .allowed
+        )
+        #expect(
+            RuntimeCleanupPathGuard.validate(
+                candidatePath: sock,
+                kind: .telemetrySocket,
+                allowedRootPath: root,
+                expectedRuntimeAppPath: runtimeApp,
+                allowedSocketPath: sock,
+                protectedSourcePaths: protectedSources
+            ) == .allowed
+        )
+        #expect(
+            RuntimeCleanupPathGuard.validate(
+                candidatePath: "\(root)/logs/gate-last-error.json",
+                kind: .gateLastError,
+                allowedRootPath: root,
+                expectedRuntimeAppPath: runtimeApp,
+                allowedSocketPath: sock,
+                protectedSourcePaths: protectedSources
+            ) == .allowed
+        )
+
+        // 2. Host apps, user Antigravity data, Himalaya configs/sing-box/logs, traversal & wrong names MUST be rejected across ALL kinds
+        let forbiddenCandidates: [String] = [
+            "",
+            "relative/path/Antigravity.app",
+            "/Applications/Antigravity.app",
+            "/Applications/Antigravity.app/Contents",
+            "/Users/tester/Applications/Antigravity.app",
+            "/Users/tester/CustomApps/Antigravity.app",
+            "/Users/tester/Library/Application Support/Antigravity",
+            "/Users/tester/Library/Application Support/Antigravity/SingletonLock",
+            "/Users/tester/Library/LaunchAgents/dev.himalaya.singbox.plist",
+            root,
+            "\(root)/config.json",
+            "\(root)/preferences.json",
+            "\(root)/sing-box",
+            "\(root)/sing-box/config/config.json",
+            "\(root)/updates",
+            "\(root)/logs/himalaya.log",
+            "\(root)/runtime/../config.json",
+            "\(root)/runtime/.staging-",
+            "\(root)/runtime/Other.app",
+            "/tmp/evil.sock",
+            "/System/Library/CoreServices/Finder.app"
+        ]
+
+        for candidate in forbiddenCandidates {
+            for kind in RuntimeCleanupTargetKind.allCases {
+                let verdict = RuntimeCleanupPathGuard.validate(
+                    candidatePath: candidate,
+                    kind: kind,
+                    allowedRootPath: root,
+                    expectedRuntimeAppPath: runtimeApp,
+                    allowedSocketPath: sock,
+                    protectedSourcePaths: protectedSources
+                )
+                #expect(!verdict.isAllowed, "Guard MUST reject \(candidate) for kind \(kind.rawValue)")
+            }
+        }
+    }
 }

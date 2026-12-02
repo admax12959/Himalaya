@@ -235,16 +235,32 @@ public struct L10n: Sendable, Equatable {
     public var operationBuildCopyTitle: String { t(en: "Building Isolated Copy", zhHans: "正在构建隔离副本", zhHant: "正在建置隔離副本", ja: "隔離コピーを構築中", de: "Isolierte Kopie wird erstellt") }
     public var operationBuildCopyDoneTitle: String { t(en: "Isolated Copy Ready", zhHans: "隔离副本已就绪", zhHant: "隔離副本已就緒", ja: "隔離コピー構築完了", de: "Isolierte Kopie bereit") }
     public var operationBuildCopyFailedTitle: String { t(en: "Copy Build Failed", zhHans: "隔离副本构建失败", zhHant: "隔離副本建置失敗", ja: "コピー構築に失敗", de: "Erstellung fehlgeschlagen") }
+    public var operationCleanBuildTitle: String { t(en: "Clean Building Isolated Copy", zhHans: "正在干净重建隔离副本", zhHant: "正在乾淨重建隔離副本", ja: "隔離コピーをクリーンビルド中", de: "Sauberer Neuaufbau läuft") }
+    public var operationCleanBuildDoneTitle: String { t(en: "Clean Build Complete", zhHans: "干净重建已完成", zhHant: "乾淨重建已完成", ja: "クリーンビルド完了", de: "Sauberer Neuaufbau abgeschlossen") }
+    public var operationCleanBuildFailedTitle: String { t(en: "Clean Build Failed", zhHans: "干净重建失败", zhHant: "乾淨重建失敗", ja: "クリーンビルドに失敗", de: "Sauberer Neuaufbau fehlgeschlagen") }
+    public var operationUninstallTitle: String { t(en: "Uninstalling Isolated Runtime", zhHans: "正在卸载隔离运行时", zhHant: "正在解除安裝隔離執行環境", ja: "隔離ランタイムを削除中", de: "Isolierte Laufzeit wird entfernt") }
+    public var operationUninstallDoneTitle: String { t(en: "Isolated Runtime Removed", zhHans: "隔离运行时已卸载", zhHant: "隔離執行環境已移除", ja: "隔離ランタイム削除完了", de: "Isolierte Laufzeit entfernt") }
+    public var operationUninstallFailedTitle: String { t(en: "Uninstall Incomplete", zhHans: "卸载未完成", zhHant: "解除安裝未完成", ja: "削除が未完了です", de: "Entfernung unvollständig") }
+    public var operationForceUninstallTitle: String { t(en: "Force Uninstalling Runtime", zhHans: "正在强制卸载隔离运行时", zhHant: "正在強制解除安裝隔離環境", ja: "隔離ランタイムを強制削除中", de: "Erzwungene Entfernung läuft") }
+    public var operationForceUninstallDoneTitle: String { t(en: "Force Uninstall Complete", zhHans: "已强制卸载隔离运行时", zhHant: "已強制移除隔離執行環境", ja: "強制削除が完了しました", de: "Erzwungene Entfernung abgeschlossen") }
+    public var operationForceUninstallFailedTitle: String { t(en: "Force Uninstall Failed", zhHans: "强制卸载失败", zhHant: "強制解除安裝失敗", ja: "強制削除に失敗", de: "Erzwungene Entfernung fehlgeschlagen") }
     public var operationLaunchTitle: String { t(en: "Launching Antigravity", zhHans: "正在启动 Antigravity", zhHant: "正在啟動 Antigravity", ja: "Antigravity を起動中", de: "Antigravity wird gestartet") }
     public var operationLaunchDoneTitle: String { t(en: "Antigravity Running", zhHans: "Antigravity 已启动", zhHant: "Antigravity 已啟動", ja: "Antigravity 起動完了", de: "Antigravity gestartet") }
     public var operationLaunchFailedTitle: String { t(en: "Launch Stopped", zhHans: "启动未完成", zhHant: "啟動未完成", ja: "起動が中断されました", de: "Start abgebrochen") }
 
+    public var stepBuildPurgingExisting: String { t(en: "Stop isolated app & purge previous artifacts", zhHans: "停止隔离进程并清空旧副本与运行态", zhHant: "停止隔離行程並清空舊副本與執行態", ja: "隔離プロセスを停止し旧成果物を削除", de: "Isolierte App stoppen & alte Daten leeren") }
     public var stepBuildStagingCopy: String { t(en: "Copy source app to staging", zhHans: "拷贝源应用至暂存区", zhHant: "拷貝來源應用至暫存區", ja: "ソースアプリを一時領域へコピー", de: "Quell-App in Staging kopieren") }
     public var stepBuildInstallingPayloads: String { t(en: "Inject proxy library & gate launcher", zhHans: "注入代理库与门禁启动器", zhHant: "注入代理程式庫與門禁啟動器", ja: "プロキシとゲート起動器を注入", de: "Proxy-Bibliothek & Gate injizieren") }
     public var stepBuildRewritingPlists: String { t(en: "Write manifest & disable auto-update", zhHans: "写入版本清单并移除自更新", zhHant: "寫入版本清單並移除自動更新", ja: "マニフェスト書込・自動更新無効化", de: "Manifest schreiben & Auto-Update aus") }
     public var stepBuildSigning: String { t(en: "Re-sign binaries & entitlements", zhHans: "重签二进制与权限", zhHant: "重簽二進位檔與權限", ja: "バイナリと権限を再署名", de: "Binärdateien & Rechte signieren") }
     public var stepBuildVerifying: String { t(en: "Verify signature & entitlements", zhHans: "校验签名与权限完整性", zhHant: "驗證簽章與權限完整性", ja: "署名と権限の整合性を検証", de: "Signatur & Rechte prüfen") }
     public var stepBuildSwapping: String { t(en: "Atomically swap isolated copy", zhHans: "原子切换隔离副本", zhHant: "原子切換隔離副本", ja: "隔離コピーをアトミック切替", de: "Isolierte Kopie atomar aktivieren") }
+
+    public var stepUninstallTerminate: String { t(en: "Stop running isolated instance(s)", zhHans: "停止运行中的隔离副本进程", zhHant: "停止執行中的隔離副本行程", ja: "稼働中の隔離インスタンスを停止", de: "Laufende isolierte Instanzen stoppen") }
+    public var stepUninstallForceKill: String { t(en: "Force terminate isolated instance(s)", zhHans: "强制终止隔离副本进程", zhHant: "強制終止隔離副本行程", ja: "隔離インスタンスを強制終了", de: "Isolierte Instanzen erzwingend beenden") }
+    public var stepUninstallBundle: String { t(en: "Remove isolated .app & staging folders", zhHans: "移除隔离副本与残留暂存目录", zhHant: "移除隔離副本與殘留暫存目錄", ja: "隔離 .app と一時フォルダを削除", de: "Isolierte .app & Staging entfernen") }
+    public var stepUninstallState: String { t(en: "Clear transient runtime state files", zhHans: "清理运行态代理与遥测文件", zhHant: "清理執行態代理與遙測檔案", ja: "ランタイム一時状態ファイルを削除", de: "Temporäre Laufzeitdateien bereinigen") }
+    public var stepUninstallVerify: String { t(en: "Verify clean state", zhHans: "校验清理完整性", zhHant: "驗證清理完整性", ja: "クリーン状態を検証", de: "Bereinigung verifizieren") }
 
     public var stepLaunchConflictCheck: String { t(en: "Check original instance lock", zhHans: "检查原版单实例冲突", zhHant: "檢查原版單實例衝突", ja: "原本の単一インスタンス確認", de: "Original-Instanzsperre prüfen") }
     public var stepLaunchGateProbe: String { t(en: "Pre-launch SOCKS5 gate probe", zhHans: "启动前 SOCKS5 门禁探测", zhHant: "啟動前 SOCKS5 門禁探測", ja: "起動前 SOCKS5 ゲート検証", de: "SOCKS5-Start-Gate prüfen") }
@@ -259,9 +275,37 @@ public struct L10n: Sendable, Equatable {
     public var stepDetailAutoRebuilding: String { t(en: "Auto-rebuilding…", zhHans: "自动重建中…", zhHant: "自動重建中…", ja: "自動再構築中…", de: "Wird neu gebaut…") }
     public var stepDetailRebuilt: String { t(en: "Rebuilt", zhHans: "已重建", zhHant: "已重建", ja: "再構築完了", de: "Neu gebaut") }
     public var stepDetailAlive: String { t(en: "Running", zhHans: "运行正常", zhHant: "執行正常", ja: "正常稼働", de: "Läuft") }
+    public var stepDetailClean: String { t(en: "Clean", zhHans: "已清空", zhHant: "已清空", ja: "クリーン", de: "Sauber") }
+    public var stepDetailSkipped: String { t(en: "Kept", zhHans: "保留", zhHant: "保留", ja: "保持", de: "Beibehalten") }
+
+    // MARK: - Antigravity Maintenance, Clean Build & Uninstall
+    public var runtimeMoreActionsHelp: String { t(en: "Clean Build & Uninstall", zhHans: "干净重建与卸载选项", zhHant: "乾淨重建與解除安裝選項", ja: "クリーンビルドと削除メニュー", de: "Sauberer Neuaufbau & Entfernen") }
+    public var cleanBuildCopy: String { t(en: "Clean Build", zhHans: "干净重建（Clean Build）", zhHant: "乾淨重建（Clean Build）", ja: "クリーンビルド", de: "Sauber neu bauen") }
+    public var uninstallRuntimeMenuItem: String { t(en: "Uninstall & Clean…", zhHans: "卸载与清理…", zhHant: "解除安裝與清理…", ja: "アンインストールとクリーン…", de: "Deinstallieren & Bereinigen…") }
+    public var forceUninstallMenuItem: String { t(en: "Force Uninstall", zhHans: "一键强制卸载", zhHant: "一鍵強制解除安裝", ja: "強制アンインストール", de: "Entfernung erzwingen") }
+
+    public var uninstallSheetTitle: String { t(en: "Uninstall Isolated Runtime", zhHans: "卸载隔离运行时", zhHant: "解除安裝隔離執行環境", ja: "隔離ランタイムのアンインストール", de: "Isolierte Laufzeit entfernen") }
+    public var uninstallScanningLabel: String { t(en: "Scanning runtime artifacts…", zhHans: "正在盘点隔离产物…", zhHant: "正在盤點隔離產物…", ja: "ランタイム成果物をスキャン中…", de: "Laufzeit-Artefakte werden geprüft…") }
+    public var uninstallRunningWarningPrefix: String { t(en: "Running isolated instance detected", zhHans: "检测到正在运行的隔离副本", zhHant: "偵測到正在執行的隔離副本", ja: "稼働中の隔離インスタンスを検出", de: "Laufende isolierte Instanz erkannt") }
+    public var uninstallSectionRemove: String { t(en: "To Remove", zhHans: "将要删除", zhHant: "將要刪除", ja: "削除対象", de: "Wird entfernt") }
+    public var uninstallSectionProtected: String { t(en: "Protected · Never Touched", zhHans: "受保护 · 绝不删除", zhHant: "受保護 · 絕不刪除", ja: "保護対象・削除されません", de: "Geschützt · Unberührt") }
+    public var uninstallGroupBundleTitle: String { t(en: "Isolated Runtime Copy", zhHans: "隔离运行时副本", zhHant: "隔離執行環境副本", ja: "隔離ランタイムコピー", de: "Isolierte Laufzeitkopie") }
+    public var uninstallGroupStateTitle: String { t(en: "Transient Runtime State", zhHans: "运行态代理与遥测文件", zhHant: "執行態代理與遙測檔案", ja: "一時ランタイム状態ファイル", de: "Temporäre Laufzeitdateien") }
+    public var uninstallProtectedOriginalApp: String { t(en: "Original Antigravity App", zhHans: "原版 Antigravity 应用", zhHant: "原版 Antigravity 應用", ja: "原本の Antigravity アプリ", de: "Original-App Antigravity") }
+    public var uninstallProtectedUserData: String { t(en: "Antigravity User Data & Sign-in", zhHans: "Antigravity 用户数据与登录态", zhHant: "Antigravity 使用者資料與登入態", ja: "Antigravity ユーザーデータとログイン情報", de: "Antigravity-Nutzerdaten & Anmeldung") }
+    public var uninstallProtectedProxyConfig: String { t(en: "Himalaya Proxy Config & sing-box", zhHans: "Himalaya 代理配置与 sing-box", zhHant: "Himalaya 代理設定與 sing-box", ja: "Himalaya プロキシ設定と sing-box", de: "Himalaya-Proxy-Konfiguration & sing-box") }
+    public var uninstallConfirmButton: String { t(en: "Uninstall Selected", zhHans: "确认卸载所选项", zhHant: "確認移除所選項", ja: "選択項目を削除", de: "Auswahl entfernen") }
+    public var uninstallNothingToRemove: String { t(en: "No isolated artifacts on disk", zhHans: "磁盘上无隔离产物", zhHant: "磁碟上無隔離產物", ja: "削除対象の成果物はありません", de: "Keine isolierten Artefakte vorhanden") }
+
+    public var forceUninstallSheetTitle: String { t(en: "Force Uninstall Isolated Runtime", zhHans: "一键强制卸载隔离运行时", zhHant: "一鍵強制移除隔離執行環境", ja: "隔離ランタイムを強制アンインストール", de: "Entfernung der Laufzeit erzwingen") }
+    public var forceUninstallActionKill: String { t(en: "Force-terminate running isolated Antigravity process(es) (SIGTERM → SIGKILL)", zhHans: "强制终止所有运行中的隔离副本进程（优雅退出超时即强杀）", zhHant: "強制終止所有執行中的隔離副本行程（逾時即強殺）", ja: "稼働中の隔離コピープロセスを強制終了（SIGTERM → SIGKILL）", de: "Laufende isolierte Prozesse zwangsweise beenden (SIGTERM → SIGKILL)") }
+    public var forceUninstallActionPurge: String { t(en: "Force-delete isolated Antigravity.app, .staging-* folders, proxy.env, telemetry token/socket & gate-last-error.json", zhHans: "强力清除隔离 Antigravity.app、残留 .staging-*、proxy.env、遥测令牌/Socket 与门禁错误记录", zhHant: "強力清除隔離 Antigravity.app、殘留 .staging-*、proxy.env、遙測權杖/Socket 與門禁錯誤紀錄", ja: "隔離 Antigravity.app・.staging-*・proxy.env・テレメトリ・ゲートエラー記録を強制削除", de: "Isolierte App, .staging-*, proxy.env, Telemetrie & Gate-Fehlerdatei zwangsweise löschen") }
+    public var forceUninstallActionProtected: String { t(en: "Original Antigravity.app, user data, and Himalaya proxy config remain untouched", zhHans: "原版 Antigravity.app、用户数据与 Himalaya 代理配置保持原样绝不触碰", zhHant: "原版 Antigravity.app、使用者資料與 Himalaya 代理設定保持原樣絕不觸碰", ja: "原本の Antigravity.app・ユーザーデータ・プロキシ設定には一切触れません", de: "Original-App, Nutzerdaten und Proxy-Konfiguration bleiben unberührt") }
+    public var forceUninstallConfirmButton: String { t(en: "Force Uninstall Now", zhHans: "确认强制卸载", zhHant: "確認強制解除安裝", ja: "今すぐ強制削除", de: "Jetzt zwangsweise entfernen") }
 
     public func buildStageTitle(_ stage: RuntimeBuildStage) -> String {
         switch stage {
+        case .purgingExisting: return stepBuildPurgingExisting
         case .stagingCopy: return stepBuildStagingCopy
         case .installingPayloads: return stepBuildInstallingPayloads
         case .rewritingPlists: return stepBuildRewritingPlists
@@ -269,6 +313,122 @@ public struct L10n: Sendable, Equatable {
         case .verifying: return stepBuildVerifying
         case .swapping: return stepBuildSwapping
         }
+    }
+
+    public func uninstallStageTitle(_ stage: RuntimeUninstallStage, force: Bool) -> String {
+        switch stage {
+        case .terminatingProcesses:
+            return force ? stepUninstallForceKill : stepUninstallTerminate
+        case .removingRuntimeBundle:
+            return stepUninstallBundle
+        case .removingRuntimeState:
+            return stepUninstallState
+        case .verifyingClean:
+            return stepUninstallVerify
+        }
+    }
+
+    public func freshnessReasonSummary(_ reason: RuntimeFreshnessReason) -> String {
+        switch reason {
+        case .upToDate:
+            return t(en: "Up to date and signature verified", zhHans: "已最新且签名校验通过", zhHant: "已最新且簽章驗證通過", ja: "最新・署名検証済み", de: "Aktuell und Signatur verifiziert")
+        case .notBuilt:
+            return t(en: "Isolated copy not built yet", zhHans: "尚未构建隔离副本", zhHant: "尚未建置隔離副本", ja: "隔離コピー未構築", de: "Isolierte Kopie noch nicht erstellt")
+        case .manifestMissingOrCorrupt:
+            return t(en: "Manifest missing or outdated — rebuild recommended", zhHans: "构建清单缺失或已过期，建议重建", zhHant: "建置清單缺失或已過期，建議重建", ja: "マニフェスト欠落または旧形式（再構築推奨）", de: "Manifest fehlt oder veraltet – Neuaufbau empfohlen")
+        case .sourceAppChanged:
+            return t(en: "Source Antigravity app changed — rebuild needed", zhHans: "源 Antigravity 应用已更新，需要重建", zhHant: "來源 Antigravity 應用已更新，需要重建", ja: "ソース Antigravity が更新されました（再構築が必要）", de: "Quell-App wurde geändert – Neuaufbau erforderlich")
+        case .hostAppUpdated:
+            return t(en: "Himalaya updated — rebuild needed", zhHans: "Himalaya 版本已更新，需要重建", zhHant: "Himalaya 版本已更新，需要重建", ja: "Himalaya が更新されました（再構築が必要）", de: "Himalaya wurde aktualisiert – Neuaufbau erforderlich")
+        case .payloadsChanged:
+            return t(en: "C11 proxy engine changed — rebuild needed", zhHans: "C11 代理引擎已变更，需要重建", zhHant: "C11 代理引擎已變更，需要重建", ja: "C11 プロキシエンジンが変更されました（再構築が必要）", de: "C11-Proxy-Engine geändert – Neuaufbau erforderlich")
+        case .executableMissing:
+            return t(en: "Isolated executable missing — Clean Build recommended", zhHans: "隔离副本可执行文件缺失，建议干净重建", zhHant: "隔離副本可執行檔缺失，建議乾淨重建", ja: "実行ファイル欠落（クリーンビルド推奨）", de: "Ausführbare Datei fehlt – sauberer Neuaufbau empfohlen")
+        case .entitlementsDrifted:
+            return t(en: "Entitlements drifted — rebuild needed", zhHans: "权限声明不一致，需要重建", zhHant: "權限宣告不一致，需要重建", ja: "エンタイトルメント不一致（再構築が必要）", de: "Entitlements weichen ab – Neuaufbau erforderlich")
+        case .signatureInvalid:
+            return t(en: "Code signature invalid — Clean Build recommended", zhHans: "代码签名校验失败，建议干净重建", zhHant: "程式碼簽章驗證失敗，建議乾淨重建", ja: "コード署名が無効（クリーンビルド推奨）", de: "Codesignatur ungültig – sauberer Neuaufbau empfohlen")
+        }
+    }
+
+    public func localizedMaintenanceError(_ error: any Error) -> String {
+        if let maintenanceError = error as? RuntimeMaintenanceError {
+            switch maintenanceError {
+            case .processesStillRunning(let pids):
+                let pidList = pids.map(String.init).joined(separator: ", ")
+                return t(
+                    en: "Isolated Antigravity process(es) did not exit gracefully (PID \(pidList)). Use Force Uninstall to terminate and remove.",
+                    zhHans: "隔离副本进程未能优雅退出（PID \(pidList)），请点击「一键强制卸载」强杀并清理。",
+                    zhHant: "隔離副本行程未能優雅結束（PID \(pidList)），請點擊「一鍵強制解除安裝」強殺並清理。",
+                    ja: "隔離プロセスが正常終了しませんでした（PID \(pidList)）。強制アンインストールで終了・削除してください。",
+                    de: "Isolierte Prozesse konnten nicht regulär beendet werden (PID \(pidList)). Nutzen Sie „Entfernung erzwingen“."
+                )
+            case .symlinkEscapeDetected(let path):
+                return t(
+                    en: "Blocked unsafe symbolic link target: \(path). Use Force Uninstall to unlink safely.",
+                    zhHans: "检测到异常符号链接已安全拦截（\(path)），如需安全断链清理请使用「一键强制卸载」。",
+                    zhHant: "偵測到異常符號連結已安全攔截（\(path)），如需安全斷鏈清理請使用「一鍵強制解除安裝」。",
+                    ja: "安全でないシンボリックリンクを遮断しました（\(path)）。強制アンインストールで安全に解除できます。",
+                    de: "Unsicherer Symlink blockiert: \(path). Mit „Entfernung erzwingen“ sicher aufheben."
+                )
+            case .pathGuardRejected(let path, _):
+                return t(
+                    en: "Safety boundary rejected path outside Himalaya's managed scope: \(path)",
+                    zhHans: "安全边界已拦截越界路径（受保护目录绝不触碰）：\(path)",
+                    zhHant: "安全邊界已攔截越界路徑（受保護目錄絕不觸碰）：\(path)",
+                    ja: "安全境界により管理範囲外のパスを遮断しました：\(path)",
+                    de: "Sicherheitsgrenze hat Pfad außerhalb des verwalteten Bereichs blockiert: \(path)"
+                )
+            case .removalFailed(let path, let detail):
+                return t(
+                    en: "Failed removing \(path): \(detail)",
+                    zhHans: "移除 \(path) 失败：\(detail)",
+                    zhHant: "移除 \(path) 失敗：\(detail)",
+                    ja: "\(path) の削除に失敗しました：\(detail)",
+                    de: "Entfernen von \(path) fehlgeschlagen: \(detail)"
+                )
+            case .verificationFailed(let paths):
+                let joined = paths.joined(separator: ", ")
+                return t(
+                    en: "Cleanup incomplete — remaining item(s): \(joined). Try Force Uninstall.",
+                    zhHans: "清理未完全结束，仍有残留项：\(joined)，建议尝试「一键强制卸载」。",
+                    zhHant: "清理未完全結束，仍有殘留項：\(joined)，建議嘗試「一鍵強制解除安裝」。",
+                    ja: "削除が完了していません。残存項目：\(joined)。強制アンインストールをお試しください。",
+                    de: "Bereinigung unvollständig – verbleibende Einträge: \(joined). Versuchen Sie „Entfernung erzwingen“."
+                )
+            }
+        }
+        if let builderError = error as? RuntimeBuilderError {
+            switch builderError {
+            case .missingSourceApp(let path):
+                return t(
+                    en: "Source Antigravity app not found: \(path)",
+                    zhHans: "未找到源 Antigravity 应用：\(path)",
+                    zhHant: "找不到來源 Antigravity 應用：\(path)",
+                    ja: "ソース Antigravity アプリが見つかりません：\(path)",
+                    de: "Quell-App Antigravity nicht gefunden: \(path)"
+                )
+            case .missingPayloads:
+                return t(
+                    en: "Missing Himalaya C11 engine payloads (libhimalaya_proxy.dylib / HimalayaGateLauncher).",
+                    zhHans: "缺少 Himalaya C11 代理引擎组件（libhimalaya_proxy.dylib / HimalayaGateLauncher）。",
+                    zhHant: "缺少 Himalaya C11 代理引擎元件（libhimalaya_proxy.dylib / HimalayaGateLauncher）。",
+                    ja: "Himalaya C11 エンジンコンポーネントが見つかりません。",
+                    de: "Himalaya C11-Engine-Komponenten fehlen."
+                )
+            case .missingBundleExecutable(let path):
+                return t(
+                    en: "Missing executable in app bundle: \(path)",
+                    zhHans: "应用包缺少可执行文件：\(path)",
+                    zhHant: "應用封裝缺少可執行檔：\(path)",
+                    ja: "アプリバンドルに実行ファイルが見つかりません：\(path)",
+                    de: "Ausführbare Datei im App-Bundle fehlt: \(path)"
+                )
+            case .stageFailed(let stage, let detail):
+                return "\(buildStageTitle(stage)): \(detail)"
+            }
+        }
+        return error.localizedDescription
     }
 
     public func gateBlockedReason(_ reason: LaunchBlockReason, host: String, port: Int) -> String {
@@ -835,6 +995,123 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Pricing feed payload could not be decoded", zhHans: "远端定价数据格式无效", zhHant: "遠端定價資料格式無效", ja: "価格フィードの形式が無効です", de: "Preis-Feed konnte nicht dekodiert werden")
         case .implausibleCatalog:
             return t(en: "Pricing feed failed sanity validation (kept previous cache)", zhHans: "远端定价完整性校验未通过（已保留旧缓存）", zhHant: "遠端定價完整性驗證未通過（已保留舊快取）", ja: "価格データの妥当性検証に失敗（前回キャッシュを維持）", de: "Plausibilitätsprüfung fehlgeschlagen (alter Cache behalten)")
+        }
+    }
+
+    // MARK: - Dynamic Injection Observability Drawer
+
+    public var injectionMonitorTitle: String { t(en: "Injection Monitor", zhHans: "动态注入监控", zhHant: "動態注入監控", ja: "動的インジェクション監視", de: "Injection-Monitor") }
+    public var injectionMonitorOpenHelp: String { t(en: "Open dynamic injection monitor", zhHans: "打开动态注入监控抽屉", zhHant: "開啟動態注入監控抽屜", ja: "動的インジェクション監視を開く", de: "Injection-Monitor öffnen") }
+    public var injectionStateLive: String { t(en: "Live", zhHans: "实时", zhHant: "即時", ja: "ライブ", de: "Live") }
+    public var injectionStatePaused: String { t(en: "Paused", zhHans: "已暂停", zhHant: "已暫停", ja: "一時停止", de: "Pausiert") }
+    public var injectionStateStopped: String { t(en: "Stopped", zhHans: "已停止", zhHant: "已停止", ja: "停止", de: "Gestoppt") }
+    public var injectionStateFailed: String { t(en: "Error", zhHans: "异常", zhHant: "異常", ja: "エラー", de: "Fehler") }
+    public var injectionPause: String { t(en: "Pause", zhHans: "暂停", zhHant: "暫停", ja: "一時停止", de: "Pause") }
+    public var injectionResume: String { t(en: "Resume", zhHans: "继续", zhHant: "繼續", ja: "再開", de: "Fortsetzen") }
+    public var injectionClear: String { t(en: "Clear", zhHans: "清空", zhHant: "清空", ja: "クリア", de: "Leeren") }
+    public var injectionRetry: String { t(en: "Retry", zhHans: "重试", zhHant: "重試", ja: "再試行", de: "Erneut") }
+    public var injectionSearchPlaceholder: String { t(en: "Filter host, IP, process, errno…", zhHans: "筛选域名、IP、进程、错误码…", zhHant: "篩選網域、IP、行程、錯誤碼…", ja: "ホスト・IP・プロセス・errno で絞り込み…", de: "Host, IP, Prozess, errno filtern…") }
+    public var injectionOnlyErrors: String { t(en: "Errors", zhHans: "仅报错", zhHant: "僅報錯", ja: "エラーのみ", de: "Fehler") }
+    public var injectionMetricProxied: String { t(en: "TCP", zhHans: "代理 TCP", zhHant: "代理 TCP", ja: "TCP", de: "TCP") }
+    public var injectionMetricUdpBlocked: String { t(en: "UDP Blocked", zhHans: "拦截 UDP", zhHant: "攔截 UDP", ja: "UDP 遮断", de: "UDP blockiert") }
+    public var injectionMetricErrors: String { t(en: "Errors", zhHans: "报错", zhHant: "報錯", ja: "エラー", de: "Fehler") }
+    public var injectionMetricStripped: String { t(en: "Stripped", zhHans: "子进程剥离", zhHant: "子行程剝離", ja: "分離", de: "Entfernt") }
+    public var injectionEmptyTitle: String { t(en: "Waiting for injection events", zhHans: "等待动态注入事件", zhHant: "等待動態注入事件", ja: "インジェクションイベント待機中", de: "Warten auf Injection-Ereignisse") }
+    public var injectionEmptyHint: String { t(en: "Launch Antigravity in Isolated Copy mode to observe live TCP, DNS, UDP block, and process isolation events.", zhHans: "使用「隔离副本」启动 Antigravity 后，此处将实时展示 TCP 代理、DNS FakeIP、UDP 拦截与进程边界事件。", zhHant: "使用「隔離副本」啟動 Antigravity 後，此處將即時顯示 TCP 代理、DNS FakeIP、UDP 攔截與行程邊界事件。", ja: "隔離コピーモードで Antigravity を起動すると、TCP/DNS/UDP 遮断およびプロセス境界イベントが表示されます。", de: "Starten Sie Antigravity im isolierten Modus, um Live-TCP-, DNS-, UDP- und Prozess-Ereignisse zu sehen.") }
+    public var injectionNoMatchingEvents: String { t(en: "No events match current filter", zhHans: "没有符合当前筛选条件的事件", zhHant: "沒有符合目前篩選條件的事件", ja: "条件に一致するイベントがありません", de: "Keine Ereignisse für diesen Filter") }
+
+    public func injectionPendingPaused(_ count: UInt64) -> String {
+        t(
+            en: "+\(count) buffered",
+            zhHans: "暂停期间 +\(count)",
+            zhHant: "暫停期間 +\(count)",
+            ja: "一時停止中 +\(count)",
+            de: "+\(count) gepuffert"
+        )
+    }
+
+    public func injectionSuppressed(_ count: UInt64) -> String {
+        t(
+            en: "\(count) coalesced",
+            zhHans: "合并限流 \(count)",
+            zhHant: "合併限流 \(count)",
+            ja: "抑制 \(count)",
+            de: "\(count) gedrosselt"
+        )
+    }
+
+    public func injectionFilterLabel(_ category: InjectionTelemetryFilterCategory) -> String {
+        switch category {
+        case .all:
+            return t(en: "All Events", zhHans: "全部事件", zhHant: "全部事件", ja: "すべて", de: "Alle")
+        case .tcp:
+            return t(en: "TCP Routes", zhHans: "TCP 路由", zhHant: "TCP 路由", ja: "TCP ルート", de: "TCP-Routen")
+        case .dns:
+            return t(en: "DNS / FakeIP", zhHans: "DNS / FakeIP", zhHant: "DNS / FakeIP", ja: "DNS / FakeIP", de: "DNS / FakeIP")
+        case .udpBlocked:
+            return t(en: "UDP / QUIC Blocked", zhHans: "UDP / QUIC 拦截", zhHant: "UDP / QUIC 攔截", ja: "UDP / QUIC 遮断", de: "UDP / QUIC blockiert")
+        case .exec:
+            return t(en: "Process Boundary", zhHans: "进程边界", zhHant: "行程邊界", ja: "プロセス境界", de: "Prozessgrenze")
+        case .errors:
+            return t(en: "Errors Only", zhHans: "仅看报错", zhHant: "僅看報錯", ja: "エラーのみ", de: "Nur Fehler")
+        }
+    }
+
+    public func injectionReceiverFailureMessage(_ reason: TelemetryReceiverFailure) -> String {
+        switch reason {
+        case .socketPathTooLong:
+            return t(en: "Telemetry socket path exceeds macOS 103-byte limit (Fail-Open: proxy unaffected).", zhHans: "遥测 Socket 路径超过 macOS 103 字节上限（Fail-Open：代理功能不受影响）。", zhHant: "遙測 Socket 路徑超過 macOS 103 位元組上限（Fail-Open：代理功能不受影響）。", ja: "ソケットパスが macOS の 103 バイト上限を超過しました（代理通信には影響なし）。", de: "Socket-Pfad überschreitet das macOS-Limit von 103 Bytes (Proxy bleibt unberührt).")
+        case .insecureDirectory:
+            return t(en: "Refused insecure socket directory or symlink (Fail-Open: proxy unaffected).", zhHans: "检测到不安全目录权限或软链接，已拒绝绑定（Fail-Open：代理不受影响）。", zhHant: "偵測到不安全目錄權限或軟連結，已拒絕綁定（Fail-Open：代理不受影響）。", ja: "安全でないディレクトリまたはシンボリックリンクを拒否しました。", de: "Unsicheres Verzeichnis oder Symlink abgelehnt (Proxy bleibt unberührt).")
+        case .bindFailed:
+            return t(en: "Failed to bind local telemetry socket (Fail-Open: proxy unaffected).", zhHans: "本地遥测 Socket 绑定失败（Fail-Open：代理转发不受影响）。", zhHant: "本機遙測 Socket 綁定失敗（Fail-Open：代理轉發不受影響）。", ja: "ローカル監視ソケットのバインドに失敗しました。", de: "Bind des lokalen Telemetrie-Sockets fehlgeschlagen (Proxy bleibt unberührt).")
+        case .tokenUnavailable:
+            return t(en: "Telemetry session token unavailable (Fail-Open: proxy unaffected).", zhHans: "无法读写遥测会话口令（Fail-Open：代理转发不受影响）。", zhHant: "無法讀寫遙測會話口令（Fail-Open：代理轉發不受影響）。", ja: "監視セッショントークンを取得できませんでした。", de: "Telemetrie-Token nicht verfügbar (Proxy bleibt unberührt).")
+        }
+    }
+
+    public func injectionDiagnosisSummary(_ key: InjectionDiagnosisKey) -> String {
+        switch key {
+        case .proxyResolveFailed:
+            return t(en: "Proxy host could not be resolved. Check Proxy Host configuration.", zhHans: "无法解析代理主机地址，请检查代理模块的服务器配置。", zhHant: "無法解析代理主機位址，請檢查代理模組的伺服器設定。", ja: "プロキシホストを解決できません。プロキシ設定を確認してください。", de: "Proxy-Host konnte nicht aufgelöst werden. Prüfen Sie die Proxy-Konfiguration.")
+        case .proxyConnectionRefused:
+            return t(en: "Local SOCKS5 proxy refused connection. Verify proxy service is running and port matches.", zhHans: "本地 SOCKS5 代理端口拒绝连接，请确认代理服务已启动且端口一致。", zhHant: "本機 SOCKS5 代理埠拒絕連線，請確認代理服務已啟動且埠一致。", ja: "SOCKS5 プロキシへの接続が拒否されました。プロキシ稼働とポートを確認してください。", de: "Lokaler SOCKS5-Proxy hat die Verbindung abgelehnt. Prüfen Sie Dienst und Port.")
+        case .proxyConnectionTimedOut:
+            return t(en: "Connecting to SOCKS5 proxy timed out (>3s). Check proxy health or LAN reachability.", zhHans: "连接 SOCKS5 代理超时（>3s），请检查代理健康状态或网络连通性。", zhHant: "連線至 SOCKS5 代理逾時（>3s），請檢查代理健康狀態或網路連通性。", ja: "SOCKS5 プロキシへの接続がタイムアウトしました（>3秒）。", de: "Zeitüberschreitung beim Verbinden mit dem SOCKS5-Proxy (>3s).")
+        case .socks5HandshakeFailed:
+            return t(en: "SOCKS5 handshake rejected (upstream unreachable, auth required, or HTTP-only port).", zhHans: "SOCKS5 握手被拒绝（可能上游不可达、端口需要鉴权、或该端口仅支持 HTTP）。", zhHant: "SOCKS5 交握被拒絕（可能上游不可達、埠需要驗證，或該埠僅支援 HTTP）。", ja: "SOCKS5 ハンドシェイクが拒否されました（認証要求・HTTP専用ポート・上流不通など）。", de: "SOCKS5-Handshake abgelehnt (Upstream nicht erreichbar, Auth erforderlich oder reiner HTTP-Port).")
+        case .socks5HandshakeTimedOut:
+            return t(en: "SOCKS5 handshake timed out (>5s). Upstream node may be slow or stalled.", zhHans: "SOCKS5 握手超时（>5s），请切换代理节点或检查上游链路延迟。", zhHant: "SOCKS5 交握逾時（>5s），請切換代理節點或檢查上游鏈路延遲。", ja: "SOCKS5 ハンドシェイクがタイムアウトしました（>5秒）。ノードを確認してください。", de: "SOCKS5-Handshake-Timeout (>5s). Prüfen Sie den Upstream-Knoten.")
+        case .fdSwapFailed:
+            return t(en: "Socket family swap (IPv6/IPv4) failed inside interpose hook.", zhHans: "双栈地址族切换（IPv6/IPv4）失败，请检查目标代理 IP 族配置。", zhHant: "雙堆疊位址族切換（IPv6/IPv4）失敗，請檢查目標代理 IP 族設定。", ja: "ソケットアドレス族切替（IPv6/IPv4）に失敗しました。", de: "Socket-Familienwechsel (IPv6/IPv4) im Interpose-Hook fehlgeschlagen.")
+        case .synthSlotsExhausted:
+            return t(en: "Synthetic addrinfo slots exhausted (Fail-Closed prevented DNS leak).", zhHans: "合成 DNS 槽位耗尽（已按 Fail-Closed 拦截，防止回退本地 DNS 泄漏）。", zhHant: "合成 DNS 槽位耗盡（已按 Fail-Closed 攔截，防止回退本機 DNS 洩漏）。", ja: "合成 DNS スロット枯渇（Fail-Closed によりローカル DNS 漏洩を防止）。", de: "Synthetische DNS-Slots erschöpft (Fail-Closed verhinderte DNS-Leak).")
+        case .fakeIPRingWrapped:
+            return t(en: "FakeIP table wrapped around 16,384 slots and recycled oldest entry.", zhHans: "FakeIP 映射表达到 16,384 上限并环形复用了最早槽位。", zhHant: "FakeIP 映射表達到 16,384 上限並環形復用了最早槽位。", ja: "FakeIP テーブルが 16,384 枠を一巡し最古エントリを再利用しました。", de: "FakeIP-Tabelle hat 16.384 Einträge überschritten und ältesten Slot recycelt.")
+        case .dnsInvalidHost:
+            return t(en: "DNS lookup rejected invalid or empty hostname.", zhHans: "DNS 解析拒绝了空或非法主机名。", zhHant: "DNS 解析拒絕了空或非法主機名稱。", ja: "無効なホスト名のため DNS 解決が拒否されました。", de: "DNS-Abfrage lehnte ungültigen Hostnamen ab.")
+        case .dnsIPv6Blocked:
+            return t(en: "Blocked explicit AAAA (IPv6) lookup to prevent IPv6 DNS leak; client falls back to IPv4 FakeIP.", zhHans: "已拦截显式 AAAA (IPv6) 解析以防泄漏，客户端将自动回退 IPv4 FakeIP。", zhHant: "已攔截顯式 AAAA (IPv6) 解析以防洩漏，用戶端將自動回退 IPv4 FakeIP。", ja: "IPv6 DNS 漏洩防止のため AAAA 解決を遮断しました（IPv4 FakeIP へフォールバック）。", de: "Explizite AAAA-Abfrage blockiert, um IPv6-DNS-Leaks zu verhindern.")
+        case .udpDns53Blocked:
+            return t(en: "Blocked external UDP port 53 DNS packet to prevent plaintext DNS leak.", zhHans: "已拦截发往外部 53 端口的明文 UDP DNS 包，防止本地 DNS 泄漏。", zhHant: "已攔截發往外部 53 埠的明文 UDP DNS 封包，防止本機 DNS 洩漏。", ja: "ローカル DNS 漏洩防止のため外部 UDP 53 番パケットを遮断しました。", de: "Externes UDP-Port-53-Paket blockiert, um Klartext-DNS-Leaks zu verhindern.")
+        case .udpQuicBlocked:
+            return t(en: "Blocked external UDP/443 (QUIC/HTTP3) so traffic cleanly falls back to proxied TCP.", zhHans: "已拦截外部 UDP/443（QUIC/HTTP3），促使连接自动回退至代理 TCP 通道。", zhHant: "已攔截外部 UDP/443（QUIC/HTTP3），促使連線自動回退至代理 TCP 通道。", ja: "外部 UDP/443（QUIC）を遮断し、プロキシ経由の TCP へフォールバックさせました。", de: "Externes UDP/443 (QUIC) blockiert, damit der Verkehr auf Proxy-TCP zurückfällt.")
+        case .udpOtherBlocked:
+            return t(en: "Blocked external UDP datagram under Block UDP protection policy.", zhHans: "已按「阻断 UDP/QUIC」防泄漏策略拦截对外 UDP 发包。", zhHant: "已按「阻斷 UDP/QUIC」防洩漏策略攔截對外 UDP 發包。", ja: "UDP 遮断ポリシーにより外部 UDP パケットをブロックしました。", de: "Externes UDP-Paket gemäß Block-UDP-Richtlinie blockiert.")
+        case .tcpNoProxyDirect:
+            return t(en: "Matched NO_PROXY rule; connected directly without proxy.", zhHans: "命中 NO_PROXY 直连规则，已放行直连。", zhHant: "命中 NO_PROXY 直連規則，已放行直連。", ja: "NO_PROXY ルールに一致し直接接続しました。", de: "NO_PROXY-Regel getroffen; direkt verbunden.")
+        case .dnsNoProxyDirect:
+            return t(en: "Matched NO_PROXY host; resolved using system DNS.", zhHans: "命中 NO_PROXY 域名规则，已放行使用本机 DNS 解析。", zhHant: "命中 NO_PROXY 網域規則，已放行使用本機 DNS 解析。", ja: "NO_PROXY ホストに一致しシステム DNS で解決しました。", de: "NO_PROXY-Host getroffen; per System-DNS aufgelöst.")
+        case .tcpProxiedOK:
+            return t(en: "TCP connection transparently routed through SOCKS5 proxy.", zhHans: "TCP 连接已通过 SOCKS5 代理透明转发成功。", zhHant: "TCP 連線已透過 SOCKS5 代理透明轉發成功。", ja: "TCP 接続を SOCKS5 プロキシ経由で透過転送しました。", de: "TCP-Verbindung transparent über SOCKS5-Proxy geroutet.")
+        case .dnsFakeIPAllocated:
+            return t(en: "Allocated FakeIP (198.18.0.0/15) for remote domain resolution over SOCKS5.", zhHans: "已分配虚拟 FakeIP（198.18.0.0/15），实际建连时将由 SOCKS5 远程解析域名。", zhHant: "已分配虛擬 FakeIP（198.18.0.0/15），實際建連時將由 SOCKS5 遠端解析網域。", ja: "SOCKS5 リモート解決用の仮想 FakeIP（198.18.0.0/15）を割り当てました。", de: "FakeIP (198.18.0.0/15) für Remote-Auflösung über SOCKS5 zugewiesen.")
+        case .execPreservedInBundle:
+            return t(en: "Subprocess inside isolated App bundle; injection preserved across process tree.", zhHans: "隔离副本内部子进程，已保留动态注入以维持全进程树代理保护。", zhHant: "隔離副本內部子行程，已保留動態注入以維持全行程樹代理保護。", ja: "隔離バンドル内の子プロセスのためインジェクションを維持しました。", de: "Subprozess innerhalb des isolierten Bundles; Injection beibehalten.")
+        case .execStrippedOutOfBundle:
+            return t(en: "Out-of-bundle subprocess detected; stripped DYLD_INSERT_LIBRARIES & telemetry credentials to protect host.", zhHans: "检测到跨出 App 边界的外部子进程，已自动剥离注入库与遥测凭据，保护宿主机进程。", zhHant: "偵測到跨出 App 邊界的外部子行程，已自動剝離注入庫與遙測憑證，保護宿主機行程。", ja: "バンドル外プロセスを検知し、ホスト保護のため注入ライブラリと認証情報を分離しました。", de: "Externer Subprozess erkannt; DYLD_INSERT_LIBRARIES und Token zum Host-Schutz entfernt.")
+        case .genericError:
+            return t(en: "Interposed network call returned an error.", zhHans: "动态注入拦截的网络调用返回了错误。", zhHant: "動態注入攔截的網路呼叫回傳了錯誤。", ja: "インターポーズされたネットワーク呼び出しがエラーを返しました。", de: "Abgefangener Netzwerkaufruf meldete einen Fehler.")
         }
     }
 }

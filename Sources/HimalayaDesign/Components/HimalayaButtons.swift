@@ -81,7 +81,7 @@ public struct HimalayaPrimaryButton: View {
             .padding(.horizontal, size == .hero ? 18 : 14)
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .frame(height: size.visualHeight)
-            .background(fillColor.opacity(isHovered ? 0.92 : 1.0), in: shape)
+            .background(fillColor.opacity((isHovered && !isDisabled && !isLoading) ? 0.92 : 1.0), in: shape)
             .overlay(shape.strokeBorder(Color.white.opacity(isDark ? 0.14 : 0.22), lineWidth: 1))
             .frame(minHeight: HimalayaHitTarget.minimum)
             .contentShape(Rectangle())
@@ -159,7 +159,7 @@ public struct HimalayaSecondaryButton: View {
             .frame(maxWidth: fullWidth ? .infinity : nil)
             .frame(height: HimalayaControlHeight.standard)
             .background(
-                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                (isHovered && !isDisabled && !isLoading) ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
                 in: shape
             )
             .overlay(
@@ -250,7 +250,7 @@ public struct QuickFillPillButton: View {
             .padding(.horizontal, 10)
             .frame(height: HimalayaControlHeight.standard)
             .background(
-                isHovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                (isHovered && !isLoading) ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
                 in: shape
             )
             .overlay(
@@ -387,5 +387,156 @@ public struct HimalayaMenuButton<MenuContent: View>: View {
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Icon Menu Button (34pt visual, 44pt invisible hit target, .menuStyle(.button) + .menuIndicator(.hidden))
+
+public struct HimalayaIconMenuButton<MenuContent: View>: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let systemImage: String
+    public let helpText: String
+    public let isDisabled: Bool
+    private let menuContent: MenuContent
+
+    @State private var isHovered = false
+
+    public init(
+        systemImage: String,
+        helpText: String,
+        isDisabled: Bool = false,
+        @ViewBuilder content: () -> MenuContent
+    ) {
+        self.systemImage = systemImage
+        self.helpText = helpText
+        self.isDisabled = isDisabled
+        self.menuContent = content()
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+
+        Menu {
+            menuContent
+        } label: {
+            HimalayaIcon(systemImage, size: 12.5)
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .frame(width: HimalayaControlHeight.standard, height: HimalayaControlHeight.standard)
+                .background(
+                    (isHovered && !isDisabled) ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.controlSurface(isDark),
+                    in: shape
+                )
+                .overlay(shape.strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1))
+                .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
+                .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .disabled(isDisabled)
+        .opacity(isDisabled ? 0.48 : 1.0)
+        .accessibilityLabel(helpText)
+        .help(helpText)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - Destructive Button (34pt visual height, 44pt invisible hit target)
+
+public enum HimalayaDestructiveButtonStyle: Sendable, Equatable {
+    case solid
+    case subtle
+}
+
+public struct HimalayaDestructiveButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+
+    public let title: String
+    public let systemImage: String?
+    public let prominence: HimalayaDestructiveButtonStyle
+    public let isLoading: Bool
+    public let isDisabled: Bool
+    public let fullWidth: Bool
+    public let action: () -> Void
+
+    @State private var isHovered = false
+
+    public init(
+        _ title: String,
+        systemImage: String? = nil,
+        prominence: HimalayaDestructiveButtonStyle = .solid,
+        isLoading: Bool = false,
+        isDisabled: Bool = false,
+        fullWidth: Bool = false,
+        action: @escaping () -> Void
+    ) {
+        self.title = title
+        self.systemImage = systemImage
+        self.prominence = prominence
+        self.isLoading = isLoading
+        self.isDisabled = isDisabled
+        self.fullWidth = fullWidth
+        self.action = action
+    }
+
+    public var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let red = HimalayaColor.statusRed(isDark)
+        let fgColor: Color = prominence == .solid ? Color.white : red
+        let effectiveHovered = isHovered && !isDisabled && !isLoading
+        let bgColor: Color = switch prominence {
+        case .solid:
+            red.opacity(effectiveHovered ? 0.88 : 1.0)
+        case .subtle:
+            red.opacity(effectiveHovered ? (isDark ? 0.22 : 0.14) : (isDark ? 0.14 : 0.08))
+        }
+        let borderColor: Color = switch prominence {
+        case .solid:
+            Color.white.opacity(isDark ? 0.14 : 0.22)
+        case .subtle:
+            red.opacity(isDark ? 0.36 : 0.28)
+        }
+        let idleIndicator: LeadingIndicatorIdleContent = systemImage.map {
+            .symbol(name: $0, size: 12, color: fgColor)
+        } ?? .none
+
+        Button(action: triggerAction) {
+            HStack(spacing: 0) {
+                LeadingIndicatorSlot(
+                    idleContent: idleIndicator,
+                    isLoading: isLoading,
+                    isConfirmed: false,
+                    checkmarkSize: 12,
+                    checkmarkColor: fgColor,
+                    spinnerTint: fgColor,
+                    trailingSpacing: 6
+                )
+                Text(title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(fgColor)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 14)
+            .frame(maxWidth: fullWidth ? .infinity : nil)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(bgColor, in: shape)
+            .overlay(shape.strokeBorder(borderColor, lineWidth: 1))
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .disabled(isDisabled || isLoading)
+        .opacity(isDisabled && !isLoading ? 0.48 : 1.0)
+        .onHover { isHovered = $0 }
+    }
+
+    private func triggerAction() {
+        HimalayaHaptics.tap()
+        action()
     }
 }

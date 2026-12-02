@@ -22,38 +22,54 @@ public struct AntigravityModuleView: View {
 
     public var body: some View {
         let shouldShowErrorSlot = viewModel.activeOperation?.failureSummary == nil
+        let showDrawer = viewModel.engineMode == .isolatedCopy && viewModel.injectionMonitor.isDrawerOpen
 
-        HimalayaScrollView {
-            VStack(alignment: .leading, spacing: 18) {
-                if viewModel.discoveredApps.isEmpty {
-                    AntigravityEmptyInstallCardView(viewModel: viewModel, l10n: l10n)
-                } else {
-                    AntigravityHeroStageCardView(viewModel: viewModel, l10n: l10n)
+        ZStack {
+            HimalayaScrollView {
+                VStack(alignment: .leading, spacing: 18) {
+                    if viewModel.discoveredApps.isEmpty {
+                        AntigravityEmptyInstallCardView(viewModel: viewModel, l10n: l10n)
+                    } else {
+                        AntigravityHeroStageCardView(viewModel: viewModel, l10n: l10n)
 
-                    if let operation = viewModel.activeOperation {
-                        AntigravityOperationStepperCardView(
-                            operation: operation,
-                            l10n: l10n,
-                            onOpenLogs: onOpenLogs
-                        ) {
-                            viewModel.dismissActiveOperation()
+                        if let operation = viewModel.activeOperation {
+                            AntigravityOperationStepperCardView(
+                                operation: operation,
+                                l10n: l10n,
+                                onOpenLogs: onOpenLogs
+                            ) {
+                                viewModel.dismissActiveOperation()
+                            }
+                            .onHover { viewModel.setOperationCardHovered($0) }
+                            .onDisappear { viewModel.setOperationCardHovered(false) }
+                            .padding(.bottom, 4)
+                            .transition(.opacity.combined(with: .move(edge: .top)))
                         }
-                        .onHover { viewModel.setOperationCardHovered($0) }
-                        .onDisappear { viewModel.setOperationCardHovered(false) }
-                        .padding(.bottom, 4)
-                        .transition(.opacity.combined(with: .move(edge: .top)))
-                    }
 
-                    AntigravityRuntimeModeCardView(viewModel: viewModel, l10n: l10n)
-                    AntigravitySecurityCardView(viewModel: viewModel, l10n: l10n)
+                        AntigravityRuntimeModeCardView(viewModel: viewModel, l10n: l10n)
+                        AntigravitySecurityCardView(viewModel: viewModel, l10n: l10n)
+                    }
+                    ReservedErrorSlot(message: shouldShowErrorSlot ? viewModel.errorMessage : nil)
                 }
-                ReservedErrorSlot(message: shouldShowErrorSlot ? viewModel.errorMessage : nil)
+                .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.activeOperation != nil)
+                .padding(.horizontal, 28)
+                .padding(.vertical, 18)
+                .frame(maxWidth: 640, alignment: .leading)
+                .frame(maxWidth: .infinity)
             }
-            .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.activeOperation != nil)
-            .padding(.horizontal, 28)
-            .padding(.vertical, 18)
-            .frame(maxWidth: 640, alignment: .leading)
-            .frame(maxWidth: .infinity)
+
+            if showDrawer {
+                InjectionMonitorDrawerOverlayView(
+                    viewModel: viewModel.injectionMonitor,
+                    l10n: l10n
+                )
+                .zIndex(1)
+                .transition(.opacity)
+            }
+        }
+        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: showDrawer)
+        .sheet(isPresented: $viewModel.isUninstallSheetPresented) {
+            AntigravityUninstallSheetView(viewModel: viewModel, l10n: l10n)
         }
     }
 }
@@ -174,6 +190,24 @@ private struct AntigravityOperationStepperCardView: View {
             return l10n.operationBuildCopyDoneTitle
         case (.buildCopy, true, false):
             return l10n.operationBuildCopyFailedTitle
+        case (.cleanBuildCopy, false, _):
+            return l10n.operationCleanBuildTitle
+        case (.cleanBuildCopy, true, true):
+            return l10n.operationCleanBuildDoneTitle
+        case (.cleanBuildCopy, true, false):
+            return l10n.operationCleanBuildFailedTitle
+        case (.uninstall, false, _):
+            return l10n.operationUninstallTitle
+        case (.uninstall, true, true):
+            return l10n.operationUninstallDoneTitle
+        case (.uninstall, true, false):
+            return l10n.operationUninstallFailedTitle
+        case (.forceUninstall, false, _):
+            return l10n.operationForceUninstallTitle
+        case (.forceUninstall, true, true):
+            return l10n.operationForceUninstallDoneTitle
+        case (.forceUninstall, true, false):
+            return l10n.operationForceUninstallFailedTitle
         case (.launch, false, _):
             return l10n.operationLaunchTitle
         case (.launch, true, true):
@@ -383,14 +417,26 @@ private struct AntigravityHeroStageCardView: View {
 
                     Spacer(minLength: 12)
 
-                    HimalayaPrimaryButton(
-                        l10n.launch,
-                        systemImage: "play.fill",
-                        size: .hero,
-                        isLoading: viewModel.isLaunching,
-                        isDisabled: viewModel.isBusy && !viewModel.isLaunching
-                    ) {
-                        viewModel.launchAntigravity(l10n: l10n)
+                    HStack(spacing: 8) {
+                        if viewModel.engineMode == .isolatedCopy {
+                            InjectionMonitorTriggerButton(
+                                errorCount: viewModel.injectionMonitor.badgeErrorCount,
+                                isActive: viewModel.injectionMonitor.isDrawerOpen,
+                                helpText: l10n.injectionMonitorOpenHelp
+                            ) {
+                                viewModel.injectionMonitor.toggleDrawer()
+                            }
+                        }
+
+                        HimalayaPrimaryButton(
+                            l10n.launch,
+                            systemImage: "play.fill",
+                            size: .hero,
+                            isLoading: viewModel.isLaunching,
+                            isDisabled: viewModel.isBusy && !viewModel.isLaunching
+                        ) {
+                            viewModel.launchAntigravity(l10n: l10n)
+                        }
                     }
                 }
                 .padding(.horizontal, 6)
@@ -459,7 +505,7 @@ private struct AntigravityRuntimeModeCardView: View {
                         HStack(spacing: 8) {
                             RuntimeCopyStatusBadge(
                                 status: viewModel.runtimeCopyStatus,
-                                pathTooltip: viewModel.runtimeCopyPath,
+                                pathTooltip: viewModel.runtimeBadgeTooltip(l10n: l10n),
                                 l10n: l10n,
                                 isDark: isDark
                             )
@@ -480,7 +526,33 @@ private struct AntigravityRuntimeModeCardView: View {
                                 isConfirmed: viewModel.isRebuildCopyConfirmed,
                                 isDisabled: viewModel.isBusy && !viewModel.isRebuilding
                             ) {
-                                viewModel.rebuildRuntimeCopy(l10n: l10n)
+                                viewModel.rebuildRuntimeCopy(mode: .standard, l10n: l10n)
+                            }
+
+                            HimalayaIconMenuButton(
+                                systemImage: "ellipsis",
+                                helpText: l10n.runtimeMoreActionsHelp,
+                                isDisabled: viewModel.isBusy
+                            ) {
+                                Button {
+                                    viewModel.cleanBuildRuntimeCopy(l10n: l10n)
+                                } label: {
+                                    Label(l10n.cleanBuildCopy, systemImage: "arrow.triangle.2.circlepath")
+                                }
+
+                                Divider()
+
+                                Button {
+                                    viewModel.requestUninstall(mode: .standard)
+                                } label: {
+                                    Label(l10n.uninstallRuntimeMenuItem, systemImage: "trash")
+                                }
+
+                                Button(role: .destructive) {
+                                    viewModel.requestUninstall(mode: .force)
+                                } label: {
+                                    Label(l10n.forceUninstallMenuItem, systemImage: "bolt.slash")
+                                }
                             }
                         }
                     }

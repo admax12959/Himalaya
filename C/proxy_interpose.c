@@ -3,10 +3,14 @@
 #include <crt_externs.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
+#include <paths.h>
 #include <pthread.h>
 #include <spawn.h>
+#include <stdatomic.h>
+#include <stddef.h>
 #include <sys/stat.h>
 #include <sys/uio.h>
+#include <sys/un.h>
 
 /*
  * libhimalaya_proxy.dylib
@@ -41,6 +45,31 @@ static SynthAddrInfoSlot g_synth_slots[SYNTH_AI_SLOTS];
 static size_t g_synth_cursor = 0;
 
 static _Thread_local int g_in_interpose = 0;
+static _Thread_local int g_in_telemetry = 0;
+
+/* ===================== Non-Blocking UDS Telemetry State ===================== */
+
+static bool g_telem_enabled = false;
+static struct sockaddr_un g_telem_addr;
+static socklen_t g_telem_addr_len = 0;
+static uint64_t g_telem_token = 0;
+static char g_telem_proc_name[24] = "unknown";
+
+static _Atomic uint64_t g_telem_backoff_until_ns = 0;
+static _Atomic uint64_t g_telem_gcra_any_ns = 0;
+static _Atomic uint64_t g_telem_gcra_udp_ns = 0;
+static _Atomic uint64_t g_telem_gcra_err_ns = 0;
+static _Atomic uint32_t g_telem_suppressed = 0;
+
+/* GCRA token bucket parameters: 100 evt/s (burst 32), UDP blocked 10 evt/s (burst 4), Errors 50 evt/s (burst 24) */
+#define TELEM_ANY_INTERVAL_NS     10000000ULL
+#define TELEM_ANY_BURST_NS       320000000ULL
+#define TELEM_UDP_INTERVAL_NS    100000000ULL
+#define TELEM_UDP_BURST_NS       400000000ULL
+#define TELEM_ERR_INTERVAL_NS     20000000ULL
+#define TELEM_ERR_BURST_NS       480000000ULL
+#define TELEM_BACKOFF_DISCONN_NS 3000000000ULL
+#define TELEM_BACKOFF_ENOBUFS_NS  100000000ULL
 
 /* ===================== Process Boundary Isolation State ===================== */
 
@@ -62,6 +91,10 @@ static size_t g_allowed_target_bin_len = 0;
 
 static const char kDyldInsertPrefix[] = "DYLD_INSERT_LIBRARIES=";
 #define DYLD_INSERT_PREFIX_LEN (sizeof(kDyldInsertPrefix) - 1u)
+static const char kTelemSockPrefix[] = HIMALAYA_ENV_TELEMETRY_SOCK "=";
+#define TELEM_SOCK_PREFIX_LEN (sizeof(kTelemSockPrefix) - 1u)
+static const char kTelemTokenPrefix[] = HIMALAYA_ENV_TELEMETRY_TOKEN "=";
+#define TELEM_TOKEN_PREFIX_LEN (sizeof(kTelemTokenPrefix) - 1u)
 
 static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrlen);
 
@@ -80,6 +113,291 @@ static size_t copy_str_bounded(char *dst, size_t dst_cap, const char *src) {
     memcpy(dst, src, len);
     dst[len] = '\0';
     return len;
+}
+
+/* UTF-8 safe bounded copy that never slices a multi-byte sequence in half */
+static size_t copy_utf8_bounded(char *dst, size_t dst_cap, const char *src) {
+    if (dst == NULL || dst_cap == 0) {
+        return 0;
+    }
+    if (src == NULL) {
+        dst[0] = '\0';
+        return 0;
+    }
+    size_t len = strlen(src);
+    if (len >= dst_cap) {
+        len = dst_cap - 1u;
+        while (len > 0 && (((unsigned char)src[len]) & 0xC0u) == 0x80u) {
+            len--;
+        }
+    }
+    memcpy(dst, src, len);
+    dst[len] = '\0';
+    return len;
+}
+
+static const char *path_basename_ptr(const char *path) {
+    if (path == NULL || path[0] == '\0') {
+        return "";
+    }
+    const char *slash = strrchr(path, '/');
+    if (slash != NULL && slash[1] != '\0') {
+        return slash + 1;
+    }
+    return path;
+}
+
+static inline bool is_valid_inet_sockaddr(const struct sockaddr *sa, socklen_t len) {
+    if (sa == NULL || len < (socklen_t)offsetof(struct sockaddr, sa_data)) {
+        return false;
+    }
+    if (sa->sa_family == AF_INET) {
+        return len >= (socklen_t)sizeof(struct sockaddr_in);
+    }
+    if (sa->sa_family == AF_INET6) {
+        return len >= (socklen_t)sizeof(struct sockaddr_in6);
+    }
+    return false;
+}
+
+static inline bool telem_is_backed_off_now(void) {
+    if (!g_telem_enabled) {
+        return true;
+    }
+    uint64_t backoff_until = atomic_load_explicit(&g_telem_backoff_until_ns, memory_order_relaxed);
+    if (backoff_until == 0) {
+        return false;
+    }
+    return clock_gettime_nsec_np(CLOCK_UPTIME_RAW) < backoff_until;
+}
+
+static void format_sockaddr_ip(const struct sockaddr *sa, char *out, size_t cap) {
+    if (out == NULL || cap == 0) {
+        return;
+    }
+    out[0] = '\0';
+    if (sa == NULL) {
+        return;
+    }
+    uint32_t v4_h = 0;
+    if (himalaya_extract_v4(sa, &v4_h)) {
+        struct in_addr in4;
+        in4.s_addr = htonl(v4_h);
+        if (inet_ntop(AF_INET, &in4, out, (socklen_t)cap) != NULL) {
+            return;
+        }
+    }
+    if (sa->sa_family == AF_INET6) {
+        const struct sockaddr_in6 *sin6 = (const struct sockaddr_in6 *)sa;
+        (void)inet_ntop(AF_INET6, &sin6->sin6_addr, out, (socklen_t)cap);
+    }
+}
+
+static uint64_t telem_realtime_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_REALTIME, &ts) != 0) {
+        return 0;
+    }
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static bool telem_gcra_allow(_Atomic uint64_t *tat_slot, uint64_t now_ns, uint64_t interval_ns, uint64_t burst_ns) {
+    uint64_t tat = atomic_load_explicit(tat_slot, memory_order_relaxed);
+    for (int attempt = 0; attempt < 8; attempt++) {
+        uint64_t base = (now_ns > tat) ? now_ns : tat;
+        if (base - now_ns > burst_ns) {
+            return false;
+        }
+        uint64_t next_tat = base + interval_ns;
+        if (atomic_compare_exchange_weak_explicit(
+                tat_slot, &tat, next_tat, memory_order_relaxed, memory_order_relaxed)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static uint8_t telem_udp_phase_for_port(uint16_t port) {
+    if (port == 53u) {
+        return HIMALAYA_TELEM_PHASE_UDP_DNS53;
+    }
+    if (port == 443u) {
+        return HIMALAYA_TELEM_PHASE_UDP_QUIC;
+    }
+    return HIMALAYA_TELEM_PHASE_UDP_OTHER;
+}
+
+/*
+ * Pure C11, fork-safe, zero-malloc, zero-lock, errno-preserving telemetry emitter.
+ * Uses transient non-blocking AF_UNIX SOCK_DGRAM (never holds a persistent FD).
+ * When `touch_tls` is false (used by fork+exec* hooks), avoids `_Thread_local` access
+ * so dyld's `tlv_get_addr` can NEVER call `calloc()` in a post-fork child process.
+ */
+static void himalaya_telem_emit_core(
+    uint8_t kind,
+    uint8_t phase,
+    uint8_t flags,
+    int32_t err_no,
+    uint32_t latency_ms,
+    uint32_t fake_ip_v4,
+    uint16_t port,
+    const char *target,
+    const char *detail,
+    bool touch_tls
+) {
+    if (!g_telem_enabled) {
+        return;
+    }
+    if (touch_tls && g_in_telemetry > 0) {
+        return;
+    }
+
+    int saved_errno = errno;
+    if (touch_tls) {
+        g_in_telemetry++;
+        g_in_interpose++;
+    }
+
+    uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    uint64_t backoff_until = atomic_load_explicit(&g_telem_backoff_until_ns, memory_order_relaxed);
+    if (backoff_until != 0 && now_ns < backoff_until) {
+        atomic_fetch_add_explicit(&g_telem_suppressed, 1u, memory_order_relaxed);
+        goto cleanup;
+    }
+
+    bool is_error = (kind == HIMALAYA_TELEM_KIND_TCP_ERROR || kind == HIMALAYA_TELEM_KIND_DNS_ERROR);
+    if (is_error) {
+        if (!telem_gcra_allow(&g_telem_gcra_err_ns, now_ns, TELEM_ERR_INTERVAL_NS, TELEM_ERR_BURST_NS)) {
+            atomic_fetch_add_explicit(&g_telem_suppressed, 1u, memory_order_relaxed);
+            goto cleanup;
+        }
+    } else {
+        if (kind == HIMALAYA_TELEM_KIND_UDP_BLOCKED) {
+            if (!telem_gcra_allow(&g_telem_gcra_udp_ns, now_ns, TELEM_UDP_INTERVAL_NS, TELEM_UDP_BURST_NS)) {
+                atomic_fetch_add_explicit(&g_telem_suppressed, 1u, memory_order_relaxed);
+                goto cleanup;
+            }
+        }
+        if (!telem_gcra_allow(&g_telem_gcra_any_ns, now_ns, TELEM_ANY_INTERVAL_NS, TELEM_ANY_BURST_NS)) {
+            atomic_fetch_add_explicit(&g_telem_suppressed, 1u, memory_order_relaxed);
+            goto cleanup;
+        }
+    }
+
+    uint32_t suppressed = atomic_exchange_explicit(&g_telem_suppressed, 0u, memory_order_relaxed);
+
+    HimalayaTelemPacket pkt;
+    memset(&pkt, 0, sizeof(pkt));
+    pkt.magic = HIMALAYA_TELEM_MAGIC;
+    pkt.version = HIMALAYA_TELEM_VERSION;
+    pkt.kind = kind;
+    pkt.phase = phase;
+    pkt.flags = flags;
+    pkt.token = g_telem_token;
+    pkt.timestamp_ms = telem_realtime_ms();
+    pkt.pid = (int32_t)getpid();
+    pkt.err_no = err_no;
+    pkt.latency_ms = latency_ms;
+    pkt.suppressed_count = suppressed;
+    pkt.fake_ip_v4 = fake_ip_v4;
+    pkt.port = port;
+    copy_utf8_bounded(pkt.proc_name, sizeof(pkt.proc_name), g_telem_proc_name);
+    copy_utf8_bounded(pkt.target, sizeof(pkt.target), target);
+    copy_utf8_bounded(pkt.detail, sizeof(pkt.detail), detail);
+
+    int fd = socket(AF_UNIX, SOCK_DGRAM, 0);
+    if (fd >= 0) {
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        (void)fcntl(fd, F_SETFL, O_NONBLOCK);
+        ssize_t sent = sendto(
+            fd,
+            &pkt,
+            sizeof(pkt),
+            0,
+            (const struct sockaddr *)&g_telem_addr,
+            g_telem_addr_len
+        );
+        if (sent < 0) {
+            int send_err = errno;
+            atomic_fetch_add_explicit(&g_telem_suppressed, suppressed + 1u, memory_order_relaxed);
+            if (send_err == ENOENT || send_err == ECONNREFUSED || send_err == ENOTDIR ||
+                send_err == EPERM || send_err == EACCES) {
+                atomic_store_explicit(
+                    &g_telem_backoff_until_ns,
+                    now_ns + TELEM_BACKOFF_DISCONN_NS,
+                    memory_order_relaxed
+                );
+            } else if (send_err == ENOBUFS || send_err == EAGAIN || send_err == EWOULDBLOCK) {
+                atomic_store_explicit(
+                    &g_telem_backoff_until_ns,
+                    now_ns + TELEM_BACKOFF_ENOBUFS_NS,
+                    memory_order_relaxed
+                );
+            }
+        }
+        (void)close(fd);
+    } else {
+        int sock_err = errno;
+        atomic_fetch_add_explicit(&g_telem_suppressed, suppressed + 1u, memory_order_relaxed);
+        uint64_t delay = (sock_err == EPERM || sock_err == EACCES)
+            ? TELEM_BACKOFF_DISCONN_NS
+            : TELEM_BACKOFF_ENOBUFS_NS;
+        atomic_store_explicit(&g_telem_backoff_until_ns, now_ns + delay, memory_order_relaxed);
+    }
+
+cleanup:
+    if (touch_tls) {
+        g_in_interpose--;
+        g_in_telemetry--;
+    }
+    errno = saved_errno;
+}
+
+static void himalaya_telem_emit(
+    uint8_t kind,
+    uint8_t phase,
+    uint8_t flags,
+    int32_t err_no,
+    uint32_t latency_ms,
+    uint32_t fake_ip_v4,
+    uint16_t port,
+    const char *target,
+    const char *detail
+) {
+    himalaya_telem_emit_core(kind, phase, flags, err_no, latency_ms, fake_ip_v4, port, target, detail, true);
+}
+
+static void himalaya_telem_emit_fork_safe(
+    uint8_t kind,
+    const char *target,
+    const char *detail
+) {
+    himalaya_telem_emit_core(kind, HIMALAYA_TELEM_PHASE_NONE, 0u, 0, 0u, 0u, 0u, target, detail, false);
+}
+
+static void telem_emit_udp_blocked(const struct sockaddr *resolved_dest, uint8_t flags) {
+    if (telem_is_backed_off_now()) {
+        if (g_telem_enabled) {
+            atomic_fetch_add_explicit(&g_telem_suppressed, 1u, memory_order_relaxed);
+        }
+        return;
+    }
+    int saved_errno = errno;
+    char ip_buf[64];
+    format_sockaddr_ip(resolved_dest, ip_buf, sizeof(ip_buf));
+    uint16_t port = himalaya_sockaddr_port(resolved_dest);
+    himalaya_telem_emit(
+        HIMALAYA_TELEM_KIND_UDP_BLOCKED,
+        telem_udp_phase_for_port(port),
+        flags,
+        EACCES,
+        0u,
+        0u,
+        port,
+        ip_buf[0] != '\0' ? ip_buf : "udp",
+        NULL
+    );
+    errno = saved_errno;
 }
 
 __attribute__((constructor))
@@ -196,6 +514,40 @@ static void himalaya_interpose_init(void) {
             g_allowed_target_bin_len = copy_str_bounded(
                 g_allowed_target_bin, sizeof(g_allowed_target_bin), src
             );
+        }
+    }
+
+    /* 4. Cache process name & non-blocking AF_UNIX telemetry endpoint once at load time */
+    const char *prog = getprogname();
+    if (prog != NULL && prog[0] != '\0') {
+        copy_utf8_bounded(g_telem_proc_name, sizeof(g_telem_proc_name), prog);
+    } else {
+        char exec_buf[4096];
+        uint32_t exec_sz = (uint32_t)sizeof(exec_buf);
+        if (_NSGetExecutablePath(exec_buf, &exec_sz) == 0) {
+            copy_utf8_bounded(g_telem_proc_name, sizeof(g_telem_proc_name), path_basename_ptr(exec_buf));
+        }
+    }
+
+    const char *telem_sock = getenv(HIMALAYA_ENV_TELEMETRY_SOCK);
+    if (telem_sock != NULL && telem_sock[0] != '\0') {
+        size_t slen = strlen(telem_sock);
+        if (slen < sizeof(g_telem_addr.sun_path)) {
+            memset(&g_telem_addr, 0, sizeof(g_telem_addr));
+            g_telem_addr.sun_family = AF_UNIX;
+            memcpy(g_telem_addr.sun_path, telem_sock, slen + 1u);
+            g_telem_addr.sun_len = (unsigned char)sizeof(g_telem_addr);
+            g_telem_addr_len = (socklen_t)sizeof(g_telem_addr);
+
+            const char *tok_str = getenv(HIMALAYA_ENV_TELEMETRY_TOKEN);
+            if (tok_str != NULL && tok_str[0] != '\0') {
+                char *end = NULL;
+                unsigned long long parsed = strtoull(tok_str, &end, 16);
+                if (end != tok_str && end != NULL && *end == '\0') {
+                    g_telem_token = (uint64_t)parsed;
+                }
+            }
+            g_telem_enabled = true;
         }
     }
 
@@ -325,7 +677,7 @@ static bool resolve_executable_in_path(
         char *const *cur_env = (env_ptr != NULL) ? (char *const *)(*env_ptr) : NULL;
         path_list = find_env_value(cur_env, "PATH", 4u);
         if (path_list == NULL) {
-            path_list = "/usr/bin:/bin";
+            path_list = _PATH_DEFPATH;
         }
     } else if (path_list == NULL) {
         return false;
@@ -484,19 +836,22 @@ static int strip_self_from_dyld_value(
     return 1;
 }
 
-static size_t count_env_and_check_dyld(char *const *envp, bool *has_dyld_out) {
-    bool has_dyld = false;
+static size_t count_env_and_check_dyld(char *const *envp, bool *has_strip_target_out) {
+    bool has_target = false;
     size_t count = 0;
     if (envp != NULL) {
         while (envp[count] != NULL) {
-            if (!has_dyld && strncmp(envp[count], kDyldInsertPrefix, DYLD_INSERT_PREFIX_LEN) == 0) {
-                has_dyld = true;
+            if (!has_target &&
+                (strncmp(envp[count], kDyldInsertPrefix, DYLD_INSERT_PREFIX_LEN) == 0 ||
+                 strncmp(envp[count], kTelemSockPrefix, TELEM_SOCK_PREFIX_LEN) == 0 ||
+                 strncmp(envp[count], kTelemTokenPrefix, TELEM_TOKEN_PREFIX_LEN) == 0)) {
+                has_target = true;
             }
             count++;
         }
     }
-    if (has_dyld_out != NULL) {
-        *has_dyld_out = has_dyld;
+    if (has_strip_target_out != NULL) {
+        *has_strip_target_out = has_target;
     }
     return count;
 }
@@ -507,21 +862,31 @@ static bool filter_env_array(
     size_t dst_cap,
     char *dyld_buf,
     size_t dyld_buf_cap,
-    bool *truncated_out
+    bool *truncated_out,
+    bool *dyld_stripped_out
 ) {
     if (truncated_out != NULL) {
         *truncated_out = false;
+    }
+    if (dyld_stripped_out != NULL) {
+        *dyld_stripped_out = false;
     }
     if (src_env == NULL || dst_env == NULL || dst_cap == 0) {
         return false;
     }
     bool modified = false;
+    bool dyld_stripped = false;
     bool truncated = false;
     size_t out_idx = 0;
     size_t dyld_off = 0;
 
     for (size_t i = 0; src_env[i] != NULL; i++) {
         char *entry = src_env[i];
+        if (strncmp(entry, kTelemSockPrefix, TELEM_SOCK_PREFIX_LEN) == 0 ||
+            strncmp(entry, kTelemTokenPrefix, TELEM_TOKEN_PREFIX_LEN) == 0) {
+            modified = true;
+            continue;
+        }
         if (strncmp(entry, kDyldInsertPrefix, DYLD_INSERT_PREFIX_LEN) == 0) {
             size_t written = 0;
             int status = strip_self_from_dyld_value(
@@ -532,10 +897,12 @@ static bool filter_env_array(
             );
             if (status == 2) {
                 modified = true;
+                dyld_stripped = true;
                 continue;
             }
             if (status == 1) {
                 modified = true;
+                dyld_stripped = true;
                 if (out_idx + 1u < dst_cap) {
                     dst_env[out_idx++] = dyld_buf + dyld_off;
                 } else {
@@ -554,6 +921,9 @@ static bool filter_env_array(
     dst_env[out_idx] = NULL;
     if (truncated_out != NULL) {
         *truncated_out = truncated;
+    }
+    if (dyld_stripped_out != NULL) {
+        *dyld_stripped_out = dyld_stripped;
     }
     return modified;
 }
@@ -598,13 +968,15 @@ static __attribute__((noinline)) int execve_filtered_slow(
     char *stack_env[2048];
     char dyld_buf[8192];
     bool truncated = false;
+    bool dyld_stripped = false;
     bool modified = filter_env_array(
         src_env,
         stack_env,
         sizeof(stack_env) / sizeof(stack_env[0]),
         dyld_buf,
         sizeof(dyld_buf),
-        &truncated
+        &truncated,
+        &dyld_stripped
     );
     if (!modified) {
         if (executed_out != NULL) {
@@ -618,6 +990,13 @@ static __attribute__((noinline)) int execve_filtered_slow(
     if (truncated) {
         errno = E2BIG;
         return -1;
+    }
+    if (dyld_stripped) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_STRIPPED,
+            path_basename_ptr(path),
+            path
+        );
     }
     if (use_sh_fallback) {
         return execve_with_sh_fallback(path, argv, stack_env);
@@ -641,7 +1020,15 @@ static bool normalize_fqdn(const char *hostname, char *out, size_t cap) {
     return len > 0;
 }
 
-static uint32_t fakeip_alloc_or_lookup(const char *hostname, char *out_norm, size_t out_norm_cap) {
+static uint32_t fakeip_alloc_or_lookup(
+    const char *hostname,
+    char *out_norm,
+    size_t out_norm_cap,
+    bool *wrapped_out
+) {
+    if (wrapped_out != NULL) {
+        *wrapped_out = false;
+    }
     char norm[FAKEIP_HOST_MAX];
     if (!normalize_fqdn(hostname, norm, sizeof(norm))) {
         return 0;
@@ -666,6 +1053,7 @@ static uint32_t fakeip_alloc_or_lookup(const char *hostname, char *out_norm, siz
     }
 
     uint32_t slot = (g_fakeip_cursor - 1u) % FAKEIP_TABLE_SIZE;
+    bool wrapped = (g_fakeip_used == FAKEIP_TABLE_SIZE && g_fakeip_table[slot].ip_host_order != 0);
     uint32_t ip = HIMALAYA_FAKEIP_BASE + 1u + slot;
     g_fakeip_cursor++;
     if (g_fakeip_cursor > FAKEIP_TABLE_SIZE) {
@@ -680,6 +1068,9 @@ static uint32_t fakeip_alloc_or_lookup(const char *hostname, char *out_norm, siz
     memcpy(g_fakeip_table[slot].host, norm, len + 1);
 
     pthread_mutex_unlock(&g_fakeip_mu);
+    if (wrapped_out != NULL) {
+        *wrapped_out = wrapped;
+    }
     return ip;
 }
 
@@ -783,7 +1174,15 @@ static bool is_dgram_socket(int fd) {
     return socktype == SOCK_DGRAM;
 }
 
-static bool should_block_udp_dest(int fd, const struct sockaddr *dest) {
+static bool should_block_udp_dest(
+    int fd,
+    const struct sockaddr *dest,
+    socklen_t dest_len,
+    struct sockaddr_storage *resolved_out
+) {
+    if (dest != NULL && !is_valid_inet_sockaddr(dest, dest_len)) {
+        return false;
+    }
     if (!himalaya_env_flag_enabled(HIMALAYA_ENV_BLOCK_UDP)) {
         return false;
     }
@@ -794,29 +1193,39 @@ static bool should_block_udp_dest(int fd, const struct sockaddr *dest) {
     struct sockaddr_storage peer;
     socklen_t peer_len = (socklen_t)sizeof(peer);
     const struct sockaddr *target = dest;
+    socklen_t target_len = dest_len;
     if (target == NULL) {
-        if (getpeername(fd, (struct sockaddr *)&peer, &peer_len) == 0) {
+        if (getpeername(fd, (struct sockaddr *)&peer, &peer_len) == 0 &&
+            is_valid_inet_sockaddr((const struct sockaddr *)&peer, peer_len)) {
             target = (const struct sockaddr *)&peer;
+            target_len = peer_len;
         } else {
             return false;
         }
     }
 
-    if (target->sa_family != AF_INET && target->sa_family != AF_INET6) {
-        return false;
-    }
     if (himalaya_is_loopback_addr(target)) {
         return false;
     }
     /* Always block non-loopback UDP DNS (port 53), even when destination is in NO_PROXY (e.g., LAN gateway) */
+    bool blocked = false;
     if (himalaya_sockaddr_port(target) == 53u) {
-        return true;
+        blocked = true;
+    } else {
+        const char *no_proxy = getenv(HIMALAYA_ENV_NO_PROXY);
+        if (!himalaya_no_proxy_match_addr(no_proxy, target)) {
+            blocked = true;
+        }
     }
-    const char *no_proxy = getenv(HIMALAYA_ENV_NO_PROXY);
-    if (himalaya_no_proxy_match_addr(no_proxy, target)) {
-        return false;
+    if (blocked && resolved_out != NULL) {
+        memset(resolved_out, 0, sizeof(*resolved_out));
+        size_t copy_sz = (size_t)target_len;
+        if (copy_sz > sizeof(*resolved_out)) {
+            copy_sz = sizeof(*resolved_out);
+        }
+        memcpy(resolved_out, target, copy_sz);
     }
-    return true;
+    return blocked;
 }
 
 static bool is_proxy_self_addr(
@@ -870,11 +1279,13 @@ static void reset_socket_after_handshake_failure(
 
 /* =========================== Interposed Functions =========================== */
 
-static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
-    if (g_in_interpose > 0 || addr == NULL) {
-        return connect(fd, addr, addrlen);
-    }
-    if (addr->sa_family != AF_INET && addr->sa_family != AF_INET6) {
+static int himalaya_connect_internal(
+    int fd,
+    const struct sockaddr *addr,
+    socklen_t addrlen,
+    uint8_t extra_flags
+) {
+    if (g_in_interpose > 0 || !is_valid_inet_sockaddr(addr, addrlen)) {
         return connect(fd, addr, addrlen);
     }
 
@@ -889,7 +1300,9 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
 
     /* Block external UDP/QUIC and non-loopback UDP DNS when requested */
     if (socktype == SOCK_DGRAM) {
-        if (should_block_udp_dest(fd, addr)) {
+        struct sockaddr_storage blocked_sa;
+        if (should_block_udp_dest(fd, addr, addrlen, &blocked_sa)) {
+            telem_emit_udp_blocked((const struct sockaddr *)&blocked_sa, extra_flags);
             g_in_interpose--;
             errno = EACCES;
             return -1;
@@ -934,24 +1347,63 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
     char fake_host[FAKEIP_HOST_MAX];
     const char *domain_ptr = NULL;
     uint32_t target_v4 = 0;
+    uint32_t fake_ip_for_telem = 0;
+    uint8_t telem_flags = extra_flags;
     if (himalaya_extract_v4(addr, &target_v4)) {
         if (fakeip_reverse_lookup(target_v4, fake_host, sizeof(fake_host))) {
             domain_ptr = fake_host;
+            fake_ip_for_telem = target_v4;
+            telem_flags |= HIMALAYA_TELEM_FLAG_HAS_FAKEIP;
         }
     }
+
+    uint16_t dest_port = himalaya_sockaddr_port(addr);
+    char dest_ip_buf[64];
+    dest_ip_buf[0] = '\0';
+    if (domain_ptr == NULL && !telem_is_backed_off_now()) {
+        format_sockaddr_ip(addr, dest_ip_buf, sizeof(dest_ip_buf));
+    }
+    const char *telem_target = (domain_ptr != NULL) ? domain_ptr : dest_ip_buf;
 
     const char *no_proxy = getenv(HIMALAYA_ENV_NO_PROXY);
     if (domain_ptr == NULL && himalaya_no_proxy_match_addr(no_proxy, addr)) {
         int rc = connect(fd, addr, addrlen);
+        int conn_errno = errno;
+        int reported_err = (rc == 0 || conn_errno == EINPROGRESS) ? 0 : conn_errno;
+        himalaya_telem_emit(
+            HIMALAYA_TELEM_KIND_TCP_DIRECT,
+            HIMALAYA_TELEM_PHASE_NO_PROXY,
+            telem_flags,
+            reported_err,
+            0u,
+            0u,
+            dest_port,
+            telem_target,
+            NULL
+        );
         g_in_interpose--;
+        errno = conn_errno;
         return rc;
     }
 
     if (!proxy_resolved) {
+        himalaya_telem_emit(
+            HIMALAYA_TELEM_KIND_TCP_ERROR,
+            HIMALAYA_TELEM_PHASE_PROXY_RESOLVE,
+            telem_flags,
+            ECONNREFUSED,
+            0u,
+            fake_ip_for_telem,
+            dest_port,
+            telem_target,
+            proxy_host
+        );
         g_in_interpose--;
         errno = ECONNREFUSED;
         return -1;
     }
+
+    int64_t start_ms = g_telem_enabled ? himalaya_monotonic_ms() : 0;
 
     int orig_fl = fcntl(fd, F_GETFL, 0);
     int orig_fd_flags = fcntl(fd, F_GETFD, 0);
@@ -986,6 +1438,17 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
         } else {
             proxy_fd = socket(proxy_ss.ss_family, SOCK_STREAM, 0);
             if (proxy_fd < 0) {
+                himalaya_telem_emit(
+                    HIMALAYA_TELEM_KIND_TCP_ERROR,
+                    HIMALAYA_TELEM_PHASE_FD_SWAP,
+                    telem_flags,
+                    ECONNREFUSED,
+                    0u,
+                    fake_ip_for_telem,
+                    dest_port,
+                    telem_target,
+                    "socket_v6_fallback"
+                );
                 g_in_interpose--;
                 errno = ECONNREFUSED;
                 return -1;
@@ -995,6 +1458,17 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
     } else if (addr->sa_family != proxy_ss.ss_family) {
         proxy_fd = socket(proxy_ss.ss_family, SOCK_STREAM, 0);
         if (proxy_fd < 0) {
+            himalaya_telem_emit(
+                HIMALAYA_TELEM_KIND_TCP_ERROR,
+                HIMALAYA_TELEM_PHASE_FD_SWAP,
+                telem_flags,
+                ECONNREFUSED,
+                0u,
+                fake_ip_for_telem,
+                dest_port,
+                telem_target,
+                "socket_family_swap"
+            );
             g_in_interpose--;
             errno = ECONNREFUSED;
             return -1;
@@ -1041,6 +1515,22 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
         } else if (changed_orig_fl) {
             (void)fcntl(fd, F_SETFL, orig_fl);
         }
+        uint32_t elapsed = 0u;
+        if (g_telem_enabled) {
+            int64_t diff = himalaya_monotonic_ms() - start_ms;
+            elapsed = (diff > 0) ? (uint32_t)diff : 0u;
+        }
+        himalaya_telem_emit(
+            HIMALAYA_TELEM_KIND_TCP_ERROR,
+            HIMALAYA_TELEM_PHASE_PROXY_TCP_CONNECT,
+            telem_flags,
+            saved_errno,
+            elapsed,
+            fake_ip_for_telem,
+            dest_port,
+            telem_target,
+            proxy_host
+        );
         g_in_interpose--;
         errno = saved_errno;
         return -1;
@@ -1054,6 +1544,22 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
         } else {
             reset_socket_after_handshake_failure(fd, addr->sa_family, SOCK_STREAM, orig_fl, orig_fd_flags);
         }
+        uint32_t elapsed = 0u;
+        if (g_telem_enabled) {
+            int64_t diff = himalaya_monotonic_ms() - start_ms;
+            elapsed = (diff > 0) ? (uint32_t)diff : 0u;
+        }
+        himalaya_telem_emit(
+            HIMALAYA_TELEM_KIND_TCP_ERROR,
+            HIMALAYA_TELEM_PHASE_SOCKS5_HANDSHAKE,
+            telem_flags,
+            hs_errno,
+            elapsed,
+            fake_ip_for_telem,
+            dest_port,
+            telem_target,
+            proxy_host
+        );
         g_in_interpose--;
         errno = hs_errno;
         return -1;
@@ -1067,7 +1573,19 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
             (void)fcntl(proxy_fd, F_SETFD, orig_fd_flags);
         }
         if (dup2(proxy_fd, fd) < 0) {
+            int dup_err = errno;
             (void)close(proxy_fd);
+            himalaya_telem_emit(
+                HIMALAYA_TELEM_KIND_TCP_ERROR,
+                HIMALAYA_TELEM_PHASE_FD_SWAP,
+                telem_flags,
+                dup_err,
+                0u,
+                fake_ip_for_telem,
+                dest_port,
+                telem_target,
+                "dup2"
+            );
             g_in_interpose--;
             errno = ECONNREFUSED;
             return -1;
@@ -1077,8 +1595,28 @@ static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrl
         (void)fcntl(fd, F_SETFL, orig_fl);
     }
 
+    if (g_telem_enabled) {
+        int64_t diff = himalaya_monotonic_ms() - start_ms;
+        uint32_t elapsed = (diff > 0) ? (uint32_t)diff : 0u;
+        himalaya_telem_emit(
+            HIMALAYA_TELEM_KIND_TCP_PROXY,
+            HIMALAYA_TELEM_PHASE_SOCKS5_HANDSHAKE,
+            telem_flags,
+            0,
+            elapsed,
+            fake_ip_for_telem,
+            dest_port,
+            telem_target,
+            NULL
+        );
+    }
+
     g_in_interpose--;
     return 0;
+}
+
+static int himalaya_connect(int fd, const struct sockaddr *addr, socklen_t addrlen) {
+    return himalaya_connect_internal(fd, addr, addrlen, 0u);
 }
 
 static int himalaya_connectx(
@@ -1097,7 +1635,7 @@ static int himalaya_connectx(
 
     const struct sockaddr *dst = endpoints->sae_dstaddr;
     socklen_t dstlen = endpoints->sae_dstaddrlen;
-    if (dst->sa_family != AF_INET && dst->sa_family != AF_INET6) {
+    if (!is_valid_inet_sockaddr(dst, dstlen)) {
         return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
     }
 
@@ -1108,7 +1646,11 @@ static int himalaya_connectx(
     }
 
     if (socktype == SOCK_DGRAM) {
-        if (should_block_udp_dest(s, dst)) {
+        struct sockaddr_storage blocked_sa;
+        if (should_block_udp_dest(s, dst, dstlen, &blocked_sa)) {
+            g_in_interpose++;
+            telem_emit_udp_blocked((const struct sockaddr *)&blocked_sa, HIMALAYA_TELEM_FLAG_CONNECTX);
+            g_in_interpose--;
             errno = EACCES;
             return -1;
         }
@@ -1124,7 +1666,7 @@ static int himalaya_connectx(
         return connectx(s, endpoints, associd, flags, iov, iovcnt, len, connid);
     }
 
-    int rc = himalaya_connect(s, dst, dstlen);
+    int rc = himalaya_connect_internal(s, dst, dstlen, HIMALAYA_TELEM_FLAG_CONNECTX);
     if (rc != 0) {
         return rc;
     }
@@ -1192,11 +1734,45 @@ static int himalaya_getaddrinfo(
 
     const char *no_proxy = getenv(HIMALAYA_ENV_NO_PROXY);
     if (himalaya_no_proxy_match_host(no_proxy, node)) {
+        if (!telem_is_backed_off_now()) {
+            int saved_errno = errno;
+            g_in_interpose++;
+            himalaya_telem_emit(
+                HIMALAYA_TELEM_KIND_DNS_DIRECT,
+                HIMALAYA_TELEM_PHASE_NO_PROXY,
+                0u,
+                0,
+                0u,
+                0u,
+                parse_service_port(service),
+                node,
+                NULL
+            );
+            g_in_interpose--;
+            errno = saved_errno;
+        }
         return getaddrinfo(node, service, hints, res);
     }
 
     /* Block explicit AF_INET6 DNS resolution for proxied hosts to prevent AAAA leak & ::/0 reject */
     if (hints != NULL && hints->ai_family == AF_INET6) {
+        if (!telem_is_backed_off_now()) {
+            int saved_errno = errno;
+            g_in_interpose++;
+            himalaya_telem_emit(
+                HIMALAYA_TELEM_KIND_DNS_BLOCKED_V6,
+                HIMALAYA_TELEM_PHASE_NONE,
+                0u,
+                EAI_NONAME,
+                0u,
+                0u,
+                parse_service_port(service),
+                node,
+                "AAAA_blocked"
+            );
+            g_in_interpose--;
+            errno = saved_errno;
+        }
         return EAI_NONAME;
     }
 
@@ -1207,8 +1783,20 @@ static int himalaya_getaddrinfo(
     g_in_interpose++;
 
     char norm_host[FAKEIP_HOST_MAX];
-    uint32_t fake_ip = fakeip_alloc_or_lookup(node, norm_host, sizeof(norm_host));
+    bool fakeip_wrapped = false;
+    uint32_t fake_ip = fakeip_alloc_or_lookup(node, norm_host, sizeof(norm_host), &fakeip_wrapped);
     if (fake_ip == 0) {
+        himalaya_telem_emit(
+            HIMALAYA_TELEM_KIND_DNS_ERROR,
+            HIMALAYA_TELEM_PHASE_NONE,
+            0u,
+            EAI_NONAME,
+            0u,
+            0u,
+            0u,
+            node,
+            "invalid_host"
+        );
         g_in_interpose--;
         return EAI_NONAME;
     }
@@ -1218,6 +1806,17 @@ static int himalaya_getaddrinfo(
     SynthAddrInfoSlot *slot = synth_slot_alloc();
     if (slot == NULL) {
         /* Fail-Closed: NEVER fall back to system DNS when synthetic slots are exhausted */
+        himalaya_telem_emit(
+            HIMALAYA_TELEM_KIND_DNS_ERROR,
+            HIMALAYA_TELEM_PHASE_SYNTH_EXHAUSTED,
+            HIMALAYA_TELEM_FLAG_HAS_FAKEIP,
+            EAI_AGAIN,
+            0u,
+            fake_ip,
+            port,
+            norm_host,
+            "synth_slots_exhausted"
+        );
         g_in_interpose--;
         return EAI_AGAIN;
     }
@@ -1246,6 +1845,18 @@ static int himalaya_getaddrinfo(
         slot->ai.ai_canonname = NULL;
     }
 
+    himalaya_telem_emit(
+        HIMALAYA_TELEM_KIND_DNS_FAKEIP,
+        fakeip_wrapped ? HIMALAYA_TELEM_PHASE_FAKEIP_WRAP : HIMALAYA_TELEM_PHASE_NONE,
+        HIMALAYA_TELEM_FLAG_HAS_FAKEIP,
+        0,
+        0u,
+        fake_ip,
+        port,
+        norm_host,
+        fakeip_wrapped ? "fakeip_ring_wrap" : NULL
+    );
+
     *res = &slot->ai;
     g_in_interpose--;
     return 0;
@@ -1269,9 +1880,15 @@ static ssize_t himalaya_sendto(
     const struct sockaddr *dest_addr,
     socklen_t addrlen
 ) {
-    if (g_in_interpose == 0 && should_block_udp_dest(fd, dest_addr)) {
-        errno = EACCES;
-        return -1;
+    if (g_in_interpose == 0 && (dest_addr == NULL || is_valid_inet_sockaddr(dest_addr, addrlen))) {
+        struct sockaddr_storage blocked_sa;
+        if (should_block_udp_dest(fd, dest_addr, addrlen, &blocked_sa)) {
+            g_in_interpose++;
+            telem_emit_udp_blocked((const struct sockaddr *)&blocked_sa, 0u);
+            g_in_interpose--;
+            errno = EACCES;
+            return -1;
+        }
     }
     return sendto(fd, buf, len, flags, dest_addr, addrlen);
 }
@@ -1279,9 +1896,16 @@ static ssize_t himalaya_sendto(
 static ssize_t himalaya_sendmsg(int fd, const struct msghdr *msg, int flags) {
     if (g_in_interpose == 0 && msg != NULL) {
         const struct sockaddr *dest = (const struct sockaddr *)msg->msg_name;
-        if (should_block_udp_dest(fd, dest)) {
-            errno = EACCES;
-            return -1;
+        socklen_t dest_len = msg->msg_namelen;
+        if (dest == NULL || is_valid_inet_sockaddr(dest, dest_len)) {
+            struct sockaddr_storage blocked_sa;
+            if (should_block_udp_dest(fd, dest, dest_len, &blocked_sa)) {
+                g_in_interpose++;
+                telem_emit_udp_blocked((const struct sockaddr *)&blocked_sa, 0u);
+                g_in_interpose--;
+                errno = EACCES;
+                return -1;
+            }
         }
     }
     return sendmsg(fd, msg, flags);
@@ -1304,7 +1928,15 @@ static ssize_t himalaya_sendmsg_x(int fd, const struct himalaya_msghdr_x *msgp, 
     if (g_in_interpose == 0 && msgp != NULL) {
         for (u_int i = 0; i < cnt; i++) {
             const struct sockaddr *dest = (const struct sockaddr *)msgp[i].msg_name;
-            if (should_block_udp_dest(fd, dest)) {
+            socklen_t dest_len = msgp[i].msg_namelen;
+            if (dest != NULL && !is_valid_inet_sockaddr(dest, dest_len)) {
+                continue;
+            }
+            struct sockaddr_storage blocked_sa;
+            if (should_block_udp_dest(fd, dest, dest_len, &blocked_sa)) {
+                g_in_interpose++;
+                telem_emit_udp_blocked((const struct sockaddr *)&blocked_sa, 0u);
+                g_in_interpose--;
                 errno = EACCES;
                 return -1;
             }
@@ -1321,13 +1953,21 @@ static int himalaya_posix_spawn(
     char *const argv[restrict],
     char *const envp[restrict]
 ) {
-    if (envp == NULL || should_preserve_dylib(path)) {
+    if (envp == NULL) {
+        return posix_spawn(pid, path, file_actions, attrp, argv, envp);
+    }
+    if (should_preserve_dylib(path)) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_PRESERVED,
+            path_basename_ptr(path),
+            path
+        );
         return posix_spawn(pid, path, file_actions, attrp, argv, envp);
     }
 
-    bool has_dyld = false;
-    size_t count = count_env_and_check_dyld(envp, &has_dyld);
-    if (!has_dyld) {
+    bool has_strip_target = false;
+    size_t count = count_env_and_check_dyld(envp, &has_strip_target);
+    if (!has_strip_target) {
         return posix_spawn(pid, path, file_actions, attrp, argv, envp);
     }
 
@@ -1346,10 +1986,20 @@ static int himalaya_posix_spawn(
     }
 
     char dyld_buf[8192];
-    bool modified = filter_env_array(envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL);
+    bool dyld_stripped = false;
+    bool modified = filter_env_array(
+        envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL, &dyld_stripped
+    );
     char *const *call_env = modified ? (char *const *)target_env : envp;
 
     int rc = posix_spawn(pid, path, file_actions, attrp, argv, call_env);
+    if (rc == 0 && dyld_stripped) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_STRIPPED,
+            path_basename_ptr(path),
+            path
+        );
+    }
     if (heap_env != NULL) {
         int saved_errno = errno;
         free(heap_env);
@@ -1377,12 +2027,17 @@ static int himalaya_posix_spawnp(
     errno = saved_errno;
 
     if (preserve) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_PRESERVED,
+            path_basename_ptr(candidate),
+            candidate
+        );
         return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
     }
 
-    bool has_dyld = false;
-    size_t count = count_env_and_check_dyld(envp, &has_dyld);
-    if (!has_dyld) {
+    bool has_strip_target = false;
+    size_t count = count_env_and_check_dyld(envp, &has_strip_target);
+    if (!has_strip_target) {
         return posix_spawnp(pid, file, file_actions, attrp, argv, envp);
     }
 
@@ -1401,10 +2056,21 @@ static int himalaya_posix_spawnp(
     }
 
     char dyld_buf[8192];
-    bool modified = filter_env_array(envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL);
+    bool dyld_stripped = false;
+    bool modified = filter_env_array(
+        envp, target_env, target_cap, dyld_buf, sizeof(dyld_buf), NULL, &dyld_stripped
+    );
     char *const *call_env = modified ? (char *const *)target_env : envp;
 
     int rc = posix_spawnp(pid, file, file_actions, attrp, argv, call_env);
+    if (rc == 0 && dyld_stripped) {
+        const char *reported = found ? candidate : file;
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_STRIPPED,
+            path_basename_ptr(reported),
+            reported
+        );
+    }
     if (heap_env != NULL) {
         int err_after = errno;
         free(heap_env);
@@ -1414,7 +2080,15 @@ static int himalaya_posix_spawnp(
 }
 
 static int himalaya_execve(const char *path, char *const argv[], char *const envp[]) {
-    if (envp == NULL || should_preserve_dylib(path)) {
+    if (envp == NULL) {
+        return execve(path, argv, envp);
+    }
+    if (should_preserve_dylib(path)) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_PRESERVED,
+            path_basename_ptr(path),
+            path
+        );
         return execve(path, argv, envp);
     }
 
@@ -1434,6 +2108,11 @@ static int himalaya_execve(const char *path, char *const argv[], char *const env
 
 static int himalaya_execv(const char *path, char *const argv[]) {
     if (should_preserve_dylib(path)) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_PRESERVED,
+            path_basename_ptr(path),
+            path
+        );
         return execv(path, argv);
     }
 
@@ -1459,10 +2138,15 @@ static int himalaya_execvp(const char *file, char *const argv[]) {
     char candidate[PATH_MAX];
     bool found = resolve_executable_in_path(file, NULL, true, candidate, sizeof(candidate));
     if (!found) {
-        errno = saved_errno;
-        return execvp(file, argv);
+        errno = ENOENT;
+        return -1;
     }
     if (should_preserve_dylib(candidate)) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_PRESERVED,
+            path_basename_ptr(candidate),
+            candidate
+        );
         errno = saved_errno;
         return execvp(file, argv);
     }
@@ -1490,10 +2174,15 @@ static int himalaya_execvP(const char *file, const char *search_path, char *cons
     char candidate[PATH_MAX];
     bool found = resolve_executable_in_path(file, search_path, false, candidate, sizeof(candidate));
     if (!found) {
-        errno = saved_errno;
-        return execvP(file, search_path, argv);
+        errno = ENOENT;
+        return -1;
     }
     if (should_preserve_dylib(candidate)) {
+        himalaya_telem_emit_fork_safe(
+            HIMALAYA_TELEM_KIND_EXEC_PRESERVED,
+            path_basename_ptr(candidate),
+            candidate
+        );
         errno = saved_errno;
         return execvP(file, search_path, argv);
     }

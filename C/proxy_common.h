@@ -39,6 +39,64 @@
 #define HIMALAYA_ENV_APP_BUNDLE_ROOT "HIMALAYA_APP_BUNDLE_ROOT"
 #define HIMALAYA_ENV_SKIP_CHROMIUM_FLAGS "HIMALAYA_SKIP_CHROMIUM_FLAGS"
 #define HIMALAYA_ENV_LAUNCH_ID "HIMALAYA_LAUNCH_ID"
+#define HIMALAYA_ENV_TELEMETRY_SOCK "HIMALAYA_TELEMETRY_SOCK"
+#define HIMALAYA_ENV_TELEMETRY_TOKEN "HIMALAYA_TELEMETRY_TOKEN"
+
+/* Fixed-size 256-byte C11 binary telemetry packet (AF_UNIX SOCK_DGRAM, little-endian Darwin ABI) */
+#define HIMALAYA_TELEM_MAGIC   0x484D5431u /* "HMT1" */
+#define HIMALAYA_TELEM_VERSION 1u
+
+enum {
+    HIMALAYA_TELEM_KIND_TCP_PROXY      = 1,
+    HIMALAYA_TELEM_KIND_TCP_DIRECT     = 2,
+    HIMALAYA_TELEM_KIND_TCP_ERROR      = 3,
+    HIMALAYA_TELEM_KIND_DNS_FAKEIP     = 4,
+    HIMALAYA_TELEM_KIND_DNS_DIRECT     = 5,
+    HIMALAYA_TELEM_KIND_DNS_BLOCKED_V6 = 6,
+    HIMALAYA_TELEM_KIND_DNS_ERROR      = 7,
+    HIMALAYA_TELEM_KIND_UDP_BLOCKED    = 8,
+    HIMALAYA_TELEM_KIND_EXEC_PRESERVED = 9,
+    HIMALAYA_TELEM_KIND_EXEC_STRIPPED  = 10
+};
+
+enum {
+    HIMALAYA_TELEM_PHASE_NONE              = 0,
+    HIMALAYA_TELEM_PHASE_PROXY_RESOLVE     = 1,
+    HIMALAYA_TELEM_PHASE_PROXY_TCP_CONNECT = 2,
+    HIMALAYA_TELEM_PHASE_SOCKS5_HANDSHAKE  = 3,
+    HIMALAYA_TELEM_PHASE_FD_SWAP           = 4,
+    HIMALAYA_TELEM_PHASE_FAKEIP_WRAP       = 5,
+    HIMALAYA_TELEM_PHASE_SYNTH_EXHAUSTED   = 6,
+    HIMALAYA_TELEM_PHASE_UDP_DNS53         = 7,
+    HIMALAYA_TELEM_PHASE_UDP_QUIC          = 8,
+    HIMALAYA_TELEM_PHASE_UDP_OTHER         = 9,
+    HIMALAYA_TELEM_PHASE_NO_PROXY          = 10
+};
+
+#define HIMALAYA_TELEM_FLAG_CONNECTX   (1u << 0)
+#define HIMALAYA_TELEM_FLAG_HAS_FAKEIP (1u << 1)
+
+typedef struct {
+    uint32_t magic;
+    uint8_t version;
+    uint8_t kind;
+    uint8_t phase;
+    uint8_t flags;
+    uint64_t token;
+    uint64_t timestamp_ms;
+    int32_t pid;
+    int32_t err_no;
+    uint32_t latency_ms;
+    uint32_t suppressed_count;
+    uint32_t fake_ip_v4;
+    uint16_t port;
+    uint16_t reserved;
+    char proc_name[24];
+    char target[128];
+    char detail[56];
+} HimalayaTelemPacket;
+
+_Static_assert(sizeof(HimalayaTelemPacket) == 256, "HimalayaTelemPacket must be exactly 256 bytes");
 
 /* SOCKS5 probe failure reasons */
 enum {

@@ -276,6 +276,8 @@ struct DesignSystemContractTests {
             ("HimalayaButtons.swift", "public struct QuickFillPillButton"),
             ("HimalayaButtons.swift", "public struct HimalayaIconButton"),
             ("HimalayaButtons.swift", "public struct HimalayaMenuButton"),
+            ("HimalayaButtons.swift", "public struct HimalayaIconMenuButton"),
+            ("HimalayaButtons.swift", "public struct HimalayaDestructiveButton"),
             ("HimalayaStatusPill.swift", "private struct StatusPillContent"),
             ("HimalayaFormRows.swift", "public struct HimalayaInputChromeModifier"),
             ("HimalayaSegmentedControl.swift", "private struct SegmentOptionButton")
@@ -808,5 +810,59 @@ struct DesignSystemContractTests {
 
         let tableBlock = try #require(structBlock(named: "private struct UsageModelsTableSectionView", in: viewSource))
         #expect(tableBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageModelsTableSectionView must virtualize model rows with LazyVStack")
+    }
+
+    @Test("Injection monitor drawer enforces zero raw ScrollView, 34pt/44pt order, fixed-height NSTableView, and DisplayLink safety")
+    func verifyInjectionMonitorDrawerContract() throws {
+        let drawerURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/InjectionMonitorDrawerView.swift")
+        let source = try String(contentsOf: drawerURL, encoding: .utf8)
+
+        let rawScrollPattern = try Regex(#"\bScrollView\s*[\(\{]"#)
+        #expect(source.firstMatch(of: rawScrollPattern) == nil, "Drawer must not use raw SwiftUI ScrollView")
+        #expect(!source.contains(".brightness("), "Drawer must not use .brightness()")
+        #expect(!source.contains("repeatForever"), "Drawer must not run unconditional repeatForever animations")
+        #expect(source.contains("HimalayaOverlayScroller.enforce"), "Drawer table must enforce overlay scrollers")
+        #expect(source.contains("usesAutomaticRowHeights = false"), "Drawer table must use fixed row heights")
+        #expect(source.contains("ForEach(filterOptions) { @Sendable"), "Filter menu ForEach must be @Sendable for DisplayLink safety")
+        #expect(source.contains("InjectionDrawerState"), "Drawer visibility must be governed by explicit InjectionDrawerState")
+        #expect(!source.contains("var isLoading"), "Drawer ViewModel must not use loose isLoading flags")
+        #expect(!source.contains("var hasError"), "Drawer ViewModel must not use loose hasError flags")
+
+        #expect(source.contains("CATransaction.setDisableActions(true)"), "Drawer table must disable implicit CALayer animations to prevent refresh/click flicker")
+        #expect(source.contains("tableView.beginUpdates()"), "Drawer table must use incremental beginUpdates() on live ticks")
+        #expect(source.contains("func copy(_ sender: Any?)"), "Drawer table must implement AppKit copy(_:) for Cmd+C")
+        #expect(source.contains("performKeyEquivalent(with event: NSEvent)"), "Drawer table must handle Cmd+C key equivalents")
+
+        for marker in ["struct InjectionMonitorTriggerButton", "private struct InjectionErrorsOnlyButton"] {
+            let block = try #require(structBlock(named: marker, in: source))
+            let fh = try #require(block.range(of: "height: HimalayaControlHeight.standard")?.lowerBound)
+            let bg = try #require(block.range(of: ".background(")?.lowerBound)
+            let ov = try #require(block.range(of: ".overlay(")?.lowerBound)
+            let ht = try #require(block.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
+            #expect(fh < bg, "\(marker): 34pt height MUST precede .background")
+            #expect(bg < ov, "\(marker): .background MUST precede .overlay")
+            #expect(ov < ht, "\(marker): 44pt hit target MUST follow .overlay")
+            #expect(block.contains(".focusEffectDisabled()"), "\(marker): must disable default focus ring")
+        }
+    }
+
+    @Test("Antigravity uninstall confirmation sheet enforces HimalayaScrollView, explicit state machine, and zero raw patterns")
+    func verifyAntigravityUninstallSheetContract() throws {
+        let sheetURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityUninstallSheetView.swift")
+        let source = try String(contentsOf: sheetURL, encoding: .utf8)
+
+        let rawScrollPattern = try Regex(#"\bScrollView\s*[\(\{]"#)
+        #expect(source.firstMatch(of: rawScrollPattern) == nil, "Uninstall sheet must not use raw ScrollView")
+        #expect(source.contains("HimalayaScrollView {"), "Uninstall sheet must use HimalayaScrollView")
+        #expect(!source.contains(".brightness("), "Uninstall sheet must not use .brightness()")
+        #expect(!source.contains("Binding("), "Uninstall sheet must not construct inline Binding(get:set:)")
+        #expect(!source.contains("Group {"), "Uninstall sheet must not use redundant Group wrappers")
+        #expect(!source.contains("Canvas {"), "Uninstall sheet must not use Canvas")
+        #expect(source.contains("HimalayaDestructiveButton("), "Uninstall sheet must use design-system HimalayaDestructiveButton")
+
+        let moduleURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift")
+        let moduleSource = try String(contentsOf: moduleURL, encoding: .utf8)
+        #expect(moduleSource.contains("HimalayaIconMenuButton("), "Antigravity runtime row must use HimalayaIconMenuButton for Clean Build / Uninstall")
+        #expect(moduleSource.contains("AntigravityUninstallSheetView("), "AntigravityModuleView must present AntigravityUninstallSheetView")
     }
 }
