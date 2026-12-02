@@ -114,6 +114,22 @@ public enum GitHubReleaseUpdater {
     private static let streamChunkSize = 64 * 1024
     private static let logSource = "GitHubReleaseUpdater"
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "GitHubReleaseUpdater")
+    /// Process-wide Zero-Double-Swap mutex keyed by `targetAppURL.standardizedFileURL.path`.
+    /// Prevents concurrent or duplicate atomic replacement between relaunch swap and sync-on-quit swap
+    /// for the same application bundle while keeping isolated temporary bundle tests independent.
+    private static let activeSwapTargetPaths = OSAllocatedUnfairLock<Set<String>>(initialState: [])
+
+    private static func tryClaimSwapTarget(path: String) -> Bool {
+        activeSwapTargetPaths.withLock { paths in
+            paths.insert(path).inserted
+        }
+    }
+
+    private static func releaseSwapTarget(path: String) {
+        activeSwapTargetPaths.withLock { paths in
+            _ = paths.remove(path)
+        }
+    }
 
     public static var currentArchitecture: String {
         #if arch(arm64)
@@ -869,6 +885,23 @@ public enum GitHubReleaseUpdater {
             return false
         }
 
+        let swapLockKey = targetAppURL.path
+        guard tryClaimSwapTarget(path: swapLockKey) else {
+            AppLogCenter.shared.info(
+                category: .app,
+                source: logSource,
+                "Skipped sync-on-quit swap: an atomic update swap is already in progress or completed for \(targetAppURL.lastPathComponent)"
+            )
+            return false
+        }
+
+        var swapCommitted = false
+        defer {
+            if !swapCommitted {
+                releaseSwapTarget(path: swapLockKey)
+            }
+        }
+
         do {
             try AtomicFileStore.rejectIfSymlink(at: standardizedStagingRoot)
             try AtomicFileStore.rejectIfSymlink(at: standardizedStagedURL)
@@ -883,6 +916,7 @@ public enum GitHubReleaseUpdater {
                 backupItemName: nil,
                 options: [.usingNewMetadataOnly]
             )
+            swapCommitted = true
             if Darwin.utimes(targetAppURL.path, nil) != 0 {
                 logger.debug("utimes failed after sync-on-quit swap (errno \(errno))")
             }
@@ -1001,9 +1035,36 @@ public enum GitHubReleaseUpdater {
         )
         do {
             try AtomicFileStore.writeAtomically(Data(scriptText.utf8), to: scriptURL, permissions: 0o700)
+        } catch {
+            removeItemIfExists(at: scriptURL, label: "failed swap script")
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "Failed writing atomic swap script: \(error.localizedDescription)"
+            )
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(error.localizedDescription)
+        }
+
+        do {
+            try Task.checkCancellation()
+        } catch {
+            removeItemIfExists(at: scriptURL, label: "cancelled swap script")
+            throw error
+        }
+
+        let swapLockKey = targetAppURL.path
+        guard tryClaimSwapTarget(path: swapLockKey) else {
+            removeItemIfExists(at: scriptURL, label: "blocked duplicate swap script")
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(
+                "An atomic update swap is already in progress or completed for this application bundle"
+            )
+        }
+
+        do {
             try launchDetachedShellScript(at: scriptURL, logFileURL: logFileURL)
             swapLaunched = true
         } catch {
+            releaseSwapTarget(path: swapLockKey)
             removeItemIfExists(at: scriptURL, label: "failed swap script")
             AppLogCenter.shared.error(
                 category: .app,
@@ -2127,9 +2188,11 @@ public enum GitHubReleaseUpdater {
         }
         defer { _ = posix_spawnattr_destroy(&attr) }
 
-        let flagsStatus = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID))
+        let flagsStatus = posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETSID | POSIX_SPAWN_CLOEXEC_DEFAULT))
         guard flagsStatus == 0 else {
-            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed("posix_spawnattr_setflags(SETSID) failed (\(flagsStatus))")
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(
+                "posix_spawnattr_setflags(SETSID|CLOEXEC_DEFAULT) failed (\(flagsStatus))"
+            )
         }
 
         var fileActions: posix_spawn_file_actions_t?
@@ -2165,18 +2228,19 @@ public enum GitHubReleaseUpdater {
         }
 
         // Minimal clean environment to prevent DYLD_* or caller PATH injection.
-        var argv: [UnsafeMutablePointer<CChar>?] = [
-            strdup("/bin/sh"),
-            strdup(scriptURL.path),
-            nil
-        ]
-        var envp: [UnsafeMutablePointer<CChar>?] = [
-            strdup("PATH=/usr/bin:/bin"),
-            nil
-        ]
+        let shellArg = strdup("/bin/sh")
+        let scriptArg = strdup(scriptURL.path)
+        let pathEnv = strdup("PATH=/usr/bin:/bin")
+        var argv: [UnsafeMutablePointer<CChar>?] = [shellArg, scriptArg, nil]
+        var envp: [UnsafeMutablePointer<CChar>?] = [pathEnv, nil]
         defer {
             for ptr in argv where ptr != nil { free(ptr) }
             for ptr in envp where ptr != nil { free(ptr) }
+        }
+        guard shellArg != nil, scriptArg != nil, pathEnv != nil else {
+            throw GitHubReleaseUpdaterError.swapScriptLaunchFailed(
+                "Failed allocating posix_spawn argument/environment strings (strdup returned nil)"
+            )
         }
 
         var childPID: pid_t = 0
