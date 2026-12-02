@@ -88,10 +88,10 @@ public final class AppUpdateViewModel {
         self.lastObservedProxyPolicy = preferencesController?.updateProxyPolicy ?? .automatic
         self.currentVersion = overrideVersion
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
-            ?? "0.6.0"
+            ?? "0.6.1"
         self.currentBuild = overrideBuild
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String)
-            ?? "60"
+            ?? "61"
         if let overrideState {
             self.machine = AppUpdateMachine(initialState: overrideState)
             switch overrideState {
