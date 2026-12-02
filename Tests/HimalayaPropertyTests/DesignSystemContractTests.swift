@@ -136,6 +136,21 @@ struct DesignSystemContractTests {
         let secondaryFull = HimalayaSecondaryButton("Open", systemImage: "macwindow", fullWidth: true) {}
         #expect(secondaryFull.fullWidth)
 
+        let iconDefault = HimalayaIconButton(systemImage: "arrow.triangle.2.circlepath", helpText: "Check") {}
+        #expect(!iconDefault.isLoading)
+        #expect(!iconDefault.isConfirmed)
+        #expect(!iconDefault.isDisabled)
+
+        let iconBusy = HimalayaIconButton(
+            systemImage: "arrow.triangle.2.circlepath",
+            helpText: "Check",
+            isLoading: true,
+            isDisabled: true
+        ) {}
+        #expect(iconBusy.isLoading)
+        #expect(!iconBusy.isConfirmed)
+        #expect(iconBusy.isDisabled)
+
         let compactPill = StatusPill(tone: .green, text: "2081 · Ready", compact: true)
         #expect(compactPill.compact)
 

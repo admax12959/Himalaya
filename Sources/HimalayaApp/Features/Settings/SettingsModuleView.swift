@@ -290,6 +290,7 @@ private struct SettingsUpdateStatusRowView: View {
         let showProgressBar = viewModel.isDownloading
             || viewModel.isLaunchingRelaunchSwap
             || viewModel.isRelaunchScheduled
+        let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 12) {
@@ -347,7 +348,7 @@ private struct SettingsUpdateStatusRowView: View {
                                 viewModel.relaunchToApplyStagedUpdate()
                             }
                         }
-                    } else if viewModel.isStagedReady {
+                    } else if hasStagedBundle {
                         HimalayaPrimaryButton(
                             l10n.restartToUpdate,
                             systemImage: "arrow.clockwise.circle",
@@ -360,11 +361,13 @@ private struct SettingsUpdateStatusRowView: View {
                         HimalayaIconButton(
                             systemImage: "arrow.triangle.2.circlepath",
                             helpText: l10n.checkForUpdates,
-                            isConfirmed: viewModel.isUpToDateConfirmed
+                            isLoading: viewModel.isChecking,
+                            isConfirmed: viewModel.isUpToDateConfirmed,
+                            isDisabled: viewModel.isBusy
                         ) {
                             viewModel.checkForUpdates()
                         }
-                    } else if viewModel.machine.baseline == .available && !viewModel.isChecking {
+                    } else if viewModel.machine.baseline == .available {
                         HimalayaPrimaryButton(
                             l10n.downloadAndUpdate,
                             systemImage: "arrow.down.circle",
@@ -432,9 +435,6 @@ private struct SettingsUpdateStatusRowView: View {
             let text = "\(l10n.updateStageTitle(.schedulingSwap))\(versionSuffix) · \(viewModel.displayProgressPercent)%"
             return (text, HimalayaColor.textSecondary(isDark))
         }
-        if case .checking = viewModel.state {
-            return (l10n.updateChecking, HimalayaColor.textSecondary(isDark))
-        }
         if case .downloading(_, _, let stage) = viewModel.state {
             let versionSuffix = viewModel.targetVersionTag.map { " \($0)" } ?? ""
             let stageTitle = l10n.updateStageTitle(stage)
@@ -459,7 +459,8 @@ private struct SettingsUpdateStatusRowView: View {
             }
             return (l10n.updateAvailable(latestTag), accent)
         }
-        if viewModel.isStagedReady, let tag = viewModel.stagedManifest?.release.tagName {
+        let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
+        if hasStagedBundle, let tag = viewModel.stagedManifest?.release.tagName {
             return (l10n.updateStagedReady(tag), HimalayaColor.statusGreen(isDark))
         }
         if case .upToDate = viewModel.state {
