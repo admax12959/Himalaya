@@ -124,12 +124,21 @@ struct MainWorkspaceRootView: View {
                     navigationState.select(.proxy)
                 }
             case .usage:
-                UsageModuleView(viewModel: usageViewModel, l10n: l10n)
+                UsageModuleView(
+                    viewModel: usageViewModel,
+                    l10n: l10n,
+                    onOpenSettings: {
+                        navigationState.select(.settings)
+                    }
+                )
             case .logs:
                 LogsModuleView(
                     viewModel: logsViewModel,
                     l10n: l10n,
-                    searchFocusToken: navigationState.searchFocusToken
+                    searchFocusToken: navigationState.searchFocusToken,
+                    onOpenSettings: {
+                        navigationState.select(.settings)
+                    }
                 )
             case .settings:
                 SettingsModuleView(

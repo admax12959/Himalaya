@@ -32,6 +32,10 @@ public struct SettingsModuleView: View {
                 preferencesController: preferencesController,
                 l10n: l10n
             )
+            SettingsDataAndLogsCardView(
+                preferencesController: preferencesController,
+                l10n: l10n
+            )
             SettingsUpdatesCardView(
                 preferencesController: preferencesController,
                 viewModel: appUpdateViewModel,
@@ -131,7 +135,7 @@ private struct SettingsAppearanceCardView: View {
                             LanguageMenuItemButton(option: option, onSelect: onSelectLanguage)
                         }
                     }
-                    .frame(minWidth: 168)
+                    .frame(minWidth: 168, maxWidth: 204)
                 }
             }
         }
@@ -262,7 +266,95 @@ private struct SettingsWorkspaceCardView: View {
     }
 }
 
-// MARK: - Card 03 · App Updates (Constant Single-Line Zero-Jump Status Row, P0-2)
+// MARK: - Card 03 · Data & Logs (Usage Auto-Refresh & Global Log Level)
+
+private struct UsageRefreshIntervalOption: Identifiable, Sendable, Equatable {
+    let id: UsageRefreshInterval
+    let title: String
+    let isSelected: Bool
+
+    nonisolated init(id: UsageRefreshInterval, title: String, isSelected: Bool) {
+        self.id = id
+        self.title = title
+        self.isSelected = isSelected
+    }
+}
+
+private struct UsageRefreshIntervalMenuItemButton: View {
+    let option: UsageRefreshIntervalOption
+    let onSelect: @MainActor @Sendable (UsageRefreshInterval) -> Void
+
+    nonisolated init(
+        option: UsageRefreshIntervalOption,
+        onSelect: @escaping @MainActor @Sendable (UsageRefreshInterval) -> Void
+    ) {
+        self.option = option
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        Button {
+            onSelect(option.id)
+        } label: {
+            if option.isSelected {
+                Label(option.title, systemImage: "checkmark")
+            } else {
+                Text(option.title)
+            }
+        }
+    }
+}
+
+private struct SettingsDataAndLogsCardView: View {
+    @Bindable var preferencesController: AppPreferencesController
+    let l10n: L10n
+
+    var body: some View {
+        let currentInterval = preferencesController.usageRefreshInterval
+        let refreshOptions = UsageRefreshInterval.allCases.map { interval in
+            UsageRefreshIntervalOption(
+                id: interval,
+                title: l10n.usageRefreshIntervalOptionLabel(interval),
+                isSelected: interval == currentInterval
+            )
+        }
+        let onSelectRefreshInterval: @MainActor @Sendable (UsageRefreshInterval) -> Void = { interval in
+            guard preferencesController.usageRefreshInterval != interval else { return }
+            preferencesController.usageRefreshInterval = interval
+        }
+        let logLevelOptions: [HimalayaSegmentedOption<AppLogLevel>] = [
+            HimalayaSegmentedOption(.debug, title: AppLogLevel.debug.displayName),
+            HimalayaSegmentedOption(.info, title: AppLogLevel.info.displayName),
+            HimalayaSegmentedOption(.warning, title: AppLogLevel.warning.displayName),
+            HimalayaSegmentedOption(.error, title: AppLogLevel.error.displayName)
+        ]
+
+        VStack(alignment: .leading, spacing: 0) {
+            HimalayaSectionHeader(index: "03", title: l10n.sectionDataAndLogs)
+            ConcentricCard {
+                LabeledRow(l10n.settingsUsageRefreshInterval, helpText: l10n.usageRefreshIntervalHelp) {
+                    HimalayaMenuButton(l10n.usageRefreshIntervalOptionLabel(currentInterval)) {
+                        ForEach(refreshOptions) { @Sendable option in
+                            UsageRefreshIntervalMenuItemButton(option: option, onSelect: onSelectRefreshInterval)
+                        }
+                    }
+                    .frame(minWidth: 140, maxWidth: 204)
+                }
+
+                HimalayaRowDivider()
+
+                LabeledRow(l10n.settingsLogLevel, helpText: l10n.settingsLogLevelHelp) {
+                    HimalayaSegmentedControl(
+                        options: logLevelOptions,
+                        selection: $preferencesController.logLevel
+                    )
+                }
+            }
+        }
+    }
+}
+
+// MARK: - Card 04 · App Updates (Constant Single-Line Zero-Jump Status Row, P0-2)
 
 private struct SettingsUpdatesCardView: View {
     @Bindable var preferencesController: AppPreferencesController
@@ -271,7 +363,7 @@ private struct SettingsUpdatesCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "03", title: l10n.sectionUpdates)
+            HimalayaSectionHeader(index: "04", title: l10n.sectionUpdates)
             ConcentricCard {
                 SettingsUpdateStatusRowView(
                     viewModel: viewModel,

@@ -315,6 +315,9 @@ struct HimalayaDesktopApp: App {
         prefs.onUsageRefreshIntervalChanged = { [weak usageVM] interval in
             usageVM?.handleExternalRefreshIntervalChanged(interval)
         }
+        prefs.onLogLevelChanged = { [weak logsVM] level in
+            logsVM?.handleExternalLogLevelChanged(level)
+        }
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)
         _antigravityViewModel = State(initialValue: agVM)

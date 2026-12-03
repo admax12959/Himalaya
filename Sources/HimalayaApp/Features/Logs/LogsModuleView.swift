@@ -8,6 +8,7 @@ public struct LogsModuleView: View {
     @Bindable public var viewModel: LogsViewModel
     public let l10n: L10n
     public let searchFocusToken: UInt64
+    public let onOpenSettings: (() -> Void)?
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
@@ -16,11 +17,13 @@ public struct LogsModuleView: View {
     public init(
         viewModel: LogsViewModel,
         l10n: L10n,
-        searchFocusToken: UInt64 = 0
+        searchFocusToken: UInt64 = 0,
+        onOpenSettings: (() -> Void)? = nil
     ) {
         self.viewModel = viewModel
         self.l10n = l10n
         self.searchFocusToken = searchFocusToken
+        self.onOpenSettings = onOpenSettings
     }
 
     public var body: some View {
@@ -36,8 +39,8 @@ public struct LogsModuleView: View {
         ) {
             WorkspaceModuleIconView(moduleID: .logs, size: 20)
         } content: {
-            VStack(alignment: .leading, spacing: 14) {
-                LogsFilterCardView(
+            VStack(alignment: .leading, spacing: 12) {
+                LogsFilterBarView(
                     viewModel: viewModel,
                     l10n: l10n,
                     searchFocusToken: searchFocusToken
@@ -59,19 +62,26 @@ public struct LogsModuleView: View {
         }
         .headerUtilities {
             HStack(spacing: 6) {
-                HimalayaIconButton(
-                    systemImage: "square.and.arrow.up",
-                    helpText: l10n.logsExport,
-                    isDisabled: entries.isEmpty
+                HimalayaIconMenuButton(
+                    systemImage: "ellipsis",
+                    helpText: l10n.moreActions
                 ) {
-                    viewModel.exportVisibleLogs()
+                    Button(l10n.logsExport) {
+                        viewModel.exportVisibleLogs()
+                    }
+                    .disabled(entries.isEmpty)
+
+                    Button(l10n.logsRevealInFinder) {
+                        viewModel.revealLogFile()
+                    }
                 }
 
-                HimalayaIconButton(
-                    systemImage: "folder",
-                    helpText: l10n.logsRevealInFinder
-                ) {
-                    viewModel.revealLogFile()
+                if let onOpenSettings {
+                    HimalayaIconButton(
+                        systemImage: "gearshape",
+                        helpText: l10n.openSettings,
+                        action: onOpenSettings
+                    )
                 }
             }
         }
@@ -108,6 +118,11 @@ public struct LogsModuleView: View {
 
             Button(l10n.logsRevealInFinder) {
                 viewModel.revealLogFile()
+            }
+
+            if let onOpenSettings {
+                Divider()
+                Button(l10n.openSettings, action: onOpenSettings)
             }
         }
         .onAppear {
@@ -184,7 +199,7 @@ private struct LogsClearConfirmButton: View {
     }
 }
 
-// MARK: - Card 01 · Global Level & Filters
+// MARK: - Filter Menu Options
 
 private struct CategoryMenuOption: Identifiable, Sendable, Equatable {
     let id: String
@@ -232,18 +247,14 @@ private struct LevelFilterMenuOption: Identifiable, Sendable, Equatable {
     }
 }
 
-private struct LogsFilterCardView: View {
+// MARK: - Single-Row Filter Strip (Card-Free, Aligned with Usage Filter Strip)
+
+private struct LogsFilterBarView: View {
     @Bindable var viewModel: LogsViewModel
     let l10n: L10n
     let searchFocusToken: UInt64
 
     var body: some View {
-        let levelOptions: [HimalayaSegmentedOption<AppLogLevel>] = [
-            HimalayaSegmentedOption(.debug, title: AppLogLevel.debug.displayName),
-            HimalayaSegmentedOption(.info, title: AppLogLevel.info.displayName),
-            HimalayaSegmentedOption(.warning, title: AppLogLevel.warning.displayName),
-            HimalayaSegmentedOption(.error, title: AppLogLevel.error.displayName)
-        ]
         let categoryOptions = CategoryMenuOption.allOptions(l10n: l10n)
         let filterLevelOptions = LevelFilterMenuOption.allOptions(l10n: l10n)
         let selectedCategoryTitle = viewModel.selectedCategory.map { l10n.logCategoryName($0) } ?? l10n.logsAllCategories
@@ -256,55 +267,42 @@ private struct LogsFilterCardView: View {
             viewModel.filterLevel = level
         }
 
-        VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "01", title: l10n.logsSectionFilter)
-            ConcentricCard {
-                LabeledRow(l10n.logsGlobalLevel) {
-                    HimalayaSegmentedControl(
-                        options: levelOptions,
-                        selection: $viewModel.globalLogLevel
-                    )
+        HStack(spacing: 8) {
+            LogsFilterMenuPill(
+                title: selectedCategoryTitle,
+                isActive: viewModel.selectedCategory != nil,
+                minWidth: 108,
+                maxWidth: 164,
+                clearHelpText: l10n.logsResetCategoryFilterHelp,
+                onClear: { viewModel.selectedCategory = nil }
+            ) {
+                ForEach(categoryOptions) { @Sendable option in
+                    CategoryMenuItemButton(option: option, onSelect: onSelectCategory)
                 }
-
-                HimalayaRowDivider()
-
-                HStack(spacing: 8) {
-                    LogsFilterMenuPill(
-                        title: selectedCategoryTitle,
-                        isActive: viewModel.selectedCategory != nil,
-                        clearHelpText: l10n.logsResetCategoryFilterHelp,
-                        onClear: { viewModel.selectedCategory = nil }
-                    ) {
-                        ForEach(categoryOptions) { @Sendable option in
-                            CategoryMenuItemButton(option: option, onSelect: onSelectCategory)
-                        }
-                    }
-                    .frame(minWidth: 112)
-
-                    LogsFilterMenuPill(
-                        title: selectedFilterLevelTitle,
-                        isActive: viewModel.filterLevel != nil,
-                        clearHelpText: l10n.logsResetLevelFilterHelp,
-                        onClear: { viewModel.filterLevel = nil }
-                    ) {
-                        ForEach(filterLevelOptions) { @Sendable option in
-                            LevelFilterMenuItemButton(option: option, onSelect: onSelectFilterLevel)
-                        }
-                    }
-                    .frame(minWidth: 96)
-
-                    LogsSearchFieldView(
-                        searchQuery: $viewModel.searchQuery,
-                        placeholder: l10n.logsSearchPlaceholder,
-                        clearHelpText: l10n.logsClearSearchHelp,
-                        focusToken: searchFocusToken
-                    )
-                    .layoutPriority(1)
-                }
-                .padding(.horizontal, 4)
-                .frame(minHeight: HimalayaControlHeight.rowMin)
             }
+
+            LogsFilterMenuPill(
+                title: selectedFilterLevelTitle,
+                isActive: viewModel.filterLevel != nil,
+                minWidth: 92,
+                maxWidth: 136,
+                clearHelpText: l10n.logsResetLevelFilterHelp,
+                onClear: { viewModel.filterLevel = nil }
+            ) {
+                ForEach(filterLevelOptions) { @Sendable option in
+                    LevelFilterMenuItemButton(option: option, onSelect: onSelectFilterLevel)
+                }
+            }
+
+            LogsSearchFieldView(
+                searchQuery: $viewModel.searchQuery,
+                placeholder: l10n.logsSearchPlaceholder,
+                clearHelpText: l10n.logsClearSearchHelp,
+                focusToken: searchFocusToken
+            )
+            .frame(minWidth: 100, maxWidth: .infinity)
         }
+        .frame(minWidth: 0, maxWidth: .infinity)
     }
 }
 
@@ -313,6 +311,8 @@ private struct LogsFilterCardView: View {
 private struct LogsFilterMenuPill<MenuContent: View>: View {
     let title: String
     let isActive: Bool
+    let minWidth: CGFloat
+    let maxWidth: CGFloat
     let clearHelpText: String
     let onClear: @MainActor () -> Void
     private let menuContent: MenuContent
@@ -328,12 +328,16 @@ private struct LogsFilterMenuPill<MenuContent: View>: View {
     init(
         title: String,
         isActive: Bool,
+        minWidth: CGFloat,
+        maxWidth: CGFloat,
         clearHelpText: String,
         onClear: @escaping @MainActor () -> Void,
         @ViewBuilder content: () -> MenuContent
     ) {
         self.title = title
         self.isActive = isActive
+        self.minWidth = minWidth
+        self.maxWidth = maxWidth
         self.clearHelpText = clearHelpText
         self.onClear = onClear
         self.menuContent = content()
@@ -358,37 +362,30 @@ private struct LogsFilterMenuPill<MenuContent: View>: View {
         Menu {
             menuContent
         } label: {
-            HStack(spacing: 6) {
-                Text(title)
-                    .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
-                    .foregroundStyle(textColor)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                Spacer(minLength: 4)
-
-                if isActive {
-                    // Reserve exact width for the overlaid independent `×` clear button.
-                    Color.clear
-                        .frame(width: 16, height: 16)
-                } else {
-                    HimalayaIcon("chevron.up.chevron.down", size: 10)
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        .accessibilityHidden(true)
-                }
-            }
-            .padding(.leading, 11)
-            .padding(.trailing, isActive ? 8 : 10)
-            .frame(height: HimalayaControlHeight.standard)
-            .background(bgColor, in: shape)
-            .overlay(
-                ZStack {
-                    shape.strokeBorder(borderColor, lineWidth: 1)
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
-            )
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .contentShape(Rectangle())
+            Text(title)
+                .font(.system(size: 12.5, weight: isActive ? .semibold : .medium))
+                .foregroundStyle(textColor)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.leading, 11)
+                .padding(.trailing, 28)
+                .frame(minWidth: minWidth, maxWidth: maxWidth, alignment: .leading)
+                .frame(height: HimalayaControlHeight.standard)
+                .background(bgColor, in: shape)
+                .overlay(
+                    ZStack(alignment: .trailing) {
+                        shape.strokeBorder(borderColor, lineWidth: 1)
+                        HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                        if !isActive {
+                            HimalayaIcon("chevron.up.chevron.down", size: 10)
+                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                .padding(.trailing, 10)
+                                .accessibilityHidden(true)
+                        }
+                    }
+                )
+                .frame(minHeight: HimalayaHitTarget.minimum)
+                .contentShape(Rectangle())
         }
         .menuStyle(.button)
         .menuIndicator(.hidden)
@@ -550,7 +547,7 @@ private struct LevelFilterMenuItemButton: View {
     }
 }
 
-// MARK: - Card 02 · Fixed-Viewport Virtualized Native Log Stream + Floating Pill + Detail Bar
+// MARK: - Fixed-Viewport Virtualized Native Log Stream + Floating Pill + Detail Bar
 
 private struct LogsStreamCardView: View {
     let viewModel: LogsViewModel
@@ -563,100 +560,96 @@ private struct LogsStreamCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "02", title: l10n.logsSectionStream)
-            ConcentricCard {
-                if viewModel.entryCount == 0 {
-                    VStack {
-                        Spacer(minLength: 0)
-                        HimalayaEmptyStateView(
-                            kind: .initial,
-                            title: l10n.logsEmptyInitialTitle,
-                            message: l10n.logsEmptyInitialMessage
-                        ) {
-                            LogsModuleMark(size: 20, isSelected: false)
-                        }
-                        Spacer(minLength: 0)
+        ConcentricCard {
+            if viewModel.entryCount == 0 {
+                VStack {
+                    Spacer(minLength: 0)
+                    HimalayaEmptyStateView(
+                        kind: .initial,
+                        title: l10n.logsEmptyInitialTitle,
+                        message: l10n.logsEmptyInitialMessage
+                    ) {
+                        LogsModuleMark(size: 20, isSelected: false)
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else if entries.isEmpty {
-                    VStack {
-                        Spacer(minLength: 0)
-                        HimalayaEmptyStateView(
-                            kind: .filtered,
-                            title: l10n.logsEmptyFilteredTitle,
-                            message: l10n.logsEmptyFilteredMessage,
-                            actionTitle: l10n.logsResetFilters,
-                            actionSystemImage: "arrow.counterclockwise"
-                        ) {
-                            viewModel.resetFilters()
-                        } icon: {
-                            LogsModuleMark(size: 20, isSelected: false)
-                        }
-                        Spacer(minLength: 0)
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                } else {
-                    VStack(spacing: 0) {
-                        ZStack(alignment: .top) {
-                            LogStreamTableView(
-                                entries: entries,
-                                filterRevision: viewModel.filterRevision,
-                                filterResetToken: viewModel.filterResetToken,
-                                scrollToTopToken: viewModel.scrollToTopToken,
-                                selectedEntryID: viewModel.selectedEntryID,
-                                theme: theme,
-                                isWindowActive: isWindowActive,
-                                copiedEntryID: viewModel.copiedEntryID,
-                                l10n: l10n,
-                                formattedTimeFor: { entry in viewModel.formattedTimestamp(for: entry) },
-                                onSelectEntry: { id in viewModel.selectedEntryID = id },
-                                onCopyEntry: { entry in viewModel.copySingleEntry(entry, l10n: l10n) },
-                                onScrollFollowChanged: { isAtTop in viewModel.updateScrollFollow(isAtTop: isAtTop) },
-                                onNewEntriesWhilePaused: { count in viewModel.recordNewEntriesWhilePaused(count) }
-                            )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipShape(RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous))
-
-                            if viewModel.isScrollToTopPillVisible {
-                                LogsScrollToTopPill(
-                                    count: viewModel.followState.pendingNewCount,
-                                    l10n: l10n
-                                ) {
-                                    viewModel.requestScrollToTop()
-                                }
-                                .accessibilityIdentifier("logs.scrollToTop.pill")
-                                .transition(.opacity)
-                            }
-                        }
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
-                        .animation(
-                            HimalayaMotion.fast(reduceMotion: reduceMotion),
-                            value: viewModel.isScrollToTopPillVisible
-                        )
-
-                        if let selected = viewModel.selectedEntry {
-                            HimalayaRowDivider()
-                                .padding(.top, 6)
-
-                            LogsSelectedEntryDetailBar(
-                                entry: selected,
-                                formattedTimestamp: viewModel.formattedTimestamp(for: selected),
-                                isCopied: viewModel.copiedEntryID == selected.id,
-                                isDark: isDark,
-                                l10n: l10n,
-                                onCopy: { viewModel.copySingleEntry(selected, l10n: l10n) },
-                                onClose: { viewModel.clearSelection() }
-                            )
-                            .padding(.top, 8)
-                        }
-                    }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    Spacer(minLength: 0)
                 }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if entries.isEmpty {
+                VStack {
+                    Spacer(minLength: 0)
+                    HimalayaEmptyStateView(
+                        kind: .filtered,
+                        title: l10n.logsEmptyFilteredTitle,
+                        message: l10n.logsEmptyFilteredMessage,
+                        actionTitle: l10n.logsResetFilters,
+                        actionSystemImage: "arrow.counterclockwise"
+                    ) {
+                        viewModel.resetFilters()
+                    } icon: {
+                        LogsModuleMark(size: 20, isSelected: false)
+                    }
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else {
+                VStack(spacing: 0) {
+                    ZStack(alignment: .top) {
+                        LogStreamTableView(
+                            entries: entries,
+                            filterRevision: viewModel.filterRevision,
+                            filterResetToken: viewModel.filterResetToken,
+                            scrollToTopToken: viewModel.scrollToTopToken,
+                            selectedEntryID: viewModel.selectedEntryID,
+                            theme: theme,
+                            isWindowActive: isWindowActive,
+                            copiedEntryID: viewModel.copiedEntryID,
+                            l10n: l10n,
+                            formattedTimeFor: { entry in viewModel.formattedTimestamp(for: entry) },
+                            onSelectEntry: { id in viewModel.selectedEntryID = id },
+                            onCopyEntry: { entry in viewModel.copySingleEntry(entry, l10n: l10n) },
+                            onScrollFollowChanged: { isAtTop in viewModel.updateScrollFollow(isAtTop: isAtTop) },
+                            onNewEntriesWhilePaused: { count in viewModel.recordNewEntriesWhilePaused(count) }
+                        )
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipShape(RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous))
+
+                        if viewModel.isScrollToTopPillVisible {
+                            LogsScrollToTopPill(
+                                count: viewModel.followState.pendingNewCount,
+                                l10n: l10n
+                            ) {
+                                viewModel.requestScrollToTop()
+                            }
+                            .accessibilityIdentifier("logs.scrollToTop.pill")
+                            .transition(.opacity)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .animation(
+                        HimalayaMotion.fast(reduceMotion: reduceMotion),
+                        value: viewModel.isScrollToTopPillVisible
+                    )
+
+                    if let selected = viewModel.selectedEntry {
+                        HimalayaRowDivider()
+                            .padding(.top, 6)
+
+                        LogsSelectedEntryDetailBar(
+                            entry: selected,
+                            formattedTimestamp: viewModel.formattedTimestamp(for: selected),
+                            isCopied: viewModel.copiedEntryID == selected.id,
+                            isDark: isDark,
+                            l10n: l10n,
+                            onCopy: { viewModel.copySingleEntry(selected, l10n: l10n) },
+                            onClose: { viewModel.clearSelection() }
+                        )
+                        .padding(.top, 8)
+                    }
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             }
-            .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
     }
 }
 

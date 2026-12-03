@@ -8,12 +8,18 @@ import SwiftUI
 public struct UsageModuleView: View {
     @Bindable public var viewModel: UsageViewModel
     public let l10n: L10n
+    public let onOpenSettings: (() -> Void)?
 
     @Environment(\.controlActiveState) private var controlActiveState
 
-    public init(viewModel: UsageViewModel, l10n: L10n) {
+    public init(
+        viewModel: UsageViewModel,
+        l10n: L10n,
+        onOpenSettings: (() -> Void)? = nil
+    ) {
         self.viewModel = viewModel
         self.l10n = l10n
+        self.onOpenSettings = onOpenSettings
     }
 
     public var body: some View {
@@ -42,17 +48,27 @@ public struct UsageModuleView: View {
         .headerBadge {
             UsageOfflineSnapshotBadgeContainer(viewModel: viewModel, l10n: l10n)
         }
+        .headerStatus {
+            UsageMethodologyHelpTrigger(l10n: l10n)
+        }
         .headerUtilities {
-            HStack(spacing: 6) {
-                UsageRefreshIntervalMenuView(viewModel: viewModel, l10n: l10n)
-                UsageMethodologyHelpTrigger(l10n: l10n)
+            if let onOpenSettings {
+                HimalayaIconButton(
+                    systemImage: "gearshape",
+                    helpText: l10n.openSettings,
+                    action: onOpenSettings
+                )
             }
         }
         .headerSecondary {
             UsageHeaderRescanButtonView(viewModel: viewModel, l10n: l10n)
         }
         .headerOverflowMenu(helpText: l10n.moreActions) {
-            UsageHeaderOverflowMenuContent(viewModel: viewModel, l10n: l10n)
+            UsageHeaderOverflowMenuContent(
+                viewModel: viewModel,
+                l10n: l10n,
+                onOpenSettings: onOpenSettings
+            )
         }
         .sheet(item: $viewModel.inspectedRequestKey) { _ in
             UsageRequestDetailSheetHost(viewModel: viewModel, l10n: l10n)
@@ -93,97 +109,20 @@ private struct UsageRequestDetailSheetHost: View {
     }
 }
 
-private struct UsageRefreshIntervalOptionItem: Identifiable, Sendable, Equatable {
-    var id: UsageRefreshInterval { interval }
-    let interval: UsageRefreshInterval
-    let label: String
-    let isSelected: Bool
-
-    nonisolated init(interval: UsageRefreshInterval, label: String, isSelected: Bool) {
-        self.interval = interval
-        self.label = label
-        self.isSelected = isSelected
-    }
-}
-
-private struct UsageRefreshIntervalMenuItemButton: View {
-    let item: UsageRefreshIntervalOptionItem
-    let onSelect: @MainActor @Sendable (UsageRefreshInterval) -> Void
-
-    nonisolated init(
-        item: UsageRefreshIntervalOptionItem,
-        onSelect: @escaping @MainActor @Sendable (UsageRefreshInterval) -> Void
-    ) {
-        self.item = item
-        self.onSelect = onSelect
-    }
-
-    var body: some View {
-        Button {
-            onSelect(item.interval)
-        } label: {
-            if item.isSelected {
-                Label(item.label, systemImage: "checkmark")
-            } else {
-                Text(item.label)
-            }
-        }
-    }
-}
-
-private struct UsageRefreshIntervalMenuView: View {
-    let viewModel: UsageViewModel
-    let l10n: L10n
-
-    var body: some View {
-        let current = viewModel.refreshInterval
-        let items = UsageRefreshInterval.allCases.map { interval in
-            UsageRefreshIntervalOptionItem(
-                interval: interval,
-                label: l10n.usageRefreshIntervalOptionLabel(interval),
-                isSelected: interval == current
-            )
-        }
-        let onSelect: @MainActor @Sendable (UsageRefreshInterval) -> Void = { interval in
-            viewModel.selectRefreshInterval(interval)
-        }
-
-        HimalayaMenuButton(l10n.usageRefreshIntervalLabel(current)) {
-            ForEach(items) { @Sendable item in
-                UsageRefreshIntervalMenuItemButton(item: item, onSelect: onSelect)
-            }
-        }
-        .frame(minWidth: 74)
-        .help(l10n.usageRefreshIntervalHelp)
-    }
-}
-
 private struct UsageHeaderOverflowMenuContent: View {
     let viewModel: UsageViewModel
     let l10n: L10n
+    let onOpenSettings: (() -> Void)?
 
     var body: some View {
-        let current = viewModel.refreshInterval
-        let items = UsageRefreshInterval.allCases.map { interval in
-            UsageRefreshIntervalOptionItem(
-                interval: interval,
-                label: l10n.usageRefreshIntervalOptionLabel(interval),
-                isSelected: interval == current
-            )
-        }
-        let onSelect: @MainActor @Sendable (UsageRefreshInterval) -> Void = { interval in
-            viewModel.selectRefreshInterval(interval)
-        }
-
         Button(l10n.rescan) {
             viewModel.manualRescan()
         }
         .disabled(viewModel.isScanning)
 
-        Menu(l10n.usageRefreshIntervalHelp) {
-            ForEach(items) { @Sendable item in
-                UsageRefreshIntervalMenuItemButton(item: item, onSelect: onSelect)
-            }
+        if let onOpenSettings {
+            Divider()
+            Button(l10n.openSettings, action: onOpenSettings)
         }
     }
 }

@@ -240,9 +240,9 @@ public enum SnapshotRenderer {
             case .antigravity:
                 AntigravityModuleView(viewModel: agVM, proxyHub: proxyVM, l10n: l10n)
             case .usage:
-                UsageModuleView(viewModel: usageVM, l10n: l10n)
+                UsageModuleView(viewModel: usageVM, l10n: l10n, onOpenSettings: {})
             case .logs:
-                LogsModuleView(viewModel: logsVM, l10n: l10n)
+                LogsModuleView(viewModel: logsVM, l10n: l10n, onOpenSettings: {})
             case .settings:
                 SettingsModuleView(
                     preferencesController: prefsCtrl,
