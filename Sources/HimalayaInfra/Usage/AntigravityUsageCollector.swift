@@ -88,7 +88,7 @@ public enum AntigravityUsageCollectorError: LocalizedError, Sendable, Equatable 
 /// fingerprint `(dbInode, dbMtimeNs, dbSize, walMtimeNs, walSize)` for DBs and `(inode, mtimeNs, size)`
 /// for JSONL transcripts.
 public actor AntigravityUsageCollector {
-    public static let cacheSchemaVersion: Int = 1
+    public static let cacheSchemaVersion: Int = 2
     public static let maxDatabaseBudgetBytes: Int64 = 256 * 1024 * 1024
     public static let maxTranscriptBudgetBytes: Int64 = 256 * 1024 * 1024
     public static let maxBlobSizeBytes: Int = ProtobufWireReader.maxBlobSize
@@ -99,6 +99,8 @@ public actor AntigravityUsageCollector {
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "AntigravityUsageCollector")
     private static let plannerResponseBytes: [UInt8] = Array("PLANNER_RESPONSE".utf8)
     private static let doneBytes: [UInt8] = Array("DONE".utf8)
+    private static let userInputBytes: [UInt8] = Array("USER_INPUT".utf8)
+    private static let modelSelectionBytes: [UInt8] = Array("Model Selection".utf8)
     private static let iso8601FractionalStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: true)
     private static let iso8601WholeStyle = Date.ISO8601FormatStyle(includingFractionalSeconds: false)
 
@@ -121,7 +123,9 @@ public actor AntigravityUsageCollector {
     ) -> [URL] {
         [
             homeDirectory.appendingPathComponent(".gemini/antigravity", isDirectory: true),
-            homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true)
+            homeDirectory.appendingPathComponent(".gemini/antigravity-cli", isDirectory: true),
+            homeDirectory.appendingPathComponent(".gemini/antigravity-ide", isDirectory: true),
+            homeDirectory.appendingPathComponent(".gemini/antigravity-acp", isDirectory: true)
         ]
     }
 
@@ -179,6 +183,7 @@ public actor AntigravityUsageCollector {
         var scannedTranscripts = 0
         var skippedBusyDatabases = 0
         var cacheHits = 0
+        var turnsContentChanged = false
 
         var liveDBKeys: Set<String> = []
         liveDBKeys.reserveCapacity(discoveredDBs.count)
@@ -209,6 +214,10 @@ public actor AntigravityUsageCollector {
             switch readOutcome {
             case .success(let turns, let finalFingerprint):
                 scannedDatabases += 1
+                let previousTurns = cache.databases[pathKey]?.turns
+                if previousTurns != turns {
+                    turnsContentChanged = true
+                }
                 let entry = CachedDatabaseEntry(fingerprint: finalFingerprint, turns: turns)
                 cache.databases[pathKey] = entry
                 cacheDirty = true
@@ -216,6 +225,9 @@ public actor AntigravityUsageCollector {
 
             case .foreign(let finalFingerprint):
                 scannedDatabases += 1
+                if let prev = cache.databases[pathKey], !prev.turns.isEmpty {
+                    turnsContentChanged = true
+                }
                 let entry = CachedDatabaseEntry(fingerprint: finalFingerprint, turns: [])
                 cache.databases[pathKey] = entry
                 cacheDirty = true
@@ -260,6 +272,10 @@ public actor AntigravityUsageCollector {
             switch readTranscriptTurnsStreaming(at: transcript.url, conversationID: transcript.conversationID) {
             case .success(let turns, let actualFingerprint):
                 scannedTranscripts += 1
+                let previousTurns = cache.transcripts[pathKey]?.turns
+                if previousTurns != turns {
+                    turnsContentChanged = true
+                }
                 cache.transcripts[pathKey] = CachedTranscriptEntry(
                     fingerprint: actualFingerprint,
                     turns: turns
@@ -269,7 +285,7 @@ public actor AntigravityUsageCollector {
 
             case .skipped(let reason):
                 Self.logger.warning(
-                    "Skipped transcript \(transcript.url.lastPathComponent, privacy: .public) for \(transcript.conversationID, privacy: .public): \(reason, privacy: .public)"
+                    "Skipped transcript \(transcript.url.lastPathComponent, privacy: .public) for \(transcript.conversationID, privacy: .private): \(reason, privacy: .public)"
                 )
                 if let cached = cache.transcripts[pathKey] {
                     collectedTurns.append(contentsOf: cached.turns)
@@ -284,7 +300,9 @@ public actor AntigravityUsageCollector {
             let staleDBKeys = cache.databases.keys.filter { !liveDBKeys.contains($0) }
             if !staleDBKeys.isEmpty {
                 for key in staleDBKeys {
-                    cache.databases.removeValue(forKey: key)
+                    if let removed = cache.databases.removeValue(forKey: key), !removed.turns.isEmpty {
+                        turnsContentChanged = true
+                    }
                 }
                 cacheDirty = true
             }
@@ -292,13 +310,15 @@ public actor AntigravityUsageCollector {
             let staleTranscriptKeys = cache.transcripts.keys.filter { !liveTranscriptKeys.contains($0) }
             if !staleTranscriptKeys.isEmpty {
                 for key in staleTranscriptKeys {
-                    cache.transcripts.removeValue(forKey: key)
+                    if let removed = cache.transcripts.removeValue(forKey: key), !removed.turns.isEmpty {
+                        turnsContentChanged = true
+                    }
                 }
                 cacheDirty = true
             }
         } else {
             Self.logger.warning(
-                "Skipping incremental cache pruning due to permission-denied path \(permissionDeniedPath ?? "", privacy: .public)"
+                "Skipping incremental cache pruning due to permission-denied path \(permissionDeniedPath ?? "", privacy: .private)"
             )
         }
 
@@ -307,14 +327,11 @@ public actor AntigravityUsageCollector {
             try persistCache(cache, to: cacheURL)
         }
 
-        let isExactCacheHit = !cacheDirty
-            && scannedDatabases == 0
-            && scannedTranscripts == 0
+        let canReuseDeduplicatedSnapshot = !turnsContentChanged
             && skippedBusyDatabases == 0
             && permissionDeniedPath == nil
-            && cacheHits == (liveDBKeys.count + liveTranscriptKeys.count)
 
-        if isExactCacheHit,
+        if canReuseDeduplicatedSnapshot,
            let cachedSnap = lastDeduplicatedSnapshot,
            cachedSnap.liveDBKeys == liveDBKeys,
            cachedSnap.liveTranscriptKeys == liveTranscriptKeys {
@@ -457,7 +474,7 @@ public actor AntigravityUsageCollector {
             try AtomicFileStore.rejectIfSymlink(at: root)
         } catch {
             Self.logger.warning(
-                "Rejected symlinked Antigravity root at \(root.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Rejected symlinked Antigravity root at \(root.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
             return result
         }
@@ -469,10 +486,10 @@ public actor AntigravityUsageCollector {
             return result
         case .error(let code) where code == EACCES || code == EPERM:
             result.recordPermissionDenied(root.path)
-            Self.logger.warning("Permission denied inspecting Antigravity root at \(root.path, privacy: .public)")
+            Self.logger.warning("Permission denied inspecting Antigravity root at \(root.path, privacy: .private)")
             return result
         case .rejectedSymlink:
-            Self.logger.warning("Rejected symlink at Antigravity root \(root.path, privacy: .public)")
+            Self.logger.warning("Rejected symlink at Antigravity root \(root.path, privacy: .private)")
             return result
         default:
             return result
@@ -502,14 +519,14 @@ public actor AntigravityUsageCollector {
                     result.recordPermissionDenied(conversationsDir.path)
                 }
                 Self.logger.warning(
-                    "Failed enumerating conversations directory \(conversationsDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    "Failed enumerating conversations directory \(conversationsDir.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
                 )
             }
         case .rejectedSymlink:
-            Self.logger.warning("Rejected symlinked conversations directory at \(conversationsDir.path, privacy: .public)")
+            Self.logger.warning("Rejected symlinked conversations directory at \(conversationsDir.path, privacy: .private)")
         case .error(let code) where code == EACCES || code == EPERM:
             result.recordPermissionDenied(conversationsDir.path)
-            Self.logger.warning("Permission denied inspecting \(conversationsDir.path, privacy: .public)")
+            Self.logger.warning("Permission denied inspecting \(conversationsDir.path, privacy: .private)")
         default:
             break
         }
@@ -594,14 +611,14 @@ public actor AntigravityUsageCollector {
                     result.recordPermissionDenied(brainDir.path)
                 }
                 Self.logger.warning(
-                    "Failed enumerating brain directory \(brainDir.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    "Failed enumerating brain directory \(brainDir.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
                 )
             }
         case .rejectedSymlink:
-            Self.logger.warning("Rejected symlinked brain directory at \(brainDir.path, privacy: .public)")
+            Self.logger.warning("Rejected symlinked brain directory at \(brainDir.path, privacy: .private)")
         case .error(let code) where code == EACCES || code == EPERM:
             result.recordPermissionDenied(brainDir.path)
-            Self.logger.warning("Permission denied inspecting \(brainDir.path, privacy: .public)")
+            Self.logger.warning("Permission denied inspecting \(brainDir.path, privacy: .private)")
         default:
             break
         }
@@ -630,7 +647,7 @@ public actor AntigravityUsageCollector {
             try AtomicFileStore.rejectIfSymlink(at: dbURL)
         } catch {
             Self.logger.warning(
-                "Rejected DB with symlink ancestor at \(dbURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Rejected DB with symlink ancestor at \(dbURL.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .private)"
             )
             return nil
         }
@@ -748,7 +765,7 @@ public actor AntigravityUsageCollector {
             try AtomicFileStore.rejectIfSymlink(at: url)
         } catch {
             Self.logger.warning(
-                "Rejected transcript with symlink ancestor at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Rejected transcript with symlink ancestor at \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
             return nil
         }
@@ -757,23 +774,23 @@ public actor AntigravityUsageCollector {
         case .regular(let snap):
             guard snap.size <= Self.maxTranscriptBudgetBytes else {
                 Self.logger.warning(
-                    "Skipped oversized transcript at \(url.path, privacy: .public): \(snap.size, privacy: .public) bytes"
+                    "Skipped oversized transcript at \(url.path, privacy: .private): \(snap.size, privacy: .public) bytes"
                 )
                 return nil
             }
             return TranscriptFingerprint(inode: snap.inode, mtimeNs: snap.mtimeNs, size: snap.size)
         case .rejectedSymlink:
-            Self.logger.warning("Rejected symlinked transcript at \(url.path, privacy: .public)")
+            Self.logger.warning("Rejected symlinked transcript at \(url.path, privacy: .private)")
             return nil
         case .rejectedNonRegular(let mode):
             Self.logger.warning(
-                "Rejected non-regular transcript at \(url.path, privacy: .public) (mode=\(mode, privacy: .public))"
+                "Rejected non-regular transcript at \(url.path, privacy: .private) (mode=\(mode, privacy: .public))"
             )
             return nil
         case .missing, .directory:
             return nil
         case .error(let code):
-            Self.logger.warning("lstat failed on transcript \(url.path, privacy: .public): errno=\(code, privacy: .public)")
+            Self.logger.warning("lstat failed on transcript \(url.path, privacy: .private): errno=\(code, privacy: .public)")
             return nil
         }
     }
@@ -1205,6 +1222,7 @@ public actor AntigravityUsageCollector {
     ) -> [RawUsageTurn] {
         var turns: [RawUsageTurn] = []
         turns.reserveCapacity(snapshot.steps.count)
+        let sessionUUID = UUID(uuidString: conversationID)
 
         for row in snapshot.steps {
             let stepMeta: AntigravityStepMetadataPayload
@@ -1215,44 +1233,69 @@ public actor AntigravityUsageCollector {
                 )
             } catch {
                 Self.logger.warning(
-                    "Failed decoding steps.metadata protobuf (\(conversationID, privacy: .public) step=\(row.stepIndex, privacy: .public)): \(String(describing: error), privacy: .public)"
+                    "Failed decoding steps.metadata protobuf (\(conversationID, privacy: .private) step=\(row.stepIndex, privacy: .public)): \(String(describing: error), privacy: .public)"
                 )
                 continue
             }
 
-            guard let generationIndex = stepMeta.generationIndex,
-                  let genBlob = snapshot.genMetadata[generationIndex] else {
+            // Skip forked-session replayed steps whose origin UUID belongs to another conversation
+            // (matches CC Switch native_models.rs fork deduplication).
+            if let sourceSession = stepMeta.sourceSession,
+               let originUUID = UUID(uuidString: sourceSession),
+               originUUID != sessionUUID {
                 continue
             }
 
-            let genMeta: AntigravityGenMetadataPayload
-            do {
-                genMeta = try ProtobufWireReader.parseGenMetadata(
-                    from: genBlob,
-                    maxBlobSize: Self.maxBlobSizeBytes
-                )
-            } catch {
-                Self.logger.warning(
-                    "Failed decoding gen_metadata.data protobuf (\(conversationID, privacy: .public) gen=\(generationIndex, privacy: .public)): \(String(describing: error), privacy: .public)"
-                )
-                continue
+            var decodedGenMeta: AntigravityGenMetadataPayload?
+            if let generationIndex = stepMeta.generationIndex,
+               let genBlob = snapshot.genMetadata[generationIndex] {
+                do {
+                    decodedGenMeta = try ProtobufWireReader.parseGenMetadata(
+                        from: genBlob,
+                        maxBlobSize: Self.maxBlobSizeBytes
+                    )
+                } catch {
+                    Self.logger.warning(
+                        "Failed decoding gen_metadata.data protobuf (\(conversationID, privacy: .private) gen=\(generationIndex, privacy: .public)): \(String(describing: error), privacy: .public)"
+                    )
+                }
             }
 
-            guard genMeta.hasUsageField else {
-                continue
-            }
-
+            // Prefer step-level usage counters (steps.metadata tag 9) over generation-level usage
+            // (gen_metadata.data tag 4) because a generation record can aggregate multiple steps.
+            let inputTokens: Int64
             let effectiveOutput: Int64
-            if genMeta.outputTokens > 0 {
-                effectiveOutput = genMeta.outputTokens
+            let thinkingTokens: Int64?
+            let cacheReadTokens: Int64
+            let cacheWriteTokens: Int64
+            let hasExplicitCacheFields: Bool
+
+            if let stepUsage = stepMeta.stepUsage {
+                inputTokens = stepUsage.inputTokens
+                effectiveOutput = stepUsage.effectiveOutputTokens
+                thinkingTokens = stepUsage.thinkingTokens
+                cacheReadTokens = stepUsage.cacheReadTokens
+                cacheWriteTokens = stepUsage.cacheWriteTokens
+                hasExplicitCacheFields = stepUsage.hasExplicitCacheFields
+            } else if let genMeta = decodedGenMeta, genMeta.hasUsageField {
+                inputTokens = genMeta.inputTokens
+                if genMeta.outputTokens > 0 {
+                    effectiveOutput = genMeta.outputTokens
+                } else {
+                    effectiveOutput = (genMeta.thinkingTokens ?? 0) + (genMeta.responseOutputTokens ?? 0)
+                }
+                thinkingTokens = genMeta.thinkingTokens
+                cacheReadTokens = genMeta.cacheReadTokens
+                cacheWriteTokens = genMeta.cacheWriteTokens
+                hasExplicitCacheFields = genMeta.hasExplicitCacheFields
             } else {
-                effectiveOutput = (genMeta.thinkingTokens ?? 0) + (genMeta.responseOutputTokens ?? 0)
+                continue
             }
 
-            let canonicalModel = Self.trimmedNonEmpty(genMeta.canonicalModel)
-            let displayLabel = Self.trimmedNonEmpty(genMeta.displayLabel)
+            let canonicalModel = Self.trimmedNonEmpty(decodedGenMeta?.canonicalModel)
+            let displayLabel = Self.trimmedNonEmpty(decodedGenMeta?.displayLabel)
             let rawModelID = canonicalModel ?? displayLabel ?? "unknown"
-            let hasNativeTiming = (genMeta.ttftMs != nil || genMeta.streamingMs != nil)
+            let hasNativeTiming = (decodedGenMeta?.ttftMs != nil || decodedGenMeta?.streamingMs != nil)
 
             let turn = RawUsageTurn(
                 conversationID: conversationID,
@@ -1260,18 +1303,18 @@ public actor AntigravityUsageCollector {
                 timestamp: stepMeta.timestamp,
                 rawModelID: rawModelID,
                 displayLabel: displayLabel,
-                inputTokens: genMeta.inputTokens,
+                inputTokens: inputTokens,
                 outputTokens: effectiveOutput,
-                thinkingTokens: genMeta.thinkingTokens,
-                cacheReadTokens: genMeta.cacheReadTokens,
-                cacheWriteTokens: genMeta.cacheWriteTokens,
+                thinkingTokens: thinkingTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWriteTokens: cacheWriteTokens,
                 cacheWrite1hTokens: 0,
-                ttftMs: genMeta.ttftMs,
-                streamingMs: genMeta.streamingMs,
+                ttftMs: decodedGenMeta?.ttftMs,
+                streamingMs: decodedGenMeta?.streamingMs,
                 hasNativeTiming: hasNativeTiming,
-                hasExplicitCacheFields: genMeta.hasExplicitCacheFields,
+                hasExplicitCacheFields: hasExplicitCacheFields,
                 source: .sqliteProtobuf,
-                responseID: genMeta.responseId
+                responseID: decodedGenMeta?.responseId
             )
 
             guard !turn.isEmptyUsage else {
@@ -1344,7 +1387,8 @@ public actor AntigravityUsageCollector {
         var lineBuffer: [UInt8] = []
         lineBuffer.reserveCapacity(8 * 1024)
         var discardingOversizedLine = false
-        var turns: [RawUsageTurn] = []
+        var turnsByStepIndex: [Int: RawUsageTurn] = [:]
+        var settingsModelsByStep: [(stepIndex: Int, model: String)] = []
         let decoder = JSONDecoder()
 
         func flushLine() {
@@ -1361,9 +1405,15 @@ public actor AntigravityUsageCollector {
             guard !lineBuffer.isEmpty else {
                 return
             }
-            // Fast UTF-8 byte pre-filter BEFORE invoking JSONDecoder.
-            guard Self.containsByteSubsequence(lineBuffer, needle: Self.plannerResponseBytes),
-                  Self.containsByteSubsequence(lineBuffer, needle: Self.doneBytes) else {
+
+            // Fast UTF-8 byte pre-filter BEFORE invoking JSONDecoder:
+            // match either completed PLANNER_RESPONSE rows or USER_INPUT Model Selection switches.
+            let isPlannerDone = Self.containsByteSubsequence(lineBuffer, needle: Self.plannerResponseBytes)
+                && Self.containsByteSubsequence(lineBuffer, needle: Self.doneBytes)
+            let isModelSwitch = !isPlannerDone
+                && Self.containsByteSubsequence(lineBuffer, needle: Self.userInputBytes)
+                && Self.containsByteSubsequence(lineBuffer, needle: Self.modelSelectionBytes)
+            guard isPlannerDone || isModelSwitch else {
                 return
             }
 
@@ -1373,15 +1423,24 @@ public actor AntigravityUsageCollector {
                 dto = try decoder.decode(TranscriptLineDTO.self, from: lineData)
             } catch {
                 Self.logger.warning(
-                    "Failed decoding matched PLANNER_RESPONSE JSONL line (\(conversationID, privacy: .public)): \(error.localizedDescription, privacy: .public)"
+                    "Failed decoding matched JSONL line (\(conversationID, privacy: .private)): \(error.localizedDescription, privacy: .private)"
                 )
                 return
             }
 
-            guard dto.type == "PLANNER_RESPONSE",
-                  dto.status == "DONE",
-                  let stepIndex = dto.stepIndex,
-                  stepIndex >= 0 else {
+            guard let stepIndex = dto.stepIndex, stepIndex >= 0 else {
+                return
+            }
+
+            if dto.type == "USER_INPUT" {
+                if let content = dto.content,
+                   let selectedModel = Self.extractModelFromSettingsChange(content) {
+                    settingsModelsByStep.append((stepIndex: stepIndex, model: selectedModel))
+                }
+                return
+            }
+
+            guard dto.type == "PLANNER_RESPONSE", dto.status == "DONE" else {
                 return
             }
 
@@ -1409,7 +1468,8 @@ public actor AntigravityUsageCollector {
             guard !turn.isEmptyUsage else {
                 return
             }
-            turns.append(turn)
+            // Latest exported line for a step wins (matches CC Switch spanned_records).
+            turnsByStepIndex[stepIndex] = turn
         }
 
         while true {
@@ -1456,7 +1516,83 @@ public actor AntigravityUsageCollector {
             flushLine()
         }
 
+        // Inherit active `Model Selection` from prior USER_INPUT steps when a response omits `model`.
+        let sortedSteps = turnsByStepIndex.keys.sorted()
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(sortedSteps.count)
+        if settingsModelsByStep.isEmpty {
+            for step in sortedSteps {
+                if let turn = turnsByStepIndex[step] {
+                    turns.append(turn)
+                }
+            }
+        } else {
+            settingsModelsByStep.sort { $0.stepIndex < $1.stepIndex }
+            var switchIdx = 0
+            var activeModel: String?
+            for step in sortedSteps {
+                while switchIdx < settingsModelsByStep.count && settingsModelsByStep[switchIdx].stepIndex <= step {
+                    activeModel = settingsModelsByStep[switchIdx].model
+                    switchIdx += 1
+                }
+                guard let turn = turnsByStepIndex[step] else { continue }
+                if turn.rawModelID == "unknown", let inherited = activeModel {
+                    turns.append(
+                        RawUsageTurn(
+                            conversationID: turn.conversationID,
+                            stepIndex: turn.stepIndex,
+                            timestamp: turn.timestamp,
+                            rawModelID: inherited,
+                            displayLabel: inherited,
+                            inputTokens: turn.inputTokens,
+                            outputTokens: turn.outputTokens,
+                            thinkingTokens: turn.thinkingTokens,
+                            cacheReadTokens: turn.cacheReadTokens,
+                            cacheWriteTokens: turn.cacheWriteTokens,
+                            cacheWrite1hTokens: turn.cacheWrite1hTokens,
+                            ttftMs: turn.ttftMs,
+                            streamingMs: turn.streamingMs,
+                            hasNativeTiming: turn.hasNativeTiming,
+                            hasExplicitCacheFields: turn.hasExplicitCacheFields,
+                            source: turn.source,
+                            responseID: turn.responseID
+                        )
+                    )
+                } else {
+                    turns.append(turn)
+                }
+            }
+        }
+
         return .success(turns: turns, fingerprint: fingerprint)
+    }
+
+    /// Parses `changed setting \`Model Selection\` from X to Y` from `USER_INPUT` content
+    /// (matches CC Switch `session_manager/providers/agy.rs::model_from_settings_change`).
+    internal static func extractModelFromSettingsChange(_ content: String) -> String? {
+        guard let markerRange = content.range(of: "Model Selection") else {
+            return nil
+        }
+        let rest = content[markerRange.lowerBound...]
+        guard let toRange = rest.range(of: " to ") else {
+            return nil
+        }
+        let tail = rest[toRange.upperBound...]
+        let endIdx = [
+            tail.range(of: ". ")?.lowerBound,
+            tail.firstIndex(of: "\n"),
+            tail.firstIndex(of: "`")
+        ]
+        .compactMap { $0 }
+        .min() ?? tail.endIndex
+        let candidate = tail[..<endIdx]
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !candidate.isEmpty, candidate.lowercased() != "none" else {
+            return nil
+        }
+        return candidate
     }
 
     private static func containsByteSubsequence(_ haystack: [UInt8], needle: [UInt8]) -> Bool {
@@ -1493,6 +1629,7 @@ public actor AntigravityUsageCollector {
         let stepIndex: Int?
         let parsedTimestamp: Date?
         let model: String?
+        let content: String?
         let inputTokens: Int64?
         let outputTokens: Int64?
         let cacheReadTokens: Int64?
@@ -1508,6 +1645,7 @@ public actor AntigravityUsageCollector {
             case stepIndex = "step_index"
             case createdAt = "created_at"
             case model
+            case content
             case inputTokens = "input_tokens"
             case outputTokens = "output_tokens"
             case cacheReadTokens = "cache_read_tokens"
@@ -1523,6 +1661,7 @@ public actor AntigravityUsageCollector {
             self.status = try container.decodeIfPresent(String.self, forKey: .status)
             self.stepIndex = try container.decodeIfPresent(Int.self, forKey: .stepIndex)
             self.model = try container.decodeIfPresent(String.self, forKey: .model)
+            self.content = try container.decodeIfPresent(String.self, forKey: .content)
             self.inputTokens = try container.decodeIfPresent(Int64.self, forKey: .inputTokens)
             self.outputTokens = try container.decodeIfPresent(Int64.self, forKey: .outputTokens)
             self.cacheReadTokens = try container.decodeIfPresent(Int64.self, forKey: .cacheReadTokens)
@@ -1628,17 +1767,17 @@ public actor AntigravityUsageCollector {
                 inMemoryCache = empty
                 return empty
             case .symlinkRejected(let path):
-                Self.logger.error("Rejected symlink at usage cache path \(path, privacy: .public)")
+                Self.logger.error("Rejected symlink at usage cache path \(path, privacy: .private)")
                 throw AntigravityUsageCollectorError.storageCorrupted("Symlink rejected at cache path \(path)")
             case .nonRegularFileRejected(let path):
-                Self.logger.error("Rejected non-regular file at usage cache path \(path, privacy: .public)")
+                Self.logger.error("Rejected non-regular file at usage cache path \(path, privacy: .private)")
                 throw AntigravityUsageCollectorError.storageCorrupted("Non-regular file at cache path \(path)")
             case .openFailed(let code, let path) where code == EACCES || code == EPERM:
-                Self.logger.error("Permission denied reading usage cache at \(path, privacy: .public)")
+                Self.logger.error("Permission denied reading usage cache at \(path, privacy: .private)")
                 throw AntigravityUsageCollectorError.permissionDenied(path)
             default:
                 Self.logger.warning(
-                    "Failed reading usage cache at \(cacheURL.path, privacy: .public): \(error.localizedDescription, privacy: .public); rebuilding cache"
+                    "Failed reading usage cache at \(cacheURL.path, privacy: .private): \(error.localizedDescription, privacy: .private); rebuilding cache"
                 )
                 let empty = UsageDiskCache.empty
                 inMemoryCache = empty
@@ -1646,7 +1785,7 @@ public actor AntigravityUsageCollector {
             }
         } catch {
             Self.logger.warning(
-                "Unexpected error reading usage cache at \(cacheURL.path, privacy: .public): \(error.localizedDescription, privacy: .public); rebuilding cache"
+                "Unexpected error reading usage cache at \(cacheURL.path, privacy: .private): \(error.localizedDescription, privacy: .private); rebuilding cache"
             )
             let empty = UsageDiskCache.empty
             inMemoryCache = empty
@@ -1667,7 +1806,7 @@ public actor AntigravityUsageCollector {
             return decoded
         } catch {
             Self.logger.warning(
-                "Corrupted usage cache JSON at \(cacheURL.path, privacy: .public): \(error.localizedDescription, privacy: .public); rebuilding cache"
+                "Corrupted usage cache JSON at \(cacheURL.path, privacy: .private): \(error.localizedDescription, privacy: .private); rebuilding cache"
             )
             let empty = UsageDiskCache.empty
             inMemoryCache = empty
@@ -1683,7 +1822,7 @@ public actor AntigravityUsageCollector {
             payload = try encoder.encode(cache)
         } catch {
             Self.logger.error(
-                "Failed encoding usage cache (keeping in-memory collection result): \(error.localizedDescription, privacy: .public)"
+                "Failed encoding usage cache (keeping in-memory collection result): \(error.localizedDescription, privacy: .private)"
             )
             return
         }
@@ -1692,7 +1831,7 @@ public actor AntigravityUsageCollector {
             try AtomicFileStore.writeAtomically(payload, to: url, permissions: 0o600)
         } catch let error as AtomicFileStoreError {
             Self.logger.error(
-                "Failed persisting usage cache at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Failed persisting usage cache at \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
             switch error {
             case .symlinkRejected, .nonRegularFileRejected:
@@ -1705,7 +1844,7 @@ public actor AntigravityUsageCollector {
             }
         } catch {
             Self.logger.error(
-                "Failed persisting usage cache at \(url.path, privacy: .public) (keeping in-memory collection result): \(error.localizedDescription, privacy: .public)"
+                "Failed persisting usage cache at \(url.path, privacy: .private) (keeping in-memory collection result): \(error.localizedDescription, privacy: .private)"
             )
             return
         }

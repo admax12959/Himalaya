@@ -155,6 +155,70 @@ public enum UsageRequestQueryState: Sendable, Equatable {
     }
 }
 
+public enum UsageTokenBreakdownState: Sendable, Equatable {
+    case collapsed
+    case expanded
+}
+
+public struct UsageTrendPointSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let axisLabel: String
+    public let tooltipLabel: String
+    public let value: Double
+    public let hasData: Bool
+    public let requestCount: Int
+    public let formattedValue: String
+    public let secondaryDetail: String
+
+    public nonisolated init(
+        id: String,
+        axisLabel: String,
+        tooltipLabel: String,
+        value: Double,
+        hasData: Bool,
+        requestCount: Int,
+        formattedValue: String,
+        secondaryDetail: String
+    ) {
+        self.id = id
+        self.axisLabel = axisLabel
+        self.tooltipLabel = tooltipLabel
+        self.value = value
+        self.hasData = hasData
+        self.requestCount = requestCount
+        self.formattedValue = formattedValue
+        self.secondaryDetail = secondaryDetail
+    }
+}
+
+public struct UsageTrendSeriesSnapshot: Sendable, Equatable {
+    public let points: [UsageTrendPointSnapshot]
+    public let yMin: Double
+    public let yMax: Double
+    public let yTickLabels: [String]
+    public let isHourly: Bool
+    public let metric: UsageOverviewMetric
+    public let hasAnyData: Bool
+
+    public nonisolated init(
+        points: [UsageTrendPointSnapshot],
+        yMin: Double,
+        yMax: Double,
+        yTickLabels: [String],
+        isHourly: Bool,
+        metric: UsageOverviewMetric,
+        hasAnyData: Bool
+    ) {
+        self.points = points
+        self.yMin = yMin
+        self.yMax = yMax
+        self.yTickLabels = yTickLabels
+        self.isHourly = isHourly
+        self.metric = metric
+        self.hasAnyData = hasAnyData
+    }
+}
+
 public struct UsageRequestModelFilterOption: Identifiable, Sendable, Equatable, Hashable {
     public var id: String { canonicalFamilyID }
     public let canonicalFamilyID: String
@@ -287,7 +351,9 @@ public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
     public let unpricedShortLabel: String
     public let hasHistoricalRateBadge: Bool
     public let decodeSpeedText: String
+    public let estimatedSpeedText: String
     public let ttftText: String
+    public let ccSwitchTTFTText: String
     public let cacheHitText: String
     public let cacheFillFraction: Double?
     public let cacheTone: UsageCacheTone
@@ -306,7 +372,9 @@ public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
         unpricedShortLabel: String,
         hasHistoricalRateBadge: Bool,
         decodeSpeedText: String,
+        estimatedSpeedText: String = "—",
         ttftText: String,
+        ccSwitchTTFTText: String = "—",
         cacheHitText: String,
         cacheFillFraction: Double?,
         cacheTone: UsageCacheTone,
@@ -324,7 +392,9 @@ public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
         self.unpricedShortLabel = unpricedShortLabel
         self.hasHistoricalRateBadge = hasHistoricalRateBadge
         self.decodeSpeedText = decodeSpeedText
+        self.estimatedSpeedText = estimatedSpeedText
         self.ttftText = ttftText
+        self.ccSwitchTTFTText = ccSwitchTTFTText
         self.cacheHitText = cacheHitText
         self.cacheFillFraction = cacheFillFraction
         self.cacheTone = cacheTone
@@ -347,8 +417,10 @@ public struct UsageHeroMetricSnapshot: Sendable, Equatable {
     public let totalInputTokens: Int64
     public let totalOutputTokens: Int64
     public let totalCacheReadTokens: Int64
+    public let totalCacheWriteTokens: Int64
     public let overallCacheHitRate: Double?
     public let weightedDecodeTokensPerSecond: Double?
+    public let weightedEstimatedTokensPerSecond: Double?
     public let medianTTFTMs: Double?
 
     public var hasUnpricedTurns: Bool {
@@ -363,8 +435,10 @@ public struct UsageHeroMetricSnapshot: Sendable, Equatable {
         self.totalInputTokens = snapshot.totalInputTokens
         self.totalOutputTokens = snapshot.totalOutputTokens
         self.totalCacheReadTokens = snapshot.totalCacheReadTokens
+        self.totalCacheWriteTokens = snapshot.totalCacheWriteTokens
         self.overallCacheHitRate = snapshot.overallCacheHitRate
         self.weightedDecodeTokensPerSecond = snapshot.weightedDecodeTokensPerSecond
+        self.weightedEstimatedTokensPerSecond = snapshot.weightedEstimatedTokensPerSecond
         self.medianTTFTMs = snapshot.medianTTFTMs
     }
 }
@@ -422,6 +496,7 @@ public final class UsageViewModel {
     public private(set) var requestScrollToTopToken: UInt64 = 0
     public private(set) var requestQueryState: UsageRequestQueryState = .synchronized
     public private(set) var lastPricingRefreshedAt: Date?
+    public private(set) var lastSyncedAt: Date?
     public private(set) var backoffUntil: Date?
     public private(set) var lastScanErrorMessage: String?
     public private(set) var lastPricingErrorMessage: String?
@@ -436,12 +511,25 @@ public final class UsageViewModel {
         }
     }
 
+    public private(set) var selectedRangePreset: UsageRangePreset = .days7
+
     public var selectedTimeRange: UsageTimeRange {
         didSet {
             guard selectedTimeRange != oldValue else { return }
-            applySelectedTimeRangeChange()
+            if !suppressSelectedTimeRangeSync {
+                let mapped = UsageRangePreset.from(selectedTimeRange)
+                if selectedRangePreset != mapped {
+                    selectedRangePreset = mapped
+                }
+                applySelectedTimeRangeChange()
+            }
         }
     }
+
+    public var activeOverviewMetric: UsageOverviewMetric = .tokens
+    public var tokenBreakdownState: UsageTokenBreakdownState = .collapsed
+    public var trendChartStyle: UsageTrendChartStyle = .bar
+    public var visibleRequestColumns: Set<UsageRequestColumnID> = UsageRequestColumnID.defaultVisibleSet
 
     public var sortKey: UsageModelSortKey {
         didSet {
@@ -533,6 +621,21 @@ public final class UsageViewModel {
         let isInteractive: Bool
     }
 
+    private struct PresetSnapshotCacheEntry: Sendable {
+        let key: PreparedCacheKey
+        let windowCount: Int
+        let snapshot: UsageAggregateSnapshot
+        let modelOptions: [UsageRequestModelFilterOption]
+    }
+
+    private struct TrendSeriesCacheEntry {
+        let revision: UInt64
+        let metric: UsageOverviewMetric
+        let preset: UsageRangePreset
+        let language: ResolvedLanguage
+        let series: UsageTrendSeriesSnapshot
+    }
+
     @ObservationIgnored private let proxyHub: ProxyHubViewModel?
     @ObservationIgnored private let preferencesController: AppPreferencesController?
     @ObservationIgnored private let collector: AntigravityUsageCollector
@@ -541,6 +644,7 @@ public final class UsageViewModel {
     @ObservationIgnored private let overrideReferenceDate: Date?
     @ObservationIgnored private let autoRefreshSleepProvider: (@Sendable (Int) async throws -> Void)?
 
+    @ObservationIgnored private var suppressSelectedTimeRangeSync: Bool = false
     @ObservationIgnored private var rawTurns: [RawUsageTurn] = []
     @ObservationIgnored private var rawTurnsGeneration: UInt64 = 0
     @ObservationIgnored private var catalogGeneration: UInt64 = 0
@@ -548,9 +652,12 @@ public final class UsageViewModel {
     @ObservationIgnored private var activeSnapshotKey: PreparedCacheKey = PreparedCacheKey(turnsGeneration: 0, catalogGeneration: 0)
     @ObservationIgnored private var preparedIndex: (key: PreparedCacheKey, index: UsagePreparedIndex)?
     @ObservationIgnored private var precomputedRanges: PrecomputedRangesCache?
+    @ObservationIgnored private var presetSnapshotCache: [UsageRangePreset: PresetSnapshotCacheEntry] = [:]
+    @ObservationIgnored private var inFlightRebuildKey: PreparedCacheKey?
     @ObservationIgnored private var inFlightReslice: InFlightReslice?
     @ObservationIgnored private var overrideRequestByKey: [TurnKey: UsageRequestRecord] = [:]
     @ObservationIgnored private var rowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageModelRowSnapshot])?
+    @ObservationIgnored private var trendSeriesCache: TrendSeriesCacheEntry?
     @ObservationIgnored private var rowSnapshotsByKey: [RowSnapshotCacheKey: [UsageModelRowSnapshot]] = [:]
     @ObservationIgnored private var resolvedPricingCache: [ResolvedPricingCacheKey: ResolvedModelPricing?] = [:]
     @ObservationIgnored private var requestQueryCache: [RequestQueryCacheKey: [UsageRequestRecord]] = [:]
@@ -631,6 +738,8 @@ public final class UsageViewModel {
         if let overrideSnapshot {
             let presence: SnapshotPresence = overrideSnapshot.isEmpty ? .empty : .populated
             self.selectedTimeRange = overrideSnapshot.timeRange
+            self.selectedRangePreset = UsageRangePreset.from(overrideSnapshot.timeRange)
+            self.activeTab = .requests
             self.snapshot = overrideSnapshot
             self.heroMetrics = UsageHeroMetricSnapshot(from: overrideSnapshot)
             self.hasRequestsInWindow = !overrideSnapshot.requests.isEmpty
@@ -640,6 +749,7 @@ public final class UsageViewModel {
                 initialState: .idle(overridePricingBaseline ?? .remoteCached(source: .modelsDev, isStale: false))
             )
             self.lastPricingRefreshedAt = overridePricingRefreshedAt ?? overrideSnapshot.generatedAt
+            self.lastSyncedAt = overrideSnapshot.generatedAt
             self.lastValidSnapshotAt = overrideSnapshot.isEmpty ? nil : overrideSnapshot.generatedAt
             self.activationState = .active
             self.sidebarBadgeTone = Self.resolveSidebarBadgeTone(
@@ -650,8 +760,13 @@ public final class UsageViewModel {
             )
             self.syncOverrideRequestIndexes(from: overrideSnapshot, resetScroll: false)
         } else {
-            self.selectedTimeRange = .days7
-            let empty = UsageAggregateSnapshot.empty(timeRange: .days7)
+            let isLiveAppContext = (preferencesController != nil)
+            let initialPreset: UsageRangePreset = isLiveAppContext ? .today : .days7
+            let initialRange: UsageTimeRange = initialPreset.equivalentTimeRange
+            self.selectedRangePreset = initialPreset
+            self.selectedTimeRange = initialRange
+            self.activeTab = isLiveAppContext ? .requests : .models
+            let empty = UsageAggregateSnapshot.empty(timeRange: initialRange)
             self.snapshot = empty
             self.heroMetrics = UsageHeroMetricSnapshot(from: empty)
             self.hasRequestsInWindow = false
@@ -661,6 +776,7 @@ public final class UsageViewModel {
                 initialState: .idle(overridePricingBaseline ?? .bundledOnly)
             )
             self.lastPricingRefreshedAt = overridePricingRefreshedAt
+            self.lastSyncedAt = nil
             self.lastValidSnapshotAt = nil
             self.activationState = .dormant
             self.sidebarBadgeTone = Self.resolveSidebarBadgeTone(
@@ -826,7 +942,67 @@ public final class UsageViewModel {
     }
 
     public func resetTimeRangeFilter() {
-        selectedTimeRange = .all
+        selectRangePreset(.all)
+    }
+
+    /// Selects a CC Switch date range preset (`Today`, `24H`, `7D`, `14D`, `30D`, `All`) with O(1) cache lookup.
+    public func selectRangePreset(_ preset: UsageRangePreset) {
+        guard selectedRangePreset != preset else { return }
+        selectedRangePreset = preset
+        let mappedRange = preset.equivalentTimeRange
+        if selectedTimeRange != mappedRange {
+            suppressSelectedTimeRangeSync = true
+            selectedTimeRange = mappedRange
+            suppressSelectedTimeRangeSync = false
+        }
+        applySelectedTimeRangeChange()
+    }
+
+    public func selectOverviewMetric(_ metric: UsageOverviewMetric) {
+        guard activeOverviewMetric != metric else { return }
+        activeOverviewMetric = metric
+    }
+
+    public func toggleTokenBreakdown() {
+        tokenBreakdownState = (tokenBreakdownState == .expanded) ? .collapsed : .expanded
+    }
+
+    public func selectTrendChartStyle(_ style: UsageTrendChartStyle) {
+        guard trendChartStyle != style else { return }
+        trendChartStyle = style
+    }
+
+    public func toggleRequestColumn(_ column: UsageRequestColumnID) {
+        guard column.isToggleable else { return }
+        if visibleRequestColumns.contains(column) {
+            visibleRequestColumns.remove(column)
+        } else {
+            visibleRequestColumns.insert(column)
+        }
+    }
+
+    public func resetRequestColumns() {
+        visibleRequestColumns = UsageRequestColumnID.defaultVisibleSet
+    }
+
+    /// Relative sync status label matching CC Switch (`刚刚同步`, `3 分钟前同步`, etc.).
+    public func syncStatusText(l10n: L10n) -> String {
+        guard let synced = lastSyncedAt else {
+            return l10n.rescan
+        }
+        let delta = max(0, effectiveReferenceDate.timeIntervalSince(synced))
+        let minutes = Int(delta / 60)
+        if minutes < 1 {
+            return l10n.usageSyncedJustNow
+        }
+        if minutes < 60 {
+            return l10n.usageSyncedMinutesAgo(minutes)
+        }
+        let hours = minutes / 60
+        if hours < 24 {
+            return l10n.usageSyncedHoursAgo(hours)
+        }
+        return l10n.usageSyncedDaysAgo(hours / 24)
     }
 
     // MARK: - Per-Request Inspection, Filtering, Sorting & Drill-Down
@@ -978,7 +1154,7 @@ public final class UsageViewModel {
                     self.stopAutoRefreshLoop()
                     return
                 }
-                if !self.telemetryMachine.isScanning {
+                if !self.telemetryMachine.isScanning && self.inFlightRebuildKey == nil {
                     if self.activationState == .dormant {
                         self.activateIfNeeded()
                     } else if self.activationState == .active {
@@ -1223,6 +1399,337 @@ public final class UsageViewModel {
         rowSnapshotsByKey[multiKey] = built
         rowSnapshotCache = (revision: revision, language: l10n.lang, rows: built)
         return built
+    }
+
+    /// Returns memoized, pure-value trend chart series for `UsageTrendChartView`.
+    /// Recomputes lazily only when `(rowDataRevision, activeOverviewMetric, selectedRangePreset, l10n.lang)` changes.
+    public func trendChartSeries(l10n: L10n) -> UsageTrendSeriesSnapshot {
+        let revision = rowDataRevision
+        let metric = activeOverviewMetric
+        let preset = selectedRangePreset
+        if let cached = trendSeriesCache,
+           cached.revision == revision,
+           cached.metric == metric,
+           cached.preset == preset,
+           cached.language == l10n.lang {
+            return cached.series
+        }
+        let built = buildTrendChartSeries(
+            snapshot: snapshot,
+            metric: metric,
+            preset: preset,
+            referenceDate: effectiveReferenceDate,
+            l10n: l10n
+        )
+        trendSeriesCache = TrendSeriesCacheEntry(
+            revision: revision,
+            metric: metric,
+            preset: preset,
+            language: l10n.lang,
+            series: built
+        )
+        return built
+    }
+
+    private func buildTrendChartSeries(
+        snapshot: UsageAggregateSnapshot,
+        metric: UsageOverviewMetric,
+        preset: UsageRangePreset,
+        referenceDate: Date,
+        l10n: L10n
+    ) -> UsageTrendSeriesSnapshot {
+        let calendar = Calendar.current
+        let useHourly = preset.isHourlyChart && (!snapshot.hourlyBuckets.isEmpty || snapshot.dailyBuckets.isEmpty)
+
+        struct RawPoint {
+            let id: String
+            let axisLabel: String
+            let tooltipLabel: String
+            let requests: Int
+            let totalTokens: Int64
+            let totalCostUSD: Decimal
+            let cacheHitRate: Double?
+        }
+
+        var rawPoints: [RawPoint] = []
+        if useHourly {
+            var byHourKey: [String: HourlyUsageBucket] = [:]
+            byHourKey.reserveCapacity(snapshot.hourlyBuckets.count)
+            for bucket in snapshot.hourlyBuckets {
+                byHourKey[bucket.hourKey] = bucket
+            }
+
+            if preset == .today {
+                let dayStart = calendar.startOfDay(for: referenceDate)
+                let comps = calendar.dateComponents([.year, .month, .day], from: dayStart)
+                let dayKey = Self.formatCalendarDayKey(
+                    year: comps.year ?? 1970,
+                    month: comps.month ?? 1,
+                    day: comps.day ?? 1
+                )
+                rawPoints.reserveCapacity(24)
+                for hour in 0..<24 {
+                    let hh = Self.twoDigitString(hour)
+                    let hourKey = "\(dayKey)T\(hh)"
+                    let bucket = byHourKey[hourKey]
+                    let label = "\(hh):00"
+                    rawPoints.append(
+                        RawPoint(
+                            id: hourKey,
+                            axisLabel: label,
+                            tooltipLabel: "\(dayKey) \(label)",
+                            requests: bucket?.requestCount ?? 0,
+                            totalTokens: bucket?.totalTokens ?? 0,
+                            totalCostUSD: bucket?.totalCostUSD ?? .zero,
+                            cacheHitRate: bucket?.cacheHitRate
+                        )
+                    )
+                }
+            } else {
+                // Rolling 24H ending at the current local hour
+                let currentHourStart = calendar.dateInterval(of: .hour, for: referenceDate)?.start ?? referenceDate
+                let startHour = calendar.date(byAdding: .hour, value: -23, to: currentHourStart) ?? currentHourStart.addingTimeInterval(-23 * 3_600)
+                rawPoints.reserveCapacity(24)
+                for offset in 0..<24 {
+                    let slotDate = calendar.date(byAdding: .hour, value: offset, to: startHour) ?? startHour.addingTimeInterval(Double(offset) * 3_600)
+                    let comps = calendar.dateComponents([.year, .month, .day, .hour], from: slotDate)
+                    let y = comps.year ?? 1970
+                    let mo = comps.month ?? 1
+                    let d = comps.day ?? 1
+                    let h = comps.hour ?? 0
+                    let dayKey = Self.formatCalendarDayKey(year: y, month: mo, day: d)
+                    let hh = Self.twoDigitString(h)
+                    let hourKey = "\(dayKey)T\(hh)"
+                    let bucket = byHourKey[hourKey]
+                    let axisLabel = (h == 0 && offset > 0)
+                        ? "\(Self.twoDigitString(mo))-\(Self.twoDigitString(d))"
+                        : "\(hh):00"
+                    rawPoints.append(
+                        RawPoint(
+                            id: hourKey,
+                            axisLabel: axisLabel,
+                            tooltipLabel: "\(dayKey) \(hh):00",
+                            requests: bucket?.requestCount ?? 0,
+                            totalTokens: bucket?.totalTokens ?? 0,
+                            totalCostUSD: bucket?.totalCostUSD ?? .zero,
+                            cacheHitRate: bucket?.cacheHitRate
+                        )
+                    )
+                }
+            }
+        } else {
+            var byDayKey: [String: DailyUsageBucket] = [:]
+            byDayKey.reserveCapacity(snapshot.dailyBuckets.count)
+            for bucket in snapshot.dailyBuckets {
+                byDayKey[bucket.dayKey] = bucket
+            }
+
+            let fixedDayCount: Int? = switch preset {
+            case .days7: 7
+            case .days14: 14
+            case .days30: 30
+            default: nil
+            }
+
+            if let dayCount = fixedDayCount {
+                let todayStart = calendar.startOfDay(for: referenceDate)
+                let startDay = calendar.date(byAdding: .day, value: -(dayCount - 1), to: todayStart) ?? todayStart
+                rawPoints.reserveCapacity(dayCount)
+                for offset in 0..<dayCount {
+                    let slotDate = calendar.date(byAdding: .day, value: offset, to: startDay) ?? startDay.addingTimeInterval(Double(offset) * 86_400)
+                    let comps = calendar.dateComponents([.year, .month, .day], from: slotDate)
+                    let y = comps.year ?? 1970
+                    let mo = comps.month ?? 1
+                    let d = comps.day ?? 1
+                    let dayKey = Self.formatCalendarDayKey(year: y, month: mo, day: d)
+                    let bucket = byDayKey[dayKey]
+                    let axisLabel = "\(Self.twoDigitString(mo))-\(Self.twoDigitString(d))"
+                    rawPoints.append(
+                        RawPoint(
+                            id: dayKey,
+                            axisLabel: axisLabel,
+                            tooltipLabel: dayKey,
+                            requests: bucket?.requestCount ?? 0,
+                            totalTokens: bucket?.totalTokens ?? 0,
+                            totalCostUSD: bucket?.totalCostUSD ?? .zero,
+                            cacheHitRate: bucket?.cacheHitRate
+                        )
+                    )
+                }
+            } else {
+                rawPoints.reserveCapacity(snapshot.dailyBuckets.count)
+                for bucket in snapshot.dailyBuckets {
+                    let shortLabel = bucket.dayKey.count >= 10
+                        ? String(bucket.dayKey.dropFirst(5))
+                        : bucket.dayKey
+                    rawPoints.append(
+                        RawPoint(
+                            id: bucket.dayKey,
+                            axisLabel: shortLabel,
+                            tooltipLabel: bucket.dayKey,
+                            requests: bucket.requestCount,
+                            totalTokens: bucket.totalTokens,
+                            totalCostUSD: bucket.totalCostUSD,
+                            cacheHitRate: bucket.cacheHitRate
+                        )
+                    )
+                }
+            }
+        }
+
+        var hasAnyData = false
+        var rawMax: Double = 0
+        var hitRates: [Double?] = []
+        if metric == .hitRate {
+            hitRates.reserveCapacity(rawPoints.count)
+        }
+
+        var points: [UsageTrendPointSnapshot] = []
+        points.reserveCapacity(rawPoints.count)
+
+        for pt in rawPoints {
+            let hasPointData = pt.requests > 0
+            if hasPointData {
+                hasAnyData = true
+            }
+            let metricValue: Double
+            let formattedPrimary: String
+            switch metric {
+            case .cost:
+                let costVal = max(0.0, NSDecimalNumber(decimal: pt.totalCostUSD).doubleValue)
+                metricValue = costVal.isFinite ? costVal : 0.0
+                formattedPrimary = Self.formatCostUSD(pt.totalCostUSD)
+            case .requests:
+                metricValue = Double(max(0, pt.requests))
+                formattedPrimary = Self.formatExactInteger(Int64(pt.requests))
+            case .tokens:
+                metricValue = Double(max(0, pt.totalTokens))
+                formattedPrimary = Self.formatCCSwitchTokens(pt.totalTokens)
+            case .hitRate:
+                let rate = hasPointData ? pt.cacheHitRate : nil
+                hitRates.append(rate)
+                metricValue = rate ?? 0.0
+                formattedPrimary = Self.formatCCSwitchHitRate(rate)
+            }
+            if metricValue > rawMax {
+                rawMax = metricValue
+            }
+            let secondary = "\(Self.formatExactInteger(Int64(pt.requests))) \(l10n.usageRequestsShort) · \(Self.formatCostUSD(pt.totalCostUSD))"
+            points.append(
+                UsageTrendPointSnapshot(
+                    id: pt.id,
+                    axisLabel: pt.axisLabel,
+                    tooltipLabel: pt.tooltipLabel,
+                    value: metricValue,
+                    hasData: metric == .hitRate ? (hasPointData && pt.cacheHitRate != nil) : hasPointData,
+                    requestCount: pt.requests,
+                    formattedValue: formattedPrimary,
+                    secondaryDetail: secondary
+                )
+            )
+        }
+
+        let yMin: Double
+        let yMax: Double
+        let yTickLabels: [String]
+        switch metric {
+        case .hitRate:
+            yMin = Self.hitRateAxisFloor(hitRates)
+            yMax = 1.0
+            let mid = (yMin + yMax) / 2.0
+            yTickLabels = [
+                "100%",
+                Self.formatCCSwitchHitRate(mid),
+                "\(Int((yMin * 100.0).rounded()))%"
+            ]
+        case .cost:
+            yMin = 0.0
+            yMax = Self.niceAxisCeiling(rawMax > 0 ? rawMax : 1.0)
+            yTickLabels = [
+                Self.formatAxisCostTick(yMax),
+                Self.formatAxisCostTick(yMax / 2.0),
+                "$0"
+            ]
+        case .requests:
+            yMin = 0.0
+            let ceilVal = max(1.0, Self.niceAxisCeiling(rawMax > 0 ? rawMax : 4.0))
+            yMax = ceilVal
+            yTickLabels = [
+                Self.formatCCSwitchTokens(Int64(ceilVal.rounded())),
+                Self.formatCCSwitchTokens(Int64((ceilVal / 2.0).rounded())),
+                "0"
+            ]
+        case .tokens:
+            yMin = 0.0
+            let ceilVal = max(1.0, Self.niceAxisCeiling(rawMax > 0 ? rawMax : 1_000.0))
+            yMax = ceilVal
+            yTickLabels = [
+                Self.formatCCSwitchTokens(Int64(ceilVal.rounded())),
+                Self.formatCCSwitchTokens(Int64((ceilVal / 2.0).rounded())),
+                "0"
+            ]
+        }
+
+        return UsageTrendSeriesSnapshot(
+            points: points,
+            yMin: yMin,
+            yMax: yMax,
+            yTickLabels: yTickLabels,
+            isHourly: useHourly,
+            metric: metric,
+            hasAnyData: hasAnyData
+        )
+    }
+
+    private nonisolated static func niceAxisCeiling(_ value: Double) -> Double {
+        guard value.isFinite, value > 0 else { return 1.0 }
+        let exp = floor(log10(value))
+        let base = pow(10.0, exp)
+        let norm = value / base
+        let nice: Double
+        if norm <= 1.0 {
+            nice = 1.0
+        } else if norm <= 1.5 {
+            nice = 1.5
+        } else if norm <= 2.0 {
+            nice = 2.0
+        } else if norm <= 3.0 {
+            nice = 3.0
+        } else if norm <= 5.0 {
+            nice = 5.0
+        } else if norm <= 8.0 {
+            nice = 8.0
+        } else {
+            nice = 10.0
+        }
+        return nice * base
+    }
+
+    private nonisolated static func formatAxisCostTick(_ usd: Double) -> String {
+        if usd <= 0 { return "$0" }
+        if usd >= 10 {
+            return "$\(formatExactInteger(Int64(usd.rounded())))"
+        }
+        if usd >= 1 {
+            let raw = formatPositiveFixedDecimal(usd, fractionDigits: 1, suffix: "")
+            return "$" + trimTrailingDecimalZeros(raw)
+        }
+        return formatCostUSD(Decimal(usd))
+    }
+
+    private nonisolated static func formatCalendarDayKey(year: Int, month: Int, day: Int) -> String {
+        let y = min(max(0, year), 9999)
+        let yStr: String
+        if y >= 1000 { yStr = "\(y)" }
+        else if y >= 100 { yStr = "0\(y)" }
+        else if y >= 10 { yStr = "00\(y)" }
+        else { yStr = "000\(y)" }
+        return "\(yStr)-\(twoDigitString(month))-\(twoDigitString(day))"
+    }
+
+    private nonisolated static func twoDigitString(_ value: Int) -> String {
+        let clamped = min(max(0, value), 99)
+        return clamped >= 10 ? "\(clamped)" : "0\(clamped)"
     }
 
     /// Localized error banner message (only scan failures disrupt the footer error slot;
@@ -1519,6 +2026,115 @@ public final class UsageViewModel {
             return "\(Int(ms.rounded()))ms"
         }
         return formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 2, suffix: "s")
+    }
+
+    // MARK: - CC Switch-Aligned Formatters (Pure Swift, Zero ICU)
+
+    /// CC Switch `formatTokensCompact`: exact grouped integer below `10,000` (`2,805`, `1,811`),
+    /// 3 significant digits with `K` / `M` / `B` at or above `10,000` (`48.2K`, `153K`, `112M`, `1.25B`).
+    public nonisolated static func formatCCSwitchTokens(_ count: Int64) -> String {
+        let clamped = max(0, count)
+        if clamped < 10_000 {
+            return formatExactInteger(clamped)
+        }
+        let d = Double(clamped)
+        let units: [(Double, String)] = [
+            (1_000_000_000.0, "B"),
+            (1_000_000.0, "M"),
+            (1_000.0, "K")
+        ]
+        for idx in units.indices {
+            let (scale, suffix) = units[idx]
+            if d >= scale {
+                let raw = d / scale
+                if raw >= 999.5, idx > 0 {
+                    let (bigScale, bigSuffix) = units[idx - 1]
+                    return formatThreeSigFigs(d / bigScale) + bigSuffix
+                }
+                return formatThreeSigFigs(raw) + suffix
+            }
+        }
+        return formatExactInteger(clamped)
+    }
+
+    private nonisolated static func formatThreeSigFigs(_ value: Double) -> String {
+        let v = max(0.0, value)
+        if v >= 99.95 {
+            return "\(Int64(v.rounded(.toNearestOrEven)))"
+        }
+        if v >= 9.995 {
+            let raw = formatPositiveFixedDecimal(v, fractionDigits: 1, suffix: "")
+            return trimTrailingDecimalZeros(raw)
+        }
+        let raw = formatPositiveFixedDecimal(v, fractionDigits: 2, suffix: "")
+        return trimTrailingDecimalZeros(raw)
+    }
+
+    private nonisolated static func trimTrailingDecimalZeros(_ raw: String) -> String {
+        guard raw.contains(".") else { return raw }
+        var end = raw.endIndex
+        while end > raw.startIndex {
+            let prev = raw.index(before: end)
+            if raw[prev] == "0" {
+                end = prev
+            } else if raw[prev] == "." {
+                end = prev
+                break
+            } else {
+                break
+            }
+        }
+        return String(raw[..<end])
+    }
+
+    /// CC Switch `formatHitRatePercent`: `98.2%`; values rounding to `100.0` show `100%`.
+    public nonisolated static func formatCCSwitchHitRate(_ rate: Double?) -> String {
+        guard let rate, rate.isFinite else {
+            return "—"
+        }
+        let pct = min(max(rate * 100.0, 0.0), 100.0)
+        if pct >= 99.95 {
+            return "100%"
+        }
+        return formatPositiveFixedDecimal(pct, fractionDigits: 1, suffix: "%")
+    }
+
+    /// CC Switch estimated throughput: `≈60 tok/s` (`>= 1` integer, `< 1` 1 decimal).
+    public nonisolated static func formatCCSwitchEstimatedSpeed(_ tps: Double?) -> String {
+        guard let tps, tps.isFinite, tps > 0 else {
+            return "—"
+        }
+        if tps >= 1.0 {
+            let rounded = Int64(tps.rounded(.toNearestOrEven))
+            return "≈\(formatExactInteger(rounded)) tok/s"
+        }
+        return "≈" + formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: " tok/s")
+    }
+
+    /// CC Switch estimated latency/first-token in seconds: `≈8.5s`, `≈30.4s`.
+    public nonisolated static func formatCCSwitchSeconds(_ ms: Double?) -> String {
+        guard let ms, ms.isFinite, ms >= 0 else {
+            return "—"
+        }
+        return "≈" + formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 1, suffix: "s")
+    }
+
+    /// CC Switch `hitRateAxisFloor`: zooms the cache-hit-rate Y-axis floor to 5% increments
+    /// when all data points sit well above 50% so 95%–99% variance remains readable.
+    public nonisolated static func hitRateAxisFloor(_ rates: [Double?]) -> Double {
+        var minRate: Double?
+        for rate in rates {
+            guard let r = rate, r.isFinite else { continue }
+            if let current = minRate {
+                if r < current { minRate = r }
+            } else {
+                minRate = r
+            }
+        }
+        guard let minVal = minRate else { return 0.0 }
+        let padded = minVal - max((1.0 - minVal) / 2.0, 0.02)
+        let stepped = floor(padded * 20.0 + 1e-9) / 20.0
+        return stepped < 0.5 ? 0.0 : min(stepped, 0.95)
     }
 
     /// Pure-Swift zero-ObjC / zero-ICU positive fixed-decimal formatter (1 or 2 fractional digits).
@@ -1979,40 +2595,64 @@ public final class UsageViewModel {
         activeScanTaskID = 0
         lastCollectionResult = result
         lastScanErrorMessage = nil
+        lastSyncedAt = result.collectedAt
         if !result.turns.isEmpty {
             lastValidSnapshotAt = result.collectedAt
         }
 
         let currentKey = currentPreparedCacheKey
-        let turnsUnchanged: Bool = {
+        // Evaluate turn content equality INDEPENDENTLY of `preparedIndex?.key == currentKey`
+        // so an overlapping 100%-cache-hit auto-refresh or manual click NEVER cancels and restarts
+        // an already running background index rebuild (eliminating the 5s refresh livelock).
+        let contentUnchanged: Bool = {
+            if let rev = result.contentRevision,
+               let lastRev = lastHandledContentRevision,
+               rev == lastRev,
+               result.turns.count == rawTurns.count {
+                return true
+            }
             guard result.scannedDatabases == 0,
                   result.scannedTranscripts == 0,
-                  result.turns.count == rawTurns.count,
-                  preparedIndex?.key == currentKey else {
+                  result.turns.count == rawTurns.count else {
                 return false
-            }
-            if let rev = result.contentRevision, let lastRev = lastHandledContentRevision {
-                return rev == lastRev
             }
             return result.turns == rawTurns
         }()
 
-        if turnsUnchanged, let prepared = preparedIndex {
-            // 100% cache hit with identical turns: skip full index rebuild and check exact O(log N) window boundaries.
-            let liveCounts = prepared.index.windowCounts(now: result.collectedAt)
-            if let cached = precomputedRanges,
-               cached.key == currentKey,
-               cached.bundle.windowCounts == liveCounts {
-                // Zero turns crossed any 24H/7D/30D cutoff — existing 4-range bundle is bit-exact.
-            } else {
-                reslicePreparedIndexAndApply(
-                    index: prepared.index,
-                    cacheKey: currentKey,
-                    liveCounts: liveCounts,
-                    now: result.collectedAt,
-                    upTo: .days30,
-                    isInteractive: false
-                )
+        if contentUnchanged {
+            if let prepared = preparedIndex, prepared.key == currentKey {
+                // 100% cache hit with identical turns & ready index: check exact O(log N) window boundaries.
+                let liveCounts = prepared.index.windowCounts(now: result.collectedAt)
+                if let cached = precomputedRanges,
+                   cached.key == currentKey,
+                   cached.bundle.windowCounts == liveCounts {
+                    // Check custom preset (.today / .days14) boundary as well.
+                    if selectedRangePreset.directTimeRange == nil {
+                        let livePresetCount = prepared.index.windowCount(for: selectedRangePreset, now: result.collectedAt)
+                        if presetSnapshotCache[selectedRangePreset]?.windowCount != livePresetCount
+                            || snapshot.requests.count != livePresetCount {
+                            commitPresetFromPreparedIndex(
+                                index: prepared.index,
+                                cacheKey: currentKey,
+                                preset: selectedRangePreset,
+                                now: result.collectedAt
+                            )
+                        }
+                    }
+                } else {
+                    reslicePreparedIndexAndApply(
+                        index: prepared.index,
+                        cacheKey: currentKey,
+                        liveCounts: liveCounts,
+                        now: result.collectedAt,
+                        upTo: .days30,
+                        isInteractive: false
+                    )
+                }
+            } else if aggregationTask != nil && inFlightRebuildKey == currentKey {
+                // Identical turns & catalog are ALREADY rebuilding in the background — let it finish!
+            } else if !rawTurns.isEmpty {
+                rebuildPreparedIndexAndApply(now: result.collectedAt)
             }
         } else {
             let oldTurns = rawTurns
@@ -2020,6 +2660,7 @@ public final class UsageViewModel {
             releaseInBackground(oldTurns)
             lastHandledContentRevision = result.contentRevision
             rawTurnsGeneration &+= 1
+            presetSnapshotCache.removeAll(keepingCapacity: true)
             rebuildPreparedIndexAndApply(now: result.collectedAt)
         }
 
@@ -2171,6 +2812,18 @@ public final class UsageViewModel {
 
         let cacheKey = currentPreparedCacheKey
         let refDate = effectiveReferenceDate
+        let activePreset = selectedRangePreset
+
+        // Custom preset fast path (`.today`, `.days14`): O(1) cache hit validated by O(log N) prefix count.
+        if activePreset.directTimeRange == nil, let prepared = preparedIndex, prepared.key == cacheKey {
+            commitPresetFromPreparedIndex(
+                index: prepared.index,
+                cacheKey: cacheKey,
+                preset: activePreset,
+                now: refDate
+            )
+            return
+        }
 
         // Fast path 1 (99.9%+ of clicks): O(log N) exact boundary verification against precomputed 4-range cache.
         if let cached = precomputedRanges, cached.key == cacheKey {
@@ -2227,7 +2880,7 @@ public final class UsageViewModel {
         }
 
         // If an index build for the current `(turns, catalog)` is already running, let it finish and apply
-        // the live `selectedTimeRange` upon completion instead of restarting the full index build.
+        // the live `selectedRangePreset` / `selectedTimeRange` upon completion instead of restarting.
         if aggregationTask != nil {
             return
         }
@@ -2235,9 +2888,46 @@ public final class UsageViewModel {
         rebuildPreparedIndexAndApply(now: refDate)
     }
 
+    private func commitPresetFromPreparedIndex(
+        index: UsagePreparedIndex,
+        cacheKey: PreparedCacheKey,
+        preset: UsageRangePreset,
+        now refDate: Date
+    ) {
+        let liveCount = index.windowCount(for: preset, now: refDate)
+        if let cached = presetSnapshotCache[preset],
+           cached.key == cacheKey,
+           cached.windowCount == liveCount {
+            activeSnapshotKey = cacheKey
+            commitActiveWindowSnapshot(
+                cached.snapshot,
+                preSortedModels: (sortKey == .costDescending) ? cached.snapshot.models : nil,
+                modelOptions: cached.modelOptions,
+                resetScroll: false
+            )
+            return
+        }
+        let computed = index.aggregate(preset: preset, now: refDate)
+        let options = Self.buildModelFilterOptions(from: computed.models)
+        presetSnapshotCache[preset] = PresetSnapshotCacheEntry(
+            key: cacheKey,
+            windowCount: liveCount,
+            snapshot: computed,
+            modelOptions: options
+        )
+        activeSnapshotKey = cacheKey
+        commitActiveWindowSnapshot(
+            computed,
+            preSortedModels: (sortKey == .costDescending) ? computed.models : nil,
+            modelOptions: options,
+            resetScroll: false
+        )
+    }
+
     private func cancelPendingAggregation() {
         aggregationTask?.cancel()
         aggregationTask = nil
+        inFlightRebuildKey = nil
         inFlightReslice = nil
         aggregationGeneration &+= 1
         if aggregationGeneration == 0 {
@@ -2281,12 +2971,14 @@ public final class UsageViewModel {
         // keeping small/test datasets synchronous and deterministic.
         if enableIO && turns.count >= Self.backgroundAggregationThreshold {
             let gen = aggregationGeneration
+            let expectedPreset = selectedRangePreset
             let expectedRange = selectedTimeRange
             let expectedTab = activeTab
             let expectedModelSort = sortKey
             let expectedModelFilter = selectedRequestModelFilter
             let expectedTimingFilter = requestTimingFilter
             let expectedReqSort = requestSortKey
+            inFlightRebuildKey = cacheKey
 
             aggregationTask = Task.detached(priority: .userInitiated) { [weak self] in
                 guard !Task.isCancelled else { return }
@@ -2300,11 +2992,30 @@ public final class UsageViewModel {
                 let optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
                 guard !Task.isCancelled else { return }
 
-                let expectedSnapshot = bundle[expectedRange]
+                let prePresetEntry: PresetSnapshotCacheEntry?
+                let expectedSnapshot: UsageAggregateSnapshot
+                let preOptions: [UsageRequestModelFilterOption]
+                if expectedPreset.directTimeRange == nil {
+                    let presetSnap = index.aggregate(preset: expectedPreset, now: referenceDate)
+                    let presetOpts = Self.buildModelFilterOptions(from: presetSnap.models)
+                    let presetCount = index.windowCount(for: expectedPreset, now: referenceDate)
+                    prePresetEntry = PresetSnapshotCacheEntry(
+                        key: cacheKey,
+                        windowCount: presetCount,
+                        snapshot: presetSnap,
+                        modelOptions: presetOpts
+                    )
+                    expectedSnapshot = presetSnap
+                    preOptions = presetOpts
+                } else {
+                    prePresetEntry = nil
+                    expectedSnapshot = bundle[expectedRange]
+                    preOptions = optionsByRange[expectedRange] ?? []
+                }
+
                 let preSortedModels = (expectedModelSort == .costDescending)
                     ? expectedSnapshot.models
                     : expectedSnapshot.sortedModels(by: expectedModelSort)
-                let preOptions = optionsByRange[expectedRange] ?? []
                 let preEffectiveFilter: String? = {
                     guard let expectedModelFilter else { return nil }
                     return preOptions.contains(where: { $0.canonicalFamilyID == expectedModelFilter }) ? expectedModelFilter : nil
@@ -2330,21 +3041,22 @@ public final class UsageViewModel {
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.aggregationGeneration == gen else { return }
                     self.aggregationTask = nil
+                    self.inFlightRebuildKey = nil
                     self.inFlightReslice = nil
                     self.replacePreparedIndex(with: (key: cacheKey, index: index))
                     self.replacePrecomputedRanges(with: rangeCache)
                     self.clearDerivedDataCaches()
+                    if let prePresetEntry {
+                        self.presetSnapshotCache[expectedPreset] = prePresetEntry
+                    }
                     self.activeSnapshotKey = cacheKey
 
-                    let liveRange = self.selectedTimeRange
-                    let liveSnapshot = bundle[liveRange]
-                    let liveOptions = optionsByRange[liveRange] ?? []
-
-                    if liveRange == expectedRange && self.sortKey == expectedModelSort {
+                    let livePreset = self.selectedRangePreset
+                    if livePreset == expectedPreset && self.sortKey == expectedModelSort {
                         self.commitActiveWindowSnapshot(
-                            liveSnapshot,
+                            expectedSnapshot,
                             preSortedModels: preSortedModels,
-                            modelOptions: liveOptions,
+                            modelOptions: preOptions,
                             preFilteredRequests: preFilteredRequests.map { records in
                                 (
                                     modelFilter: preEffectiveFilter,
@@ -2355,7 +3067,17 @@ public final class UsageViewModel {
                             },
                             resetScroll: false
                         )
+                    } else if livePreset.directTimeRange == nil {
+                        self.commitPresetFromPreparedIndex(
+                            index: index,
+                            cacheKey: cacheKey,
+                            preset: livePreset,
+                            now: referenceDate
+                        )
                     } else {
+                        let liveRange = self.selectedTimeRange
+                        let liveSnapshot = bundle[liveRange]
+                        let liveOptions = optionsByRange[liveRange] ?? []
                         self.commitActiveWindowSnapshot(
                             liveSnapshot,
                             preSortedModels: (self.sortKey == .costDescending) ? liveSnapshot.models : nil,
@@ -2385,13 +3107,22 @@ public final class UsageViewModel {
         )
         clearDerivedDataCaches()
         activeSnapshotKey = cacheKey
-        let initialSnapshot = bundle[selectedTimeRange]
-        commitActiveWindowSnapshot(
-            initialSnapshot,
-            preSortedModels: (sortKey == .costDescending) ? initialSnapshot.models : nil,
-            modelOptions: optionsByRange[selectedTimeRange] ?? [],
-            resetScroll: false
-        )
+        if selectedRangePreset.directTimeRange == nil {
+            commitPresetFromPreparedIndex(
+                index: index,
+                cacheKey: cacheKey,
+                preset: selectedRangePreset,
+                now: referenceDate
+            )
+        } else {
+            let initialSnapshot = bundle[selectedTimeRange]
+            commitActiveWindowSnapshot(
+                initialSnapshot,
+                preSortedModels: (sortKey == .costDescending) ? initialSnapshot.models : nil,
+                modelOptions: optionsByRange[selectedTimeRange] ?? [],
+                resetScroll: false
+            )
+        }
     }
 
     private func reslicePreparedIndexAndApply(
@@ -2483,6 +3214,15 @@ public final class UsageViewModel {
                     self.aggregationTask = nil
                     self.inFlightReslice = nil
                     self.replacePrecomputedRanges(with: rangeCache)
+                    if self.selectedRangePreset.directTimeRange == nil {
+                        self.commitPresetFromPreparedIndex(
+                            index: index,
+                            cacheKey: cacheKey,
+                            preset: self.selectedRangePreset,
+                            now: referenceDate
+                        )
+                        return
+                    }
                     let liveRange = self.selectedTimeRange
                     let liveSnapshot = bundle[liveRange]
                     let alreadyShowingExactSnapshot = self.activeSnapshotKey == cacheKey
@@ -2582,6 +3322,12 @@ public final class UsageViewModel {
         aggregationTask != nil || requestFilterTask != nil
     }
 
+    /// Smoke/test helper exposing the current aggregation generation to verify cache-hit scans
+    /// never cancel an identical in-flight index rebuild.
+    internal var aggregationGenerationForSmoke: UInt64 {
+        aggregationGeneration
+    }
+
     private func replacePreparedIndex(with next: (key: PreparedCacheKey, index: UsagePreparedIndex)?) {
         let previous = preparedIndex
         preparedIndex = next
@@ -2605,6 +3351,8 @@ public final class UsageViewModel {
 
     private func clearDerivedDataCaches() {
         rowSnapshotCache = nil
+        trendSeriesCache = nil
+        presetSnapshotCache.removeAll(keepingCapacity: true)
         rowSnapshotsByKey.removeAll(keepingCapacity: true)
         if !requestQueryCache.isEmpty {
             let oldCache = requestQueryCache
@@ -2989,6 +3737,7 @@ public final class UsageViewModel {
     private func bumpRowDataRevision() {
         rowDataRevision &+= 1
         rowSnapshotCache = nil
+        trendSeriesCache = nil
     }
 
     /// Pre-computes all formatted strings, fractions, tones, and hover-detail snapshots on `@MainActor`
@@ -3067,11 +3816,13 @@ public final class UsageViewModel {
                 unpricedShortLabel: l10n.usageUnpricedShort,
                 hasHistoricalRateBadge: model.costProvenance.sourceTier == .rateSchedule,
                 decodeSpeedText: Self.formatSpeedWithUnit(model.decodeTokensPerSecond),
+                estimatedSpeedText: Self.formatCCSwitchEstimatedSpeed(model.estimatedTokensPerSecond),
                 ttftText: ttftDisplay,
-                cacheHitText: Self.formatCacheHitRate(model.cacheHitRate),
+                ccSwitchTTFTText: Self.formatCCSwitchSeconds(model.medianTTFTMs),
+                cacheHitText: Self.formatCCSwitchHitRate(model.cacheHitRate),
                 cacheFillFraction: cacheFraction,
                 cacheTone: cacheTone,
-                totalTokensText: Self.formatCompactTokens(model.totalTokens),
+                totalTokensText: Self.formatCCSwitchTokens(model.totalTokens),
                 tokenBreakdownText: "\(inCompact) / \(outCompact) / \(cacheRCompact)",
                 costText: Self.formatCostUSD(model.totalCostUSD),
                 provenanceShortText: provenanceShort,

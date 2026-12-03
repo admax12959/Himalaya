@@ -26,7 +26,7 @@ struct UsageRequestDetailSheet: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let title = "\(record.displayName) · #\(record.turnKey.stepIndex)"
+        let title = "\(record.effectiveDisplayModelID) · #\(record.turnKey.stepIndex)"
 
         HimalayaSheetChrome(
             title: title,
@@ -101,11 +101,11 @@ struct UsageRequestDetailSheet: View {
             )
             UsageDetailKVRow(
                 label: l10n.usageDetailRawModelID,
-                value: record.rawModelID,
+                value: record.effectiveDisplayModelID,
                 monospaced: true,
                 copyHelpText: l10n.usageDetailCopyFieldHelp(l10n.usageDetailRawModelID),
                 onCopy: {
-                    onCopyField(record.rawModelID, l10n.usageRequestFieldCopied(l10n.usageDetailRawModelID))
+                    onCopyField(record.effectiveDisplayModelID, l10n.usageRequestFieldCopied(l10n.usageDetailRawModelID))
                 },
                 isDark: isDark
             )
@@ -141,6 +141,17 @@ struct UsageRequestDetailSheet: View {
     }
 
     private func performanceSection(isDark: Bool) -> some View {
+        let estimatedText: String = if let tps = record.estimatedTokensPerSecond {
+            UsageViewModel.formatCCSwitchEstimatedSpeed(tps)
+        } else if let reason = record.estimatedSpeedExclusionReason {
+            l10n.usageSpeedExclusionDetail(reason)
+        } else {
+            "—"
+        }
+        let estimatedColor = record.estimatedTokensPerSecond != nil
+            ? theme.accent
+            : HimalayaColor.textTertiary(isDark)
+
         let decodeText: String = if let tps = record.decodeTokensPerSecond {
             UsageViewModel.formatSpeedWithUnit(tps)
         } else if let reason = record.speedExclusionReason {
@@ -148,12 +159,9 @@ struct UsageRequestDetailSheet: View {
         } else {
             "—"
         }
-        let decodeColor = record.decodeTokensPerSecond != nil
-            ? theme.accent
-            : HimalayaColor.textTertiary(isDark)
 
         let ttftText: String = if let ms = record.ttftMs {
-            "\(UsageViewModel.formatLatencyMs(Double(ms))) (\(UsageViewModel.formatExactInteger(ms)) ms)"
+            "\(UsageViewModel.formatCCSwitchSeconds(Double(ms))) (\(UsageViewModel.formatExactInteger(ms)) ms)"
         } else {
             "—"
         }
@@ -163,27 +171,27 @@ struct UsageRequestDetailSheet: View {
             "—"
         }
         let totalText: String = if let ms = record.totalDurationMs {
-            "\(UsageViewModel.formatLatencyMs(Double(ms))) (\(UsageViewModel.formatExactInteger(ms)) ms)"
+            "\(UsageViewModel.formatCCSwitchSeconds(Double(ms))) (\(UsageViewModel.formatExactInteger(ms)) ms)"
         } else {
             "—"
         }
 
         return UsageDetailSectionBox(title: l10n.usageDetailSectionPerformance, isDark: isDark) {
             UsageDetailKVRow(
-                label: l10n.usageMethodologyDecodeTitle,
-                value: decodeText,
-                valueColor: decodeColor,
+                label: l10n.usageEstimatedSpeedLabel,
+                value: estimatedText,
+                valueColor: estimatedColor,
                 isEmphasized: true,
                 isDark: isDark
             )
             UsageDetailKVRow(
-                label: l10n.usageDetailE2ESpeed,
-                value: UsageViewModel.formatSpeedWithUnit(record.e2eTokensPerSecond),
-                valueColor: record.e2eTokensPerSecond != nil ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark),
+                label: l10n.usageMethodologyDecodeTitle,
+                value: decodeText,
+                valueColor: record.decodeTokensPerSecond != nil ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark),
                 isDark: isDark
             )
             UsageDetailKVRow(
-                label: l10n.usageMethodologyTTFTTitle,
+                label: l10n.usageColFirstTokenShort,
                 value: ttftText,
                 isDark: isDark
             )

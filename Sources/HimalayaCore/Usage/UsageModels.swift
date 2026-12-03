@@ -171,6 +171,143 @@ public enum UsageTimeRange: String, Sendable, Equatable, Hashable, Codable, Case
     }
 }
 
+/// CC Switch-aligned calendar/rolling range presets for the Usage dashboard.
+public enum UsageRangePreset: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case today
+    case last24h
+    case days7
+    case days14
+    case days30
+    case all
+
+    public var id: String { rawValue }
+
+    /// True when the trend chart renders hourly buckets (`当天` / `24H`).
+    public var isHourlyChart: Bool {
+        self == .today || self == .last24h
+    }
+
+    /// Corresponding rolling `UsageTimeRange` for backward-compatible bindings.
+    public var equivalentTimeRange: UsageTimeRange {
+        switch self {
+        case .today, .last24h:
+            return .day24h
+        case .days7:
+            return .days7
+        case .days14, .days30:
+            return .days30
+        case .all:
+            return .all
+        }
+    }
+
+    /// Non-nil when this preset maps directly to one of the 4 precomputed `UsageTimeRange` buckets.
+    public var directTimeRange: UsageTimeRange? {
+        switch self {
+        case .last24h: return .day24h
+        case .days7: return .days7
+        case .days30: return .days30
+        case .all: return .all
+        case .today, .days14: return nil
+        }
+    }
+
+    public static func from(_ timeRange: UsageTimeRange) -> UsageRangePreset {
+        switch timeRange {
+        case .day24h: return .last24h
+        case .days7: return .days7
+        case .days30: return .days30
+        case .all: return .all
+        }
+    }
+
+    /// Exact lower bound cutoff matching CC Switch `usageRange.ts`:
+    /// - `.today`: local start-of-day (`00:00:00`)
+    /// - `.last24h`: rolling `now - 24h`
+    /// - `.days7` / `.days14` / `.days30`: local calendar midnight `(N - 1)` days ago
+    /// - `.all`: `nil` (unbounded)
+    public func cutoffDate(relativeTo now: Date, calendar: Calendar = .current) -> Date? {
+        switch self {
+        case .today:
+            return calendar.startOfDay(for: now)
+        case .last24h:
+            return now.addingTimeInterval(-86_400)
+        case .days7:
+            let todayStart = calendar.startOfDay(for: now)
+            return calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-7 * 86_400)
+        case .days14:
+            let todayStart = calendar.startOfDay(for: now)
+            return calendar.date(byAdding: .day, value: -13, to: todayStart) ?? now.addingTimeInterval(-14 * 86_400)
+        case .days30:
+            let todayStart = calendar.startOfDay(for: now)
+            return calendar.date(byAdding: .day, value: -29, to: todayStart) ?? now.addingTimeInterval(-30 * 86_400)
+        case .all:
+            return nil
+        }
+    }
+}
+
+/// Interactive KPI metric selected in the Overview Hero strip and plotted in the Trend Chart.
+public enum UsageOverviewMetric: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case cost
+    case requests
+    case tokens
+    case hitRate
+
+    public var id: String { rawValue }
+}
+
+/// Chart visual style in the Usage Overview panel.
+public enum UsageTrendChartStyle: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case bar
+    case area
+
+    public var id: String { rawValue }
+}
+
+/// Columns available in the CC Switch-style Request Log table.
+public enum UsageRequestColumnID: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case time
+    case model
+    case cost
+    case freshInput
+    case output
+    case cacheRead
+    case cacheWrite
+    case hitRate
+    case speed
+    case firstToken
+    case duration
+
+    public var id: String { rawValue }
+
+    /// Locked columns cannot be hidden (time and model are primary row anchors).
+    public var isLocked: Bool {
+        self == .time || self == .model
+    }
+
+    public var isToggleable: Bool {
+        !isLocked
+    }
+
+    public var isDefaultVisible: Bool {
+        switch self {
+        case .cacheWrite:
+            return false
+        default:
+            return true
+        }
+    }
+
+    public static var defaultVisibleSet: Set<UsageRequestColumnID> {
+        Set(allCases.filter(\.isDefaultVisible))
+    }
+
+    public static var toggleableColumns: [UsageRequestColumnID] {
+        allCases.filter { !$0.isLocked }
+    }
+}
+
 /// Remote pricing data feeds supported by the dynamic pricing engine.
 public enum RemotePricingSource: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case modelsDev
@@ -445,6 +582,7 @@ public enum UsageModelSortKey: String, Sendable, Equatable, Hashable, Codable, C
     case tokensDescending
     case requestsDescending
     case decodeSpeedDescending
+    case estimatedSpeedDescending
     case ttftAscending
     case cacheHitRateDescending
     case nameAscending
@@ -470,12 +608,15 @@ public enum UsageRequestTimingFilter: String, Sendable, Equatable, Hashable, Cod
 public enum UsageRequestSortKey: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case timeDescending
     case decodeSpeedDescending
+    case estimatedSpeedDescending
     case cacheHitRateDescending
     case tokensDescending
     case costDescending
+    case ttftAscending
+    case durationDescending
 }
 
-/// Explicit reason why a request's `decodeTokensPerSecond` is `nil` (honest telemetry boundary).
+/// Explicit reason why a request's speed metric is `nil` (honest telemetry boundary).
 public enum UsageSpeedExclusionReason: String, Sendable, Equatable, Hashable, Codable {
     case noNativeTiming
     case tooFewOutputTokens
@@ -492,6 +633,8 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
     public let canonicalFamilyID: String
     public let displayName: String
     public let rawModelID: String
+    /// Concrete tiered model ID displayed in the CC Switch-style request log (e.g. `gemini-4-carbon-medium`).
+    public let displayModelID: String?
     public let inputTokens: Int64
     public let outputTokens: Int64
     public let thinkingTokens: Int64?
@@ -506,6 +649,10 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
     public let totalDurationMs: Int64?
     public let decodeTokensPerSecond: Double?
     public let e2eTokensPerSecond: Double?
+    /// CC Switch-aligned session estimated speed: `outputTokens / (totalDurationMs / 1000)`
+    /// for requests with `outputTokens >= 200`, `totalDurationMs >= 1000ms`, and `<= 10,000 tok/s`.
+    public let estimatedTokensPerSecond: Double?
+    public let estimatedSpeedExclusionReason: UsageSpeedExclusionReason?
     public let speedExclusionReason: UsageSpeedExclusionReason?
     public let costBreakdown: TurnCostBreakdown
     public let source: UsageTelemetrySource
@@ -517,6 +664,7 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         canonicalFamilyID: String,
         displayName: String,
         rawModelID: String,
+        displayModelID: String? = nil,
         inputTokens: Int64,
         outputTokens: Int64,
         thinkingTokens: Int64?,
@@ -531,6 +679,8 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         totalDurationMs: Int64?,
         decodeTokensPerSecond: Double?,
         e2eTokensPerSecond: Double?,
+        estimatedTokensPerSecond: Double? = nil,
+        estimatedSpeedExclusionReason: UsageSpeedExclusionReason? = nil,
         speedExclusionReason: UsageSpeedExclusionReason?,
         costBreakdown: TurnCostBreakdown,
         source: UsageTelemetrySource,
@@ -541,6 +691,7 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         self.canonicalFamilyID = canonicalFamilyID
         self.displayName = displayName
         self.rawModelID = rawModelID
+        self.displayModelID = displayModelID
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
         self.thinkingTokens = thinkingTokens
@@ -555,10 +706,16 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         self.totalDurationMs = totalDurationMs
         self.decodeTokensPerSecond = decodeTokensPerSecond
         self.e2eTokensPerSecond = e2eTokensPerSecond
+        self.estimatedTokensPerSecond = estimatedTokensPerSecond
+        self.estimatedSpeedExclusionReason = estimatedSpeedExclusionReason
         self.speedExclusionReason = speedExclusionReason
         self.costBreakdown = costBreakdown
         self.source = source
         self.responseID = responseID
+    }
+
+    public var effectiveDisplayModelID: String {
+        displayModelID ?? rawModelID
     }
 
     public var cacheWriteTokens: Int64 {
@@ -591,8 +748,11 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
     public let cacheHitRate: Double?
     public let decodeTokensPerSecond: Double?
     public let e2eTokensPerSecond: Double?
+    /// CC Switch-aligned weighted estimated speed: `Σ(eligible output) / (Σ(eligible totalDurationMs) / 1000)`.
+    public let estimatedTokensPerSecond: Double?
     public let medianTTFTMs: Double?
     public let speedSampleCount: Int
+    public let estimatedSpeedSampleCount: Int
     public let ttftSampleCount: Int
     public let totalCostUSD: Decimal?
     public let pricedRequestCount: Int
@@ -616,8 +776,10 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
         cacheHitRate: Double?,
         decodeTokensPerSecond: Double?,
         e2eTokensPerSecond: Double?,
+        estimatedTokensPerSecond: Double? = nil,
         medianTTFTMs: Double?,
         speedSampleCount: Int,
+        estimatedSpeedSampleCount: Int = 0,
         ttftSampleCount: Int,
         totalCostUSD: Decimal?,
         pricedRequestCount: Int,
@@ -638,8 +800,10 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
         self.cacheHitRate = cacheHitRate
         self.decodeTokensPerSecond = decodeTokensPerSecond
         self.e2eTokensPerSecond = e2eTokensPerSecond
+        self.estimatedTokensPerSecond = estimatedTokensPerSecond
         self.medianTTFTMs = medianTTFTMs
         self.speedSampleCount = speedSampleCount
+        self.estimatedSpeedSampleCount = estimatedSpeedSampleCount
         self.ttftSampleCount = ttftSampleCount
         self.totalCostUSD = totalCostUSD
         self.pricedRequestCount = pricedRequestCount
@@ -659,6 +823,55 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
 
     public var totalTokens: Int64 {
         UsageTokenLimits.saturatingAdd(totalPromptTokens, outputTokens)
+    }
+}
+
+/// Hourly aggregated bucket keyed by local `"YYYY-MM-DD HH:00"` for `当天` / `24H` trend charts.
+public struct HourlyUsageBucket: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { hourKey }
+
+    public let hourKey: String
+    public let hourStart: Date
+    public let hourOfDay: Int
+    public let requestCount: Int
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let cacheReadTokens: Int64
+    public let cacheWriteTokens: Int64
+    public let totalTokens: Int64
+    public let totalCostUSD: Decimal
+
+    public init(
+        hourKey: String,
+        hourStart: Date,
+        hourOfDay: Int,
+        requestCount: Int,
+        inputTokens: Int64,
+        outputTokens: Int64,
+        cacheReadTokens: Int64,
+        cacheWriteTokens: Int64,
+        totalTokens: Int64,
+        totalCostUSD: Decimal
+    ) {
+        self.hourKey = hourKey
+        self.hourStart = hourStart
+        self.hourOfDay = hourOfDay
+        self.requestCount = requestCount
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.totalTokens = totalTokens
+        self.totalCostUSD = totalCostUSD
+    }
+
+    public var cacheHitRate: Double? {
+        let cacheable = UsageTokenLimits.saturatingAdd(
+            UsageTokenLimits.saturatingAdd(inputTokens, cacheWriteTokens),
+            cacheReadTokens
+        )
+        guard cacheable > 0 else { return nil }
+        return Double(cacheReadTokens) / Double(cacheable)
     }
 }
 
@@ -703,6 +916,15 @@ public struct DailyUsageBucket: Sendable, Equatable, Hashable, Codable, Identifi
         self.pricedRequestCount = pricedRequestCount
         self.unpricedRequestCount = unpricedRequestCount
     }
+
+    public var cacheHitRate: Double? {
+        let cacheable = UsageTokenLimits.saturatingAdd(
+            UsageTokenLimits.saturatingAdd(inputTokens, cacheWriteTokens),
+            cacheReadTokens
+        )
+        guard cacheable > 0 else { return nil }
+        return Double(cacheReadTokens) / Double(cacheable)
+    }
 }
 
 /// Complete immutable usage aggregation snapshot consumed by UI views and smoke harnesses.
@@ -721,10 +943,12 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     public let overallCacheHitRate: Double?
     public let weightedDecodeTokensPerSecond: Double?
     public let weightedE2ETokensPerSecond: Double?
+    public let weightedEstimatedTokensPerSecond: Double?
     public let medianTTFTMs: Double?
     public let totalCostUSD: Decimal
     public let models: [ModelUsageSummary]
     public let dailyBuckets: [DailyUsageBucket]
+    public let hourlyBuckets: [HourlyUsageBucket]
     public let requests: [UsageRequestRecord]
 
     public init(
@@ -742,10 +966,12 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         overallCacheHitRate: Double?,
         weightedDecodeTokensPerSecond: Double?,
         weightedE2ETokensPerSecond: Double?,
+        weightedEstimatedTokensPerSecond: Double? = nil,
         medianTTFTMs: Double?,
         totalCostUSD: Decimal,
         models: [ModelUsageSummary],
         dailyBuckets: [DailyUsageBucket],
+        hourlyBuckets: [HourlyUsageBucket] = [],
         requests: [UsageRequestRecord] = []
     ) {
         self.timeRange = timeRange
@@ -762,10 +988,12 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         self.overallCacheHitRate = overallCacheHitRate
         self.weightedDecodeTokensPerSecond = weightedDecodeTokensPerSecond
         self.weightedE2ETokensPerSecond = weightedE2ETokensPerSecond
+        self.weightedEstimatedTokensPerSecond = weightedEstimatedTokensPerSecond
         self.medianTTFTMs = medianTTFTMs
         self.totalCostUSD = totalCostUSD
         self.models = models
         self.dailyBuckets = dailyBuckets
+        self.hourlyBuckets = hourlyBuckets
         self.requests = requests
     }
 

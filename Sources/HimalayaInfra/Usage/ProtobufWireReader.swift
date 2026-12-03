@@ -31,19 +31,74 @@ public struct ProtobufWireField: Sendable, Equatable {
     }
 }
 
+/// Per-step token counters decoded from `steps.metadata` tag 9 (`StepUsage`).
+///
+/// Preferred over `gen_metadata.data` tag 4 because a single generation record can aggregate
+/// multiple planner steps, whereas `steps.metadata` tag 9 carries each step's own exact counters.
+public struct AntigravityStepUsagePayload: Sendable, Equatable {
+    public let inputTokens: Int64
+    public let billedOutputTokens: Int64
+    public let cacheWriteTokens: Int64
+    public let cacheReadTokens: Int64
+    public let thinkingTokens: Int64?
+    public let responseOutputTokens: Int64?
+    public let hasExplicitCacheFields: Bool
+
+    public init(
+        inputTokens: Int64 = 0,
+        billedOutputTokens: Int64 = 0,
+        cacheWriteTokens: Int64 = 0,
+        cacheReadTokens: Int64 = 0,
+        thinkingTokens: Int64? = nil,
+        responseOutputTokens: Int64? = nil,
+        hasExplicitCacheFields: Bool = false
+    ) {
+        self.inputTokens = inputTokens
+        self.billedOutputTokens = billedOutputTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.thinkingTokens = thinkingTokens
+        self.responseOutputTokens = responseOutputTokens
+        self.hasExplicitCacheFields = hasExplicitCacheFields
+    }
+
+    /// Exact step output tokens matching Antigravity & CC Switch semantics:
+    /// `responseOutput + thinking` when `responseOutput` is present, otherwise `billedOutput`.
+    public var effectiveOutputTokens: Int64 {
+        if let visible = responseOutputTokens {
+            return UsageTokenLimits.saturatingAdd(visible, thinkingTokens ?? 0)
+        }
+        if billedOutputTokens > 0 {
+            return billedOutputTokens
+        }
+        return thinkingTokens ?? 0
+    }
+}
+
 /// Extracted payload from Antigravity `steps.metadata` protobuf column.
 ///
 /// - `timestamp`: decoded from `tag 1` (`google.protobuf.Timestamp`).
 /// - `generationIndex`: decoded from `tag 20 -> tag 3`. Per Proto3 zero-value omission,
 ///   when `tag 20` is present and `tag 3` is omitted, `generationIndex` defaults to `0`.
 ///   It is `nil` ONLY when `tag 20` itself is absent.
+/// - `sourceSession`: decoded from `tag 20 -> tag 4` (UTF-8 session UUID for fork-replay detection).
+/// - `stepUsage`: decoded from `tag 9` (per-step token counters).
 public struct AntigravityStepMetadataPayload: Sendable, Equatable {
     public let timestamp: Date?
     public let generationIndex: Int?
+    public let sourceSession: String?
+    public let stepUsage: AntigravityStepUsagePayload?
 
-    public init(timestamp: Date?, generationIndex: Int?) {
+    public init(
+        timestamp: Date?,
+        generationIndex: Int?,
+        sourceSession: String? = nil,
+        stepUsage: AntigravityStepUsagePayload? = nil
+    ) {
         self.timestamp = timestamp
         self.generationIndex = generationIndex
+        self.sourceSession = sourceSession
+        self.stepUsage = stepUsage
     }
 }
 
@@ -273,7 +328,8 @@ public enum ProtobufWireReader: Sendable {
     /// Extracts `AntigravityStepMetadataPayload` from a `steps.metadata` protobuf blob.
     ///
     /// - `tag 1`: `google.protobuf.Timestamp` -> `timestamp`
-    /// - `tag 20`: nested message where `tag 3` is `generationIndex`.
+    /// - `tag 9`: per-step `StepUsage` message -> `stepUsage`
+    /// - `tag 20`: nested message where `tag 3` is `generationIndex` and `tag 4` is `sourceSession`.
     ///   If `tag 20` is present and `tag 3` is absent (Proto3 default-zero omission),
     ///   `generationIndex` defaults to `0`. Only returns `nil` when `tag 20` itself is absent.
     public static func parseStepMetadata(
@@ -286,6 +342,8 @@ public enum ProtobufWireReader: Sendable {
         var timestamp: Date?
         var hasTag20 = false
         var parsedGenerationIndex: Int?
+        var sourceSession: String?
+        var stepUsage: AntigravityStepUsagePayload?
 
         for field in fields {
             switch (field.fieldNumber, field.value) {
@@ -293,6 +351,53 @@ public enum ProtobufWireReader: Sendable {
                 if let parsed = try parseTimestamp(from: tsData, depth: 1, maxDepth: maxDepth) {
                     timestamp = parsed
                 }
+            case (9, .lengthDelimited(let usageData)):
+                let usageFields = try readFields(
+                    from: usageData,
+                    maxBlobSize: maxBlobSize,
+                    depth: 1,
+                    maxDepth: maxDepth
+                )
+                var inputTokens: Int64 = stepUsage?.inputTokens ?? 0
+                var billedOutputTokens: Int64 = stepUsage?.billedOutputTokens ?? 0
+                var cacheWriteTokens: Int64 = stepUsage?.cacheWriteTokens ?? 0
+                var cacheReadTokens: Int64 = stepUsage?.cacheReadTokens ?? 0
+                var thinkingTokens: Int64? = stepUsage?.thinkingTokens
+                var responseOutputTokens: Int64? = stepUsage?.responseOutputTokens
+                var hasExplicitCacheFields = stepUsage?.hasExplicitCacheFields ?? false
+
+                for usageField in usageFields {
+                    switch (usageField.fieldNumber, usageField.value) {
+                    case (2, .varint(let raw)):
+                        inputTokens = clampNonNegativeTokenCount(raw)
+                    case (3, .varint(let raw)):
+                        billedOutputTokens = clampNonNegativeTokenCount(raw)
+                    case (4, .varint(let raw)):
+                        cacheWriteTokens = clampNonNegativeTokenCount(raw)
+                        hasExplicitCacheFields = true
+                    case (5, .varint(let raw)):
+                        cacheReadTokens = clampNonNegativeTokenCount(raw)
+                        hasExplicitCacheFields = true
+                    case (6, _):
+                        // Vendor enum (Google=24, Anthropic=26) — NOT tokens.
+                        continue
+                    case (9, .varint(let raw)):
+                        thinkingTokens = clampNonNegativeTokenCount(raw)
+                    case (10, .varint(let raw)):
+                        responseOutputTokens = clampNonNegativeTokenCount(raw)
+                    default:
+                        continue
+                    }
+                }
+                stepUsage = AntigravityStepUsagePayload(
+                    inputTokens: inputTokens,
+                    billedOutputTokens: billedOutputTokens,
+                    cacheWriteTokens: cacheWriteTokens,
+                    cacheReadTokens: cacheReadTokens,
+                    thinkingTokens: thinkingTokens,
+                    responseOutputTokens: responseOutputTokens,
+                    hasExplicitCacheFields: hasExplicitCacheFields
+                )
             case (20, .lengthDelimited(let nestedData)):
                 hasTag20 = true
                 let nestedFields = try readFields(
@@ -302,11 +407,18 @@ public enum ProtobufWireReader: Sendable {
                     maxDepth: maxDepth
                 )
                 for nested in nestedFields {
-                    if nested.fieldNumber == 3, case .varint(let raw) = nested.value {
+                    switch (nested.fieldNumber, nested.value) {
+                    case (3, .varint(let raw)):
                         let signed = Int64(bitPattern: raw)
                         if signed >= 0, let intVal = Int(exactly: signed) {
                             parsedGenerationIndex = intVal
                         }
+                    case (4, .lengthDelimited(let strData)):
+                        if let decoded = decodeNonEmptyUTF8(strData) {
+                            sourceSession = decoded
+                        }
+                    default:
+                        continue
                     }
                 }
             default:
@@ -317,7 +429,9 @@ public enum ProtobufWireReader: Sendable {
         let generationIndex: Int? = hasTag20 ? (parsedGenerationIndex ?? 0) : nil
         return AntigravityStepMetadataPayload(
             timestamp: timestamp,
-            generationIndex: generationIndex
+            generationIndex: generationIndex,
+            sourceSession: sourceSession,
+            stepUsage: stepUsage
         )
     }
 

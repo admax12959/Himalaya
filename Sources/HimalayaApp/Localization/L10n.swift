@@ -1195,6 +1195,130 @@ public struct L10n: Sendable, Equatable {
         t(en: "Copy \(label)", zhHans: "复制\(label)", zhHant: "複製\(label)", ja: "\(label)をコピー", de: "\(label) kopieren")
     }
 
+    // MARK: - CC Switch-Aligned Usage Dashboard Strings
+
+    public func usageRangePresetLabel(_ preset: UsageRangePreset) -> String {
+        switch preset {
+        case .today:
+            return t(en: "Today", zhHans: "当天", zhHant: "當天", ja: "今日", de: "Heute")
+        case .last24h:
+            return "24H"
+        case .days7:
+            return t(en: "7D", zhHans: "7天", zhHant: "7天", ja: "7日", de: "7T")
+        case .days14:
+            return t(en: "14D", zhHans: "14天", zhHant: "14天", ja: "14日", de: "14T")
+        case .days30:
+            return t(en: "30D", zhHans: "30天", zhHant: "30天", ja: "30日", de: "30T")
+        case .all:
+            return t(en: "All", zhHans: "全部", zhHant: "全部", ja: "全期間", de: "Alle")
+        }
+    }
+
+    public var usageHeroTotalCostTitle: String { t(en: "Total Cost", zhHans: "总成本", zhHant: "總成本", ja: "総コスト", de: "Gesamtkosten") }
+    public var usageHeroTotalRequestsTitle: String { t(en: "Total Requests", zhHans: "总请求数", zhHant: "總請求數", ja: "総リクエスト", de: "Anfragen gesamt") }
+    public var usageHeroRealTokensTitle: String { t(en: "Real Tokens", zhHans: "真实消耗 Tokens", zhHant: "真實消耗 Tokens", ja: "実質消費トークン", de: "Reale Tokens") }
+    public var usageHeroCacheHitRateTitle: String { t(en: "Cache Hit Rate", zhHans: "缓存命中率", zhHant: "快取命中率", ja: "キャッシュ命中率", de: "Cache-Trefferrate") }
+
+    public var usageHeroRealTokensTooltip: String {
+        t(
+            en: "Total tokens processed by the model = Fresh Input + Output + Cache Write + Cache Read.",
+            zhHans: "模型实际处理的总 Token 数 = 新增输入 + 输出 + 缓存写入 + 缓存命中。",
+            zhHant: "模型實際處理的總 Token 數 = 新增輸入 + 輸出 + 快取寫入 + 快取命中。",
+            ja: "モデルが処理した合計トークン = 新規入力 + 出力 + キャッシュ書込 + キャッシュ読取。",
+            de: "Vom Modell verarbeitete Tokens gesamt = Neue Eingabe + Ausgabe + Cache-Schreiben + Cache-Lesen."
+        )
+    }
+
+    public var usageHeroCacheHitRateTooltip: String {
+        t(
+            en: "Cache Hit Rate = Cache Read / (Fresh Input + Cache Write + Cache Read).",
+            zhHans: "缓存命中率 = 缓存命中 ÷（新增输入 + 缓存写入 + 缓存命中）。",
+            zhHant: "快取命中率 = 快取命中 ÷（新增輸入 + 快取寫入 + 快取命中）。",
+            ja: "キャッシュ命中率 = キャッシュ読取 ÷（新規入力 + キャッシュ書込 + キャッシュ読取）。",
+            de: "Cache-Trefferrate = Cache-Lesen ÷ (Neue Eingabe + Cache-Schreiben + Cache-Lesen)."
+        )
+    }
+
+    public var usageTokenBreakdownFreshInput: String { t(en: "Fresh Input", zhHans: "新增输入", zhHant: "新增輸入", ja: "新規入力", de: "Neue Eingabe") }
+    public var usageTokenBreakdownOutput: String { t(en: "Output", zhHans: "输出", zhHant: "輸出", ja: "出力", de: "Ausgabe") }
+    public var usageTokenBreakdownCacheWrite: String { t(en: "Cache Write", zhHans: "缓存写入", zhHant: "快取寫入", ja: "キャッシュ書込", de: "Cache-Schreiben") }
+    public var usageTokenBreakdownCacheRead: String { t(en: "Cache Hit", zhHans: "缓存命中", zhHant: "快取命中", ja: "キャッシュ命中", de: "Cache-Treffer") }
+    public var usageTokenBreakdownExpandHelp: String { t(en: "Toggle token breakdown", zhHans: "展开或收起 Token 拆解", zhHant: "展開或收合 Token 拆解", ja: "トークン内訳の切替", de: "Token-Aufschlüsselung umschalten") }
+
+    public var usageTrendHourlyLabel: String { t(en: "Hourly", zhHans: "按小时", zhHant: "按小時", ja: "時間別", de: "Stündlich") }
+    public var usageTrendDailyLabel: String { t(en: "Daily", zhHans: "按天", zhHant: "按天", ja: "日別", de: "Täglich") }
+    public var usageTrendStyleBar: String { t(en: "Bar", zhHans: "柱状图", zhHant: "長條圖", ja: "棒グラフ", de: "Balken") }
+    public var usageTrendStyleArea: String { t(en: "Area", zhHans: "面积图", zhHant: "面積圖", ja: "面グラフ", de: "Fläche") }
+    public var usageTrendEmptyLabel: String { t(en: "No activity in this range", zhHans: "该时间范围内暂无趋势数据", zhHant: "該時間範圍內暫無趨勢資料", ja: "この期間のデータはありません", de: "Keine Aktivität in diesem Zeitraum") }
+
+    public var usageTabRequestLogsTitle: String { t(en: "Request Logs", zhHans: "请求日志", zhHant: "請求日誌", ja: "リクエストログ", de: "Anfrageprotokoll") }
+    public var usageTabModelsShortTitle: String { t(en: "Models", zhHans: "模型", zhHant: "模型", ja: "モデル", de: "Modelle") }
+    public var usageColFirstTokenShort: String { t(en: "First Token", zhHans: "首字", zhHant: "首字", ja: "初回トークン", de: "Erstes Token") }
+    public var usageColTotalDurationShort: String { t(en: "Total Time", zhHans: "总耗时", zhHant: "總耗時", ja: "合計時間", de: "Gesamtzeit") }
+    public var usageColHitRateShort: String { t(en: "Hit Rate", zhHans: "命中率", zhHant: "命中率", ja: "命中率", de: "Trefferrate") }
+    public var usageColSpeedShort: String { t(en: "Speed", zhHans: "速度", zhHant: "速度", ja: "速度", de: "Tempo") }
+    public var usageColumnsMenuLabel: String { t(en: "Columns", zhHans: "列", zhHant: "欄位", ja: "列", de: "Spalten") }
+    public var usageColumnsMenuTitle: String { t(en: "Visible Columns", zhHans: "显示的列", zhHant: "顯示的欄位", ja: "表示する列", de: "Sichtbare Spalten") }
+    public var usageColumnsResetLabel: String { t(en: "Reset Columns", zhHans: "恢复默认列", zhHant: "還原預設欄位", ja: "既定に戻す", de: "Standardspalten") }
+    public var usageEstimatedSpeedLabel: String { t(en: "Est. Speed (End-to-End)", zhHans: "估算速度（含首字）", zhHant: "估算速度（含首字）", ja: "推定速度（初回含む）", de: "Gesch. Tempo (E2E)") }
+
+    public var usageSyncedJustNow: String { t(en: "Synced just now", zhHans: "刚刚同步", zhHant: "剛剛同步", ja: "たった今同期", de: "Gerade synchronisiert") }
+    public func usageSyncedMinutesAgo(_ minutes: Int) -> String {
+        t(en: "Synced \(minutes)m ago", zhHans: "\(minutes) 分钟前同步", zhHant: "\(minutes) 分鐘前同步", ja: "\(minutes)分前に同期", de: "Vor \(minutes) Min. synchronisiert")
+    }
+    public func usageSyncedHoursAgo(_ hours: Int) -> String {
+        t(en: "Synced \(hours)h ago", zhHans: "\(hours) 小时前同步", zhHant: "\(hours) 小時前同步", ja: "\(hours)時間前に同期", de: "Vor \(hours) Std. synchronisiert")
+    }
+    public func usageSyncedDaysAgo(_ days: Int) -> String {
+        t(en: "Synced \(days)d ago", zhHans: "\(days) 天前同步", zhHant: "\(days) 天前同步", ja: "\(days)日前に同期", de: "Vor \(days) T. synchronisiert")
+    }
+
+    public func usageRequestColumnLabel(_ column: UsageRequestColumnID) -> String {
+        switch column {
+        case .time:
+            return t(en: "Time", zhHans: "时间", zhHant: "時間", ja: "時刻", de: "Zeit")
+        case .model:
+            return usageColModel
+        case .cost:
+            return t(en: "Cost", zhHans: "成本", zhHant: "成本", ja: "コスト", de: "Kosten")
+        case .freshInput:
+            return usageTokenBreakdownFreshInput
+        case .output:
+            return usageTokenBreakdownOutput
+        case .cacheRead:
+            return usageTokenBreakdownCacheRead
+        case .cacheWrite:
+            return usageTokenBreakdownCacheWrite
+        case .hitRate:
+            return usageColHitRateShort
+        case .speed:
+            return usageColSpeedShort
+        case .firstToken:
+            return usageColFirstTokenShort
+        case .duration:
+            return usageColTotalDurationShort
+        }
+    }
+
+    public func usageRecordCountFooter(_ shown: Int, total: Int) -> String {
+        if shown == total {
+            return t(
+                en: "\(shown) records",
+                zhHans: "共 \(shown) 条记录",
+                zhHant: "共 \(shown) 筆記錄",
+                ja: "全 \(shown) 件",
+                de: "\(shown) Einträge"
+            )
+        }
+        return t(
+            en: "Showing \(shown) of \(total) records",
+            zhHans: "显示 \(shown) / 共 \(total) 条记录",
+            zhHant: "顯示 \(shown) / 共 \(total) 筆記錄",
+            ja: "\(shown) / \(total) 件を表示",
+            de: "\(shown) von \(total) Einträgen"
+        )
+    }
+
     public func usageSourceTierLabel(_ tier: PricingSourceTier) -> String {
         switch tier {
         case .modelsDev:
