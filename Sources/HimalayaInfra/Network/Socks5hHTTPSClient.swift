@@ -114,9 +114,16 @@ public enum Socks5hHTTPSClient {
             throw HTTPClientError.insecureURL(url.absoluteString)
         }
 
-        var target = url.path.isEmpty ? "/" : url.path
-        if let query = url.query, !query.isEmpty {
-            target += "?\(query)"
+        guard let components = URLComponents(url: url, resolvingAgainstBaseURL: true) else {
+            throw HTTPClientError.insecureURL(url.absoluteString)
+        }
+        let encodedPath = components.percentEncodedPath
+        var target = encodedPath.isEmpty ? "/" : encodedPath
+        if let encodedQuery = components.percentEncodedQuery, !encodedQuery.isEmpty {
+            target += "?\(encodedQuery)"
+        }
+        guard !target.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) else {
+            throw HTTPClientError.insecureURL(url.absoluteString)
         }
         return ValidatedHTTPSTarget(host: lowerHost, port: UInt16(portInt), requestTarget: target)
     }
@@ -157,7 +164,19 @@ public enum Socks5hHTTPSClient {
         }
     }
 
-    /// Builds a minimal HTTP/1.1 wire request (`Accept-Encoding: identity`, `Connection: close`).
+    /// Validates an outbound HTTP header value against CR/LF/NUL injection at the Unicode scalar level
+    /// (avoiding Swift `Character`-level `"\r\n"` grapheme-cluster bypasses).
+    public static func validateHeaderValue(_ value: String) throws -> String {
+        let hasForbiddenScalar = value.unicodeScalars.contains { scalar in
+            scalar.value == 0x0D || scalar.value == 0x0A || scalar.value == 0x00
+        }
+        guard !hasForbiddenScalar else {
+            throw HTTPClientError.networkFailed("Invalid CR/LF/NUL control characters in HTTP header value")
+        }
+        return value
+    }
+
+    /// Builds a minimal HTTP/1.1 GET wire request (`Accept-Encoding: identity`, `Connection: close`).
     public static func buildHTTPRequestData(
         request: URLRequest,
         targetHost: String,
@@ -165,12 +184,16 @@ public enum Socks5hHTTPSClient {
         requestTarget: String
     ) throws -> Data {
         let method = (request.httpMethod ?? "GET").uppercased()
-        guard method == "GET" || method == "HEAD" else {
-            throw HTTPClientError.networkFailed("Socks5hHTTPSClient supports GET/HEAD only (got \(method))")
+        guard method == "GET" else {
+            throw HTTPClientError.networkFailed("Socks5hHTTPSClient supports GET only (got \(method))")
+        }
+        guard !requestTarget.unicodeScalars.contains(where: { $0.value <= 0x20 || $0.value == 0x7F }) else {
+            throw HTTPClientError.insecureURL(requestTarget)
         }
 
         let hostHeader = (targetPort == 443) ? targetHost : "\(targetHost):\(targetPort)"
-        let userAgent = request.value(forHTTPHeaderField: "User-Agent") ?? "Himalaya-Diagnostics"
+        let rawUserAgent = request.value(forHTTPHeaderField: "User-Agent") ?? "Himalaya-Diagnostics"
+        let userAgent = try validateHeaderValue(rawUserAgent)
         let reservedHeaders: Set<String> = [
             "host", "connection", "accept-encoding", "user-agent", "content-length", "transfer-encoding"
         ]
@@ -188,10 +211,11 @@ public enum Socks5hHTTPSClient {
             for (name, value) in allHeaders.sorted(by: { $0.key.lowercased() < $1.key.lowercased() }) {
                 let lower = name.lowercased()
                 guard !reservedHeaders.contains(lower) else { continue }
-                guard !name.contains("\r"), !name.contains("\n"), !value.contains("\r"), !value.contains("\n") else {
+                let invalidName = name.unicodeScalars.contains { $0.value <= 0x20 || $0.value >= 0x7F || $0 == ":" }
+                guard !invalidName, let safeValue = try? validateHeaderValue(value) else {
                     continue
                 }
-                lines.append("\(name): \(value)")
+                lines.append("\(name): \(safeValue)")
             }
         }
 
@@ -703,8 +727,8 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
             }
 
             if let error {
-                // If we already parsed a complete response before the peer closed with an error, prefer it.
-                if let completed = self.tryFinalizeOnEOF() {
+                // Only finalize on transport error if we already received a completely framed response.
+                if let completed = self.tryFinalizeOnEOF(allowUnframedEOF: false) {
                     self.finish(with: completed)
                     return
                 }
@@ -713,7 +737,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
             }
 
             if isComplete {
-                if let finalized = self.tryFinalizeOnEOF() {
+                if let finalized = self.tryFinalizeOnEOF(allowUnframedEOF: true) {
                     self.finish(with: finalized)
                 } else {
                     self.finish(with: .failure(HTTPClientError.invalidHTTPResponse))
@@ -725,6 +749,22 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
         }
     }
 
+    private func resolveFinalHead(from buffer: Data) throws -> (head: Socks5hHTTPSClient.ParsedHTTPHead, buffer: Data)? {
+        var working = buffer
+        while true {
+            guard let parsed = try Socks5hHTTPSClient.parseHTTPResponseHead(from: working) else {
+                return nil
+            }
+            // Skip interim 1xx responses (e.g. 100 Continue, 103 Early Hints) and wait for the final response.
+            if (100...199).contains(parsed.statusCode) && parsed.statusCode != 101 {
+                let nextStart = working.index(working.startIndex, offsetBy: parsed.bodyStartIndex)
+                working = Data(working[nextStart...])
+                continue
+            }
+            return (parsed, working)
+        }
+    }
+
     private func ingestChunk(_ chunk: Data, isComplete: Bool) -> Result<HTTPByteResponse, any Error>? {
         lock.lock()
         guard shared.lifecycle == .running else {
@@ -732,7 +772,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
             return nil
         }
         shared.receiveBuffer.append(chunk)
-        let buffer = shared.receiveBuffer
+        var buffer = shared.receiveBuffer
         let existingHead = shared.parsedHead
         lock.unlock()
 
@@ -741,20 +781,22 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
             head = existingHead
         } else {
             do {
-                guard let parsed = try Socks5hHTTPSClient.parseHTTPResponseHead(from: buffer) else {
+                guard let resolved = try resolveFinalHead(from: buffer) else {
                     return nil
                 }
-                head = parsed
+                head = resolved.head
+                buffer = resolved.buffer
                 lock.lock()
-                shared.parsedHead = parsed
+                shared.receiveBuffer = resolved.buffer
+                shared.parsedHead = resolved.head
                 lock.unlock()
             } catch {
                 return .failure(error)
             }
         }
 
-        // Responses with no message body (1xx / 204 / 304) complete immediately upon receiving headers.
-        if head.statusCode == 204 || head.statusCode == 304 || (100...199).contains(head.statusCode) {
+        // Responses with no message body (204 / 304) complete immediately upon receiving final headers.
+        if head.statusCode == 204 || head.statusCode == 304 {
             return .success(
                 HTTPByteResponse(
                     statusCode: head.statusCode,
@@ -829,9 +871,9 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
         return nil
     }
 
-    private func tryFinalizeOnEOF() -> Result<HTTPByteResponse, any Error>? {
+    private func tryFinalizeOnEOF(allowUnframedEOF: Bool) -> Result<HTTPByteResponse, any Error>? {
         lock.lock()
-        let buffer = shared.receiveBuffer
+        var buffer = shared.receiveBuffer
         let existingHead = shared.parsedHead
         lock.unlock()
         guard !buffer.isEmpty else { return nil }
@@ -841,16 +883,17 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
             head = existingHead
         } else {
             do {
-                guard let parsed = try Socks5hHTTPSClient.parseHTTPResponseHead(from: buffer) else {
+                guard let resolved = try resolveFinalHead(from: buffer) else {
                     return nil
                 }
-                head = parsed
+                head = resolved.head
+                buffer = resolved.buffer
             } catch {
                 return .failure(error)
             }
         }
 
-        if head.statusCode == 204 || head.statusCode == 304 || (100...199).contains(head.statusCode) {
+        if head.statusCode == 204 || head.statusCode == 304 {
             return .success(
                 HTTPByteResponse(
                     statusCode: head.statusCode,
@@ -878,7 +921,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
                         )
                     )
                 }
-                return .failure(HTTPClientError.invalidHTTPResponse)
+                return allowUnframedEOF ? .failure(HTTPClientError.invalidHTTPResponse) : nil
             } catch {
                 return .failure(error)
             }
@@ -886,7 +929,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
 
         if let expectedLen = head.contentLength {
             guard Int64(rawBody.count) >= expectedLen else {
-                return .failure(HTTPClientError.networkFailed("Truncated HTTP response body"))
+                return allowUnframedEOF ? .failure(HTTPClientError.networkFailed("Truncated HTTP response body")) : nil
             }
             return .success(
                 HTTPByteResponse(
@@ -897,6 +940,10 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
                     rateLimitResetEpoch: head.rateLimitResetEpoch
                 )
             )
+        }
+
+        guard allowUnframedEOF else {
+            return nil
         }
 
         if Int64(rawBody.count) > maxBytes {

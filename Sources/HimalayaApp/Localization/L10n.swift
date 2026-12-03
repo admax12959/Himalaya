@@ -470,7 +470,7 @@ public struct L10n: Sendable, Equatable {
                 zhHans: "启动前门禁已拦截：出口 IP 与直连一致或出口位于受限地域（CN），疑似流量未走海外节点。",
                 zhHant: "啟動前門禁已攔截：出口 IP 與直連一致或出口位於受限地域（CN），疑似流量未走海外節點。",
                 ja: "起動前ゲートが遮断しました：出口 IP が直結と一致、または制限地域（CN）です。プロキシの経路を確認してください。",
-                de: "Start-Gate blockiert: Ausgangs-IP entspricht Direktverbindung oder blockierter Region (CN)."
+                de: "Start-Gate blockiert: Ausgangs-IP entspricht Direktverbindung oder blockierter Region (CN). Proxy-Routing/Node prüfen."
             )
         case .internetFailed:
             return t(

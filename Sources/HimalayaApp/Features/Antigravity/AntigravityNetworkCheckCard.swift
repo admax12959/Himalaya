@@ -593,6 +593,7 @@ private struct DiagnosticChecklistRowView: View {
                         .foregroundStyle(HimalayaColor.statusRed(isDark))
                         .lineLimit(1)
                         .truncationMode(.middle)
+                        .layoutPriority(1)
                         .help(result.summary)
 
                     if probe == .egressGeo, let rawIP = result.egressIP, !rawIP.isEmpty {

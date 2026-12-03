@@ -133,6 +133,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     public static let localProxyTimeoutMs: Int = 1500
     public static let highLatencyWarningThresholdMs: Int = 200
     public static let httpRequestTimeout: TimeInterval = 8.0
+    public static let directBaselineTimeout: TimeInterval = 3.0
     public static let directBaselineCacheTTL: Duration = .seconds(60)
     public static let egressMaxBytes: Int64 = 16_384
     public static let upstreamTLSMaxBytes: Int64 = 4_096
@@ -215,7 +216,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 .direct,
                 ["cloudflare.com"],
                 egressMaxBytes,
-                httpRequestTimeout
+                directBaselineTimeout
             )
             try Task.checkCancellation()
             guard (200...299).contains(response.statusCode),

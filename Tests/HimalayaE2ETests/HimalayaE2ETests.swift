@@ -1057,29 +1057,50 @@ struct HimalayaE2ETests {
                 portStorage.withLock { $0 = boundPort }
             }
 
-            func waitForCapture() async -> WireCapture? {
-                var iter = capturedStream.makeAsyncIterator()
-                return await iter.next()
+            func waitForCapture(timeout: Duration = .seconds(3)) async -> WireCapture? {
+                await withTaskGroup(of: WireCapture?.self) { group in
+                    group.addTask {
+                        var iter = self.capturedStream.makeAsyncIterator()
+                        return await iter.next()
+                    }
+                    group.addTask {
+                        try? await Task.sleep(for: timeout)
+                        return nil
+                    }
+                    let first = await group.next() ?? nil
+                    group.cancelAll()
+                    return first
+                }
+            }
+
+            private func yieldCurrentCaptureAndClose(_ connection: NWConnection) {
+                let snapshot = capture.withLock { $0 }
+                capturedContinuation.yield(snapshot)
+                connection.cancel()
             }
 
             private func handle(connection: NWConnection) {
                 connection.start(queue: queue)
                 // Step 1: Receive SOCKS5 greeting [0x05, 0x01, 0x00]
                 connection.receive(minimumIncompleteLength: 3, maximumLength: 16) { [weak self] data, _, _, error in
-                    guard let self, error == nil, let data, data.count >= 3 else {
+                    guard let self else {
                         connection.cancel()
+                        return
+                    }
+                    guard error == nil, let data, data.count >= 3 else {
+                        self.yieldCurrentCaptureAndClose(connection)
                         return
                     }
                     self.capture.withLock { $0.greeting = Array(data.prefix(3)) }
                     connection.send(content: Data([0x05, 0x00]), completion: .contentProcessed { sendErr in
                         guard sendErr == nil else {
-                            connection.cancel()
+                            self.yieldCurrentCaptureAndClose(connection)
                             return
                         }
                         // Step 2: Receive SOCKS5 CONNECT frame
                         connection.receive(minimumIncompleteLength: 7, maximumLength: 300) { data2, _, _, err2 in
                             guard err2 == nil, let data2, !data2.isEmpty else {
-                                connection.cancel()
+                                self.yieldCurrentCaptureAndClose(connection)
                                 return
                             }
                             self.capture.withLock { $0.connectFrame = Array(data2) }
@@ -1087,13 +1108,13 @@ struct HimalayaE2ETests {
                             case .refuseConnect:
                                 let refuse = Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
                                 connection.send(content: refuse, completion: .contentProcessed { _ in
-                                    connection.cancel()
+                                    self.yieldCurrentCaptureAndClose(connection)
                                 })
                             case .captureHandshakeAndTLSClientHello:
                                 let ok = Data([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x08, 0x21])
                                 connection.send(content: ok, completion: .contentProcessed { sendErr2 in
                                     guard sendErr2 == nil else {
-                                        connection.cancel()
+                                        self.yieldCurrentCaptureAndClose(connection)
                                         return
                                     }
                                     // Step 3: Receive initial TLS ClientHello bytes
@@ -1101,9 +1122,7 @@ struct HimalayaE2ETests {
                                         if let data3 {
                                             self.capture.withLock { $0.tlsClientHello = Array(data3) }
                                         }
-                                        let snapshot = self.capture.withLock { $0 }
-                                        self.capturedContinuation.yield(snapshot)
-                                        connection.cancel()
+                                        self.yieldCurrentCaptureAndClose(connection)
                                     }
                                 })
                             }
@@ -1134,8 +1153,8 @@ struct HimalayaE2ETests {
         let targetURL = URL(string: "https://connectivitycheck.gstatic.com/generate_204")!
         let request = URLRequest(url: targetURL)
 
-        // The mock server intentionally closes after capturing TLS ClientHello, so the request fails after TLS starts.
-        do {
+        // The mock server intentionally closes after capturing TLS ClientHello, so assert expected networkFailed error.
+        await #expect {
             _ = try await Socks5hHTTPSClient.fetchBytesLimited(
                 request: request,
                 proxyConfig: cfg,
@@ -1143,8 +1162,11 @@ struct HimalayaE2ETests {
                 maxBytes: 4096,
                 requestTimeout: 4.0
             )
-        } catch {
-            // Expected: mock server closed after capturing TLS ClientHello.
+        } throws: { error in
+            if case HTTPClientError.networkFailed = error {
+                return true
+            }
+            return false
         }
 
         let captured = try #require(await inspectServer.waitForCapture())
@@ -1156,7 +1178,7 @@ struct HimalayaE2ETests {
         )
         #expect(captured.connectFrame == expectedConnect)
         // TLS record header: 0x16 (Handshake), 0x03 (TLS major version)
-        #expect(captured.tlsClientHello.count > 40)
+        try #require(captured.tlsClientHello.count > 40)
         #expect(captured.tlsClientHello[0] == 0x16)
         #expect(captured.tlsClientHello[1] == 0x03)
         // Verify SNI extension carries target hostname in ClientHello

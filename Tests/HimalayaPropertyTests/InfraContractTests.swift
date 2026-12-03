@@ -1394,6 +1394,36 @@ struct InfraContractTests {
             )
         }
 
+        // Percent-encoded request target & CR/LF injection protection + GET-only enforcement
+        let encodedTarget = try Socks5hHTTPSClient.validateTargetURL(
+            URL(string: "https://cloudflare.com/cdn-cgi/trace?a=hello%20world"),
+            allowedHosts: ["cloudflare.com"]
+        )
+        #expect(encodedTarget.requestTarget == "/cdn-cgi/trace?a=hello%20world")
+        #expect(try Socks5hHTTPSClient.validateHeaderValue("Himalaya-Diagnostics/1.0") == "Himalaya-Diagnostics/1.0")
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.validateHeaderValue("Bad\r\nX-Injected: 1")
+        }
+        let plainReq = URLRequest(url: URL(string: "https://cloudflare.com/cdn-cgi/trace")!)
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.buildHTTPRequestData(
+                request: plainReq,
+                targetHost: "cloudflare.com",
+                targetPort: 443,
+                requestTarget: "/bad\r\nX-Injected: 1"
+            )
+        }
+        var headReq = URLRequest(url: URL(string: "https://cloudflare.com/cdn-cgi/trace")!)
+        headReq.httpMethod = "HEAD"
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.buildHTTPRequestData(
+                request: headReq,
+                targetHost: "cloudflare.com",
+                targetPort: 443,
+                requestTarget: "/cdn-cgi/trace"
+            )
+        }
+
         // 3. HTTP/1.1 response head & chunked decoding + maxBytes enforcement
         let head204 = try #require(
             try Socks5hHTTPSClient.parseHTTPResponseHead(
