@@ -1200,7 +1200,25 @@ struct DesignSystemContractTests {
         #expect(updateRowBlock.contains(".frame(height: HimalayaControlHeight.rowMin)"))
         #expect(updateRowBlock.contains(".overlay(alignment: .bottom)"))
         #expect(updateRowBlock.contains("l10n.settingsVersionLabel"))
+        #expect(updateRowBlock.contains(".frame(minWidth: 112, alignment: .trailing)"), "SettingsUpdateStatusRowView must anchor trailing action slot to minWidth: 112")
+        #expect(updateRowBlock.contains("activeCheckPresentation == .retrying"), "SettingsUpdateStatusRowView must keep Retry button in-place while retrying")
         #expect(progressBarBlock.contains(".frame(height: 2)"), "SettingsUpdateProgressBarView must render a 2pt bottom inner rail")
         #expect(!settingsSource.contains("SettingsUpdateErrorSlotView"), "Settings Card 03 errors must stay inline via red status text + .help + Retry")
+
+        // 7. AppUpdateViewModel always probes configured external proxy live via AppUpdateRouteCoordinator before checking/downloading updates
+        let updateVMFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/AppUpdateViewModel.swift")
+        let updateVMSource = try String(contentsOf: updateVMFile, encoding: .utf8)
+        #expect(updateVMSource.contains("AppUpdateRouteCoordinator.resolve("), "AppUpdateViewModel must delegate live proxy preflight resolution to AppUpdateRouteCoordinator")
+        #expect(updateVMSource.contains("probeForGate(config: config"), "AppUpdateViewModel must perform a fresh live proxy probe before update checks/downloads")
+        let runCheckStart = try #require(updateVMSource.range(of: "private func runCheck(")?.lowerBound)
+        let runStageStart = try #require(updateVMSource.range(of: "private func runStageDownload(")?.lowerBound)
+        let runCheckSlice = updateVMSource[runCheckStart..<runStageStart]
+        let checkPreflight = try #require(runCheckSlice.range(of: "resolveEffectiveRoutePreflightAsync()")?.lowerBound)
+        let checkCall = try #require(runCheckSlice.range(of: "service.checkForUpdate(")?.lowerBound)
+        #expect(checkPreflight < checkCall, "runCheck must execute live proxy preflight before calling service.checkForUpdate")
+        let runStageSlice = updateVMSource[runStageStart...]
+        let stagePreflight = try #require(runStageSlice.range(of: "resolveEffectiveRoutePreflightAsync()")?.lowerBound)
+        let stageCall = try #require(runStageSlice.range(of: "service.stageUpdate(")?.lowerBound)
+        #expect(stagePreflight < stageCall, "runStageDownload must execute live proxy preflight before calling service.stageUpdate")
     }
 }

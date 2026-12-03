@@ -1617,14 +1617,15 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func verifySettingsUpdateSevenStateZeroJump() async {
-        let sevenStates: [(String, AppUpdateMachine.State)] = [
-            ("idle", .idle(baseline: .none)),
-            ("checking", .checking(origin: .manual, baseline: .none, pendingManualCheck: false)),
-            ("upToDate", .upToDate),
-            ("available", .idle(baseline: .available)),
-            ("downloading", .downloading(origin: .manual, baseline: .available, stage: .downloading)),
-            ("staged", .idle(baseline: .stagedReady)),
-            ("failed", .failed(baseline: .none, reason: .networkError))
+        let stateSweeps: [(String, AppUpdateMachine.State, AppUpdateViewModel.ActiveCheckPresentation)] = [
+            ("idle", .idle(baseline: .none), .standard),
+            ("checking", .checking(origin: .manual, baseline: .none, pendingManualCheck: false), .standard),
+            ("upToDate", .upToDate, .standard),
+            ("available", .idle(baseline: .available), .standard),
+            ("downloading", .downloading(origin: .manual, baseline: .available, stage: .downloading), .standard),
+            ("staged", .idle(baseline: .stagedReady), .standard),
+            ("failed", .failed(baseline: .none, reason: .networkError), .standard),
+            ("retrying", .checking(origin: .manual, baseline: .none, pendingManualCheck: false), .retrying)
         ]
 
         state.appUpdateViewModel.overrideStateForSmoke(.idle(baseline: .none))
@@ -1640,9 +1641,13 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        for (label, nextState) in sevenStates {
-            state.appUpdateViewModel.overrideStateForSmoke(nextState)
-            await settle(110)
+        var recordedFrames: [String: (version: CGRect, action: CGRect)] = [:]
+
+        for (label, nextState, checkPresentation) in stateSweeps {
+            state.appUpdateViewModel.overrideStateForSmoke(nextState, checkPresentation: checkPresentation)
+            // Cross the 150ms LeadingIndicatorSlot spinner reveal gate on active checking/retrying states.
+            let settleMs = (label == "checking" || label == "retrying") ? 220 : 110
+            await settle(settleMs)
 
             guard let curRow = smokeRecorder.settingsUpdateRow,
                   let curVersion = smokeRecorder.settingsUpdateVersion,
@@ -1651,6 +1656,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                 settingsUpdateJumpFailures.append("[\(label)] Missing Settings update row geometry")
                 continue
             }
+
+            recordedFrames[label] = (version: curVersion, action: curAction)
 
             let checks: [(String, CGFloat, CGFloat, CGFloat, CGFloat)] = [
                 ("settingsUpdateRow", curRow.minY, baseRow.minY, curRow.height, baseRow.height),
@@ -1664,10 +1671,44 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                 if dY >= 0.5 || dH >= 0.5 {
                     settingsUpdateZeroJumpOK = false
                     settingsUpdateJumpFailures.append(
-                        "[\(label)] \(name) jumped (ΔminY=\(String(format: "%.2f", dY))pt, Δheight=\(String(format: "%.2f", dH))pt)"
+                        "[\(label)] \(name) jumped vertically (ΔminY=\(String(format: "%.2f", dY))pt, Δheight=\(String(format: "%.2f", dH))pt)"
                     )
                 }
             }
+        }
+
+        // Verify horizontal zero-jump across in-flight click transitions (including post-150ms spinner reveal):
+        // 1. idle <-> checking <-> upToDate (Check for Updates stays width-locked)
+        // 2. failed <-> retrying (Retry stays width-locked without elongating or crowding status text)
+        let horizontalPairs: [(base: String, target: String)] = [
+            ("idle", "checking"),
+            ("idle", "upToDate"),
+            ("failed", "retrying")
+        ]
+        for pair in horizontalPairs {
+            guard let lhs = recordedFrames[pair.base], let rhs = recordedFrames[pair.target] else {
+                settingsUpdateZeroJumpOK = false
+                settingsUpdateJumpFailures.append("Missing frames for horizontal zero-jump pair \(pair.base)->\(pair.target)")
+                continue
+            }
+            let dActionX = abs(rhs.action.minX - lhs.action.minX)
+            let dActionW = abs(rhs.action.width - lhs.action.width)
+            let dVersionMaxX = abs(rhs.version.maxX - lhs.version.maxX)
+            if dActionX >= 0.5 || dActionW >= 0.5 || dVersionMaxX >= 0.5 {
+                settingsUpdateZeroJumpOK = false
+                settingsUpdateJumpFailures.append(
+                    "[\(pair.base)->\(pair.target)] horizontal jump detected (ΔactionMinX=\(String(format: "%.2f", dActionX))pt, ΔactionWidth=\(String(format: "%.2f", dActionW))pt, ΔversionMaxX=\(String(format: "%.2f", dVersionMaxX))pt)"
+                )
+            }
+        }
+
+        // Guard against bloating the Retry action slot in English to Download & Update width (~173pt),
+        // which would crowd/truncate "2.0.0 · Update check failed" in narrow 640pt windows.
+        if let failedFrame = recordedFrames["failed"], failedFrame.action.width > 120 {
+            settingsUpdateZeroJumpOK = false
+            settingsUpdateJumpFailures.append(
+                "[failed] Retry action slot unexpectedly bloated to \(String(format: "%.1f", failedFrame.action.width))pt (expected <= 120pt)"
+            )
         }
 
         state.appUpdateViewModel.overrideStateForSmoke(.idle(baseline: .none))

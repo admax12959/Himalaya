@@ -56,6 +56,100 @@ public struct HydratedUpdateState: Sendable, Equatable {
     }
 }
 
+/// Preflight route resolution result returned by `AppUpdateRouteCoordinator.resolve(...)`.
+public enum AppUpdateRoutePreflightOutcome: Sendable, Equatable {
+    /// Concrete outbound route to use for GitHub update traffic, plus an optional diagnostic note
+    /// when `.automatic` fell back to `.systemProxy` after probing an unavailable configured proxy.
+    case route(HTTPProxyRoute, fallbackNote: String? = nil)
+    /// Fail-closed block under `.appProxyOnly` when no valid/reachable external proxy is available.
+    case blockedFailClosed
+}
+
+/// Live proxy-preflight route coordinator shared by `AppUpdateViewModel` and automated runtime tests.
+///
+/// Always performs a fresh local proxy probe whenever the active policy can use Himalaya's configured
+/// external proxy (`.automatic` or `.appProxyOnly`), discarding stale probe results if the proxy
+/// configuration mutates in-flight.
+public enum AppUpdateRouteCoordinator {
+    public static func resolve(
+        policyProvider: @Sendable () async -> AppUpdateProxyPolicy,
+        configProvider: @Sendable () async -> ProxyConfig?,
+        probe: @Sendable (ProxyConfig, Int) async -> ProxyHealthReport = { config, timeoutMs in
+            await ProxyHealthProbe.probe(config: config, timeoutMs: timeoutMs)
+        },
+        timeoutMs: Int = 1500,
+        maxProbeAttempts: Int = 3
+    ) async -> AppUpdateRoutePreflightOutcome {
+        let attempts = max(1, maxProbeAttempts)
+        for attempt in 0..<attempts {
+            let policy = await policyProvider()
+            if policy == .systemDirect {
+                return .route(.systemProxy, fallbackNote: nil)
+            }
+
+            guard let config = await configProvider(), (try? config.validate()) != nil else {
+                let latestPolicy = await policyProvider()
+                return latestPolicy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
+            }
+
+            let probed = await probe(config, timeoutMs)
+
+            if Task.isCancelled {
+                let currentPolicy = await policyProvider()
+                return currentPolicy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
+            }
+
+            // Do not apply a stale probe result from an older config if the user edited proxy config in-flight.
+            let latestConfig = await configProvider()
+            if latestConfig != config {
+                if attempt + 1 < attempts {
+                    continue
+                }
+                let fallbackPolicy = await policyProvider()
+                return fallbackPolicy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
+            }
+
+            let currentPolicy = await policyProvider()
+            let projected = AppUpdateProxyProbeReport(
+                socksReachable: probed.socksReachable,
+                httpOnlyDetected: probed.httpOnlyDetected,
+                httpsReachable: probed.httpsReachable
+            )
+            let decision = AppUpdateRouteResolver.resolve(
+                policy: currentPolicy,
+                config: config,
+                probeCompletedReport: projected
+            )
+            switch decision {
+            case .systemProxy:
+                let fallbackNote: String? = (currentPolicy == .automatic)
+                    ? Self.formatFallbackNote(config: config, report: probed)
+                    : nil
+                return .route(.systemProxy, fallbackNote: fallbackNote)
+            case .appProxy(let resolvedConfig, let transport):
+                let mapped: AppProxyTransport = (transport == .socks5) ? .socks5 : .httpConnect
+                return .route(.appProxy(resolvedConfig, transport: mapped), fallbackNote: nil)
+            case .blockedFailClosed:
+                return .blockedFailClosed
+            case .needsExternalProbe:
+                return currentPolicy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
+            }
+        }
+
+        let policy = await policyProvider()
+        return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
+    }
+
+    private static func formatFallbackNote(config: ProxyConfig, report: ProxyHealthReport) -> String {
+        let endpoint = "\(config.formattedHostForURL):\(config.effectiveSocksPort)"
+        let reason = report.errorSummary?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let reason, !reason.isEmpty {
+            return "Configured proxy \(endpoint) unavailable (\(reason)); falling back to system network"
+        }
+        return "Configured proxy \(endpoint) unavailable; falling back to system network"
+    }
+}
+
 /// Actor managing persisted ETag caching, rate-limit backoff, cold-start stale staging cleanup,
 /// and integrity-checked staging/apply operations for Himalaya updates.
 public actor AppUpdateService {

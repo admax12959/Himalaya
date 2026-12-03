@@ -2223,7 +2223,17 @@ struct UpdaterContractTests {
         )
         defer { httpConnectSession.finishTasksAndInvalidate() }
         #expect(httpConnectSession.configuration.proxyConfigurations.count == 1)
+        #expect(httpConnectSession.configuration.connectionProxyDictionary == nil)
         #expect(httpConnectSession.configuration.urlCache == nil)
+
+        let socksSession = try ProxyAwareHTTPClient.makeEphemeralSession(
+            route: .appProxy(splitProxy, transport: .socks5),
+            allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts
+        )
+        defer { socksSession.finishTasksAndInvalidate() }
+        #expect(socksSession.configuration.proxyConfigurations.count == 1)
+        #expect(socksSession.configuration.connectionProxyDictionary == nil)
+        #expect(socksSession.configuration.urlCache == nil)
 
         let systemSession = try ProxyAwareHTTPClient.makeEphemeralSession(route: .systemProxy)
         defer { systemSession.finishTasksAndInvalidate() }
@@ -2235,6 +2245,478 @@ struct UpdaterContractTests {
         #expect(guardDelegate.isAllowedURL(URL(string: "https://objects.githubusercontent.com/file.dmg")))
         #expect(!guardDelegate.isAllowedURL(URL(string: "https://evil.example.com/file.dmg")))
         #expect(!guardDelegate.isAllowedURL(URL(string: "http://github.com/file.dmg")))
+    }
+
+    @Test("ProxyAwareHTTPClient routes .appProxy traffic strictly through loopback SOCKS5 (remote DNS + TLS ClientHello), HTTP CONNECT, downloadFileLimited, IPv6, and fails closed when unreachable")
+    func proxyAwareHTTPClientRealLoopbackRoutingAndFailClosed() async throws {
+        // 1. Real loopback SOCKS5 listener: verifies URLSession actually sends SOCKS5 greeting,
+        //    remote-DNS CONNECT (ATYP=0x03 api.github.com:443), and TLS ClientHello (0x16 0x03 0x01)
+        //    inside the tunnel (regression guard against connectionProxyDictionary = [:] bypassing proxyConfigurations).
+        let (socksFD, socksPort) = try makeLoopbackListener()
+        defer { _ = Darwin.close(socksFD) }
+
+        let socksServerTask = Task.detached(priority: .userInitiated) { () -> (greeting: [UInt8], connectRequest: [UInt8], tlsHeader: [UInt8]) in
+            let client = Self.acceptWithTimeout(fd: socksFD, timeoutMs: 3000)
+            guard client >= 0 else { return ([], [], []) }
+            defer { _ = Darwin.close(client) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var greetingBuf = [UInt8](repeating: 0, count: 16)
+            let gLen = Darwin.recv(client, &greetingBuf, greetingBuf.count, 0)
+            let greeting = gLen > 0 ? Array(greetingBuf.prefix(gLen)) : []
+
+            var methodReply: [UInt8] = [0x05, 0x00]
+            _ = Darwin.send(client, &methodReply, methodReply.count, 0)
+
+            var connectBuf = [UInt8](repeating: 0, count: 128)
+            let cLen = Darwin.recv(client, &connectBuf, connectBuf.count, 0)
+            let connectReq = cLen > 0 ? Array(connectBuf.prefix(cLen)) : []
+
+            // Complete SOCKS5 CONNECT reply so URLSession proceeds to send TLS ClientHello through the tunnel.
+            var connectReply: [UInt8] = [0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0, 0]
+            _ = Darwin.send(client, &connectReply, connectReply.count, 0)
+
+            var tlsBuf = [UInt8](repeating: 0, count: 64)
+            let tLen = Darwin.recv(client, &tlsBuf, tlsBuf.count, 0)
+            let tlsHeader = tLen > 0 ? Array(tlsBuf.prefix(min(tLen, 6))) : []
+            return (greeting, connectReq, tlsHeader)
+        }
+
+        let socksConfig = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: Int(socksPort),
+            socksPort: Int(socksPort),
+            httpPort: Int(socksPort),
+            httpsPort: Int(socksPort)
+        )
+        let githubRequest = URLRequest(url: URL(string: "https://api.github.com/repos/admax12959/Himalaya/releases/latest")!)
+        do {
+            _ = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: githubRequest,
+                route: .appProxy(socksConfig, transport: .socks5),
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 64 * 1024,
+                requestTimeout: 5,
+                resourceTimeout: 5
+            )
+            Issue.record("Expected fail-closed network error when loopback SOCKS5 proxy closes connection")
+        } catch let error as HTTPClientError {
+            guard case .networkFailed = error else {
+                Issue.record("Expected HTTPClientError.networkFailed, got \(error)")
+                return
+            }
+        }
+        let capturedSocks = await socksServerTask.value
+        #expect(capturedSocks.greeting.prefix(3).elementsEqual([0x05, 0x01, 0x00]))
+        // Verify SOCKS5 CONNECT with ATYP=0x03 (domain name / remote DNS) for api.github.com:443
+        #expect(capturedSocks.connectRequest.count >= 5)
+        if capturedSocks.connectRequest.count >= 5 {
+            #expect(capturedSocks.connectRequest[0] == 0x05)
+            #expect(capturedSocks.connectRequest[1] == 0x01)
+            #expect(capturedSocks.connectRequest[3] == 0x03)
+            let domainLen = Int(capturedSocks.connectRequest[4])
+            #expect(capturedSocks.connectRequest.count >= 5 + domainLen + 2)
+            if capturedSocks.connectRequest.count >= 5 + domainLen + 2 {
+                let domain = String(
+                    bytes: capturedSocks.connectRequest[5..<(5 + domainLen)],
+                    encoding: .utf8
+                )
+                let dstPort = (UInt16(capturedSocks.connectRequest[5 + domainLen]) << 8)
+                    | UInt16(capturedSocks.connectRequest[5 + domainLen + 1])
+                #expect(domain == "api.github.com")
+                #expect(dstPort == 443)
+            }
+        }
+        // Verify TLS ClientHello record header (ContentType=0x16 Handshake, LegacyVersion=0x03 0x01) arrived inside the proxy tunnel
+        #expect(capturedSocks.tlsHeader.prefix(3).elementsEqual([0x16, 0x03, 0x01]))
+
+        // 2. Real loopback HTTP CONNECT listener: verifies CONNECT api.github.com:443 + TLS ClientHello through the tunnel
+        let (httpFD, httpPort) = try makeLoopbackListener()
+        defer { _ = Darwin.close(httpFD) }
+
+        let httpServerTask = Task.detached(priority: .userInitiated) { () -> (connectLine: String, tlsHeader: [UInt8]) in
+            let client = Self.acceptWithTimeout(fd: httpFD, timeoutMs: 3000)
+            guard client >= 0 else { return ("", []) }
+            defer { _ = Darwin.close(client) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+
+            var buf = [UInt8](repeating: 0, count: 256)
+            let n = Darwin.recv(client, &buf, buf.count, 0)
+            let line = n > 0 ? String(decoding: buf.prefix(n), as: UTF8.self) : ""
+
+            let established = Array("HTTP/1.1 200 Connection Established\r\n\r\n".utf8)
+            _ = Darwin.send(client, established, established.count, 0)
+
+            var tlsBuf = [UInt8](repeating: 0, count: 64)
+            let tLen = Darwin.recv(client, &tlsBuf, tlsBuf.count, 0)
+            let tlsHeader = tLen > 0 ? Array(tlsBuf.prefix(min(tLen, 6))) : []
+            return (line, tlsHeader)
+        }
+
+        let httpConfig = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: Int(httpPort),
+            socksPort: Int(httpPort),
+            httpPort: Int(httpPort),
+            httpsPort: Int(httpPort)
+        )
+        do {
+            _ = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: githubRequest,
+                route: .appProxy(httpConfig, transport: .httpConnect),
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 64 * 1024,
+                requestTimeout: 5,
+                resourceTimeout: 5
+            )
+            Issue.record("Expected fail-closed network error when loopback HTTP CONNECT proxy closes connection")
+        } catch let error as HTTPClientError {
+            guard case .networkFailed = error else {
+                Issue.record("Expected HTTPClientError.networkFailed, got \(error)")
+                return
+            }
+        }
+        let capturedConnect = await httpServerTask.value
+        #expect(capturedConnect.connectLine.hasPrefix("CONNECT api.github.com:443 HTTP/1.1"))
+        #expect(capturedConnect.tlsHeader.prefix(3).elementsEqual([0x16, 0x03, 0x01]))
+
+        // 3. downloadFileLimited(route: .appProxy) also routes through loopback SOCKS5 and cleans up partial file on fail-closed error
+        let (dlFD, dlPort) = try makeLoopbackListener()
+        defer { _ = Darwin.close(dlFD) }
+        let dlServerTask = Task.detached(priority: .userInitiated) { () -> [UInt8] in
+            let client = Self.acceptWithTimeout(fd: dlFD, timeoutMs: 3000)
+            guard client >= 0 else { return [] }
+            defer { _ = Darwin.close(client) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var buf = [UInt8](repeating: 0, count: 16)
+            let n = Darwin.recv(client, &buf, buf.count, 0)
+            return n > 0 ? Array(buf.prefix(n)) : []
+        }
+        let dlConfig = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: Int(dlPort),
+            socksPort: Int(dlPort),
+            httpPort: Int(dlPort),
+            httpsPort: Int(dlPort)
+        )
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-dl-proxy-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let dlDest = tempDir.appendingPathComponent("release.dmg")
+        let dlRequest = URLRequest(url: URL(string: "https://objects.githubusercontent.com/Himalaya-test.dmg")!)
+        do {
+            _ = try await ProxyAwareHTTPClient.downloadFileLimited(
+                request: dlRequest,
+                to: dlDest,
+                route: .appProxy(dlConfig, transport: .socks5),
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 64 * 1024,
+                requestTimeout: 5,
+                resourceTimeout: 5
+            )
+            Issue.record("Expected fail-closed network error when loopback SOCKS5 proxy closes download connection")
+        } catch let error as HTTPClientError {
+            guard case .networkFailed = error else {
+                Issue.record("Expected HTTPClientError.networkFailed, got \(error)")
+                return
+            }
+        }
+        #expect((await dlServerTask.value).prefix(3).elementsEqual([0x05, 0x01, 0x00]))
+        #expect(!FileManager.default.fileExists(atPath: dlDest.path), "Partial download file must be removed on proxy failure")
+
+        // 4. IPv6 loopback proxy host ([::1]) routes strictly through ::1 SOCKS5 listener
+        let (v6FD, v6Port) = try makeIPv6LoopbackListener()
+        defer { _ = Darwin.close(v6FD) }
+        let v6ServerTask = Task.detached(priority: .userInitiated) { () -> [UInt8] in
+            let client = Self.acceptWithTimeout(fd: v6FD, timeoutMs: 3000)
+            guard client >= 0 else { return [] }
+            defer { _ = Darwin.close(client) }
+            var tv = timeval(tv_sec: 2, tv_usec: 0)
+            _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+            var buf = [UInt8](repeating: 0, count: 16)
+            let n = Darwin.recv(client, &buf, buf.count, 0)
+            return n > 0 ? Array(buf.prefix(n)) : []
+        }
+        let v6Config = ProxyConfig(
+            portMode: .mixed,
+            host: "[::1]",
+            mixedPort: Int(v6Port),
+            socksPort: Int(v6Port),
+            httpPort: Int(v6Port),
+            httpsPort: Int(v6Port)
+        )
+        do {
+            _ = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: githubRequest,
+                route: .appProxy(v6Config, transport: .socks5),
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 64 * 1024,
+                requestTimeout: 5,
+                resourceTimeout: 5
+            )
+            Issue.record("Expected fail-closed network error when IPv6 loopback SOCKS5 proxy closes connection")
+        } catch let error as HTTPClientError {
+            guard case .networkFailed = error else {
+                Issue.record("Expected HTTPClientError.networkFailed, got \(error)")
+                return
+            }
+        }
+        #expect((await v6ServerTask.value).prefix(3).elementsEqual([0x05, 0x01, 0x00]))
+
+        // 5. Closed loopback port must fail closed (never fall back to direct / system proxy)
+        let (deadFD, deadPort) = try makeLoopbackListener()
+        _ = Darwin.close(deadFD)
+
+        let deadConfig = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: Int(deadPort),
+            socksPort: Int(deadPort),
+            httpPort: Int(deadPort),
+            httpsPort: Int(deadPort)
+        )
+        do {
+            _ = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: githubRequest,
+                route: .appProxy(deadConfig, transport: .socks5),
+                allowedHosts: GitHubReleaseUpdater.allowedGitHubHosts,
+                maxBytes: 64 * 1024,
+                requestTimeout: 5,
+                resourceTimeout: 5
+            )
+            Issue.record("Expected dead loopback proxy port to fail closed")
+        } catch let error as HTTPClientError {
+            guard case .networkFailed = error else {
+                Issue.record("Expected HTTPClientError.networkFailed, got \(error)")
+                return
+            }
+        }
+    }
+
+    @Test("AppUpdateRouteCoordinator always probes configured proxy live (recovers from stale failure, fails closed when proxy stops, skips probe on systemDirect, and retries on mid-probe config edit)")
+    func updateRouteCoordinatorLiveProbeContracts() async throws {
+        // 1. Live loopback SOCKS5 recovery: dead port fails/falls back with diagnostic note, then live listener succeeds immediately on next resolve
+        let (deadFD, deadPort) = try makeLoopbackListener()
+        _ = Darwin.close(deadFD)
+        let deadConfig = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: Int(deadPort),
+            socksPort: Int(deadPort),
+            httpPort: Int(deadPort),
+            httpsPort: Int(deadPort)
+        )
+
+        let autoDeadOutcome = await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { .automatic },
+            configProvider: { deadConfig },
+            timeoutMs: 400
+        )
+        switch autoDeadOutcome {
+        case .route(.systemProxy, let fallbackNote):
+            #expect(fallbackNote != nil && !(fallbackNote?.isEmpty ?? true), "Automatic fallback must emit a diagnostic fallback note")
+        default:
+            Issue.record("Expected .route(.systemProxy, fallbackNote: ...) for dead proxy under .automatic, got \(autoDeadOutcome)")
+        }
+
+        let proxyOnlyDeadOutcome = await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { .appProxyOnly },
+            configProvider: { deadConfig },
+            timeoutMs: 400
+        )
+        #expect(proxyOnlyDeadOutcome == .blockedFailClosed)
+
+        // Start a real loopback SOCKS5 responder -> next resolve probes live and immediately routes via SOCKS5
+        let (liveFD, livePort) = try makeLoopbackListener()
+        var acceptTimeout = timeval(tv_sec: 1, tv_usec: 0)
+        _ = setsockopt(liveFD, SOL_SOCKET, SO_RCVTIMEO, &acceptTimeout, socklen_t(MemoryLayout<timeval>.size))
+        let liveAcceptTask = Task.detached(priority: .userInitiated) {
+            for _ in 0..<2 {
+                let client = Darwin.accept(liveFD, nil, nil)
+                guard client >= 0 else { break }
+                var tv = timeval(tv_sec: 1, tv_usec: 0)
+                _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+                var buf = [UInt8](repeating: 0, count: 16)
+                let n = Darwin.recv(client, &buf, buf.count, 0)
+                if n >= 3 && buf[0] == 0x05 {
+                    var reply: [UInt8] = [0x05, 0x00]
+                    _ = Darwin.send(client, &reply, reply.count, 0)
+                }
+                _ = Darwin.close(client)
+            }
+        }
+        let liveConfig = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: Int(livePort),
+            socksPort: Int(livePort),
+            httpPort: Int(livePort),
+            httpsPort: Int(livePort)
+        )
+        let autoLiveOutcome = await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { .automatic },
+            configProvider: { liveConfig },
+            timeoutMs: 800
+        )
+        #expect(autoLiveOutcome == .route(.appProxy(liveConfig, transport: .socks5), fallbackNote: nil))
+
+        // Stop the loopback proxy -> next resolve must NOT trust stale healthy state and must fail closed under .appProxyOnly
+        _ = Darwin.close(liveFD)
+        await liveAcceptTask.value
+        let afterStopFailClosed = await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { .appProxyOnly },
+            configProvider: { liveConfig },
+            timeoutMs: 400
+        )
+        #expect(afterStopFailClosed == .blockedFailClosed)
+
+        // 2. .systemDirect skips external proxy probing completely (probeCalls == 0)
+        let probeCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let directOutcome = await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { .systemDirect },
+            configProvider: { liveConfig },
+            probe: { _, _ in
+                probeCounter.withLock { $0 += 1 }
+                return ProxyHealthReport(isHealthy: true, latencyMs: 1, socksReachable: true, httpReachable: true, httpsReachable: true)
+            }
+        )
+        #expect(directOutcome == .route(.systemProxy, fallbackNote: nil))
+        #expect(probeCounter.withLock { $0 } == 0)
+
+        // 3. HTTP-only probe resolves to .httpConnect
+        let httpOnlyOutcome = await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { .automatic },
+            configProvider: { liveConfig },
+            probe: { _, _ in
+                ProxyHealthReport(
+                    isHealthy: false,
+                    latencyMs: nil,
+                    socksReachable: false,
+                    httpReachable: true,
+                    httpsReachable: true,
+                    httpOnlyDetected: true
+                )
+            }
+        )
+        #expect(httpOnlyOutcome == .route(.appProxy(liveConfig, transport: .httpConnect), fallbackNote: nil))
+
+        // 4. Mid-probe config mutation discards stale probe result and re-probes updated config
+        let configA = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: 7890, socksPort: 7890, httpPort: 7890, httpsPort: 7890)
+        let configB = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+        let activeConfigBox = OSAllocatedUnfairLock<ProxyConfig>(initialState: configA)
+        let probedPortsBox = OSAllocatedUnfairLock<[Int]>(initialState: [])
+
+        let mutatedOutcome = await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { .automatic },
+            configProvider: { activeConfigBox.withLock { $0 } },
+            probe: { cfg, _ in
+                probedPortsBox.withLock { $0.append(cfg.effectiveSocksPort) }
+                if cfg == configA {
+                    // Simulate user changing proxy config while first probe is in flight
+                    activeConfigBox.withLock { $0 = configB }
+                    return ProxyHealthReport(isHealthy: false, latencyMs: nil, socksReachable: false, httpReachable: false, httpsReachable: false, errorSummary: "Old port down")
+                }
+                return ProxyHealthReport(isHealthy: true, latencyMs: 4, socksReachable: true, httpReachable: true, httpsReachable: true)
+            }
+        )
+        #expect(mutatedOutcome == .route(.appProxy(configB, transport: .socks5), fallbackNote: nil))
+        #expect(probedPortsBox.withLock { $0 } == [7890, 7897])
+    }
+
+    private static func acceptWithTimeout(fd: Int32, timeoutMs: Int32 = 3000) -> Int32 {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, timeoutMs)
+        guard rc > 0, (pfd.revents & Int16(POLLIN)) != 0 else {
+            return -1
+        }
+        return Darwin.accept(fd, nil, nil)
+    }
+
+    private func makeIPv6LoopbackListener() throws -> (fd: Int32, port: UInt16) {
+        let fd = Darwin.socket(AF_INET6, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in6()
+        addr.sin6_len = UInt8(MemoryLayout<sockaddr_in6>.size)
+        addr.sin6_family = sa_family_t(AF_INET6)
+        addr.sin6_addr = in6addr_loopback
+        addr.sin6_port = 0
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sptr in
+                Darwin.bind(fd, sptr, socklen_t(MemoryLayout<sockaddr_in6>.size))
+            }
+        }
+        guard bindResult == 0, Darwin.listen(fd, 4) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        var bound = sockaddr_in6()
+        var len = socklen_t(MemoryLayout<sockaddr_in6>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sptr in
+                Darwin.getsockname(fd, sptr, &len)
+            }
+        }
+        guard nameResult == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return (fd, UInt16(bigEndian: bound.sin6_port))
+    }
+
+    private func makeLoopbackListener() throws -> (fd: Int32, port: UInt16) {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(errno))
+        }
+        var one: Int32 = 1
+        _ = setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &one, socklen_t(MemoryLayout<Int32>.size))
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        addr.sin_port = 0
+
+        let bindResult = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sptr in
+                Darwin.bind(fd, sptr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindResult == 0, Darwin.listen(fd, 4) == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameResult = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sptr in
+                Darwin.getsockname(fd, sptr, &len)
+            }
+        }
+        guard nameResult == 0 else {
+            let err = errno
+            _ = Darwin.close(fd)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err))
+        }
+        return (fd, UInt16(bigEndian: bound.sin_port))
     }
 
     // MARK: - Helpers
