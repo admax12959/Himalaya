@@ -332,10 +332,14 @@ private struct SettingsUpdateStatusRowView: View {
             || viewModel.isLaunchingRelaunchSwap
             || viewModel.isRelaunchScheduled
         let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
-        let isFailedOrBackoff: Bool = {
+        let showsRetryButton: Bool = {
             switch viewModel.state {
-            case .failed, .backoff: return true
-            default: return false
+            case .failed, .backoff:
+                return true
+            case .checking:
+                return viewModel.activeCheckPresentation == .retrying
+            default:
+                return false
             }
         }()
 
@@ -373,7 +377,10 @@ private struct SettingsUpdateStatusRowView: View {
                         }
                     }
 
-                    // Right action slot locked to minWidth: 112pt, alignment: .trailing (P0-2).
+                    // Right action slot anchored to minWidth: 112pt, alignment: .trailing (P0-2).
+                    // Keeping the active trigger label invariant during in-flight checks (Retry stays Retry,
+                    // Check for Updates stays Check for Updates) prevents button elongation & status crowding
+                    // without inflating narrow non-Chinese layouts to Download & Update width.
                     ZStack(alignment: .trailing) {
                         if viewModel.isDownloading {
                             HimalayaSecondaryButton(
@@ -419,7 +426,7 @@ private struct SettingsUpdateStatusRowView: View {
                             ) {
                                 viewModel.installAvailableUpdate()
                             }
-                        } else if isFailedOrBackoff {
+                        } else if showsRetryButton {
                             HimalayaSecondaryButton(
                                 l10n.retry,
                                 systemImage: "arrow.clockwise",

@@ -50,7 +50,15 @@ public final class AppUpdateViewModel {
         case showingUpToDate
     }
 
+    /// Explicit presentation state for the active check trigger so clicking Retry keeps its
+    /// button label and width locked in-place during the retry check (zero horizontal jump).
+    public enum ActiveCheckPresentation: Equatable, Sendable {
+        case standard
+        case retrying
+    }
+
     public private(set) var upToDateStatusPhase: UpToDateStatusPhase = .idle
+    public private(set) var activeCheckPresentation: ActiveCheckPresentation = .standard
     public private(set) var lastCheckedAt: Date? = nil
     public private(set) var availableRelease: GitHubReleaseInfo? = nil
     public private(set) var stagedManifest: StagedUpdateManifest? = nil
@@ -236,10 +244,18 @@ public final class AppUpdateViewModel {
 
     /// Overrides update machine state in zero-IO `--gui-smoke` runs to sweep all 7 UI states
     /// and verify `< 0.5pt` zero-displacement geometry on the Settings update row.
-    public func overrideStateForSmoke(_ newState: AppUpdateMachine.State) {
+    public func overrideStateForSmoke(
+        _ newState: AppUpdateMachine.State,
+        checkPresentation: ActiveCheckPresentation = .standard
+    ) {
         guard !enableIO else { return }
         clearUpToDateConfirmation()
         machine = AppUpdateMachine(initialState: newState)
+        if case .checking = newState {
+            activeCheckPresentation = checkPresentation
+        } else {
+            activeCheckPresentation = .standard
+        }
         let smokeRelease = availableRelease ?? Self.makeSmokeReleaseInfo()
         switch newState {
         case .idle(.none):
@@ -340,59 +356,62 @@ public final class AppUpdateViewModel {
         )
     }
 
-    /// Resolves a concrete outbound route, running a lightweight local proxy probe (`1500ms`)
-    /// when external proxy status has not yet been probed (`.unprobed` / `.stale`).
+    /// Resolves a concrete outbound route, always performing a fresh local proxy probe (`1500ms`)
+    /// whenever the active update policy can use Himalaya's configured external proxy so stale
+    /// launch-time probe results never bypass an available proxy or fail on a stopped one silently.
     public func resolveEffectiveRouteAsync() async -> ResolvedUpdateNetworkRoute {
-        let maxProbeAttempts = 3
-        for attempt in 0..<maxProbeAttempts {
-            let initialDecision = resolveUpdateNetworkRoute()
-            switch initialDecision {
-            case .systemProxy:
-                return .route(.systemProxy)
-            case .appProxy(let config, let transport):
-                return .route(.appProxy(config, transport: Self.mapTransport(transport)))
-            case .blockedFailClosed:
-                return .blockedFailClosed
-            case .needsExternalProbe(let config):
-                let probed = await ProxyHealthProbe.probe(config: config, timeoutMs: 1500)
-                if Task.isCancelled {
-                    let policy = preferencesController?.updateProxyPolicy ?? .automatic
-                    return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
+        switch await resolveEffectiveRoutePreflightAsync() {
+        case .route(let route, _):
+            return .route(route)
+        case .blockedFailClosed:
+            return .blockedFailClosed
+        }
+    }
+
+    private func resolveEffectiveRoutePreflightAsync() async -> AppUpdateRoutePreflightOutcome {
+        await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { [weak self] in
+                await MainActor.run {
+                    self?.preferencesController?.updateProxyPolicy ?? .automatic
                 }
-                // Do not apply a stale probe result from an older config if the user edited proxy config in-flight.
-                if proxyHub?.config != config {
-                    if attempt + 1 < maxProbeAttempts {
-                        continue
-                    }
-                    switch resolveUpdateNetworkRoute(overrideProbeReport: nil) {
-                    case .systemProxy:
-                        return .route(.systemProxy)
-                    case .appProxy(let currentConfig, let transport):
-                        return .route(.appProxy(currentConfig, transport: Self.mapTransport(transport)))
-                    case .blockedFailClosed:
-                        return .blockedFailClosed
-                    case .needsExternalProbe:
-                        let policy = preferencesController?.updateProxyPolicy ?? .automatic
-                        return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
-                    }
+            },
+            configProvider: { [weak self] in
+                await MainActor.run {
+                    self?.proxyHub?.config
                 }
-                let projected = Self.projectProbeReport(probed)
-                let resolvedDecision = resolveUpdateNetworkRoute(overrideProbeReport: projected)
-                switch resolvedDecision {
-                case .systemProxy:
-                    return .route(.systemProxy)
-                case .appProxy(let resolvedConfig, let transport):
-                    return .route(.appProxy(resolvedConfig, transport: Self.mapTransport(transport)))
-                case .blockedFailClosed:
-                    return .blockedFailClosed
-                case .needsExternalProbe:
-                    let policy = preferencesController?.updateProxyPolicy ?? .automatic
-                    return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
+            },
+            probe: { [weak self] config, timeoutMs in
+                if let proxyHub = await MainActor.run(body: { self?.proxyHub }) {
+                    return await proxyHub.probeForGate(config: config, timeoutMs: timeoutMs)
+                }
+                return await ProxyHealthProbe.probe(config: config, timeoutMs: timeoutMs)
+            },
+            timeoutMs: 1500
+        )
+    }
+
+    private static func describeRoute(_ route: HTTPProxyRoute) -> String {
+        switch route {
+        case .direct:
+            return "direct"
+        case .systemProxy:
+            if let snapshot = SystemProxyReader.readCurrent() {
+                if let socksPort = snapshot.socksPort {
+                    return "system-proxy(socks5 \(snapshot.host):\(socksPort))"
+                }
+                if let httpsPort = snapshot.httpsPort ?? snapshot.httpPort {
+                    return "system-proxy(http \(snapshot.host):\(httpsPort))"
                 }
             }
+            return "system-direct"
+        case .appProxy(let config, let transport):
+            switch transport {
+            case .socks5:
+                return "app-proxy(socks5 \(config.formattedHostForURL):\(config.effectiveSocksPort))"
+            case .httpConnect:
+                return "app-proxy(http-connect \(config.formattedHostForURL):\(config.effectiveHttpsPort))"
+            }
         }
-        let policy = preferencesController?.updateProxyPolicy ?? .automatic
-        return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy)
     }
 
     private static func projectProbeReport(_ report: ProxyHealthReport?) -> AppUpdateProxyProbeReport? {
@@ -402,15 +421,6 @@ public final class AppUpdateViewModel {
             httpOnlyDetected: report.httpOnlyDetected,
             httpsReachable: report.httpsReachable
         )
-    }
-
-    private static func mapTransport(_ transport: AppUpdateProxyTransport) -> AppProxyTransport {
-        switch transport {
-        case .socks5:
-            return .socks5
-        case .httpConnect:
-            return .httpConnect
-        }
     }
 
     // MARK: - Lifecycle Hooks (Event-Driven, Zero Polling)
@@ -465,6 +475,7 @@ public final class AppUpdateViewModel {
     /// Invoked when `ProxyHubViewModel` completes a proxy health probe.
     public func handleProxyHealthUpdated(_ report: ProxyHealthReport) {
         guard enableIO else { return }
+        guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
         guard report.socksReachable || (report.httpOnlyDetected && report.httpsReachable) else { return }
 
         let hadProxyBlock = isProxyBlockedState(machine.state)
@@ -626,9 +637,24 @@ public final class AppUpdateViewModel {
 
     public func checkForUpdates() {
         guard enableIO else { return }
+        let stateBefore = machine.state
+        let triggeredFromRetry: Bool = {
+            switch stateBefore {
+            case .failed(let baseline, _), .backoff(let baseline, _):
+                return !baseline.isStagedReady && baseline != .available
+            default:
+                return false
+            }
+        }()
+        let effect = machine.transition(event: .manualCheckRequested)
+        guard effect != .none || machine.state != stateBefore else {
+            return
+        }
         clearUpToDateConfirmation()
         errorMessage = nil
-        let effect = machine.transition(event: .manualCheckRequested)
+        if case .performCheck = effect {
+            activeCheckPresentation = triggeredFromRetry ? .retrying : .standard
+        }
         syncSidebarBadgeTone()
         execute(effect: effect)
     }
@@ -769,7 +795,7 @@ public final class AppUpdateViewModel {
 
         activeTask = Task { [weak self] in
             guard let self else { return }
-            let resolvedRoute = await self.resolveEffectiveRouteAsync()
+            let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
             guard !Task.isCancelled, self.jobGeneration == generation else { return }
 
             switch resolvedRoute {
@@ -785,8 +811,14 @@ public final class AppUpdateViewModel {
                 self.execute(effect: nextEffect)
                 return
 
-            case .route(let route):
-                self.logApp(.info, "Checking for updates (origin=\(origin.rawValue), current=\(version), repo=\(self.repository))")
+            case .route(let route, let fallbackNote):
+                if let fallbackNote {
+                    self.logApp(origin == .manual ? .warning : .debug, fallbackNote)
+                }
+                self.logApp(
+                    .info,
+                    "Checking for updates (origin=\(origin.rawValue), current=\(version), repo=\(self.repository), route=\(Self.describeRoute(route)))"
+                )
                 do {
                     let result = try await self.service.checkForUpdate(
                         currentVersionString: version,
@@ -890,7 +922,7 @@ public final class AppUpdateViewModel {
 
         activeTask = Task { [weak self] in
             guard let self else { return }
-            let resolvedRoute = await self.resolveEffectiveRouteAsync()
+            let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
             guard !Task.isCancelled, self.jobGeneration == generation else { return }
 
             switch resolvedRoute {
@@ -903,8 +935,14 @@ public final class AppUpdateViewModel {
                 self.syncSidebarBadgeTone()
                 return
 
-            case .route(let route):
-                self.logApp(.info, "Staging update \(release.tagName) (origin=\(origin.rawValue))")
+            case .route(let route, let fallbackNote):
+                if let fallbackNote {
+                    self.logApp(origin == .manual ? .warning : .debug, fallbackNote)
+                }
+                self.logApp(
+                    .info,
+                    "Staging update \(release.tagName) (origin=\(origin.rawValue), route=\(Self.describeRoute(route)))"
+                )
 
                 let (progressStream, progressContinuation) = AsyncStream<(AppUpdateInstallStage, HTTPFileDownloadProgress?)>.makeStream(
                     bufferingPolicy: .bufferingNewest(1)
@@ -1177,6 +1215,9 @@ public final class AppUpdateViewModel {
     }
 
     private func syncSidebarBadgeTone() {
+        if !isChecking && activeCheckPresentation != .standard {
+            activeCheckPresentation = .standard
+        }
         let nextTone: StatusDotTone? = {
             if isRelaunchScheduled || isLaunchingRelaunchSwap {
                 return .green

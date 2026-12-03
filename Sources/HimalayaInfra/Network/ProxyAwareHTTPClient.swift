@@ -190,6 +190,7 @@ public enum ProxyAwareHTTPClient {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = requestTimeout
         config.timeoutIntervalForResource = resourceTimeout
 
@@ -202,7 +203,10 @@ public enum ProxyAwareHTTPClient {
             break
 
         case .appProxy(let proxyConfig, let transport):
-            config.connectionProxyDictionary = [:]
+            // Leave `connectionProxyDictionary` unset (`nil`): on macOS, setting an empty
+            // `connectionProxyDictionary = [:]` causes CFNetwork/URLSession to ignore
+            // `proxyConfigurations` and bypass the configured proxy completely.
+            config.connectionProxyDictionary = nil
             do {
                 try proxyConfig.validate()
             } catch {
@@ -378,16 +382,22 @@ public enum ProxyAwareHTTPClient {
             requestTimeout: requestTimeout,
             resourceTimeout: resourceTimeout
         )
-        defer { session.finishTasksAndInvalidate() }
-        return try await downloadFileLimited(
-            request: request,
-            to: destinationURL,
-            using: session,
-            allowedHosts: allowedHosts,
-            expectedAssetSize: expectedAssetSize,
-            maxBytes: maxBytes,
-            onTransferProgress: onTransferProgress
-        )
+        do {
+            let result = try await downloadFileLimited(
+                request: request,
+                to: destinationURL,
+                using: session,
+                allowedHosts: allowedHosts,
+                expectedAssetSize: expectedAssetSize,
+                maxBytes: maxBytes,
+                onTransferProgress: onTransferProgress
+            )
+            session.finishTasksAndInvalidate()
+            return result
+        } catch {
+            session.invalidateAndCancel()
+            throw error
+        }
     }
 
     /// Streams an HTTPS response directly to `destinationURL` on a caller-provided `URLSession`.
