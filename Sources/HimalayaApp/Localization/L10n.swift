@@ -515,6 +515,19 @@ public struct L10n: Sendable, Equatable {
     public var menuBarIcon: String { t(en: "Menu Bar Icon", zhHans: "菜单栏图标", zhHant: "選單列圖示", ja: "メニューバーアイコン", de: "Menüleisten-Symbol") }
     public var launchAtLogin: String { t(en: "Launch at Login", zhHans: "登录时启动", zhHant: "登入時啟動", ja: "ログイン時に開く", de: "Bei Anmeldung öffnen") }
     public var launchAtLoginRevertedTitle: String { t(en: "Login Item Authorization Required", zhHans: "开机自启未能生效（已回退）", zhHant: "開機自啟未能生效（已回退）", ja: "ログイン項目の許可が必要です", de: "Anmeldeobjekt nicht autorisiert") }
+    public var sectionDataAndLogs: String { t(en: "Data & Logs", zhHans: "数据与日志", zhHant: "資料與日誌", ja: "データとログ", de: "Daten & Protokolle") }
+    public var settingsUsageRefreshInterval: String { t(en: "Usage Refresh", zhHans: "用量自动刷新", zhHant: "用量自動重新整理", ja: "使用量の更新", de: "Nutzungs-Intervall") }
+    public var settingsLogLevel: String { t(en: "Log Level", zhHans: "日志级别", zhHant: "日誌層級", ja: "ログレベル", de: "Log-Stufe") }
+    public var settingsLogLevelHelp: String {
+        t(
+            en: "Minimum severity captured into the runtime log stream and log file",
+            zhHans: "写入实时日志流与本地日志文件的最低级别",
+            zhHant: "寫入即時日誌流與本機日誌檔案的最低層級",
+            ja: "リアルタイムログおよびログファイルに記録する最小レベル",
+            de: "Minimale Schweregradstufe für Live-Stream und Protokolldatei"
+        )
+    }
+    public var openSettings: String { t(en: "Open Settings", zhHans: "打开设置", zhHant: "開啟設定", ja: "設定を開く", de: "Einstellungen öffnen") }
     public var sectionUpdates: String { t(en: "Updates", zhHans: "应用更新", zhHant: "應用更新", ja: "アップデート", de: "Updates") }
     public var settingsVersionLabel: String { t(en: "Version", zhHans: "版本", zhHant: "版本", ja: "バージョン", de: "Version") }
     public var updateCheckingShort: String { t(en: "Checking…", zhHans: "检查中…", zhHant: "檢查中…", ja: "確認中…", de: "Prüfe…") }
@@ -802,12 +815,9 @@ public struct L10n: Sendable, Equatable {
     public var logsRevealInFinder: String { t(en: "Reveal Log File in Finder", zhHans: "在 Finder 中显示日志文件", zhHant: "在 Finder 中顯示日誌檔案", ja: "Finder でログファイルを表示", de: "Protokolldatei im Finder zeigen") }
     public var logsClear: String { t(en: "Clear Logs", zhHans: "清空日志", zhHant: "清除日誌", ja: "ログをクリア", de: "Protokolle löschen") }
     public var logsClearConfirmAccessibility: String { t(en: "Confirm clearing all logs", zhHans: "再次点击确认清空全部日志", zhHant: "再次點擊確認清除全部日誌", ja: "もう一度クリックしてログを削除", de: "Erneut klicken zum Löschen") }
-    public var logsSectionFilter: String { t(en: "Capture & Filter", zhHans: "输出与筛选", zhHant: "輸出與篩選", ja: "出力とフィルタ", de: "Erfassung & Filter") }
-    public var logsGlobalLevel: String { t(en: "Output Level", zhHans: "全局输出级别", zhHant: "全域輸出層級", ja: "出力レベル", de: "Ausgabestufe") }
     public var logsAllCategories: String { t(en: "All Modules", zhHans: "全部模块", zhHant: "全部模組", ja: "すべてのモジュール", de: "Alle Module") }
     public var logsAllLevels: String { t(en: "All Levels", zhHans: "全部级别", zhHant: "全部層級", ja: "すべてのレベル", de: "Alle Stufen") }
     public var logsSearchPlaceholder: String { t(en: "Search logs… (⌘F)", zhHans: "搜索日志关键词… (⌘F)", zhHant: "搜尋日誌關鍵字… (⌘F)", ja: "ログを検索… (⌘F)", de: "Protokolle durchsuchen… (⌘F)") }
-    public var logsSectionStream: String { t(en: "Runtime Stream", zhHans: "实时日志流", zhHant: "即時日誌流", ja: "リアルタイムログ", de: "Laufzeit-Stream") }
     public var logsEmpty: String { t(en: "No matching log entries", zhHans: "暂无匹配的日志记录", zhHant: "尚無符合的日誌記錄", ja: "一致するログはありません", de: "Keine passenden Protokolleinträge") }
     public var logsEmptyInitialTitle: String { t(en: "No logs yet", zhHans: "暂无运行日志", zhHant: "尚無執行日誌", ja: "ログはまだありません", de: "Noch keine Protokolle") }
     public var logsEmptyInitialMessage: String { t(en: "Himalaya lifecycle, proxy, and network check events will appear here.", zhHans: "Himalaya 应用生命周期、代理探测与网络环境体检事件将实时记录在此。", zhHant: "Himalaya 應用生命週期、代理探測與網路環境檢測事件將即時記錄於此。", ja: "Himalaya の起動・プロキシ・ネットワーク診断イベントがここに記録されます。", de: "Ereignisse zu Lebenszyklus, Proxy und Netzwerkprüfung erscheinen hier.") }
@@ -848,13 +858,7 @@ public struct L10n: Sendable, Equatable {
     }
 
     public func logsOverwritten(_ count: UInt64) -> String {
-        t(
-            en: "↻ \(count)",
-            zhHans: "循环覆盖 \(count)",
-            zhHant: "循環覆寫 \(count)",
-            ja: "上書き \(count)",
-            de: "Überschrieben \(count)"
-        )
+        "↻ \(count)"
     }
 
     public func logsShowingLatest(_ shown: Int, total: Int) -> String {
@@ -1054,25 +1058,10 @@ public struct L10n: Sendable, Equatable {
         t(en: "Auto-refresh interval", zhHans: "自动刷新频率", zhHant: "自動重新整理頻率", ja: "自動更新間隔", de: "Aktualisierungsintervall")
     }
 
-    public func usageRefreshIntervalLabel(_ interval: UsageRefreshInterval) -> String {
-        switch interval {
-        case .off:
-            return t(en: "Manual", zhHans: "手动", zhHant: "手動", ja: "手動", de: "Manuell")
-        case .seconds5:
-            return "5s"
-        case .seconds10:
-            return "10s"
-        case .seconds30:
-            return "30s"
-        case .seconds60:
-            return "60s"
-        }
-    }
-
     public func usageRefreshIntervalOptionLabel(_ interval: UsageRefreshInterval) -> String {
         switch interval {
         case .off:
-            return t(en: "Manual only (Off)", zhHans: "关闭自动刷新（仅手动）", zhHant: "關閉自動重新整理（僅手動）", ja: "自動更新オフ（手動のみ）", de: "Nur manuell (Aus)")
+            return t(en: "Manual only (Off)", zhHans: "关闭（仅手动）", zhHant: "關閉（僅手動）", ja: "手動のみ（オフ）", de: "Nur manuell (Aus)")
         case .seconds5:
             return t(en: "Every 5s", zhHans: "每 5 秒", zhHant: "每 5 秒", ja: "5秒ごと", de: "Alle 5 s")
         case .seconds10:

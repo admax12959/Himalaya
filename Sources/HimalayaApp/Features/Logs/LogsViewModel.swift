@@ -156,19 +156,16 @@ public final class LogsViewModel {
         stopObserving()
     }
 
-    // MARK: - Global Output Level (Delegated to AppPreferencesController)
+    // MARK: - Global Output Level Sync (Owned by Settings / AppPreferencesController)
 
-    public var globalLogLevel: AppLogLevel {
-        get { preferencesController.logLevel }
-        set { setGlobalLogLevel(newValue) }
-    }
-
-    public func setGlobalLogLevel(_ level: AppLogLevel) {
-        guard preferencesController.logLevel != level else { return }
-        preferencesController.setLogLevel(level)
+    public func handleExternalLogLevelChanged(_ level: AppLogLevel) {
         if enableIO {
-            refreshSnapshot()
-        } else {
+            if visibilityState == .visible {
+                refreshSnapshot()
+            } else {
+                pendingRefreshState = .pending
+            }
+        } else if snapshot.minimumLevel != level {
             snapshot = AppLogSnapshot(
                 entries: snapshot.entries,
                 capacity: snapshot.capacity,

@@ -30,7 +30,7 @@
   - **校验错误零位移方案**：字段格式非法时通过 `.himalayaInputChrome(isError: true, isWarning: false)` 将 `1pt` 描边切换为红色（不改线宽、`0.0pt` 位移），错误文案挂输入框 `.help(...)` 与 `.accessibilityValue(...)`；**非法草稿绝不提交到 `ProxyConfig`，保留上一个合法值，也不触发探测**。格式合法但探测发现协议不可达（如 `httpOnlyDetected` 或对应协议不可达）时使用 `.himalayaInputChrome(isError: false, isWarning: true)` 呈现琥珀色 `1pt` 描边。严禁在行内插入错误行或增加底部校验错误汇总区。
 - **实体 / 状态行（Entity Row）严格边界与同卡同构**：
   - 固定双行仅允许用于实时数据实体：**Antigravity Hero 门禁状态槽**（文本块垂直居中对齐 `40pt` Hero CTA）与 **Usage 模型数据表行**（第二行仅承载会变的实时数据，禁止静态解释）。
-  - **同卡同构**：同一张 `ConcentricCard` 内要么全部是单行配置/键值行（如 ProxyHub 卡 01/02、Antigravity 卡 01 体检清单与卡 02 启动策略、Settings 卡 01/02/03），要么全部是双行数据实体行（如 Usage 模型表），**严禁单行与双行同卡混排**。
+  - **同卡同构**：同一张 `ConcentricCard` 内要么全部是单行配置/键值行（如 ProxyHub 卡 01/02、Antigravity 卡 01 体检清单与卡 02 启动策略、Settings 卡 01/02/03/04），要么全部是双行数据实体行（如 Usage 模型表），**严禁单行与双行同卡混排**。
 
 ---
 
@@ -222,7 +222,7 @@
   - 下载进度、日志流刷新与探测流在发布到 `@Observable` 状态前执行变化量化过滤：仅当阶段切换、状态文案变更或整数百分比变化 `>= 1%`（日志流按 `0.1s` 批处理并在窗口不可见时暂停刷新）时才更新 UI 状态。
 
 ### 6.3 软件更新（`SettingsUpdateStatusRowView`）恒定单行零跳动（`2pt` 底部内轨进度条）
-- **恒定 `48pt` 单行槽位（同卡同构）**：`03 · 应用更新` 卡片 4 行全部维持 `48pt` 单行配置行同构。版本行在任意状态（`.idle` / `.checking` / `.upToDate` / `.available` / `.downloading` / `.staged` / `.failed`）下**永远保持恒定 `48pt` 单行结构**：
+- **恒定 `48pt` 单行槽位（同卡同构）**：`04 · 应用更新` 卡片 4 行全部维持 `48pt` 单行配置行同构（`03 · 数据与日志` 统一承载持久化偏好「用量自动刷新」与「日志输出级别」，Usage 与 Logs 页头仅保留轻量 `gearshape` 跳转设置入口）。版本行在任意状态（`.idle` / `.checking` / `.upToDate` / `.available` / `.downloading` / `.staged` / `.failed`）下**永远保持恒定 `48pt` 单行结构**：
   - **左侧**：`版本` 标签（`13pt Medium`，`l10n.settingsVersionLabel`）。
   - **右侧状态文本（`height: 18pt` 等宽锚点）**：
     - `.idle`：`0.6.1 · 14:20` / `0.6.1 · 未检查`（tooltip 展示完整上次检查说明）；
@@ -382,7 +382,7 @@
 | 19 | `verifyIconAccessibilityAndNoTerminalLogs` | 全部纯图标按钮组件（`HimalayaIconButton`、`HimalayaIconMenuButton`、`SidebarToggleButton`、`HimalayaHelpPopoverTrigger`）含 `.accessibilityLabel`；全站 `Logs*` / `LogStream*` / `LogsModuleMark.swift` 零 `apple.terminal` 与 `>_` | **v2 新增** |
 | 20 | `verifyToastCenterZeroRetainCycle` | 非单例 `HimalayaToastCenter(presentsPanel: true)` 展示浮动 `NSPanel` 后释放，验证 `HimalayaToastCenter ↔ ToastPanelController ↔ NSHostingView ↔ ToastStackHostView` 零强引用环泄漏 | **v2 新增** |
 | 21 | `verifyAppCustomButtonsPairFocusRingWithFocusEffectDisabled` | 静态扫描 `Sources/HimalayaApp/**`，凡使用 `.focusEffectDisabled()` 的自定义控件文件必须 1:1 配套引入 `HimalayaFocusRing`，阻断焦点环漏加回归 | **v2 新增** |
-| 22 | `verifyZeroTwoLineSettingRows` | 校验 `HimalayaFieldWidth`/`HimalayaLatencyCapsule` 规范；`LabeledRow`/`HimalayaToggleRow` 编译期禁 `subtitle` 参数并暴露 `helpText`；`ProxyHubExternalCard` 零 `subtitle:`/`ExternalFieldRow`/`probeMode`；`AntigravityModuleView` 卡 02 生效启动参数单行无截断副行；`AntigravityNetworkCheckCard` 5 项体检严格 `48pt` 单行键值；`SettingsModuleView` 卡 03 恒定 `48pt` 单行 + `2pt` 底部内轨进度条 | **v2 新增** |
+| 22 | `verifyZeroTwoLineSettingRows` | 校验 `HimalayaFieldWidth`/`HimalayaLatencyCapsule` 规范；`LabeledRow`/`HimalayaToggleRow` 编译期禁 `subtitle` 参数并暴露 `helpText`；`ProxyHubExternalCard` 零 `subtitle:`/`ExternalFieldRow`/`probeMode`；`AntigravityModuleView` 卡 02 生效启动参数单行无截断副行；`AntigravityNetworkCheckCard` 5 项体检严格 `48pt` 单行键值；`SettingsModuleView` 卡 03 数据与日志单行同构、卡 04 恒定 `48pt` 单行 + `2pt` 底部内轨进度条 | **v2 新增** |
 
 **`--gui-smoke` 运行时像素几何门禁（`GUISmokeRunner.swift`）**：
 - 永久保留：常驻 `76pt` Icon Rail、`1px` 不透明分割线、`38.0pt` 图标水平中心误差 `< 0.01pt`、`allOverlayScrollersOK == true`、`WindowChromeConfigurator.syncAppearance`。

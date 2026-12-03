@@ -194,11 +194,17 @@ public struct HimalayaPageScaffold<
                     if StatusSlot.self != EmptyView.self {
                         statusSlot
                     }
-                    if UtilitiesSlot.self != EmptyView.self {
-                        utilitiesSlot
-                    }
-                    if SecondarySlot.self != EmptyView.self {
-                        secondarySlot
+                    if hasOverflowMenu {
+                        HimalayaIconMenuButton(systemImage: "ellipsis", helpText: overflowHelpText) {
+                            overflowMenu
+                        }
+                    } else {
+                        if UtilitiesSlot.self != EmptyView.self {
+                            utilitiesSlot
+                        }
+                        if SecondarySlot.self != EmptyView.self {
+                            secondarySlot
+                        }
                     }
                     Spacer(minLength: 0)
                     if PrimarySlot.self != EmptyView.self {

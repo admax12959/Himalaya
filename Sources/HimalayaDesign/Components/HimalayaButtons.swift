@@ -487,6 +487,7 @@ public struct HimalayaMenuButton<MenuContent: View>: View {
             HStack(spacing: 8) {
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
+                    .monospacedDigit()
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     .lineLimit(1)
                     .truncationMode(truncationMode)

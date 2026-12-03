@@ -61,6 +61,7 @@ public final class AppPreferencesController {
         didSet {
             guard logLevel != oldValue else { return }
             applyLogLevelChange(from: oldValue, to: logLevel)
+            onLogLevelChanged?(logLevel)
         }
     }
 
@@ -102,6 +103,7 @@ public final class AppPreferencesController {
     @ObservationIgnored public var onMenuBarEnabledChanged: ((Bool) -> Void)?
     @ObservationIgnored public var onUpdatePreferencesChanged: (() -> Void)?
     @ObservationIgnored public var onUsageRefreshIntervalChanged: ((UsageRefreshInterval) -> Void)?
+    @ObservationIgnored public var onLogLevelChanged: ((AppLogLevel) -> Void)?
 
     public var isIOEnabled: Bool { enableDiskPersistence }
 

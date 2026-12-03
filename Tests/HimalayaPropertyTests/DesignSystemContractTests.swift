@@ -899,7 +899,26 @@ struct DesignSystemContractTests {
         #expect(reqSheetSource.contains("HimalayaSheetChrome("), "UsageRequestDetailSheet must use unified HimalayaSheetChrome")
         #expect(!reqSheetSource.contains("NumberFormatter") && !reqSheetSource.contains("DateFormatter"))
         #expect(!vmSource.contains("DateFormatter"), "UsageViewModel must use pure-Swift zero-ICU date formatting")
-        #expect(viewSource.contains("UsageRefreshIntervalMenuView("), "UsageModuleView must expose selectable refresh interval")
+        #expect(!viewSource.contains("UsageRefreshIntervalMenuView"), "UsageModuleView must not inline persistent refresh interval controls; configure in Settings")
+        #expect(viewSource.contains(".headerStatus {\n            UsageMethodologyHelpTrigger(l10n: l10n)"), "UsageModuleView must keep UsageMethodologyHelpTrigger visible in .compact via .headerStatus")
+        #expect(viewSource.contains("systemImage: \"gearshape\""), "UsageModuleView must provide a lightweight shortcut to Settings")
+
+        // Settings hosts persistent Data & Logs preferences; Logs keeps a card-free filter bar + Settings shortcut
+        let logsFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Logs/LogsModuleView.swift")
+        let logsSource = try String(contentsOf: logsFile, encoding: .utf8)
+        #expect(!logsSource.contains("globalLogLevel"), "LogsModuleView must not inline global output level settings; configure in Settings")
+        #expect(logsSource.contains("LogsFilterBarView("), "LogsModuleView must render a card-free single-row filter bar")
+        #expect(logsSource.contains("systemImage: \"gearshape\""), "LogsModuleView must provide a lightweight shortcut to Settings")
+        #expect(logsSource.contains("systemImage: \"ellipsis\""), "LogsModuleView must group secondary file actions inside an ellipsis menu")
+        let logsFilterBlock = try #require(structBlock(named: "private struct LogsFilterBarView", in: logsSource))
+        #expect(!logsFilterBlock.contains(".frame(width:"), "LogsFilterBarView must use minWidth/maxWidth instead of fixed width for localized pills (DESIGN.md §9.3)")
+
+        let settingsFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/SettingsModuleView.swift")
+        let settingsSource = try String(contentsOf: settingsFile, encoding: .utf8)
+        let dataAndLogsCardBlock = try #require(structBlock(named: "private struct SettingsDataAndLogsCardView", in: settingsSource))
+        #expect(dataAndLogsCardBlock.contains("preferencesController.usageRefreshInterval"), "Settings Card 03 must own Usage auto-refresh interval")
+        #expect(dataAndLogsCardBlock.contains("HimalayaMenuButton("), "Settings Card 03 must use bounded HimalayaMenuButton for Usage auto-refresh to prevent 640pt narrow-window collision (DESIGN.md §9.3)")
+        #expect(dataAndLogsCardBlock.contains("$preferencesController.logLevel"), "Settings Card 03 must own global log output level")
 
         let extraInteractiveTargets = [
             "private struct UsageModelFilterMenuPill",
@@ -1191,7 +1210,7 @@ struct DesignSystemContractTests {
         #expect(diagRowBlock.contains(".truncationMode(.middle)"))
         #expect(diagRowBlock.contains(".help("))
 
-        // 6. SettingsModuleView.swift Card 03: constant 48pt single-line update row + 2pt bottom inner-rail progress bar
+        // 6. SettingsModuleView.swift Card 04: constant 48pt single-line update row + 2pt bottom inner-rail progress bar
         let settingsFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/SettingsModuleView.swift")
         let settingsSource = try String(contentsOf: settingsFile, encoding: .utf8)
         let updateRowBlock = try #require(structBlock(named: "private struct SettingsUpdateStatusRowView", in: settingsSource))
@@ -1203,7 +1222,7 @@ struct DesignSystemContractTests {
         #expect(updateRowBlock.contains(".frame(minWidth: 112, alignment: .trailing)"), "SettingsUpdateStatusRowView must anchor trailing action slot to minWidth: 112")
         #expect(updateRowBlock.contains("activeCheckPresentation == .retrying"), "SettingsUpdateStatusRowView must keep Retry button in-place while retrying")
         #expect(progressBarBlock.contains(".frame(height: 2)"), "SettingsUpdateProgressBarView must render a 2pt bottom inner rail")
-        #expect(!settingsSource.contains("SettingsUpdateErrorSlotView"), "Settings Card 03 errors must stay inline via red status text + .help + Retry")
+        #expect(!settingsSource.contains("SettingsUpdateErrorSlotView"), "Settings Card 04 errors must stay inline via red status text + .help + Retry")
 
         // 7. AppUpdateViewModel always probes configured external proxy live via AppUpdateRouteCoordinator before checking/downloading updates
         let updateVMFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/AppUpdateViewModel.swift")

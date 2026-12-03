@@ -223,7 +223,7 @@ private final class GUISmokeState {
         let usageSample = UsageAggregateSnapshot.smokeSample
         self.proxyHubViewModel = proxyVM
         self.antigravityViewModel = agVM
-        self.usageViewModel = UsageViewModel(
+        let usageVM = UsageViewModel(
             proxyHub: proxyVM,
             preferencesController: prefsController,
             enableIO: false,
@@ -232,11 +232,19 @@ private final class GUISmokeState {
             overridePricingRefreshedAt: usageSample.generatedAt.addingTimeInterval(-120),
             overrideReferenceDate: usageSample.generatedAt
         )
-        self.logsViewModel = LogsViewModel(
+        prefsController.onUsageRefreshIntervalChanged = { [weak usageVM] interval in
+            usageVM?.handleExternalRefreshIntervalChanged(interval)
+        }
+        self.usageViewModel = usageVM
+        let logsVM = LogsViewModel(
             preferencesController: prefsController,
             enableIO: false,
             overrideSnapshot: LogsViewModel.makeSampleSnapshot(minimumLevel: .info, evictedCount: 18)
         )
+        prefsController.onLogLevelChanged = { [weak logsVM] level in
+            logsVM?.handleExternalLogLevelChanged(level)
+        }
+        self.logsViewModel = logsVM
         self.appUpdateViewModel = AppUpdateViewModel(
             proxyHub: proxyVM,
             preferencesController: prefsController,
@@ -358,12 +366,21 @@ private struct GUISmokeRootView: View {
                     navigation.select(.proxy)
                 }
             case .usage:
-                UsageModuleView(viewModel: state.usageViewModel, l10n: l10n)
+                UsageModuleView(
+                    viewModel: state.usageViewModel,
+                    l10n: l10n,
+                    onOpenSettings: {
+                        navigation.select(.settings)
+                    }
+                )
             case .logs:
                 LogsModuleView(
                     viewModel: state.logsViewModel,
                     l10n: l10n,
-                    searchFocusToken: navigation.searchFocusToken
+                    searchFocusToken: navigation.searchFocusToken,
+                    onOpenSettings: {
+                        navigation.select(.settings)
+                    }
                 )
             case .settings:
                 SettingsModuleView(
@@ -1098,17 +1115,29 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         // 5c. Live async (`enableIO: true`) concurrency, 24H empty/drift, deferred tab handoff & race checks
         await verifyUsageViewModelLiveAsyncConcurrencyAnd24HEdgeCases()
 
-        // 6. Verify refresh interval selection syncs bidirectionally with AppPreferencesController
+        // 6. Verify refresh interval selection syncs bidirectionally with AppPreferencesController (Settings <-> Usage)
         let originalInterval = prefs.usageRefreshInterval
-        usageVM.selectRefreshInterval(.seconds10)
-        if prefs.usageRefreshInterval != .seconds10 {
-            usageRequestsFailures.append("Usage refresh interval selection did not sync to AppPreferencesController")
+        prefs.usageRefreshInterval = .seconds10
+        if usageVM.refreshInterval != .seconds10 {
+            usageRequestsFailures.append("Settings usageRefreshInterval did not sync to UsageViewModel")
         }
-        usageVM.selectRefreshInterval(.off)
-        if prefs.usageRefreshInterval != .off {
-            usageRequestsFailures.append("Usage refresh interval .off did not sync to AppPreferencesController")
+        prefs.usageRefreshInterval = .off
+        if usageVM.refreshInterval != .off {
+            usageRequestsFailures.append("Settings usageRefreshInterval .off did not sync to UsageViewModel")
         }
-        usageVM.selectRefreshInterval(originalInterval)
+        usageVM.selectRefreshInterval(.seconds30)
+        if prefs.usageRefreshInterval != .seconds30 {
+            usageRequestsFailures.append("UsageViewModel selectRefreshInterval did not sync to AppPreferencesController")
+        }
+        prefs.usageRefreshInterval = originalInterval
+
+        // 7. Verify Settings logLevel syncs cleanly to LogsViewModel
+        let originalLogLevel = prefs.logLevel
+        prefs.logLevel = .warning
+        if state.logsViewModel.snapshot.minimumLevel != .warning {
+            usageRequestsFailures.append("Settings logLevel did not sync to LogsViewModel")
+        }
+        prefs.logLevel = originalLogLevel
 
         // Restore Models tab for clean baseline
         usageVM.selectActiveTab(.models)
