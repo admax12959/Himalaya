@@ -225,6 +225,7 @@ private final class GUISmokeState {
         self.antigravityViewModel = agVM
         self.usageViewModel = UsageViewModel(
             proxyHub: proxyVM,
+            preferencesController: prefsController,
             enableIO: false,
             overrideSnapshot: usageSample,
             overridePricingBaseline: .remoteCached(source: .modelsDev, isStale: false),
@@ -425,6 +426,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
 
     private var logsScrollPinningOK = true
     private var logsScrollPinningFailures: [String] = []
+    private var usageRequestsFailures: [String] = []
 
     private var completed = false
 
@@ -888,6 +890,9 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         auditOverlayScrollers(context: "usage")
         recordHeaderTitleMinX(for: .usage)
 
+        // Verify Usage Per-Request virtualized NSTableView, dynamic model filter, detail sheet & refresh interval
+        await verifyUsageRequestsAndRefreshInterval()
+
         state.navigation.selectModule(.logs)
         modulesVisited.append("logs")
         await settle(220)
@@ -981,6 +986,550 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         } else {
             headerTitleAlignmentOK = false
             headerTitleFailures.append("Missing page.header.title.\(key) geometry report")
+        }
+    }
+
+    private func verifyUsageRequestsAndRefreshInterval() async {
+        let usageVM = state.usageViewModel
+        let prefs = state.preferencesController
+
+        // 1. Switch to Per-Request tab (Option A: AppKit NSTableView inside .fillViewport)
+        usageVM.selectActiveTab(.requests)
+        await settle(220)
+        auditOverlayScrollers(context: "usage-requests")
+
+        if usageVM.filteredRequests.isEmpty {
+            usageRequestsFailures.append("Usage Requests tab rendered 0 rows for smokeSample")
+        }
+        if usageVM.availableRequestModels.isEmpty {
+            usageRequestsFailures.append("Usage dynamic model filter options unexpectedly empty for smokeSample")
+        }
+
+        // 2. Verify model drill-down & filter reset
+        if let firstModel = usageVM.availableRequestModels.first {
+            usageVM.inspectRequests(forModelFamilyID: firstModel.canonicalFamilyID)
+            await settle(120)
+            let mismatch = usageVM.filteredRequests.contains { $0.canonicalFamilyID != firstModel.canonicalFamilyID }
+            if usageVM.filteredRequests.isEmpty || mismatch {
+                usageRequestsFailures.append("Usage model drill-down filter failed for \(firstModel.canonicalFamilyID)")
+            }
+            usageVM.resetRequestFilters()
+            await settle(120)
+        }
+
+        // 3. Verify Request Detail Sheet open & close cleanly without crash
+        if let firstReq = usageVM.filteredRequests.first {
+            usageVM.inspectRequest(firstReq.turnKey)
+            await settle(180)
+            if usageVM.inspectedRequest?.turnKey != firstReq.turnKey {
+                usageRequestsFailures.append("Usage Request Detail Sheet failed to resolve inspectedRequest")
+            }
+            usageVM.dismissRequestDetail()
+            await settle(160)
+        }
+
+        // 4. Verify pure-Swift zero-ObjC formatters & local POSIX row-time parity
+        let formatterChecks: [(String, String, String)] = [
+            ("compactTokens(999)", UsageViewModel.formatCompactTokens(999), "999"),
+            ("compactTokens(12_340)", UsageViewModel.formatCompactTokens(12_340), "12.3K"),
+            ("compactTokens(250_000)", UsageViewModel.formatCompactTokens(250_000), "250K"),
+            ("compactTokens(4_567_890)", UsageViewModel.formatCompactTokens(4_567_890), "4.57M"),
+            ("compactTokens(123_456_789)", UsageViewModel.formatCompactTokens(123_456_789), "123.5M"),
+            ("compactTokens(2_345_678_901)", UsageViewModel.formatCompactTokens(2_345_678_901), "2.35B"),
+            ("cacheHit(0.875)", UsageViewModel.formatCacheHitRate(0.875), "87.5%"),
+            ("speedNumber(142.36)", UsageViewModel.formatSpeedNumber(142.36), "142.4"),
+            ("speedWithUnit(98.74)", UsageViewModel.formatSpeedWithUnit(98.74), "98.7 tok/s"),
+            ("latencyMs(845)", UsageViewModel.formatLatencyMs(845), "845ms"),
+            ("latencyMs(1_234)", UsageViewModel.formatLatencyMs(1_234), "1.23s"),
+            ("ratePerMillion(0)", UsageViewModel.formatRatePerMillion(0), "$0"),
+            ("ratePerMillion(0.05)", UsageViewModel.formatRatePerMillion(Decimal(string: "0.05")!), "$0.05"),
+            ("ratePerMillion(0.075)", UsageViewModel.formatRatePerMillion(Decimal(string: "0.075")!), "$0.075"),
+            ("ratePerMillion(0.10)", UsageViewModel.formatRatePerMillion(Decimal(string: "0.10")!), "$0.10"),
+            ("ratePerMillion(3)", UsageViewModel.formatRatePerMillion(Decimal(3)), "$3.00"),
+            ("ratePerMillion(15.5)", UsageViewModel.formatRatePerMillion(Decimal(string: "15.5")!), "$15.50"),
+            ("ratePerMillion(1000)", UsageViewModel.formatRatePerMillion(Decimal(1000)), "$1000.00"),
+            ("ratePerMillion(nan)", UsageViewModel.formatRatePerMillion(.nan), "—")
+        ]
+        for (label, actual, expected) in formatterChecks where actual != expected {
+            usageRequestsFailures.append("Usage formatter mismatch for \(label): got '\(actual)', expected '\(expected)'")
+        }
+        let refNow = Date(timeIntervalSince1970: 1_796_200_000)
+        let localRef = UsageViewModel.localYearAndDay(for: refNow)
+        for delta: TimeInterval in [-300, -7_200, -90_000, -400_000] {
+            let sampleDate = refNow.addingTimeInterval(delta)
+            let fastText = UsageViewModel.formatLocalRequestRowTime(
+                sampleDate,
+                referenceYear: localRef.year,
+                referenceYearDay: localRef.yearDay
+            )
+            let calText = UsageViewModel.formatRequestRowTime(sampleDate, referenceDate: refNow)
+            if fastText != calText {
+                usageRequestsFailures.append("Usage local row time mismatch (delta=\(delta)): fast='\(fastText)' vs cal='\(calText)'")
+            }
+        }
+        // Verify non-finite and extreme dates never trap in POSIX row-time helpers
+        for extremeDate in [Date(timeIntervalSince1970: .nan), Date.distantPast, Date.distantFuture] {
+            _ = UsageViewModel.localYearAndDay(for: extremeDate)
+            let text = UsageViewModel.formatLocalRequestRowTime(
+                extremeDate,
+                referenceYear: localRef.year,
+                referenceYearDay: localRef.yearDay
+            )
+            if extremeDate.timeIntervalSince1970.isNaN && text != "—" {
+                usageRequestsFailures.append("Usage formatLocalRequestRowTime(NaN) returned '\(text)', expected '—'")
+            }
+        }
+
+        // 5. Verify instant time-range switching keeps heroMetrics & hasRequestsInWindow synchronized
+        let initialRange = usageVM.selectedTimeRange
+        for targetRange in [UsageTimeRange.day24h, .days7, .days30, .all, initialRange] {
+            usageVM.selectedTimeRange = targetRange
+            if usageVM.heroMetrics != UsageHeroMetricSnapshot(from: usageVM.snapshot) {
+                usageRequestsFailures.append("Usage heroMetrics diverged from snapshot after switching to \(targetRange.rawValue)")
+            }
+            if usageVM.hasRequestsInWindow != !usageVM.snapshot.requests.isEmpty {
+                usageRequestsFailures.append("Usage hasRequestsInWindow diverged from snapshot after switching to \(targetRange.rawValue)")
+            }
+        }
+
+        // 5b. Scale stress test on isolated UsageViewModel (10,000 turns ingested 120s ago — 4x past old 30s cliff!)
+        verifyUsageViewModelTenThousandTurnSwitching(l10n: prefs.l10n)
+
+        // 5c. Live async (`enableIO: true`) concurrency, 24H empty/drift, deferred tab handoff & race checks
+        await verifyUsageViewModelLiveAsyncConcurrencyAnd24HEdgeCases()
+
+        // 6. Verify refresh interval selection syncs bidirectionally with AppPreferencesController
+        let originalInterval = prefs.usageRefreshInterval
+        usageVM.selectRefreshInterval(.seconds10)
+        if prefs.usageRefreshInterval != .seconds10 {
+            usageRequestsFailures.append("Usage refresh interval selection did not sync to AppPreferencesController")
+        }
+        usageVM.selectRefreshInterval(.off)
+        if prefs.usageRefreshInterval != .off {
+            usageRequestsFailures.append("Usage refresh interval .off did not sync to AppPreferencesController")
+        }
+        usageVM.selectRefreshInterval(originalInterval)
+
+        // Restore Models tab for clean baseline
+        usageVM.selectActiveTab(.models)
+        await settle(150)
+    }
+
+    private func verifyUsageViewModelTenThousandTurnSwitching(l10n: L10n) {
+        let now = Date()
+        let collectedAt = now.addingTimeInterval(-120) // 120s ago (4x past old 30s wall-clock cliff)
+        let models: [(String, String)] = [
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
+            ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
+            ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            ("gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen (High)")
+        ]
+
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(10_000)
+
+        // 2,000 turns inside 12h (24H / 7D / 30D / All)
+        for i in 0..<2_000 {
+            let m = models[i % models.count]
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "smoke-24h-\(i / 20)",
+                    stepIndex: (i % 20) + 1,
+                    timestamp: now.addingTimeInterval(-Double(60 + (i % 40_000))),
+                    rawModelID: m.0,
+                    displayLabel: m.1,
+                    inputTokens: Int64(2_000 + (i % 10_000)),
+                    outputTokens: Int64(400 + (i % 1_500)),
+                    cacheReadTokens: Int64(20_000 + (i % 80_000)),
+                    ttftMs: Int64(500 + (i % 1_200)),
+                    streamingMs: Int64(2_500 + (i % 10_000)),
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true,
+                    source: .sqliteProtobuf
+                )
+            )
+        }
+        // 1 boundary-drift turn: inside 24H at collectedAt (-24h + 15s), aged OUT of 24H at live `now` (-24h - 105s)
+        turns.append(
+            RawUsageTurn(
+                conversationID: "smoke-boundary-drift",
+                stepIndex: 1,
+                timestamp: collectedAt.addingTimeInterval(-86_400 + 15),
+                rawModelID: models[0].0,
+                displayLabel: models[0].1,
+                inputTokens: 5_000,
+                outputTokens: 600,
+                cacheReadTokens: 15_000,
+                ttftMs: 700,
+                streamingMs: 3_000,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                source: .sqliteProtobuf
+            )
+        )
+        // 3,000 turns between 2d and 5d ago (7D / 30D / All)
+        for i in 0..<3_000 {
+            let m = models[i % models.count]
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "smoke-7d-\(i / 20)",
+                    stepIndex: (i % 20) + 1,
+                    timestamp: now.addingTimeInterval(-Double(2 * 86_400 + (i * 80))),
+                    rawModelID: m.0,
+                    displayLabel: m.1,
+                    inputTokens: Int64(3_000 + (i % 12_000)),
+                    outputTokens: Int64(350 + (i % 1_600)),
+                    cacheReadTokens: Int64(25_000 + (i % 90_000)),
+                    ttftMs: Int64(600 + (i % 1_400)),
+                    streamingMs: Int64(2_000 + (i % 12_000)),
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true,
+                    source: .sqliteProtobuf
+                )
+            )
+        }
+        // 3,000 turns between 10d and 25d ago (30D / All)
+        for i in 0..<3_000 {
+            let m = models[i % models.count]
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "smoke-30d-\(i / 20)",
+                    stepIndex: (i % 20) + 1,
+                    timestamp: now.addingTimeInterval(-Double(10 * 86_400 + (i * 400))),
+                    rawModelID: m.0,
+                    displayLabel: m.1,
+                    inputTokens: Int64(4_000 + (i % 15_000)),
+                    outputTokens: Int64(500 + (i % 2_000)),
+                    cacheReadTokens: Int64(30_000 + (i % 100_000)),
+                    ttftMs: Int64(700 + (i % 1_600)),
+                    streamingMs: Int64(3_000 + (i % 15_000)),
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true,
+                    source: .sqliteProtobuf
+                )
+            )
+        }
+        // 1,999 turns between 40d and 60d ago (All only)
+        for i in 0..<1_999 {
+            let m = models[i % models.count]
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "smoke-all-\(i / 20)",
+                    stepIndex: (i % 20) + 1,
+                    timestamp: now.addingTimeInterval(-Double(40 * 86_400 + (i * 800))),
+                    rawModelID: m.0,
+                    displayLabel: m.1,
+                    inputTokens: Int64(1_500 + (i % 8_000)),
+                    outputTokens: Int64(250 + (i % 1_000)),
+                    cacheReadTokens: Int64(10_000 + (i % 60_000)),
+                    ttftMs: Int64(400 + (i % 1_000)),
+                    streamingMs: Int64(1_800 + (i % 9_000)),
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true,
+                    source: .sqliteProtobuf
+                )
+            )
+        }
+
+        let stressVM = UsageViewModel(enableIO: false)
+        stressVM.loadSyntheticTurnsForSmoke(turns, collectedAt: collectedAt)
+
+        // 1. Even 120s after `collectedAt`, 7D / 30D / All have identical boundary counts and MUST commit synchronously
+        stressVM.selectedTimeRange = .days30
+        if stressVM.snapshot.totalRequests != 8_001 {
+            usageRequestsFailures.append("StressVM 30D expected 8001 requests, got \(stressVM.snapshot.totalRequests)")
+        }
+        stressVM.selectedTimeRange = .days7
+        if stressVM.snapshot.totalRequests != 5_001 {
+            usageRequestsFailures.append("StressVM 7D expected 5001 requests, got \(stressVM.snapshot.totalRequests)")
+        }
+        stressVM.selectedTimeRange = .all
+        if stressVM.snapshot.totalRequests != 10_000 {
+            usageRequestsFailures.append("StressVM All expected 10000 requests, got \(stressVM.snapshot.totalRequests)")
+        }
+
+        // 2. Switching to 24H detects the 1 aged-out boundary turn and reslices to exact 2,000
+        stressVM.selectedTimeRange = .day24h
+        if stressVM.snapshot.totalRequests != 2_000 {
+            usageRequestsFailures.append("StressVM 24H expected 2000 after boundary drift, got \(stressVM.snapshot.totalRequests)")
+        }
+
+        // 3. 40 rapid switches across all 4 ranges + rowSnapshots(l10n:) MUST hit O(1) caches under 50ms total
+        let clock = ContinuousClock()
+        var rowChecksum = 0
+        let rapidSwitchElapsed = clock.measure {
+            let cycle: [UsageTimeRange] = [.days7, .days30, .day24h, .all]
+            for i in 0..<40 {
+                stressVM.selectedTimeRange = cycle[i % cycle.count]
+                let rows = stressVM.rowSnapshots(l10n: l10n)
+                rowChecksum &+= rows.count
+            }
+        }
+        if rowChecksum <= 0 {
+            usageRequestsFailures.append("StressVM rowSnapshots returned 0 rows across 40 switches")
+        }
+        if rapidSwitchElapsed >= .milliseconds(50) {
+            usageRequestsFailures.append("StressVM 40 rapid 10k range switches + rowSnapshots took \(rapidSwitchElapsed) (>= 50ms)")
+        }
+
+        // 4. Non-default costDescending sort across ALL 4 ranges (24H/7D/30D/All) warms & hits requestQueryCache
+        stressVM.selectRequestSortKey(.costDescending)
+        stressVM.selectedTimeRange = .day24h
+        if stressVM.filteredRequests.count != 2_000 {
+            usageRequestsFailures.append("StressVM costDescending 24H expected 2000 rows, got \(stressVM.filteredRequests.count)")
+        }
+        stressVM.selectedTimeRange = .days7
+        stressVM.selectedTimeRange = .days30
+        stressVM.selectedTimeRange = .all
+        stressVM.selectedTimeRange = .days30
+        if stressVM.filteredRequests.count != 8_001 {
+            usageRequestsFailures.append("StressVM costDescending 30D expected 8001 rows, got \(stressVM.filteredRequests.count)")
+        }
+        if let firstCost = stressVM.filteredRequests.first?.totalCostUSD,
+           let lastCost = stressVM.filteredRequests.last?.totalCostUSD,
+           firstCost < lastCost {
+            usageRequestsFailures.append("StressVM costDescending order violated: first=\(firstCost) < last=\(lastCost)")
+        }
+        let cachedSortSwitchElapsed = clock.measure {
+            let cycle: [UsageTimeRange] = [.day24h, .days7, .days30, .all]
+            for i in 0..<40 {
+                stressVM.selectedTimeRange = cycle[i % cycle.count]
+            }
+        }
+        if cachedSortSwitchElapsed >= .milliseconds(25) {
+            usageRequestsFailures.append("StressVM 40 cached costDescending 24H/7D/30D/All switches took \(cachedSortSwitchElapsed) (>= 25ms)")
+        }
+
+        // 5. Verify O(1) fastRowIndexInFilteredRequests across all 4 ranges on default .timeDescending
+        stressVM.selectRequestSortKey(.timeDescending)
+        for range in [UsageTimeRange.day24h, .days7, .days30, .all] {
+            stressVM.selectedTimeRange = range
+            if let firstRec = stressVM.filteredRequests.first,
+               stressVM.fastRowIndexInFilteredRequests(for: firstRec.turnKey) != 0 {
+                usageRequestsFailures.append("StressVM fastRowIndexInFilteredRequests failed for first row in \(range.rawValue)")
+            }
+            if let lastRec = stressVM.filteredRequests.last,
+               stressVM.fastRowIndexInFilteredRequests(for: lastRec.turnKey) != stressVM.filteredRequests.count - 1 {
+                usageRequestsFailures.append("StressVM fastRowIndexInFilteredRequests failed for last row in \(range.rawValue)")
+            }
+        }
+    }
+
+    private func waitForUsageAsyncWork(_ vm: UsageViewModel, timeoutMs: Int = 4_000) async -> Bool {
+        let deadline = ContinuousClock.now + .milliseconds(timeoutMs)
+        while vm.hasPendingAsyncWorkForSmoke {
+            if ContinuousClock.now >= deadline {
+                return false
+            }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return true
+    }
+
+    private func verifyUsageViewModelLiveAsyncConcurrencyAnd24HEdgeCases() async {
+        // Isolated `enableIO: true` VM with empty roots & nil disk caches (100% host-safe, exercises real async paths).
+        let liveVM = UsageViewModel(
+            enableIO: true,
+            collector: AntigravityUsageCollector(roots: [], cacheFileURL: nil),
+            pricingService: ModelPricingService(cacheDirectory: nil)
+        )
+
+        let now = Date()
+        let collectedAt = now.addingTimeInterval(-120)
+        let models: [(String, String)] = [
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
+            ("gemini-4-argon-high", "Gemini 4 Argon (High)")
+        ]
+
+        // Build 6,502 turns:
+        // - 2,500 turns inside 24H (>= backgroundResliceThreshold = 2,000)
+        // - 2 turns that were inside 24H at `collectedAt` (-24h + 20s) and aged OUT of 24H by live `now`
+        // - 4,000 turns between 2d and 5d ago (7D / 30D / All; includes untimed JSONL rows)
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(6_502)
+        for i in 0..<2_500 {
+            let m = models[i % models.count]
+            let isUntimed = (i % 10 == 0)
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "live-24h-\(i / 25)",
+                    stepIndex: (i % 25) + 1,
+                    timestamp: now.addingTimeInterval(-Double(60 + (i * 15))),
+                    rawModelID: m.0,
+                    displayLabel: m.1,
+                    inputTokens: Int64(2_000 + (i % 8_000)),
+                    outputTokens: Int64(300 + (i % 1_200)),
+                    cacheReadTokens: Int64(15_000 + (i % 40_000)),
+                    ttftMs: isUntimed ? nil : Int64(400 + (i % 900)),
+                    streamingMs: isUntimed ? nil : Int64(2_000 + (i % 8_000)),
+                    hasNativeTiming: !isUntimed,
+                    hasExplicitCacheFields: true,
+                    source: isUntimed ? .transcriptJSONL : .sqliteProtobuf
+                )
+            )
+        }
+        for i in 0..<2 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "live-drift-24h",
+                    stepIndex: i + 1,
+                    timestamp: collectedAt.addingTimeInterval(-86_400 + Double((i + 1) * 20)),
+                    rawModelID: models[0].0,
+                    displayLabel: models[0].1,
+                    inputTokens: 3_000,
+                    outputTokens: 500,
+                    cacheReadTokens: 10_000,
+                    ttftMs: 600,
+                    streamingMs: 3_000,
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true,
+                    source: .sqliteProtobuf
+                )
+            )
+        }
+        for i in 0..<4_000 {
+            let m = models[i % models.count]
+            let isUntimed = (i % 8 == 0)
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "live-7d-\(i / 25)",
+                    stepIndex: (i % 25) + 1,
+                    timestamp: now.addingTimeInterval(-Double(2 * 86_400 + (i * 50))),
+                    rawModelID: m.0,
+                    displayLabel: m.1,
+                    inputTokens: Int64(3_000 + (i % 10_000)),
+                    outputTokens: Int64(400 + (i % 1_500)),
+                    cacheReadTokens: Int64(20_000 + (i % 50_000)),
+                    ttftMs: isUntimed ? nil : Int64(500 + (i % 1_000)),
+                    streamingMs: isUntimed ? nil : Int64(2_500 + (i % 10_000)),
+                    hasNativeTiming: !isUntimed,
+                    hasExplicitCacheFields: true,
+                    source: isUntimed ? .transcriptJSONL : .sqliteProtobuf
+                )
+            )
+        }
+
+        // 1. Initial async batch build (`enableIO == true`, turns >= 500)
+        liveVM.loadSyntheticTurnsForSmoke(turns, collectedAt: collectedAt)
+        if !(await waitForUsageAsyncWork(liveVM)) {
+            usageRequestsFailures.append("LiveAsync initial 6502-turn build timed out")
+            return
+        }
+        if liveVM.snapshot.totalRequests != 6_502 {
+            usageRequestsFailures.append("LiveAsync initial 7D expected 6502 requests, got \(liveVM.snapshot.totalRequests)")
+        }
+
+        // 2. Race test: click drifted 24H (triggers async reslice >= 2,000), immediately click unchanged 30D;
+        //    30D commits synchronously, background 24H finishes warming cache WITHOUT double-committing 30D!
+        liveVM.selectedTimeRange = .day24h
+        liveVM.selectedTimeRange = .days30
+        let revAfterSync30D = liveVM.rowDataRevision
+        let reqRevAfterSync30D = liveVM.requestDataRevision
+        if liveVM.snapshot.timeRange != .days30 || liveVM.snapshot.totalRequests != 6_502 {
+            usageRequestsFailures.append("LiveAsync rapid 24H->30D did not synchronously commit 30D")
+        }
+        if !(await waitForUsageAsyncWork(liveVM)) {
+            usageRequestsFailures.append("LiveAsync background 24H reslice timed out")
+            return
+        }
+        if liveVM.snapshot.timeRange != .days30 {
+            usageRequestsFailures.append("LiveAsync background 24H reslice clobbered active 30D range with \(liveVM.snapshot.timeRange.rawValue)")
+        }
+        if liveVM.rowDataRevision != revAfterSync30D || liveVM.requestDataRevision != reqRevAfterSync30D {
+            usageRequestsFailures.append("LiveAsync background 24H reslice redundantly double-committed 30D (rowRev \(revAfterSync30D)->\(liveVM.rowDataRevision), reqRev \(reqRevAfterSync30D)->\(liveVM.requestDataRevision))")
+        }
+        // Subsequent click back to 24H MUST hit the freshly warmed exact 2,500 snapshot synchronously!
+        liveVM.selectedTimeRange = .day24h
+        if liveVM.snapshot.timeRange != .day24h || liveVM.snapshot.totalRequests != 2_500 {
+            usageRequestsFailures.append("LiveAsync warmed 24H expected 2500 requests synchronously, got \(liveVM.snapshot.totalRequests)")
+        }
+
+        // 3. Deferred Models->Requests handoff & non-empty async filtering state:
+        //    Switch to Models tab, enable costDescending, switch to 7D (deferred), then open Requests tab.
+        liveVM.selectActiveTab(.models)
+        liveVM.selectRequestSortKey(.costDescending)
+        liveVM.selectedTimeRange = .days7
+        if case .deferred = liveVM.requestQueryState {
+            // expected
+        } else {
+            usageRequestsFailures.append("LiveAsync expected .deferred on Models tab with uncached costDescending, got \(liveVM.requestQueryState)")
+        }
+        liveVM.selectActiveTab(.requests)
+        // Immediately after switching to Requests tab on 6,502 rows, either filtering is in flight (clearing stale 24H rows) or already completed.
+        if liveVM.requestQueryState.isFiltering && !liveVM.filteredRequests.isEmpty {
+            usageRequestsFailures.append("LiveAsync stale 24H rows remained visible while deferred 7D async filter started")
+        }
+        if !(await waitForUsageAsyncWork(liveVM)) {
+            usageRequestsFailures.append("LiveAsync deferred 7D costDescending sort timed out")
+            return
+        }
+        if liveVM.requestQueryState != .synchronized || liveVM.filteredRequests.count != 6_502 {
+            usageRequestsFailures.append("LiveAsync deferred 7D costDescending final state invalid: state=\(liveVM.requestQueryState), count=\(liveVM.filteredRequests.count)")
+        }
+
+        // 4. Stale requestFilterTask overwrite race: trigger async tokensDescending sort on 6,502 rows,
+        //    immediately revert to default .timeDescending (Fast Path 1); cancelled async task MUST NOT overwrite!
+        liveVM.selectRequestSortKey(.tokensDescending)
+        liveVM.selectRequestSortKey(.timeDescending)
+        try? await Task.sleep(for: .milliseconds(60))
+        if !(await waitForUsageAsyncWork(liveVM)) {
+            usageRequestsFailures.append("LiveAsync filter race drain timed out")
+            return
+        }
+        if liveVM.requestSortKey != .timeDescending || liveVM.filteredRequests.first?.turnKey != liveVM.snapshot.requests.first?.turnKey {
+            usageRequestsFailures.append("LiveAsync cancelled tokensDescending task overwrote fast-path .timeDescending filteredRequests")
+        }
+
+        // 5. O(1) reconcileRequestSelections clears selectedRequestKey when excluded by timedOnly filter
+        if let untimed = liveVM.filteredRequests.first(where: { $0.decodeTokensPerSecond == nil }) {
+            liveVM.selectRequestRow(untimed.turnKey)
+            liveVM.toggleTimedOnlyFilter()
+            if liveVM.selectedRequestKey != nil {
+                usageRequestsFailures.append("LiveAsync reconcileRequestSelections did not clear untimed selectedRequestKey under timedOnly")
+            }
+            if !(await waitForUsageAsyncWork(liveVM)) {
+                usageRequestsFailures.append("LiveAsync timedOnly filter timed out")
+                return
+            }
+            liveVM.toggleTimedOnlyFilter()
+        }
+
+        // 6. inspectRequests(forModelFamilyID:) from Models tab bumps requestScrollToTopToken exactly ONCE
+        liveVM.selectActiveTab(.models)
+        let scrollBeforeDrillDown = liveVM.requestScrollToTopToken
+        liveVM.inspectRequests(forModelFamilyID: "claude-opus-4-6")
+        if !(await waitForUsageAsyncWork(liveVM)) {
+            usageRequestsFailures.append("LiveAsync inspectRequests drill-down timed out")
+            return
+        }
+        if liveVM.activeTab != .requests || liveVM.selectedRequestModelFilter != "claude-opus-4-6" {
+            usageRequestsFailures.append("LiveAsync inspectRequests failed to switch tab or set filter")
+        }
+        if liveVM.requestScrollToTopToken != scrollBeforeDrillDown + 1 {
+            usageRequestsFailures.append("LiveAsync inspectRequests bumped scrollToTopToken \(liveVM.requestScrollToTopToken - scrollBeforeDrillDown) times (expected 1)")
+        }
+
+        // 7. Empty 24H window on Models tab with active filter MUST clear filteredRequests immediately (zero stale retention!)
+        let historicalOnlyTurns = turns.filter { ($0.timestamp ?? now) < now.addingTimeInterval(-36 * 3_600) }
+        liveVM.selectActiveTab(.models)
+        liveVM.selectRequestSortKey(.costDescending)
+        liveVM.loadSyntheticTurnsForSmoke(historicalOnlyTurns, collectedAt: now)
+        if !(await waitForUsageAsyncWork(liveVM)) {
+            usageRequestsFailures.append("LiveAsync historical-only build timed out")
+            return
+        }
+        liveVM.selectedTimeRange = .day24h
+        if !liveVM.filteredRequests.isEmpty || liveVM.requestQueryState != .synchronized {
+            usageRequestsFailures.append("LiveAsync empty 24H on Models tab retained \(liveVM.filteredRequests.count) stale rows (state=\(liveVM.requestQueryState))")
+        }
+
+        // 8. Cache-hit auto-refresh offloads inactive drift off @MainActor without blocking or crashing
+        liveVM.selectedTimeRange = .days7
+        liveVM.simulateCacheHitAutoRefreshForSmoke(collectedAt: now.addingTimeInterval(3_600))
+        if !(await waitForUsageAsyncWork(liveVM)) {
+            usageRequestsFailures.append("LiveAsync cache-hit auto-refresh reslice timed out")
         }
     }
 
@@ -1281,6 +1830,9 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
         if !logsScrollPinningOK {
             failures.append(contentsOf: logsScrollPinningFailures)
+        }
+        if !usageRequestsFailures.isEmpty {
+            failures.append(contentsOf: usageRequestsFailures)
         }
         if !(closePresent && miniPresent && zoomPresent) {
             failures.append("One or more native traffic-light buttons missing")

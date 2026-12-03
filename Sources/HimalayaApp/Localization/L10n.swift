@@ -1032,6 +1032,164 @@ public struct L10n: Sendable, Equatable {
     public var usageShowAllRange: String { t(en: "View All", zhHans: "查看全部", zhHant: "檢視全部", ja: "全期間を表示", de: "Alle anzeigen") }
     public var usageResetFilter: String { t(en: "Reset Filter", zhHans: "重置筛选", zhHant: "重設篩選", ja: "フィルタをリセット", de: "Filter zurücksetzen") }
 
+    // MARK: - Usage Auto-Refresh Interval & Per-Request Telemetry
+
+    public var usageRefreshIntervalHelp: String {
+        t(en: "Auto-refresh interval", zhHans: "自动刷新频率", zhHant: "自動重新整理頻率", ja: "自動更新間隔", de: "Aktualisierungsintervall")
+    }
+
+    public func usageRefreshIntervalLabel(_ interval: UsageRefreshInterval) -> String {
+        switch interval {
+        case .off:
+            return t(en: "Manual", zhHans: "手动", zhHant: "手動", ja: "手動", de: "Manuell")
+        case .seconds5:
+            return "5s"
+        case .seconds10:
+            return "10s"
+        case .seconds30:
+            return "30s"
+        case .seconds60:
+            return "60s"
+        }
+    }
+
+    public func usageRefreshIntervalOptionLabel(_ interval: UsageRefreshInterval) -> String {
+        switch interval {
+        case .off:
+            return t(en: "Manual only (Off)", zhHans: "关闭自动刷新（仅手动）", zhHant: "關閉自動重新整理（僅手動）", ja: "自動更新オフ（手動のみ）", de: "Nur manuell (Aus)")
+        case .seconds5:
+            return t(en: "Every 5s", zhHans: "每 5 秒", zhHant: "每 5 秒", ja: "5秒ごと", de: "Alle 5 s")
+        case .seconds10:
+            return t(en: "Every 10s", zhHans: "每 10 秒", zhHant: "每 10 秒", ja: "10秒ごと", de: "Alle 10 s")
+        case .seconds30:
+            return t(en: "Every 30s", zhHans: "每 30 秒", zhHant: "每 30 秒", ja: "30秒ごと", de: "Alle 30 s")
+        case .seconds60:
+            return t(en: "Every 60s", zhHans: "每 60 秒", zhHant: "每 60 秒", ja: "60秒ごと", de: "Alle 60 s")
+        }
+    }
+
+    public var usageTabModels: String { t(en: "Models", zhHans: "按模型", zhHant: "按模型", ja: "モデル別", de: "Modelle") }
+    public var usageTabRequests: String { t(en: "Requests", zhHans: "请求明细", zhHant: "請求明細", ja: "リクエスト", de: "Anfragen") }
+    public var usageFilterAllModels: String { t(en: "All Models", zhHans: "全部模型", zhHant: "全部模型", ja: "全モデル", de: "Alle Modelle") }
+    public var usageFilterTimedOnly: String { t(en: "Timed", zhHans: "仅含速度", zhHant: "僅含速率", ja: "速度あり", de: "Mit Tempo") }
+    public var usageFilterTimedOnlyHelp: String {
+        t(
+            en: "Show only requests with native streaming timing (tok/s)",
+            zhHans: "仅显示具备原生流式计时（可计算 tok/s）的请求",
+            zhHant: "僅顯示具備原生串流計時（可計算 tok/s）的請求",
+            ja: "ネイティブ計測（tok/s）のあるリクエストのみ表示",
+            de: "Nur Anfragen mit nativem Streaming-Timing (tok/s) anzeigen"
+        )
+    }
+    public var usageFilterResetModelHelp: String {
+        t(en: "Clear model filter", zhHans: "清除模型筛选", zhHant: "清除模型篩選", ja: "モデルフィルタを解除", de: "Modellfilter zurücksetzen")
+    }
+    public var usageColTimeModel: String { t(en: "Time · Model", zhHans: "时间 · 模型", zhHant: "時間 · 模型", ja: "時刻・モデル", de: "Zeit · Modell") }
+    public var usageColSpeedTPS: String { t(en: "Speed tok/s", zhHans: "速度 tok/s", zhHant: "速率 tok/s", ja: "速度 tok/s", de: "Tempo tok/s") }
+    public var usageEmptyRequestsFiltered: String {
+        t(
+            en: "No matching requests for current filters",
+            zhHans: "当前筛选条件下暂无匹配的请求记录",
+            zhHant: "目前篩選條件下尚無符合的請求記錄",
+            ja: "条件に一致するリクエストはありません",
+            de: "Keine passenden Anfragen für aktuelle Filter"
+        )
+    }
+    public var usageDrillDownRequestsHelp: String {
+        t(en: "Inspect requests for this model", zhHans: "查看该模型的全部请求明细", zhHant: "檢視該模型的全部請求明細", ja: "このモデルのリクエスト明細を表示", de: "Anfragen für dieses Modell anzeigen")
+    }
+
+    public func usageSpeedExclusionShort(_ reason: UsageSpeedExclusionReason) -> String {
+        switch reason {
+        case .noNativeTiming:
+            return t(en: "No timing", zhHans: "无计时", zhHant: "無計時", ja: "計測なし", de: "Ohne Zeit")
+        case .tooFewOutputTokens:
+            return t(en: "<32 tok", zhHans: "输出<32", zhHant: "輸出<32", ja: "<32 tok", de: "<32 tok")
+        case .tooShortStreamingDuration:
+            return "<400ms"
+        case .implausibleBurstSpike:
+            return t(en: "Burst", zhHans: "突刺忽略", zhHant: "突刺忽略", ja: "スパイク", de: "Spitze")
+        }
+    }
+
+    public func usageSpeedExclusionDetail(_ reason: UsageSpeedExclusionReason) -> String {
+        switch reason {
+        case .noNativeTiming:
+            return t(
+                en: "— (JSONL transcript has no streaming timing)",
+                zhHans: "—（JSONL 来源不含底层流式计时）",
+                zhHant: "—（JSONL 來源不含底層串流計時）",
+                ja: "—（JSONL ログにはストリーミング計測なし）",
+                de: "— (JSONL-Protokoll ohne Streaming-Timing)"
+            )
+        case .tooFewOutputTokens:
+            return t(
+                en: "— (Output < 32 tokens, excluded from speed)",
+                zhHans: "—（输出 < 32 tok，不计入速度）",
+                zhHant: "—（輸出 < 32 tok，不計入速率）",
+                ja: "—（出力 32 トークン未満のため除外）",
+                de: "— (Ausgabe < 32 Tokens, ausgeschlossen)"
+            )
+        case .tooShortStreamingDuration:
+            return t(
+                en: "— (Streaming < 400ms, excluded from speed)",
+                zhHans: "—（流式耗时 < 400ms，不计入速度）",
+                zhHant: "—（串流耗時 < 400ms，不計入速率）",
+                ja: "—（ストリーミング 400ms 未満のため除外）",
+                de: "— (Streaming < 400ms, ausgeschlossen)"
+            )
+        case .implausibleBurstSpike:
+            return t(
+                en: "— (Flush spike > 2,500 tok/s, filtered)",
+                zhHans: "—（缓冲突刺 > 2,500 tok/s，已过滤）",
+                zhHant: "—（緩衝突刺 > 2,500 tok/s，已過濾）",
+                ja: "—（2,500 tok/s 超のスパイクを除外）",
+                de: "— (Burst > 2.500 tok/s gefiltert)"
+            )
+        }
+    }
+
+    public var usageLongContextShort: String { t(en: ">200K tier", zhHans: ">200K 阶梯", zhHant: ">200K 階梯", ja: ">200K 枠", de: ">200K Stufe") }
+
+    public func usageTotalDurationShort(_ duration: String) -> String {
+        t(en: "Total \(duration)", zhHans: "总 \(duration)", zhHant: "總 \(duration)", ja: "計 \(duration)", de: "Ges. \(duration)")
+    }
+
+    public var usageContextInspectDetail: String { t(en: "Inspect Request Details", zhHans: "查看请求详情", zhHant: "檢視請求詳情", ja: "リクエスト詳細を表示", de: "Anfragedetails anzeigen") }
+    public var usageContextCopySummary: String { t(en: "Copy Request Summary", zhHans: "复制请求摘要", zhHant: "複製請求摘要", ja: "リクエスト概要をコピー", de: "Zusammenfassung kopieren") }
+    public var usageContextFilterModel: String { t(en: "Filter This Model", zhHans: "仅看此模型", zhHant: "僅看此模型", ja: "このモデルで絞り込む", de: "Nach diesem Modell filtern") }
+
+    public var usageRequestSummaryCopied: String { t(en: "Request summary copied", zhHans: "已复制请求摘要", zhHant: "已複製請求摘要", ja: "リクエスト概要をコピーしました", de: "Anfragezusammenfassung kopiert") }
+    public var usageRequestJSONCopied: String { t(en: "Request JSON copied", zhHans: "已复制请求 JSON 摘要", zhHant: "已複製請求 JSON 摘要", ja: "リクエスト JSON をコピーしました", de: "Anfrage-JSON kopiert") }
+    public func usageRequestFieldCopied(_ label: String) -> String {
+        t(en: "Copied \(label)", zhHans: "已复制\(label)", zhHant: "已複製\(label)", ja: "\(label)をコピーしました", de: "\(label) kopiert")
+    }
+
+    public var usageDetailSectionBasic: String { t(en: "Basic Info", zhHans: "基本信息", zhHant: "基本資訊", ja: "基本情報", de: "Basisdaten") }
+    public var usageDetailSectionPerformance: String { t(en: "Performance & Throughput", zhHans: "性能与吞吐（Token 速度）", zhHant: "效能與吞吐（Token 速率）", ja: "パフォーマンス・速度", de: "Leistung & Durchsatz") }
+    public var usageDetailSectionTokens: String { t(en: "Token Breakdown", zhHans: "Token 用量明细", zhHant: "Token 用量明細", ja: "トークン内訳", de: "Token-Aufschlüsselung") }
+    public var usageDetailSectionCost: String { t(en: "Cost Breakdown (USD)", zhHans: "单次费用拆解 (USD)", zhHant: "單次費用拆解 (USD)", ja: "コスト内訳 (USD)", de: "Kostenaufschlüsselung (USD)") }
+
+    public var usageDetailTimestamp: String { t(en: "Timestamp", zhHans: "请求时间", zhHant: "請求時間", ja: "時刻", de: "Zeitstempel") }
+    public var usageDetailRawModelID: String { t(en: "Raw Model ID", zhHans: "原始模型 ID", zhHant: "原始模型 ID", ja: "生モデル ID", de: "Roh-Modell-ID") }
+    public var usageDetailConversationStep: String { t(en: "Session / Step", zhHans: "会话 / 步骤", zhHant: "會話 / 步驟", ja: "セッション / ステップ", de: "Sitzung / Schritt") }
+    public var usageDetailResponseID: String { "Response ID" }
+    public var usageDetailTelemetrySource: String { t(en: "Data Source", zhHans: "采集来源", zhHant: "採集來源", ja: "データソース", de: "Datenquelle") }
+    public var usageDetailSourceSQLite: String { t(en: "SQLite WAL · Native Timing", zhHans: "SQLite WAL · 原生流式计时", zhHant: "SQLite WAL · 原生串流計時", ja: "SQLite WAL・ネイティブ計測", de: "SQLite WAL · Natives Timing") }
+    public var usageDetailSourceJSONL: String { t(en: "JSONL Transcript · No Timing", zhHans: "JSONL 会话日志 · 无流式计时", zhHant: "JSONL 會話日誌 · 無串流計時", ja: "JSONL ログ・計測なし", de: "JSONL-Protokoll · Kein Timing") }
+    public var usageDetailStreamingDuration: String { t(en: "Streaming Duration", zhHans: "纯生成耗时", zhHant: "純生成耗時", ja: "生成時間", de: "Streaming-Dauer") }
+    public var usageDetailTotalDuration: String { t(en: "Total Duration", zhHans: "请求总耗时", zhHant: "請求總耗時", ja: "合計時間", de: "Gesamtdauer") }
+    public var usageDetailFreshInput: String { t(en: "Fresh Input", zhHans: "新增输入", zhHant: "新增輸入", ja: "新規入力", de: "Neue Eingabe") }
+    public var usageDetailTotalTokens: String { t(en: "Total Tokens", zhHans: "总 Token 合计", zhHant: "總 Token 合計", ja: "合計トークン", de: "Tokens gesamt") }
+    public var usageDetailPricingTier: String { t(en: "Pricing Tier", zhHans: "计费阶梯", zhHant: "計費階梯", ja: "価格帯", de: "Tarifstufe") }
+    public var usageDetailTierStandard: String { t(en: "Standard (≤200K)", zhHans: "标准阶梯（≤200K）", zhHant: "標準階梯（≤200K）", ja: "標準（≤200K）", de: "Standard (≤200K)") }
+    public var usageDetailTierLongContext: String { t(en: "Long Context (>200K)", zhHans: ">200K 长上下文阶梯", zhHant: ">200K 長上下文階梯", ja: "長文コンテキスト（>200K）", de: "Langkontext (>200K)") }
+    public var usageDetailTotalCost: String { t(en: "Request Total", zhHans: "本次请求合计", zhHant: "本次請求合計", ja: "リクエスト合計", de: "Anfrage gesamt") }
+    public var usageDetailCopyJSON: String { t(en: "Copy JSON", zhHans: "复制 JSON 摘要", zhHant: "複製 JSON 摘要", ja: "JSON をコピー", de: "JSON kopieren") }
+    public func usageDetailCopyFieldHelp(_ label: String) -> String {
+        t(en: "Copy \(label)", zhHans: "复制\(label)", zhHant: "複製\(label)", ja: "\(label)をコピー", de: "\(label) kopieren")
+    }
+
     public func usageSourceTierLabel(_ tier: PricingSourceTier) -> String {
         switch tier {
         case .modelsDev:

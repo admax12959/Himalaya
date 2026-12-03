@@ -1556,4 +1556,47 @@ struct UsageInfraTests {
             }
         }
     }
+
+    @Test("AntigravityUsageCollector reuses contentRevision on 100% cache hit and advances on mutation or cache reset")
+    func collectorContentRevisionStableOnCacheHitAndAdvancesOnChange() async throws {
+        let dir = try Self.makeTempDir("content-revision")
+        let root = dir.appendingPathComponent("agy-root", isDirectory: true)
+        let logsDir = root.appendingPathComponent("brain/conv-rev/.system_generated/logs", isDirectory: true)
+        let cacheURL = dir.appendingPathComponent("usage-cache.json", isDirectory: false)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let transcriptURL = logsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false)
+        let line1 = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon","input_tokens":1000,"output_tokens":200}"# + "\n"
+        try Data(line1.utf8).write(to: transcriptURL)
+
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let first = try await collector.collect()
+        #expect(first.turns.count == 1)
+        #expect(first.scannedTranscripts == 1)
+        let rev1 = try #require(first.contentRevision)
+
+        // Second collect: 100% cache hit -> identical contentRevision & turns
+        let second = try await collector.collect()
+        #expect(second.scannedTranscripts == 0)
+        #expect(second.cacheHits == 1)
+        #expect(second.contentRevision == rev1)
+        #expect(second.turns == first.turns)
+
+        // Reset in-memory cache -> re-hydrates and bumps contentRevision cleanly
+        await collector.resetInMemoryCache()
+        let third = try await collector.collect()
+        #expect(third.turns == first.turns)
+        let rev3 = try #require(third.contentRevision)
+        #expect(rev3 != rev1)
+
+        // Append a second turn -> contentRevision advances again
+        let line2 = #"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:05:00Z","model":"claude-opus-4-6","input_tokens":2000,"output_tokens":300}"# + "\n"
+        try Data((line1 + line2).utf8).write(to: transcriptURL)
+        let fourth = try await collector.collect()
+        #expect(fourth.turns.count == 2)
+        #expect(fourth.scannedTranscripts == 1)
+        let rev4 = try #require(fourth.contentRevision)
+        #expect(rev4 != rev3)
+    }
 }

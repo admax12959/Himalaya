@@ -33,7 +33,8 @@ public enum UsageTokenLimits {
 
 /// Unique cross-source deduplication key for a single Antigravity planner response turn.
 /// Path A (SQLite WAL) and Path B (JSONL transcript) converge strictly on `(conversationID, stepIndex)`.
-public struct TurnKey: Sendable, Equatable, Hashable, Codable, Comparable {
+public struct TurnKey: Sendable, Equatable, Hashable, Codable, Comparable, Identifiable {
+    public var id: TurnKey { self }
     public let conversationID: String
     public let stepIndex: Int
 
@@ -396,7 +397,7 @@ public struct ResolvedModelPricing: Sendable, Equatable, Hashable {
 }
 
 /// Per-turn exact USD cost breakdown.
-public struct TurnCostBreakdown: Sendable, Equatable, Hashable {
+public struct TurnCostBreakdown: Sendable, Equatable, Hashable, Codable {
     public let totalUSD: Decimal?
     public let inputUSD: Decimal?
     public let outputUSD: Decimal?
@@ -447,6 +448,130 @@ public enum UsageModelSortKey: String, Sendable, Equatable, Hashable, Codable, C
     case ttftAscending
     case cacheHitRateDescending
     case nameAscending
+}
+
+/// Active sub-view inside the Usage workspace.
+public enum UsageViewTab: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case models
+    case requests
+
+    public var id: String { rawValue }
+}
+
+/// Timing-availability filter for per-request telemetry inspection.
+public enum UsageRequestTimingFilter: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case all
+    case timedOnly
+
+    public var id: String { rawValue }
+}
+
+/// Sort keys for per-request telemetry rows.
+public enum UsageRequestSortKey: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case timeDescending
+    case decodeSpeedDescending
+    case cacheHitRateDescending
+    case tokensDescending
+    case costDescending
+}
+
+/// Explicit reason why a request's `decodeTokensPerSecond` is `nil` (honest telemetry boundary).
+public enum UsageSpeedExclusionReason: String, Sendable, Equatable, Hashable, Codable {
+    case noNativeTiming
+    case tooFewOutputTokens
+    case tooShortStreamingDuration
+    case implausibleBurstSpike
+}
+
+/// Compact immutable per-request telemetry record (zero pre-formatted display strings for low memory footprint).
+public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: TurnKey { turnKey }
+
+    public let turnKey: TurnKey
+    public let timestamp: Date?
+    public let canonicalFamilyID: String
+    public let displayName: String
+    public let rawModelID: String
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let thinkingTokens: Int64?
+    public let cacheReadTokens: Int64
+    public let cacheWrite5mTokens: Int64
+    public let cacheWrite1hTokens: Int64
+    public let totalPromptTokens: Int64
+    public let totalTokens: Int64
+    public let cacheHitRate: Double?
+    public let ttftMs: Int64?
+    public let streamingMs: Int64?
+    public let totalDurationMs: Int64?
+    public let decodeTokensPerSecond: Double?
+    public let e2eTokensPerSecond: Double?
+    public let speedExclusionReason: UsageSpeedExclusionReason?
+    public let costBreakdown: TurnCostBreakdown
+    public let source: UsageTelemetrySource
+    public let responseID: String?
+
+    public init(
+        turnKey: TurnKey,
+        timestamp: Date?,
+        canonicalFamilyID: String,
+        displayName: String,
+        rawModelID: String,
+        inputTokens: Int64,
+        outputTokens: Int64,
+        thinkingTokens: Int64?,
+        cacheReadTokens: Int64,
+        cacheWrite5mTokens: Int64,
+        cacheWrite1hTokens: Int64,
+        totalPromptTokens: Int64,
+        totalTokens: Int64,
+        cacheHitRate: Double?,
+        ttftMs: Int64?,
+        streamingMs: Int64?,
+        totalDurationMs: Int64?,
+        decodeTokensPerSecond: Double?,
+        e2eTokensPerSecond: Double?,
+        speedExclusionReason: UsageSpeedExclusionReason?,
+        costBreakdown: TurnCostBreakdown,
+        source: UsageTelemetrySource,
+        responseID: String?
+    ) {
+        self.turnKey = turnKey
+        self.timestamp = timestamp
+        self.canonicalFamilyID = canonicalFamilyID
+        self.displayName = displayName
+        self.rawModelID = rawModelID
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.thinkingTokens = thinkingTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWrite5mTokens = cacheWrite5mTokens
+        self.cacheWrite1hTokens = cacheWrite1hTokens
+        self.totalPromptTokens = totalPromptTokens
+        self.totalTokens = totalTokens
+        self.cacheHitRate = cacheHitRate
+        self.ttftMs = ttftMs
+        self.streamingMs = streamingMs
+        self.totalDurationMs = totalDurationMs
+        self.decodeTokensPerSecond = decodeTokensPerSecond
+        self.e2eTokensPerSecond = e2eTokensPerSecond
+        self.speedExclusionReason = speedExclusionReason
+        self.costBreakdown = costBreakdown
+        self.source = source
+        self.responseID = responseID
+    }
+
+    public var cacheWriteTokens: Int64 {
+        UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, cacheWrite1hTokens)
+    }
+
+    public var totalCostUSD: Decimal? {
+        costBreakdown.totalUSD
+    }
+
+    public var isPriced: Bool {
+        costBreakdown.provenance.isPriced && costBreakdown.totalUSD != nil
+    }
 }
 
 /// Aggregated per-model usage, speed, latency, and cost summary keyed by `canonicalFamilyID`.
@@ -600,6 +725,7 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     public let totalCostUSD: Decimal
     public let models: [ModelUsageSummary]
     public let dailyBuckets: [DailyUsageBucket]
+    public let requests: [UsageRequestRecord]
 
     public init(
         timeRange: UsageTimeRange,
@@ -619,7 +745,8 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         medianTTFTMs: Double?,
         totalCostUSD: Decimal,
         models: [ModelUsageSummary],
-        dailyBuckets: [DailyUsageBucket]
+        dailyBuckets: [DailyUsageBucket],
+        requests: [UsageRequestRecord] = []
     ) {
         self.timeRange = timeRange
         self.generatedAt = generatedAt
@@ -639,6 +766,7 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         self.totalCostUSD = totalCostUSD
         self.models = models
         self.dailyBuckets = dailyBuckets
+        self.requests = requests
     }
 
     public var totalCacheWriteTokens: Int64 {

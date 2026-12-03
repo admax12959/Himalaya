@@ -12,6 +12,9 @@ public struct UsageCollectionResult: Sendable, Equatable {
     public let skippedBusyDatabases: Int
     public let cacheHits: Int
     public let collectedAt: Date
+    /// Monotonic revision emitted by `AntigravityUsageCollector`; identical across 100% cache-hit scans
+    /// so downstream consumers can skip O(N) array equality checks on `@MainActor`.
+    public let contentRevision: UInt64?
 
     public init(
         turns: [RawUsageTurn],
@@ -19,7 +22,8 @@ public struct UsageCollectionResult: Sendable, Equatable {
         scannedTranscripts: Int,
         skippedBusyDatabases: Int,
         cacheHits: Int,
-        collectedAt: Date
+        collectedAt: Date,
+        contentRevision: UInt64? = nil
     ) {
         self.turns = turns
         self.scannedDatabases = scannedDatabases
@@ -27,6 +31,7 @@ public struct UsageCollectionResult: Sendable, Equatable {
         self.skippedBusyDatabases = skippedBusyDatabases
         self.cacheHits = cacheHits
         self.collectedAt = collectedAt
+        self.contentRevision = contentRevision
     }
 }
 
@@ -100,7 +105,16 @@ public actor AntigravityUsageCollector {
     public let roots: [URL]
     public let cacheFileURL: URL?
 
+    private struct DeduplicatedSnapshotCache {
+        let liveDBKeys: Set<String>
+        let liveTranscriptKeys: Set<String>
+        let revision: UInt64
+        let turns: [RawUsageTurn]
+    }
+
     private var inMemoryCache: UsageDiskCache?
+    private var lastDeduplicatedSnapshot: DeduplicatedSnapshotCache?
+    private var contentRevisionCounter: UInt64 = 0
 
     public static func defaultRoots(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -293,20 +307,60 @@ public actor AntigravityUsageCollector {
             try persistCache(cache, to: cacheURL)
         }
 
+        let isExactCacheHit = !cacheDirty
+            && scannedDatabases == 0
+            && scannedTranscripts == 0
+            && skippedBusyDatabases == 0
+            && permissionDeniedPath == nil
+            && cacheHits == (liveDBKeys.count + liveTranscriptKeys.count)
+
+        if isExactCacheHit,
+           let cachedSnap = lastDeduplicatedSnapshot,
+           cachedSnap.liveDBKeys == liveDBKeys,
+           cachedSnap.liveTranscriptKeys == liveTranscriptKeys {
+            return UsageCollectionResult(
+                turns: cachedSnap.turns,
+                scannedDatabases: scannedDatabases,
+                scannedTranscripts: scannedTranscripts,
+                skippedBusyDatabases: skippedBusyDatabases,
+                cacheHits: cacheHits,
+                collectedAt: now,
+                contentRevision: cachedSnap.revision
+            )
+        }
+
         let deduplicated = UsageAggregator.deduplicateTurns(collectedTurns)
+        contentRevisionCounter &+= 1
+        if contentRevisionCounter == 0 {
+            contentRevisionCounter = 1
+        }
+        let nextRevision = contentRevisionCounter
+        if permissionDeniedPath == nil && skippedBusyDatabases == 0 {
+            lastDeduplicatedSnapshot = DeduplicatedSnapshotCache(
+                liveDBKeys: liveDBKeys,
+                liveTranscriptKeys: liveTranscriptKeys,
+                revision: nextRevision,
+                turns: deduplicated
+            )
+        } else {
+            lastDeduplicatedSnapshot = nil
+        }
+
         return UsageCollectionResult(
             turns: deduplicated,
             scannedDatabases: scannedDatabases,
             scannedTranscripts: scannedTranscripts,
             skippedBusyDatabases: skippedBusyDatabases,
             cacheHits: cacheHits,
-            collectedAt: now
+            collectedAt: now,
+            contentRevision: nextRevision
         )
     }
 
     /// Resets the in-memory incremental cache (does not delete on-disk cache).
     public func resetInMemoryCache() {
         inMemoryCache = nil
+        lastDeduplicatedSnapshot = nil
     }
 
     // MARK: - SQLite URI Escaping (Internal for Direct Testing)

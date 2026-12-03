@@ -1083,4 +1083,865 @@ struct UsageCoreTests {
         #expect(hugeSummary.totalPromptTokens == Int64.max)
         #expect(hugeSummary.totalTokens == Int64.max)
     }
+
+    // MARK: - Per-Request Telemetry, Speed Exclusion, Dynamic Antigravity Models, Refresh Interval & 20k Perf Gate
+
+    @Test("Per-request telemetry preserves exact token/cost conservation, Decode/E2E tok/s, honest speed exclusions, and dynamic Antigravity model labels")
+    func testPerRequestTelemetryConservationAndDynamicModels() throws {
+        let now = Date(timeIntervalSince1970: 1_796_200_000) // 2026-12-02
+        let turns: [RawUsageTurn] = [
+            // 1. Standard native-timing request (SQLite WAL)
+            RawUsageTurn(
+                conversationID: "conv-a",
+                stepIndex: 1,
+                timestamp: now.addingTimeInterval(-300),
+                rawModelID: "gemini-4-neon-xhigh",
+                displayLabel: "Gemini 4 Neon (XHigh)",
+                inputTokens: 10_000,
+                outputTokens: 1_000,
+                thinkingTokens: 400,
+                cacheReadTokens: 90_000,
+                cacheWriteTokens: 0,
+                ttftMs: 1_000,
+                streamingMs: 10_000,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                source: .sqliteProtobuf,
+                responseID: "resp-1"
+            ),
+            // 2. Short output (< 32 tokens) -> excluded with .tooFewOutputTokens
+            RawUsageTurn(
+                conversationID: "conv-a",
+                stepIndex: 2,
+                timestamp: now.addingTimeInterval(-200),
+                rawModelID: "gemini-4-neon-xhigh",
+                displayLabel: "Gemini 4 Neon (XHigh)",
+                inputTokens: 5_000,
+                outputTokens: 18,
+                cacheReadTokens: 45_000,
+                ttftMs: 800,
+                streamingMs: 1_200,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                source: .sqliteProtobuf
+            ),
+            // 3. Too-short streaming (< 400ms) -> excluded with .tooShortStreamingDuration
+            RawUsageTurn(
+                conversationID: "conv-a",
+                stepIndex: 3,
+                timestamp: now.addingTimeInterval(-150),
+                rawModelID: "gemini-4-hydrogen-tiered-high",
+                displayLabel: "Gemini 4 Hydrogen (High)",
+                inputTokens: 3_000,
+                outputTokens: 64,
+                cacheReadTokens: 12_000,
+                ttftMs: 420,
+                streamingMs: 250,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                source: .sqliteProtobuf
+            ),
+            // 4. Implausible burst spike (> 2500 tok/s) -> excluded with .implausibleBurstSpike
+            RawUsageTurn(
+                conversationID: "conv-a",
+                stepIndex: 4,
+                timestamp: now.addingTimeInterval(-100),
+                rawModelID: "gemini-4-hydrogen-tiered-high",
+                displayLabel: "Gemini 4 Hydrogen (High)",
+                inputTokens: 2_000,
+                outputTokens: 5_000,
+                cacheReadTokens: 0,
+                ttftMs: 500,
+                streamingMs: 500,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                source: .sqliteProtobuf
+            ),
+            // 5. JSONL fallback without native timing + brand-new uncatalogued Antigravity model (zero hardcoding!)
+            RawUsageTurn(
+                conversationID: "conv-future",
+                stepIndex: 1,
+                timestamp: now.addingTimeInterval(-50),
+                rawModelID: "gemini-5-aurora-preview",
+                displayLabel: "Gemini 5 Aurora (Preview)",
+                inputTokens: 8_000,
+                outputTokens: 500,
+                cacheReadTokens: 24_000,
+                ttftMs: nil,
+                streamingMs: nil,
+                hasNativeTiming: false,
+                hasExplicitCacheFields: true,
+                source: .transcriptJSONL
+            )
+        ]
+
+        let snap = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: BundledPricingSnapshot.defaultCatalog,
+            timeRange: .day24h,
+            now: now,
+            calendar: utcCalendar()
+        )
+
+        #expect(snap.requests.count == 5)
+        // Strict token & cost conservation between aggregate snapshot and sum of per-request records
+        let sumTokens = snap.requests.reduce(Int64(0)) { $0 + $1.totalTokens }
+        let sumCost = snap.requests.reduce(Decimal(0)) { $0 + ($1.totalCostUSD ?? 0) }
+        #expect(sumTokens == snap.totalTokens)
+        #expect(sumCost == snap.totalCostUSD)
+
+        // Default order is newest timestamp first
+        #expect(snap.requests[0].turnKey == TurnKey(conversationID: "conv-future", stepIndex: 1))
+        #expect(snap.requests[4].turnKey == TurnKey(conversationID: "conv-a", stepIndex: 1))
+
+        // Dynamic future Antigravity model preserves its native displayLabel without hardcoding
+        let futureReq = snap.requests[0]
+        #expect(futureReq.displayName == "Gemini 5 Aurora (Preview)")
+        #expect(futureReq.decodeTokensPerSecond == nil)
+        #expect(futureReq.speedExclusionReason == .noNativeTiming)
+        #expect(!futureReq.isPriced)
+
+        // Exact Decode & E2E speed math on valid native-timing request
+        let validReq = snap.requests[4]
+        #expect(validReq.decodeTokensPerSecond == 100.0) // 1000 / 10.0s
+        let expectedE2E = 1000.0 / 11.0
+        #expect(abs((validReq.e2eTokensPerSecond ?? 0) - expectedE2E) < 1e-9)
+        #expect(validReq.totalDurationMs == 11_000)
+        #expect(validReq.speedExclusionReason == nil)
+        #expect(validReq.responseID == "resp-1")
+        #expect(abs((validReq.cacheHitRate ?? 0) - 0.9) < 1e-9)
+
+        // Remaining 3 honest speed exclusion reasons
+        #expect(snap.requests[3].speedExclusionReason == .tooFewOutputTokens)
+        #expect(snap.requests[2].speedExclusionReason == .tooShortStreamingDuration)
+        #expect(snap.requests[1].speedExclusionReason == .implausibleBurstSpike)
+
+        // Filter by model & timedOnly + deterministic sort checks
+        let timedOnly = UsageAggregator.filterAndSortRequests(
+            snap.requests,
+            timingFilter: .timedOnly,
+            sortKey: .decodeSpeedDescending
+        )
+        #expect(timedOnly.count == 1)
+        #expect(timedOnly[0].turnKey == validReq.turnKey)
+
+        let speedSorted = UsageAggregator.filterAndSortRequests(
+            snap.requests,
+            sortKey: .decodeSpeedDescending
+        )
+        #expect(speedSorted[0].turnKey == validReq.turnKey) // non-nil always precedes nil
+
+        let futureOnly = UsageAggregator.filterAndSortRequests(
+            snap.requests,
+            modelFamilyID: futureReq.canonicalFamilyID
+        )
+        #expect(futureOnly.count == 1)
+        #expect(futureOnly[0].turnKey == futureReq.turnKey)
+    }
+
+    @Test("UsageRefreshInterval Codable round-trip and legacy preferences.json backward compatibility")
+    func testUsageRefreshIntervalPreferencesCompatibility() throws {
+        // 1. Legacy preferences JSON lacking `usageRefreshInterval` defaults safely to `.seconds60`
+        let legacyJSON = Data(#"{"appearance":"dark","palette":"glacier","language":"zh-Hans"}"#.utf8)
+        let decodedLegacy = try JSONDecoder().decode(AppPreferences.self, from: legacyJSON)
+        #expect(decodedLegacy.usageRefreshInterval == .seconds60)
+
+        // 2. Unknown future interval value degrades safely to `.seconds60`
+        let unknownJSON = Data(#"{"usageRefreshInterval":"seconds999"}"#.utf8)
+        let decodedUnknown = try JSONDecoder().decode(AppPreferences.self, from: unknownJSON)
+        #expect(decodedUnknown.usageRefreshInterval == .seconds60)
+
+        // 3. Round-trip all valid intervals
+        for interval in UsageRefreshInterval.allCases {
+            var prefs = AppPreferences()
+            prefs.usageRefreshInterval = interval
+            let encoded = try JSONEncoder().encode(prefs)
+            let roundTripped = try JSONDecoder().decode(AppPreferences.self, from: encoded)
+            #expect(roundTripped.usageRefreshInterval == interval)
+        }
+        #expect(UsageRefreshInterval.off.intervalSeconds == nil)
+        #expect(UsageRefreshInterval.seconds5.intervalSeconds == 5)
+        #expect(UsageRefreshInterval.seconds10.intervalSeconds == 10)
+        #expect(UsageRefreshInterval.seconds30.intervalSeconds == 30)
+        #expect(UsageRefreshInterval.seconds60.intervalSeconds == 60)
+    }
+
+    @Test("Performance gate: 20,000 RawUsageTurns aggregate, filter, and sort within strict budget")
+    func testTwentyThousandRequestsPerformanceGate() {
+        let now = Date(timeIntervalSince1970: 1_796_200_000)
+        let models: [(String, String)] = [
+            ("gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)"),
+            ("claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"),
+            ("gemini-4-argon-high", "Gemini 4 Argon (High)"),
+            ("claude-sonnet-4-6", "Claude Sonnet 4.6"),
+            ("gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen (High)"),
+            ("gemini-5-dynamic-preview", "Gemini 5 Dynamic")
+        ]
+
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(20_000)
+        for i in 0..<20_000 {
+            let m = models[i % models.count]
+            let isJSONL = (i % 13 == 0)
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "perf-conv-\(i / 40)",
+                    stepIndex: (i % 40) + 1,
+                    timestamp: now.addingTimeInterval(-Double(i * 45)),
+                    rawModelID: m.0,
+                    displayLabel: m.1,
+                    inputTokens: Int64(2_000 + (i % 15_000)),
+                    outputTokens: Int64(i % 17 == 0 ? 16 : 320 + (i % 2_400)),
+                    thinkingTokens: Int64(120 + (i % 600)),
+                    cacheReadTokens: Int64(30_000 + (i % 180_000)),
+                    cacheWriteTokens: Int64(i % 3 == 0 ? 4_000 : 0),
+                    ttftMs: isJSONL ? nil : Int64(600 + (i % 1_800)),
+                    streamingMs: isJSONL ? nil : Int64(2_000 + (i % 22_000)),
+                    hasNativeTiming: !isJSONL,
+                    hasExplicitCacheFields: true,
+                    source: isJSONL ? .transcriptJSONL : .sqliteProtobuf
+                )
+            )
+        }
+
+        let clock = ContinuousClock()
+        var snapshot = UsageAggregateSnapshot.empty()
+        let aggDuration = clock.measure {
+            snapshot = UsageAggregator.aggregate(
+                turns: turns,
+                catalog: BundledPricingSnapshot.defaultCatalog,
+                timeRange: .all,
+                now: now,
+                calendar: utcCalendar()
+            )
+        }
+
+        var sortedBySpeed: [UsageRequestRecord] = []
+        let filterSortDuration = clock.measure {
+            sortedBySpeed = UsageAggregator.filterAndSortRequests(
+                snapshot.requests,
+                modelFamilyID: "gemini-4-neon",
+                timingFilter: .timedOnly,
+                sortKey: .decodeSpeedDescending
+            )
+        }
+
+        #expect(snapshot.totalRequests == 20_000)
+        #expect(snapshot.requests.count == 20_000)
+        #expect(!sortedBySpeed.isEmpty)
+        #expect((sortedBySpeed.first?.decodeTokensPerSecond ?? 0) >= (sortedBySpeed.last?.decodeTokensPerSecond ?? 0))
+        // Generous Debug-mode ceilings that catch any O(N^2) or unmemoized regex regression
+        #expect(aggDuration < .seconds(3), "20k aggregation took \(aggDuration), expected < 3s in Debug")
+        #expect(filterSortDuration < .milliseconds(500), "20k filter+sort took \(filterSortDuration), expected < 500ms in Debug")
+
+        // Verify UsagePreparedIndex single-pass 4-range precomputation & O(1) switching on 20,000 turns
+        var bundle = UsageTimeRangeSnapshotBundle(
+            referenceDate: now,
+            day24h: .empty(timeRange: .day24h),
+            days7: .empty(timeRange: .days7),
+            days30: .empty(timeRange: .days30),
+            all: .empty(timeRange: .all)
+        )
+        let indexBuildDuration = clock.measure {
+            let index = UsageAggregator.prepareIndex(
+                turns: turns,
+                catalog: BundledPricingSnapshot.defaultCatalog,
+                calendar: utcCalendar(),
+                assumeDeduplicated: true
+            )
+            bundle = index.aggregateAllRanges(now: now)
+        }
+        #expect(bundle.all == snapshot)
+        #expect(bundle.day24h.totalRequests <= bundle.days7.totalRequests)
+        #expect(bundle.days7.totalRequests <= bundle.days30.totalRequests)
+        #expect(bundle.days30.totalRequests <= bundle.all.totalRequests)
+        #expect(indexBuildDuration < .seconds(3), "20k prepared index + 4-range bundle took \(indexBuildDuration)")
+
+        // Verify 20,000-record costDescending & timedOnly sort performance gate
+        var sortedByCost: [UsageRequestRecord] = []
+        let costSortDuration = clock.measure {
+            sortedByCost = UsageAggregator.filterAndSortRequests(
+                snapshot.requests,
+                modelFamilyID: nil,
+                timingFilter: .all,
+                sortKey: .costDescending
+            )
+        }
+        #expect(sortedByCost.count == 20_000)
+        #expect(costSortDuration < .milliseconds(500), "20k costDescending sort took \(costSortDuration), expected < 500ms in Debug")
+
+        // Simulate 100 rapid 24H/7D/30D/All switches from precomputed bundle + O(log N) boundary count checks
+        var switchChecksum = 0
+        let switchDuration = clock.measure {
+            let ranges = UsageTimeRange.allCases
+            for i in 0..<100 {
+                let s = bundle[ranges[i % ranges.count]]
+                switchChecksum &+= s.totalRequests
+            }
+        }
+        #expect(switchChecksum > 0)
+        #expect(switchDuration < .milliseconds(20), "100 precomputed range switches took \(switchDuration), expected < 20ms")
+    }
+
+    @Test("Property: UsagePreparedIndex.aggregateAllRanges matches UsageAggregator.aggregate bit-for-bit across all 4 ranges, nil/future/boundary timestamps, and DST transitions")
+    func testPreparedIndexMatchesAggregateBitForBit() throws {
+        var rng = SplitMix64(seed: 0xABCD_EF01_2345_6789)
+        let catalog = BundledPricingSnapshot.defaultCatalog
+
+        // Include DST-observing calendar (America/Los_Angeles around 2026-11-01 fall-back & 2026-03-08 spring-forward)
+        var dstCalendar = Calendar(identifier: .gregorian)
+        dstCalendar.timeZone = try #require(TimeZone(identifier: "America/Los_Angeles"))
+        let calendars: [Calendar] = [utcCalendar(), dstCalendar]
+        let anchors: [Date] = [
+            Date(timeIntervalSince1970: 1_796_200_000), // 2026-12-02
+            Date(timeIntervalSince1970: 1_793_620_800)  // 2026-11-02 (spans Nov 1 DST fall-back)
+        ]
+
+        let modelPool = [
+            "gemini-4-neon",
+            "gemini-4-argon-high",
+            "claude-opus-4-6-thinking",
+            "claude-sonnet-4-5",
+            "gemini-3.8-flash-tiered",
+            "gemini-default",
+            "custom-uncatalogued-v2"
+        ]
+
+        for trial in 0..<80 {
+            let cal = calendars[trial % calendars.count]
+            let anchor = anchors[trial % anchors.count]
+            let turnCount = rng.nextInt(in: 0...45)
+            var turns: [RawUsageTurn] = []
+            turns.reserveCapacity(turnCount + 6)
+
+            // Inject boundary edge cases: exact cutoffs, future timestamp, nil timestamp, empty turn, duplicate TurnKey
+            if trial % 4 == 0 {
+                let c24 = try #require(UsageTimeRange.day24h.cutoffDate(relativeTo: anchor))
+                let c7 = try #require(UsageTimeRange.days7.cutoffDate(relativeTo: anchor))
+                let c30 = try #require(UsageTimeRange.days30.cutoffDate(relativeTo: anchor))
+                turns.append(RawUsageTurn(conversationID: "edge", stepIndex: 1, timestamp: c24, rawModelID: "gemini-4-neon", inputTokens: 1_000, outputTokens: 200))
+                turns.append(RawUsageTurn(conversationID: "edge", stepIndex: 2, timestamp: c24.addingTimeInterval(-1), rawModelID: "gemini-4-neon", inputTokens: 1_000, outputTokens: 200))
+                turns.append(RawUsageTurn(conversationID: "edge", stepIndex: 3, timestamp: c7, rawModelID: "claude-opus-4-6", inputTokens: 2_000, outputTokens: 300))
+                turns.append(RawUsageTurn(conversationID: "edge", stepIndex: 4, timestamp: c30, rawModelID: "gemini-4-argon", inputTokens: 3_000, outputTokens: 400))
+                turns.append(RawUsageTurn(conversationID: "edge", stepIndex: 5, timestamp: anchor.addingTimeInterval(3_600), rawModelID: "gemini-4-neon", inputTokens: 500, outputTokens: 100))
+                turns.append(RawUsageTurn(conversationID: "edge", stepIndex: 6, timestamp: nil, rawModelID: "gemini-4-neon", inputTokens: 700, outputTokens: 150))
+                turns.append(RawUsageTurn(conversationID: "edge", stepIndex: 7, timestamp: anchor, rawModelID: "gemini-4-neon", inputTokens: 0, outputTokens: 0))
+            }
+
+            for i in 0..<turnCount {
+                let kind = rng.nextInt(in: 0...19)
+                let ts: Date? = if kind == 0 {
+                    nil
+                } else if kind == 1 {
+                    anchor.addingTimeInterval(Double(rng.nextInt(in: 60...7_200)))
+                } else {
+                    anchor.addingTimeInterval(-Double(rng.nextInt(in: 0...(40 * 86_400))))
+                }
+                let hasNative = rng.nextBool()
+                let output = Int64(rng.nextInt(in: 0...3_000))
+                turns.append(
+                    RawUsageTurn(
+                        conversationID: "c-\(trial)-\(i / 5)",
+                        stepIndex: i % 5,
+                        timestamp: ts,
+                        rawModelID: rng.pick(from: modelPool),
+                        inputTokens: Int64(rng.nextInt(in: 0...250_000)),
+                        outputTokens: output,
+                        thinkingTokens: output > 0 ? Int64(rng.nextInt(in: 0...Int(output))) : 0,
+                        cacheReadTokens: Int64(rng.nextInt(in: 0...150_000)),
+                        cacheWriteTokens: Int64(rng.nextInt(in: 0...15_000)),
+                        cacheWrite1hTokens: Int64(rng.nextInt(in: 0...5_000)),
+                        ttftMs: hasNative ? Int64(rng.nextInt(in: 50...5_000)) : nil,
+                        streamingMs: hasNative ? Int64(rng.nextInt(in: 50...20_000)) : nil,
+                        hasNativeTiming: hasNative,
+                        hasExplicitCacheFields: rng.nextBool(),
+                        source: hasNative ? .sqliteProtobuf : .transcriptJSONL
+                    )
+                )
+            }
+
+            let index = UsageAggregator.prepareIndex(
+                turns: turns,
+                catalog: catalog,
+                calendar: cal,
+                assumeDeduplicated: false
+            )
+            let bundle = index.aggregateAllRanges(now: anchor)
+
+            // Also verify `assumeDeduplicated: true` on explicitly deduplicated turns produces identical results
+            let dedupTurns = UsageAggregator.deduplicateTurns(turns)
+            let dedupIndex = UsageAggregator.prepareIndex(
+                turns: dedupTurns,
+                catalog: catalog,
+                calendar: cal,
+                assumeDeduplicated: true
+            )
+            let dedupBundle = dedupIndex.aggregateAllRanges(now: anchor)
+            #expect(dedupBundle == bundle)
+
+            for range in UsageTimeRange.allCases {
+                let direct = UsageAggregator.aggregate(
+                    turns: turns,
+                    catalog: catalog,
+                    timeRange: range,
+                    now: anchor,
+                    calendar: cal
+                )
+                let single = index.aggregate(timeRange: range, now: anchor)
+                let fromBundle = bundle[range]
+                #expect(fromBundle == direct, "Bundle mismatch for \(range) on trial \(trial)")
+                #expect(single == direct, "Single-range index mismatch for \(range) on trial \(trial)")
+
+                // Verify O(1) prefix window membership lookup matches snapshot.requests exactly
+                let expectedKeys = Set(direct.requests.map(\.turnKey))
+                let windowCount = index.windowCount(for: range, now: anchor)
+                #expect(windowCount == direct.requests.count)
+                #expect(bundle.windowCounts[range] == windowCount)
+                #expect(index.windowCounts(now: anchor)[range] == windowCount)
+                for rec in index.records {
+                    let found = index.record(for: rec.turnKey, inWindowCount: windowCount)
+                    if expectedKeys.contains(rec.turnKey) {
+                        #expect(found == rec)
+                    } else {
+                        #expect(found == nil)
+                    }
+                }
+            }
+        }
+    }
+
+    @Test("Property: O(N) 3-way quickselect exactMedian matches reference full-sort median across 200 random & adversarial trials")
+    func testExactMedianMatchesFullSortAcrossRandomAndAdversarialInputs() {
+        var rng = SplitMix64(seed: 0x1234_5678_9ABC_DEF0)
+
+        func referenceMedian(_ values: [Int64]) -> Double? {
+            guard !values.isEmpty else { return nil }
+            let sorted = values.sorted()
+            let n = sorted.count
+            if n % 2 == 1 {
+                return Double(sorted[n / 2])
+            }
+            return (Double(sorted[(n / 2) - 1]) + Double(sorted[n / 2])) / 2.0
+        }
+
+        // Deterministic adversarial vectors: empty, tiny, all-equal, sorted, reverse-sorted, extremes
+        let adversarial: [[Int64]] = [
+            [],
+            [42],
+            [10, 20],
+            [20, 10],
+            Array(repeating: 777, count: 64),
+            Array(repeating: 777, count: 65),
+            Array(0..<100).map(Int64.init),
+            Array(0..<100).reversed().map(Int64.init),
+            Array(repeating: Int64.max, count: 40) + Array(repeating: Int64.min, count: 40),
+            (0..<128).map { Int64($0 % 3) }
+        ]
+        for samples in adversarial {
+            #expect(UsageAggregator.exactMedian(of: samples) == referenceMedian(samples))
+        }
+
+        for trial in 0..<200 {
+            let count = rng.nextInt(in: 1...180)
+            let rangeMax = (trial % 4 == 0) ? 5 : 100_000
+            var samples: [Int64] = []
+            samples.reserveCapacity(count)
+            for _ in 0..<count {
+                samples.append(Int64(rng.nextInt(in: 0...rangeMax)))
+            }
+            let actual = UsageAggregator.exactMedian(of: samples)
+            let expected = referenceMedian(samples)
+            #expect(actual == expected, "Median mismatch on trial \(trial) (count=\(count))")
+        }
+    }
+
+    @Test("Property: optimized index-key sortRequests & filterAndSortRequests match exact reference ordering across all 5 sort keys and high-precision Decimals")
+    func testSortRequestsMatchesExactReferenceAcrossAllKeysAndDecimalPrecision() {
+        var rng = SplitMix64(seed: 0xFEED_FACE_CAFE_BABE)
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+
+        let trickyDecimals: [Decimal?] = [
+            nil,
+            Decimal(0),
+            Decimal(string: "1.0000000000000001")!,
+            Decimal(string: "1.0000000000000002")!,
+            Decimal(string: "0.0000000001")!,
+            Decimal(string: "0.0000000002")!,
+            Decimal(string: "12.345678")!
+        ]
+
+        var records: [UsageRequestRecord] = []
+        records.reserveCapacity(120)
+        for i in 0..<120 {
+            let cost = trickyDecimals[rng.nextInt(in: 0...(trickyDecimals.count - 1))]
+            let speed: Double? = rng.nextBool() ? Double(rng.nextInt(in: 10...200)) + 0.25 : nil
+            let cache: Double? = rng.nextBool() ? Double(rng.nextInt(in: 0...100)) / 100.0 : nil
+            let ts: Date? = (i % 9 == 0) ? nil : anchor.addingTimeInterval(-Double(rng.nextInt(in: 0...50) * 60))
+            let family = (i % 3 == 0) ? "gemini-4-neon" : ((i % 3 == 1) ? "claude-opus-4-6" : "gemini-4-argon")
+            let breakdown = TurnCostBreakdown(
+                totalUSD: cost,
+                inputUSD: cost ?? 0,
+                outputUSD: 0,
+                cacheReadUSD: 0,
+                cacheWrite5mUSD: 0,
+                cacheWrite1hUSD: 0,
+                usedAboveThresholdRates: false,
+                provenance: cost == nil ? .unpriced : .priced(.bundled)
+            )
+            records.append(
+                UsageRequestRecord(
+                    turnKey: TurnKey(conversationID: "conv-\(i % 17)", stepIndex: i),
+                    timestamp: ts,
+                    canonicalFamilyID: family,
+                    displayName: family,
+                    rawModelID: family,
+                    inputTokens: Int64(rng.nextInt(in: 100...50_000)),
+                    outputTokens: Int64(rng.nextInt(in: 10...2_000)),
+                    thinkingTokens: nil,
+                    cacheReadTokens: 0,
+                    cacheWrite5mTokens: 0,
+                    cacheWrite1hTokens: 0,
+                    totalPromptTokens: 1_000,
+                    totalTokens: Int64(rng.nextInt(in: 1...20)) * 100,
+                    cacheHitRate: cache,
+                    ttftMs: speed == nil ? nil : 500,
+                    streamingMs: speed == nil ? nil : 2_000,
+                    totalDurationMs: speed == nil ? nil : 2_500,
+                    decodeTokensPerSecond: speed,
+                    e2eTokensPerSecond: speed,
+                    speedExclusionReason: speed == nil ? .noNativeTiming : nil,
+                    costBreakdown: breakdown,
+                    source: .sqliteProtobuf,
+                    responseID: nil
+                )
+            )
+        }
+
+        func optDesc<T: Comparable>(_ l: T?, _ r: T?) -> Bool? {
+            switch (l, r) {
+            case (.some(let a), .some(let b)): return a == b ? nil : a > b
+            case (.some, .none): return true
+            case (.none, .some): return false
+            case (.none, .none): return nil
+            }
+        }
+
+        func referenceSort(_ input: [UsageRequestRecord], by key: UsageRequestSortKey) -> [UsageRequestRecord] {
+            input.sorted { lhs, rhs in
+                switch key {
+                case .timeDescending:
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                case .decodeSpeedDescending:
+                    if let c = optDesc(lhs.decodeTokensPerSecond, rhs.decodeTokensPerSecond) { return c }
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                case .cacheHitRateDescending:
+                    if let c = optDesc(lhs.cacheHitRate, rhs.cacheHitRate) { return c }
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                case .tokensDescending:
+                    if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                case .costDescending:
+                    if let c = optDesc(lhs.totalCostUSD, rhs.totalCostUSD) { return c }
+                    if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                }
+            }
+        }
+
+        let modelFilters: [String?] = [nil, "gemini-4-neon", "claude-opus-4-6"]
+        let timingFilters: [UsageRequestTimingFilter] = [.all, .timedOnly]
+
+        for sortKey in UsageRequestSortKey.allCases {
+            let actualAll = UsageAggregator.sortRequests(records, by: sortKey)
+            let expectedAll = referenceSort(records, by: sortKey)
+            #expect(actualAll.map(\.turnKey) == expectedAll.map(\.turnKey), "sortRequests mismatch for \(sortKey)")
+
+            for mf in modelFilters {
+                for tf in timingFilters {
+                    let preFiltered = records.filter { rec in
+                        if let mf, rec.canonicalFamilyID != mf { return false }
+                        if tf == .timedOnly && rec.decodeTokensPerSecond == nil { return false }
+                        return true
+                    }
+                    let expected = referenceSort(preFiltered, by: sortKey)
+                    let actual = UsageAggregator.filterAndSortRequests(
+                        records,
+                        modelFamilyID: mf,
+                        timingFilter: tf,
+                        sortKey: sortKey,
+                        assumePreSortedByTimeDescending: false
+                    )
+                    #expect(actual.map(\.turnKey) == expected.map(\.turnKey), "filterAndSort mismatch for \(sortKey)/\(String(describing: mf))/\(tf)")
+                }
+            }
+        }
+    }
+
+    @Test("Targeted partial reslice (resliceChangedRanges) matches direct aggregate across 24H/7D/30D/All, empty 24H drain, simultaneous multi-cutoff drift, and backward clock jumps")
+    func testResliceChangedRangesExactEquivalenceAndTargeted24HWork() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let t0 = Date(timeIntervalSince1970: 1_796_200_000)
+
+        func snapshotMetricsEqual(_ lhs: UsageAggregateSnapshot, _ rhs: UsageAggregateSnapshot) -> Bool {
+            lhs.timeRange == rhs.timeRange
+                && lhs.totalRequests == rhs.totalRequests
+                && lhs.pricedRequests == rhs.pricedRequests
+                && lhs.unpricedRequests == rhs.unpricedRequests
+                && lhs.totalInputTokens == rhs.totalInputTokens
+                && lhs.totalOutputTokens == rhs.totalOutputTokens
+                && lhs.totalThinkingTokens == rhs.totalThinkingTokens
+                && lhs.totalCacheReadTokens == rhs.totalCacheReadTokens
+                && lhs.totalCacheWrite5mTokens == rhs.totalCacheWrite5mTokens
+                && lhs.totalCacheWrite1hTokens == rhs.totalCacheWrite1hTokens
+                && lhs.overallCacheHitRate == rhs.overallCacheHitRate
+                && lhs.weightedDecodeTokensPerSecond == rhs.weightedDecodeTokensPerSecond
+                && lhs.weightedE2ETokensPerSecond == rhs.weightedE2ETokensPerSecond
+                && lhs.medianTTFTMs == rhs.medianTTFTMs
+                && lhs.totalCostUSD == rhs.totalCostUSD
+                && lhs.models == rhs.models
+                && lhs.dailyBuckets == rhs.dailyBuckets
+                && lhs.requests == rhs.requests
+        }
+
+        // Construct turns spanning exact 24H, 7D, 30D, and >30D boundaries so advancing `now`
+        // drifts multiple windows simultaneously.
+        var turns: [RawUsageTurn] = []
+        // 5 turns well inside 24H (-1h..-5h)
+        for i in 0..<5 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "recent-24h",
+                    stepIndex: i + 1,
+                    timestamp: t0.addingTimeInterval(-Double((i + 1) * 3_600)),
+                    rawModelID: i % 2 == 0 ? "gemini-4-neon" : "claude-opus-4-6",
+                    inputTokens: 1_500 + Int64(i * 100),
+                    outputTokens: 300 + Int64(i * 40),
+                    cacheReadTokens: 12_000,
+                    ttftMs: 500 + Int64(i * 50),
+                    streamingMs: 2_500 + Int64(i * 200),
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true
+                )
+            )
+        }
+        // 2 turns right inside 24H at t0 (-24h + 30s, -24h + 60s) -> age out of 24H at t0 + 120s
+        for i in 0..<2 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "edge-24h",
+                    stepIndex: i + 1,
+                    timestamp: t0.addingTimeInterval(-86_400 + Double((i + 1) * 30)),
+                    rawModelID: "gemini-4-argon",
+                    inputTokens: 2_000,
+                    outputTokens: 400,
+                    cacheReadTokens: 8_000,
+                    ttftMs: 700,
+                    streamingMs: 3_000,
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true
+                )
+            )
+        }
+        // 1 turn right inside 7D at t0 (-7d + 45s) -> ages out of 7D at t0 + 120s
+        turns.append(
+            RawUsageTurn(
+                conversationID: "edge-7d",
+                stepIndex: 1,
+                timestamp: t0.addingTimeInterval(-7 * 86_400 + 45),
+                rawModelID: "claude-sonnet-4-6",
+                inputTokens: 3_000,
+                outputTokens: 500,
+                cacheReadTokens: 15_000,
+                ttftMs: 900,
+                streamingMs: 4_000,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true
+            )
+        )
+        // 1 turn right inside 30D at t0 (-30d + 45s) -> ages out of 30D at t0 + 120s
+        turns.append(
+            RawUsageTurn(
+                conversationID: "edge-30d",
+                stepIndex: 1,
+                timestamp: t0.addingTimeInterval(-30 * 86_400 + 45),
+                rawModelID: "gemini-4-hydrogen",
+                inputTokens: 4_000,
+                outputTokens: 600,
+                cacheReadTokens: 20_000,
+                ttftMs: 650,
+                streamingMs: 3_500,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true
+            )
+        )
+        // 3 turns in All only (-45d)
+        for i in 0..<3 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "old-all",
+                    stepIndex: i + 1,
+                    timestamp: t0.addingTimeInterval(-Double((45 + i) * 86_400)),
+                    rawModelID: "gemini-4-neon",
+                    inputTokens: 1_000,
+                    outputTokens: 200,
+                    cacheReadTokens: 5_000,
+                    ttftMs: 400,
+                    streamingMs: 2_000,
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true
+                )
+            )
+        }
+
+        let index = UsageAggregator.prepareIndex(turns: turns, catalog: catalog, calendar: cal)
+        let bundleT0 = index.aggregateAllRanges(now: t0)
+        #expect(bundleT0.windowCounts == UsageTimeRangeWindowCounts(day24h: 7, days7: 8, days30: 9, all: 12))
+
+        // Advance clock by 120s: 24H drops 7->5, 7D drops 8->7, 30D drops 9->8, All stays 12.
+        let t1 = t0.addingTimeInterval(120)
+        let liveT1 = index.windowCounts(now: t1)
+        #expect(liveT1 == UsageTimeRangeWindowCounts(day24h: 5, days7: 7, days30: 8, all: 12))
+
+        // 1. Targeted 24H reslice (`upTo: .day24h`) scans ONLY 5 records (NOT 7, 8, or 12!)
+        let work24hOnly = UsagePreparedIndex.resliceWorkCount(from: bundleT0.windowCounts, to: liveT1, upTo: .day24h)
+        #expect(work24hOnly == 5)
+        let bundleAfter24h = index.resliceChangedRanges(from: bundleT0, now: t1, upTo: .day24h)
+        let direct24hT1 = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: .day24h, now: t1, calendar: cal)
+        #expect(bundleAfter24h.day24h == direct24hT1)
+        // Larger ranges remain untouched and preserve their prior windowCounts so future clicks still detect drift!
+        #expect(bundleAfter24h.days7 == bundleT0.days7)
+        #expect(bundleAfter24h.days30 == bundleT0.days30)
+        #expect(bundleAfter24h.all == bundleT0.all)
+
+        // 2. Subsequent click on 7D (`upTo: .days7`) detects 7D drift (8->7) and skips 24H (already 5==5) & 30D/All!
+        let work7d = UsagePreparedIndex.resliceWorkCount(from: bundleAfter24h.windowCounts, to: liveT1, upTo: .days7)
+        #expect(work7d == 7)
+        let bundleAfter7d = index.resliceChangedRanges(from: bundleAfter24h, now: t1, upTo: .days7)
+        let direct7dT1 = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: .days7, now: t1, calendar: cal)
+        #expect(bundleAfter7d.days7 == direct7dT1)
+        #expect(bundleAfter7d.day24h == bundleAfter24h.day24h)
+        #expect(bundleAfter7d.days30 == bundleT0.days30)
+
+        // 3. Subsequent click on 30D (`upTo: .days30`) detects 30D drift (9->8) and preserves All (12==12)
+        let work30d = UsagePreparedIndex.resliceWorkCount(from: bundleAfter7d.windowCounts, to: liveT1, upTo: .days30)
+        #expect(work30d == 8)
+        let bundleAfter30d = index.resliceChangedRanges(from: bundleAfter7d, now: t1, upTo: .days30)
+        let direct30dT1 = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: .days30, now: t1, calendar: cal)
+        #expect(bundleAfter30d.days30 == direct30dT1)
+        #expect(bundleAfter30d.all == bundleT0.all)
+        // Now zero work remains across all 4 ranges at t1!
+        #expect(UsagePreparedIndex.resliceWorkCount(from: bundleAfter30d.windowCounts, to: liveT1, upTo: .all) == 0)
+
+        // 4. Advance clock by 25h so 24H drains completely to 0 (empty 24H edge case)
+        let tEmpty24h = t0.addingTimeInterval(25 * 3_600)
+        let bundleEmpty24h = index.resliceChangedRanges(from: bundleAfter30d, now: tEmpty24h, upTo: .day24h)
+        #expect(bundleEmpty24h.day24h.isEmpty)
+        #expect(bundleEmpty24h.day24h.totalRequests == 0)
+        #expect(bundleEmpty24h.days7 == bundleAfter30d.days7)
+
+        // 5. Backward clock jump (NTP adjustment back to t0): resliceChangedRanges recovers all 7 turns in 24H!
+        let bundleBack = index.resliceChangedRanges(from: bundleEmpty24h, now: t0, upTo: .all)
+        for range in UsageTimeRange.allCases {
+            let direct = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: range, now: t0, calendar: cal)
+            #expect(snapshotMetricsEqual(bundleBack[range], direct), "Backward-clock reslice mismatch for \(range)")
+        }
+
+        // 6. Verify O(1) preparedPricing lookup on UsagePreparedIndex matches catalog.resolvePricing
+        for summary in bundleT0.all.models {
+            let fast = index.resolvePricing(forFamilyID: summary.canonicalFamilyID, at: summary.latestPricedTimestamp)
+            let direct = catalog.resolvePricing(for: summary.canonicalFamilyID, displayLabel: summary.displayName, at: summary.latestPricedTimestamp)
+            #expect(fast == direct)
+        }
+    }
+
+    @Test("Performance gate: single-model dominance (20,000 turns on 1 model) stays O(N) zero-CoW and 24H-only drift reslice avoids full-index scan")
+    func testSingleModelDominanceZeroCoWAndFast24HPartialReslice() {
+        let now = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+        let catalog = BundledPricingSnapshot.defaultCatalog
+
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(20_000)
+        // 300 turns inside 24H (spread so advancing clock by 5 minutes ages out a few 24H turns)
+        for i in 0..<300 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "single-24h-\(i / 20)",
+                    stepIndex: (i % 20) + 1,
+                    timestamp: now.addingTimeInterval(-Double(i * 288)),
+                    rawModelID: "gemini-4-neon-xhigh",
+                    displayLabel: "Gemini 4 Neon (XHigh)",
+                    inputTokens: 4_000,
+                    outputTokens: 600,
+                    cacheReadTokens: 40_000,
+                    ttftMs: Int64(500 + (i % 1_000)),
+                    streamingMs: Int64(3_000 + (i % 5_000)),
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true
+                )
+            )
+        }
+        // 19,700 older turns on the SAME single model family (2d..45d ago)
+        for i in 0..<19_700 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "single-hist-\(i / 40)",
+                    stepIndex: (i % 40) + 1,
+                    timestamp: now.addingTimeInterval(-Double(2 * 86_400 + i * 180)),
+                    rawModelID: "gemini-4-neon-xhigh",
+                    displayLabel: "Gemini 4 Neon (XHigh)",
+                    inputTokens: 4_000,
+                    outputTokens: 600,
+                    cacheReadTokens: 40_000,
+                    ttftMs: Int64(500 + (i % 1_000)),
+                    streamingMs: Int64(3_000 + (i % 5_000)),
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true
+                )
+            )
+        }
+
+        let clock = ContinuousClock()
+        var index = UsageAggregator.prepareIndex(turns: [], catalog: catalog, calendar: cal)
+        var bundle = UsageTimeRangeSnapshotBundle(
+            referenceDate: now,
+            day24h: .empty(timeRange: .day24h),
+            days7: .empty(timeRange: .days7),
+            days30: .empty(timeRange: .days30),
+            all: .empty(timeRange: .all)
+        )
+
+        let buildElapsed = clock.measure {
+            index = UsageAggregator.prepareIndex(
+                turns: turns,
+                catalog: catalog,
+                calendar: cal,
+                assumeDeduplicated: true
+            )
+            bundle = index.aggregateAllRanges(now: now)
+        }
+        #expect(bundle.all.totalRequests == 20_000)
+        #expect(bundle.all.models.count == 1)
+        #expect(bundle.day24h.totalRequests == 300)
+        #expect(buildElapsed < .seconds(2), "Single-model 20k build+bundle took \(buildElapsed), expected < 2s in Debug")
+
+        // Perform 20 consecutive 24H-only drift reslices (`upTo: .day24h`) across a 20k-turn index:
+        // must scan only ~300 records per drift and finish well under 80ms total in Debug!
+        var latestBundle = bundle
+        let driftResliceElapsed = clock.measure {
+            for step in 1...20 {
+                let steppedNow = now.addingTimeInterval(Double(step * 300))
+                latestBundle = index.resliceChangedRanges(from: latestBundle, now: steppedNow, upTo: .day24h)
+            }
+        }
+        #expect(latestBundle.day24h.totalRequests < 300)
+        #expect(latestBundle.all.totalRequests == 20_000)
+        #expect(driftResliceElapsed < .milliseconds(80), "20x 24H-only partial reslices over 20k index took \(driftResliceElapsed), expected < 80ms in Debug")
+    }
 }

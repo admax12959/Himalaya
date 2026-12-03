@@ -42,6 +42,28 @@ public enum AppUpdateProxyPolicy: String, Codable, CaseIterable, Sendable, Equat
     case systemDirect
 }
 
+/// Configurable auto-refresh cadence for the Usage workspace while visible and window-active.
+public enum UsageRefreshInterval: String, Codable, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
+    case off
+    case seconds5
+    case seconds10
+    case seconds30
+    case seconds60
+
+    public var id: String { rawValue }
+
+    /// Auto-refresh interval in seconds, or `nil` when manual-only (`.off`).
+    public var intervalSeconds: Int? {
+        switch self {
+        case .off: return nil
+        case .seconds5: return 5
+        case .seconds10: return 10
+        case .seconds30: return 30
+        case .seconds60: return 60
+        }
+    }
+}
+
 public struct AppPreferences: Codable, Sendable, Equatable {
     public var appearance: AppAppearance
     public var palette: AccentPalette
@@ -53,6 +75,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var autoCheckForUpdates: Bool
     public var autoDownloadUpdates: Bool
     public var updateProxyPolicy: AppUpdateProxyPolicy
+    public var usageRefreshInterval: UsageRefreshInterval
 
     public init(
         appearance: AppAppearance = .system,
@@ -64,7 +87,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         logLevel: AppLogLevel = .info,
         autoCheckForUpdates: Bool = true,
         autoDownloadUpdates: Bool = true,
-        updateProxyPolicy: AppUpdateProxyPolicy = .automatic
+        updateProxyPolicy: AppUpdateProxyPolicy = .automatic,
+        usageRefreshInterval: UsageRefreshInterval = .seconds60
     ) {
         self.appearance = appearance
         self.palette = palette
@@ -76,6 +100,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.autoCheckForUpdates = autoCheckForUpdates
         self.autoDownloadUpdates = autoDownloadUpdates
         self.updateProxyPolicy = updateProxyPolicy
+        self.usageRefreshInterval = usageRefreshInterval
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -89,6 +114,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         case autoCheckForUpdates
         case autoDownloadUpdates
         case updateProxyPolicy
+        case usageRefreshInterval
     }
 
     public init(from decoder: any Decoder) throws {
@@ -106,6 +132,11 @@ public struct AppPreferences: Codable, Sendable, Equatable {
             self.updateProxyPolicy = AppUpdateProxyPolicy(rawValue: rawPolicy) ?? .automatic
         } else {
             self.updateProxyPolicy = .automatic
+        }
+        if let rawInterval = try c.decodeIfPresent(String.self, forKey: .usageRefreshInterval) {
+            self.usageRefreshInterval = UsageRefreshInterval(rawValue: rawInterval) ?? .seconds60
+        } else {
+            self.usageRefreshInterval = .seconds60
         }
     }
 }
