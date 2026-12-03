@@ -513,7 +513,7 @@ struct InfraContractTests {
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
             ]
         )
-        #expect(mixedPlan.environment.count == 8)
+        #expect(mixedPlan.environment.count == 9)
         #expect(mixedPlan.environment["ALL_PROXY"] == "socks5h://127.0.0.1:7897")
         #expect(mixedPlan.environment["all_proxy"] == "socks5h://127.0.0.1:7897")
         #expect(mixedPlan.environment["HTTP_PROXY"] == "http://127.0.0.1:7897")
@@ -522,6 +522,7 @@ struct InfraContractTests {
         #expect(mixedPlan.environment["https_proxy"] == "http://127.0.0.1:7897")
         #expect(mixedPlan.environment["NO_PROXY"] == customNoProxy)
         #expect(mixedPlan.environment["no_proxy"] == customNoProxy)
+        #expect(mixedPlan.environment["NODE_USE_ENV_PROXY"] == "1")
 
         // 2. Split mode + blockUDP = false
         let splitCfg = ProxyConfig(
@@ -970,9 +971,9 @@ struct InfraContractTests {
         #expect(!diskLogText.contains(secretPublicIPv4), "Plaintext egress IP leaked in disk log")
         #expect(diskLogText.contains("region=US"))
 
-        // 2. Scenario B: Restricted region (CN via ipinfo.io fallback with IPv6 address) -> .restricted (warn, not blocked)
+        // 2. Scenario B1: CN egress via ipinfo.io fallback with IPv6 -> hard-fail .blocked(.egressBlocked) + zero plaintext IP logging
         let secretPublicIPv6 = "2001:db8:85a3::42"
-        let restrictedService = NetworkDiagnosticsService(
+        let cnBlockedService = NetworkDiagnosticsService(
             conflictDetector: conflictDetector,
             proxyProbe: { _, _ in
                 ProxyHealthReport(isHealthy: true, latencyMs: 18, socksReachable: true, httpReachable: true, httpsReachable: true)
@@ -993,26 +994,76 @@ struct InfraContractTests {
                     throw HTTPClientError.insecureURL(request.url?.absoluteString ?? "")
                 }
             },
+            directBaselineProvider: { DirectEgressBaseline(ip: "101.69.10.20", countryCode: "CN") },
             systemProxyProvider: { nil },
             logCenter: logCenter
         )
 
-        let restrictedOutput = try await restrictedService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
-        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: restrictedOutput.rows) == .restricted)
-        let restrictedProbe2 = restrictedOutput.rows[DiagnosticProbeID.egressGeo.rawValue]
-        #expect(restrictedProbe2.severity == .warn)
-        #expect(restrictedProbe2.egressCountryCode == "CN")
-        #expect(restrictedProbe2.egressIP == secretPublicIPv6)
-        #expect(restrictedProbe2.detailLines.contains(where: { $0.contains("2001:db8:••••:••••") }))
+        let cnBlockedOutput = try await cnBlockedService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: cnBlockedOutput.rows) == .blocked(.egressBlocked))
+        let cnProbe2 = cnBlockedOutput.rows[DiagnosticProbeID.egressGeo.rawValue]
+        #expect(cnProbe2.severity == .fail)
+        #expect(cnProbe2.blockReason == .egressBlocked)
+        #expect(cnProbe2.egressCountryCode == "CN")
+        #expect(cnProbe2.egressIP == secretPublicIPv6)
+        #expect(cnProbe2.detailLines.contains(where: { $0.contains("2001:db8:••••:••••") }))
+        #expect(cnProbe2.detailLines.contains(where: { $0.contains("101.69.•••.•••") }))
 
         await logCenter.flushPersistence()
-        for row in restrictedOutput.rows {
+        for row in cnBlockedOutput.rows {
             #expect(!row.summary.contains(secretPublicIPv6))
-            #expect(row.detailLines.allSatisfy { !$0.contains(secretPublicIPv6) })
+            #expect(!row.summary.contains("101.69.10.20"))
+            #expect(row.detailLines.allSatisfy { !$0.contains(secretPublicIPv6) && !$0.contains("101.69.10.20") })
         }
-        let diskLogAfterRestricted = String(data: try AtomicFileStore.readData(at: logCenter.paths.appLogURL), encoding: .utf8) ?? ""
-        #expect(!diskLogAfterRestricted.contains(secretPublicIPv6))
-        #expect(diskLogAfterRestricted.contains("region=CN"))
+        let diskLogAfterCN = String(data: try AtomicFileStore.readData(at: logCenter.paths.appLogURL), encoding: .utf8) ?? ""
+        #expect(!diskLogAfterCN.contains(secretPublicIPv6))
+        #expect(!diskLogAfterCN.contains("101.69.10.20"))
+        #expect(diskLogAfterCN.contains("region=CN"))
+
+        // 3. Scenario B2: Proxy egress IP matches direct baseline IP (tunnel leak, even if loc=US) -> hard-fail .blocked(.egressBlocked)
+        let leakedDirectIP = "198.51.100.77"
+        let leakService = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 11, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=\(leakedDirectIP)\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            directBaselineProvider: { DirectEgressBaseline(ip: leakedDirectIP, countryCode: "US") },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let leakOutput = try await leakService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        let leakProbe2 = leakOutput.rows[DiagnosticProbeID.egressGeo.rawValue]
+        #expect(leakProbe2.severity == .fail)
+        #expect(leakProbe2.blockReason == .egressBlocked)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: leakOutput.rows) == .blocked(.egressBlocked))
+        #expect(leakProbe2.detailLines.allSatisfy { !$0.contains(leakedDirectIP) })
+
+        // 4. Scenario B3: Non-CN restricted region (HK) with distinct egress IP -> .restricted (.warn)
+        let restrictedService = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 15, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.88\nloc=HK\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            directBaselineProvider: { DirectEgressBaseline(ip: "101.69.10.20", countryCode: "CN") },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let restrictedOutput = try await restrictedService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: restrictedOutput.rows) == .restricted)
+        #expect(restrictedOutput.rows[DiagnosticProbeID.egressGeo.rawValue].severity == .warn)
+        #expect(restrictedOutput.rows[DiagnosticProbeID.egressGeo.rawValue].egressCountryCode == "HK")
     }
 
     @Test("18. NetworkDiagnosticsService offline contract: unreachable short-circuit skips 2-4 in order & still runs 5, HTTP-only blocks + DNS fail/warn, single-instance conflict blocks")
@@ -1100,11 +1151,11 @@ struct InfraContractTests {
         #expect(observedTransports.withLock { $0 } == [.httpConnect, .httpConnect, .httpConnect])
         #expect(NetworkDiagnosticsMachine.reduceVerdict(from: httpOnlyOut.rows) == .blocked(.httpOnlyPort))
 
-        // Scenario D2: SOCKS5 works, but blockUDP=false & NO_PROXY accidentally covers googleapis.com -> Probe 4 .warn
+        // Scenario D2: SOCKS5 works, but blockUDP=false & NO_PROXY accidentally covers googleapis.com -> Probe 4 hard-fail (.policyViolation)
         var leakyCfg = cfg
         leakyCfg.blockUDP = false
         leakyCfg.noProxy = "localhost,127.0.0.1,.googleapis.com"
-        let dnsWarnService = NetworkDiagnosticsService(
+        let dnsFailService = NetworkDiagnosticsService(
             conflictDetector: clearDetector,
             proxyProbe: { _, _ in
                 ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true)
@@ -1118,11 +1169,12 @@ struct InfraContractTests {
             systemProxyProvider: { nil },
             logCenter: logCenter
         )
-        let dnsWarnOut = try await dnsWarnService.runDiagnostics(context: NetworkDiagnosticsContext(config: leakyCfg))
-        let probe4Warn = dnsWarnOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue]
-        #expect(probe4Warn.severity == .warn)
-        #expect(probe4Warn.detailLines.contains(where: { $0.contains("NO_PROXY conflict") && $0.contains("googleapis.com") }))
-        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: dnsWarnOut.rows) == .restricted)
+        let dnsFailOut = try await dnsFailService.runDiagnostics(context: NetworkDiagnosticsContext(config: leakyCfg))
+        let probe4Fail = dnsFailOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue]
+        #expect(probe4Fail.severity == .fail)
+        #expect(probe4Fail.blockReason == .policyViolation)
+        #expect(probe4Fail.detailLines.contains(where: { $0.contains("NO_PROXY conflict") && $0.contains("googleapis.com") }))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: dnsFailOut.rows) == .blocked(.policyViolation))
 
         // Scenario E: Single-instance conflict -> Probes 1-4 pass, Probe 5 fails with .originalAppRunning
         let conflictDetector = makeSandboxConflictDetector(
@@ -1310,5 +1362,118 @@ struct InfraContractTests {
         #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-") == nil)
         #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-abc") == nil)
         #expect(OriginalAppConflictDetector.parseSingletonLockPID(from: "host-999999999999") == nil)
+    }
+
+    @Test("21. Socks5hHTTPSClient pure RFC 1928 ATYP=0x03 encoding, HTTP/1.1 framing & DirectBaselineCache 60s TTL contract")
+    func socks5hProtocolAndBaselineCacheContract() async throws {
+        // 1. Strict ATYP=0x03 remote-DNS CONNECT frame encoding
+        let frame = try Socks5hHTTPSClient.encodeSocks5hConnectRequest(host: "connectivitycheck.gstatic.com", port: 443)
+        let expectedHost = Array("connectivitycheck.gstatic.com".utf8)
+        #expect(Array(frame.prefix(5)) == [0x05, 0x01, 0x00, 0x03, UInt8(expectedHost.count)])
+        #expect(Array(frame[5..<(5 + expectedHost.count)]) == expectedHost)
+        #expect(Array(frame.suffix(2)) == [0x01, 0xBB])
+
+        // 2. HTTPS & allowlist validation
+        let target = try Socks5hHTTPSClient.validateTargetURL(
+            URL(string: "https://connectivitycheck.gstatic.com/generate_204?x=1"),
+            allowedHosts: ["connectivitycheck.gstatic.com"]
+        )
+        #expect(target.host == "connectivitycheck.gstatic.com")
+        #expect(target.port == 443)
+        #expect(target.requestTarget == "/generate_204?x=1")
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.validateTargetURL(
+                URL(string: "http://connectivitycheck.gstatic.com/generate_204"),
+                allowedHosts: ["connectivitycheck.gstatic.com"]
+            )
+        }
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.validateTargetURL(
+                URL(string: "https://evil.example.com/"),
+                allowedHosts: ["connectivitycheck.gstatic.com"]
+            )
+        }
+
+        // Percent-encoded request target & CR/LF injection protection + GET-only enforcement
+        let encodedTarget = try Socks5hHTTPSClient.validateTargetURL(
+            URL(string: "https://cloudflare.com/cdn-cgi/trace?a=hello%20world"),
+            allowedHosts: ["cloudflare.com"]
+        )
+        #expect(encodedTarget.requestTarget == "/cdn-cgi/trace?a=hello%20world")
+        #expect(try Socks5hHTTPSClient.validateHeaderValue("Himalaya-Diagnostics/1.0") == "Himalaya-Diagnostics/1.0")
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.validateHeaderValue("Bad\r\nX-Injected: 1")
+        }
+        let plainReq = URLRequest(url: URL(string: "https://cloudflare.com/cdn-cgi/trace")!)
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.buildHTTPRequestData(
+                request: plainReq,
+                targetHost: "cloudflare.com",
+                targetPort: 443,
+                requestTarget: "/bad\r\nX-Injected: 1"
+            )
+        }
+        var headReq = URLRequest(url: URL(string: "https://cloudflare.com/cdn-cgi/trace")!)
+        headReq.httpMethod = "HEAD"
+        #expect(throws: HTTPClientError.self) {
+            _ = try Socks5hHTTPSClient.buildHTTPRequestData(
+                request: headReq,
+                targetHost: "cloudflare.com",
+                targetPort: 443,
+                requestTarget: "/cdn-cgi/trace"
+            )
+        }
+
+        // 3. HTTP/1.1 response head & chunked decoding + maxBytes enforcement
+        let head204 = try #require(
+            try Socks5hHTTPSClient.parseHTTPResponseHead(
+                from: Data("HTTP/1.1 204 No Content\r\nContent-Length: 0\r\n\r\n".utf8)
+            )
+        )
+        #expect(head204.statusCode == 204)
+        #expect(head204.contentLength == 0)
+        #expect(!head204.isChunked)
+
+        let chunkedHead = try #require(
+            try Socks5hHTTPSClient.parseHTTPResponseHead(
+                from: Data("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n".utf8)
+            )
+        )
+        #expect(chunkedHead.statusCode == 200)
+        #expect(chunkedHead.isChunked)
+        #expect(chunkedHead.contentLength == nil)
+
+        let chunkedPayload = Data("5;ext=1\r\nip=1.\r\n4\r\n2.3.\r\n1\r\n4\r\n0\r\n\r\n".utf8)
+        let decoded = try Socks5hHTTPSClient.decodeChunkedBody(chunkedPayload, maxBytes: 1024)
+        #expect(decoded == .complete(Data("ip=1.2.3.4".utf8)))
+        #expect(try Socks5hHTTPSClient.decodeChunkedBody(Data("5\r\nabc".utf8), maxBytes: 1024) == .incomplete)
+        #expect(throws: HTTPClientError.responseTooLarge(limit: 4)) {
+            _ = try Socks5hHTTPSClient.decodeChunkedBody(chunkedPayload, maxBytes: 4)
+        }
+
+        // 4. DirectBaselineCache caches valid direct baseline within TTL & degrades gracefully on failure
+        let cache = DirectBaselineCache(ttl: .seconds(60))
+        let fetchCount = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let stubTransport: NetworkDiagnosticsService.HTTPTransport = { _, route, allowedHosts, _, _ in
+            #expect(route == .direct)
+            #expect(allowedHosts == ["cloudflare.com"])
+            fetchCount.withLock { $0 += 1 }
+            return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=101.69.1.2\nloc=CN\n".utf8))
+        }
+        let first = try await NetworkDiagnosticsService.fetchDirectBaseline(cache: cache, httpTransport: stubTransport)
+        let second = try await NetworkDiagnosticsService.fetchDirectBaseline(cache: cache, httpTransport: stubTransport)
+        #expect(first == DirectEgressBaseline(ip: "101.69.1.2", countryCode: "CN"))
+        #expect(second == first)
+        #expect(fetchCount.withLock { $0 } == 1)
+
+        // Direct baseline failure safely returns nil without throwing
+        let emptyCache = DirectBaselineCache(ttl: .seconds(60))
+        let failingResult = try await NetworkDiagnosticsService.fetchDirectBaseline(
+            cache: emptyCache,
+            httpTransport: { _, _, _, _, _ in
+                throw HTTPClientError.networkFailed("offline direct network")
+            }
+        )
+        #expect(failingResult == nil)
     }
 }

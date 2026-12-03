@@ -66,7 +66,8 @@ public struct DirectOriginalEngine: Sendable {
             "HTTPS_PROXY": "http://\(host):\(httpsPort)",
             "https_proxy": "http://\(host):\(httpsPort)",
             "NO_PROXY": config.noProxy,
-            "no_proxy": config.noProxy
+            "no_proxy": config.noProxy,
+            "NODE_USE_ENV_PROXY": "1"
         ]
 
         return (arguments: args, environment: env)

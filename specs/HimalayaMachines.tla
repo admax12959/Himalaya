@@ -34,7 +34,9 @@ BlockReasons == {
     "unreachable",
     "httpOnlyPort",
     "authRequired",
+    "egressBlocked",
     "internetFailed",
+    "policyViolation",
     "originalAppRunning",
     "cancelled"
 }
@@ -1020,7 +1022,9 @@ DiagFailOutcomes == {
     "fail_unreachable",
     "fail_httpOnlyPort",
     "fail_authRequired",
+    "fail_egressBlocked",
     "fail_internetFailed",
+    "fail_policyViolation",
     "fail_originalAppRunning"
 }
 DiagFinishedOutcomes == {"pass", "warn", "skipped"} \cup DiagFailOutcomes
@@ -1039,6 +1043,8 @@ DiagFailPhaseForReason(br) ==
     CASE br = "unreachable"        -> "fail_unreachable"
       [] br = "httpOnlyPort"       -> "fail_httpOnlyPort"
       [] br = "authRequired"       -> "fail_authRequired"
+      [] br = "egressBlocked"      -> "fail_egressBlocked"
+      [] br = "policyViolation"    -> "fail_policyViolation"
       [] br = "originalAppRunning" -> "fail_originalAppRunning"
       [] OTHER                     -> "fail_internetFailed"
 
@@ -1068,7 +1074,9 @@ DiagFirstFailReason(rows) ==
         IN CASE phase = "fail_unreachable"        -> "unreachable"
              [] phase = "fail_httpOnlyPort"       -> "httpOnlyPort"
              [] phase = "fail_authRequired"       -> "authRequired"
+             [] phase = "fail_egressBlocked"      -> "egressBlocked"
              [] phase = "fail_internetFailed"     -> "internetFailed"
+             [] phase = "fail_policyViolation"    -> "policyViolation"
              [] phase = "fail_originalAppRunning" -> "originalAppRunning"
              [] OTHER                             -> "internetFailed"
 

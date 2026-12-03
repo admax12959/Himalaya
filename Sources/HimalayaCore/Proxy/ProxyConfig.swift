@@ -32,7 +32,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
     public var preLaunchGateEnabled: Bool
     public var blockUDP: Bool
 
-    public static let defaultNoProxy = "localhost,127.0.0.1,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,*.local"
+    public static let defaultNoProxy = "localhost,127.0.0.1,::1,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,*.local"
 
     private static let defaultPreset: ProxyPreset = .clashVerge
     private static let defaultPortMode: ProxyPortMode = .mixed
