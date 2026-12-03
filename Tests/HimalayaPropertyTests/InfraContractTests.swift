@@ -1187,20 +1187,20 @@ struct InfraContractTests {
             logCenter: logCenter
         )
 
-        let t0 = ContinuousClock.now
         let task = Task {
             try await service.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
         }
 
-        // Wait deterministically until Probe 2 enters httpTransport, then cancel
+        // Wait deterministically until Probe 2 enters httpTransport, then measure cancellation latency
         var iterator = enteredHTTP.stream.makeAsyncIterator()
         _ = await iterator.next()
+        let cancelStartedAt = ContinuousClock.now
         task.cancel()
 
         await #expect(throws: CancellationError.self) {
             _ = try await task.value
         }
-        let elapsed = t0.duration(to: ContinuousClock.now)
+        let elapsed = cancelStartedAt.duration(to: ContinuousClock.now)
         #expect(elapsed < .seconds(2), "Cancellation took too long: \(elapsed)")
     }
 
