@@ -288,7 +288,12 @@ struct HimalayaDesktopApp: App {
             diagnosticsService: diagnosticsService,
             l10nProvider: l10nProvider
         )
-        let usageVM = UsageViewModel(proxyHub: proxyVM, paths: paths, enableIO: true)
+        let usageVM = UsageViewModel(
+            proxyHub: proxyVM,
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: true
+        )
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
         let updateVM = AppUpdateViewModel(
             proxyHub: proxyVM,
@@ -305,6 +310,9 @@ struct HimalayaDesktopApp: App {
         }
         prefs.onUpdatePreferencesChanged = { [weak updateVM] in
             updateVM?.handleUpdatePreferencesChanged()
+        }
+        prefs.onUsageRefreshIntervalChanged = { [weak usageVM] interval in
+            usageVM?.handleExternalRefreshIntervalChanged(interval)
         }
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)

@@ -887,6 +887,35 @@ struct DesignSystemContractTests {
 
         let tableBlock = try #require(structBlock(named: "private struct UsageModelsTableSectionView", in: viewSource))
         #expect(tableBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageModelsTableSectionView must virtualize model rows with LazyVStack")
+
+        // Per-request virtualization, detail sheet, and refresh interval contracts
+        let reqTableSource = try String(contentsOf: usageDir.appendingPathComponent("UsageRequestTableView.swift"), encoding: .utf8)
+        let reqSheetSource = try String(contentsOf: usageDir.appendingPathComponent("UsageRequestDetailSheet.swift"), encoding: .utf8)
+        #expect(reqTableSource.contains("NSTableView"), "UsageRequestTableView must virtualize per-request rows with AppKit NSTableView")
+        #expect(reqTableSource.contains("usesAutomaticRowHeights = false"), "UsageRequestTableView must enforce fixed row height")
+        #expect(reqTableSource.contains("HimalayaOverlayScroller.enforce("), "UsageRequestTableView must enforce overlay scrollers")
+        #expect(!reqTableSource.contains("NSHostingView"), "UsageRequestTableView cells must stay pure AppKit without NSHostingView")
+        #expect(!reqTableSource.contains("NumberFormatter") && !reqTableSource.contains("DateFormatter"))
+        #expect(reqSheetSource.contains("HimalayaSheetChrome("), "UsageRequestDetailSheet must use unified HimalayaSheetChrome")
+        #expect(!reqSheetSource.contains("NumberFormatter") && !reqSheetSource.contains("DateFormatter"))
+        #expect(!vmSource.contains("DateFormatter"), "UsageViewModel must use pure-Swift zero-ICU date formatting")
+        #expect(viewSource.contains("UsageRefreshIntervalMenuView("), "UsageModuleView must expose selectable refresh interval")
+
+        let extraInteractiveTargets = [
+            "private struct UsageModelFilterMenuPill",
+            "private struct UsageTimedOnlyToggleButton"
+        ]
+        for marker in extraInteractiveTargets {
+            let block = try #require(structBlock(named: marker, in: viewSource))
+            let fh = try #require(block.range(of: "height: HimalayaControlHeight.standard")?.lowerBound)
+            let bg = try #require(block.range(of: ".background(")?.lowerBound)
+            let ov = try #require(block.range(of: ".overlay(")?.lowerBound)
+            let ht = try #require(block.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
+            #expect(fh < bg, "\(marker): 34pt visual height MUST precede .background")
+            #expect(bg < ov, "\(marker): .background MUST precede .overlay")
+            #expect(ov < ht, "\(marker): 44pt hit target MUST follow .overlay")
+            #expect(block.contains(".focusEffectDisabled()"), "\(marker): must disable default focus ring")
+        }
     }
 
     @Test("All 5 workspace modules adopt HimalayaPageScaffold and zero ViewThatFits exists across HimalayaDesign and HimalayaApp")

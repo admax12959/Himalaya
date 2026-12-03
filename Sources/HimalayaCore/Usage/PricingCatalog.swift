@@ -131,15 +131,130 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
         )
     }
 
-    /// Resolves effective pricing for a raw model ID (and optional displayLabel fallback when denylisted)
-    /// at the turn's timestamp, honoring effective-date `RateSchedule`s and first-party provider priority.
-    public func resolvePricing(
-        for rawModelID: String,
-        displayLabel: String? = nil,
-        at timestamp: Date? = nil,
+    /// Pre-resolved effective per-1M token rates for a single pricing tier (base or above-threshold),
+    /// with proportional cache fallbacks and `1.6x` 1h cache write fallbacks computed once per model.
+    internal struct EffectiveTierRates: Sendable {
+        let inputRate: Decimal
+        let outputRate: Decimal
+        let cacheReadRate: Decimal
+        let cacheWrite5mRate: Decimal
+        let cacheWrite1hRate: Decimal
+
+        static func base(from base: ModelPricingTierRates) -> EffectiveTierRates {
+            let cw5 = base.cacheWrite5mPerMillion ?? 0
+            let cw1h: Decimal
+            if let explicit1h = base.cacheWrite1hPerMillion {
+                cw1h = explicit1h
+            } else if cw5 > 0 {
+                cw1h = cw5 * UsageAggregator.cacheWrite1hFallbackMultiplier
+            } else {
+                cw1h = 0
+            }
+            return EffectiveTierRates(
+                inputRate: base.inputPerMillion,
+                outputRate: base.outputPerMillion,
+                cacheReadRate: base.cacheReadPerMillion ?? 0,
+                cacheWrite5mRate: cw5,
+                cacheWrite1hRate: cw1h
+            )
+        }
+
+        static func aboveThreshold(
+            base: ModelPricingTierRates,
+            above: ModelPricingTierRates
+        ) -> EffectiveTierRates {
+            let inputRatio: Decimal? = base.inputPerMillion > 0
+                ? (above.inputPerMillion / base.inputPerMillion)
+                : nil
+
+            let cacheReadRate: Decimal
+            if let aboveCR = above.cacheReadPerMillion {
+                cacheReadRate = aboveCR
+            } else if let baseCR = base.cacheReadPerMillion {
+                cacheReadRate = inputRatio.map { baseCR * $0 } ?? baseCR
+            } else {
+                cacheReadRate = 0
+            }
+
+            let cacheWrite5mRate: Decimal
+            if let aboveCW5 = above.cacheWrite5mPerMillion {
+                cacheWrite5mRate = aboveCW5
+            } else if let baseCW5 = base.cacheWrite5mPerMillion {
+                cacheWrite5mRate = inputRatio.map { baseCW5 * $0 } ?? baseCW5
+            } else {
+                cacheWrite5mRate = 0
+            }
+
+            let cacheWrite1hRate: Decimal
+            if let aboveCW1h = above.cacheWrite1hPerMillion {
+                cacheWrite1hRate = aboveCW1h
+            } else if cacheWrite5mRate > 0 {
+                cacheWrite1hRate = cacheWrite5mRate * UsageAggregator.cacheWrite1hFallbackMultiplier
+            } else if let baseCW1h = base.cacheWrite1hPerMillion {
+                cacheWrite1hRate = inputRatio.map { baseCW1h * $0 } ?? baseCW1h
+            } else {
+                cacheWrite1hRate = 0
+            }
+
+            return EffectiveTierRates(
+                inputRate: above.inputPerMillion,
+                outputRate: above.outputPerMillion,
+                cacheReadRate: cacheReadRate,
+                cacheWrite5mRate: cacheWrite5mRate,
+                cacheWrite1hRate: cacheWrite1hRate
+            )
+        }
+    }
+
+    /// Pre-compiled pricing resolution bundling `ResolvedModelPricing` with precomputed base/above-threshold rates.
+    internal struct PreparedPricingOutcome: Sendable {
+        let resolved: ResolvedModelPricing
+        let contextThresholdTokens: Int64
+        let baseEffectiveRates: EffectiveTierRates
+        let aboveEffectiveRates: EffectiveTierRates?
+
+        init(resolved: ResolvedModelPricing) {
+            self.resolved = resolved
+            self.contextThresholdTokens = resolved.contextThresholdTokens ?? UsageAggregator.defaultContextThresholdTokens
+            self.baseEffectiveRates = EffectiveTierRates.base(from: resolved.baseRates)
+            self.aboveEffectiveRates = resolved.aboveThreshold.map {
+                EffectiveTierRates.aboveThreshold(base: resolved.baseRates, above: $0)
+            }
+        }
+    }
+
+    internal struct PreparedScheduleEntry: Sendable {
+        let schedule: EffectiveDateRateSchedule
+        let outcome: PreparedPricingOutcome
+    }
+
+    /// Pre-resolved model pricing handle enabling O(1) per-turn pricing lookup across large turn batches
+    /// while remaining 100% exact for sub-second `EffectiveDateRateSchedule` boundaries.
+    internal struct PreparedModelPricing: Sendable {
+        let canonicalKey: String
+        let entry: ModelPricingEntry
+        let displayName: String?
+        let preparedSchedules: [PreparedScheduleEntry]
+        let defaultOutcome: PreparedPricingOutcome
+
+        func resolveOutcome(at timestamp: Date?) -> PreparedPricingOutcome {
+            if let timestamp, !preparedSchedules.isEmpty {
+                for item in preparedSchedules where item.schedule.matches(timestamp: timestamp) {
+                    return item.outcome
+                }
+            }
+            return defaultOutcome
+        }
+
+        func resolve(at timestamp: Date?) -> ResolvedModelPricing {
+            resolveOutcome(at: timestamp).resolved
+        }
+    }
+
+    internal func preparePricing(
+        for normalized: NormalizedModelID,
         fallbackSchedules: [String: [EffectiveDateRateSchedule]] = BundledPricingSnapshot.historicalRateSchedules
-    ) -> ResolvedModelPricing? {
-        let normalized = ModelIDNormalizer.normalize(rawModelID: rawModelID, displayLabel: displayLabel)
+    ) -> PreparedModelPricing? {
         guard !normalized.isDenylisted, !normalized.preferredProviders.isEmpty else {
             return nil
         }
@@ -169,43 +284,66 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
             ? (fallbackSchedules[canonicalKey] ?? [])
             : entry.effectiveDateSchedules
 
-        let applicableSchedules = rawSchedules.filter { schedule in
-            if schedule.effectiveUntil == nil {
-                // Forward-looking schedules (`effectiveUntil == nil`) apply ONLY to bundled offline entries;
-                // live remote catalogs (`models.dev` / `LiteLLM`) carry authoritative current rates.
-                return entry.sourceTier == .bundled
+        let resolvedDisplayName = entry.displayName ?? normalized.canonicalDisplayName
+        var preparedSchedules: [PreparedScheduleEntry] = []
+        if !rawSchedules.isEmpty {
+            preparedSchedules.reserveCapacity(rawSchedules.count)
+            for schedule in rawSchedules {
+                if schedule.effectiveUntil == nil {
+                    guard entry.sourceTier == .bundled else { continue }
+                } else if entry.sourceTier != .bundled, let until = schedule.effectiveUntil, until > generatedAt {
+                    continue
+                }
+                guard schedule.baseRates.isValid else { continue }
+                let schedResolved = ResolvedModelPricing(
+                    canonicalFamilyID: canonicalKey,
+                    matchedProviderID: entry.providerID,
+                    matchedModelID: entry.modelID,
+                    displayName: resolvedDisplayName,
+                    baseRates: schedule.baseRates,
+                    contextThresholdTokens: schedule.contextThresholdTokens ?? entry.contextThresholdTokens,
+                    aboveThreshold: schedule.aboveThreshold ?? entry.aboveThreshold,
+                    provenance: .priced(.rateSchedule)
+                )
+                preparedSchedules.append(
+                    PreparedScheduleEntry(
+                        schedule: schedule,
+                        outcome: PreparedPricingOutcome(resolved: schedResolved)
+                    )
+                )
             }
-            if entry.sourceTier != .bundled, let until = schedule.effectiveUntil, until > generatedAt {
-                return false
-            }
-            return true
         }
 
-        if let timestamp,
-           let matchedSchedule = applicableSchedules.first(where: { $0.matches(timestamp: timestamp) }),
-           matchedSchedule.baseRates.isValid {
-            return ResolvedModelPricing(
-                canonicalFamilyID: canonicalKey,
-                matchedProviderID: entry.providerID,
-                matchedModelID: entry.modelID,
-                displayName: entry.displayName ?? normalized.canonicalDisplayName,
-                baseRates: matchedSchedule.baseRates,
-                contextThresholdTokens: matchedSchedule.contextThresholdTokens ?? entry.contextThresholdTokens,
-                aboveThreshold: matchedSchedule.aboveThreshold ?? entry.aboveThreshold,
-                provenance: .priced(.rateSchedule)
-            )
-        }
-
-        return ResolvedModelPricing(
+        let defaultResolved = ResolvedModelPricing(
             canonicalFamilyID: canonicalKey,
             matchedProviderID: entry.providerID,
             matchedModelID: entry.modelID,
-            displayName: entry.displayName ?? normalized.canonicalDisplayName,
+            displayName: resolvedDisplayName,
             baseRates: entry.baseRates,
             contextThresholdTokens: entry.contextThresholdTokens,
             aboveThreshold: entry.aboveThreshold,
             provenance: .priced(entry.sourceTier)
         )
+
+        return PreparedModelPricing(
+            canonicalKey: canonicalKey,
+            entry: entry,
+            displayName: resolvedDisplayName,
+            preparedSchedules: preparedSchedules,
+            defaultOutcome: PreparedPricingOutcome(resolved: defaultResolved)
+        )
+    }
+
+    /// Resolves effective pricing for a raw model ID (and optional displayLabel fallback when denylisted)
+    /// at the turn's timestamp, honoring effective-date `RateSchedule`s and first-party provider priority.
+    public func resolvePricing(
+        for rawModelID: String,
+        displayLabel: String? = nil,
+        at timestamp: Date? = nil,
+        fallbackSchedules: [String: [EffectiveDateRateSchedule]] = BundledPricingSnapshot.historicalRateSchedules
+    ) -> ResolvedModelPricing? {
+        let normalized = ModelIDNormalizer.normalize(rawModelID: rawModelID, displayLabel: displayLabel)
+        return preparePricing(for: normalized, fallbackSchedules: fallbackSchedules)?.resolve(at: timestamp)
     }
 
     // MARK: - models.dev Selective 5-Provider Parser

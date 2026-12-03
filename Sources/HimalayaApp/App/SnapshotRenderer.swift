@@ -186,6 +186,7 @@ public enum SnapshotRenderer {
         let usageSample = UsageAggregateSnapshot.smokeSample
         let usageVM = UsageViewModel(
             proxyHub: proxyVM,
+            preferencesController: prefsCtrl,
             enableIO: false,
             overrideSnapshot: usageSample,
             overridePricingBaseline: .remoteCached(source: .modelsDev, isStale: false),

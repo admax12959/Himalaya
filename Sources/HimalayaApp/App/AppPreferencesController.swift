@@ -88,11 +88,20 @@ public final class AppPreferencesController {
         }
     }
 
+    public var usageRefreshInterval: UsageRefreshInterval {
+        didSet {
+            guard usageRefreshInterval != oldValue else { return }
+            persist()
+            onUsageRefreshIntervalChanged?(usageRefreshInterval)
+        }
+    }
+
     public var launchAtLoginError: String? = nil
 
     @ObservationIgnored public let paths: AppSupportPaths
     @ObservationIgnored public var onMenuBarEnabledChanged: ((Bool) -> Void)?
     @ObservationIgnored public var onUpdatePreferencesChanged: (() -> Void)?
+    @ObservationIgnored public var onUsageRefreshIntervalChanged: ((UsageRefreshInterval) -> Void)?
 
     public var isIOEnabled: Bool { enableDiskPersistence }
 
@@ -144,6 +153,7 @@ public final class AppPreferencesController {
         self.autoCheckForUpdates = initial.autoCheckForUpdates
         self.autoDownloadUpdates = initial.autoDownloadUpdates
         self.updateProxyPolicy = initial.updateProxyPolicy
+        self.usageRefreshInterval = initial.usageRefreshInterval
         self.lastCommittedLaunchAtLogin = initial.launchAtLogin
 
         if enableDiskPersistence {
@@ -195,7 +205,8 @@ public final class AppPreferencesController {
             logLevel: logLevel,
             autoCheckForUpdates: autoCheckForUpdates,
             autoDownloadUpdates: autoDownloadUpdates,
-            updateProxyPolicy: updateProxyPolicy
+            updateProxyPolicy: updateProxyPolicy,
+            usageRefreshInterval: usageRefreshInterval
         )
     }
 
