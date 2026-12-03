@@ -231,6 +231,40 @@ struct ProtobufWireReaderTests {
         #expect(parsed5.generationIndex == 12)
     }
 
+    @Test("parseStepMetadata decodes step-level tag 9 usage and tag 20 -> tag 4 sourceSession string while ignoring legacy varint tag 4")
+    func stepMetadataStepUsageAndSourceSession() throws {
+        var stepUsageMsg: [UInt8] = []
+        stepUsageMsg += Self.varintField(2, 2_805)   // input
+        stepUsageMsg += Self.varintField(3, 1_811)   // billedOutput
+        stepUsageMsg += Self.varintField(4, 120)     // cacheWrite
+        stepUsageMsg += Self.varintField(5, 153_000) // cacheRead
+        stepUsageMsg += Self.varintField(9, 1_000)   // thinking
+        stepUsageMsg += Self.varintField(10, 900)    // responseOutput -> effectiveOutput = 1_900
+
+        let genRefWithSource = Self.varintField(3, 7) + Self.stringField(4, "00000000-0000-0000-0000-000000000001")
+        let blob = Data(
+            Self.lengthDelimitedField(9, stepUsageMsg)
+                + Self.lengthDelimitedField(20, genRefWithSource)
+        )
+        let parsed = try ProtobufWireReader.parseStepMetadata(from: blob)
+        #expect(parsed.generationIndex == 7)
+        #expect(parsed.sourceSession == "00000000-0000-0000-0000-000000000001")
+        let usage = try #require(parsed.stepUsage)
+        #expect(usage.inputTokens == 2_805)
+        #expect(usage.billedOutputTokens == 1_811)
+        #expect(usage.cacheWriteTokens == 120)
+        #expect(usage.cacheReadTokens == 153_000)
+        #expect(usage.thinkingTokens == 1_000)
+        #expect(usage.responseOutputTokens == 900)
+        #expect(usage.effectiveOutputTokens == 1_900)
+
+        // Legacy varint tag 4 on tag 20 MUST NOT be misread as sourceSession
+        let legacyGenRef = Self.varintField(3, 5) + Self.varintField(4, 999)
+        let legacyParsed = try ProtobufWireReader.parseStepMetadata(from: Data(Self.lengthDelimitedField(20, legacyGenRef)))
+        #expect(legacyParsed.generationIndex == 5)
+        #expect(legacyParsed.sourceSession == nil)
+    }
+
     // MARK: - AntigravityGenMetadataPayload Tests
 
     @Test("parseGenMetadata extracts model, durations, token usage, and ignores vendor enum #6")

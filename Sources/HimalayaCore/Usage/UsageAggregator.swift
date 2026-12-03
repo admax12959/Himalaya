@@ -108,6 +108,22 @@ public struct UsagePreparedIndex: Sendable {
         guard let cutoff = timeRange.cutoffDate(relativeTo: now) else {
             return records.count
         }
+        return prefixCount(since: cutoff)
+    }
+
+    /// Returns the prefix length in `records` matching `preset` relative to `now` in O(log N).
+    public func windowCount(
+        for preset: UsageRangePreset,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> Int {
+        guard let cutoff = preset.cutoffDate(relativeTo: now, calendar: calendar) else {
+            return records.count
+        }
+        return prefixCount(since: cutoff)
+    }
+
+    private func prefixCount(since cutoff: Date) -> Int {
         // `records` is sorted by timestamp descending, with `nil` timestamps strictly at the end.
         var low = 0
         var high = records.count
@@ -120,6 +136,25 @@ public struct UsagePreparedIndex: Sendable {
             }
         }
         return low
+    }
+
+    /// Aggregates a single CC Switch-aligned `UsageRangePreset` over the matching prefix `0..<windowCount`.
+    public func aggregate(
+        preset: UsageRangePreset,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> UsageAggregateSnapshot {
+        let end = windowCount(for: preset, now: now, calendar: calendar)
+        let mappedRange = preset.equivalentTimeRange
+        guard end > 0 else {
+            return UsageAggregateSnapshot.empty(timeRange: mappedRange, generatedAt: now)
+        }
+        var state = UsageAggregator.AggregationState(includeHourlyBuckets: preset.isHourlyChart)
+        for i in 0..<end {
+            state.append(record: records[i], meta: metadata[i])
+        }
+        let windowRequests = (end == records.count) ? records : Array(records[0..<end])
+        return state.finalize(timeRange: mappedRange, now: now, requests: windowRequests)
     }
 
     /// Computes all four window prefix lengths (`24H`, `7D`, `30D`, `All`) in O(log N) binary searches.
@@ -149,7 +184,7 @@ public struct UsagePreparedIndex: Sendable {
         guard end > 0 else {
             return UsageAggregateSnapshot.empty(timeRange: timeRange, generatedAt: now)
         }
-        var state = UsageAggregator.AggregationState()
+        var state = UsageAggregator.AggregationState(includeHourlyBuckets: timeRange == .day24h)
         for i in 0..<end {
             state.append(record: records[i], meta: metadata[i])
         }
@@ -164,7 +199,7 @@ public struct UsagePreparedIndex: Sendable {
         let end30d = windowCount(for: .days30, now: now)
         let endAll = records.count
 
-        var state = UsageAggregator.AggregationState()
+        var state = UsageAggregator.AggregationState(includeHourlyBuckets: true)
 
         for i in 0..<end24h {
             state.append(record: records[i], meta: metadata[i])
@@ -177,9 +212,12 @@ public struct UsagePreparedIndex: Sendable {
                 requests: (end24h == endAll) ? records : Array(records[0..<end24h])
             )
 
+        // Multi-day windows plot daily buckets; disable hourly accumulation beyond 24H to stay O(1) per day.
+        state.stopCollectingHourlyBuckets()
+
         let snap7d: UsageAggregateSnapshot
         if end7d == end24h {
-            snap7d = snap24h.withTimeRange(.days7)
+            snap7d = snap24h.withTimeRange(.days7, preserveHourlyBuckets: false)
         } else {
             for i in end24h..<end7d {
                 state.append(record: records[i], meta: metadata[i])
@@ -193,7 +231,7 @@ public struct UsagePreparedIndex: Sendable {
 
         let snap30d: UsageAggregateSnapshot
         if end30d == end7d {
-            snap30d = snap7d.withTimeRange(.days30)
+            snap30d = snap7d.withTimeRange(.days30, preserveHourlyBuckets: false)
         } else {
             for i in end7d..<end30d {
                 state.append(record: records[i], meta: metadata[i])
@@ -207,7 +245,7 @@ public struct UsagePreparedIndex: Sendable {
 
         let snapAll: UsageAggregateSnapshot
         if endAll == end30d {
-            snapAll = snap30d.withTimeRange(.all)
+            snapAll = snap30d.withTimeRange(.all, preserveHourlyBuckets: false)
         } else {
             for i in end30d..<endAll {
                 state.append(record: records[i], meta: metadata[i])
@@ -282,7 +320,7 @@ public struct UsagePreparedIndex: Sendable {
             maxEnd = end24h
         }
 
-        var state = UsageAggregator.AggregationState()
+        var state = UsageAggregator.AggregationState(includeHourlyBuckets: need24h)
         var cursor = 0
 
         let snap24h: UsageAggregateSnapshot
@@ -303,12 +341,14 @@ public struct UsagePreparedIndex: Sendable {
             snap24h = previous.day24h
         }
 
+        state.stopCollectingHourlyBuckets()
+
         let snap7d: UsageAggregateSnapshot
         if need7d {
             if end7d == 0 {
                 snap7d = UsageAggregateSnapshot.empty(timeRange: .days7, generatedAt: now)
             } else if need24h && end7d == end24h {
-                snap7d = snap24h.withTimeRange(.days7)
+                snap7d = snap24h.withTimeRange(.days7, preserveHourlyBuckets: false)
             } else {
                 let target = min(end7d, maxEnd)
                 while cursor < target {
@@ -330,7 +370,7 @@ public struct UsagePreparedIndex: Sendable {
             if end30d == 0 {
                 snap30d = UsageAggregateSnapshot.empty(timeRange: .days30, generatedAt: now)
             } else if need7d && end30d == end7d {
-                snap30d = snap7d.withTimeRange(.days30)
+                snap30d = snap7d.withTimeRange(.days30, preserveHourlyBuckets: false)
             } else {
                 let target = min(end30d, maxEnd)
                 while cursor < target {
@@ -352,7 +392,7 @@ public struct UsagePreparedIndex: Sendable {
             if endAll == 0 {
                 snapAll = UsageAggregateSnapshot.empty(timeRange: .all, generatedAt: now)
             } else if need30d && endAll == end30d {
-                snapAll = snap30d.withTimeRange(.all)
+                snapAll = snap30d.withTimeRange(.all, preserveHourlyBuckets: false)
             } else {
                 while cursor < endAll {
                     state.append(record: records[cursor], meta: metadata[cursor])
@@ -379,7 +419,10 @@ public struct UsagePreparedIndex: Sendable {
 }
 
 private extension UsageAggregateSnapshot {
-    func withTimeRange(_ nextRange: UsageTimeRange) -> UsageAggregateSnapshot {
+    func withTimeRange(
+        _ nextRange: UsageTimeRange,
+        preserveHourlyBuckets: Bool = true
+    ) -> UsageAggregateSnapshot {
         UsageAggregateSnapshot(
             timeRange: nextRange,
             generatedAt: generatedAt,
@@ -395,17 +438,19 @@ private extension UsageAggregateSnapshot {
             overallCacheHitRate: overallCacheHitRate,
             weightedDecodeTokensPerSecond: weightedDecodeTokensPerSecond,
             weightedE2ETokensPerSecond: weightedE2ETokensPerSecond,
+            weightedEstimatedTokensPerSecond: weightedEstimatedTokensPerSecond,
             medianTTFTMs: medianTTFTMs,
             totalCostUSD: totalCostUSD,
             models: models,
             dailyBuckets: dailyBuckets,
+            hourlyBuckets: preserveHourlyBuckets ? hourlyBuckets : [],
             requests: requests
         )
     }
 }
 
 /// Pure, deterministic in-memory aggregator computing Antigravity token totals, cache hit rates,
-/// weighted decode/E2E throughput, exact median TTFT, daily buckets, and exact `Decimal` USD costs.
+/// weighted decode/E2E/estimated throughput, exact median TTFT, hourly & daily buckets, and exact `Decimal` USD costs.
 public enum UsageAggregator {
     /// Default prompt token threshold for tiered long-context pricing when a model omits `contextThresholdTokens`.
     public static let defaultContextThresholdTokens: Int64 = 200_000
@@ -418,6 +463,12 @@ public enum UsageAggregator {
 
     /// Upper plausibility bound (tok/s) rejecting gRPC trailing-buffer flush spikes.
     public static let maximumPlausibleStepTokensPerSecond: Double = 2_500.0
+
+    /// CC Switch-aligned session estimated speed thresholds (`SPEED_ESTIMATE_MIN_OUTPUT_TOKENS`,
+    /// `SPEED_ESTIMATE_MIN_DURATION_MS`, `SPEED_MAX_TPS`).
+    public static let estimatedSpeedMinOutputTokens: Int64 = 200
+    public static let estimatedSpeedMinDurationMs: Int64 = 1_000
+    public static let estimatedSpeedMaxTPS: Double = 10_000.0
 
     /// Fallback multiplier for 1-hour cache writes relative to 5-minute cache writes (`1.6x`).
     public static let cacheWrite1hFallbackMultiplier: Decimal = Decimal(string: "1.6", locale: Locale(identifier: "en_US_POSIX"))!
@@ -591,7 +642,7 @@ public enum UsageAggregator {
             return UsageAggregateSnapshot.empty(timeRange: timeRange, generatedAt: now)
         }
 
-        var state = AggregationState()
+        var state = AggregationState(includeHourlyBuckets: timeRange == .day24h)
         var requestRecords: [UsageRequestRecord] = []
         requestRecords.reserveCapacity(sortedOrder.count)
 
@@ -737,11 +788,17 @@ public enum UsageAggregator {
             let defaultDisplay = normalized.canonicalDisplayName
                 ?? nativeFallbackDisplay
                 ?? ModelIDNormalizer.displayName(for: normalized.canonicalFamilyID)
+            let displayModelID = resolveDisplayModelID(
+                rawModelID: turn.rawModelID,
+                displayLabel: turn.displayLabel,
+                canonicalFamilyID: normalized.canonicalFamilyID
+            )
             let supportsCaching = ModelIDNormalizer.supportsContextCaching(canonicalFamilyID: normalized.canonicalFamilyID)
             let created = CachedModelResolution(
                 normalized: normalized,
                 preparedPricing: prepared,
                 defaultDisplayName: defaultDisplay,
+                displayModelID: displayModelID,
                 supportsCaching: supportsCaching
             )
             modelCache[cacheKey] = created
@@ -843,6 +900,36 @@ public enum UsageAggregator {
             return Double(output) / (Double(e2eMs) / 1_000.0)
         }()
 
+        // CC Switch-aligned session estimated speed: output_tokens / (total_duration_ms / 1000.0),
+        // requiring output >= 200, total_duration_ms >= 1000ms, and <= 10,000 tok/s.
+        let qualifiedEstimatedDurationMs: Int64?
+        let stepEstimatedTPS: Double?
+        let estSpeedExclusion: UsageSpeedExclusionReason?
+        if !turn.hasNativeTiming {
+            qualifiedEstimatedDurationMs = nil
+            stepEstimatedTPS = nil
+            estSpeedExclusion = .noNativeTiming
+        } else if output < estimatedSpeedMinOutputTokens {
+            qualifiedEstimatedDurationMs = nil
+            stepEstimatedTPS = nil
+            estSpeedExclusion = .tooFewOutputTokens
+        } else if let totalMs = stepTotalDurationMs, totalMs >= estimatedSpeedMinDurationMs {
+            let candidateTPS = Double(output) / (Double(totalMs) / 1_000.0)
+            if candidateTPS <= estimatedSpeedMaxTPS {
+                qualifiedEstimatedDurationMs = totalMs
+                stepEstimatedTPS = candidateTPS
+                estSpeedExclusion = nil
+            } else {
+                qualifiedEstimatedDurationMs = nil
+                stepEstimatedTPS = nil
+                estSpeedExclusion = .implausibleBurstSpike
+            }
+        } else {
+            qualifiedEstimatedDurationMs = nil
+            stepEstimatedTPS = nil
+            estSpeedExclusion = .tooShortStreamingDuration
+        }
+
         let turnCachingApplicable = resolution.supportsCaching
             || cacheRead > 0
             || cacheWrite5m > 0
@@ -859,6 +946,7 @@ public enum UsageAggregator {
             canonicalFamilyID: familyID,
             displayName: requestDisplayName,
             rawModelID: turn.rawModelID,
+            displayModelID: resolution.displayModelID,
             inputTokens: input,
             outputTokens: output,
             thinkingTokens: thinkingClamped,
@@ -873,13 +961,15 @@ public enum UsageAggregator {
             totalDurationMs: stepTotalDurationMs,
             decodeTokensPerSecond: stepDecodeTPS,
             e2eTokensPerSecond: stepE2ETPS,
+            estimatedTokensPerSecond: stepEstimatedTPS,
+            estimatedSpeedExclusionReason: estSpeedExclusion,
             speedExclusionReason: speedExclusion,
             costBreakdown: costBreakdown,
             source: turn.source,
             responseID: turn.responseID
         )
 
-        let dayInfo: (String, Date)? = turn.timestamp.map { dayKeyCache.dayKeyAndStart(for: $0) }
+        let timeBucketInfo = turn.timestamp.map { dayKeyCache.dayAndHourInfo(for: $0) }
         let resolvedDisplay: String? = {
             if let d = resolvedPricing?.displayName, !d.isEmpty {
                 return d
@@ -895,8 +985,12 @@ public enum UsageAggregator {
             supportsCaching: resolution.supportsCaching,
             hasExplicitCacheFields: turn.hasExplicitCacheFields,
             qualifiedStreamingMs: qualifiedStreamingMs,
-            dayKey: dayInfo?.0,
-            dayStart: dayInfo?.1
+            qualifiedEstimatedDurationMs: qualifiedEstimatedDurationMs,
+            dayKey: timeBucketInfo?.dayKey,
+            dayStart: timeBucketInfo?.dayStart,
+            hourKey: timeBucketInfo?.hourKey,
+            hourStart: timeBucketInfo?.hourStart,
+            hourOfDay: timeBucketInfo?.hourOfDay
         )
         return PreparedRecordPair(record: record, meta: meta)
     }
@@ -909,11 +1003,29 @@ public enum UsageAggregator {
         let supportsCaching: Bool
         let hasExplicitCacheFields: Bool
         let qualifiedStreamingMs: Int64?
+        let qualifiedEstimatedDurationMs: Int64?
         let dayKey: String?
         let dayStart: Date?
+        let hourKey: String?
+        let hourStart: Date?
+        let hourOfDay: Int?
     }
 
     internal struct AggregationState {
+        var collectHourlyBuckets: Bool
+
+        init(includeHourlyBuckets: Bool = false) {
+            self.collectHourlyBuckets = includeHourlyBuckets
+        }
+
+        mutating func stopCollectingHourlyBuckets() {
+            collectHourlyBuckets = false
+            hours.removeAll(keepingCapacity: false)
+            hourIndexByKey.removeAll(keepingCapacity: false)
+            lastHourKey = ""
+            lastHourIndex = -1
+        }
+
         var totalRequests = 0
         var pricedRequests = 0
         var unpricedRequests = 0
@@ -929,6 +1041,8 @@ public enum UsageAggregator {
         var overallDecodeStreamingMsSum: Int64 = 0
         var overallE2EOutputSum: Int64 = 0
         var overallE2ETotalMsSum: Int64 = 0
+        var overallEstSpeedOutputSum: Int64 = 0
+        var overallEstSpeedDurationMsSum: Int64 = 0
         var overallTTFTSamples: [Int64] = []
 
         // Contiguous array storage + index maps guarantee strict in-place mutation with ZERO CoW
@@ -942,6 +1056,11 @@ public enum UsageAggregator {
         var dayIndexByKey: [String: Int] = [:]
         var lastDayKey: String = ""
         var lastDayIndex: Int = -1
+
+        var hours: [HourlyAccumulator] = []
+        var hourIndexByKey: [String: Int] = [:]
+        var lastHourKey: String = ""
+        var lastHourIndex: Int = -1
 
         mutating func append(record: UsageRequestRecord, meta: PreparedTurnMetadata) {
             let input = record.inputTokens
@@ -976,6 +1095,10 @@ public enum UsageAggregator {
                     let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
                     overallE2ETotalMsSum = UsageTokenLimits.saturatingAdd(overallE2ETotalMsSum, e2eStepMs)
                 }
+            }
+            if let estDurationMs = meta.qualifiedEstimatedDurationMs {
+                overallEstSpeedOutputSum = UsageTokenLimits.saturatingAdd(overallEstSpeedOutputSum, output)
+                overallEstSpeedDurationMsSum = UsageTokenLimits.saturatingAdd(overallEstSpeedDurationMsSum, estDurationMs)
             }
             if let ttft = record.ttftMs {
                 overallTTFTSamples.append(ttft)
@@ -1026,6 +1149,11 @@ public enum UsageAggregator {
                     let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
                     models[modelIdx].e2eTotalMsSum = UsageTokenLimits.saturatingAdd(models[modelIdx].e2eTotalMsSum, e2eStepMs)
                 }
+            }
+            if let estDurationMs = meta.qualifiedEstimatedDurationMs {
+                models[modelIdx].estSpeedOutputSum = UsageTokenLimits.saturatingAdd(models[modelIdx].estSpeedOutputSum, output)
+                models[modelIdx].estSpeedDurationMsSum = UsageTokenLimits.saturatingAdd(models[modelIdx].estSpeedDurationMsSum, estDurationMs)
+                models[modelIdx].estSpeedSampleCount += 1
             }
             if let ttft = record.ttftMs {
                 models[modelIdx].ttftSamples.append(ttft)
@@ -1081,6 +1209,38 @@ public enum UsageAggregator {
                     days[dayIdx].unpricedRequestCount += 1
                 }
             }
+
+            if collectHourlyBuckets,
+               let hourKey = meta.hourKey,
+               let hourStart = meta.hourStart,
+               let hourOfDay = meta.hourOfDay {
+                let hourIdx: Int
+                if lastHourIndex >= 0 && lastHourKey == hourKey {
+                    hourIdx = lastHourIndex
+                } else if let existingHourIdx = hourIndexByKey[hourKey] {
+                    hourIdx = existingHourIdx
+                    lastHourKey = hourKey
+                    lastHourIndex = existingHourIdx
+                } else {
+                    hourIdx = hours.count
+                    hours.append(HourlyAccumulator(hourKey: hourKey, hourStart: hourStart, hourOfDay: hourOfDay))
+                    hourIndexByKey[hourKey] = hourIdx
+                    lastHourKey = hourKey
+                    lastHourIndex = hourIdx
+                }
+                hours[hourIdx].requestCount += 1
+                hours[hourIdx].inputTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].inputTokens, input)
+                hours[hourIdx].outputTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].outputTokens, output)
+                hours[hourIdx].cacheReadTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].cacheReadTokens, cacheRead)
+                hours[hourIdx].cacheWriteTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].cacheWriteTokens, turnCacheWrite)
+                hours[hourIdx].totalTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].totalTokens, turnTotal)
+                if let turnUSD = record.costBreakdown.totalUSD {
+                    hours[hourIdx].totalCostUSD += turnUSD
+                    hours[hourIdx].pricedRequestCount += 1
+                } else {
+                    hours[hourIdx].unpricedRequestCount += 1
+                }
+            }
         }
 
         func finalize(
@@ -1118,6 +1278,10 @@ public enum UsageAggregator {
                     ? Double(acc.e2eOutputSum) / (Double(acc.e2eTotalMsSum) / 1_000.0)
                     : nil
 
+                let estTPS: Double? = acc.estSpeedDurationMsSum > 0
+                    ? Double(acc.estSpeedOutputSum) / (Double(acc.estSpeedDurationMsSum) / 1_000.0)
+                    : nil
+
                 let medianTTFT = UsageAggregator.exactMedian(of: acc.ttftSamples)
                 let provenance = UsageAggregator.summarizeProvenance(
                     pricedCount: acc.pricedRequestCount,
@@ -1141,8 +1305,10 @@ public enum UsageAggregator {
                         cacheHitRate: cacheHitRate,
                         decodeTokensPerSecond: decodeTPS,
                         e2eTokensPerSecond: e2eTPS,
+                        estimatedTokensPerSecond: estTPS,
                         medianTTFTMs: medianTTFT,
                         speedSampleCount: acc.speedSampleCount,
+                        estimatedSpeedSampleCount: acc.estSpeedSampleCount,
                         ttftSampleCount: acc.ttftSamples.count,
                         totalCostUSD: acc.pricedRequestCount > 0 ? acc.totalCostUSD : nil,
                         pricedRequestCount: acc.pricedRequestCount,
@@ -1173,6 +1339,23 @@ public enum UsageAggregator {
                     )
                 }
 
+            let hourlyBuckets = hours
+                .sorted { $0.hourKey < $1.hourKey }
+                .map { acc in
+                    HourlyUsageBucket(
+                        hourKey: acc.hourKey,
+                        hourStart: acc.hourStart,
+                        hourOfDay: acc.hourOfDay,
+                        requestCount: acc.requestCount,
+                        inputTokens: acc.inputTokens,
+                        outputTokens: acc.outputTokens,
+                        cacheReadTokens: acc.cacheReadTokens,
+                        cacheWriteTokens: acc.cacheWriteTokens,
+                        totalTokens: acc.totalTokens,
+                        totalCostUSD: acc.totalCostUSD
+                    )
+                }
+
             let overallCacheHitRate: Double? = overallCacheEligiblePrompt > 0
                 ? Double(overallCacheEligibleRead) / Double(overallCacheEligiblePrompt)
                 : nil
@@ -1183,6 +1366,10 @@ public enum UsageAggregator {
 
             let overallE2ETPS: Double? = overallE2ETotalMsSum > 0
                 ? Double(overallE2EOutputSum) / (Double(overallE2ETotalMsSum) / 1_000.0)
+                : nil
+
+            let overallEstTPS: Double? = overallEstSpeedDurationMsSum > 0
+                ? Double(overallEstSpeedOutputSum) / (Double(overallEstSpeedDurationMsSum) / 1_000.0)
                 : nil
 
             let overallMedianTTFT = UsageAggregator.exactMedian(of: overallTTFTSamples)
@@ -1202,10 +1389,12 @@ public enum UsageAggregator {
                 overallCacheHitRate: overallCacheHitRate,
                 weightedDecodeTokensPerSecond: overallDecodeTPS,
                 weightedE2ETokensPerSecond: overallE2ETPS,
+                weightedEstimatedTokensPerSecond: overallEstTPS,
                 medianTTFTMs: overallMedianTTFT,
                 totalCostUSD: totalCostUSD,
                 models: sortedModels,
                 dailyBuckets: dailyBuckets,
+                hourlyBuckets: hourlyBuckets,
                 requests: requests
             )
         }
@@ -1341,14 +1530,21 @@ public enum UsageAggregator {
             }
             return result
 
-        case .decodeSpeedDescending, .cacheHitRateDescending:
-            let useDecodeSpeed = (sortKey == .decodeSpeedDescending)
+        case .decodeSpeedDescending, .estimatedSpeedDescending, .cacheHitRateDescending:
             var keys: [DoubleMetricSortKey] = []
             keys.reserveCapacity(estimatedCapacity)
             for idx in requests.indices {
                 let rec = requests[idx]
                 guard matches(rec) else { continue }
-                let metric = useDecodeSpeed ? rec.decodeTokensPerSecond : rec.cacheHitRate
+                let metric: Double?
+                switch sortKey {
+                case .decodeSpeedDescending:
+                    metric = rec.decodeTokensPerSecond
+                case .estimatedSpeedDescending:
+                    metric = rec.estimatedTokensPerSecond
+                default:
+                    metric = rec.cacheHitRate
+                }
                 let ts = rec.timestamp
                 keys.append(
                     DoubleMetricSortKey(
@@ -1366,6 +1562,47 @@ public enum UsageAggregator {
                 }
                 if lhs.hasPrimary && lhs.primary != rhs.primary {
                     return lhs.primary > rhs.primary
+                }
+                if lhs.hasTimestamp != rhs.hasTimestamp {
+                    return lhs.hasTimestamp
+                }
+                if lhs.hasTimestamp && lhs.timestamp != rhs.timestamp {
+                    return lhs.timestamp > rhs.timestamp
+                }
+                return requests[lhs.index].turnKey > requests[rhs.index].turnKey
+            }
+            var result: [UsageRequestRecord] = []
+            result.reserveCapacity(keys.count)
+            for key in keys {
+                result.append(requests[key.index])
+            }
+            return result
+
+        case .ttftAscending, .durationDescending:
+            let ascending = (sortKey == .ttftAscending)
+            var keys: [DoubleMetricSortKey] = []
+            keys.reserveCapacity(estimatedCapacity)
+            for idx in requests.indices {
+                let rec = requests[idx]
+                guard matches(rec) else { continue }
+                let metricInt = ascending ? rec.ttftMs : rec.totalDurationMs
+                let ts = rec.timestamp
+                keys.append(
+                    DoubleMetricSortKey(
+                        primary: metricInt.map(Double.init) ?? 0,
+                        timestamp: ts?.timeIntervalSinceReferenceDate ?? 0,
+                        index: idx,
+                        hasPrimary: metricInt != nil,
+                        hasTimestamp: ts != nil
+                    )
+                )
+            }
+            keys.sort { lhs, rhs in
+                if lhs.hasPrimary != rhs.hasPrimary {
+                    return lhs.hasPrimary
+                }
+                if lhs.hasPrimary && lhs.primary != rhs.primary {
+                    return ascending ? (lhs.primary < rhs.primary) : (lhs.primary > rhs.primary)
                 }
                 if lhs.hasTimestamp != rhs.hasTimestamp {
                     return lhs.hasTimestamp
@@ -1499,6 +1736,12 @@ public enum UsageAggregator {
 
             case .decodeSpeedDescending:
                 if let cmp = compareOptionalDescending(lhs.decodeTokensPerSecond, rhs.decodeTokensPerSecond) {
+                    return cmp
+                }
+                return lhs.canonicalFamilyID < rhs.canonicalFamilyID
+
+            case .estimatedSpeedDescending:
+                if let cmp = compareOptionalDescending(lhs.estimatedTokensPerSecond, rhs.estimatedTokensPerSecond) {
                     return cmp
                 }
                 return lhs.canonicalFamilyID < rhs.canonicalFamilyID
@@ -1676,14 +1919,23 @@ public enum UsageAggregator {
         return .unpriced
     }
 
-    /// DST-exact and timezone-exact per-pass calendar day interval cache.
+    /// DST-exact and timezone-exact per-pass calendar day & hour interval cache.
     /// Eliminates redundant ICU `Calendar.dateComponents` / `startOfDay` calls across thousands of turns
     /// sharing the same local calendar days while preserving exact 23h/25h DST day boundaries.
     private struct DayKeyCache {
+        struct DayAndHourInfo {
+            let dayKey: String
+            let dayStart: Date
+            let hourKey: String
+            let hourStart: Date
+            let hourOfDay: Int
+        }
+
         private struct DayInterval {
             let start: Date
             let end: Date
             let dayKey: String
+            let isStandard24HourDay: Bool
         }
 
         private let calendar: Calendar
@@ -1694,11 +1946,39 @@ public enum UsageAggregator {
             self.calendar = calendar
         }
 
-        mutating func dayKeyAndStart(for date: Date) -> (String, Date) {
+        mutating func dayAndHourInfo(for date: Date) -> DayAndHourInfo {
+            let interval = dayInterval(for: date)
+            let hourOfDay: Int
+            let hourStart: Date
+            if interval.isStandard24HourDay {
+                let offset = Int(date.timeIntervalSince(interval.start) / 3_600.0)
+                let clamped = min(max(offset, 0), 23)
+                hourOfDay = clamped
+                hourStart = interval.start.addingTimeInterval(Double(clamped) * 3_600.0)
+            } else if let hourInterval = calendar.dateInterval(of: .hour, for: date) {
+                hourStart = hourInterval.start
+                hourOfDay = calendar.component(.hour, from: hourInterval.start)
+            } else {
+                let offset = Int(date.timeIntervalSince(interval.start) / 3_600.0)
+                let clamped = min(max(offset, 0), 23)
+                hourOfDay = clamped
+                hourStart = interval.start.addingTimeInterval(Double(clamped) * 3_600.0)
+            }
+            let hourKey = "\(interval.dayKey)T\(UsageAggregator.padded2(hourOfDay))"
+            return DayAndHourInfo(
+                dayKey: interval.dayKey,
+                dayStart: interval.start,
+                hourKey: hourKey,
+                hourStart: hourStart,
+                hourOfDay: hourOfDay
+            )
+        }
+
+        private mutating func dayInterval(for date: Date) -> DayInterval {
             if lastIndex >= 0 {
                 let last = intervals[lastIndex]
                 if date >= last.start && date < last.end {
-                    return (last.dayKey, last.start)
+                    return last
                 }
             }
 
@@ -1718,7 +1998,7 @@ public enum UsageAggregator {
                 let interval = intervals[candidate]
                 if date >= interval.start && date < interval.end {
                     lastIndex = candidate
-                    return (interval.dayKey, interval.start)
+                    return interval
                 }
             }
 
@@ -1737,11 +2017,100 @@ public enum UsageAggregator {
             let month = comps.month ?? 1
             let day = comps.day ?? 1
             let key = "\(UsageAggregator.padded4(year))-\(UsageAggregator.padded2(month))-\(UsageAggregator.padded2(day))"
+            let isStandard = abs(end.timeIntervalSince(start) - 86_400.0) < 0.5
 
-            let newInterval = DayInterval(start: start, end: end, dayKey: key)
+            let newInterval = DayInterval(
+                start: start,
+                end: end,
+                dayKey: key,
+                isStandard24HourDay: isStandard
+            )
             intervals.insert(newInterval, at: low)
             lastIndex = low
-            return (key, start)
+            return newInterval
+        }
+    }
+
+    /// CC Switch-aligned concrete model ID resolution preserving tiered suffixes
+    /// (e.g. `gemini-4-carbon-medium`, `gemini-4-hydrogen-tiered-high`) while mapping
+    /// orchestrator aliases (`gemini-pro-orchestrator` -> `gemini-4-carbon`,
+    /// `gemini-flash-worker-agy` -> `gemini-4-hydrogen`) when field 21 lacks a concrete tier.
+    internal static func resolveDisplayModelID(
+        rawModelID: String,
+        displayLabel: String?,
+        canonicalFamilyID: String
+    ) -> String {
+        let baseTrimmed = rawModelID.trimmingCharacters(in: .whitespacesAndNewlines)
+        let baseLower = baseTrimmed.lowercased()
+        let orchestratorMapped: String? = switch baseLower {
+        case "gemini-pro-orchestrator":
+            "gemini-4-carbon"
+        case "gemini-pro-orchestrator-argon", "gemini-pro-orchestrator-g1-pro":
+            "gemini-4-argon"
+        case "gemini-pro-orchestrator-neon":
+            "gemini-4-neon"
+        case "gemini-flash-worker-agy":
+            "gemini-4-hydrogen"
+        default:
+            nil
+        }
+
+        if let label = displayLabel {
+            let candidate = modelIDOf(label)
+            let candidateLower = candidate.lowercased()
+            if !candidate.isEmpty && candidateLower != "unknown" {
+                let isGenericOrchestratorLabel = orchestratorMapped != nil && (
+                    isOrchestratorID(candidateLower)
+                        || candidateLower == "gemini-flash"
+                        || candidateLower == "gemini-flash-worker-agy"
+                )
+                if !isGenericOrchestratorLabel {
+                    return candidate
+                }
+            }
+        }
+
+        if let orchestratorMapped {
+            return orchestratorMapped
+        }
+
+        if !baseTrimmed.isEmpty
+            && baseLower != "unknown"
+            && !baseLower.hasPrefix("model_placeholder_") {
+            return modelIDOf(baseTrimmed)
+        }
+
+        return canonicalFamilyID
+    }
+
+    private static func modelIDOf(_ display: String) -> String {
+        let trimmed = display.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if !trimmed.contains(" ") {
+            return trimmed
+        }
+        let lowered = trimmed
+            .lowercased()
+            .replacingOccurrences(of: " (", with: "-")
+            .replacingOccurrences(of: "(", with: "")
+            .replacingOccurrences(of: ")", with: "")
+        return lowered
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: "-")
+    }
+
+    private static func isOrchestratorID(_ lowercasedID: String) -> Bool {
+        switch lowercasedID {
+        case "orchestrator-carbon",
+             "orchestrator-argon",
+             "orchestrator-neon",
+             "gemini-pro-orchestrator",
+             "gemini-pro-orchestrator-argon",
+             "gemini-pro-orchestrator-g1-pro",
+             "gemini-pro-orchestrator-neon":
+            return true
+        default:
+            return false
         }
     }
 
@@ -1791,6 +2160,7 @@ public enum UsageAggregator {
         let normalized: NormalizedModelID
         let preparedPricing: PricingCatalog.PreparedModelPricing?
         let defaultDisplayName: String
+        let displayModelID: String
         let supportsCaching: Bool
     }
 
@@ -1815,6 +2185,9 @@ public enum UsageAggregator {
         var speedSampleCount: Int = 0
         var e2eOutputSum: Int64 = 0
         var e2eTotalMsSum: Int64 = 0
+        var estSpeedOutputSum: Int64 = 0
+        var estSpeedDurationMsSum: Int64 = 0
+        var estSpeedSampleCount: Int = 0
         var ttftSamples: [Int64] = []
         var totalCostUSD: Decimal = 0
         var pricedRequestCount: Int = 0
@@ -1826,6 +2199,21 @@ public enum UsageAggregator {
     internal struct DailyAccumulator {
         let dayKey: String
         let dayStart: Date
+        var requestCount: Int = 0
+        var inputTokens: Int64 = 0
+        var outputTokens: Int64 = 0
+        var cacheReadTokens: Int64 = 0
+        var cacheWriteTokens: Int64 = 0
+        var totalTokens: Int64 = 0
+        var totalCostUSD: Decimal = 0
+        var pricedRequestCount: Int = 0
+        var unpricedRequestCount: Int = 0
+    }
+
+    internal struct HourlyAccumulator {
+        let hourKey: String
+        let hourStart: Date
+        let hourOfDay: Int
         var requestCount: Int = 0
         var inputTokens: Int64 = 0
         var outputTokens: Int64 = 0

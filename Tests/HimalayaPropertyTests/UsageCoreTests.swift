@@ -1626,6 +1626,15 @@ struct UsageCoreTests {
             }
         }
 
+        func optAsc<T: Comparable>(_ l: T?, _ r: T?) -> Bool? {
+            switch (l, r) {
+            case (.some(let a), .some(let b)): return a == b ? nil : a < b
+            case (.some, .none): return true
+            case (.none, .some): return false
+            case (.none, .none): return nil
+            }
+        }
+
         func referenceSort(_ input: [UsageRequestRecord], by key: UsageRequestSortKey) -> [UsageRequestRecord] {
             input.sorted { lhs, rhs in
                 switch key {
@@ -1634,6 +1643,10 @@ struct UsageCoreTests {
                     return lhs.turnKey > rhs.turnKey
                 case .decodeSpeedDescending:
                     if let c = optDesc(lhs.decodeTokensPerSecond, rhs.decodeTokensPerSecond) { return c }
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                case .estimatedSpeedDescending:
+                    if let c = optDesc(lhs.estimatedTokensPerSecond, rhs.estimatedTokensPerSecond) { return c }
                     if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
                     return lhs.turnKey > rhs.turnKey
                 case .cacheHitRateDescending:
@@ -1647,6 +1660,14 @@ struct UsageCoreTests {
                 case .costDescending:
                     if let c = optDesc(lhs.totalCostUSD, rhs.totalCostUSD) { return c }
                     if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                case .ttftAscending:
+                    if let c = optAsc(lhs.ttftMs, rhs.ttftMs) { return c }
+                    if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
+                    return lhs.turnKey > rhs.turnKey
+                case .durationDescending:
+                    if let c = optDesc(lhs.totalDurationMs, rhs.totalDurationMs) { return c }
                     if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
                     return lhs.turnKey > rhs.turnKey
                 }
@@ -1943,5 +1964,115 @@ struct UsageCoreTests {
         #expect(latestBundle.day24h.totalRequests < 300)
         #expect(latestBundle.all.totalRequests == 20_000)
         #expect(driftResliceElapsed < .milliseconds(80), "20x 24H-only partial reslices over 20k index took \(driftResliceElapsed), expected < 80ms in Debug")
+    }
+
+    @Test("CC Switch parity: estimated speed thresholds & weighted aggregate, displayModelID tiers, UsageRangePreset cutoffs, and HourlyUsageBucket conservation")
+    func testCCSwitchEstimatedSpeedPresetsHourlyAndDisplayModelID() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        // 2026-12-02 18:30:00 UTC
+        let now = Date(timeIntervalSince1970: 1_796_236_200)
+
+        let turns: [RawUsageTurn] = [
+            // Turn 1 (today 18:00): output=1811, ttft=8500ms, streaming=21900ms => total=30400ms => estSpeed = 1811 / 30.4 = 59.572...
+            RawUsageTurn(
+                conversationID: "cc-1",
+                stepIndex: 1,
+                timestamp: now.addingTimeInterval(-1_800),
+                rawModelID: "gemini-4-carbon",
+                displayLabel: "Gemini 4 Carbon (Medium)",
+                inputTokens: 2_805,
+                outputTokens: 1_811,
+                thinkingTokens: 1_100,
+                cacheReadTokens: 153_000,
+                ttftMs: 8_500,
+                streamingMs: 21_900,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true
+            ),
+            // Turn 2 (today 15:00): output=150 (<200 threshold => estimated speed excluded!)
+            RawUsageTurn(
+                conversationID: "cc-1",
+                stepIndex: 2,
+                timestamp: now.addingTimeInterval(-3 * 3_600),
+                rawModelID: "gemini-flash-worker-agy",
+                displayLabel: "gemini-4-hydrogen-tiered-high",
+                inputTokens: 1_000,
+                outputTokens: 150,
+                cacheReadTokens: 20_000,
+                ttftMs: 800,
+                streamingMs: 1_200,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true
+            ),
+            // Turn 3 (yesterday 22:00 UTC, within rolling 24H but BEFORE today 00:00 UTC!)
+            RawUsageTurn(
+                conversationID: "cc-2",
+                stepIndex: 1,
+                timestamp: now.addingTimeInterval(-20.5 * 3_600),
+                rawModelID: "gemini-pro-orchestrator",
+                displayLabel: "Orchestrator (Carbon)",
+                inputTokens: 3_000,
+                outputTokens: 1_200,
+                cacheReadTokens: 40_000,
+                ttftMs: 2_000,
+                streamingMs: 10_000,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true
+            ),
+            // Turn 4 (10 days ago: inside 14D and 30D, outside 7D)
+            RawUsageTurn(
+                conversationID: "cc-3",
+                stepIndex: 1,
+                timestamp: now.addingTimeInterval(-10 * 86_400),
+                rawModelID: "gemini-4-argon",
+                displayLabel: "Gemini 4 Argon (High)",
+                inputTokens: 4_000,
+                outputTokens: 800,
+                cacheReadTokens: 60_000,
+                ttftMs: 1_500,
+                streamingMs: 8_500,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true
+            )
+        ]
+
+        let index = UsageAggregator.prepareIndex(turns: turns, catalog: catalog, calendar: cal)
+
+        let todaySnap = index.aggregate(preset: .today, now: now, calendar: cal)
+        let last24hSnap = index.aggregate(preset: .last24h, now: now, calendar: cal)
+        let days14Snap = index.aggregate(preset: .days14, now: now, calendar: cal)
+
+        // Today excludes Turn 3 (yesterday 22:00 UTC), while Last24H includes Turn 3!
+        #expect(todaySnap.totalRequests == 2)
+        #expect(last24hSnap.totalRequests == 3)
+        #expect(days14Snap.totalRequests == 4)
+
+        // Hourly buckets conservation on `.today` and `.last24h`
+        #expect(todaySnap.hourlyBuckets.reduce(0) { $0 + $1.requestCount } == todaySnap.totalRequests)
+        #expect(todaySnap.hourlyBuckets.reduce(Int64(0)) { $0 + $1.totalTokens } == todaySnap.totalTokens)
+        #expect(last24hSnap.hourlyBuckets.reduce(0) { $0 + $1.requestCount } == last24hSnap.totalRequests)
+
+        // Turn 1 estimated speed = 1811 / 30.4 ≈ 59.572 tok/s; Turn 2 excluded (< 200 output)
+        let t1 = try #require(todaySnap.requests.first { $0.turnKey == TurnKey(conversationID: "cc-1", stepIndex: 1) })
+        let t2 = try #require(todaySnap.requests.first { $0.turnKey == TurnKey(conversationID: "cc-1", stepIndex: 2) })
+        let t3 = try #require(last24hSnap.requests.first { $0.turnKey == TurnKey(conversationID: "cc-2", stepIndex: 1) })
+
+        let t1Est = try #require(t1.estimatedTokensPerSecond)
+        #expect(abs(t1Est - (1_811.0 / 30.4)) < 1e-6)
+        #expect(t1.effectiveDisplayModelID == "gemini-4-carbon-medium")
+
+        #expect(t2.estimatedTokensPerSecond == nil)
+        #expect(t2.estimatedSpeedExclusionReason == .tooFewOutputTokens)
+        #expect(t2.effectiveDisplayModelID == "gemini-4-hydrogen-tiered-high")
+
+        // Orchestrator alias resolves to concrete family instead of "orchestrator-carbon"
+        #expect(t3.effectiveDisplayModelID == "gemini-4-carbon")
+        let t3Est = try #require(t3.estimatedTokensPerSecond)
+        #expect(abs(t3Est - 100.0) < 1e-6) // 1200 / 12.0s
+
+        // Weighted estimated speed across Last24H = (1811 + 1200) / ((30400 + 12000) / 1000) = 3011 / 42.4
+        let weighted24h = try #require(last24hSnap.weightedEstimatedTokensPerSecond)
+        #expect(abs(weighted24h - (3_011.0 / 42.4)) < 1e-6)
     }
 }

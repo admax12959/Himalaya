@@ -869,6 +869,105 @@ struct UsageInfraTests {
         #expect(afterPrune.cacheHits == 2) // conv-shared.db + conv-shared transcript_full.jsonl
     }
 
+    @Test("AntigravityUsageCollector skips forked sourceSession steps, prefers step-level tag 9 usage, inherits USER_INPUT Model Selection, and preserves contentRevision on unchanged WAL touch")
+    func testForkedSkipStepUsageModelSelectionAndContentRevision() async throws {
+        let dir = try Self.makeTempDir("usage-ccswitch-parity")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("antigravity", isDirectory: true)
+        let convDir = root.appendingPathComponent("conversations", isDirectory: true)
+        try FileManager.default.createDirectory(at: convDir, withIntermediateDirectories: true)
+
+        let ownSessionID = "11111111-1111-1111-1111-111111111111"
+        let forkedFromID = "22222222-2222-2222-2222-222222222222"
+        let dbURL = convDir.appendingPathComponent("\(ownSessionID).db", isDirectory: false)
+
+        // Build step metadata blobs with tag 9 stepUsage and tag 20 -> tag 4 sourceSession
+        let ts = Self.signedVarintField(1, 1_796_200_000)
+        let step1Usage = Self.signedVarintField(2, 2_805)
+            + Self.signedVarintField(3, 1_811)
+            + Self.signedVarintField(5, 153_000)
+        let step1Meta = Data(
+            Self.lengthDelimitedField(1, ts)
+                + Self.lengthDelimitedField(9, step1Usage)
+                + Self.lengthDelimitedField(20, Self.varintField(3, 0) + Self.stringField(4, ownSessionID))
+        )
+        // Step 2 replayed from another forked session — MUST be skipped!
+        let step2Meta = Data(
+            Self.lengthDelimitedField(1, ts)
+                + Self.lengthDelimitedField(9, step1Usage)
+                + Self.lengthDelimitedField(20, Self.varintField(3, 1) + Self.stringField(4, forkedFromID))
+        )
+
+        // Aggregated gen_metadata has inflated counters (99_999) — step-level tag 9 MUST win!
+        let gen0 = Self.makeGenMetadataBlob(
+            canonicalModel: "gemini-4-carbon",
+            displayLabel: "Gemini 4 Carbon (Medium)",
+            ttftMs: 8_500,
+            streamingMs: 21_900,
+            inputTokens: 99_999,
+            outputTokens: 88_888,
+            cacheReadTokens: 777_777
+        )
+        let gen1 = Self.makeGenMetadataBlob(
+            canonicalModel: "gemini-4-carbon",
+            displayLabel: "Gemini 4 Carbon (Medium)",
+            ttftMs: 1_000,
+            streamingMs: 2_000,
+            inputTokens: 5_000,
+            outputTokens: 500,
+            cacheReadTokens: 10_000
+        )
+
+        do {
+            let db = try Self.openWritableDB(at: dbURL)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            try Self.insertStep(db, idx: 1, stepType: 15, status: 3, metadata: step1Meta)
+            try Self.insertStep(db, idx: 2, stepType: 15, status: 3, metadata: step2Meta)
+            try Self.insertGenMetadata(db, idx: 0, data: gen0)
+            try Self.insertGenMetadata(db, idx: 1, data: gen1)
+        }
+
+        // Transcript testing USER_INPUT Model Selection inheritance + latest-record-wins on duplicate step_index
+        let logsDir = root.appendingPathComponent("brain/conv-inherit/.system_generated/logs", isDirectory: true)
+        try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+        let transcriptURL = logsDir.appendingPathComponent("transcript_full.jsonl", isDirectory: false)
+        let transcriptLines = [
+            #"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"User changed setting `Model Selection` from Gemini 4 Argon (High) to Gemini 4 Carbon (Medium)."}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T10:00:00Z","input_tokens":1000,"output_tokens":200,"cache_read_tokens":5000}"#,
+            #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-02T10:00:01Z","input_tokens":1500,"output_tokens":350,"cache_read_tokens":9000}"#
+        ].joined(separator: "\n") + "\n"
+        try Data(transcriptLines.utf8).write(to: transcriptURL)
+
+        let cacheURL = dir.appendingPathComponent("usage-cache.json", isDirectory: false)
+        let collector = AntigravityUsageCollector(roots: [root], cacheFileURL: cacheURL)
+        let first = try await collector.collect()
+
+        // Expect exactly 2 turns: step 1 of ownSessionID (step 2 skipped as forked!) + step 1 of conv-inherit
+        #expect(first.turns.count == 2)
+        let byKey = Dictionary(uniqueKeysWithValues: first.turns.map { ($0.turnKey, $0) })
+
+        let ownTurn = try #require(byKey[TurnKey(conversationID: ownSessionID, stepIndex: 1)])
+        #expect(ownTurn.inputTokens == 2_805)
+        #expect(ownTurn.outputTokens == 1_811)
+        #expect(ownTurn.cacheReadTokens == 153_000)
+        #expect(byKey[TurnKey(conversationID: ownSessionID, stepIndex: 2)] == nil)
+
+        let inheritedTurn = try #require(byKey[TurnKey(conversationID: "conv-inherit", stepIndex: 1)])
+        #expect(inheritedTurn.rawModelID == "Gemini 4 Carbon (Medium)")
+        #expect(inheritedTurn.inputTokens == 1_500)
+        #expect(inheritedTurn.outputTokens == 350)
+        #expect(inheritedTurn.cacheReadTokens == 9_000)
+
+        // Touch the DB's mtime without changing rows — re-scan decodes identical turns so contentRevision MUST stay unchanged!
+        let futureDate = Date().addingTimeInterval(10)
+        try FileManager.default.setAttributes([.modificationDate: futureDate], ofItemAtPath: dbURL.path)
+        let second = try await collector.collect()
+        #expect(second.scannedDatabases == 1)
+        #expect(second.contentRevision == first.contentRevision)
+    }
+
     // MARK: - ModelPricingService Fixtures
 
     private static let sampleModelsDevJSON = Data(

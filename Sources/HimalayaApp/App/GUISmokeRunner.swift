@@ -1440,14 +1440,47 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             )
         }
 
-        // 1. Initial async batch build (`enableIO == true`, turns >= 500)
+        // 1. Initial async batch build (`enableIO == true`, turns >= 500) + Refresh Livelock Regression Gate:
+        //    An overlapping 100% cache-hit auto-refresh arriving while the full index rebuild is STILL in flight
+        //    MUST NOT cancel or restart the rebuild (`aggregationGenerationForSmoke` stays identical!).
         liveVM.loadSyntheticTurnsForSmoke(turns, collectedAt: collectedAt)
+        let genDuringRebuild = liveVM.aggregationGenerationForSmoke
+        if liveVM.hasPendingAsyncWorkForSmoke {
+            liveVM.simulateCacheHitAutoRefreshForSmoke(collectedAt: collectedAt.addingTimeInterval(5))
+            if liveVM.aggregationGenerationForSmoke != genDuringRebuild {
+                usageRequestsFailures.append("LiveAsync cache-hit scan during in-flight rebuild cancelled and restarted aggregation (gen \(genDuringRebuild)->\(liveVM.aggregationGenerationForSmoke))")
+            }
+        }
         if !(await waitForUsageAsyncWork(liveVM)) {
             usageRequestsFailures.append("LiveAsync initial 6502-turn build timed out")
             return
         }
         if liveVM.snapshot.totalRequests != 6_502 {
             usageRequestsFailures.append("LiveAsync initial 7D expected 6502 requests, got \(liveVM.snapshot.totalRequests)")
+        }
+
+        // Verify CC Switch presets (.today, .days14) and CC Switch formatters cleanly
+        liveVM.selectRangePreset(.today)
+        if liveVM.selectedRangePreset != .today || liveVM.snapshot.requests.count > 2_500 {
+            usageRequestsFailures.append("LiveAsync .today preset invalid: count=\(liveVM.snapshot.requests.count)")
+        }
+        liveVM.selectRangePreset(.days14)
+        if liveVM.selectedRangePreset != .days14 || liveVM.snapshot.requests.count != 6_502 {
+            usageRequestsFailures.append("LiveAsync .days14 preset expected 6502, got \(liveVM.snapshot.requests.count)")
+        }
+        liveVM.selectRangePreset(.days7)
+        let ccFormatterChecks: [(String, String, String)] = [
+            ("ccTokens(2_805)", UsageViewModel.formatCCSwitchTokens(2_805), "2,805"),
+            ("ccTokens(153_200)", UsageViewModel.formatCCSwitchTokens(153_200), "153K"),
+            ("ccTokens(112_400_000)", UsageViewModel.formatCCSwitchTokens(112_400_000), "112M"),
+            ("ccHitRate(0.9824)", UsageViewModel.formatCCSwitchHitRate(0.9824), "98.2%"),
+            ("ccHitRate(0.9997)", UsageViewModel.formatCCSwitchHitRate(0.9997), "100%"),
+            ("ccEstSpeed(59.6)", UsageViewModel.formatCCSwitchEstimatedSpeed(59.6), "≈60 tok/s"),
+            ("ccSeconds(8_500)", UsageViewModel.formatCCSwitchSeconds(8_500), "≈8.5s"),
+            ("ccSeconds(30_400)", UsageViewModel.formatCCSwitchSeconds(30_400), "≈30.4s")
+        ]
+        for (label, actual, expected) in ccFormatterChecks where actual != expected {
+            usageRequestsFailures.append("CC Switch formatter mismatch for \(label): got '\(actual)', expected '\(expected)'")
         }
 
         // 2. Race test: click drifted 24H (triggers async reslice >= 2,000), immediately click unchanged 30D;
