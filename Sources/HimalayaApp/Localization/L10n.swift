@@ -464,6 +464,14 @@ public struct L10n: Sendable, Equatable {
                 ja: "起動前ゲートが遮断しました：SOCKS5 プロキシ \(host):\(port) が認証を要求しています。",
                 de: "Start-Gate blockiert: SOCKS5-Proxy unter \(host):\(port) erfordert Authentifizierung."
             )
+        case .egressBlocked:
+            return t(
+                en: "Pre-launch gate blocked: proxy egress matched direct IP or resolved in blocked region (CN). Check proxy routing/node.",
+                zhHans: "启动前门禁已拦截：出口 IP 与直连一致或出口位于受限地域（CN），疑似流量未走海外节点。",
+                zhHant: "啟動前門禁已攔截：出口 IP 與直連一致或出口位於受限地域（CN），疑似流量未走海外節點。",
+                ja: "起動前ゲートが遮断しました：出口 IP が直結と一致、または制限地域（CN）です。プロキシの経路を確認してください。",
+                de: "Start-Gate blockiert: Ausgangs-IP entspricht Direktverbindung oder blockierter Region (CN)."
+            )
         case .internetFailed:
             return t(
                 en: "Pre-launch gate blocked: public HTTPS/TLS connectivity check failed.",
@@ -471,6 +479,14 @@ public struct L10n: Sendable, Equatable {
                 zhHant: "啟動前門禁已攔截：公網 HTTPS/TLS 連線檢查未通過。",
                 ja: "起動前ゲートが遮断しました：HTTPS/TLS 接続確認に失敗しました。",
                 de: "Start-Gate blockiert: Öffentliche HTTPS/TLS-Konnektivitätsprüfung fehlgeschlagen."
+            )
+        case .policyViolation:
+            return t(
+                en: "Pre-launch gate blocked: DNS / QUIC / NO_PROXY leak-prevention policy check failed.",
+                zhHans: "启动前门禁已拦截：SOCKS5h DNS / QUIC / NO_PROXY 防泄漏策略未满足。",
+                zhHant: "啟動前門禁已攔截：SOCKS5h DNS / QUIC / NO_PROXY 防洩漏策略未滿足。",
+                ja: "起動前ゲートが遮断しました：SOCKS5h DNS・QUIC・NO_PROXY ポリシー要件を満たしていません。",
+                de: "Start-Gate blockiert: SOCKS5h-DNS-/QUIC-/NO_PROXY-Schutzrichtlinie nicht erfüllt."
             )
         case .originalAppRunning:
             return originalAppRunningConflict

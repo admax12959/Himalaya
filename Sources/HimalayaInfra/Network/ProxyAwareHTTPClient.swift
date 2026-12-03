@@ -190,6 +190,7 @@ public enum ProxyAwareHTTPClient {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
+        config.waitsForConnectivity = false
         config.timeoutIntervalForRequest = requestTimeout
         config.timeoutIntervalForResource = resourceTimeout
 
@@ -202,7 +203,10 @@ public enum ProxyAwareHTTPClient {
             break
 
         case .appProxy(let proxyConfig, let transport):
-            config.connectionProxyDictionary = [:]
+            // Leave `connectionProxyDictionary` unset (`nil`): on macOS, setting an empty
+            // `connectionProxyDictionary = [:]` causes CFNetwork/URLSession to ignore
+            // `proxyConfigurations` and bypass the configured proxy completely.
+            config.connectionProxyDictionary = nil
             do {
                 try proxyConfig.validate()
             } catch {

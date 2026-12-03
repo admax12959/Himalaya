@@ -3,7 +3,9 @@ public enum LaunchBlockReason: String, Sendable, Equatable, Hashable, CaseIterab
     case unreachable
     case httpOnlyPort
     case authRequired
+    case egressBlocked
     case internetFailed
+    case policyViolation
     case originalAppRunning
     case cancelled
 }
@@ -45,7 +47,7 @@ public enum DirectLaunchProcessState: Sendable, Equatable, Hashable {
 ///    does not match the active `.runningDiagnostics(runID:)` are ignored as no-ops (`[.none]`).
 /// 4. Effect soundness & 100% reachability: `.execTarget` is emitted exclusively upon entering
 ///    `.readyToExec(viaDiagnosticsGate:)`, `.reportBlocked(reason)` is emitted exclusively upon
-///    entering `.blocked(reason:)`, and all 6 `LaunchBlockReason.allCases` are reachable with zero deadlock.
+///    entering `.blocked(reason:)`, and all 8 `LaunchBlockReason.allCases` are reachable with zero deadlock.
 public struct LaunchGateMachine: Sendable, Equatable, Hashable {
     public enum State: Sendable, Equatable, Hashable {
         case idle

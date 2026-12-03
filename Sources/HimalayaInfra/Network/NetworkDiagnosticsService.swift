@@ -62,17 +62,62 @@ extension NetworkDiagnosticsProbing {
     }
 }
 
+/// Direct (non-proxied) egress baseline snapshot used to detect proxy tunnel leaks.
+public struct DirectEgressBaseline: Sendable, Equatable, Hashable {
+    public let ip: String
+    public let countryCode: String?
+
+    public init(ip: String, countryCode: String? = nil) {
+        self.ip = ip
+        self.countryCode = countryCode
+    }
+}
+
+/// Thread-safe 60-second TTL cache for the direct (non-proxied) egress baseline.
+public final class DirectBaselineCache: Sendable {
+    private struct Entry: Sendable {
+        let baseline: DirectEgressBaseline
+        let fetchedAt: ContinuousClock.Instant
+    }
+
+    private let ttl: Duration
+    private let state = OSAllocatedUnfairLock<Entry?>(initialState: nil)
+
+    public init(ttl: Duration = .seconds(60)) {
+        self.ttl = ttl
+    }
+
+    public func cachedValue(now: ContinuousClock.Instant = .now) -> DirectEgressBaseline? {
+        state.withLock { entry in
+            guard let entry else { return nil }
+            if entry.fetchedAt.duration(to: now) <= ttl {
+                return entry.baseline
+            }
+            return nil
+        }
+    }
+
+    public func store(_ baseline: DirectEgressBaseline, now: ContinuousClock.Instant = .now) {
+        state.withLock { $0 = Entry(baseline: baseline, fetchedAt: now) }
+    }
+
+    public func clear() {
+        state.withLock { $0 = nil }
+    }
+}
+
 /// Pure public-network & local read-only 5-probe diagnostic service for Antigravity direct launch.
 ///
 /// Compliance & privacy guarantees:
 /// - Zero Antigravity private APIs, zero OAuth tokens, zero cookies, zero account credentials.
 /// - Strictly allowlisted public network endpoints only (`cloudflare.com`, `ipinfo.io`,
-///   `connectivitycheck.gstatic.com`, `www.googleapis.com`) routed fail-closed (`allowFailover = false`).
+///   `connectivitycheck.gstatic.com`, `www.googleapis.com`) routed fail-closed through raw SOCKS5h
+///   (`ATYP=0x03` remote DNS) when SOCKS5 is available.
 /// - NEVER writes plaintext public egress IP addresses into `AppLogCenter`, `os.Logger`, or `detailLines`
 ///   (structured `DiagnosticProbeResult.egressIP` is provided strictly for on-demand UI reveal with
 ///   `maskEgressIP(_:)` default masking).
 /// - Cooperative structured concurrency cancellation (`Task.isCancelled` / `CancellationError`) aborts
-///   in-flight socket and `URLSession` requests immediately.
+///   in-flight socket and `NWConnection` / `URLSession` requests immediately.
 public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     public typealias ProxyProbeExecutor = @Sendable (ProxyConfig, Int) async -> ProxyHealthReport
     public typealias HTTPTransport = @Sendable (
@@ -82,11 +127,13 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         _ maxBytes: Int64,
         _ requestTimeout: TimeInterval
     ) async throws -> HTTPByteResponse
+    public typealias DirectBaselineProvider = @Sendable () async throws -> DirectEgressBaseline?
     public typealias SystemProxyProvider = @Sendable () -> SystemProxySnapshot?
 
     public static let localProxyTimeoutMs: Int = 1500
     public static let highLatencyWarningThresholdMs: Int = 200
-    public static let httpRequestTimeout: TimeInterval = 4.0
+    public static let httpRequestTimeout: TimeInterval = 8.0
+    public static let directBaselineCacheTTL: Duration = .seconds(60)
     public static let egressMaxBytes: Int64 = 16_384
     public static let upstreamTLSMaxBytes: Int64 = 4_096
 
@@ -103,6 +150,11 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         "connectivitycheck.gstatic.com",
         "www.googleapis.com"
     ]
+    /// Egress regions that always fail closed (e.g., CN indicates direct leak or unsupported domestic egress).
+    public static let hardBlockedRegionCodes: Set<String> = [
+        "CN"
+    ]
+    /// Additional restricted regions that produce a `.restricted` warning.
     public static let restrictedRegionCodes: Set<String> = [
         "CN", "HK", "MO", "RU", "BY", "CU", "IR", "KP", "SY"
     ]
@@ -112,19 +164,74 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         "google.com"
     ]
 
+    public static let sharedDirectBaselineCache = DirectBaselineCache(ttl: directBaselineCacheTTL)
+
     public static let defaultProxyProbe: ProxyProbeExecutor = { config, timeoutMs in
         await ProxyHealthProbe.probe(config: config, timeoutMs: timeoutMs)
     }
 
     public static let defaultHTTPTransport: HTTPTransport = { request, route, allowedHosts, maxBytes, requestTimeout in
-        try await ProxyAwareHTTPClient.fetchBytesLimited(
+        if case .appProxy(let proxyConfig, let transport) = route, transport == .socks5 {
+            return try await Socks5hHTTPSClient.fetchBytesLimited(
+                request: request,
+                proxyConfig: proxyConfig,
+                allowedHosts: allowedHosts,
+                maxBytes: maxBytes,
+                requestTimeout: requestTimeout
+            )
+        }
+        return try await ProxyAwareHTTPClient.fetchBytesLimited(
             request: request,
             route: route,
             allowedHosts: allowedHosts,
             maxBytes: maxBytes,
             requestTimeout: requestTimeout,
-            resourceTimeout: max(requestTimeout + 2.0, 6.0)
+            resourceTimeout: max(requestTimeout + 2.0, 10.0)
         )
+    }
+
+    public static let defaultDirectBaselineProvider: DirectBaselineProvider = {
+        try await fetchDirectBaseline(
+            cache: sharedDirectBaselineCache,
+            httpTransport: defaultHTTPTransport
+        )
+    }
+
+    /// Fetches the direct (non-proxied) egress baseline from `https://cloudflare.com/cdn-cgi/trace`,
+    /// reusing any valid entry cached within `cache`'s TTL (default 60s).
+    /// Non-cancellation network errors safely degrade to `nil` so offline-direct / proxy-only networks
+    /// are not falsely blocked.
+    public static func fetchDirectBaseline(
+        cache: DirectBaselineCache = sharedDirectBaselineCache,
+        httpTransport: HTTPTransport = defaultHTTPTransport
+    ) async throws -> DirectEgressBaseline? {
+        try Task.checkCancellation()
+        if let cached = cache.cachedValue() {
+            return cached
+        }
+        do {
+            let response = try await httpTransport(
+                makeDiagnosticGETRequest(url: cloudflareTraceURL),
+                .direct,
+                ["cloudflare.com"],
+                egressMaxBytes,
+                httpRequestTimeout
+            )
+            try Task.checkCancellation()
+            guard (200...299).contains(response.statusCode),
+                  let text = String(data: response.data, encoding: .utf8),
+                  let parsed = parseCloudflareTrace(text)
+            else {
+                return nil
+            }
+            let baseline = DirectEgressBaseline(ip: parsed.ip, countryCode: parsed.countryCode)
+            cache.store(baseline)
+            return baseline
+        } catch is CancellationError {
+            throw CancellationError()
+        } catch {
+            return nil
+        }
     }
 
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "NetworkDiagnosticsService")
@@ -133,6 +240,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     private let conflictDetector: OriginalAppConflictDetector
     private let proxyProbe: ProxyProbeExecutor
     private let httpTransport: HTTPTransport
+    private let directBaselineProvider: DirectBaselineProvider?
     private let systemProxyProvider: SystemProxyProvider
     private let logCenter: AppLogCenter
 
@@ -140,23 +248,27 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         conflictDetector: OriginalAppConflictDetector,
         proxyProbe: @escaping ProxyProbeExecutor = NetworkDiagnosticsService.defaultProxyProbe,
         httpTransport: @escaping HTTPTransport = NetworkDiagnosticsService.defaultHTTPTransport,
+        directBaselineProvider: DirectBaselineProvider? = nil,
         systemProxyProvider: @escaping SystemProxyProvider = { SystemProxyReader.readCurrent() },
         logCenter: AppLogCenter = .shared
     ) {
         self.conflictDetector = conflictDetector
         self.proxyProbe = proxyProbe
         self.httpTransport = httpTransport
+        self.directBaselineProvider = directBaselineProvider
         self.systemProxyProvider = systemProxyProvider
         self.logCenter = logCenter
     }
 
-    /// Production configuration backed by live local proxy probing, fail-closed HTTPS transport,
-    /// macOS system proxy reader, and read-only host conflict inspection.
+    /// Production configuration backed by live local proxy probing, raw SOCKS5h HTTPS transport,
+    /// 60s-cached direct baseline leak detection, macOS system proxy reader, and read-only host
+    /// conflict inspection.
     public static func live(logCenter: AppLogCenter = .shared) -> NetworkDiagnosticsService {
         NetworkDiagnosticsService(
             conflictDetector: .live(),
             proxyProbe: defaultProxyProbe,
             httpTransport: defaultHTTPTransport,
+            directBaselineProvider: defaultDirectBaselineProvider,
             systemProxyProvider: { SystemProxyReader.readCurrent() },
             logCenter: logCenter
         )
@@ -435,11 +547,20 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         transport: AppProxyTransport
     ) async throws -> DiagnosticProbeResult {
         let route: HTTPProxyRoute = .appProxy(config, transport: transport)
+        let baselineProvider = directBaselineProvider
+
+        // Fetch direct baseline concurrently with proxied egress check (zero extra latency when cached or fast).
+        async let directBaselineTask: DirectEgressBaseline? = {
+            guard let baselineProvider else { return nil }
+            return try await baselineProvider()
+        }()
+
         var failureNotes: [String] = []
         var sawTimeout = false
         var partialPrimary: EgressLookupAttempt?
+        var resolvedAttempt: EgressLookupAttempt?
 
-        // Primary: GET https://cloudflare.com/cdn-cgi/trace
+        // Primary: GET https://cloudflare.com/cdn-cgi/trace over raw SOCKS5h tunnel
         do {
             let start = ContinuousClock.now
             let response = try await httpTransport(
@@ -462,10 +583,11 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                     latencyMs: latencyMs
                 )
                 if attempt.countryCode != nil {
-                    return Self.buildEgressResult(attempt: attempt, transport: transport, fallbackNotes: [])
+                    resolvedAttempt = attempt
+                } else {
+                    partialPrimary = attempt
+                    failureNotes.append("Primary (cloudflare.com): missing valid country code")
                 }
-                partialPrimary = attempt
-                failureNotes.append("Primary (cloudflare.com): missing valid country code")
             } else {
                 failureNotes.append("Primary (cloudflare.com): HTTP \(response.statusCode)")
             }
@@ -480,77 +602,109 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
 
         try Task.checkCancellation()
 
-        // Fallback: GET https://ipinfo.io/json
-        do {
-            let start = ContinuousClock.now
-            let response = try await httpTransport(
-                Self.makeDiagnosticGETRequest(url: Self.ipInfoFallbackURL),
-                route,
-                Self.egressAllowedHosts,
-                Self.egressMaxBytes,
-                Self.httpRequestTimeout
-            )
-            let latencyMs = Self.elapsedMilliseconds(since: start)
-
-            if (200...299).contains(response.statusCode),
-               let parsed = Self.parseIPInfoJSON(response.data)
-            {
-                let attempt = EgressLookupAttempt(
-                    provider: "ipinfo.io/json",
-                    ip: parsed.ip,
-                    countryCode: parsed.countryCode,
-                    latencyMs: latencyMs
+        // Fallback: GET https://ipinfo.io/json over the same proxy tunnel
+        if resolvedAttempt == nil {
+            do {
+                let start = ContinuousClock.now
+                let response = try await httpTransport(
+                    Self.makeDiagnosticGETRequest(url: Self.ipInfoFallbackURL),
+                    route,
+                    Self.egressAllowedHosts,
+                    Self.egressMaxBytes,
+                    Self.httpRequestTimeout
                 )
-                return Self.buildEgressResult(attempt: attempt, transport: transport, fallbackNotes: failureNotes)
-            } else {
-                failureNotes.append("Fallback (ipinfo.io): HTTP \(response.statusCode)")
+                let latencyMs = Self.elapsedMilliseconds(since: start)
+
+                if (200...299).contains(response.statusCode),
+                   let parsed = Self.parseIPInfoJSON(response.data)
+                {
+                    resolvedAttempt = EgressLookupAttempt(
+                        provider: "ipinfo.io/json",
+                        ip: parsed.ip,
+                        countryCode: parsed.countryCode,
+                        latencyMs: latencyMs
+                    )
+                } else {
+                    failureNotes.append("Fallback (ipinfo.io): HTTP \(response.statusCode)")
+                }
+            } catch is CancellationError {
+                throw CancellationError()
+            } catch {
+                if Self.isTimeoutError(error) {
+                    sawTimeout = true
+                }
+                failureNotes.append("Fallback (ipinfo.io): \(Self.describeNetworkError(error))")
             }
-        } catch is CancellationError {
-            throw CancellationError()
-        } catch {
-            if Self.isTimeoutError(error) {
-                sawTimeout = true
-            }
-            failureNotes.append("Fallback (ipinfo.io): \(Self.describeNetworkError(error))")
         }
 
-        if let partialPrimary {
+        let directBaseline = try await directBaselineTask
+
+        if let attempt = resolvedAttempt ?? partialPrimary {
             return Self.buildEgressResult(
-                attempt: partialPrimary,
+                attempt: attempt,
+                directBaseline: directBaseline,
                 transport: transport,
-                fallbackNotes: failureNotes
+                fallbackNotes: resolvedAttempt == nil ? failureNotes : (resolvedAttempt?.provider == "ipinfo.io/json" ? failureNotes : [])
             )
         }
 
-        Self.logger.warning(
-            "Egress IP lookup degraded (transport=\(transport.rawValue, privacy: .public), timeout=\(sawTimeout, privacy: .public))"
+        Self.logger.error(
+            "Egress IP lookup failed (transport=\(transport.rawValue, privacy: .public), timeout=\(sawTimeout, privacy: .public))"
         )
         let summary = sawTimeout
-            ? "出口 IP 查询超时，已跳过地域评估"
-            : "出口 IP 查询受限或失败，已跳过地域评估"
-        var details = ["Transport: \(transport.rawValue)"]
+            ? "经代理查询出口 IP 超时"
+            : "经代理查询出口 IP 失败"
+        var details = ["Transport: \(transport == .socks5 ? "socks5h (raw ATYP=0x03)" : transport.rawValue)"]
         details.append(contentsOf: failureNotes)
         return DiagnosticProbeResult(
             probe: .egressGeo,
-            severity: .warn,
+            severity: .fail,
             summary: summary,
-            detailLines: details
+            detailLines: details,
+            blockReason: .internetFailed
         )
     }
 
     private static func buildEgressResult(
         attempt: EgressLookupAttempt,
+        directBaseline: DirectEgressBaseline?,
         transport: AppProxyTransport,
         fallbackNotes: [String]
     ) -> DiagnosticProbeResult {
         let maskedIP = maskEgressIP(attempt.ip)
+        let transportLabel = (transport == .socks5) ? "socks5h (raw ATYP=0x03)" : transport.rawValue
         var details: [String] = [
             "Provider: \(attempt.provider)",
-            "Transport: \(transport.rawValue)",
+            "Transport: \(transportLabel)",
             "Egress IP (masked): \(maskedIP)",
             "Country: \(attempt.countryCode ?? "unknown")",
             "Latency: \(attempt.latencyMs) ms"
         ]
+
+        let normalizedEgressIP = attempt.ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let normalizedDirectIP = directBaseline?.ip.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+
+        if let directBaseline, let normalizedDirectIP, !normalizedDirectIP.isEmpty {
+            let maskedDirect = maskEgressIP(directBaseline.ip)
+            let matchesDirect = (normalizedEgressIP == normalizedDirectIP)
+            details.append(
+                "Direct baseline (masked): \(maskedDirect) (loc=\(directBaseline.countryCode ?? "unknown"), match=\(matchesDirect))"
+            )
+            if matchesDirect {
+                details.append(contentsOf: fallbackNotes)
+                return DiagnosticProbeResult(
+                    probe: .egressGeo,
+                    severity: .fail,
+                    summary: "出口 IP 与本机直连一致（疑似流量未走代理）",
+                    detailLines: details,
+                    latencyMs: attempt.latencyMs,
+                    egressIP: attempt.ip,
+                    egressCountryCode: attempt.countryCode,
+                    blockReason: .egressBlocked
+                )
+            }
+        }
+
         details.append(contentsOf: fallbackNotes)
 
         guard let countryCode = attempt.countryCode else {
@@ -562,6 +716,19 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 latencyMs: attempt.latencyMs,
                 egressIP: attempt.ip,
                 egressCountryCode: nil
+            )
+        }
+
+        if hardBlockedRegionCodes.contains(countryCode) {
+            return DiagnosticProbeResult(
+                probe: .egressGeo,
+                severity: .fail,
+                summary: "出口地域 \(countryCode) 受限（疑似直连或国内出口），已拦截",
+                detailLines: details,
+                latencyMs: attempt.latencyMs,
+                egressIP: attempt.ip,
+                egressCountryCode: countryCode,
+                blockReason: .egressBlocked
             )
         }
 
@@ -595,7 +762,8 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         transport: AppProxyTransport
     ) async throws -> DiagnosticProbeResult {
         let route: HTTPProxyRoute = .appProxy(config, transport: transport)
-        var details: [String] = ["Transport: \(transport.rawValue)"]
+        let transportLabel = (transport == .socks5) ? "socks5h (raw ATYP=0x03)" : transport.rawValue
+        var details: [String] = ["Transport: \(transportLabel)"]
 
         // Step 1: GET https://connectivitycheck.gstatic.com/generate_204 (assert HTTP 204 + measure latency)
         let gstaticLatencyMs: Int
@@ -743,7 +911,8 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         let offendingNoProxyMatches = Self.findOffendingNoProxyRules(matcher: matcher)
         let subcheck3OK = offendingNoProxyMatches.isEmpty
 
-        // Sub-check 4: Informational comparison against macOS system proxy settings
+        // Sub-check 4: NODE_USE_ENV_PROXY=1 for Electron / Node helper processes & informational system proxy snapshot
+        let hasNodeEnvProxy = launchEnvironment["NODE_USE_ENV_PROXY"] == "1"
         let systemProxy = systemProxyProvider()
         let systemProxySummary: String
         if let systemProxy {
@@ -753,15 +922,16 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
             systemProxySummary =
                 "host=\(systemProxy.host), mode=\(systemProxy.portMode.rawValue), socks=\(socksStr), http=\(httpStr), https=\(httpsStr)"
         } else {
-            systemProxySummary = "none configured"
+            systemProxySummary = "none configured (not required)"
         }
 
         var details: [String] = [
             "Plan source: \(planSource)",
             "[1/4] Remote DNS (socks5h): \(subcheck1OK ? "PASS" : "FAIL") (ALL_PROXY=\(allProxyUpper), probe1Socks=\(probe1SocksConfirmed))",
-            "[2/4] UDP/QUIC block: \(subcheck2OK ? "PASS" : "WARN") (blockUDP=\(config.blockUDP), --disable-quic=\(hasDisableQUIC), WebRTC policy=\(hasWebRTCDisable))",
-            "[3/4] NO_PROXY scope: \(subcheck3OK ? "PASS" : "WARN") (rules=\(matcher.rules.count))",
-            "[4/4] macOS system proxy snapshot: \(systemProxySummary)"
+            "[2/4] UDP/QUIC block: \(subcheck2OK ? "PASS" : "FAIL") (blockUDP=\(config.blockUDP), --disable-quic=\(hasDisableQUIC), WebRTC policy=\(hasWebRTCDisable))",
+            "[3/4] NO_PROXY scope: \(subcheck3OK ? "PASS" : "FAIL") (rules=\(matcher.rules.count))",
+            "[4/4] Node env proxy: \(hasNodeEnvProxy ? "PASS" : "FAIL") (NODE_USE_ENV_PROXY=\(launchEnvironment["NODE_USE_ENV_PROXY"] ?? "unset"))",
+            "macOS system proxy snapshot: \(systemProxySummary)"
         ]
         for conflict in offendingNoProxyMatches {
             details.append("NO_PROXY conflict: \(conflict)")
@@ -773,24 +943,28 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 severity: .fail,
                 summary: "SOCKS5h 远程 DNS 不可用（可能存在本地 DNS 泄漏）",
                 detailLines: details,
-                blockReason: probe1HTTPOnly ? .httpOnlyPort : .unreachable
+                blockReason: probe1HTTPOnly ? .httpOnlyPort : .policyViolation
             )
         }
 
-        let passedCount = 1 + (subcheck2OK ? 1 : 0) + (subcheck3OK ? 1 : 0) + 1
-        if !subcheck2OK || !subcheck3OK {
-            var warningItems: [String] = []
+        let passedCount = 1 + (subcheck2OK ? 1 : 0) + (subcheck3OK ? 1 : 0) + (hasNodeEnvProxy ? 1 : 0)
+        if !subcheck2OK || !subcheck3OK || !hasNodeEnvProxy {
+            var failedItems: [String] = []
             if !subcheck2OK {
-                warningItems.append("未启用 QUIC / UDP 阻断")
+                failedItems.append("未启用 QUIC / UDP 阻断")
             }
             if !subcheck3OK {
-                warningItems.append("NO_PROXY 误覆盖关键域名")
+                failedItems.append("NO_PROXY 误覆盖关键域名")
+            }
+            if !hasNodeEnvProxy {
+                failedItems.append("缺少 NODE_USE_ENV_PROXY=1")
             }
             return DiagnosticProbeResult(
                 probe: .dnsAndProtocolPolicy,
-                severity: .warn,
-                summary: "\(passedCount) / 4 · \(warningItems.joined(separator: "、"))",
-                detailLines: details
+                severity: .fail,
+                summary: "\(passedCount) / 4 · \(failedItems.joined(separator: "、"))",
+                detailLines: details,
+                blockReason: .policyViolation
             )
         }
 

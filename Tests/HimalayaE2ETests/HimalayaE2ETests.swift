@@ -697,6 +697,7 @@ struct HimalayaE2ETests {
         printf 'ENV:https_proxy=%s\n' "${https_proxy-}" >> "$OUT"
         printf 'ENV:NO_PROXY=%s\n' "${NO_PROXY-}" >> "$OUT"
         printf 'ENV:no_proxy=%s\n' "${no_proxy-}" >> "$OUT"
+        printf 'ENV:NODE_USE_ENV_PROXY=%s\n' "${NODE_USE_ENV_PROXY-}" >> "$OUT"
         exit 0
         """
         let executableURL = macOSDir.appendingPathComponent("MockTarget")
@@ -749,6 +750,7 @@ struct HimalayaE2ETests {
         #expect(linesA.contains("ENV:https_proxy=http://127.0.0.1:7897"))
         #expect(linesA.contains("ENV:NO_PROXY=\(noProxyA)"))
         #expect(linesA.contains("ENV:no_proxy=\(noProxyA)"))
+        #expect(linesA.contains("ENV:NODE_USE_ENV_PROXY=1"))
 
         // Case B: IPv6 split mode with blockUDP = false
         let noProxyB = "localhost,::1"
@@ -788,6 +790,7 @@ struct HimalayaE2ETests {
         #expect(linesB.contains("ENV:https_proxy=http://[::1]:8443"))
         #expect(linesB.contains("ENV:NO_PROXY=\(noProxyB)"))
         #expect(linesB.contains("ENV:no_proxy=\(noProxyB)"))
+        #expect(linesB.contains("ENV:NODE_USE_ENV_PROXY=1"))
 
         // Verify 100% immutability of every file in MockTarget.app (zero copy, zero modification, zero re-signing)
         let hashesAfter = try sha256TreeSnapshot(of: mockAppURL)
@@ -991,5 +994,229 @@ struct HimalayaE2ETests {
         #expect(targetLen > 0)
         let actualTarget = String(bytes: targetBuf.prefix(max(0, targetLen)).map { UInt8(bitPattern: $0) }, encoding: .utf8)
         #expect(actualTarget == expectedTarget)
+    }
+
+    @Test("E2E 6 (Socks5hHTTPSClient): Real loopback SOCKS5h tunnel emits ATYP=0x03 domain CONNECT followed by TLS ClientHello with SNI, surfaces REP errors, and cancels promptly")
+    func e2eSocks5hRawTunnelWireContract() async throws {
+        struct WireCapture: Sendable {
+            var greeting: [UInt8] = []
+            var connectFrame: [UInt8] = []
+            var tlsClientHello: [UInt8] = []
+        }
+
+        final class RawSocks5InspectingServer: @unchecked Sendable {
+            enum Mode: Sendable {
+                case captureHandshakeAndTLSClientHello
+                case refuseConnect
+            }
+
+            var port: Int {
+                portStorage.withLock { $0 }
+            }
+            private let portStorage = OSAllocatedUnfairLock<Int>(initialState: 0)
+            private let listener: NWListener
+            private let queue = DispatchQueue(label: "dev.himalaya.e2e.socks5h.inspect")
+            private let mode: Mode
+            private let capture = OSAllocatedUnfairLock<WireCapture>(initialState: WireCapture())
+            private let capturedStream: AsyncStream<WireCapture>
+            private let capturedContinuation: AsyncStream<WireCapture>.Continuation
+
+            init(mode: Mode) async throws {
+                self.mode = mode
+                let pair = AsyncStream<WireCapture>.makeStream()
+                self.capturedStream = pair.stream
+                self.capturedContinuation = pair.continuation
+
+                let params = NWParameters.tcp
+                params.allowLocalEndpointReuse = true
+                params.requiredLocalEndpoint = NWEndpoint.hostPort(host: .ipv4(.loopback), port: .any)
+                let listener = try NWListener(using: params)
+                self.listener = listener
+
+                let boundPort: Int = try await withCheckedThrowingContinuation { continuation in
+                    let resumed = OSAllocatedUnfairLock<Bool>(initialState: false)
+                    listener.stateUpdateHandler = { state in
+                        switch state {
+                        case .ready:
+                            if resumed.withLock({ f -> Bool in guard !f else { return false }; f = true; return true }) {
+                                continuation.resume(returning: Int(listener.port?.rawValue ?? 0))
+                            }
+                        case .failed(let error):
+                            if resumed.withLock({ f -> Bool in guard !f else { return false }; f = true; return true }) {
+                                continuation.resume(throwing: error)
+                            }
+                        default:
+                            break
+                        }
+                    }
+                    listener.newConnectionHandler = { [weak self] conn in
+                        self?.handle(connection: conn)
+                    }
+                    listener.start(queue: queue)
+                }
+                portStorage.withLock { $0 = boundPort }
+            }
+
+            func waitForCapture() async -> WireCapture? {
+                var iter = capturedStream.makeAsyncIterator()
+                return await iter.next()
+            }
+
+            private func handle(connection: NWConnection) {
+                connection.start(queue: queue)
+                // Step 1: Receive SOCKS5 greeting [0x05, 0x01, 0x00]
+                connection.receive(minimumIncompleteLength: 3, maximumLength: 16) { [weak self] data, _, _, error in
+                    guard let self, error == nil, let data, data.count >= 3 else {
+                        connection.cancel()
+                        return
+                    }
+                    self.capture.withLock { $0.greeting = Array(data.prefix(3)) }
+                    connection.send(content: Data([0x05, 0x00]), completion: .contentProcessed { sendErr in
+                        guard sendErr == nil else {
+                            connection.cancel()
+                            return
+                        }
+                        // Step 2: Receive SOCKS5 CONNECT frame
+                        connection.receive(minimumIncompleteLength: 7, maximumLength: 300) { data2, _, _, err2 in
+                            guard err2 == nil, let data2, !data2.isEmpty else {
+                                connection.cancel()
+                                return
+                            }
+                            self.capture.withLock { $0.connectFrame = Array(data2) }
+                            switch self.mode {
+                            case .refuseConnect:
+                                let refuse = Data([0x05, 0x05, 0x00, 0x01, 0, 0, 0, 0, 0, 0])
+                                connection.send(content: refuse, completion: .contentProcessed { _ in
+                                    connection.cancel()
+                                })
+                            case .captureHandshakeAndTLSClientHello:
+                                let ok = Data([0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1, 0x08, 0x21])
+                                connection.send(content: ok, completion: .contentProcessed { sendErr2 in
+                                    guard sendErr2 == nil else {
+                                        connection.cancel()
+                                        return
+                                    }
+                                    // Step 3: Receive initial TLS ClientHello bytes
+                                    connection.receive(minimumIncompleteLength: 5, maximumLength: 2048) { data3, _, _, _ in
+                                        if let data3 {
+                                            self.capture.withLock { $0.tlsClientHello = Array(data3) }
+                                        }
+                                        let snapshot = self.capture.withLock { $0 }
+                                        self.capturedContinuation.yield(snapshot)
+                                        connection.cancel()
+                                    }
+                                })
+                            }
+                        }
+                    })
+                }
+            }
+
+            func stop() {
+                listener.cancel()
+                capturedContinuation.finish()
+            }
+        }
+
+        // 1. Verify exact SOCKS5 greeting -> ATYP=0x03 CONNECT -> TLS ClientHello with SNI
+        let inspectServer = try await RawSocks5InspectingServer(mode: .captureHandshakeAndTLSClientHello)
+        defer { inspectServer.stop() }
+
+        let cfg = ProxyConfig(
+            preset: .singBox,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: inspectServer.port,
+            socksPort: inspectServer.port,
+            httpPort: inspectServer.port,
+            httpsPort: inspectServer.port
+        )
+        let targetURL = URL(string: "https://connectivitycheck.gstatic.com/generate_204")!
+        let request = URLRequest(url: targetURL)
+
+        // The mock server intentionally closes after capturing TLS ClientHello, so the request fails after TLS starts.
+        do {
+            _ = try await Socks5hHTTPSClient.fetchBytesLimited(
+                request: request,
+                proxyConfig: cfg,
+                allowedHosts: ["connectivitycheck.gstatic.com"],
+                maxBytes: 4096,
+                requestTimeout: 4.0
+            )
+        } catch {
+            // Expected: mock server closed after capturing TLS ClientHello.
+        }
+
+        let captured = try #require(await inspectServer.waitForCapture())
+        #expect(captured.greeting == [0x05, 0x01, 0x00])
+
+        let expectedConnect = try Socks5hHTTPSClient.encodeSocks5hConnectRequest(
+            host: "connectivitycheck.gstatic.com",
+            port: 443
+        )
+        #expect(captured.connectFrame == expectedConnect)
+        // TLS record header: 0x16 (Handshake), 0x03 (TLS major version)
+        #expect(captured.tlsClientHello.count > 40)
+        #expect(captured.tlsClientHello[0] == 0x16)
+        #expect(captured.tlsClientHello[1] == 0x03)
+        // Verify SNI extension carries target hostname in ClientHello
+        let helloData = Data(captured.tlsClientHello)
+        #expect(helloData.range(of: Data("connectivitycheck.gstatic.com".utf8)) != nil)
+
+        // 2. Verify SOCKS5 CONNECT refusal surfaces clear error
+        let refuseServer = try await RawSocks5InspectingServer(mode: .refuseConnect)
+        defer { refuseServer.stop() }
+        let refuseCfg = ProxyConfig(
+            preset: .singBox,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: refuseServer.port,
+            socksPort: refuseServer.port,
+            httpPort: refuseServer.port,
+            httpsPort: refuseServer.port
+        )
+        await #expect {
+            _ = try await Socks5hHTTPSClient.fetchBytesLimited(
+                request: request,
+                proxyConfig: refuseCfg,
+                allowedHosts: ["connectivitycheck.gstatic.com"],
+                maxBytes: 4096,
+                requestTimeout: 4.0
+            )
+        } throws: { error in
+            if case HTTPClientError.networkFailed(let detail) = error {
+                return detail.contains("connection refused")
+            }
+            return false
+        }
+
+        // 3. Verify cooperative Task.cancel() aborts a stalled SOCKS5h tunnel promptly
+        let stallServer = try await LoopbackNWListenerServer(behavior: .stallAfterGreeting)
+        defer { stallServer.stop() }
+        let stallCfg = ProxyConfig(
+            preset: .singBox,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: stallServer.port,
+            socksPort: stallServer.port,
+            httpPort: stallServer.port,
+            httpsPort: stallServer.port
+        )
+        let cancelTask = Task {
+            try await Socks5hHTTPSClient.fetchBytesLimited(
+                request: request,
+                proxyConfig: stallCfg,
+                allowedHosts: ["connectivitycheck.gstatic.com"],
+                maxBytes: 4096,
+                requestTimeout: 8.0
+            )
+        }
+        await stallServer.waitForGreetingReceived()
+        let cancelStart = ContinuousClock.now
+        cancelTask.cancel()
+        await #expect(throws: CancellationError.self) {
+            _ = try await cancelTask.value
+        }
+        #expect(cancelStart.duration(to: ContinuousClock.now) < .seconds(2))
     }
 }

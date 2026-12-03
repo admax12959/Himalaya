@@ -34,7 +34,9 @@ BlockReasons == {
     "unreachable",
     "httpOnlyPort",
     "authRequired",
+    "egressBlocked",
     "internetFailed",
+    "policyViolation",
     "originalAppRunning",
     "cancelled"
 }

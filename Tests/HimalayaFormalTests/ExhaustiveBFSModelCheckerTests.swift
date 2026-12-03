@@ -191,13 +191,13 @@ struct ExhaustiveBFSModelCheckerTests {
         }
 
         #expect(result.violations == 0)
-        // 1 idle + 1 checkingConflict + 2 runningDiagnostics(runID: 1,2) + 2 readyToExec(direct/gated) + 6 blocked = 12 states
-        #expect(result.statesVisited == 12)
-        // 12 states x 22 events = 264 edges
-        #expect(result.edgesExplored == 264)
+        // 1 idle + 1 checkingConflict + 2 runningDiagnostics(runID: 1,2) + 2 readyToExec(direct/gated) + 8 blocked = 14 states
+        #expect(result.statesVisited == 14)
+        // 14 states x 26 events = 364 edges
+        #expect(result.edgesExplored == 364)
 
-        // Explicit 100% LaunchBlockReason.allCases reachability proof (all 6 cases)
-        #expect(LaunchBlockReason.allCases.count == 6)
+        // Explicit 100% LaunchBlockReason.allCases reachability proof (all 8 cases)
+        #expect(LaunchBlockReason.allCases.count == 8)
         #expect(reachedBlockReasons == Set(LaunchBlockReason.allCases))
         #expect(reachedRunningRunIDs == [1, 2])
         #expect(reachedReadyViaDirect)

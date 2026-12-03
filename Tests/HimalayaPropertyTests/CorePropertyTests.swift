@@ -733,7 +733,9 @@ struct CorePropertyTests {
             .unreachable,
             .httpOnlyPort,
             .authRequired,
+            .egressBlocked,
             .internetFailed,
+            .policyViolation,
             .originalAppRunning,
             nil
         ]
