@@ -1181,5 +1181,15 @@ struct DesignSystemContractTests {
         let updateVMSource = try String(contentsOf: updateVMFile, encoding: .utf8)
         #expect(updateVMSource.contains("AppUpdateRouteCoordinator.resolve("), "AppUpdateViewModel must delegate live proxy preflight resolution to AppUpdateRouteCoordinator")
         #expect(updateVMSource.contains("probeForGate(config: config"), "AppUpdateViewModel must perform a fresh live proxy probe before update checks/downloads")
+        let runCheckStart = try #require(updateVMSource.range(of: "private func runCheck(")?.lowerBound)
+        let runStageStart = try #require(updateVMSource.range(of: "private func runStageDownload(")?.lowerBound)
+        let runCheckSlice = updateVMSource[runCheckStart..<runStageStart]
+        let checkPreflight = try #require(runCheckSlice.range(of: "resolveEffectiveRoutePreflightAsync()")?.lowerBound)
+        let checkCall = try #require(runCheckSlice.range(of: "service.checkForUpdate(")?.lowerBound)
+        #expect(checkPreflight < checkCall, "runCheck must execute live proxy preflight before calling service.checkForUpdate")
+        let runStageSlice = updateVMSource[runStageStart...]
+        let stagePreflight = try #require(runStageSlice.range(of: "resolveEffectiveRoutePreflightAsync()")?.lowerBound)
+        let stageCall = try #require(runStageSlice.range(of: "service.stageUpdate(")?.lowerBound)
+        #expect(stagePreflight < stageCall, "runStageDownload must execute live proxy preflight before calling service.stageUpdate")
     }
 }

@@ -88,7 +88,8 @@ public enum AppUpdateRouteCoordinator {
             }
 
             guard let config = await configProvider(), (try? config.validate()) != nil else {
-                return policy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
+                let latestPolicy = await policyProvider()
+                return latestPolicy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
             }
 
             let probed = await probe(config, timeoutMs)

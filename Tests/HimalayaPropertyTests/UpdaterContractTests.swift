@@ -2256,7 +2256,7 @@ struct UpdaterContractTests {
         defer { _ = Darwin.close(socksFD) }
 
         let socksServerTask = Task.detached(priority: .userInitiated) { () -> (greeting: [UInt8], connectRequest: [UInt8], tlsHeader: [UInt8]) in
-            let client = Darwin.accept(socksFD, nil, nil)
+            let client = Self.acceptWithTimeout(fd: socksFD, timeoutMs: 3000)
             guard client >= 0 else { return ([], [], []) }
             defer { _ = Darwin.close(client) }
             var tv = timeval(tv_sec: 2, tv_usec: 0)
@@ -2317,6 +2317,7 @@ struct UpdaterContractTests {
             #expect(capturedSocks.connectRequest[1] == 0x01)
             #expect(capturedSocks.connectRequest[3] == 0x03)
             let domainLen = Int(capturedSocks.connectRequest[4])
+            #expect(capturedSocks.connectRequest.count >= 5 + domainLen + 2)
             if capturedSocks.connectRequest.count >= 5 + domainLen + 2 {
                 let domain = String(
                     bytes: capturedSocks.connectRequest[5..<(5 + domainLen)],
@@ -2336,7 +2337,7 @@ struct UpdaterContractTests {
         defer { _ = Darwin.close(httpFD) }
 
         let httpServerTask = Task.detached(priority: .userInitiated) { () -> (connectLine: String, tlsHeader: [UInt8]) in
-            let client = Darwin.accept(httpFD, nil, nil)
+            let client = Self.acceptWithTimeout(fd: httpFD, timeoutMs: 3000)
             guard client >= 0 else { return ("", []) }
             defer { _ = Darwin.close(client) }
             var tv = timeval(tv_sec: 2, tv_usec: 0)
@@ -2387,7 +2388,7 @@ struct UpdaterContractTests {
         let (dlFD, dlPort) = try makeLoopbackListener()
         defer { _ = Darwin.close(dlFD) }
         let dlServerTask = Task.detached(priority: .userInitiated) { () -> [UInt8] in
-            let client = Darwin.accept(dlFD, nil, nil)
+            let client = Self.acceptWithTimeout(fd: dlFD, timeoutMs: 3000)
             guard client >= 0 else { return [] }
             defer { _ = Darwin.close(client) }
             var tv = timeval(tv_sec: 2, tv_usec: 0)
@@ -2434,7 +2435,7 @@ struct UpdaterContractTests {
         let (v6FD, v6Port) = try makeIPv6LoopbackListener()
         defer { _ = Darwin.close(v6FD) }
         let v6ServerTask = Task.detached(priority: .userInitiated) { () -> [UInt8] in
-            let client = Darwin.accept(v6FD, nil, nil)
+            let client = Self.acceptWithTimeout(fd: v6FD, timeoutMs: 3000)
             guard client >= 0 else { return [] }
             defer { _ = Darwin.close(client) }
             var tv = timeval(tv_sec: 2, tv_usec: 0)
@@ -2627,6 +2628,15 @@ struct UpdaterContractTests {
         )
         #expect(mutatedOutcome == .route(.appProxy(configB, transport: .socks5), fallbackNote: nil))
         #expect(probedPortsBox.withLock { $0 } == [7890, 7897])
+    }
+
+    private static func acceptWithTimeout(fd: Int32, timeoutMs: Int32 = 3000) -> Int32 {
+        var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
+        let rc = Darwin.poll(&pfd, 1, timeoutMs)
+        guard rc > 0, (pfd.revents & Int16(POLLIN)) != 0 else {
+            return -1
+        }
+        return Darwin.accept(fd, nil, nil)
     }
 
     private func makeIPv6LoopbackListener() throws -> (fd: Int32, port: UInt16) {
