@@ -396,7 +396,7 @@ public enum AppUpdateRouteResolver {
             if report.socksReachable {
                 return .appProxy(config, transport: .socks5)
             }
-            if report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
+            if config.supportsHTTPProxy && report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
                 return .appProxy(config, transport: .httpConnect)
             }
             return .blockedFailClosed
@@ -411,7 +411,7 @@ public enum AppUpdateRouteResolver {
             if report.socksReachable {
                 return .appProxy(config, transport: .socks5)
             }
-            if report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
+            if config.supportsHTTPProxy && report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
                 return .appProxy(config, transport: .httpConnect)
             }
             return .systemProxy

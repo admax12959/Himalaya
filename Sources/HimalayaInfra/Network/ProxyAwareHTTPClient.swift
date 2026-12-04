@@ -169,7 +169,14 @@ public enum ProxyAwareHTTPClient {
         requestTimeout: TimeInterval = 20,
         resourceTimeout: TimeInterval = 60
     ) throws -> URLSession {
-        let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
+        let route: HTTPProxyRoute = switch proxyConfig {
+        case .some(let cfg) where cfg.usesExternalProxy:
+            .appProxy(cfg, transport: .socks5)
+        case .some:
+            .systemProxy
+        case .none:
+            .direct
+        }
         return try makeEphemeralSession(
             route: route,
             requestTimeout: requestTimeout,
@@ -207,6 +214,12 @@ public enum ProxyAwareHTTPClient {
             // `connectionProxyDictionary = [:]` causes CFNetwork/URLSession to ignore
             // `proxyConfigurations` and bypass the configured proxy completely.
             config.connectionProxyDictionary = nil
+            guard proxyConfig.usesExternalProxy else {
+                throw HTTPClientError.invalidProxyConfiguration("Direct routing mode cannot use .appProxy route")
+            }
+            if transport == .httpConnect && !proxyConfig.supportsHTTPProxy {
+                throw HTTPClientError.invalidProxyConfiguration("SOCKS5-only proxy cannot use HTTP CONNECT transport")
+            }
             do {
                 try proxyConfig.validate()
             } catch {
@@ -258,7 +271,14 @@ public enum ProxyAwareHTTPClient {
         requestTimeout: TimeInterval = 20,
         resourceTimeout: TimeInterval = 60
     ) async throws -> HTTPByteResponse {
-        let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
+        let route: HTTPProxyRoute = switch proxyConfig {
+        case .some(let cfg) where cfg.usesExternalProxy:
+            .appProxy(cfg, transport: .socks5)
+        case .some:
+            .systemProxy
+        case .none:
+            .direct
+        }
         return try await fetchBytesLimited(
             request: request,
             route: route,

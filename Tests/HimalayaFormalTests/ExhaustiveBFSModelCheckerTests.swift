@@ -996,7 +996,7 @@ struct ExhaustiveBFSModelCheckerTests {
                             if r.socksReachable {
                                 return .appProxy(cfg, transport: .socks5)
                             }
-                            if r.httpsReachable && (r.httpOnlyDetected || cfg.portMode == .split) {
+                            if cfg.supportsHTTPProxy && r.httpsReachable && (r.httpOnlyDetected || cfg.portMode == .split) {
                                 return .appProxy(cfg, transport: .httpConnect)
                             }
                             return .blockedFailClosed
@@ -1010,7 +1010,7 @@ struct ExhaustiveBFSModelCheckerTests {
                             if r.socksReachable {
                                 return .appProxy(cfg, transport: .socks5)
                             }
-                            if r.httpsReachable && (r.httpOnlyDetected || cfg.portMode == .split) {
+                            if cfg.supportsHTTPProxy && r.httpsReachable && (r.httpOnlyDetected || cfg.portMode == .split) {
                                 return .appProxy(cfg, transport: .httpConnect)
                             }
                             return .systemProxy

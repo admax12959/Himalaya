@@ -1768,7 +1768,7 @@ public enum GitHubReleaseUpdater {
         }.value
 
         if output.exitCode != 0 {
-            logger.warning("hdiutil detach failed for \(path, privacy: .private): \(output.stderr, privacy: .public)")
+            logger.warning("hdiutil detach failed for \(path, privacy: .private): \(output.stderr, privacy: .private)")
         }
     }
 

@@ -23,6 +23,7 @@ extension ProxyHubViewModel {
         config = updated
         logApp(.info, category: .proxy, "Changed routing mode to \(mode.rawValue)")
         if mode == .direct {
+            cancelScheduledProbe()
             cancelProbe()
         } else {
             handleExternalConfigCommitted()

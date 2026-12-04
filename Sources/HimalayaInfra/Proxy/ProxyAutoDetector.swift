@@ -87,7 +87,14 @@ public enum ProxyAutoDetector {
                             port: spec.httpPort,
                             timeoutMs: timeoutMs
                         )
-                        if httpOK {
+                        let httpsOK = spec.httpsPort == spec.httpPort
+                            ? httpOK
+                            : await ProxyHealthProbe.probeHTTPProxy(
+                                host: spec.host,
+                                port: spec.httpsPort,
+                                timeoutMs: timeoutMs
+                            )
+                        if httpOK && httpsOK {
                             return DetectedProxyCandidate(
                                 preset: spec.preset,
                                 host: spec.host,

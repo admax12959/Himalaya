@@ -445,7 +445,7 @@ public final class ProxyHubViewModel {
 
     public var isExternalEndpointValid: Bool {
         if config.routingMode == .direct {
-            return true
+            return false
         }
         guard isHostValid else { return false }
         switch config.portMode {

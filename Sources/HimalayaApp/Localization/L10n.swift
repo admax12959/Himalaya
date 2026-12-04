@@ -150,7 +150,7 @@ public struct L10n: Sendable, Equatable {
     public var routingModeDirectHint: String {
         t(
             en: "For bypass routers, TUN, VPNs, or direct networks. No local proxy port or proxy env vars will be injected.",
-            zhHans: "适用于旁路由、TUN、系统 VPN 或海外直连环境；无需本地代理端口，启动时不注入代理环境变量。",
+            zhHans: "适用于旁路由、TUN、系统 VPN 或直连网络；无需本地代理端口，启动时不注入代理环境变量。",
             zhHant: "適用於旁路由、TUN、系統 VPN 或直連環境；無須本機代理連接埠，啟動時不注入代理環境變數。",
             ja: "バイパスルーター・TUN・VPN・直接接続向け。ローカルポート不要でプロキシ環境変数を注入しません。",
             de: "Für Bypass-Router, TUN, VPN oder direkte Netze. Kein lokaler Proxy-Port und keine Proxy-Umgebungsvariablen."
@@ -316,7 +316,7 @@ public struct L10n: Sendable, Equatable {
     public var agAgyLaunchTerminalButton: String { t(en: "Open Terminal", zhHans: "终端启动", zhHant: "終端啟動", ja: "ターミナル起動", de: "Terminal öffnen") }
     public var agAgyCopyCommandHelp: String { t(en: "Copy agy terminal command", zhHans: "复制 agy 终端启动命令", zhHant: "複製 agy 終端啟動指令", ja: "agy 起動コマンドをコピー", de: "agy-Terminalbefehl kopieren") }
     public var agAgyNotDetected: String { t(en: "agy not detected", zhHans: "未检测到 agy", zhHant: "未偵測到 agy", ja: "agy 未検出", de: "agy nicht gefunden") }
-    public var agAgyTerminalLaunchedToast: String { t(en: "Opened Terminal to launch & sign in with agy", zhHans: "已在终端中启动 agy（首次运行将自动引导登录）", zhHant: "已在終端機中啟動 agy（首次執行將自動引導登入）", ja: "ターミナルで agy を起動しました（初回は自動ログイン）", de: "Terminal für agy-Start und -Login geöffnet") }
+    public var agAgyTerminalLaunchedToast: String { t(en: "Opened Terminal to launch & sign in with agy", zhHans: "已打开终端，可启动 agy 并登录", zhHant: "已開啟終端機，可啟動 agy 並登入", ja: "ターミナルを開きました（agy を起動してログインできます）", de: "Terminal für agy-Start und -Login geöffnet") }
     public var argsSectionAgyCLI: String { t(en: "Antigravity CLI (agy) Terminal Command", zhHans: "Antigravity CLI (agy) 终端启动命令", zhHant: "Antigravity CLI (agy) 終端啟動指令", ja: "Antigravity CLI (agy) ターミナルコマンド", de: "Antigravity CLI (agy) Terminalbefehl") }
 
     public func agRunningWithPID(_ pid: Int32) -> String {

@@ -197,11 +197,20 @@ public struct LaunchArgumentsSheet: View {
             let envLines = sortedEnv.map { "\($0.key)=\(Self.shellQuote($0.value))" }
             let envText = envLines.isEmpty ? "# (direct / transparent gateway — no proxy env vars injected)" : envLines.joined(separator: "\n")
 
+            let unsetKeys: [String] = switch config.routingMode {
+            case .direct:
+                DirectOriginalEngine.managedProxyEnvironmentKeys
+            case .externalProxy:
+                config.supportsHTTPProxy ? [] : DirectOriginalEngine.httpOnlyProxyEnvironmentKeys
+            }
+            let unsetArgs = unsetKeys.map { "-u \($0)" }
+            let envPrefixItems = unsetArgs + envLines
+
             let fullCommandText: String
-            if envLines.isEmpty {
+            if envPrefixItems.isEmpty {
                 fullCommandText = argvText
             } else {
-                let envInline = envLines.joined(separator: " \\\n  ")
+                let envInline = envPrefixItems.joined(separator: " \\\n  ")
                 fullCommandText = "env \\\n  \(envInline) \\\n  \(argvText)"
             }
 

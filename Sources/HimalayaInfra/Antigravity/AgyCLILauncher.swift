@@ -241,8 +241,13 @@ public enum AgyCLILauncher {
     ) async throws -> URL {
         let scriptURL = try writeEphemeralCommandScript(for: plan, in: scriptDirectory)
         if let terminalOpener {
-            try await terminalOpener(scriptURL)
-            return scriptURL
+            do {
+                try await terminalOpener(scriptURL)
+                return scriptURL
+            } catch {
+                try? FileManager.default.removeItem(at: scriptURL)
+                throw error
+            }
         }
 
         let resolvedTerminalURL: URL

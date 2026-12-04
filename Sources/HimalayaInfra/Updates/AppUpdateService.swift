@@ -563,7 +563,7 @@ public actor AppUpdateService {
                 try fm.removeItem(at: entry)
             } catch {
                 Self.logger.warning(
-                    "Failed sweeping orphaned update work dir \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .private)"
+                    "Failed sweeping orphaned update work dir \(entry.lastPathComponent, privacy: .private): \(error.localizedDescription, privacy: .private)"
                 )
             }
         }
@@ -625,7 +625,7 @@ public actor AppUpdateService {
                 }
             } catch {
                 Self.logger.warning(
-                    "Failed sweeping expired swap script \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .private)"
+                    "Failed sweeping expired swap script \(entry.lastPathComponent, privacy: .private): \(error.localizedDescription, privacy: .private)"
                 )
             }
         }

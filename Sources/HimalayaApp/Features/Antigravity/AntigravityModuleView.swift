@@ -670,7 +670,7 @@ private struct AntigravityHeroDirectLaunchCard: View {
             l10n.routingModeDirectShort
         case .externalProxy:
             cfg.portMode == .socks5Only
-                ? "SOCKS5-only · \(viewModel.proxyHub.endpointDisplayString())"
+                ? "\(l10n.portModeSocks5Only) · \(viewModel.proxyHub.endpointDisplayString())"
                 : "SOCKS5 · \(viewModel.proxyHub.endpointDisplayString())"
         }
         let defaultLine1Color = HimalayaColor.textPrimary(isDark)
