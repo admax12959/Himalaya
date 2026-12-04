@@ -39,6 +39,126 @@ struct ArchitectureAndSafetyContractTests {
         }
     }
 
+    private func scriptFilesRecursively() throws -> [URL] {
+        let dir = repoRoot.appendingPathComponent("scripts").resolvingSymlinksInPath()
+        let enumerator = FileManager.default.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        var result: [URL] = []
+        while let url = enumerator?.nextObject() as? URL {
+            if url.pathExtension == "sh" || url.pathExtension == "swift" {
+                result.append(url)
+            }
+        }
+        #expect(!result.isEmpty, "Anti-vacuous-truth guard: expected >= 1 script under scripts/")
+        return result.sorted { $0.path < $1.path }
+    }
+
+    private func nonCommentShellLines(in source: String) -> [(lineNumber: Int, text: String)] {
+        source.components(separatedBy: .newlines).enumerated().compactMap { index, line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.isEmpty || trimmed.hasPrefix("#") {
+                return nil
+            }
+            return (index + 1, line)
+        }
+    }
+
+    /// Extracts the balanced `{ ... }` block starting at the first `{` at or after `searchStart`,
+    /// ignoring braces inside string literals and `//` or `/* ... */` comments.
+    private func extractBalancedBraces(in source: String, from searchStart: String.Index) -> (body: String, end: String.Index)? {
+        let chars = Array(source[searchStart...])
+        var idx = 0
+        var depth = 0
+        var bodyStartOffset: Int?
+        var inString = false
+        var inLineComment = false
+        var inBlockComment = false
+
+        while idx < chars.count {
+            let ch = chars[idx]
+            let next: Character? = (idx + 1 < chars.count) ? chars[idx + 1] : nil
+
+            if inLineComment {
+                if ch == "\n" { inLineComment = false }
+                idx += 1
+                continue
+            }
+            if inBlockComment {
+                if ch == "*", next == "/" {
+                    inBlockComment = false
+                    idx += 2
+                    continue
+                }
+                idx += 1
+                continue
+            }
+            if inString {
+                if ch == "\\" {
+                    idx += 2
+                    continue
+                }
+                if ch == "\"" {
+                    inString = false
+                }
+                idx += 1
+                continue
+            }
+
+            if ch == "/", next == "/" {
+                inLineComment = true
+                idx += 2
+                continue
+            }
+            if ch == "/", next == "*" {
+                inBlockComment = true
+                idx += 2
+                continue
+            }
+            if ch == "\"" {
+                inString = true
+                idx += 1
+                continue
+            }
+
+            if ch == "{" {
+                if depth == 0 {
+                    bodyStartOffset = idx
+                }
+                depth += 1
+            } else if ch == "}" {
+                if depth > 0 {
+                    depth -= 1
+                    if depth == 0, let startOffset = bodyStartOffset {
+                        let startIdx = source.index(searchStart, offsetBy: startOffset)
+                        let endIdx = source.index(searchStart, offsetBy: idx + 1)
+                        return (String(source[startIdx..<endIdx]), endIdx)
+                    }
+                }
+            }
+            idx += 1
+        }
+        return nil
+    }
+
+    private func extractStructDeclarations(in source: String) throws -> [(name: String, body: String)] {
+        let structDeclRegex = try NSRegularExpression(pattern: #"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)\b"#)
+        let nsRange = NSRange(source.startIndex..<source.endIndex, in: source)
+        var results: [(name: String, body: String)] = []
+        for match in structDeclRegex.matches(in: source, range: nsRange) {
+            guard let nameRange = Range(match.range(at: 1), in: source),
+                  let fullRange = Range(match.range, in: source),
+                  let block = extractBalancedBraces(in: source, from: fullRange.upperBound)
+            else {
+                continue
+            }
+            results.append((String(source[nameRange]), block.body))
+        }
+        return results
+    }
+
     private func relativePath(of url: URL) -> String {
         let resolvedRoot = repoRoot.resolvingSymlinksInPath().path + "/"
         return url.resolvingSymlinksInPath().path.replacingOccurrences(of: resolvedRoot, with: "")
@@ -246,16 +366,7 @@ struct ArchitectureAndSafetyContractTests {
         filesToScanForHostPaths += try swiftFilesRecursively(in: "Sources")
         filesToScanForHostPaths += try swiftFilesRecursively(in: "Tests")
 
-        let scriptsDir = repoRoot.appendingPathComponent("scripts")
-        let scriptEntries = try FileManager.default.contentsOfDirectory(
-            at: scriptsDir,
-            includingPropertiesForKeys: nil,
-            options: [.skipsHiddenFiles]
-        )
-        let scannedScripts = scriptEntries.filter {
-            $0.pathExtension == "sh" || $0.pathExtension == "swift"
-        }
-        #expect(!scannedScripts.isEmpty, "Anti-vacuous-truth guard: expected >= 1 script under scripts/")
+        let scannedScripts = try scriptFilesRecursively()
         filesToScanForHostPaths += scannedScripts
 
         let requiredDocs = ["README.md", "README.zh-CN.md", "AGENTS.md"]
@@ -344,39 +455,94 @@ struct ArchitectureAndSafetyContractTests {
         )
     }
 
-    // MARK: - 6. Hard Host Safety Red Lines in Code & Tests
+    // MARK: - 6. Hard Host Safety Red Lines in Code, Tests & Scripts
 
-    @Test("Sources and Tests never invoke launchctl, touch LaunchAgents, or execute host Antigravity.app")
+    @Test("Sources, Tests, and scripts/ never invoke launchctl, touch LaunchAgents, run indiscriminate pkill/killall, or touch host Antigravity.app")
     func verifyHostSafetyRedLinesInCodeAndTests() throws {
         let launchctlToken = "launch" + "ctl"
         let launchAgentsToken = "Launch" + "Agents"
-        let hostAppPath = "/Applications/" + "Antigravity.app"
+        let hostAppToken = "Antigravity" + ".app"
+        let hostRootAppPath = "/Applications/" + hostAppToken
+        let hostHomeAppPath = "~/Applications/" + hostAppToken
+        let hostRelAppPath = "Applications/" + hostAppToken
+        let indiscriminateKillRegex = try NSRegularExpression(pattern: #"\b(pkill|killall)\b"#)
 
-        var launchdViolations: [String] = []
-        for file in (try swiftFilesRecursively(in: "Sources")) + (try swiftFilesRecursively(in: "Tests")) {
+        let swiftTargets = (try swiftFilesRecursively(in: "Sources")) + (try swiftFilesRecursively(in: "Tests"))
+        let allScripts = try scriptFilesRecursively()
+        let shellScripts = allScripts.filter { $0.pathExtension == "sh" }
+        let swiftScripts = allScripts.filter { $0.pathExtension == "swift" }
+        #expect(shellScripts.count >= 5, "Anti-vacuous-truth guard: expected >= 5 shell scripts under scripts/")
+
+        var launchdAndKillViolations: [String] = []
+        for file in swiftTargets + swiftScripts {
             if file.lastPathComponent == "ArchitectureAndSafetyContractTests.swift" { continue }
             let content = try String(contentsOf: file, encoding: .utf8)
             let rel = relativePath(of: file)
             for (lineNo, line) in nonCommentLines(in: content) {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
                 if line.contains(launchctlToken) || line.contains(launchAgentsToken) {
-                    launchdViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+                    launchdAndKillViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+                if indiscriminateKillRegex.firstMatch(in: line, range: nsRange) != nil {
+                    launchdAndKillViolations.append("\(rel):\(lineNo): forbidden pkill/killall: \(line.trimmingCharacters(in: .whitespaces))")
                 }
             }
         }
+
+        var scriptSafetyViolations: [String] = []
+        for script in shellScripts {
+            let content = try String(contentsOf: script, encoding: .utf8)
+            let rel = relativePath(of: script)
+            for (lineNo, line) in nonCommentShellLines(in: content) {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if line.contains(launchctlToken) || line.contains(launchAgentsToken) {
+                    launchdAndKillViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+                if indiscriminateKillRegex.firstMatch(in: line, range: nsRange) != nil {
+                    launchdAndKillViolations.append("\(rel):\(lineNo): forbidden pkill/killall: \(line.trimmingCharacters(in: .whitespaces))")
+                }
+                if line.contains(hostRootAppPath) || line.contains(hostHomeAppPath) || line.contains(hostRelAppPath) {
+                    scriptSafetyViolations.append("\(rel):\(lineNo): shell script touches host Antigravity.app path")
+                }
+                if script.lastPathComponent == "verify_all.sh" && line.contains("compile_and_run.sh") {
+                    scriptSafetyViolations.append("\(rel):\(lineNo): verify_all.sh must not launch unsandboxed compile_and_run.sh")
+                }
+            }
+        }
+
+        let verifyScriptSource = try String(contentsOf: repoRoot.appendingPathComponent("scripts/verify_all.sh"), encoding: .utf8)
+        let verifyExecLines = nonCommentShellLines(in: verifyScriptSource).map(\.text).joined(separator: "\n")
+        if !verifyExecLines.contains("--cli-status")
+            || !verifyExecLines.contains("--app-support-dir")
+            || !verifyExecLines.contains("--skip-app-discovery")
+        {
+            scriptSafetyViolations.append("scripts/verify_all.sh: --cli-status must run isolated with --app-support-dir and --skip-app-discovery")
+        }
+
         #expect(
-            launchdViolations.isEmpty,
-            "Sources and Tests must never invoke launchctl or touch LaunchAgents: \(launchdViolations.joined(separator: "; "))"
+            launchdAndKillViolations.isEmpty,
+            "Sources, Tests, and scripts/ must never invoke launchctl, touch LaunchAgents, or run pkill/killall: \(launchdAndKillViolations.joined(separator: "; "))"
+        )
+        #expect(
+            scriptSafetyViolations.isEmpty,
+            "Verification & build scripts violated Host Safety isolation: \(scriptSafetyViolations.joined(separator: "; "))"
         )
 
-        // Tests must never combine the real host /Applications/Antigravity.app path with process execution or signaling
-        let dangerousTestOps = ["Process(", "executableURL", "openApplication", "launchApplication", "kill(", "terminate(", "codesign"]
+        // Tests must never combine real host /Applications/Antigravity.app or ~/Applications/Antigravity.app with process execution, signaling, or mutation
+        let dangerousTestOps = [
+            "Process(", "executableURL", "openApplication", "launchApplication",
+            "kill(", "terminate(", "codesign", "removeItem", "moveItem", "replaceItem"
+        ]
         var hostExecViolations: [String] = []
         for file in try swiftFilesRecursively(in: "Tests") {
             if file.lastPathComponent == "ArchitectureAndSafetyContractTests.swift" { continue }
             let content = try String(contentsOf: file, encoding: .utf8)
             let rel = relativePath(of: file)
             let codeOnly = nonCommentLines(in: content).map(\.text).joined(separator: "\n")
-            if codeOnly.contains(hostAppPath) {
+            let referencesHostApp = codeOnly.contains(hostRootAppPath)
+                || codeOnly.contains(hostHomeAppPath)
+                || codeOnly.contains(hostRelAppPath)
+            if referencesHostApp {
                 let matchedOps = dangerousTestOps.filter { codeOnly.contains($0) }
                 if !matchedOps.isEmpty {
                     hostExecViolations.append("\(rel): references host Antigravity.app alongside \(matchedOps.joined(separator: ", "))")
@@ -440,7 +606,60 @@ struct ArchitectureAndSafetyContractTests {
             }
         }
 
+        let uiFiles = appFiles + (try swiftFilesRecursively(in: "Sources/HimalayaDesign"))
+        var allStructBodies: [(name: String, body: String)] = []
+        for file in uiFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            allStructBodies += try extractStructDeclarations(in: content)
+        }
+
+        // Build transitive set of View structs backed by HimalayaSheetChrome(
+        var chromeBackedSheetTypes: Set<String> = []
+        for decl in allStructBodies where decl.name != "HimalayaSheetChrome" && decl.body.contains("HimalayaSheetChrome(") {
+            chromeBackedSheetTypes.insert(decl.name)
+        }
+        var didExpand = true
+        while didExpand {
+            didExpand = false
+            for decl in allStructBodies where decl.name != "HimalayaSheetChrome" && !chromeBackedSheetTypes.contains(decl.name) {
+                if chromeBackedSheetTypes.contains(where: { decl.body.contains("\($0)(") }) {
+                    chromeBackedSheetTypes.insert(decl.name)
+                    didExpand = true
+                }
+            }
+        }
+
+        let sheetCallRegex = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])\.sheet\s*\("#)
+        var sheetCallSitesScanned = 0
+        for file in uiFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            let nsRange = NSRange(content.startIndex..<content.endIndex, in: content)
+            for match in sheetCallRegex.matches(in: content, range: nsRange) {
+                guard let matchRange = Range(match.range, in: content) else { continue }
+                let linePrefixStart = content[..<matchRange.lowerBound].lastIndex(of: "\n")
+                    .map { content.index(after: $0) } ?? content.startIndex
+                let linePrefix = content[linePrefixStart..<matchRange.lowerBound].trimmingCharacters(in: .whitespaces)
+                if linePrefix.hasPrefix("//") || linePrefix.hasPrefix("*") || linePrefix.hasPrefix("/*") {
+                    continue
+                }
+                let lineNo = content[..<matchRange.lowerBound].filter { $0 == "\n" }.count + 1
+                sheetCallSitesScanned += 1
+
+                guard let closure = extractBalancedBraces(in: content, from: matchRange.upperBound) else {
+                    styleViolations.append("\(rel):\(lineNo): unable to parse .sheet(...) presentation closure")
+                    continue
+                }
+                let adoptsChrome = closure.body.contains("HimalayaSheetChrome(")
+                    || chromeBackedSheetTypes.contains(where: { closure.body.contains("\($0)(") })
+                if !adoptsChrome {
+                    styleViolations.append("\(rel):\(lineNo): .sheet(...) presentation must route through HimalayaSheetChrome")
+                }
+            }
+        }
+
         #expect(sheetFilesScanned >= 2, "Anti-vacuous-truth guard: expected >= 2 *Sheet.swift files under Sources/HimalayaApp")
+        #expect(sheetCallSitesScanned >= 2, "Anti-vacuous-truth guard: expected >= 2 .sheet( call sites across UI sources")
         #expect(destructiveSitesScanned >= 1, "Anti-vacuous-truth guard: expected >= 1 destructive control site under Sources/HimalayaApp")
 
         #expect(
@@ -470,37 +689,68 @@ struct ArchitectureAndSafetyContractTests {
     @Test("App-wide recurring failure-mode guards: no duplicate RevealPhase, no ICU formatters, no inline Binding(, reduceMotion on animated views, zero try! across all Sources, and zero dangling DESIGN.md refs")
     func verifyAblationHardenedFailureModeGuards() throws {
         let appFiles = try swiftFilesRecursively(in: "Sources/HimalayaApp")
+        let designFiles = try swiftFilesRecursively(in: "Sources/HimalayaDesign")
         let allSourceFiles = try swiftFilesRecursively(in: "Sources")
 
         let dupRevealRegex = try NSRegularExpression(pattern: #"\benum\s+[A-Za-z0-9_]*RevealPhase\b"#)
         let icuFormatterRegex = try NSRegularExpression(pattern: #"\b(NumberFormatter|DateFormatter)\b"#)
-        let motionTokens = [".snappy(", ".smooth(", ".spring(", ".scaleEffect(", "repeatForever"]
+        let motionTokens = [
+            ".snappy(", ".smooth(", ".spring(",
+            ".easeOut(", ".easeInOut(", ".linear(",
+            "withAnimation(", ".scaleEffect(", "repeatForever",
+            "HimalayaMotion."
+        ]
+        // Spatial SwiftUI view transitions (.move, .scale, .slide, .offset, .asymmetric, .push) require reduceMotion gating;
+        // excludes FSM `machine.transition(...)`, `.transition(.identity)`, and non-spatial `.transition(.opacity)`.
+        let spatialTransitionRegex = try NSRegularExpression(
+            pattern: #"(?<![A-Za-z0-9_?])\.transition\((?!\s*\.(?:identity|opacity)\b)"#
+        )
 
+        var animatedFilesCount = 0
         var violations: [String] = []
-        for file in appFiles {
+        for file in appFiles + designFiles {
             let content = try String(contentsOf: file, encoding: .utf8)
             let rel = relativePath(of: file)
             let codeLines = nonCommentLines(in: content)
             let codeOnly = codeLines.map(\.text).joined(separator: "\n")
 
-            let usesMotion = motionTokens.contains { codeOnly.contains($0) }
-            if usesMotion && !codeOnly.contains("accessibilityReduceMotion") {
-                violations.append("\(rel): animated view missing accessibilityReduceMotion")
+            if file.lastPathComponent == "Tokens.swift" {
+                #expect(
+                    codeOnly.contains("reduceMotion: Bool"),
+                    "HimalayaMotion token primitives in Tokens.swift must remain gated by `reduceMotion: Bool`"
+                )
+            } else {
+                let codeRange = NSRange(codeOnly.startIndex..<codeOnly.endIndex, in: codeOnly)
+                let usesMotion = motionTokens.contains { codeOnly.contains($0) }
+                    || spatialTransitionRegex.firstMatch(in: codeOnly, range: codeRange) != nil
+                if usesMotion {
+                    animatedFilesCount += 1
+                    if !codeOnly.contains("accessibilityReduceMotion") {
+                        violations.append("\(rel): animated view missing accessibilityReduceMotion")
+                    }
+                }
             }
 
-            for (lineNo, line) in codeLines {
-                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
-                if dupRevealRegex.firstMatch(in: line, range: nsRange) != nil {
-                    violations.append("\(rel):\(lineNo): duplicate RevealPhase enum (reuse HimalayaDesign.ProbingRevealPhase)")
-                }
-                if icuFormatterRegex.firstMatch(in: line, range: nsRange) != nil {
-                    violations.append("\(rel):\(lineNo): forbidden NumberFormatter/DateFormatter in HimalayaApp")
-                }
-                if line.contains("Binding(") {
-                    violations.append("\(rel):\(lineNo): forbidden inline Binding(get:set:)")
+            if rel.hasPrefix("Sources/HimalayaApp/") {
+                for (lineNo, line) in codeLines {
+                    let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                    if dupRevealRegex.firstMatch(in: line, range: nsRange) != nil {
+                        violations.append("\(rel):\(lineNo): duplicate RevealPhase enum (reuse HimalayaDesign.ProbingRevealPhase)")
+                    }
+                    if icuFormatterRegex.firstMatch(in: line, range: nsRange) != nil {
+                        violations.append("\(rel):\(lineNo): forbidden NumberFormatter/DateFormatter in HimalayaApp")
+                    }
+                    if line.contains("Binding(") {
+                        violations.append("\(rel):\(lineNo): forbidden inline Binding(get:set:)")
+                    }
                 }
             }
         }
+
+        #expect(
+            animatedFilesCount >= 15,
+            "Anti-vacuous-truth guard: expected >= 15 animated UI files across HimalayaApp and HimalayaDesign (found \(animatedFilesCount))"
+        )
 
         for file in allSourceFiles {
             let content = try String(contentsOf: file, encoding: .utf8)
@@ -549,11 +799,15 @@ struct ArchitectureAndSafetyContractTests {
     func verifyScriptAndCIStrictConcurrencyGate() throws {
         let packageSource = try String(contentsOf: repoRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
         let verifyScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/verify_all.sh"), encoding: .utf8)
+        let displayLinkScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/check_displaylink_safety.sh"), encoding: .utf8)
         let ciWorkflow = try String(contentsOf: repoRoot.appendingPathComponent(".github/workflows/ci.yml"), encoding: .utf8)
 
         #expect(packageSource.contains("swift-tools-version: 6.0"))
         #expect(verifyScript.contains("swift build -Xswiftc -warnings-as-errors"))
         #expect(verifyScript.contains("-warnings-as-errors"))
+        #expect(displayLinkScript.contains("len(foreach_referenced_syms) == 0"))
+        #expect(displayLinkScript.contains("len(shape_path_syms) == 0"))
+        #expect(displayLinkScript.contains("len(on_geometry_change_syms) == 0"))
         #expect(ciWorkflow.contains("scripts/verify_all.sh"))
     }
 }

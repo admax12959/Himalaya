@@ -646,6 +646,11 @@ struct HimalayaE2ETests {
                 env: [:]
             )
             #expect(verifyRCD == 0)
+        } else {
+            fputs(
+                "[HimalayaE2ETests] DIAGNOSTIC: Skipping POSIX chmod 0555 rollback Scenarios C & D because geteuid() == 0 (root bypasses DAC directory write-bit restrictions); Scenarios A & B swap rollback assertions still executed.\n",
+                stderr
+            )
         }
     }
 
