@@ -3,7 +3,8 @@ public import SwiftUI
 // MARK: - Unified Page Scaffold Metrics & Responsive Header Density
 
 public enum HimalayaPageMetrics {
-    public static let maxContentWidth: CGFloat = 720
+    public static let readingMaxWidth: CGFloat = 760
+    public static let maxContentWidth: CGFloat = readingMaxWidth
     public static let horizontalPadding: CGFloat = 28
     public static let topPadding: CGFloat = 18
     public static let bottomPadding: CGFloat = 24
@@ -11,6 +12,24 @@ public enum HimalayaPageMetrics {
     public static let headerIconSize: CGFloat = 20
     public static let inlineBreakpoint: CGFloat = 560
     public static let compactBreakpoint: CGFloat = 440
+}
+
+/// Content width semantics shared by `HimalayaPageScaffold`.
+/// All workspace modules share a unified leading anchor (`28pt` from the sidebar divider).
+public enum HimalayaPageWidthPolicy: Sendable, Equatable {
+    /// Form and settings pages: left-anchored at `760pt` max width so label-to-control eye travel stays short.
+    case reading
+    /// Data-dense workbench pages (Usage, Logs): left-anchored full width (`maxWidth: .infinity`).
+    case workbench
+
+    public var maxWidth: CGFloat {
+        switch self {
+        case .reading:
+            return HimalayaPageMetrics.readingMaxWidth
+        case .workbench:
+            return .infinity
+        }
+    }
 }
 
 public enum HimalayaPageLayoutMode: Sendable, Equatable {
@@ -40,7 +59,8 @@ public enum HimalayaHeaderDensity: Sendable, Equatable {
 // MARK: - Unified Page Scaffold (One-Way Dependency: Never Imports HimalayaApp)
 
 /// Authoritative page shell shared by all 5 workspace modules.
-/// Guarantees unified `720pt` centered canvas, `28pt` horizontal margins, deterministic 3-tier narrow-window
+/// Guarantees unified left-anchored alignment (`28pt` horizontal margins, zero cross-page title drift),
+/// explicit `.reading` (`760pt`) vs `.workbench` (full width) width semantics, deterministic 3-tier narrow-window
 /// degradation, zero-displacement header slot heights, scroll-edge cover reporting, and `--gui-smoke` title probes.
 public struct HimalayaPageScaffold<
     LeadingIcon: View,
@@ -59,6 +79,7 @@ public struct HimalayaPageScaffold<
     public let moduleKey: String
     public let title: String
     public let layoutMode: HimalayaPageLayoutMode
+    public let widthPolicy: HimalayaPageWidthPolicy
     public let reserveStackedActionRow: Bool
     public let overflowHelpText: String
 
@@ -77,6 +98,7 @@ public struct HimalayaPageScaffold<
         moduleKey: String,
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
+        widthPolicy: HimalayaPageWidthPolicy = .reading,
         reserveStackedActionRow: Bool = false,
         overflowHelpText: String = "More",
         @ViewBuilder leadingIcon: () -> LeadingIcon,
@@ -91,6 +113,7 @@ public struct HimalayaPageScaffold<
         self.moduleKey = moduleKey
         self.title = title
         self.layoutMode = layoutMode
+        self.widthPolicy = widthPolicy
         self.reserveStackedActionRow = reserveStackedActionRow
         self.overflowHelpText = overflowHelpText
         self.leadingIcon = leadingIcon()
@@ -134,8 +157,8 @@ public struct HimalayaPageScaffold<
                 .padding(.horizontal, HimalayaPageMetrics.horizontalPadding)
                 .padding(.top, HimalayaPageMetrics.topPadding)
                 .padding(.bottom, HimalayaPageMetrics.bottomPadding)
-                .frame(maxWidth: HimalayaPageMetrics.maxContentWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .center)
+                .frame(maxWidth: widthPolicy.maxWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         case .fillViewport:
             VStack(alignment: .leading, spacing: HimalayaPageMetrics.sectionSpacing) {
@@ -146,8 +169,8 @@ public struct HimalayaPageScaffold<
             .padding(.horizontal, HimalayaPageMetrics.horizontalPadding)
             .padding(.top, HimalayaPageMetrics.topPadding)
             .padding(.bottom, HimalayaPageMetrics.bottomPadding)
-            .frame(maxWidth: HimalayaPageMetrics.maxContentWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .top)
+            .frame(maxWidth: widthPolicy.maxWidth, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
     }
 
@@ -282,6 +305,7 @@ extension HimalayaPageScaffold where
         moduleKey: String,
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
+        widthPolicy: HimalayaPageWidthPolicy = .reading,
         reserveStackedActionRow: Bool = false,
         @ViewBuilder leadingIcon: () -> LeadingIcon,
         @ViewBuilder content: () -> Content
@@ -290,6 +314,7 @@ extension HimalayaPageScaffold where
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
             reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: "More",
             leadingIcon: leadingIcon,
@@ -312,6 +337,7 @@ public extension HimalayaPageScaffold {
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
             reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
@@ -332,6 +358,7 @@ public extension HimalayaPageScaffold {
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
             reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
@@ -352,6 +379,7 @@ public extension HimalayaPageScaffold {
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
             reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
@@ -372,6 +400,7 @@ public extension HimalayaPageScaffold {
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
             reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
@@ -392,6 +421,7 @@ public extension HimalayaPageScaffold {
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
             reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
@@ -413,6 +443,7 @@ public extension HimalayaPageScaffold {
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
             reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: helpText,
             leadingIcon: { leadingIcon },

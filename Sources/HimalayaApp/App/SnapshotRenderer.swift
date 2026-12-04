@@ -114,14 +114,21 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "usage-light.png",
-            size: CGSize(width: 900, height: 640),
+            size: CGSize(width: 900, height: 920),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "usage-wide-light.png",
+            size: CGSize(width: 1080, height: 920),
             colorScheme: .light,
             module: .usage,
             collapsed: false
         ),
         SnapshotSpec(
             filename: "usage-dark.png",
-            size: CGSize(width: 900, height: 640),
+            size: CGSize(width: 1080, height: 920),
             colorScheme: .dark,
             module: .usage,
             collapsed: false
