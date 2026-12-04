@@ -25,6 +25,7 @@ struct ArchitectureAndSafetyContractTests {
                 result.append(url)
             }
         }
+        #expect(!result.isEmpty, "Anti-vacuous-truth guard: expected >= 1 Swift file under \(relativePath)")
         return result.sorted { $0.path < $1.path }
     }
 
@@ -192,6 +193,7 @@ struct ArchitectureAndSafetyContractTests {
     @Test("Sources enforce CFNetwork fail-closed proxyConfigurations and zero nw_parameters_create_secure_tcp disable sentinel")
     func verifyCFNetworkAndSocks5hAntiBypass() throws {
         let sourceFiles = try swiftFilesRecursively(in: "Sources")
+        var proxyConfigFilesScanned = 0
         var violations: [String] = []
 
         for file in sourceFiles {
@@ -201,6 +203,7 @@ struct ArchitectureAndSafetyContractTests {
             let codeOnly = codeLines.map(\.text).joined(separator: "\n")
 
             if codeOnly.contains("proxyConfigurations") {
+                proxyConfigFilesScanned += 1
                 if !codeOnly.contains("allowFailover = false") {
                     violations.append("\(rel): uses proxyConfigurations without allowFailover = false")
                 }
@@ -220,6 +223,11 @@ struct ArchitectureAndSafetyContractTests {
         }
 
         #expect(
+            proxyConfigFilesScanned >= 1,
+            "Anti-vacuous-truth guard: expected >= 1 source file configuring URLSessionConfiguration.proxyConfigurations"
+        )
+
+        #expect(
             violations.isEmpty,
             "CFNetwork / SOCKS5h anti-bypass invariant violated: \(violations.joined(separator: "; "))"
         )
@@ -235,20 +243,22 @@ struct ArchitectureAndSafetyContractTests {
         filesToScanForHostPaths += try swiftFilesRecursively(in: "Tests")
 
         let scriptsDir = repoRoot.appendingPathComponent("scripts")
-        if let scriptEntries = try? FileManager.default.contentsOfDirectory(
+        let scriptEntries = try FileManager.default.contentsOfDirectory(
             at: scriptsDir,
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
-        ) {
-            filesToScanForHostPaths += scriptEntries.filter {
-                $0.pathExtension == "sh" || $0.pathExtension == "swift"
-            }
+        )
+        let scannedScripts = scriptEntries.filter {
+            $0.pathExtension == "sh" || $0.pathExtension == "swift"
         }
-        for doc in ["README.md", "README.zh-CN.md", "AGENTS.md"] {
+        #expect(!scannedScripts.isEmpty, "Anti-vacuous-truth guard: expected >= 1 script under scripts/")
+        filesToScanForHostPaths += scannedScripts
+
+        let requiredDocs = ["README.md", "README.zh-CN.md", "AGENTS.md"]
+        for doc in requiredDocs {
             let url = repoRoot.appendingPathComponent(doc)
-            if FileManager.default.fileExists(atPath: url.path) {
-                filesToScanForHostPaths.append(url)
-            }
+            #expect(FileManager.default.fileExists(atPath: url.path), "Anti-vacuous-truth guard: missing expected doc \(doc)")
+            filesToScanForHostPaths.append(url)
         }
 
         var pathViolations: [String] = []
@@ -377,6 +387,8 @@ struct ArchitectureAndSafetyContractTests {
         let canvasRegex = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])Canvas\s*[\(\{]"#)
         let subpixelOffsetRegex = try NSRegularExpression(pattern: #"\.offset\([^)]*(?:x|y):\s*-?\d+\.\d+"#)
         var styleViolations: [String] = []
+        var sheetFilesScanned = 0
+        var destructiveSitesScanned = 0
 
         for file in appFiles {
             let content = try String(contentsOf: file, encoding: .utf8)
@@ -399,6 +411,7 @@ struct ArchitectureAndSafetyContractTests {
 
             // Every *Sheet.swift must adopt HimalayaSheetChrome
             if file.lastPathComponent.hasSuffix("Sheet.swift") {
+                sheetFilesScanned += 1
                 #expect(
                     content.contains("HimalayaSheetChrome("),
                     "\(rel) must adopt unified HimalayaSheetChrome"
@@ -408,6 +421,7 @@ struct ArchitectureAndSafetyContractTests {
             // Destructive buttons must never pair with .keyboardShortcut(.defaultAction)
             let lines = content.components(separatedBy: .newlines)
             for (idx, line) in lines.enumerated() where line.contains("HimalayaDestructiveButton") || line.contains("role: .destructive") {
+                destructiveSitesScanned += 1
                 let end = min(lines.count, idx + 12)
                 let window = lines[idx..<end].joined(separator: "\n")
                 if window.contains(".keyboardShortcut(.defaultAction)") {
@@ -415,6 +429,9 @@ struct ArchitectureAndSafetyContractTests {
                 }
             }
         }
+
+        #expect(sheetFilesScanned >= 2, "Anti-vacuous-truth guard: expected >= 2 *Sheet.swift files under Sources/HimalayaApp")
+        #expect(destructiveSitesScanned >= 1, "Anti-vacuous-truth guard: expected >= 1 destructive control site under Sources/HimalayaApp")
 
         #expect(
             styleViolations.isEmpty,
