@@ -46,64 +46,34 @@ public struct ConcentricCard<Content: View>: View {
     }
 }
 
-// MARK: - Section Header
+// MARK: - Semantic Section Header (Number-Free Unified Typography)
 
 public struct HimalayaSectionHeader: View {
     @Environment(\.colorScheme) private var colorScheme
 
-    public let index: String
+    /// Retained as an optional compatibility parameter during Wave 1 migration; decorative `01 ·` indices are never rendered.
+    public let index: String?
     public let title: String
 
-    public init(index: String, title: String) {
+    public init(_ title: String) {
+        self.index = nil
+        self.title = title
+    }
+
+    public init(index: String? = nil, title: String) {
         self.index = index
         self.title = title
     }
 
     public var body: some View {
         let isDark = colorScheme == .dark
-        HStack(spacing: 6) {
-            Text(verbatim: index)
-                .font(.system(size: 11, weight: .semibold, design: .monospaced))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-            Text(verbatim: "·")
-                .font(.system(size: 11, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-        }
-        .padding(.horizontal, 4)
-        .padding(.bottom, 8)
-    }
-}
-
-// MARK: - Reserved Error Slot (legacy fixed height slot retained during transition to HimalayaErrorCardView)
-
-public struct ReservedErrorSlot: View {
-    @Environment(\.colorScheme) private var colorScheme
-
-    public let message: String?
-
-    public init(message: String?) {
-        self.message = message
-    }
-
-    public var body: some View {
-        let isDark = colorScheme == .dark
-        HStack(spacing: 6) {
-            if let message, !message.isEmpty {
-                HimalayaIcon("exclamationmark.triangle.fill", size: 11.5)
-                    .foregroundStyle(HimalayaColor.statusRed(isDark))
-                    .accessibilityHidden(true)
-                Text(message)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HimalayaColor.statusRed(isDark))
-                    .lineLimit(2)
-            }
-            Spacer(minLength: 0)
-        }
-        .frame(minHeight: 20, alignment: .leading)
-        .padding(.horizontal, 4)
-        .opacity((message?.isEmpty == false) ? 1 : 0)
+        Text(title)
+            .font(.system(size: 12, weight: .semibold))
+            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+            .lineLimit(1)
+            .truncationMode(.tail)
+            .padding(.horizontal, 4)
+            .padding(.bottom, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
