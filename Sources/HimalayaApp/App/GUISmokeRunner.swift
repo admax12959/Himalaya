@@ -928,8 +928,28 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         // Gate 3: Settings update row 7-state zero-jump
         await verifySettingsUpdateSevenStateZeroJump()
 
-        // Finalize Gate 1: Verify all 5 header title minX values align within < 0.5pt
-        verifyFivePageHeaderAlignment()
+        // Finalize Gate 1a: Verify all 5 header title minX values align within < 0.5pt at 900x680
+        verifyFivePageHeaderAlignment(label: "900x680", valuesByKey: headerTitleMinXsAt900)
+
+        // Gate 1b: Verify all 5 header title minX values ALSO align within < 0.5pt at wide 1200x720
+        // (proving unified leading anchor between .reading 760pt pages and .workbench full-width pages)
+        resizeWindow(width: 1200, height: 720)
+        await settle(220)
+        var wideHeaderTitleMinXs: [String: CGFloat] = [:]
+        for moduleID in WorkspaceModuleID.allCases {
+            state.navigation.selectModule(moduleID)
+            await settle(160)
+            let key = moduleID.rawValue
+            if let frame = smokeRecorder.pageHeaderTitles[key] {
+                wideHeaderTitleMinXs[key] = frame.minX
+            } else {
+                headerTitleAlignmentOK = false
+                headerTitleFailures.append("[1200x720] Missing page.header.title.\(key) geometry report")
+            }
+        }
+        verifyFivePageHeaderAlignment(label: "1200x720", valuesByKey: wideHeaderTitleMinXs)
+        resizeWindow(width: 900, height: 680)
+        await settle(200)
 
         // Snapshot expanded icon centers before testing manual collapse/expand
         expandedIconMidXs = layoutRecorder.navIconFrames.mapValues(\.midX)
@@ -1014,6 +1034,17 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         usageVM.selectActiveTab(.requests)
         await settle(220)
         auditOverlayScrollers(context: "usage-requests")
+
+        if let contentView = window?.contentView {
+            let reqScrollViews = collectScrollViews(in: contentView).compactMap { $0 as? UsageRequestScrollView }
+            if reqScrollViews.isEmpty {
+                usageRequestsFailures.append("Usage Requests tab did not mount UsageRequestScrollView")
+            } else {
+                for sv in reqScrollViews where sv.hasHorizontalScroller {
+                    usageRequestsFailures.append("UsageRequestScrollView unexpectedly enabled horizontal scrolling (DESIGN.md §9.3)")
+                }
+            }
+        }
 
         if usageVM.filteredRequests.isEmpty {
             usageRequestsFailures.append("Usage Requests tab rendered 0 rows for smokeSample")
@@ -1595,23 +1626,23 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    private func verifyFivePageHeaderAlignment() {
+    private func verifyFivePageHeaderAlignment(label: String, valuesByKey: [String: CGFloat]) {
         let expectedKeys = WorkspaceModuleID.allCases.map(\.rawValue)
-        for key in expectedKeys where headerTitleMinXsAt900[key] == nil {
+        for key in expectedKeys where valuesByKey[key] == nil {
             headerTitleAlignmentOK = false
-            headerTitleFailures.append("5-page header alignment missing key '\(key)'")
+            headerTitleFailures.append("[\(label)] 5-page header alignment missing key '\(key)'")
         }
-        guard headerTitleMinXsAt900.count == expectedKeys.count else { return }
+        guard valuesByKey.count == expectedKeys.count else { return }
 
-        let values = headerTitleMinXsAt900.values
+        let values = valuesByKey.values
         if let minVal = values.min(), let maxVal = values.max(), (maxVal - minVal) >= 0.5 {
             headerTitleAlignmentOK = false
-            let summary = headerTitleMinXsAt900
+            let summary = valuesByKey
                 .sorted { $0.key < $1.key }
                 .map { "\($0.key)=\(String(format: "%.2f", $0.value))" }
                 .joined(separator: ", ")
             headerTitleFailures.append(
-                "5-page headerTitle minX drift \(String(format: "%.2f", maxVal - minVal))pt >= 0.5pt (\(summary))"
+                "[\(label)] 5-page headerTitle minX drift \(String(format: "%.2f", maxVal - minVal))pt >= 0.5pt (\(summary))"
             )
         }
     }

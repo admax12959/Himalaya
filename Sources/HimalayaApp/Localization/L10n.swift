@@ -1289,6 +1289,13 @@ public struct L10n: Sendable, Equatable {
     public var usageColTotalDurationShort: String { t(en: "Total Time", zhHans: "总耗时", zhHant: "總耗時", ja: "合計時間", de: "Gesamtzeit") }
     public var usageColHitRateShort: String { t(en: "Hit Rate", zhHans: "命中率", zhHant: "命中率", ja: "命中率", de: "Trefferrate") }
     public var usageColSpeedShort: String { t(en: "Speed", zhHans: "速度", zhHant: "速度", ja: "速度", de: "Tempo") }
+    public var usageCompactColInputOutput: String { t(en: "In / Out", zhHans: "输入 / 输出", zhHant: "輸入 / 輸出", ja: "入力 / 出力", de: "Ein / Aus") }
+    public func usageCompactFirstTokenShort(_ duration: String) -> String {
+        t(en: "TTFT \(duration)", zhHans: "首字 \(duration)", zhHant: "首字 \(duration)", ja: "初回 \(duration)", de: "TTFT \(duration)")
+    }
+    public func usageCompactTotalTokensShort(_ tokens: String) -> String {
+        t(en: "Total \(tokens)", zhHans: "共 \(tokens)", zhHant: "共 \(tokens)", ja: "計 \(tokens)", de: "Ges. \(tokens)")
+    }
     public var usageColumnsMenuLabel: String { t(en: "Columns", zhHans: "列", zhHant: "欄位", ja: "列", de: "Spalten") }
     public var usageColumnsMenuTitle: String { t(en: "Visible Columns", zhHans: "显示的列", zhHant: "顯示的欄位", ja: "表示する列", de: "Sichtbare Spalten") }
     public var usageColumnsResetLabel: String { t(en: "Reset Columns", zhHans: "恢复默认列", zhHant: "還原預設欄位", ja: "既定に戻す", de: "Standardspalten") }

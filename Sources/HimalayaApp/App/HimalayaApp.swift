@@ -358,7 +358,7 @@ struct HimalayaDesktopApp: App {
             }
         }
         .windowStyle(.hiddenTitleBar)
-        .defaultSize(width: 900, height: 640)
+        .defaultSize(width: 1080, height: 680)
         .windowResizability(.contentMinSize)
         .commands {
             WorkspaceCommands(

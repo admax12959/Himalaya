@@ -35,7 +35,8 @@ public struct LogsModuleView: View {
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.logs.rawValue,
             title: l10n.moduleLogs,
-            layoutMode: .fillViewport
+            layoutMode: .fillViewport,
+            widthPolicy: .workbench
         ) {
             WorkspaceModuleIconView(moduleID: .logs, size: 20)
         } content: {

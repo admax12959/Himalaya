@@ -26,7 +26,8 @@ public struct UsageModuleView: View {
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.usage.rawValue,
             title: l10n.moduleUsage,
-            layoutMode: .scrolling
+            layoutMode: .scrolling,
+            widthPolicy: .workbench
         ) {
             WorkspaceModuleIconView(moduleID: .usage, size: 20)
         } content: {
@@ -1343,19 +1344,22 @@ private struct UsageRequestsCardContentView: View {
     let theme: HimalayaTheme
     let isWindowActive: Bool
 
+    @State private var tableLayoutMode: UsageRequestTableLayoutMode = .wideSingleLine
+
     var body: some View {
         let requests = viewModel.filteredRequests
         let totalInWindow = viewModel.heroMetrics.totalRequests
         let hasAnyInWindow = viewModel.hasRequestsInWindow
         let isFiltering = viewModel.requestQueryState.isFiltering
+        let orderedColumns = UsageRequestTableColumns.orderedVisibleColumns(from: viewModel.visibleRequestColumns)
         let idealTableHeight = min(
             max(
-                CGFloat(requests.count) * UsageRequestTableColumns.fixedRowHeight
+                CGFloat(requests.count) * tableLayoutMode.rowHeight
                     + UsageRequestTableColumns.headerHeight
                     + 6,
                 190
             ),
-            460
+            480
         )
 
         ConcentricCard {
@@ -1392,6 +1396,7 @@ private struct UsageRequestsCardContentView: View {
                             scrollToTopToken: viewModel.requestScrollToTopToken,
                             selectedKey: viewModel.selectedRequestKey,
                             visibleColumns: viewModel.visibleRequestColumns,
+                            layoutMode: tableLayoutMode,
                             activeSortKey: viewModel.requestSortKey,
                             referenceDate: viewModel.effectiveReferenceDate,
                             theme: theme,
@@ -1435,6 +1440,16 @@ private struct UsageRequestsCardContentView: View {
                     }
                 }
                 .frame(maxWidth: .infinity, alignment: .topLeading)
+                .onGeometryChange(for: UsageRequestTableLayoutMode.self) { proxy in
+                    UsageRequestTableColumns.layoutMode(
+                        for: orderedColumns,
+                        availableWidth: proxy.size.width
+                    )
+                } action: { nextMode in
+                    if tableLayoutMode != nextMode {
+                        tableLayoutMode = nextMode
+                    }
+                }
             }
         }
         .transaction(value: viewModel.requestDataRevision) { transaction in

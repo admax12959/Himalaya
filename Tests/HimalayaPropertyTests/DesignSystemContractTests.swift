@@ -888,11 +888,13 @@ struct DesignSystemContractTests {
         let tableBlock = try #require(structBlock(named: "private struct UsageModelsTableSectionView", in: viewSource))
         #expect(tableBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageModelsTableSectionView must virtualize model rows with LazyVStack")
 
-        // Per-request virtualization, detail sheet, and refresh interval contracts
+        // Per-request virtualization, zero-horizontal-scroll dual-mode layout, detail sheet, and refresh interval contracts
         let reqTableSource = try String(contentsOf: usageDir.appendingPathComponent("UsageRequestTableView.swift"), encoding: .utf8)
         let reqSheetSource = try String(contentsOf: usageDir.appendingPathComponent("UsageRequestDetailSheet.swift"), encoding: .utf8)
         #expect(reqTableSource.contains("NSTableView"), "UsageRequestTableView must virtualize per-request rows with AppKit NSTableView")
         #expect(reqTableSource.contains("usesAutomaticRowHeights = false"), "UsageRequestTableView must enforce fixed row height")
+        #expect(reqTableSource.contains("hasHorizontalScroller = false"), "UsageRequestTableView must disable horizontal scrolling (DESIGN.md §9.3)")
+        #expect(reqTableSource.contains("enum UsageRequestTableLayoutMode"), "UsageRequestTableView must use explicit UsageRequestTableLayoutMode enum")
         #expect(reqTableSource.contains("HimalayaOverlayScroller.enforce("), "UsageRequestTableView must enforce overlay scrollers")
         #expect(!reqTableSource.contains("NSHostingView"), "UsageRequestTableView cells must stay pure AppKit without NSHostingView")
         #expect(!reqTableSource.contains("NumberFormatter") && !reqTableSource.contains("DateFormatter"))
@@ -900,12 +902,14 @@ struct DesignSystemContractTests {
         #expect(!reqSheetSource.contains("NumberFormatter") && !reqSheetSource.contains("DateFormatter"))
         #expect(!vmSource.contains("DateFormatter"), "UsageViewModel must use pure-Swift zero-ICU date formatting")
         #expect(!viewSource.contains("UsageRefreshIntervalMenuView"), "UsageModuleView must not inline persistent refresh interval controls; configure in Settings")
+        #expect(viewSource.contains("widthPolicy: .workbench"), "UsageModuleView must use .workbench full-width policy (DESIGN.md §2.4)")
         #expect(viewSource.contains(".headerStatus {\n            UsageMethodologyHelpTrigger(l10n: l10n)"), "UsageModuleView must keep UsageMethodologyHelpTrigger visible in .compact via .headerStatus")
         #expect(viewSource.contains("systemImage: \"gearshape\""), "UsageModuleView must provide a lightweight shortcut to Settings")
 
         // Settings hosts persistent Data & Logs preferences; Logs keeps a card-free filter bar + Settings shortcut
         let logsFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Logs/LogsModuleView.swift")
         let logsSource = try String(contentsOf: logsFile, encoding: .utf8)
+        #expect(logsSource.contains("widthPolicy: .workbench"), "LogsModuleView must use .workbench full-width policy (DESIGN.md §2.4)")
         #expect(!logsSource.contains("globalLogLevel"), "LogsModuleView must not inline global output level settings; configure in Settings")
         #expect(logsSource.contains("LogsFilterBarView("), "LogsModuleView must render a card-free single-row filter bar")
         #expect(logsSource.contains("systemImage: \"gearshape\""), "LogsModuleView must provide a lightweight shortcut to Settings")
@@ -959,6 +963,11 @@ struct DesignSystemContractTests {
                 "\(entry.path) must inject unified WorkspaceModuleIconView(moduleID: \(entry.moduleID), ...)"
             )
         }
+
+        let scaffoldFile = repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaPageScaffold.swift")
+        let scaffoldSource = try String(contentsOf: scaffoldFile, encoding: .utf8)
+        #expect(scaffoldSource.contains("public enum HimalayaPageWidthPolicy"), "HimalayaPageScaffold must define explicit HimalayaPageWidthPolicy (.reading / .workbench)")
+        #expect(!scaffoldSource.contains("alignment: .center"), "HimalayaPageScaffold must anchor all pages to leading edge rather than centered floating canvas (DESIGN.md §2.4)")
 
         let roots = [
             repoRoot.appendingPathComponent("Sources/HimalayaDesign"),
