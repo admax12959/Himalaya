@@ -76,10 +76,13 @@ public final class LogsViewModel {
     /// Lifted selected entry ID preserved across tab switches.
     public var selectedEntryID: UInt64? = nil
 
+    public static let searchDebounceMs: Int = 120
+
     /// Display-side minimum level filter (`nil` displays all captured levels).
     public var filterLevel: AppLogLevel? = nil {
         didSet {
             if oldValue != filterLevel {
+                flushPendingSearchDebounce()
                 handleFilterCriteriaChanged()
             }
         }
@@ -88,26 +91,39 @@ public final class LogsViewModel {
     public var selectedCategory: AppLogCategory? = nil {
         didSet {
             if oldValue != selectedCategory {
+                flushPendingSearchDebounce()
                 handleFilterCriteriaChanged()
             }
         }
     }
-    /// Case-insensitive substring search across message, source, category, and level.
+    /// Case-insensitive substring search across message, source, category, and level (120ms debounced; immediate on clear).
     public var searchQuery: String = "" {
         didSet {
             if oldValue != searchQuery {
-                handleFilterCriteriaChanged()
+                scheduleSearchQueryUpdate()
             }
         }
+    }
+
+    private enum ManagedTaskSlot: Hashable, Sendable {
+        case searchDebounce
+        case throttleRefresh
+        case actionFeedback
+        case entryCopyFeedback
+        case clearCountdown
     }
 
     @ObservationIgnored private let preferencesController: AppPreferencesController
     @ObservationIgnored private let logCenter: AppLogCenter
     @ObservationIgnored private let enableIO: Bool
     @ObservationIgnored private let observerTokenLock = OSAllocatedUnfairLock<UUID?>(initialState: nil)
+    @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
     @ObservationIgnored private var visibilityState: VisibilityState = .hidden
     @ObservationIgnored private var pendingRefreshState: PendingRefreshState = .none
     @ObservationIgnored private var throttleRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var searchDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var searchDebounceGeneration: UInt64 = 0
+    @ObservationIgnored private var appliedSearchQuery: String = ""
     @ObservationIgnored private var formattedTimestampCache: [UInt64: String] = [:]
     @ObservationIgnored private var actionFeedbackTask: Task<Void, Never>?
     @ObservationIgnored private var entryCopyFeedbackTask: Task<Void, Never>?
@@ -154,6 +170,29 @@ public final class LogsViewModel {
 
     deinit {
         stopObserving()
+        let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in
+            let active = Array(table.values)
+            table.removeAll()
+            return active
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
+    private func setManagedTask(_ task: Task<Void, Never>?, for slot: ManagedTaskSlot) {
+        let previous = managedTasksLock.withLock { table -> Task<Void, Never>? in
+            let old = table[slot]
+            if let task {
+                table[slot] = task
+            } else {
+                table.removeValue(forKey: slot)
+            }
+            return old
+        }
+        if let previous, previous != task {
+            previous.cancel()
+        }
     }
 
     // MARK: - Global Output Level Sync (Owned by Settings / AppPreferencesController)
@@ -254,6 +293,7 @@ public final class LogsViewModel {
     public func cancelClearConfirmation() {
         clearCountdownTask?.cancel()
         clearCountdownTask = nil
+        setManagedTask(nil, for: .clearCountdown)
         if clearMachine != .idle {
             clearMachine = .idle
         }
@@ -262,7 +302,7 @@ public final class LogsViewModel {
     private func startClearConfirmationCountdown() {
         clearCountdownTask?.cancel()
         clearMachine = .confirmingClear(remainingSeconds: 3)
-        clearCountdownTask = Task { @MainActor [weak self] in
+        let task = Task { @MainActor [weak self] in
             for remaining in [2, 1] {
                 do {
                     try await Task.sleep(for: .seconds(1))
@@ -281,7 +321,10 @@ public final class LogsViewModel {
             guard !Task.isCancelled, let self else { return }
             self.clearMachine = .idle
             self.clearCountdownTask = nil
+            self.setManagedTask(nil, for: .clearCountdown)
         }
+        clearCountdownTask = task
+        setManagedTask(task, for: .clearCountdown)
     }
 
     // MARK: - Follow & Scroll Controls
@@ -336,11 +379,13 @@ public final class LogsViewModel {
                 pendingRefreshState = .none
                 throttleRefreshTask?.cancel()
                 throttleRefreshTask = nil
+                setManagedTask(nil, for: .throttleRefresh)
                 refreshSnapshot()
             }
         } else {
             throttleRefreshTask?.cancel()
             throttleRefreshTask = nil
+            setManagedTask(nil, for: .throttleRefresh)
             cancelClearConfirmation()
         }
     }
@@ -426,6 +471,51 @@ public final class LogsViewModel {
         recomputeFilteredEntries()
     }
 
+    private func scheduleSearchQueryUpdate() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        setManagedTask(nil, for: .searchDebounce)
+        searchDebounceGeneration &+= 1
+        let expectedGeneration = searchDebounceGeneration
+
+        let trimmed = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            if !appliedSearchQuery.isEmpty {
+                appliedSearchQuery = ""
+                handleFilterCriteriaChanged()
+            }
+            return
+        }
+
+        let targetQuery = searchQuery
+        let task = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(Self.searchDebounceMs))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self, self.searchDebounceGeneration == expectedGeneration else {
+                return
+            }
+            self.searchDebounceTask = nil
+            self.setManagedTask(nil, for: .searchDebounce)
+            if self.appliedSearchQuery != targetQuery {
+                self.appliedSearchQuery = targetQuery
+                self.handleFilterCriteriaChanged()
+            }
+        }
+        searchDebounceTask = task
+        setManagedTask(task, for: .searchDebounce)
+    }
+
+    private func flushPendingSearchDebounce() {
+        searchDebounceTask?.cancel()
+        searchDebounceTask = nil
+        setManagedTask(nil, for: .searchDebounce)
+        searchDebounceGeneration &+= 1
+        appliedSearchQuery = searchQuery
+    }
+
     private func handleFilterCriteriaChanged() {
         followState = .following
         filterResetToken &+= 1
@@ -433,7 +523,7 @@ public final class LogsViewModel {
     }
 
     private func recomputeFilteredEntries() {
-        let trimmedQuery = searchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedQuery = appliedSearchQuery.trimmingCharacters(in: .whitespacesAndNewlines)
         let minDisplayLevel = filterLevel
         let categoryFilter = selectedCategory
 
@@ -532,16 +622,26 @@ public final class LogsViewModel {
         panel.canCreateDirectories = true
         panel.begin { response in
             guard response == .OK, let url = panel.url else { return }
-            do {
-                try plainText.write(to: url, atomically: true, encoding: .utf8)
-            } catch {
-                AppLogCenter.shared.error(
-                    category: .storage,
-                    source: "LogsViewModel",
-                    "Failed exporting logs to \(url.path): \(error.localizedDescription)"
-                )
+            Task {
+                do {
+                    try await Self.writeExportedLogs(plainText, to: url)
+                } catch {
+                    AppLogCenter.shared.error(
+                        category: .storage,
+                        source: "LogsViewModel",
+                        "Failed exporting logs to \(url.path): \(error.localizedDescription)"
+                    )
+                }
             }
         }
+    }
+
+    /// Writes exported log plain text off `@MainActor` through `AtomicFileStore.writeAtomically`.
+    public nonisolated static func writeExportedLogs(_ plainText: String, to url: URL) async throws {
+        let payload = Data(plainText.utf8)
+        try await Task.detached(priority: .utility) {
+            try AtomicFileStore.writeAtomically(payload, to: url, permissions: 0o600)
+        }.value
     }
 
     public func revealLogFile() {
@@ -581,7 +681,7 @@ public final class LogsViewModel {
         pendingRefreshState = .pending
         guard throttleRefreshTask == nil else { return }
 
-        throttleRefreshTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(100))
             } catch {
@@ -589,12 +689,15 @@ public final class LogsViewModel {
             }
             guard !Task.isCancelled, let self else { return }
             self.throttleRefreshTask = nil
+            self.setManagedTask(nil, for: .throttleRefresh)
             guard self.visibilityState == .visible else { return }
             if self.pendingRefreshState == .pending {
                 self.pendingRefreshState = .none
                 self.refreshSnapshot()
             }
         }
+        throttleRefreshTask = task
+        setManagedTask(task, for: .throttleRefresh)
     }
 
     private func rebuildTimestampCache(for entries: [AppLogEntry]) {
@@ -702,32 +805,40 @@ public final class LogsViewModel {
     private func flashActionFeedback(_ feedback: LogsActionFeedback) {
         actionFeedbackTask?.cancel()
         actionFeedback = feedback
-        actionFeedbackTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(1200))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
+            self.actionFeedbackTask = nil
+            self.setManagedTask(nil, for: .actionFeedback)
             if self.actionFeedback == feedback {
                 self.actionFeedback = .idle
             }
         }
+        actionFeedbackTask = task
+        setManagedTask(task, for: .actionFeedback)
     }
 
     private func flashEntryCopyFeedback(_ entryID: UInt64) {
         entryCopyFeedbackTask?.cancel()
         entryCopyFeedback = .copied(entryID)
-        entryCopyFeedbackTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(1200))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
+            self.entryCopyFeedbackTask = nil
+            self.setManagedTask(nil, for: .entryCopyFeedback)
             if self.entryCopyFeedback == .copied(entryID) {
                 self.entryCopyFeedback = .idle
             }
         }
+        entryCopyFeedbackTask = task
+        setManagedTask(task, for: .entryCopyFeedback)
     }
 }

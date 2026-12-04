@@ -108,14 +108,14 @@ public final class AppPreferencesController {
     public var isIOEnabled: Bool { enableDiskPersistence }
 
     @ObservationIgnored private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.preferences.fifo")
-    @ObservationIgnored private let systemBridge: SystemBridge
+    @ObservationIgnored private let systemBridge: any SystemBridgeControlling
     @ObservationIgnored private let enableDiskPersistence: Bool
     @ObservationIgnored private var lastCommittedLaunchAtLogin: Bool
     @ObservationIgnored private var isApplyingLaunchAtLogin: Bool = false
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
-        systemBridge: SystemBridge = SystemBridge(),
+        systemBridge: any SystemBridgeControlling = SystemBridge(),
         enableDiskPersistence: Bool = true,
         overridePreferences: AppPreferences? = nil
     ) {
@@ -257,6 +257,20 @@ public final class AppPreferencesController {
 
         switch systemBridge.setLaunchAtLogin(enabled) {
         case .success:
+            if enabled && !systemBridge.isLaunchAtLoginEnabled() {
+                launchAtLogin = false
+                lastCommittedLaunchAtLogin = false
+                launchAtLoginError = launchAtLoginReconcileFailureMessage(detail: nil)
+                Self.logger.warning(
+                    "Launch at login registration did not reach .enabled status; resetting toggle to false"
+                )
+                AppLogCenter.shared.warning(
+                    category: .system,
+                    source: "AppPreferencesController",
+                    "Launch at login remained inactive after registration attempt (requires System Settings approval)"
+                )
+                return
+            }
             lastCommittedLaunchAtLogin = enabled
             persist()
             AppLogCenter.shared.info(

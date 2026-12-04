@@ -643,6 +643,9 @@ public final class UsageViewModel {
     @ObservationIgnored private let overrideSnapshot: UsageAggregateSnapshot?
     @ObservationIgnored private let overrideReferenceDate: Date?
     @ObservationIgnored private let autoRefreshSleepProvider: (@Sendable (Int) async throws -> Void)?
+    @ObservationIgnored private let collectOverride: (@Sendable (Date) async throws -> UsageCollectionResult)?
+    @ObservationIgnored private let scanTimeoutSeconds: TimeInterval
+    @ObservationIgnored private let pricingRefreshTimeoutSeconds: TimeInterval
 
     @ObservationIgnored private var suppressSelectedTimeRangeSync: Bool = false
     @ObservationIgnored private var rawTurns: [RawUsageTurn] = []
@@ -665,11 +668,27 @@ public final class UsageViewModel {
     @ObservationIgnored private var scanTriggerOrigin: UsageTriggerOrigin = .none
     @ObservationIgnored private var pricingTriggerOrigin: UsageTriggerOrigin = .none
     @ObservationIgnored private var nextScanTaskID: UInt64 = 0
+    @ObservationIgnored private var scanGeneration: UInt64 = 0
+    @ObservationIgnored private var pricingGeneration: UInt64 = 0
     @ObservationIgnored private var confirmationGeneration: UInt64 = 0
     @ObservationIgnored private var aggregationGeneration: UInt64 = 0
     @ObservationIgnored private var requestFilterGeneration: UInt64 = 0
     @ObservationIgnored private var autoRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var hasLoggedPermissionDenied = false
 
+    private enum ManagedTaskSlot: Hashable, Sendable {
+        case autoRefresh
+        case didBecomeActive
+        case scan
+        case pricing
+        case hydration
+        case aggregation
+        case requestFilter
+        case confirmation
+        case backoff
+    }
+
+    @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
     @ObservationIgnored private var confirmationTask: Task<Void, Never>?
     @ObservationIgnored private var backoffTask: Task<Void, Never>?
     @ObservationIgnored private var scanTask: Task<Void, Never>?
@@ -677,9 +696,6 @@ public final class UsageViewModel {
     @ObservationIgnored private var hydrationTask: Task<Void, Never>?
     @ObservationIgnored private var aggregationTask: Task<Void, Never>?
     @ObservationIgnored private var requestFilterTask: Task<Void, Never>?
-    @ObservationIgnored private let autoRefreshTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-    @ObservationIgnored private let permissionPollTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
-    @ObservationIgnored private let didBecomeActiveTaskLock = OSAllocatedUnfairLock<Task<Void, Never>?>(initialState: nil)
     @ObservationIgnored private var permissionMonitorState: UsagePermissionMonitorState = .inactive
     @ObservationIgnored private var viewVisibilityState: UsageVisibilityState = .hidden
     @ObservationIgnored private var windowActivityState: UsageWindowActivityState = .active
@@ -714,7 +730,10 @@ public final class UsageViewModel {
         overridePricingBaseline: PricingCatalogMachine.Baseline? = nil,
         overridePricingRefreshedAt: Date? = nil,
         overrideReferenceDate: Date? = nil,
-        autoRefreshSleepProvider: (@Sendable (Int) async throws -> Void)? = nil
+        autoRefreshSleepProvider: (@Sendable (Int) async throws -> Void)? = nil,
+        scanTimeoutSeconds: TimeInterval = 30.0,
+        pricingRefreshTimeoutSeconds: TimeInterval = 20.0,
+        collectOverride: (@Sendable (Date) async throws -> UsageCollectionResult)? = nil
     ) {
         self.proxyHub = proxyHub
         self.preferencesController = preferencesController
@@ -722,6 +741,9 @@ public final class UsageViewModel {
         self.overrideSnapshot = overrideSnapshot
         self.overrideReferenceDate = overrideReferenceDate ?? overrideSnapshot?.generatedAt
         self.autoRefreshSleepProvider = autoRefreshSleepProvider
+        self.scanTimeoutSeconds = scanTimeoutSeconds
+        self.pricingRefreshTimeoutSeconds = pricingRefreshTimeoutSeconds
+        self.collectOverride = collectOverride
         self.refreshInterval = preferencesController?.usageRefreshInterval ?? .seconds60
 
         // Zero disk or network IO in init(): actors only store configuration paths until called.
@@ -789,17 +811,28 @@ public final class UsageViewModel {
     }
 
     deinit {
-        autoRefreshTaskLock.withLock { task in
-            task?.cancel()
-            task = nil
+        let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in
+            let active = Array(table.values)
+            table.removeAll()
+            return active
         }
-        permissionPollTaskLock.withLock { task in
-            task?.cancel()
-            task = nil
+        for task in tasks {
+            task.cancel()
         }
-        didBecomeActiveTaskLock.withLock { task in
-            task?.cancel()
-            task = nil
+    }
+
+    private func setManagedTask(_ task: Task<Void, Never>?, for slot: ManagedTaskSlot) {
+        let previous = managedTasksLock.withLock { table -> Task<Void, Never>? in
+            let old = table[slot]
+            if let task {
+                table[slot] = task
+            } else {
+                table.removeValue(forKey: slot)
+            }
+            return old
+        }
+        if let previous, previous != task {
+            previous.cancel()
         }
     }
 
@@ -909,32 +942,66 @@ public final class UsageViewModel {
     /// unavailable/invalid proxies fail closed with `.blockedFailClosed`.
     public func resolvePricingNetworkPolicy() -> PricingNetworkPolicy {
         let updatePolicy = preferencesController?.preferences.updateProxyPolicy ?? .automatic
-        if updatePolicy == .systemDirect {
+        let probeReport: AppUpdateProxyProbeReport?
+        if case .completed(let report, _) = proxyHub?.probeState {
+            probeReport = AppUpdateProxyProbeReport(
+                socksReachable: report.socksReachable,
+                httpOnlyDetected: report.httpOnlyDetected,
+                httpsReachable: report.httpsReachable
+            )
+        } else {
+            probeReport = nil
+        }
+
+        let decision = AppUpdateRouteResolver.resolve(
+            policy: updatePolicy,
+            config: proxyHub?.config,
+            probeCompletedReport: probeReport
+        )
+        switch decision {
+        case .systemProxy:
             return .systemProxy
-        }
-
-        guard let proxyHub else {
+        case .appProxy(let resolvedConfig, let transport):
+            let mapped: AppProxyTransport = (transport == .socks5) ? .socks5 : .httpConnect
+            return .useProxy(resolvedConfig, transport: mapped)
+        case .blockedFailClosed:
+            return .blockedFailClosed
+        case .needsExternalProbe:
             return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
         }
-        let config = proxyHub.config
-        guard config.usesExternalProxy, (try? config.validate()) != nil else {
-            return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
-        }
+    }
 
-        if case .completed(let report, _) = proxyHub.probeState {
-            if report.socksReachable {
-                if report.httpsReachable && config.supportsHTTPProxy {
-                    return .useProxy(config, transport: .httpConnect)
+    private func resolveEffectivePricingRoutePreflightAsync() async -> AppUpdateRoutePreflightOutcome {
+        await AppUpdateRouteCoordinator.resolve(
+            policyProvider: { [weak self] in
+                await MainActor.run {
+                    self?.preferencesController?.preferences.updateProxyPolicy ?? .automatic
                 }
-                return .useProxy(config, transport: .socks5)
-            }
-            if report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
-                return .useProxy(config, transport: .httpConnect)
-            }
-            return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
-        }
+            },
+            configProvider: { [weak self] in
+                await MainActor.run {
+                    self?.proxyHub?.config
+                }
+            },
+            probe: { [weak self] config, timeoutMs in
+                if let proxyHub = await MainActor.run(body: { self?.proxyHub }) {
+                    return await proxyHub.probeForGate(config: config, timeoutMs: timeoutMs)
+                }
+                return await ProxyHealthProbe.probe(config: config, timeoutMs: timeoutMs)
+            },
+            timeoutMs: 1500
+        )
+    }
 
-        return .useProxy(config, transport: .socks5)
+    private nonisolated static func pricingPolicy(from route: HTTPProxyRoute) -> PricingNetworkPolicy {
+        switch route {
+        case .direct:
+            return .direct
+        case .systemProxy:
+            return .systemProxy
+        case .appProxy(let config, let transport):
+            return .useProxy(config, transport: transport)
+        }
     }
 
     // MARK: - Visibility, Window Activity, Auto-Refresh & Full Disk Access Auto-Recheck Loop
@@ -945,6 +1012,13 @@ public final class UsageViewModel {
         viewVisibilityState = next
         syncPermissionRecheckMonitoring()
         syncAutoRefreshLoop()
+        if visible,
+           enableIO,
+           activationState == .active,
+           telemetryMachine.errorKind == .permissionDenied,
+           !telemetryMachine.isScanning {
+            requestScan(origin: .automatic)
+        }
     }
 
     public func setWindowActive(_ active: Bool) {
@@ -1186,15 +1260,12 @@ public final class UsageViewModel {
                 }
             }
         }
-        autoRefreshTaskLock.withLock { $0 = loopTask }
+        setManagedTask(loopTask, for: .autoRefresh)
     }
 
     private func stopAutoRefreshLoop() {
         autoRefreshState = .stopped
-        autoRefreshTaskLock.withLock { task in
-            task?.cancel()
-            task = nil
-        }
+        setManagedTask(nil, for: .autoRefresh)
     }
 
     private func syncPermissionRecheckMonitoring() {
@@ -1228,40 +1299,12 @@ public final class UsageViewModel {
             }
             return true
         }
-        didBecomeActiveTaskLock.withLock { $0 = activeTask }
-
-        let pollTask = Task { @MainActor [weak self] in
-            while !Task.isCancelled {
-                do {
-                    try await Task.sleep(for: .seconds(1))
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled, let self else { return }
-                guard self.viewVisibilityState == .visible,
-                      self.telemetryMachine.errorKind == .permissionDenied
-                else {
-                    self.stopPermissionRecheckLoop()
-                    return
-                }
-                if NSApp?.isActive == true && !self.telemetryMachine.isScanning {
-                    self.requestScan(origin: .automatic)
-                }
-            }
-        }
-        permissionPollTaskLock.withLock { $0 = pollTask }
+        setManagedTask(activeTask, for: .didBecomeActive)
     }
 
     private func stopPermissionRecheckLoop() {
         permissionMonitorState = .inactive
-        permissionPollTaskLock.withLock { task in
-            task?.cancel()
-            task = nil
-        }
-        didBecomeActiveTaskLock.withLock { task in
-            task?.cancel()
-            task = nil
-        }
+        setManagedTask(nil, for: .didBecomeActive)
     }
 
     private nonisolated static func makeDidBecomeActiveTask(
@@ -1308,6 +1351,7 @@ public final class UsageViewModel {
             flashConfirmation(.rescan)
             return
         }
+        hasLoggedPermissionDenied = false
         clearConfirmationIfShowing(.rescan)
         switch activationState {
         case .dormant:
@@ -1317,6 +1361,20 @@ public final class UsageViewModel {
         case .active:
             requestScan(origin: .manual)
         }
+    }
+
+    /// Cancels any in-flight local telemetry scan and cleanly exits `.scanning` without recording a fake error.
+    public func cancelActiveScan() {
+        scanGeneration &+= 1
+        if scanGeneration == 0 {
+            scanGeneration = 1
+        }
+        scanTask?.cancel()
+        scanTask = nil
+        setManagedTask(nil, for: .scan)
+        activeScanTaskID = 0
+        scanTriggerOrigin = .none
+        restoreTelemetryStateAfterCancellation()
     }
 
     /// Manual user-triggered remote pricing refresh (bypasses backoff via `.forceRefreshRequested`).
@@ -1334,6 +1392,19 @@ public final class UsageViewModel {
         case .active:
             executeManualRefreshPrices()
         }
+    }
+
+    /// Cancels any in-flight remote pricing refresh and cleanly exits `.refreshing` without triggering backoff.
+    public func cancelActivePricingRefresh() {
+        pricingGeneration &+= 1
+        if pricingGeneration == 0 {
+            pricingGeneration = 1
+        }
+        pricingTask?.cancel()
+        pricingTask = nil
+        setManagedTask(nil, for: .pricing)
+        pricingTriggerOrigin = .none
+        restorePricingStateAfterCancellation()
     }
 
     /// Selects a table sort column (instant pure in-memory re-sort).
@@ -2458,8 +2529,12 @@ public final class UsageViewModel {
         activationState = .hydrating(pendingIntent: initialIntent)
         hydrationTask?.cancel()
         let referenceDate = effectiveReferenceDate
-        hydrationTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                self.hydrationTask = nil
+                self.setManagedTask(nil, for: .hydration)
+            }
             let cached = await self.pricingService.loadCachedState(now: referenceDate)
             guard !Task.isCancelled else { return }
             self.completeHydration(
@@ -2469,6 +2544,8 @@ public final class UsageViewModel {
                 refreshedAt: cached.lastRefreshedAt
             )
         }
+        hydrationTask = task
+        setManagedTask(task, for: .hydration)
     }
 
     private func completeHydration(
@@ -2519,6 +2596,7 @@ public final class UsageViewModel {
     private func executeManualRefreshPrices() {
         backoffTask?.cancel()
         backoffTask = nil
+        setManagedTask(nil, for: .backoff)
         backoffUntil = nil
         pricingTriggerOrigin = .manual
 
@@ -2559,6 +2637,7 @@ public final class UsageViewModel {
         if let until = backoffUntil, now >= until {
             backoffTask?.cancel()
             backoffTask = nil
+            setManagedTask(nil, for: .backoff)
             backoffUntil = nil
             _ = pricingMachine.transition(event: .backoffElapsed)
         }
@@ -2599,23 +2678,80 @@ public final class UsageViewModel {
         if nextScanTaskID == 0 {
             nextScanTaskID = 1
         }
+        scanGeneration &+= 1
+        if scanGeneration == 0 {
+            scanGeneration = 1
+        }
+        let gen = scanGeneration
         activeScanTaskID = nextScanTaskID
         let referenceDate = effectiveReferenceDate
-        scanTask = Task { [weak self] in
+        let timeoutSeconds = scanTimeoutSeconds
+        let collectorRef = collector
+        let overrideCollect = collectOverride
+
+        scanTask?.cancel()
+        let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.scanGeneration == gen {
+                    self.scanTask = nil
+                    self.setManagedTask(nil, for: .scan)
+                }
+            }
             do {
-                let result = try await self.collector.collect(now: referenceDate)
-                guard !Task.isCancelled else { return }
+                let result = try await Self.runWithTimeout(
+                    seconds: timeoutSeconds,
+                    timeoutError: .scanTimedOut(seconds: timeoutSeconds)
+                ) {
+                    if let overrideCollect {
+                        return try await overrideCollect(referenceDate)
+                    }
+                    return try await collectorRef.collect(now: referenceDate)
+                }
+                guard self.scanGeneration == gen else { return }
+                guard !Task.isCancelled else {
+                    self.activeScanTaskID = 0
+                    self.scanTriggerOrigin = .none
+                    self.restoreTelemetryStateAfterCancellation()
+                    return
+                }
                 self.handleScanSucceeded(result)
+            } catch is CancellationError {
+                guard self.scanGeneration == gen else { return }
+                self.activeScanTaskID = 0
+                self.scanTriggerOrigin = .none
+                self.restoreTelemetryStateAfterCancellation()
             } catch {
-                guard !Task.isCancelled else { return }
+                guard self.scanGeneration == gen else { return }
+                if Task.isCancelled {
+                    self.activeScanTaskID = 0
+                    self.scanTriggerOrigin = .none
+                    self.restoreTelemetryStateAfterCancellation()
+                    return
+                }
                 self.handleScanFailed(error)
             }
+        }
+        scanTask = task
+        setManagedTask(task, for: .scan)
+    }
+
+    private func restoreTelemetryStateAfterCancellation() {
+        if case .scanning(let previous, _) = telemetryMachine.state {
+            switch previous {
+            case .none:
+                telemetryMachine = UsageTelemetryMachine(initialState: .idle)
+            case .empty, .populated:
+                telemetryMachine = UsageTelemetryMachine(initialState: .ready(presence: previous))
+            }
+            syncPermissionRecheckMonitoring()
+            syncAutoRefreshLoop()
         }
     }
 
     private func handleScanSucceeded(_ result: UsageCollectionResult) {
         activeScanTaskID = 0
+        hasLoggedPermissionDenied = false
         lastCollectionResult = result
         lastScanErrorMessage = nil
         lastSyncedAt = result.collectedAt
@@ -2712,8 +2848,15 @@ public final class UsageViewModel {
         let kind: UsageScanErrorKind = (error as? AntigravityUsageCollectorError)?.scanErrorKind ?? .ioFailure
         lastScanErrorMessage = error.localizedDescription
 
-        Self.logger.error("Usage telemetry scan failed (\(kind.rawValue, privacy: .public)): \(error.localizedDescription, privacy: .public)")
-        logApp(.error, "Usage telemetry scan failed (\(kind.rawValue)): \(error.localizedDescription)")
+        if kind == .permissionDenied && hasLoggedPermissionDenied && scanTriggerOrigin != .manual {
+            logApp(.debug, "Usage telemetry scan retry still lacks Full Disk Access: \(error.localizedDescription)")
+        } else {
+            if kind == .permissionDenied {
+                hasLoggedPermissionDenied = true
+            }
+            Self.logger.error("Usage telemetry scan failed (\(kind.rawValue, privacy: .public)): \(error.localizedDescription, privacy: .public)")
+            logApp(.error, "Usage telemetry scan failed (\(kind.rawValue)): \(error.localizedDescription)")
+        }
 
         let nextEffect = telemetryMachine.transition(event: .scanFailed(kind: kind))
         syncPermissionRecheckMonitoring()
@@ -2726,27 +2869,87 @@ public final class UsageViewModel {
     }
 
     private func launchPricingRefreshTask(force: Bool) {
-        let policy = resolvePricingNetworkPolicy()
-
-        logApp(.debug, "Starting pricing refresh (force=\(force), policy=\(Self.policyDescription(policy)))")
-
+        pricingGeneration &+= 1
+        if pricingGeneration == 0 {
+            pricingGeneration = 1
+        }
+        let gen = pricingGeneration
         let referenceDate = effectiveReferenceDate
-        pricingTask = Task { [weak self] in
+        let timeoutSeconds = pricingRefreshTimeoutSeconds
+        let pricingServiceRef = pricingService
+        let origin = pricingTriggerOrigin
+
+        pricingTask?.cancel()
+        let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.pricingGeneration == gen {
+                    self.pricingTask = nil
+                    self.setManagedTask(nil, for: .pricing)
+                }
+            }
             do {
-                let outcome = try await self.pricingService.refreshRemote(policy: policy, now: referenceDate)
-                guard !Task.isCancelled else { return }
+                let policy: PricingNetworkPolicy
+                let outcomeRoute = await self.resolveEffectivePricingRoutePreflightAsync()
+                guard self.pricingGeneration == gen else { return }
+                guard !Task.isCancelled else {
+                    self.pricingTriggerOrigin = .none
+                    self.restorePricingStateAfterCancellation()
+                    return
+                }
+                switch outcomeRoute {
+                case .blockedFailClosed:
+                    policy = .blockedFailClosed
+                case .route(let route, let fallbackNote):
+                    if let fallbackNote {
+                        self.logApp(origin == .manual ? .warning : .debug, fallbackNote)
+                    }
+                    policy = Self.pricingPolicy(from: route)
+                }
+
+                self.logApp(.debug, "Starting pricing refresh (force=\(force), policy=\(Self.policyDescription(policy)))")
+
+                let outcome = try await Self.runWithTimeout(
+                    seconds: timeoutSeconds,
+                    timeoutError: .pricingRefreshTimedOut(seconds: timeoutSeconds)
+                ) {
+                    try await pricingServiceRef.refreshRemote(policy: policy, now: referenceDate)
+                }
+                guard self.pricingGeneration == gen else { return }
+                guard !Task.isCancelled else {
+                    self.pricingTriggerOrigin = .none
+                    self.restorePricingStateAfterCancellation()
+                    return
+                }
                 self.handlePricingRefreshSucceeded(outcome)
+            } catch is CancellationError {
+                guard self.pricingGeneration == gen else { return }
+                self.pricingTriggerOrigin = .none
+                self.restorePricingStateAfterCancellation()
             } catch {
-                guard !Task.isCancelled else { return }
+                guard self.pricingGeneration == gen else { return }
+                if Task.isCancelled {
+                    self.pricingTriggerOrigin = .none
+                    self.restorePricingStateAfterCancellation()
+                    return
+                }
                 self.handlePricingRefreshFailed(error)
             }
+        }
+        pricingTask = task
+        setManagedTask(task, for: .pricing)
+    }
+
+    private func restorePricingStateAfterCancellation() {
+        if case .refreshing(let baseline, _) = pricingMachine.state {
+            pricingMachine = PricingCatalogMachine(initialState: .idle(baseline))
         }
     }
 
     private func handlePricingRefreshSucceeded(_ outcome: PricingRefreshOutcome) {
         backoffTask?.cancel()
         backoffTask = nil
+        setManagedTask(nil, for: .backoff)
         backoffUntil = nil
         lastPricingErrorMessage = nil
 
@@ -2806,7 +3009,7 @@ public final class UsageViewModel {
         let deadline = now.addingTimeInterval(interval)
         backoffUntil = deadline
 
-        backoffTask = Task { [weak self] in
+        let task = Task { [weak self] in
             if interval > 0 {
                 do {
                     try await Task.sleep(for: .seconds(interval))
@@ -2815,9 +3018,13 @@ public final class UsageViewModel {
                 }
             }
             guard !Task.isCancelled, let self else { return }
+            self.backoffTask = nil
+            self.setManagedTask(nil, for: .backoff)
             self.backoffUntil = nil
             _ = self.pricingMachine.transition(event: .backoffElapsed)
         }
+        backoffTask = task
+        setManagedTask(task, for: .backoff)
     }
 
     private var currentPreparedCacheKey: PreparedCacheKey {
@@ -2950,6 +3157,7 @@ public final class UsageViewModel {
     private func cancelPendingAggregation() {
         aggregationTask?.cancel()
         aggregationTask = nil
+        setManagedTask(nil, for: .aggregation)
         inFlightRebuildKey = nil
         inFlightReslice = nil
         aggregationGeneration &+= 1
@@ -2961,6 +3169,7 @@ public final class UsageViewModel {
     private func cancelPendingRequestFilter() {
         requestFilterTask?.cancel()
         requestFilterTask = nil
+        setManagedTask(nil, for: .requestFilter)
         requestFilterGeneration &+= 1
         if requestFilterGeneration == 0 {
             requestFilterGeneration = 1
@@ -3003,7 +3212,7 @@ public final class UsageViewModel {
             let expectedReqSort = requestSortKey
             inFlightRebuildKey = cacheKey
 
-            aggregationTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
                 guard !Task.isCancelled else { return }
                 let index = UsageAggregator.prepareIndex(
                     turns: turns,
@@ -3064,6 +3273,7 @@ public final class UsageViewModel {
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.aggregationGeneration == gen else { return }
                     self.aggregationTask = nil
+                    self.setManagedTask(nil, for: .aggregation)
                     self.inFlightRebuildKey = nil
                     self.inFlightReslice = nil
                     self.replacePreparedIndex(with: (key: cacheKey, index: index))
@@ -3110,6 +3320,8 @@ public final class UsageViewModel {
                     }
                 }
             }
+            aggregationTask = task
+            setManagedTask(task, for: .aggregation)
             return
         }
 
@@ -3208,7 +3420,7 @@ public final class UsageViewModel {
             inFlightReslice = InFlightReslice(target: target, isInteractive: isInteractive)
             let taskPriority: TaskPriority = isInteractive ? .userInitiated : .utility
 
-            aggregationTask = Task.detached(priority: taskPriority) { [weak self] in
+            let task = Task.detached(priority: taskPriority) { [weak self] in
                 guard !Task.isCancelled else { return }
                 let bundle: UsageTimeRangeSnapshotBundle
                 let optionsByRange: [UsageTimeRange: [UsageRequestModelFilterOption]]
@@ -3235,6 +3447,7 @@ public final class UsageViewModel {
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.aggregationGeneration == gen else { return }
                     self.aggregationTask = nil
+                    self.setManagedTask(nil, for: .aggregation)
                     self.inFlightReslice = nil
                     self.replacePrecomputedRanges(with: rangeCache)
                     if self.selectedRangePreset.directTimeRange == nil {
@@ -3263,6 +3476,8 @@ public final class UsageViewModel {
                     )
                 }
             }
+            aggregationTask = task
+            setManagedTask(task, for: .aggregation)
             return
         }
 
@@ -3615,7 +3830,7 @@ public final class UsageViewModel {
                 requestDataRevision &+= 1
             }
             reconcileRequestSelections()
-            requestFilterTask = Task.detached(priority: .userInitiated) { [weak self] in
+            let task = Task.detached(priority: .userInitiated) { [weak self] in
                 guard !Task.isCancelled else { return }
                 let computed = UsageAggregator.filterAndSortRequests(
                     sourceRequests,
@@ -3628,6 +3843,7 @@ public final class UsageViewModel {
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.requestFilterGeneration == gen else { return }
                     self.requestFilterTask = nil
+                    self.setManagedTask(nil, for: .requestFilter)
                     self.requestQueryState = .synchronized
                     if self.activeSnapshotKey == queryKey.snapshotKey {
                         self.cacheRequestQueryResult(computed, for: queryKey)
@@ -3644,6 +3860,8 @@ public final class UsageViewModel {
                     }
                 }
             }
+            requestFilterTask = task
+            setManagedTask(task, for: .requestFilter)
             return
         }
 
@@ -3918,6 +4136,7 @@ public final class UsageViewModel {
         guard confirmationState.isConfirmed(kind) else { return }
         confirmationTask?.cancel()
         confirmationTask = nil
+        setManagedTask(nil, for: .confirmation)
         confirmationState = .none
     }
 
@@ -3930,16 +4149,59 @@ public final class UsageViewModel {
         let gen = confirmationGeneration
         confirmationState = .confirmed(kind, generation: gen)
 
-        confirmationTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(Self.confirmationDurationMs))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
+            self.confirmationTask = nil
+            self.setManagedTask(nil, for: .confirmation)
             if case .confirmed(_, let activeGen) = self.confirmationState, activeGen == gen {
                 self.confirmationState = .none
             }
+        }
+        confirmationTask = task
+        setManagedTask(task, for: .confirmation)
+    }
+
+    private enum UsageOperationTimeoutError: LocalizedError, Sendable {
+        case scanTimedOut(seconds: TimeInterval)
+        case pricingRefreshTimedOut(seconds: TimeInterval)
+
+        var errorDescription: String? {
+            switch self {
+            case .scanTimedOut(let seconds):
+                return "Usage telemetry scan timed out after \(Int(ceil(seconds)))s"
+            case .pricingRefreshTimedOut(let seconds):
+                return "Model pricing refresh timed out after \(Int(ceil(seconds)))s"
+            }
+        }
+    }
+
+    private nonisolated static func runWithTimeout<T: Sendable>(
+        seconds: TimeInterval,
+        timeoutError: UsageOperationTimeoutError,
+        operation: @escaping @Sendable () async throws -> T
+    ) async throws -> T {
+        guard seconds > 0 else {
+            return try await operation()
+        }
+        return try await withThrowingTaskGroup(of: T.self) { group in
+            group.addTask {
+                try await operation()
+            }
+            group.addTask {
+                try await Task.sleep(for: .seconds(seconds))
+                try Task.checkCancellation()
+                throw timeoutError
+            }
+            defer { group.cancelAll() }
+            guard let firstResult = try await group.next() else {
+                throw CancellationError()
+            }
+            return firstResult
         }
     }
 

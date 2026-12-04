@@ -79,6 +79,13 @@ public final class AppUpdateViewModel {
     @ObservationIgnored private var jobGeneration: UInt64 = 0
     @ObservationIgnored private var bootstrapPhase: BootstrapPhase = .pending
     @ObservationIgnored private var lastObservedProxyPolicy: AppUpdateProxyPolicy
+    @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
+
+    private enum ManagedTaskSlot: Hashable, Sendable {
+        case active
+        case upToDateConfirmation
+        case bootstrap
+    }
 
     public init(
         proxyHub: ProxyHubViewModel? = nil,
@@ -91,14 +98,15 @@ public final class AppUpdateViewModel {
         overrideBuild: String? = nil,
         overrideState: AppUpdateMachine.State? = nil,
         overrideAvailableRelease: GitHubReleaseInfo? = nil,
-        overrideStagedManifest: StagedUpdateManifest? = nil
+        overrideStagedManifest: StagedUpdateManifest? = nil,
+        service: AppUpdateService? = nil
     ) {
         self.proxyHub = proxyHub
         self.preferencesController = preferencesController
         self.repository = repository
         self.enableIO = enableIO
         self.l10nProvider = l10nProvider
-        self.service = AppUpdateService(paths: paths, repository: repository)
+        self.service = service ?? AppUpdateService(paths: paths, repository: repository)
         self.lastObservedProxyPolicy = preferencesController?.updateProxyPolicy ?? .automatic
         self.currentVersion = overrideVersion
             ?? (Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String)
@@ -130,6 +138,32 @@ public final class AppUpdateViewModel {
         self.availableRelease = overrideAvailableRelease
         self.stagedManifest = overrideStagedManifest
         self.syncSidebarBadgeTone()
+    }
+
+    deinit {
+        let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in
+            let active = Array(table.values)
+            table.removeAll()
+            return active
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
+    private func setManagedTask(_ task: Task<Void, Never>?, for slot: ManagedTaskSlot) {
+        let previous = managedTasksLock.withLock { table -> Task<Void, Never>? in
+            let old = table[slot]
+            if let task {
+                table[slot] = task
+            } else {
+                table.removeValue(forKey: slot)
+            }
+            return old
+        }
+        if let previous, previous != task {
+            previous.cancel()
+        }
     }
 
     // MARK: - Derived Projections
@@ -462,6 +496,16 @@ public final class AppUpdateViewModel {
             await self.triggerAutomaticCheckIfDue(reason: "bootstrap")
         }
         bootstrapPhase = .hydrating(task)
+        setManagedTask(task, for: .bootstrap)
+    }
+
+    private func waitForBootstrapIfNeeded() async {
+        switch bootstrapPhase {
+        case .pending, .completed:
+            return
+        case .hydrating(let task):
+            _ = await task.value
+        }
     }
 
     /// Invoked when the main window regains focus (throttled by the 24h interval + backoff window).
@@ -621,6 +665,7 @@ public final class AppUpdateViewModel {
         guard effect == .performSyncSwapOnQuit else { return }
         activeTask?.cancel()
         activeTask = nil
+        setManagedTask(nil, for: .active)
         _ = nextGeneration()
         guard let manifest = stagedManifest, let stagedURL = stagedAppURL else { return }
 
@@ -776,6 +821,7 @@ public final class AppUpdateViewModel {
     private func cancelActiveTaskAndResetProgress() {
         activeTask?.cancel()
         activeTask = nil
+        setManagedTask(nil, for: .active)
         _ = nextGeneration()
         resetProgress()
     }
@@ -793,8 +839,16 @@ public final class AppUpdateViewModel {
         let generation = nextGeneration()
         let version = currentVersion
 
-        activeTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.jobGeneration == generation {
+                    self.activeTask = nil
+                    self.setManagedTask(nil, for: .active)
+                }
+            }
+            await self.waitForBootstrapIfNeeded()
+            guard !Task.isCancelled, self.jobGeneration == generation else { return }
             let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
             guard !Task.isCancelled, self.jobGeneration == generation else { return }
 
@@ -893,6 +947,8 @@ public final class AppUpdateViewModel {
                 }
             }
         }
+        activeTask = task
+        setManagedTask(task, for: .active)
     }
 
     private func runStageDownload(origin: AppUpdateTriggerOrigin) {
@@ -920,8 +976,16 @@ public final class AppUpdateViewModel {
         downloadReceivedBytes = 0
         downloadExpectedBytes = initialExpectedBytes
 
-        activeTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.jobGeneration == generation {
+                    self.activeTask = nil
+                    self.setManagedTask(nil, for: .active)
+                }
+            }
+            await self.waitForBootstrapIfNeeded()
+            guard !Task.isCancelled, self.jobGeneration == generation else { return }
             let resolvedRoute = await self.resolveEffectiveRoutePreflightAsync()
             guard !Task.isCancelled, self.jobGeneration == generation else { return }
 
@@ -1037,6 +1101,8 @@ public final class AppUpdateViewModel {
                 }
             }
         }
+        activeTask = task
+        setManagedTask(task, for: .active)
     }
 
     private func applyProgressUpdate(
@@ -1107,8 +1173,14 @@ public final class AppUpdateViewModel {
         isProgressIndeterminate = false
         overallProgressFraction = max(overallProgressFraction, swapSnapshot.overallFraction)
 
-        activeTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
+            defer {
+                if self.jobGeneration == generation {
+                    self.activeTask = nil
+                    self.setManagedTask(nil, for: .active)
+                }
+            }
             do {
                 let targetAppURL = try await self.service.scheduleRelaunchSwap(
                     manifest: manifest,
@@ -1142,11 +1214,12 @@ public final class AppUpdateViewModel {
                 let failureKind = error.failureKind
                 _ = self.machine.transition(event: .relaunchSwapFailed(reason: failureKind))
                 if Self.shouldInvalidateStagedBundle(for: error) {
-                    await self.service.clearStagingDirectory()
-                    guard self.jobGeneration == generation else { return }
                     self.stagedManifest = nil
                     self.stagedAppURL = nil
                     _ = self.machine.transition(event: .invalidateStaged)
+                    self.syncSidebarBadgeTone()
+                    await self.service.clearStagingDirectory()
+                    guard self.jobGeneration == generation else { return }
                 }
                 self.syncSidebarBadgeTone()
             } catch {
@@ -1159,6 +1232,8 @@ public final class AppUpdateViewModel {
                 self.syncSidebarBadgeTone()
             }
         }
+        activeTask = task
+        setManagedTask(task, for: .active)
     }
 
     private static func shouldInvalidateStagedBundle(for error: GitHubReleaseUpdaterError) -> Bool {
@@ -1184,20 +1259,25 @@ public final class AppUpdateViewModel {
     private func flashUpToDateConfirmation() {
         upToDateConfirmationTask?.cancel()
         upToDateStatusPhase = .showingUpToDate
-        upToDateConfirmationTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(2000))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
+            self.upToDateConfirmationTask = nil
+            self.setManagedTask(nil, for: .upToDateConfirmation)
             self.upToDateStatusPhase = .idle
         }
+        upToDateConfirmationTask = task
+        setManagedTask(task, for: .upToDateConfirmation)
     }
 
     private func clearUpToDateConfirmation() {
         upToDateConfirmationTask?.cancel()
         upToDateConfirmationTask = nil
+        setManagedTask(nil, for: .upToDateConfirmation)
         if upToDateStatusPhase != .idle {
             upToDateStatusPhase = .idle
         }
