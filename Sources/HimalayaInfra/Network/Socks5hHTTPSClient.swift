@@ -11,8 +11,8 @@ import os
 /// -> `NWProtocolTLS (SNI = targetHost, ALPN = http/1.1, system trust)` -> `HTTP/1.1`.
 ///
 /// Bypasses `URLSession` / CFNetwork proxy configuration quirks completely so mixed / SOCKS5-only
-/// proxies (e.g., `sing-box` `mixed` on `127.0.0.1:2081` with macOS system proxy disabled) are
-/// guaranteed to carry every probe through the configured tunnel with remote DNS resolution.
+/// local proxies (with macOS system proxy disabled) are guaranteed to carry every probe through the
+/// configured tunnel with remote DNS resolution.
 public enum Socks5hHTTPSClient {
     public static let maxHeaderBytes: Int = 32 * 1024
 

@@ -15,17 +15,34 @@ extension ProxyHubViewModel {
         handleExternalConfigCommitted()
     }
 
+    public func setRoutingMode(_ mode: ProxyRoutingMode) {
+        guard config.routingMode != mode else { return }
+        clearFeedbackBannerIfIdle()
+        var updated = config
+        updated.routingMode = mode
+        config = updated
+        logApp(.info, category: .proxy, "Changed routing mode to \(mode.rawValue)")
+        if mode == .direct {
+            cancelProbe()
+        } else {
+            handleExternalConfigCommitted()
+        }
+    }
+
     public func setPortMode(_ mode: ProxyPortMode) {
         guard config.portMode != mode else { return }
         clearFeedbackBannerIfIdle()
         var updated = config
         updated.portMode = mode
-        if mode == .split {
+        switch mode {
+        case .split:
             if updated.socksPort == 0 { updated.socksPort = updated.mixedPort }
             if updated.httpPort == 0 { updated.httpPort = updated.mixedPort }
             if updated.httpsPort == 0 { updated.httpsPort = updated.httpPort }
-        } else {
+        case .mixed:
             updated.mixedPort = updated.socksPort
+        case .socks5Only:
+            if updated.socksPort == 0 { updated.socksPort = updated.mixedPort }
         }
         updated.preset = ProxyPreset.detectPreset(
             portMode: updated.portMode,
@@ -39,6 +56,25 @@ extension ProxyHubViewModel {
             category: .proxy,
             "Changed port mode to \(mode.rawValue) (socks=\(config.effectiveSocksPort), http=\(config.effectiveHttpPort))"
         )
+        handleExternalConfigCommitted()
+    }
+
+    public func commitSocksOnlyPort(_ raw: String) {
+        let digits = raw.filter(\.isNumber)
+        if digits != socksPortText { socksPortText = digits }
+        guard let port = Int(digits), (1...65535).contains(port) else {
+            cancelScheduledProbe()
+            return
+        }
+        if config.socksPort == port {
+            resumeCommittedProbeIfStale()
+            return
+        }
+        clearFeedbackBannerIfIdle()
+        var updated = config
+        updated.socksPort = port
+        updated.preset = .custom
+        config = updated
         handleExternalConfigCommitted()
     }
 
@@ -216,6 +252,7 @@ extension ProxyHubViewModel {
             }
             if let socks = snapshot.socksPort {
                 var updated = self.config
+                updated.routingMode = .externalProxy
                 updated.host = snapshot.host
                 updated.portMode = snapshot.portMode
                 updated.mixedPort = socks
@@ -239,6 +276,7 @@ extension ProxyHubViewModel {
                 _ = await self.probeAndAwait(reason: .configCommitted, l10n: l10n)
             } else if let http = snapshot.httpPort ?? snapshot.httpsPort {
                 var updated = self.config
+                updated.routingMode = .externalProxy
                 updated.host = snapshot.host
                 updated.portMode = .mixed
                 updated.mixedPort = http
@@ -314,6 +352,7 @@ extension ProxyHubViewModel {
     public func applyDetectedCandidate(_ candidate: DetectedProxyCandidate) {
         candidatePickerState = .closed
         var updated = config
+        updated.routingMode = .externalProxy
         updated.preset = candidate.preset
         updated.host = candidate.host
         updated.portMode = candidate.portMode

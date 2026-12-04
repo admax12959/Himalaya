@@ -68,7 +68,7 @@ struct ProxyTelemetryCardView: View {
                             isProbing: viewModel.isProbing,
                             isCancelingMode: showCancelLabel,
                             isConfirmed: viewModel.isStatusProbeConfirmed,
-                            isDisabled: !viewModel.isExternalEndpointValid && !viewModel.isProbing
+                            isDisabled: (viewModel.routingMode == .direct) || (!viewModel.isExternalEndpointValid && !viewModel.isProbing)
                         ) {
                             viewModel.probeToggle(l10n: l10n)
                         }
@@ -105,21 +105,27 @@ struct ProxyTelemetryCardView: View {
             Spacer(minLength: 4)
 
             HStack(spacing: 8) {
-                HStack(spacing: 5) {
-                    ProtocolBadge("SOCKS5", reachable: socksState.badgeReachable)
-                    ProtocolBadge("HTTP", reachable: httpState.badgeReachable)
-                    ProtocolBadge("HTTPS", reachable: httpsState.badgeReachable)
-                }
-                .fixedSize(horizontal: true, vertical: false)
+                if viewModel.routingMode == .direct {
+                    HimalayaBadge(l10n.routingModeDirectShort, tone: .green, leading: .symbol("checkmark.shield"))
+                } else {
+                    HStack(spacing: 5) {
+                        ProtocolBadge("SOCKS5", reachable: socksState.badgeReachable)
+                        if viewModel.portMode != .socks5Only {
+                            ProtocolBadge("HTTP", reachable: httpState.badgeReachable)
+                            ProtocolBadge("HTTPS", reachable: httpsState.badgeReachable)
+                        }
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
 
-                if !timestamp.isEmpty {
-                    Text(verbatim: timestamp)
-                        .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        .lineLimit(1)
-                        .fixedSize(horizontal: true, vertical: false)
-                        .help(l10n.proxyLastCheckedHelp)
+                    if !timestamp.isEmpty {
+                        Text(verbatim: timestamp)
+                            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            .lineLimit(1)
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(l10n.proxyLastCheckedHelp)
+                    }
                 }
             }
         }

@@ -738,6 +738,7 @@ struct HimalayaE2ETests {
             argsA == [
                 "ARG:--proxy-server=socks5://127.0.0.1:7897",
                 "ARG:--proxy-bypass-list=localhost;127.0.0.1;::1;*.local",
+                "ARG:--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 "ARG:--disable-quic",
                 "ARG:--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
             ]
@@ -779,7 +780,8 @@ struct HimalayaE2ETests {
         #expect(
             argsB == [
                 "ARG:--proxy-server=socks5://[::1]:1080",
-                "ARG:--proxy-bypass-list=localhost;::1"
+                "ARG:--proxy-bypass-list=localhost;::1",
+                "ARG:--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE ::1"
             ]
         )
         #expect(linesB.contains("ENV:ALL_PROXY=socks5h://[::1]:1080"))
@@ -837,7 +839,7 @@ struct HimalayaE2ETests {
             logCenter: sandboxLogCenter
         )
         let socksCfg = ProxyConfig(
-            portMode: .mixed,
+            portMode: .socks5Only,
             host: "127.0.0.1",
             mixedPort: socksServer.port,
             socksPort: socksServer.port,
@@ -850,6 +852,19 @@ struct HimalayaE2ETests {
         #expect(socksProbe1.severity == .pass)
         #expect((socksProbe1.latencyMs ?? 0) >= 1)
         #expect(NetworkDiagnosticsMachine.reduceVerdict(from: socksOutput.rows) == .ready)
+
+        // Probing the same SOCKS5-only server in .mixed mode truthfully warns about missing HTTP CONNECT
+        let misconfiguredMixedCfg = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: socksServer.port,
+            socksPort: socksServer.port,
+            httpPort: socksServer.port,
+            httpsPort: socksServer.port,
+            blockUDP: true
+        )
+        let mixedWarnOutput = try await socksService.runDiagnostics(context: NetworkDiagnosticsContext(config: misconfiguredMixedCfg))
+        #expect(mixedWarnOutput.rows[DiagnosticProbeID.localProxyHandshake.rawValue].severity == .warn)
 
         // Privacy check on real loopback diagnostic run
         await sandboxLogCenter.flushPersistence()

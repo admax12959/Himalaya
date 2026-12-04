@@ -19,36 +19,52 @@ public struct ProxyHubExternalCard: View {
             HimalayaSectionHeader(index: "02", title: l10n.sectionExternalProxy)
 
             ConcentricCard {
-                ExternalQuickFillRowView(viewModel: viewModel, l10n: l10n)
-
-                HimalayaRowDivider()
-
-                ExternalPresetRowView(viewModel: viewModel, l10n: l10n)
-
-                HimalayaRowDivider()
-
-                LabeledRow(l10n.portModeLabel) {
+                LabeledRow(l10n.routingModeLabel, helpText: l10n.routingModeDirectHint) {
                     HimalayaSegmentedControl(
                         options: [
-                            HimalayaSegmentedOption(.mixed, title: l10n.portModeMixed),
-                            HimalayaSegmentedOption(.split, title: l10n.portModeSplit)
+                            HimalayaSegmentedOption(.externalProxy, title: l10n.routingModeExternal),
+                            HimalayaSegmentedOption(.direct, title: l10n.routingModeDirect)
                         ],
-                        selection: $viewModel.portMode
+                        selection: $viewModel.routingMode
                     )
                     .disabled(isAnyJobActive)
                 }
 
-                HimalayaRowDivider()
+                if viewModel.routingMode == .externalProxy {
+                    HimalayaRowDivider()
 
-                ExternalHostRowView(viewModel: viewModel, l10n: l10n)
+                    ExternalQuickFillRowView(viewModel: viewModel, l10n: l10n)
 
-                HimalayaRowDivider()
+                    HimalayaRowDivider()
 
-                ExternalPortSectionView(viewModel: viewModel, l10n: l10n)
+                    ExternalPresetRowView(viewModel: viewModel, l10n: l10n)
 
-                HimalayaRowDivider()
+                    HimalayaRowDivider()
 
-                ExternalNoProxyRowView(viewModel: viewModel, l10n: l10n)
+                    LabeledRow(l10n.portModeLabel) {
+                        HimalayaSegmentedControl(
+                            options: [
+                                HimalayaSegmentedOption(.mixed, title: l10n.portModeMixed),
+                                HimalayaSegmentedOption(.split, title: l10n.portModeSplit),
+                                HimalayaSegmentedOption(.socks5Only, title: l10n.portModeSocks5Only)
+                            ],
+                            selection: $viewModel.portMode
+                        )
+                        .disabled(isAnyJobActive)
+                    }
+
+                    HimalayaRowDivider()
+
+                    ExternalHostRowView(viewModel: viewModel, l10n: l10n)
+
+                    HimalayaRowDivider()
+
+                    ExternalPortSectionView(viewModel: viewModel, l10n: l10n)
+
+                    HimalayaRowDivider()
+
+                    ExternalNoProxyRowView(viewModel: viewModel, l10n: l10n)
+                }
             }
 
             if let errorMessage = viewModel.externalErrorMessage {
@@ -358,6 +374,38 @@ private struct ExternalPortSectionView: View {
                         viewModel.testProxy(l10n: l10n)
                     }
             }
+        } else if viewModel.portMode == .socks5Only {
+            let socksWarning = viewModel.isSocksPortValid
+                && (report.map { $0.httpOnlyDetected || $0.authRequired || !$0.socksReachable } ?? false)
+            let socksWarningHelp: String? = if socksWarning {
+                if report?.httpOnlyDetected == true {
+                    l10n.httpOnlyWarning
+                } else if report?.authRequired == true {
+                    l10n.probeAuthRequired
+                } else {
+                    l10n.probeFailedUnreachable
+                }
+            } else {
+                nil
+            }
+
+            SplitPortRowView(
+                label: "SOCKS5",
+                hint: l10n.proxySocksOnlyPortHint,
+                invalidHint: l10n.proxyPortInvalidShort,
+                warningHint: socksWarningHelp,
+                placeholder: "1080",
+                text: $viewModel.socksPortText,
+                isPortInvalid: !viewModel.isSocksPortValid,
+                isProtocolWarning: socksWarning,
+                isDisabled: isDisabled,
+                onCommit: { newVal in
+                    viewModel.commitSocksOnlyPort(newVal)
+                },
+                onSubmit: {
+                    viewModel.testProxy(l10n: l10n)
+                }
+            )
         } else {
             let socksWarning = viewModel.isSocksPortValid
                 && (report.map { $0.httpOnlyDetected || $0.authRequired || !$0.socksReachable } ?? false)

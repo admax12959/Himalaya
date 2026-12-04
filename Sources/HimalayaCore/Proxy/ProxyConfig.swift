@@ -1,8 +1,18 @@
 import Foundation
 
+/// High-level outbound routing topology for Himalaya and direct-launched Antigravity / `agy` CLI.
+public enum ProxyRoutingMode: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
+    /// Route through an explicit external proxy endpoint (mixed-port, split ports, or SOCKS5-only).
+    case externalProxy
+    /// Transparent gateway or direct network mode (bypass router / TUN / system VPN / direct).
+    /// Requires no local proxy port and never injects local proxy flags or env vars into child processes.
+    case direct
+}
+
 public enum ProxyPortMode: String, Codable, CaseIterable, Sendable, Equatable, Hashable {
     case mixed
     case split
+    case socks5Only
 }
 
 public enum ProxyConfigValidationError: Error, Sendable, Equatable {
@@ -18,6 +28,7 @@ public enum ProxyConfigValidationError: Error, Sendable, Equatable {
 /// v2 persists only clean external-proxy fields. Decoding transparently migrates v1 JSON payloads
 /// (including historical legacy keys) with fail-safe field fallbacks so app startup never crashes.
 public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
+    public var routingMode: ProxyRoutingMode
     public var preset: ProxyPreset
     public var portMode: ProxyPortMode
     public var host: String
@@ -34,12 +45,14 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
 
     public static let defaultNoProxy = "localhost,127.0.0.1,::1,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,*.local"
 
+    private static let defaultRoutingMode: ProxyRoutingMode = .externalProxy
     private static let defaultPreset: ProxyPreset = .clashVerge
     private static let defaultPortMode: ProxyPortMode = .mixed
     private static let defaultHost = "127.0.0.1"
     private static let defaultPort = 7897
 
     public init(
+        routingMode: ProxyRoutingMode = .externalProxy,
         preset: ProxyPreset = .clashVerge,
         portMode: ProxyPortMode = .mixed,
         host: String = "127.0.0.1",
@@ -52,6 +65,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         preLaunchGateEnabled: Bool = true,
         blockUDP: Bool = true
     ) {
+        self.routingMode = routingMode
         self.preset = preset
         self.portMode = portMode
         self.host = host
@@ -65,16 +79,43 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         self.blockUDP = blockUDP
     }
 
+    public var usesExternalProxy: Bool {
+        routingMode == .externalProxy
+    }
+
+    public var supportsHTTPProxy: Bool {
+        routingMode == .externalProxy && portMode != .socks5Only
+    }
+
     public var effectiveSocksPort: Int {
-        portMode == .mixed ? mixedPort : socksPort
+        switch portMode {
+        case .mixed:
+            return mixedPort
+        case .split, .socks5Only:
+            return socksPort
+        }
     }
 
     public var effectiveHttpPort: Int {
-        portMode == .mixed ? mixedPort : httpPort
+        switch portMode {
+        case .mixed:
+            return mixedPort
+        case .split:
+            return httpPort
+        case .socks5Only:
+            return socksPort
+        }
     }
 
     public var effectiveHttpsPort: Int {
-        portMode == .mixed ? mixedPort : httpsPort
+        switch portMode {
+        case .mixed:
+            return mixedPort
+        case .split:
+            return httpsPort
+        case .socks5Only:
+            return socksPort
+        }
     }
 
     public var normalizedHost: String {
@@ -90,6 +131,9 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
     }
 
     public func validate() throws(ProxyConfigValidationError) {
+        guard routingMode == .externalProxy else {
+            return
+        }
         let h = normalizedHost
         if h.isEmpty {
             throw .emptyHost
@@ -100,15 +144,18 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         guard Self.isValidPort(effectiveSocksPort) else {
             throw .invalidSocksPort(effectiveSocksPort)
         }
-        guard Self.isValidPort(effectiveHttpPort) else {
-            throw .invalidHttpPort(effectiveHttpPort)
-        }
-        guard Self.isValidPort(effectiveHttpsPort) else {
-            throw .invalidHttpsPort(effectiveHttpsPort)
+        if portMode != .socks5Only {
+            guard Self.isValidPort(effectiveHttpPort) else {
+                throw .invalidHttpPort(effectiveHttpPort)
+            }
+            guard Self.isValidPort(effectiveHttpsPort) else {
+                throw .invalidHttpsPort(effectiveHttpsPort)
+            }
         }
     }
 
     public mutating func apply(preset: ProxyPreset) {
+        self.routingMode = .externalProxy
         self.preset = preset
         guard let spec = preset.defaults else { return }
         self.host = spec.host
@@ -138,6 +185,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
     }
 
     private enum CodingKeys: String, CodingKey {
+        case routingMode
         case preset
         case portMode
         case host
@@ -170,6 +218,10 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
 
         let c = try decoder.container(keyedBy: CodingKeys.self)
         let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
+
+        let decodedRoutingMode = ((try? c.decodeIfPresent(String.self, forKey: .routingMode)) ?? nil)
+            .flatMap(ProxyRoutingMode.init(rawValue:)) ?? Self.defaultRoutingMode
+        self.routingMode = decodedRoutingMode
 
         let rawSourceMode = (try? legacy.decodeIfPresent(String.self, forKey: .sourceMode)) ?? nil
         let isLegacyManagedMode = (rawSourceMode == "managedSingBox")
@@ -339,6 +391,21 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
             resolvedSocks = socks
             resolvedHttp = http
             resolvedHttps = https
+
+        case .socks5Only:
+            guard let socks = socksPort ?? mixedPort, isValidPort(socks) else {
+                return nil
+            }
+            let mixed = mixedPort ?? socks
+            let http = httpPort ?? socks
+            let https = httpsPort ?? socks
+            guard isValidPort(mixed), isValidPort(http), isValidPort(https) else {
+                return nil
+            }
+            resolvedMixed = mixed
+            resolvedSocks = socks
+            resolvedHttp = http
+            resolvedHttps = https
         }
 
         let resolvedPreset: ProxyPreset
@@ -362,6 +429,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
 
     public func encode(to encoder: any Encoder) throws {
         var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(routingMode, forKey: .routingMode)
         try c.encode(preset, forKey: .preset)
         try c.encode(portMode, forKey: .portMode)
         try c.encode(host, forKey: .host)

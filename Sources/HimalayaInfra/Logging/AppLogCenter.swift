@@ -325,7 +325,7 @@ public final class AppLogCenter: Sendable {
                     try pathsRef.ensureBaseDirectories()
                     try AtomicFileStore.writeAtomically(Data(), to: logURL, permissions: 0o600)
                 } catch {
-                    Self.internalLogger.error("Failed clearing app log file: \(error.localizedDescription, privacy: .public)")
+                    Self.internalLogger.error("Failed clearing app log file: \(error.localizedDescription, privacy: .private)")
                 }
             }
         }
@@ -434,7 +434,7 @@ public final class AppLogCenter: Sendable {
         do {
             rawData = try AtomicFileStore.readData(at: url)
         } catch {
-            internalLogger.warning("Failed reading persisted app log at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            internalLogger.warning("Failed reading persisted app log at \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
             return nil
         }
         guard !rawData.isEmpty else {
@@ -535,7 +535,7 @@ public final class AppLogCenter: Sendable {
                 try AtomicFileStore.writeAtomically(payload, to: url, permissions: 0o600)
             }
         } catch {
-            internalLogger.error("Failed persisting app log line: \(error.localizedDescription, privacy: .public)")
+            internalLogger.error("Failed persisting app log line: \(error.localizedDescription, privacy: .private)")
         }
     }
 

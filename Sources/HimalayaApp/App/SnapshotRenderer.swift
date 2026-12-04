@@ -15,6 +15,26 @@ public enum SnapshotRenderer {
         public let colorScheme: ColorScheme
         public let module: WorkspaceModuleID
         public let collapsed: Bool
+        public let routingMode: ProxyRoutingMode
+        public let portMode: ProxyPortMode
+
+        public init(
+            filename: String,
+            size: CGSize,
+            colorScheme: ColorScheme,
+            module: WorkspaceModuleID,
+            collapsed: Bool,
+            routingMode: ProxyRoutingMode = .externalProxy,
+            portMode: ProxyPortMode = .mixed
+        ) {
+            self.filename = filename
+            self.size = size
+            self.colorScheme = colorScheme
+            self.module = module
+            self.collapsed = collapsed
+            self.routingMode = routingMode
+            self.portMode = portMode
+        }
     }
 
     public static let standardSpecs: [SnapshotSpec] = [
@@ -33,6 +53,23 @@ public enum SnapshotRenderer {
             collapsed: false
         ),
         SnapshotSpec(
+            filename: "proxy-direct-light.png",
+            size: CGSize(width: 900, height: 560),
+            colorScheme: .light,
+            module: .proxy,
+            collapsed: false,
+            routingMode: .direct
+        ),
+        SnapshotSpec(
+            filename: "proxy-socks5only-light.png",
+            size: CGSize(width: 900, height: 640),
+            colorScheme: .light,
+            module: .proxy,
+            collapsed: false,
+            routingMode: .externalProxy,
+            portMode: .socks5Only
+        ),
+        SnapshotSpec(
             filename: "proxy-external-collapsed-light-640x560.png",
             size: CGSize(width: 640, height: 560),
             colorScheme: .light,
@@ -48,17 +85,25 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "antigravity-light.png",
-            size: CGSize(width: 900, height: 640),
+            size: CGSize(width: 900, height: 1140),
             colorScheme: .light,
             module: .antigravity,
             collapsed: false
         ),
         SnapshotSpec(
             filename: "antigravity-dark.png",
-            size: CGSize(width: 900, height: 640),
+            size: CGSize(width: 900, height: 1140),
             colorScheme: .dark,
             module: .antigravity,
             collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "antigravity-direct-light.png",
+            size: CGSize(width: 900, height: 1140),
+            colorScheme: .light,
+            module: .antigravity,
+            collapsed: false,
+            routingMode: .direct
         ),
         SnapshotSpec(
             filename: "antigravity-collapsed-light-640x560.png",
@@ -128,11 +173,12 @@ public enum SnapshotRenderer {
         let prefsCtrl = AppPreferencesController(enableDiskPersistence: false, overridePreferences: prefs)
 
         var cfg = ProxyConfig()
-        cfg.preset = .clashVerge
-        cfg.portMode = .mixed
+        cfg.routingMode = spec.routingMode
+        cfg.preset = (spec.portMode == .socks5Only) ? .custom : .clashVerge
+        cfg.portMode = spec.portMode
         cfg.host = "127.0.0.1"
         cfg.mixedPort = 7897
-        cfg.socksPort = 7897
+        cfg.socksPort = (spec.portMode == .socks5Only) ? 1080 : 7897
         cfg.httpPort = 7897
         cfg.httpsPort = 7897
         cfg.selectedSourceAppPath = "/tmp/MockAntigravity.app"
@@ -143,10 +189,10 @@ public enum SnapshotRenderer {
 
         let health = ProxyHealthReport(
             isHealthy: true,
-            latencyMs: 14,
-            socksReachable: true,
-            httpReachable: true,
-            httpsReachable: true,
+            latencyMs: (spec.routingMode == .direct) ? 0 : 14,
+            socksReachable: spec.routingMode == .externalProxy,
+            httpReachable: spec.routingMode == .externalProxy && spec.portMode != .socks5Only,
+            httpsReachable: spec.routingMode == .externalProxy && spec.portMode != .socks5Only,
             checkedAt: snapshotCheckedAt
         )
 
@@ -179,6 +225,7 @@ public enum SnapshotRenderer {
             diagnosticsService: mockDiagnostics,
             enableIO: false,
             overrideDiscoveredApps: mockApps,
+            overrideDiscoveredAgyCLI: DiscoveredAgyCLI(path: "/usr/local/bin/agy"),
             overrideHomebrewAvailable: true,
             autoStartTasks: false,
             l10nProvider: { prefsCtrl.l10n }

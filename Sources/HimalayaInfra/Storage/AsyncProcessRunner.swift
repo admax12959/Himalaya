@@ -96,7 +96,7 @@ public enum AsyncProcessRunner {
                     group.leave()
                     closeReadHandle(outPipe.fileHandleForReading, stream: "stdout")
                     closeReadHandle(errPipe.fileHandleForReading, stream: "stderr")
-                    logger.error("Failed to launch \(executable.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+                    logger.error("Failed to launch \(executable.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
                     continuation.resume(returning: SubprocessOutput(
                         exitCode: -1,
                         stdout: "",
@@ -180,7 +180,7 @@ public enum AsyncProcessRunner {
             group.leave()
             closeReadHandle(outPipe.fileHandleForReading, stream: "stdout")
             closeReadHandle(errPipe.fileHandleForReading, stream: "stderr")
-            logger.error("Failed to launch \(executable.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed to launch \(executable.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
             return SubprocessOutput(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
 
@@ -268,7 +268,7 @@ public enum AsyncProcessRunner {
         do {
             return try handle.readToEnd() ?? Data()
         } catch {
-            logger.error("Failed reading subprocess \(stream, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.error("Failed reading subprocess \(stream, privacy: .public): \(error.localizedDescription, privacy: .private)")
             return Data()
         }
     }
@@ -277,7 +277,7 @@ public enum AsyncProcessRunner {
         do {
             try handle.close()
         } catch {
-            logger.debug("Failed closing subprocess \(stream, privacy: .public) handle: \(error.localizedDescription, privacy: .public)")
+            logger.debug("Failed closing subprocess \(stream, privacy: .public) handle: \(error.localizedDescription, privacy: .private)")
         }
     }
 

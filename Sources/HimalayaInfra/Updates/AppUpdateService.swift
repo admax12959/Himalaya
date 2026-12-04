@@ -87,7 +87,7 @@ public enum AppUpdateRouteCoordinator {
                 return .route(.systemProxy, fallbackNote: nil)
             }
 
-            guard let config = await configProvider(), (try? config.validate()) != nil else {
+            guard let config = await configProvider(), config.usesExternalProxy, (try? config.validate()) != nil else {
                 let latestPolicy = await policyProvider()
                 return latestPolicy == .appProxyOnly ? .blockedFailClosed : .route(.systemProxy, fallbackNote: nil)
             }
@@ -230,7 +230,7 @@ public actor AppUpdateService {
             clearStagingDirectory()
         } else if let currentBundleURL, !GitHubReleaseUpdater.canPerformInPlaceSwap(for: currentBundleURL) {
             Self.logger.debug(
-                "Skipping staged update hydration for non-swappable bundle path: \(currentBundleURL.path, privacy: .public)"
+                "Skipping staged update hydration for non-swappable bundle path: \(currentBundleURL.path, privacy: .private)"
             )
         } else if let currentVersion {
             let fm = FileManager.default
@@ -260,7 +260,7 @@ public actor AppUpdateService {
                         clearStagingDirectory()
                     }
                 } catch {
-                    Self.logger.warning("Clearing invalid/corrupted staged update: \(error.localizedDescription, privacy: .public)")
+                    Self.logger.warning("Clearing invalid/corrupted staged update: \(error.localizedDescription, privacy: .private)")
                     clearStagingDirectory()
                 }
             } else {
@@ -307,7 +307,7 @@ public actor AppUpdateService {
             normalizedRepo = try GitHubReleaseUpdater.validateRepository(repository)
         } catch {
             Self.logger.warning(
-                "Invalid repository '\(self.repository, privacy: .public)' during backoff recording: \(error.localizedDescription, privacy: .public)"
+                "Invalid repository '\(self.repository, privacy: .public)' during backoff recording: \(error.localizedDescription, privacy: .private)"
             )
             normalizedRepo = repository.trimmingCharacters(in: .whitespacesAndNewlines)
         }
@@ -534,7 +534,7 @@ public actor AppUpdateService {
         do {
             try fm.removeItem(at: stagingDir)
         } catch {
-            Self.logger.warning("Failed clearing staging directory: \(error.localizedDescription, privacy: .public)")
+            Self.logger.warning("Failed clearing staging directory: \(error.localizedDescription, privacy: .private)")
         }
     }
 
@@ -554,7 +554,7 @@ public actor AppUpdateService {
             )
         } catch {
             Self.logger.warning(
-                "Failed enumerating update staging directory for orphaned work dirs: \(error.localizedDescription, privacy: .public)"
+                "Failed enumerating update staging directory for orphaned work dirs: \(error.localizedDescription, privacy: .private)"
             )
             return
         }
@@ -563,7 +563,7 @@ public actor AppUpdateService {
                 try fm.removeItem(at: entry)
             } catch {
                 Self.logger.warning(
-                    "Failed sweeping orphaned update work dir \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    "Failed sweeping orphaned update work dir \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .private)"
                 )
             }
         }
@@ -590,7 +590,7 @@ public actor AppUpdateService {
             }
         } catch {
             Self.logger.warning(
-                "Failed inspecting staging directory for residual files: \(error.localizedDescription, privacy: .public)"
+                "Failed inspecting staging directory for residual files: \(error.localizedDescription, privacy: .private)"
             )
         }
     }
@@ -611,7 +611,7 @@ public actor AppUpdateService {
             )
         } catch {
             Self.logger.warning(
-                "Failed enumerating update swap-scripts directory: \(error.localizedDescription, privacy: .public)"
+                "Failed enumerating update swap-scripts directory: \(error.localizedDescription, privacy: .private)"
             )
             return
         }
@@ -625,7 +625,7 @@ public actor AppUpdateService {
                 }
             } catch {
                 Self.logger.warning(
-                    "Failed sweeping expired swap script \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    "Failed sweeping expired swap script \(entry.lastPathComponent, privacy: .public): \(error.localizedDescription, privacy: .private)"
                 )
             }
         }
@@ -650,7 +650,7 @@ public actor AppUpdateService {
             }
         } catch {
             Self.logger.warning(
-                "Failed reading last swap error marker: \(error.localizedDescription, privacy: .public)"
+                "Failed reading last swap error marker: \(error.localizedDescription, privacy: .private)"
             )
         }
 
@@ -658,7 +658,7 @@ public actor AppUpdateService {
             try fm.removeItem(at: errorURL)
         } catch {
             Self.logger.warning(
-                "Failed removing consumed swap error marker: \(error.localizedDescription, privacy: .public)"
+                "Failed removing consumed swap error marker: \(error.localizedDescription, privacy: .private)"
             )
         }
         return message
@@ -699,7 +699,7 @@ public actor AppUpdateService {
                 inMemoryCache = decoded
             }
         } catch {
-            Self.logger.warning("Failed decoding update cache JSON: \(error.localizedDescription, privacy: .public)")
+            Self.logger.warning("Failed decoding update cache JSON: \(error.localizedDescription, privacy: .private)")
         }
     }
 
@@ -725,7 +725,7 @@ public actor AppUpdateService {
         do {
             try AtomicFileStore.writeJSON(cache, to: paths.updateCacheURL, permissions: 0o600)
         } catch {
-            Self.logger.warning("Failed persisting update cache JSON: \(error.localizedDescription, privacy: .public)")
+            Self.logger.warning("Failed persisting update cache JSON: \(error.localizedDescription, privacy: .private)")
         }
     }
 }

@@ -545,9 +545,12 @@ struct UpdaterContractTests {
                     == .appProxy(validCfg, transport: .httpConnect)
             )
 
-            // Unusable proxy reports (HTTP-only without HTTPS, non-SOCKS without HTTP-only, dead) ->
-            //   .automatic falls back to .systemProxy; .appProxyOnly fails closed to .blockedFailClosed
-            for unusable in [httpOnlyBroken, httpsWithoutHttpOnly, deadProbe] {
+            // Unusable proxy reports -> .automatic falls back to .systemProxy; .appProxyOnly fails closed
+            // Note: in `.split` mode, `httpsWithoutHttpOnly` IS usable via HTTP CONNECT on the split HTTPS port.
+            let unusableList = (validCfg.portMode == .split)
+                ? [httpOnlyBroken, deadProbe]
+                : [httpOnlyBroken, httpsWithoutHttpOnly, deadProbe]
+            for unusable in unusableList {
                 #expect(
                     AppUpdateRouteResolver.resolve(policy: .automatic, config: validCfg, probeCompletedReport: unusable)
                         == .systemProxy
@@ -557,7 +560,23 @@ struct UpdaterContractTests {
                         == .blockedFailClosed
                 )
             }
+            if validCfg.portMode == .split {
+                #expect(
+                    AppUpdateRouteResolver.resolve(policy: .automatic, config: validCfg, probeCompletedReport: httpsWithoutHttpOnly)
+                        == .appProxy(validCfg, transport: .httpConnect)
+                )
+                #expect(
+                    AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: validCfg, probeCompletedReport: httpsWithoutHttpOnly)
+                        == .appProxy(validCfg, transport: .httpConnect)
+                )
+            }
         }
+
+        // 4. Direct / transparent gateway mode never probes a local port
+        let directCfg = ProxyConfig(routingMode: .direct, host: "", mixedPort: 0)
+        #expect(AppUpdateRouteResolver.resolve(policy: .automatic, config: directCfg, probeCompletedReport: nil) == .systemProxy)
+        #expect(AppUpdateRouteResolver.resolve(policy: .systemDirect, config: directCfg, probeCompletedReport: nil) == .systemProxy)
+        #expect(AppUpdateRouteResolver.resolve(policy: .appProxyOnly, config: directCfg, probeCompletedReport: nil) == .blockedFailClosed)
     }
 
     // MARK: - GitHub Release JSON Parsing & Architecture Matching

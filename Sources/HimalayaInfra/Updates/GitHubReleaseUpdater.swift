@@ -1768,7 +1768,7 @@ public enum GitHubReleaseUpdater {
         }.value
 
         if output.exitCode != 0 {
-            logger.warning("hdiutil detach failed for \(path, privacy: .public): \(output.stderr, privacy: .public)")
+            logger.warning("hdiutil detach failed for \(path, privacy: .private): \(output.stderr, privacy: .public)")
         }
     }
 
@@ -2277,7 +2277,7 @@ public enum GitHubReleaseUpdater {
                 try fm.moveItem(at: dmgFileURL, to: destination)
                 return destination
             } catch {
-                logger.warning("Could not move verified DMG to Downloads: \(error.localizedDescription, privacy: .public)")
+                logger.warning("Could not move verified DMG to Downloads: \(error.localizedDescription, privacy: .private)")
             }
         }
 
@@ -2306,7 +2306,7 @@ public enum GitHubReleaseUpdater {
                 }
             } catch {
                 logger.warning(
-                    "Failed enumerating staged bundles for cleanup: \(error.localizedDescription, privacy: .public)"
+                    "Failed enumerating staged bundles for cleanup: \(error.localizedDescription, privacy: .private)"
                 )
             }
         }
@@ -2362,7 +2362,7 @@ public enum GitHubReleaseUpdater {
         do {
             try fm.removeItem(at: url)
         } catch {
-            logger.warning("Failed removing \(label, privacy: .public) at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)")
+            logger.warning("Failed removing \(label, privacy: .public) at \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)")
         }
     }
 }
