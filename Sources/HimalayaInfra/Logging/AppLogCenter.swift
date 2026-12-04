@@ -60,13 +60,30 @@ public enum AppLogRedactor {
         var result = ""
         var cursor = message.startIndex
         while let range = message.range(of: trimmed, range: cursor..<message.endIndex) {
+            let isLeadingBoundary: Bool
+            if range.lowerBound == message.startIndex {
+                isLeadingBoundary = true
+            } else {
+                let prevChar = message[message.index(before: range.lowerBound)]
+                isLeadingBoundary = prevChar.isWhitespace
+                    || prevChar == "="
+                    || prevChar == ":"
+                    || prevChar == "\""
+                    || prevChar == "'"
+                    || prevChar == ","
+                    || prevChar == ";"
+                    || prevChar == "("
+                    || prevChar == "["
+                    || prevChar == "{"
+            }
+
             let after = range.upperBound
-            let isBoundary: Bool
+            let isTrailingBoundary: Bool
             if after == message.endIndex {
-                isBoundary = true
+                isTrailingBoundary = true
             } else {
                 let nextChar = message[after]
-                isBoundary = nextChar == "/"
+                isTrailingBoundary = nextChar == "/"
                     || nextChar.isWhitespace
                     || nextChar == "\""
                     || nextChar == "'"
@@ -78,7 +95,7 @@ public enum AppLogRedactor {
                     || nextChar == ":"
             }
 
-            if isBoundary {
+            if isLeadingBoundary && isTrailingBoundary {
                 result.append(contentsOf: message[cursor..<range.lowerBound])
                 result.append("~")
             } else {
@@ -114,7 +131,7 @@ public enum AppLogRedactor {
                 afterOK = true
             } else {
                 let next = message[range.upperBound]
-                if next.isASCII && next.isNumber {
+                if next.isASCII && (next.isLetter || next.isNumber || next == "_") {
                     afterOK = false
                 } else if next == "." {
                     let afterDot = message.index(after: range.upperBound)

@@ -16,7 +16,7 @@ usage() {
     cat <<EOF
 Usage: $(basename "$0") [--keep-app | --all] [--dry-run] [--help]
 
-Clean intermediate build artifacts to keep local disk usage lean (`AGENTS.md`).
+Clean intermediate build artifacts to keep local disk usage lean (AGENTS.md).
 
 Options:
   --keep-app   (default) Remove .build/, build/icons/, build/snapshots/, build/dmg_stage/

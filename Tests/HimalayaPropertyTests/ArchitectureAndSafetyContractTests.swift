@@ -160,14 +160,14 @@ struct ArchitectureAndSafetyContractTests {
             "Implicit boolean state machines are forbidden: \(violations.joined(separator: "; "))"
         )
 
-        let coreMachines = [
-            "LaunchGateMachine",
-            "NetworkDiagnosticsMachine",
-            "SidebarMachine",
-            "AppPresentationPolicyMachine",
-            "UsageTelemetryMachine",
-            "PricingCatalogMachine",
-            "AppUpdateMachine"
+        let coreMachines: [(name: String, tlaInit: String)] = [
+            ("LaunchGateMachine", "GateInit =="),
+            ("NetworkDiagnosticsMachine", "DiagInit =="),
+            ("SidebarMachine", "SidebarInit =="),
+            ("AppPresentationPolicyMachine", "PresentationInit =="),
+            ("UsageTelemetryMachine", "UsageTelemetryInit =="),
+            ("PricingCatalogMachine", "PricingCatalogInit =="),
+            ("AppUpdateMachine", "AppUpdateInit ==")
         ]
         let coreSources = try swiftFilesRecursively(in: "Sources/HimalayaCore")
             .map { try String(contentsOf: $0, encoding: .utf8) }
@@ -182,10 +182,14 @@ struct ArchitectureAndSafetyContractTests {
         )
 
         for machine in coreMachines {
-            #expect(coreSources.contains("enum \(machine)") || coreSources.contains("struct \(machine)"), "Missing \(machine) in HimalayaCore")
-            #expect(bfsSource.contains(machine), "Missing \(machine) in ExhaustiveBFSModelCheckerTests.swift")
-            #expect(tlaSource.contains(machine), "Missing \(machine) in specs/HimalayaMachines.tla")
+            #expect(
+                coreSources.contains("enum \(machine.name)") || coreSources.contains("struct \(machine.name)"),
+                "Missing \(machine.name) in HimalayaCore"
+            )
+            #expect(bfsSource.contains(machine.name), "Missing \(machine.name) in ExhaustiveBFSModelCheckerTests.swift")
+            #expect(tlaSource.contains(machine.tlaInit), "Missing active TLA+ definition `\(machine.tlaInit)` for \(machine.name) in specs/HimalayaMachines.tla")
         }
+        #expect(tlaSource.contains("CombinedInit =="), "Missing CombinedInit == in specs/HimalayaMachines.tla")
     }
 
     // MARK: - 4. CFNetwork & SOCKS5h Anti-Bypass Static Invariants
@@ -316,18 +320,21 @@ struct ArchitectureAndSafetyContractTests {
             "Use RFC 5737 documentation IPs (192.0.2.x / 198.51.100.x / 203.0.113.x) or 127.0.0.1 instead of raw IPs: \(ipViolations.joined(separator: "; "))"
         )
 
-        // os.Logger must never log sensitive identifiers with `privacy: .public`
+        // os.Logger must never log sensitive identifiers with `privacy: .public` (multiline-safe scan)
         let sensitivePublicLogRegex = try NSRegularExpression(
-            pattern: #"\\\([^)]*\b(convID|conversationID|sessionID|egressIP|publicIP|homeDirectory|homePath|brainDir|password|secret|apiKey|url\.path)\b[^)]*privacy:\s*\.public"#
+            pattern: #"\\\([^)]*\b(convID|conversationID|sessionID|egressIP|publicIP|homeDirectory|homePath|brainDir|password|secret|apiKey|url\.path)\b[^)]*privacy:\s*\.public"#,
+            options: [.dotMatchesLineSeparators]
         )
         var logViolations: [String] = []
         for file in try swiftFilesRecursively(in: "Sources") {
             let content = try String(contentsOf: file, encoding: .utf8)
             let rel = relativePath(of: file)
-            for (lineNo, line) in nonCommentLines(in: content) {
-                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
-                if sensitivePublicLogRegex.firstMatch(in: line, range: nsRange) != nil {
-                    logViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+            let codeOnly = nonCommentLines(in: content).map(\.text).joined(separator: "\n")
+            let nsRange = NSRange(codeOnly.startIndex..<codeOnly.endIndex, in: codeOnly)
+            for match in sensitivePublicLogRegex.matches(in: codeOnly, range: nsRange) {
+                if let range = Range(match.range, in: codeOnly) {
+                    let snippet = codeOnly[range].replacingOccurrences(of: "\n", with: " ")
+                    logViolations.append("\(rel): \(snippet)")
                 }
             }
         }
@@ -361,15 +368,18 @@ struct ArchitectureAndSafetyContractTests {
             "Sources and Tests must never invoke launchctl or touch LaunchAgents: \(launchdViolations.joined(separator: "; "))"
         )
 
-        // Tests must never launch, signal, or open the real host /Applications/Antigravity.app
-        let dangerousTestOps = ["executableURL", "openApplication", "launchApplication", "kill(", "terminate(", "codesign"]
+        // Tests must never combine the real host /Applications/Antigravity.app path with process execution or signaling
+        let dangerousTestOps = ["Process(", "executableURL", "openApplication", "launchApplication", "kill(", "terminate(", "codesign"]
         var hostExecViolations: [String] = []
         for file in try swiftFilesRecursively(in: "Tests") {
+            if file.lastPathComponent == "ArchitectureAndSafetyContractTests.swift" { continue }
             let content = try String(contentsOf: file, encoding: .utf8)
             let rel = relativePath(of: file)
-            for (lineNo, line) in nonCommentLines(in: content) {
-                if line.contains(hostAppPath) && dangerousTestOps.contains(where: { line.contains($0) }) {
-                    hostExecViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+            let codeOnly = nonCommentLines(in: content).map(\.text).joined(separator: "\n")
+            if codeOnly.contains(hostAppPath) {
+                let matchedOps = dangerousTestOps.filter { codeOnly.contains($0) }
+                if !matchedOps.isEmpty {
+                    hostExecViolations.append("\(rel): references host Antigravity.app alongside \(matchedOps.joined(separator: ", "))")
                 }
             }
         }
@@ -513,17 +523,20 @@ struct ArchitectureAndSafetyContractTests {
     func verifyAppLogRedactorHardenedPrimitives() {
         let shortHome = "/" + "home" + "/al"
         let siblingHome = "/" + "home" + "/alice/notes"
+        let nestedBackupHome = "/backup\(shortHome)/file"
         let exactHome = "\(shortHome)/Library/Logs"
         #expect(AppLogRedactor.redactHomePath(exactHome, homePath: shortHome) == "~/Library/Logs")
         #expect(AppLogRedactor.redactHomePath(siblingHome, homePath: shortHome) == siblingHome)
+        #expect(AppLogRedactor.redactHomePath(nestedBackupHome, homePath: shortHome) == nestedBackupHome)
         #expect(AppLogRedactor.redactHomePath("dir=\(shortHome) end", homePath: "\(shortHome)/") == "dir=~ end")
 
-        let text = "local=127.0.0.1 zero=0.0.0.0 egress=192.0.2.10. ver=v1.2.3.4 bad=999.1.1.1 peer=203.0.113.42:7897"
+        let text = "local=127.0.0.1 zero=0.0.0.0 egress=192.0.2.10. ver=v1.2.3.4 rel=1.2.3.4rc1 bad=999.1.1.1 peer=203.0.113.42:7897"
         let redacted = AppLogRedactor.redactNonLoopbackIPv4(text)
         #expect(redacted.contains("local=127.0.0.1"))
         #expect(redacted.contains("zero=0.0.0.0"))
         #expect(redacted.contains("egress=<redacted-ip>."))
         #expect(redacted.contains("ver=v1.2.3.4"))
+        #expect(redacted.contains("rel=1.2.3.4rc1"))
         #expect(redacted.contains("bad=999.1.1.1"))
         #expect(redacted.contains("peer=<redacted-ip>:7897"))
         #expect(!redacted.contains("192.0.2.10"))
