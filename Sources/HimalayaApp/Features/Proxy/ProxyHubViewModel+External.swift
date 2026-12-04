@@ -64,7 +64,7 @@ extension ProxyHubViewModel {
         let digits = raw.filter(\.isNumber)
         if digits != socksPortText { socksPortText = digits }
         guard let port = Int(digits), (1...65535).contains(port) else {
-            cancelScheduledProbe()
+            markProbeStale()
             return
         }
         if config.socksPort == port {
@@ -92,7 +92,7 @@ extension ProxyHubViewModel {
         }
         let trimmed = newValue.trimmingCharacters(in: .whitespacesAndNewlines)
         guard Self.isValidHostText(trimmed) else {
-            cancelScheduledProbe()
+            markProbeStale()
             return
         }
         guard trimmed != config.host else {
@@ -148,7 +148,7 @@ extension ProxyHubViewModel {
         let digits = raw.filter(\.isNumber)
         if digits != mixedPortText { mixedPortText = digits }
         guard let port = Int(digits), (1...65535).contains(port) else {
-            cancelScheduledProbe()
+            markProbeStale()
             return
         }
         if config.mixedPort == port &&
@@ -190,7 +190,7 @@ extension ProxyHubViewModel {
         guard let parsedSocks = Int(trimmedSocks), (1...65535).contains(parsedSocks),
               let parsedHttp = Int(trimmedHttp), (1...65535).contains(parsedHttp),
               let parsedHttps = Int(trimmedHttps), (1...65535).contains(parsedHttps) else {
-            cancelScheduledProbe()
+            markProbeStale()
             return
         }
 

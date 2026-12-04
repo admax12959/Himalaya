@@ -118,10 +118,15 @@ private struct UsageHeaderOverflowMenuContent: View {
     let l10n: L10n
 
     var body: some View {
-        Button(l10n.rescan) {
-            viewModel.manualRescan()
+        if viewModel.isScanning {
+            Button(l10n.cancel) {
+                viewModel.cancelActiveScan()
+            }
+        } else {
+            Button(l10n.rescan) {
+                viewModel.manualRescan()
+            }
         }
-        .disabled(viewModel.isScanning)
     }
 }
 
@@ -166,16 +171,144 @@ private struct UsageHeaderRescanButtonView: View {
     let l10n: L10n
 
     var body: some View {
-        HimalayaSecondaryButton(
-            l10n.rescan,
-            systemImage: "arrow.clockwise",
-            isLoading: viewModel.isScanning,
-            isConfirmed: viewModel.isScanConfirmed
-        ) {
-            viewModel.manualRescan()
-        }
+        UsageCancelableActionButton(
+            idleLabel: l10n.rescan,
+            idleSymbol: "arrow.clockwise",
+            cancelLabel: l10n.cancel,
+            isRunning: viewModel.isScanning,
+            isConfirmed: viewModel.isScanConfirmed,
+            onTrigger: { viewModel.manualRescan() },
+            onCancel: { viewModel.cancelActiveScan() }
+        )
         .fixedSize(horizontal: true, vertical: false)
-        .help(l10n.rescan)
+    }
+}
+
+/// Width-locked secondary action button that switches in-place to Cancel after a single
+/// 150ms anti-flicker gate (`ProbingRevealPhase` + `LeadingIndicatorSlot`) with 0px shift.
+private struct UsageCancelableActionButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let idleLabel: String
+    let idleSymbol: String
+    let cancelLabel: String
+    let isRunning: Bool
+    let isConfirmed: Bool
+    let onTrigger: @MainActor () -> Void
+    let onCancel: @MainActor () -> Void
+
+    @State private var revealPhase: ProbingRevealPhase = .hidden
+    @State private var sessionCounter: UInt64 = 0
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let green = HimalayaColor.statusGreen(isDark)
+        let showCancel = isRunning && revealPhase.isRevealed(for: sessionCounter)
+        let effectiveConfirmed = isConfirmed && !isRunning && !showCancel
+
+        Button(action: handleTap) {
+            HStack(spacing: 0) {
+                LeadingIndicatorSlot(
+                    idleContent: .symbol(
+                        name: showCancel ? "xmark" : idleSymbol,
+                        size: 12,
+                        color: HimalayaColor.textSecondary(isDark)
+                    ),
+                    isLoading: isRunning,
+                    isConfirmed: effectiveConfirmed,
+                    checkmarkSize: 12,
+                    checkmarkColor: green,
+                    spinnerTint: HimalayaColor.textSecondary(isDark),
+                    trailingSpacing: 6
+                )
+
+                ZStack {
+                    Text(idleLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                    Text(cancelLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                    Text(showCancel ? cancelLabel : idleLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        effectiveConfirmed
+                            ? green.opacity(0.65)
+                            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .accessibilityLabel(showCancel ? cancelLabel : idleLabel)
+        .help(showCancel ? cancelLabel : idleLabel)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+        .task(id: isRunning) {
+            await updateRevealPhase(running: isRunning)
+        }
+    }
+
+    private func updateRevealPhase(running: Bool) async {
+        guard running else {
+            revealPhase = .hidden
+            return
+        }
+        sessionCounter &+= 1
+        if sessionCounter == 0 {
+            sessionCounter = 1
+        }
+        let expectedSession = sessionCounter
+        revealPhase = .waiting(taskID: expectedSession)
+        do {
+            try await Task.sleep(for: .milliseconds(150))
+        } catch {
+            return
+        }
+        if !Task.isCancelled && isRunning && sessionCounter == expectedSession {
+            revealPhase = .revealed(taskID: expectedSession)
+        }
+    }
+
+    private func handleTap() {
+        HimalayaHaptics.tap()
+        if isRunning {
+            onCancel()
+        } else {
+            onTrigger()
+        }
     }
 }
 
@@ -440,14 +573,15 @@ private struct UsagePricingControlsClusterView: View {
             )
             .help(viewModel.pricingStatusTooltip(l10n: l10n))
 
-            HimalayaSecondaryButton(
-                l10n.usageRefreshPrices,
-                systemImage: "arrow.triangle.2.circlepath",
-                isLoading: viewModel.isRefreshingPrices,
-                isConfirmed: viewModel.isPricingRefreshConfirmed
-            ) {
-                viewModel.manualRefreshPrices()
-            }
+            UsageCancelableActionButton(
+                idleLabel: l10n.usageRefreshPrices,
+                idleSymbol: "arrow.triangle.2.circlepath",
+                cancelLabel: l10n.cancel,
+                isRunning: viewModel.isRefreshingPrices,
+                isConfirmed: viewModel.isPricingRefreshConfirmed,
+                onTrigger: { viewModel.manualRefreshPrices() },
+                onCancel: { viewModel.cancelActivePricingRefresh() }
+            )
         }
     }
 
@@ -1112,8 +1246,13 @@ private struct UsageVerticalHairline: View {
 // MARK: - Per-Model Telemetry Table (DisplayLink-Safe Pure Snapshot Rows)
 
 private enum UsageTableColumns {
-    static let compactThreshold: CGFloat = 480
+    /// Must stay strictly above the 5-column unbreakable sum (~496pt) so narrow viewports
+    /// (including 640×560 with collapsed 76pt or expanded 208pt sidebar) deterministically collapse
+    /// to the 3-column compact layout (~312pt) instead of deadlocking in a minWidth feedback loop.
+    static let compactThreshold: CGFloat = 520
+    static let compactHysteresisHalfBand: CGFloat = 7
     static let modelMinWidth: CGFloat = 140
+    static let compactModelMinWidth: CGFloat = 104
     static let speedWidth: CGFloat = 86
     static let cacheWidth: CGFloat = 66
     static let tokensWidth: CGFloat = 100
@@ -1889,6 +2028,7 @@ private struct UsageModelsTableSectionView: View {
     let onInspectModelRequests: @MainActor @Sendable (String) -> Void
 
     @State private var isCompactWidth = false
+    @State private var hasMeasuredWidth = false
 
     var body: some View {
         let compact = isCompactWidth
@@ -1919,9 +2059,22 @@ private struct UsageModelsTableSectionView: View {
                 }
             }
         }
-        .onGeometryChange(for: Bool.self) { proxy in
-            proxy.size.width > 0 && proxy.size.width < UsageTableColumns.compactThreshold
-        } action: { nextCompact in
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let nextCompact: Bool
+            if hasMeasuredWidth {
+                if isCompactWidth {
+                    nextCompact = width < (UsageTableColumns.compactThreshold + UsageTableColumns.compactHysteresisHalfBand)
+                } else {
+                    nextCompact = width < (UsageTableColumns.compactThreshold - UsageTableColumns.compactHysteresisHalfBand)
+                }
+            } else {
+                hasMeasuredWidth = true
+                nextCompact = width < UsageTableColumns.compactThreshold
+            }
             if isCompactWidth != nextCompact {
                 isCompactWidth = nextCompact
             }
@@ -1956,7 +2109,11 @@ private struct UsageTableHeaderRowView: View {
                     onSelectSort(.requestsDescending)
                 }
             }
-            .frame(minWidth: UsageTableColumns.modelMinWidth, maxWidth: .infinity, alignment: .leading)
+            .frame(
+                minWidth: isCompactWidth ? UsageTableColumns.compactModelMinWidth : UsageTableColumns.modelMinWidth,
+                maxWidth: .infinity,
+                alignment: .leading
+            )
 
             if !isCompactWidth {
                 UsageSortHeaderButton(
@@ -2117,6 +2274,7 @@ private struct UsageModelRowView: View, Equatable {
                 UsageModelRowDrillDownButton(
                     row: row,
                     isDark: isDark,
+                    isCompactWidth: isCompactWidth,
                     drillDownHelp: drillDownHelp,
                     onInspectRequests: onInspectRequests
                 )
@@ -2204,6 +2362,7 @@ private struct UsageModelRowView: View, Equatable {
 private struct UsageModelRowDrillDownButton: View {
     let row: UsageModelRowSnapshot
     let isDark: Bool
+    let isCompactWidth: Bool
     let drillDownHelp: String
     let onInspectRequests: (@MainActor @Sendable (String) -> Void)?
 
@@ -2254,7 +2413,11 @@ private struct UsageModelRowDrillDownButton: View {
             }
             .padding(.horizontal, 4)
             .padding(.vertical, 4)
-            .frame(minWidth: UsageTableColumns.modelMinWidth, maxWidth: .infinity, alignment: .leading)
+            .frame(
+                minWidth: isCompactWidth ? UsageTableColumns.compactModelMinWidth : UsageTableColumns.modelMinWidth,
+                maxWidth: .infinity,
+                alignment: .leading
+            )
             .background(
                 isHovered && onInspectRequests != nil ? HimalayaColor.hoverNeutral(isDark) : Color.clear,
                 in: shape

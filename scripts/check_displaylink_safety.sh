@@ -117,7 +117,26 @@ foreach_referenced_syms = expand_compiler_thunks(foreach_referenced_syms)
 on_geometry_change_syms = expand_compiler_thunks(on_geometry_change_syms)
 geometry_reader_syms = expand_compiler_thunks(geometry_reader_syms)
 
-# Fail-closed anti-vacuous-truth guards: never silently pass if symbol discovery goes empty.
+# Fail-closed anti-vacuous-truth guards: never silently pass if symbol discovery goes empty
+# or if the HimalayaFeatures / HimalayaDesign library targets are missing from the linked binary.
+features_syms = [sym for _, sym, _ in blocks if "16HimalayaFeatures" in sym]
+design_syms = [sym for _, sym, _ in blocks if "14HimalayaDesign" in sym]
+if len(features_syms) == 0:
+    print(
+        "[displaylink-gate] ERROR: Anti-vacuous-truth guard failed: len(features_syms) == 0 "
+        "(no HimalayaFeatures symbols discovered in binary).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
+if len(design_syms) == 0:
+    print(
+        "[displaylink-gate] ERROR: Anti-vacuous-truth guard failed: len(design_syms) == 0 "
+        "(no HimalayaDesign symbols discovered in binary).",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+
 if len(foreach_referenced_syms) == 0:
     print(
         "[displaylink-gate] ERROR: Anti-vacuous-truth guard failed: len(foreach_referenced_syms) == 0 "
@@ -317,7 +336,9 @@ if violations:
     sys.exit(1)
 
 print(
-    f"[displaylink-gate] PASS: Audited {len(blocks)} functions ({len(exec_hits)} executor checks total; "
+    f"[displaylink-gate] PASS: Audited {len(blocks)} functions "
+    f"(HimalayaFeatures={len(features_syms)}, HimalayaDesign={len(design_syms)}; "
+    f"{len(exec_hits)} executor checks total; "
     f"ForEach refs={len(foreach_referenced_syms)}, Shape.path={len(shape_path_syms)}, "
     f"onGeometryChange refs={len(on_geometry_change_syms)}); "
     "0 _swift_task_isCurrentExecutor calls in ForEach/Canvas/Shape.path/onGeometryChange."

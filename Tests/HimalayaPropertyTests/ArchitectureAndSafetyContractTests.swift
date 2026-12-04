@@ -280,14 +280,14 @@ struct ArchitectureAndSafetyContractTests {
             "Implicit boolean state machines are forbidden: \(violations.joined(separator: "; "))"
         )
 
-        let coreMachines: [(name: String, tlaInit: String)] = [
-            ("LaunchGateMachine", "GateInit =="),
-            ("NetworkDiagnosticsMachine", "DiagInit =="),
-            ("SidebarMachine", "SidebarInit =="),
-            ("AppPresentationPolicyMachine", "PresentationInit =="),
-            ("UsageTelemetryMachine", "UsageTelemetryInit =="),
-            ("PricingCatalogMachine", "PricingCatalogInit =="),
-            ("AppUpdateMachine", "AppUpdateInit ==")
+        let coreMachines: [(name: String, tlaInit: String, tlaNext: String, tlaSpec: String)] = [
+            ("LaunchGateMachine", "GateInit ==", "GateNext ==", "GateSpec =="),
+            ("NetworkDiagnosticsMachine", "DiagInit ==", "DiagNext ==", "DiagSpec =="),
+            ("SidebarMachine", "SidebarInit ==", "SidebarNext ==", "SidebarSpec =="),
+            ("AppPresentationPolicyMachine", "PresentationInit ==", "PresentationNext ==", "PresentationSpec =="),
+            ("UsageTelemetryMachine", "UsageTelemetryInit ==", "UsageTelemetryNext ==", "UsageTelemetrySpec =="),
+            ("PricingCatalogMachine", "PricingCatalogInit ==", "PricingCatalogNext ==", "PricingCatalogSpec =="),
+            ("AppUpdateMachine", "AppUpdateInit ==", "AppUpdateNext ==", "AppUpdateSpec ==")
         ]
         let coreSources = try swiftFilesRecursively(in: "Sources/HimalayaCore")
             .map { try String(contentsOf: $0, encoding: .utf8) }
@@ -301,6 +301,10 @@ struct ArchitectureAndSafetyContractTests {
             encoding: .utf8
         )
 
+        #expect(
+            !tlaSource.contains("=> TRUE"),
+            "Anti-vacuous-truth guard: specs/HimalayaMachines.tla must never contain vacuous `=> TRUE` tautologies"
+        )
         for machine in coreMachines {
             #expect(
                 coreSources.contains("enum \(machine.name)") || coreSources.contains("struct \(machine.name)"),
@@ -308,8 +312,12 @@ struct ArchitectureAndSafetyContractTests {
             )
             #expect(bfsSource.contains(machine.name), "Missing \(machine.name) in ExhaustiveBFSModelCheckerTests.swift")
             #expect(tlaSource.contains(machine.tlaInit), "Missing active TLA+ definition `\(machine.tlaInit)` for \(machine.name) in specs/HimalayaMachines.tla")
+            #expect(tlaSource.contains(machine.tlaNext), "Missing active TLA+ definition `\(machine.tlaNext)` for \(machine.name) in specs/HimalayaMachines.tla")
+            #expect(tlaSource.contains(machine.tlaSpec), "Missing active TLA+ definition `\(machine.tlaSpec)` for \(machine.name) in specs/HimalayaMachines.tla")
         }
         #expect(tlaSource.contains("CombinedInit =="), "Missing CombinedInit == in specs/HimalayaMachines.tla")
+        #expect(tlaSource.contains("CombinedNext =="), "Missing CombinedNext == in specs/HimalayaMachines.tla")
+        #expect(tlaSource.contains("CombinedSpec =="), "Missing CombinedSpec == in specs/HimalayaMachines.tla")
     }
 
     // MARK: - 4. CFNetwork & SOCKS5h Anti-Bypass Static Invariants
@@ -809,5 +817,150 @@ struct ArchitectureAndSafetyContractTests {
         #expect(displayLinkScript.contains("len(shape_path_syms) == 0"))
         #expect(displayLinkScript.contains("len(on_geometry_change_syms) == 0"))
         #expect(ciWorkflow.contains("scripts/verify_all.sh"))
+    }
+
+    // MARK: - 10. Atomic Persistence Gate (Zero Raw .write(to:) Bypass)
+
+    @Test("Business sources never bypass AtomicFileStore with raw .write(to:) calls")
+    func verifyNoRawWriteBypassingAtomicFileStore() throws {
+        let targetDirs = [
+            "Sources/HimalayaCore",
+            "Sources/HimalayaInfra",
+            "Sources/HimalayaApp"
+        ]
+        let exemptFiles: Set<String> = [
+            "AtomicFileStore.swift",
+            "SnapshotRenderer.swift"
+        ]
+
+        var filesScanned = 0
+        var sawAtomicFileStore = false
+        var violations: [String] = []
+
+        for dir in targetDirs {
+            for file in try swiftFilesRecursively(in: dir) {
+                let name = file.lastPathComponent
+                if name == "AtomicFileStore.swift" {
+                    sawAtomicFileStore = true
+                }
+                if exemptFiles.contains(name) {
+                    continue
+                }
+                filesScanned += 1
+                let source = try String(contentsOf: file, encoding: .utf8)
+                let rel = relativePath(of: file)
+                for (lineNo, line) in nonCommentLines(in: source) {
+                    if line.contains(".write(to:") {
+                        violations.append("\(rel):\(lineNo): raw `.write(to:` bypasses AtomicFileStore")
+                    }
+                }
+            }
+        }
+
+        #expect(sawAtomicFileStore, "Anti-vacuous-truth guard: AtomicFileStore.swift must exist under Sources/HimalayaInfra")
+        #expect(filesScanned >= 40, "Anti-vacuous-truth guard: expected >= 40 source files scanned (found \(filesScanned))")
+        #expect(
+            violations.isEmpty,
+            "All business file writes must go through AtomicFileStore: \(violations.joined(separator: "; "))"
+        )
+    }
+
+    // MARK: - 11. Repo-Wide Icon-Only Button & ProxyHubExternalCard Accessibility Contracts
+
+    @Test("All icon-only buttons in HimalayaApp and HimalayaDesign enforce both .help and .accessibilityLabel, and ProxyHubExternalCard TextFields enforce .accessibilityLabel")
+    func verifyIconOnlyButtonsAndProxyTextFieldAccessibility() throws {
+        let uiFiles = (try swiftFilesRecursively(in: "Sources/HimalayaApp"))
+            + (try swiftFilesRecursively(in: "Sources/HimalayaDesign"))
+
+        let viewStructRegex = try NSRegularExpression(
+            pattern: #"\bstruct\s+([A-Za-z_][A-Za-z0-9_]*)(?:<[^>]+>)?\s*:\s*[^{]*\bView\b[^{]*\{"#
+        )
+        let buttonOrMenuRegex = try NSRegularExpression(pattern: #"\b(Button|Menu)\s*[\(\{]"#)
+        let visibleTextRegex = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])(Text|Label)\s*\("#)
+        let iconButtonCallRegex = try NSRegularExpression(pattern: #"\bHimalayaIconButton\s*\("#)
+
+        var iconOnlyStructsScanned = 0
+        var iconButtonCallSitesScanned = 0
+        var violations: [String] = []
+
+        for file in uiFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            let nsRange = NSRange(source.startIndex..<source.endIndex, in: source)
+
+            for match in viewStructRegex.matches(in: source, range: nsRange) {
+                guard let nameRange = Range(match.range(at: 1), in: source),
+                      let fullRange = Range(match.range, in: source),
+                      let braceStart = source.index(fullRange.upperBound, offsetBy: -1, limitedBy: source.startIndex),
+                      let block = extractBalancedBraces(in: source, from: braceStart)
+                else {
+                    continue
+                }
+                let structName = String(source[nameRange])
+                let body = block.body
+                let bodyRange = NSRange(body.startIndex..<body.endIndex, in: body)
+
+                let hasButtonOrMenu = buttonOrMenuRegex.firstMatch(in: body, range: bodyRange) != nil
+                let hasIcon = body.contains("HimalayaIcon(")
+                    || body.contains("Image(systemName:")
+                    || body.contains("LeadingIndicatorSlot(")
+                let hasVisibleText = visibleTextRegex.firstMatch(in: body, range: bodyRange) != nil
+
+                if hasButtonOrMenu && hasIcon && !hasVisibleText {
+                    iconOnlyStructsScanned += 1
+                    if !body.contains(".help(") {
+                        violations.append("\(rel)::\(structName) icon-only button missing .help(")
+                    }
+                    if !body.contains(".accessibilityLabel(") {
+                        violations.append("\(rel)::\(structName) icon-only button missing .accessibilityLabel(")
+                    }
+                }
+            }
+
+            for match in iconButtonCallRegex.matches(in: source, range: nsRange) {
+                guard let matchRange = Range(match.range, in: source) else { continue }
+                let tailEnd = source.index(matchRange.upperBound, offsetBy: 240, limitedBy: source.endIndex) ?? source.endIndex
+                let snippet = String(source[matchRange.lowerBound..<tailEnd])
+                iconButtonCallSitesScanned += 1
+                if !snippet.contains("helpText:") {
+                    let lineNo = source[..<matchRange.lowerBound].filter { $0 == "\n" }.count + 1
+                    violations.append("\(rel):\(lineNo): HimalayaIconButton call missing explicit helpText:")
+                }
+            }
+        }
+
+        // Verify ProxyHubExternalCard TextFields all declare .accessibilityLabel(
+        let externalCardURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy/ProxyHubExternalCard.swift")
+        let externalCardSource = try String(contentsOf: externalCardURL, encoding: .utf8)
+        let textFieldRegex = try NSRegularExpression(pattern: #"\bTextField\s*\("#)
+        let extRange = NSRange(externalCardSource.startIndex..<externalCardSource.endIndex, in: externalCardSource)
+        var textFieldCount = 0
+        for match in textFieldRegex.matches(in: externalCardSource, range: extRange) {
+            guard let matchRange = Range(match.range, in: externalCardSource) else { continue }
+            textFieldCount += 1
+            let windowEnd = externalCardSource.index(matchRange.upperBound, offsetBy: 450, limitedBy: externalCardSource.endIndex)
+                ?? externalCardSource.endIndex
+            let modifierWindow = String(externalCardSource[matchRange.lowerBound..<windowEnd])
+            if !modifierWindow.contains(".accessibilityLabel(") {
+                let lineNo = externalCardSource[..<matchRange.lowerBound].filter { $0 == "\n" }.count + 1
+                violations.append("ProxyHubExternalCard.swift:\(lineNo): TextField missing .accessibilityLabel(")
+            }
+        }
+
+        // Verify UsageModuleView wires both liveness cancel hooks
+        let usageViewSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage/UsageModuleView.swift"),
+            encoding: .utf8
+        )
+        #expect(usageViewSource.contains("viewModel.cancelActiveScan()"), "UsageModuleView must wire viewModel.cancelActiveScan()")
+        #expect(usageViewSource.contains("viewModel.cancelActivePricingRefresh()"), "UsageModuleView must wire viewModel.cancelActivePricingRefresh()")
+
+        #expect(iconOnlyStructsScanned >= 8, "Anti-vacuous-truth guard: expected >= 8 icon-only button structs across HimalayaApp & HimalayaDesign (found \(iconOnlyStructsScanned))")
+        #expect(iconButtonCallSitesScanned >= 10, "Anti-vacuous-truth guard: expected >= 10 HimalayaIconButton call sites (found \(iconButtonCallSitesScanned))")
+        #expect(textFieldCount >= 4, "Anti-vacuous-truth guard: expected >= 4 TextField controls in ProxyHubExternalCard.swift (found \(textFieldCount))")
+        #expect(
+            violations.isEmpty,
+            "Icon-only button / TextField accessibility contract violated: \(violations.joined(separator: "; "))"
+        )
     }
 }

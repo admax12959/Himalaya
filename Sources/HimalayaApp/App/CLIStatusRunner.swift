@@ -19,7 +19,7 @@ public struct CLIStatusPayload: Codable, Sendable {
 /// Pumps `RunLoop.main` + `CFRunLoopStop` with a bounded monotonic watchdog instead of blocking
 /// Thread 0 on a `DispatchSemaphore`, and supports `--app-support-dir <path>` + `--skip-app-discovery`
 /// for hermetic verification without touching host `~/Library/Application Support/Himalaya` or `/Applications`.
-enum CLIStatusRunner {
+public enum CLIStatusRunner {
     struct Options: Sendable, Equatable {
         var appSupportDirectory: URL?
         var skipAppDiscovery: Bool
@@ -90,10 +90,10 @@ enum CLIStatusRunner {
     }
 
     private static let logger = Logger(subsystem: "dev.himalaya.macos", category: "CLIStatusRunner")
-    private static let defaultWatchdogTimeoutSeconds: TimeInterval = 8.0
+    public static let defaultWatchdogTimeoutSeconds: TimeInterval = 8.0
 
     @MainActor
-    static func runSynchronously(
+    public static func runSynchronously(
         arguments: [String] = CommandLine.arguments,
         timeoutSeconds: TimeInterval = defaultWatchdogTimeoutSeconds
     ) -> Int32 {

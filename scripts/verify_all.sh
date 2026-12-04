@@ -142,6 +142,8 @@ assert report.get("guiSmoke") == "ok", f"guiSmoke != ok: {report}"
 failures = report.get("failures")
 assert not failures, f"guiSmoke failures: {failures}"
 assert report.get("allOverlayScrollersOK") is True, f"allOverlayScrollersOK != True: {report}"
+assert report.get("narrow640OverflowOK") is True, f"narrow640OverflowOK != True: {report}"
+assert report.get("narrow640Audits", 0) >= 10, f"narrow640Audits < 10: {report}"
 '
 fi
 

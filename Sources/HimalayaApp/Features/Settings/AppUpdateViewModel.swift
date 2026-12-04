@@ -73,6 +73,7 @@ public final class AppUpdateViewModel {
     @ObservationIgnored private let preferencesController: AppPreferencesController?
     @ObservationIgnored private let service: AppUpdateService
     @ObservationIgnored private let repository: String
+    @ObservationIgnored private let currentBundleURL: URL
     @ObservationIgnored private let l10nProvider: (@MainActor () -> L10n)?
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var upToDateConfirmationTask: Task<Void, Never>?
@@ -99,11 +100,13 @@ public final class AppUpdateViewModel {
         overrideState: AppUpdateMachine.State? = nil,
         overrideAvailableRelease: GitHubReleaseInfo? = nil,
         overrideStagedManifest: StagedUpdateManifest? = nil,
-        service: AppUpdateService? = nil
+        service: AppUpdateService? = nil,
+        currentBundleURL: URL = Bundle.main.bundleURL
     ) {
         self.proxyHub = proxyHub
         self.preferencesController = preferencesController
         self.repository = repository
+        self.currentBundleURL = currentBundleURL
         self.enableIO = enableIO
         self.l10nProvider = l10nProvider
         self.service = service ?? AppUpdateService(paths: paths, repository: repository)
@@ -465,7 +468,7 @@ public final class AppUpdateViewModel {
         guard case .pending = bootstrapPhase else { return }
 
         let version = currentVersion
-        let bundleURL = Bundle.main.bundleURL
+        let bundleURL = currentBundleURL
         let task = Task { [weak self] in
             guard let self else { return }
             let hydrated = await self.service.hydrateAndCleanup(
@@ -673,7 +676,7 @@ public final class AppUpdateViewModel {
             manifest: manifest,
             stagedAppURL: stagedURL,
             stagingRootURL: service.paths.updateStagingDirectoryURL,
-            currentBundleURL: Bundle.main.bundleURL,
+            currentBundleURL: currentBundleURL,
             currentVersionString: currentVersion
         )
     }
@@ -961,7 +964,7 @@ public final class AppUpdateViewModel {
 
         activeTask?.cancel()
         let generation = nextGeneration()
-        let bundleURL = Bundle.main.bundleURL
+        let bundleURL = currentBundleURL
 
         let initialExpectedBytes: Int64? = release.dmgAsset.size > 0 ? release.dmgAsset.size : nil
         let initialSnapshot = AppUpdateProgressSnapshot(
@@ -1166,7 +1169,7 @@ public final class AppUpdateViewModel {
 
         activeTask?.cancel()
         let generation = nextGeneration()
-        let bundleURL = Bundle.main.bundleURL
+        let bundleURL = currentBundleURL
 
         let swapSnapshot = AppUpdateProgressSnapshot(stage: .schedulingSwap)
         progressSnapshot = swapSnapshot
