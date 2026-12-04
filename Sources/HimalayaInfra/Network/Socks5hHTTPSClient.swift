@@ -315,9 +315,23 @@ public enum Socks5hHTTPSClient {
         case complete(Data)
     }
 
+    /// Upper bound on raw wire bytes buffered for a `Transfer-Encoding: chunked` body before failing closed.
+    public static func maxRawChunkedBufferBytes(forMaxDecodedBytes maxBytes: Int64) -> Int64 {
+        let clamped = max(0, maxBytes)
+        let (doubled, overflow1) = clamped.multipliedReportingOverflow(by: 2)
+        let base = overflow1 ? Int64.max : doubled
+        let framingOverhead: Int64 = 64 * 1024
+        let (sum, overflow2) = base.addingReportingOverflow(framingOverhead)
+        return overflow2 ? Int64.max : sum
+    }
+
     /// Incrementally validates and decodes an HTTP/1.1 `Transfer-Encoding: chunked` body
-    /// while enforcing `maxBytes`.
+    /// while enforcing `maxBytes` and a bounded raw wire buffer cap.
     public static func decodeChunkedBody(_ rawBody: Data, maxBytes: Int64) throws -> ChunkedDecodeOutcome {
+        let rawCap = maxRawChunkedBufferBytes(forMaxDecodedBytes: maxBytes)
+        if Int64(rawBody.count) > rawCap {
+            throw HTTPClientError.responseTooLarge(limit: maxBytes)
+        }
         var decoded = Data()
         var cursor = rawBody.startIndex
         let crlf = Data([0x0D, 0x0A])
@@ -770,6 +784,15 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
         guard shared.lifecycle == .running else {
             lock.unlock()
             return nil
+        }
+        if let parsedHead = shared.parsedHead, parsedHead.isChunked {
+            let maxRawChunkedBytes = Socks5hHTTPSClient.maxRawChunkedBufferBytes(forMaxDecodedBytes: maxBytes)
+            let existingBodyBytes = max(0, shared.receiveBuffer.count - parsedHead.bodyStartIndex)
+            let (projectedBytes, overflow) = Int64(existingBodyBytes).addingReportingOverflow(Int64(chunk.count))
+            if overflow || projectedBytes > maxRawChunkedBytes {
+                lock.unlock()
+                return .failure(HTTPClientError.responseTooLarge(limit: maxBytes))
+            }
         }
         shared.receiveBuffer.append(chunk)
         var buffer = shared.receiveBuffer

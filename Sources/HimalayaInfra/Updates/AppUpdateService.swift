@@ -154,6 +154,16 @@ public enum AppUpdateRouteCoordinator {
 /// and integrity-checked staging/apply operations for Himalaya updates.
 public actor AppUpdateService {
     public typealias CheckTransport = @Sendable (URLRequest, HTTPProxyRoute, Int64) async throws -> HTTPByteResponse
+    public typealias StageExecutor = @Sendable (
+        GitHubReleaseInfo,
+        URL,
+        URL,
+        String,
+        HTTPProxyRoute,
+        AppUpdateTriggerOrigin,
+        @escaping @Sendable (AppUpdateInstallStage, Double?) -> Void,
+        @escaping @Sendable (AppUpdateInstallStage, HTTPFileDownloadProgress?) -> Void
+    ) async throws -> AppUpdateStageOutcome
 
     public static let defaultCheckInterval: TimeInterval = 24 * 60 * 60
     public static let defaultBackoffInterval: TimeInterval = 30 * 60
@@ -173,6 +183,27 @@ public actor AppUpdateService {
         )
     }
 
+    public static let defaultStageExecutor: StageExecutor = {
+        release,
+        currentBundleURL,
+        stagingRootURL,
+        workDirName,
+        route,
+        origin,
+        onStageFraction,
+        onProgress in
+        try await GitHubReleaseUpdater.stageUpdateCore(
+            release: release,
+            currentBundleURL: currentBundleURL,
+            stagingRootURL: stagingRootURL,
+            workDirName: workDirName,
+            route: route,
+            origin: origin,
+            onStageFraction: onStageFraction,
+            onProgress: onProgress
+        )
+    }
+
     public nonisolated let paths: AppSupportPaths
     public nonisolated let repository: String
     public nonisolated let architecture: String
@@ -180,8 +211,11 @@ public actor AppUpdateService {
     public nonisolated let defaultBackoffInterval: TimeInterval
 
     private let checkTransport: CheckTransport
+    private let stageExecutor: StageExecutor
     private var inMemoryCache: PersistedUpdateCheckCache?
     private var hasHydratedCache: Bool = false
+    private var checkGeneration: UInt64 = 0
+    private var activeWorkDirNames: Set<String> = []
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -189,7 +223,8 @@ public actor AppUpdateService {
         architecture: String = GitHubReleaseUpdater.currentArchitecture,
         checkInterval: TimeInterval = AppUpdateService.defaultCheckInterval,
         defaultBackoffInterval: TimeInterval = AppUpdateService.defaultBackoffInterval,
-        checkTransport: @escaping CheckTransport = AppUpdateService.defaultCheckTransport
+        checkTransport: @escaping CheckTransport = AppUpdateService.defaultCheckTransport,
+        stageExecutor: @escaping StageExecutor = AppUpdateService.defaultStageExecutor
     ) {
         self.paths = paths
         self.repository = repository
@@ -197,6 +232,7 @@ public actor AppUpdateService {
         self.checkInterval = max(0, checkInterval)
         self.defaultBackoffInterval = max(0, defaultBackoffInterval)
         self.checkTransport = checkTransport
+        self.stageExecutor = stageExecutor
     }
 
     /// Hydrates persisted check metadata, consumes any previous swap error marker, sweeps orphaned
@@ -333,6 +369,8 @@ public actor AppUpdateService {
     /// Explicitly clears any persisted backoff window (e.g. when proxy health recovers or network policy changes).
     public func clearBackoff(now: Date = Date()) {
         hydrateCacheIfNeeded()
+        // Invalidate any in-flight checkForUpdate so an older failing request cannot reinstate stale backoff.
+        checkGeneration &+= 1
         guard let cache = inMemoryCache, cache.backoffUntil != nil else {
             return
         }
@@ -368,6 +406,8 @@ public actor AppUpdateService {
 
         hydrateCacheIfNeeded()
         let previousCache = matchingCache(repository: normalizedRepo)
+        checkGeneration &+= 1
+        let generation = checkGeneration
 
         var request = URLRequest(url: apiURL)
         request.httpMethod = "GET"
@@ -391,20 +431,24 @@ public actor AppUpdateService {
         } catch is CancellationError {
             throw CancellationError()
         } catch let error as HTTPClientError {
-            recordFailureBackoff(
-                repository: normalizedRepo,
-                previousCache: previousCache,
-                backoffSeconds: defaultBackoffInterval,
-                now: now
-            )
+            if checkGeneration == generation {
+                recordFailureBackoff(
+                    repository: normalizedRepo,
+                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    backoffSeconds: defaultBackoffInterval,
+                    now: now
+                )
+            }
             throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
         } catch {
-            recordFailureBackoff(
-                repository: normalizedRepo,
-                previousCache: previousCache,
-                backoffSeconds: defaultBackoffInterval,
-                now: now
-            )
+            if checkGeneration == generation {
+                recordFailureBackoff(
+                    repository: normalizedRepo,
+                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    backoffSeconds: defaultBackoffInterval,
+                    now: now
+                )
+            }
             throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
         }
 
@@ -414,15 +458,17 @@ public actor AppUpdateService {
                 throw GitHubReleaseUpdaterError.networkFailed("Unexpected HTTP 304 without cached release")
             }
 
-            let updatedCache = PersistedUpdateCheckCache(
-                repository: normalizedRepo,
-                architecture: architecture,
-                etag: response.etag ?? previousCache.etag,
-                cachedRelease: cachedRelease,
-                lastCheckedAt: now,
-                backoffUntil: nil
-            )
-            persistCache(updatedCache)
+            if checkGeneration == generation {
+                let updatedCache = PersistedUpdateCheckCache(
+                    repository: normalizedRepo,
+                    architecture: architecture,
+                    etag: response.etag ?? previousCache.etag,
+                    cachedRelease: cachedRelease,
+                    lastCheckedAt: now,
+                    backoffUntil: nil
+                )
+                persistCache(updatedCache)
+            }
             return compare(release: cachedRelease, against: currentVersion)
         }
 
@@ -430,22 +476,26 @@ public actor AppUpdateService {
         if response.statusCode == 403 || response.statusCode == 429 {
             let retryAfter = GitHubReleaseUpdater.computeRetryAfterSeconds(from: response, now: now)
             let backoffSeconds = max(retryAfter ?? defaultBackoffInterval, 60)
-            recordFailureBackoff(
-                repository: normalizedRepo,
-                previousCache: previousCache,
-                backoffSeconds: backoffSeconds,
-                now: now
-            )
+            if checkGeneration == generation {
+                recordFailureBackoff(
+                    repository: normalizedRepo,
+                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    backoffSeconds: backoffSeconds,
+                    now: now
+                )
+            }
             throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retryAfter)
         }
 
         guard (200...299).contains(response.statusCode) else {
-            recordFailureBackoff(
-                repository: normalizedRepo,
-                previousCache: previousCache,
-                backoffSeconds: defaultBackoffInterval,
-                now: now
-            )
+            if checkGeneration == generation {
+                recordFailureBackoff(
+                    repository: normalizedRepo,
+                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    backoffSeconds: defaultBackoffInterval,
+                    now: now
+                )
+            }
             throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
         }
 
@@ -457,23 +507,27 @@ public actor AppUpdateService {
                 architecture: architecture
             )
         } catch {
-            recordFailureBackoff(
-                repository: normalizedRepo,
-                previousCache: previousCache,
-                backoffSeconds: defaultBackoffInterval,
-                now: now
-            )
+            if checkGeneration == generation {
+                recordFailureBackoff(
+                    repository: normalizedRepo,
+                    previousCache: matchingCache(repository: normalizedRepo) ?? previousCache,
+                    backoffSeconds: defaultBackoffInterval,
+                    now: now
+                )
+            }
             throw error
         }
-        let updatedCache = PersistedUpdateCheckCache(
-            repository: normalizedRepo,
-            architecture: architecture,
-            etag: response.etag,
-            cachedRelease: release,
-            lastCheckedAt: now,
-            backoffUntil: nil
-        )
-        persistCache(updatedCache)
+        if checkGeneration == generation {
+            let updatedCache = PersistedUpdateCheckCache(
+                repository: normalizedRepo,
+                architecture: architecture,
+                etag: response.etag,
+                cachedRelease: release,
+                lastCheckedAt: now,
+                backoffUntil: nil
+            )
+            persistCache(updatedCache)
+        }
         return compare(release: release, against: currentVersion)
     }
 
@@ -484,13 +538,22 @@ public actor AppUpdateService {
         origin: AppUpdateTriggerOrigin,
         onStage: @escaping @Sendable (AppUpdateInstallStage, Double) -> Void
     ) async throws -> AppUpdateStageOutcome {
-        try await GitHubReleaseUpdater.stageUpdate(
-            release: release,
-            currentBundleURL: currentBundleURL,
-            stagingRootURL: paths.updateStagingDirectoryURL,
-            route: route,
-            origin: origin,
-            onStage: onStage
+        let workDirName = "work-\(UUID().uuidString)"
+        activeWorkDirNames.insert(workDirName)
+        defer { activeWorkDirNames.remove(workDirName) }
+        return try await stageExecutor(
+            release,
+            currentBundleURL,
+            paths.updateStagingDirectoryURL,
+            workDirName,
+            route,
+            origin,
+            { stage, fraction in
+                if let fraction {
+                    onStage(stage, fraction)
+                }
+            },
+            { _, _ in }
         )
     }
 
@@ -501,13 +564,18 @@ public actor AppUpdateService {
         origin: AppUpdateTriggerOrigin,
         onProgress: @escaping @Sendable (AppUpdateInstallStage, HTTPFileDownloadProgress?) -> Void
     ) async throws -> AppUpdateStageOutcome {
-        try await GitHubReleaseUpdater.stageUpdate(
-            release: release,
-            currentBundleURL: currentBundleURL,
-            stagingRootURL: paths.updateStagingDirectoryURL,
-            route: route,
-            origin: origin,
-            onProgress: onProgress
+        let workDirName = "work-\(UUID().uuidString)"
+        activeWorkDirNames.insert(workDirName)
+        defer { activeWorkDirNames.remove(workDirName) }
+        return try await stageExecutor(
+            release,
+            currentBundleURL,
+            paths.updateStagingDirectoryURL,
+            workDirName,
+            route,
+            origin,
+            { _, _ in },
+            onProgress
         )
     }
 
@@ -531,6 +599,23 @@ public actor AppUpdateService {
         let fm = FileManager.default
         let stagingDir = paths.updateStagingDirectoryURL
         guard fm.fileExists(atPath: stagingDir.path) else { return }
+        if !activeWorkDirNames.isEmpty {
+            do {
+                let entries = try fm.contentsOfDirectory(
+                    at: stagingDir,
+                    includingPropertiesForKeys: nil,
+                    options: []
+                )
+                for entry in entries where !activeWorkDirNames.contains(entry.lastPathComponent) {
+                    try fm.removeItem(at: entry)
+                }
+            } catch {
+                Self.logger.warning(
+                    "Failed clearing non-active staging entries: \(error.localizedDescription, privacy: .private)"
+                )
+            }
+            return
+        }
         do {
             try fm.removeItem(at: stagingDir)
         } catch {
@@ -559,6 +644,9 @@ public actor AppUpdateService {
             return
         }
         for entry in entries where entry.lastPathComponent.hasPrefix("work-") {
+            if activeWorkDirNames.contains(entry.lastPathComponent) {
+                continue
+            }
             do {
                 try fm.removeItem(at: entry)
             } catch {
@@ -582,9 +670,10 @@ public actor AppUpdateService {
                 includingPropertiesForKeys: nil,
                 options: []
             )
-            if !entries.isEmpty {
+            let nonActiveEntries = entries.filter { !activeWorkDirNames.contains($0.lastPathComponent) }
+            if !nonActiveEntries.isEmpty {
                 Self.logger.warning(
-                    "Clearing residual update staging entries without staged-manifest.json (count=\(entries.count))"
+                    "Clearing residual update staging entries without staged-manifest.json (count=\(nonActiveEntries.count))"
                 )
                 clearStagingDirectory()
             }

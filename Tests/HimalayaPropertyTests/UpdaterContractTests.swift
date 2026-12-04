@@ -2649,6 +2649,227 @@ struct UpdaterContractTests {
         #expect(probedPortsBox.withLock { $0 } == [7890, 7897])
     }
 
+    @Test("AppUpdateService protects active work directories from reentrant hydrateAndCleanup and sweeps orphaned ones")
+    func updateServiceReentrantHydrateProtectsActiveWorkDir() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-update-reentry-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let paths = AppSupportPaths(rootURL: tempRoot)
+        let stagingRoot = paths.updateStagingDirectoryURL
+        try fm.createDirectory(at: stagingRoot, withIntermediateDirectories: true)
+
+        let orphanWorkDir = stagingRoot.appendingPathComponent("work-orphan-old", isDirectory: true)
+        try fm.createDirectory(at: orphanWorkDir, withIntermediateDirectories: true)
+        let residualFile = stagingRoot.appendingPathComponent("stale-residual.tmp", isDirectory: false)
+        try Data("stale".utf8).write(to: residualFile)
+
+        let (enteredStream, enteredContinuation) = AsyncStream<String>.makeStream()
+        let (releaseStream, releaseContinuation) = AsyncStream<Void>.makeStream()
+
+        let service = AppUpdateService(
+            paths: paths,
+            stageExecutor: { _, _, stagingRootURL, workDirName, _, _, _, _ in
+                let activeDir = stagingRootURL.appendingPathComponent(workDirName, isDirectory: true)
+                try FileManager.default.createDirectory(at: activeDir, withIntermediateDirectories: true)
+                let activePayload = activeDir.appendingPathComponent("in-flight.dmg.part")
+                try Data("active-download".utf8).write(to: activePayload)
+                enteredContinuation.yield(workDirName)
+                enteredContinuation.finish()
+
+                for await _ in releaseStream {
+                    break
+                }
+                return .skippedNonWritableTarget
+            }
+        )
+
+        let release = makeSampleRelease(tag: "v0.6.0")
+        let dummyBundle = tempRoot.appendingPathComponent("Himalaya.app", isDirectory: true)
+        let stageTask = Task {
+            try await service.stageUpdate(
+                release: release,
+                currentBundleURL: dummyBundle,
+                route: .systemProxy,
+                origin: .manual,
+                onProgress: { _, _ in }
+            )
+        }
+
+        var activeWorkDirName: String?
+        for await name in enteredStream {
+            activeWorkDirName = name
+        }
+        let capturedName = try #require(activeWorkDirName)
+        let activeDirURL = stagingRoot.appendingPathComponent(capturedName, isDirectory: true)
+        let activePayloadURL = activeDirURL.appendingPathComponent("in-flight.dmg.part")
+        #expect(fm.fileExists(atPath: activePayloadURL.path))
+
+        // Reentrant hydrateAndCleanup while stageUpdate is suspended across await
+        _ = await service.hydrateAndCleanup(currentVersionString: "0.5.0")
+
+        // Orphaned work-* and residual file must be swept, while active work-* MUST survive intact
+        #expect(!fm.fileExists(atPath: orphanWorkDir.path))
+        #expect(!fm.fileExists(atPath: residualFile.path))
+        #expect(fm.fileExists(atPath: activeDirURL.path))
+        #expect(fm.fileExists(atPath: activePayloadURL.path))
+
+        // Resume stageUpdate so defer deregisters activeWorkDirName
+        releaseContinuation.yield()
+        releaseContinuation.finish()
+        let outcome = try await stageTask.value
+        #expect(outcome == .skippedNonWritableTarget)
+
+        // Now that staging is no longer active, a subsequent hydrateAndCleanup sweeps the leftover work-* dir
+        _ = await service.hydrateAndCleanup(currentVersionString: "0.5.0")
+        #expect(!fm.fileExists(atPath: activeDirURL.path))
+    }
+
+    @Test("AppUpdateService checkGeneration prevents older overlapping check responses or failures from overwriting newer cache")
+    func updateServiceOutOfOrderCheckDoesNotOverwriteNewerCache() async throws {
+        let fm = FileManager.default
+        let tempRoot = fm.temporaryDirectory.appendingPathComponent("himalaya-update-gen-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot) }
+
+        let paths = AppSupportPaths(rootURL: tempRoot)
+
+        @Sendable func makeReleaseJSON(tag: String) -> Data {
+            let json = """
+            {
+              "tag_name": "\(tag)",
+              "name": "Himalaya \(tag)",
+              "body": "Notes \(tag)",
+              "html_url": "https://github.com/admax12959/Himalaya/releases/tag/\(tag)",
+              "assets": [
+                {
+                  "name": "Himalaya-\(tag)-macos-arm64.dmg",
+                  "browser_download_url": "https://github.com/admax12959/Himalaya/releases/download/\(tag)/Himalaya-\(tag)-macos-arm64.dmg",
+                  "size": 12000000
+                }
+              ]
+            }
+            """
+            return Data(json.utf8)
+        }
+
+        // Scenario 1: Slow older check returns v0.6.0 AFTER faster newer check returned v0.7.0
+        let requestCount1 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let (firstStartedStream, firstStartedCont) = AsyncStream<Void>.makeStream()
+        let (releaseFirstStream, releaseFirstCont) = AsyncStream<Void>.makeStream()
+
+        let service1 = AppUpdateService(
+            paths: paths,
+            architecture: "arm64",
+            checkTransport: { _, _, _ in
+                let seq = requestCount1.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if seq == 1 {
+                    firstStartedCont.yield()
+                    firstStartedCont.finish()
+                    for await _ in releaseFirstStream {
+                        break
+                    }
+                    return HTTPByteResponse(
+                        statusCode: 200,
+                        etag: "\"etag-old\"",
+                        data: makeReleaseJSON(tag: "v0.6.0")
+                    )
+                } else {
+                    return HTTPByteResponse(
+                        statusCode: 200,
+                        etag: "\"etag-new\"",
+                        data: makeReleaseJSON(tag: "v0.7.0")
+                    )
+                }
+            }
+        )
+
+        let tOld = Date(timeIntervalSince1970: 1_700_000_000)
+        let tNew = Date(timeIntervalSince1970: 1_700_000_100)
+        let slowTask = Task {
+            try await service1.checkForUpdate(currentVersionString: "0.5.0", route: .systemProxy, now: tOld)
+        }
+        for await _ in firstStartedStream { break }
+
+        let fastResult = try await service1.checkForUpdate(currentVersionString: "0.5.0", route: .systemProxy, now: tNew)
+        if case .available(let fastRelease) = fastResult {
+            #expect(fastRelease.tagName == "v0.7.0")
+        } else {
+            Issue.record("Expected fast newer check to find v0.7.0")
+        }
+
+        releaseFirstCont.yield()
+        releaseFirstCont.finish()
+        _ = try await slowTask.value
+
+        let persisted1 = try AtomicFileStore.readJSON(PersistedUpdateCheckCache.self, from: paths.updateCacheURL)
+        #expect(persisted1.etag == "\"etag-new\"")
+        #expect(persisted1.cachedRelease?.tagName == "v0.7.0")
+        #expect(persisted1.lastCheckedAt == tNew)
+        #expect(persisted1.backoffUntil == nil)
+
+        // Scenario 2: Slow older check FAILS (503/network error) AFTER newer check succeeded -> must NOT set backoff
+        let tempRoot2 = fm.temporaryDirectory.appendingPathComponent("himalaya-update-gen-err-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempRoot2, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempRoot2) }
+
+        let paths2 = AppSupportPaths(rootURL: tempRoot2)
+        let requestCount2 = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let (firstStarted2, firstStarted2Cont) = AsyncStream<Void>.makeStream()
+        let (releaseFirst2, releaseFirst2Cont) = AsyncStream<Void>.makeStream()
+
+        let service2 = AppUpdateService(
+            paths: paths2,
+            architecture: "arm64",
+            checkTransport: { _, _, _ in
+                let seq = requestCount2.withLock { count -> Int in
+                    count += 1
+                    return count
+                }
+                if seq == 1 {
+                    firstStarted2Cont.yield()
+                    firstStarted2Cont.finish()
+                    for await _ in releaseFirst2 {
+                        break
+                    }
+                    return HTTPByteResponse(statusCode: 503, etag: nil, data: Data())
+                } else {
+                    return HTTPByteResponse(
+                        statusCode: 200,
+                        etag: "\"etag-fresh\"",
+                        data: makeReleaseJSON(tag: "v0.8.0")
+                    )
+                }
+            }
+        )
+
+        let failingSlowTask = Task {
+            try await service2.checkForUpdate(currentVersionString: "0.5.0", route: .systemProxy, now: tOld)
+        }
+        for await _ in firstStarted2 { break }
+
+        _ = try await service2.checkForUpdate(currentVersionString: "0.5.0", route: .systemProxy, now: tNew)
+        releaseFirst2Cont.yield()
+        releaseFirst2Cont.finish()
+
+        do {
+            _ = try await failingSlowTask.value
+            Issue.record("Expected stale 503 check to throw")
+        } catch {
+            // Expected error from stale task
+        }
+
+        let persisted2 = try AtomicFileStore.readJSON(PersistedUpdateCheckCache.self, from: paths2.updateCacheURL)
+        #expect(persisted2.etag == "\"etag-fresh\"")
+        #expect(persisted2.cachedRelease?.tagName == "v0.8.0")
+        #expect(persisted2.backoffUntil == nil)
+        #expect(await service2.isBackoffElapsed(now: tNew))
+    }
+
     private static func acceptWithTimeout(fd: Int32, timeoutMs: Int32 = 3000) -> Int32 {
         var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
         let rc = Darwin.poll(&pfd, 1, timeoutMs)

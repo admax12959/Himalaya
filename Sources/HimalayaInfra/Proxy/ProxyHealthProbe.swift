@@ -429,6 +429,16 @@ public enum ProxyHealthProbe {
         return String(bytes: header, encoding: .ascii) == "HTTP/"
     }
 
+    private static func isNumericIPLiteral(_ host: String) -> Bool {
+        var v4 = in_addr()
+        if host.withCString({ inet_pton(AF_INET, $0, &v4) }) == 1 {
+            return true
+        }
+        let strippedV6 = host.split(separator: "%", maxSplits: 1).first.map(String.init) ?? host
+        var v6 = in6_addr()
+        return strippedV6.withCString { inet_pton(AF_INET6, $0, &v6) } == 1
+    }
+
     private static func connectWithTimeout(
         host: String,
         port: Int,
@@ -439,6 +449,9 @@ public enum ProxyHealthProbe {
         var hints = addrinfo()
         hints.ai_socktype = SOCK_STREAM
         hints.ai_family = AF_UNSPEC
+        if isNumericIPLiteral(host) {
+            hints.ai_flags = AI_NUMERICHOST
+        }
 
         var res: UnsafeMutablePointer<addrinfo>?
         let status = host.withCString { hostPtr in
@@ -459,11 +472,12 @@ public enum ProxyHealthProbe {
                 var one: Int32 = 1
                 _ = setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, socklen_t(MemoryLayout<Int32>.size))
                 let origFlags = fcntl(fd, F_GETFL, 0)
-                _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+                if origFlags >= 0 {
+                    _ = fcntl(fd, F_SETFL, origFlags | O_NONBLOCK)
+                }
 
                 let rc = connect(fd, info.pointee.ai_addr, info.pointee.ai_addrlen)
                 if rc == 0 {
-                    _ = fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
                     return fd
                 }
                 if errno == EINPROGRESS {
@@ -471,7 +485,6 @@ public enum ProxyHealthProbe {
                         var soErr: Int32 = 0
                         var len = socklen_t(MemoryLayout<Int32>.size)
                         if getsockopt(fd, SOL_SOCKET, SO_ERROR, &soErr, &len) == 0 && soErr == 0 {
-                            _ = fcntl(fd, F_SETFL, origFlags & ~O_NONBLOCK)
                             return fd
                         }
                     }
@@ -557,7 +570,8 @@ public enum ProxyHealthProbe {
                 send(fd, ptr.baseAddress!.advanced(by: sent), bytes.count - sent, 0)
             }
             if n < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
                 return false
             }
             if n == 0 { return false }
@@ -582,7 +596,8 @@ public enum ProxyHealthProbe {
                 recv(fd, ptr.baseAddress!.advanced(by: got), total - got, 0)
             }
             if n < 0 {
-                if errno == EINTR { continue }
+                let err = errno
+                if err == EINTR || err == EAGAIN || err == EWOULDBLOCK { continue }
                 return false
             }
             if n == 0 { return false }

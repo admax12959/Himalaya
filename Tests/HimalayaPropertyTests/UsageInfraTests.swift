@@ -1524,7 +1524,10 @@ struct UsageInfraTests {
 
     // MARK: - 13. Regression [Argon MEDIUM-1 + Carbon MEDIUM-2]: Subdirectory Permission Denied & Cache Persistence Resilience
 
-    @Test("Regression [Argon MEDIUM-1]: subdirectory EACCES throws permissionDenied even when lstat(root) succeeds and preserves cached history")
+    @Test(
+        "Regression [Argon MEDIUM-1]: subdirectory EACCES throws permissionDenied even when lstat(root) succeeds and preserves cached history",
+        .enabled(if: geteuid() != 0, "POSIX chmod(0000) EACCES checks require a non-root effective UID")
+    )
     func subdirectoryPermissionDeniedThrowsAndSkipsCachePruning() async throws {
         let dir = try Self.makeTempDir("perm-denied")
         let root = dir.appendingPathComponent("agy-root", isDirectory: true)
@@ -1628,13 +1631,23 @@ struct UsageInfraTests {
         let line = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:20:00Z","model":"gemini-4-neon","input_tokens":5000,"output_tokens":400}"# + "\n"
         try Data(line.utf8).write(to: transcriptURL)
 
-        // 1. Ordinary write failure (read-only cache directory): collect() MUST NOT discard in-memory result!
-        #expect(chmod(readOnlyCacheDir.path, 0o555) == 0)
-        let resilientCollector = AntigravityUsageCollector(roots: [root], cacheFileURL: readOnlyCacheURL)
+        // 1. Ordinary write failure: collect() MUST NOT discard in-memory result!
+        //    Under non-root UID, test read-only directory (chmod 0555 -> EACCES).
+        //    Under root UID (geteuid() == 0), root bypasses 0555, so test ENOTDIR (parent is a regular file).
+        let unwritableCacheURL: URL
+        if geteuid() != 0 {
+            #expect(chmod(readOnlyCacheDir.path, 0o555) == 0)
+            unwritableCacheURL = readOnlyCacheURL
+        } else {
+            let blockingFile = dir.appendingPathComponent("not-a-directory", isDirectory: false)
+            try Data("file".utf8).write(to: blockingFile)
+            unwritableCacheURL = blockingFile.appendingPathComponent("usage-cache.json", isDirectory: false)
+        }
+        let resilientCollector = AntigravityUsageCollector(roots: [root], cacheFileURL: unwritableCacheURL)
         let collected = try await resilientCollector.collect()
         #expect(collected.turns.count == 1)
         #expect(collected.turns[0].inputTokens == 5_000)
-        #expect(!FileManager.default.fileExists(atPath: readOnlyCacheURL.path))
+        #expect(!FileManager.default.fileExists(atPath: unwritableCacheURL.path))
 
         // 2. Symlink tampering on usage-cache.json MUST STILL throw storageCorrupted!
         let symlinkCacheDir = dir.appendingPathComponent("symlink-cache", isDirectory: true)
@@ -1697,5 +1710,116 @@ struct UsageInfraTests {
         #expect(fourth.scannedTranscripts == 1)
         let rev4 = try #require(fourth.contentRevision)
         #expect(rev4 != rev3)
+    }
+
+    @Test("ModelPricingService refreshGeneration prevents out-of-order older refresh from overwriting newer memory and disk cache")
+    func pricingServiceOutOfOrderRefreshDoesNotOverwriteNewerCache() async throws {
+        let dir = try Self.makeTempDir("pricing-gen")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let oldJSON = Data("""
+        {
+          "google": {
+            "models": {
+              "gemini-4-neon": { "cost": { "input": 1.11, "output": 10.0, "cache_read": 0.2 } },
+              "gemini-2.5-flash": { "cost": { "input": 0.3, "output": 2.5, "cache_read": 0.075 } }
+            }
+          },
+          "anthropic": {
+            "models": {
+              "claude-sonnet-4-5": { "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 } },
+              "claude-opus-4-1": { "cost": { "input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75 } }
+            }
+          },
+          "openai": {
+            "models": {
+              "gpt-5": { "cost": { "input": 1.25, "output": 10.0, "cache_read": 0.125 } },
+              "gpt-4o": { "cost": { "input": 2.5, "output": 10.0, "cache_read": 1.25 } }
+            }
+          }
+        }
+        """.utf8)
+
+        let newJSON = Data("""
+        {
+          "google": {
+            "models": {
+              "gemini-4-neon": { "cost": { "input": 9.99, "output": 20.0, "cache_read": 0.5 } },
+              "gemini-2.5-flash": { "cost": { "input": 0.3, "output": 2.5, "cache_read": 0.075 } }
+            }
+          },
+          "anthropic": {
+            "models": {
+              "claude-sonnet-4-5": { "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 } },
+              "claude-opus-4-1": { "cost": { "input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75 } }
+            }
+          },
+          "openai": {
+            "models": {
+              "gpt-5": { "cost": { "input": 1.25, "output": 10.0, "cache_read": 0.125 } },
+              "gpt-4o": { "cost": { "input": 2.5, "output": 10.0, "cache_read": 1.25 } }
+            }
+          }
+        }
+        """.utf8)
+
+        final class CounterBox: @unchecked Sendable {
+            private let lock = NSLock()
+            var count = 0
+            func next() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                count += 1
+                return count
+            }
+        }
+        let counter = CounterBox()
+        let (firstEnteredStream, firstEnteredCont) = AsyncStream<Void>.makeStream()
+        let (releaseFirstStream, releaseFirstCont) = AsyncStream<Void>.makeStream()
+
+        let service = ModelPricingService(
+            cacheDirectory: dir,
+            routeTransport: { _, _, _, _ in
+                let seq = counter.next()
+                if seq == 1 {
+                    firstEnteredCont.yield()
+                    firstEnteredCont.finish()
+                    for await _ in releaseFirstStream {
+                        break
+                    }
+                    return HTTPByteResponse(statusCode: 200, etag: "\"etag-old\"", data: oldJSON)
+                } else {
+                    return HTTPByteResponse(statusCode: 200, etag: "\"etag-new\"", data: newJSON)
+                }
+            }
+        )
+
+        let tOld = Date(timeIntervalSince1970: 1_796_126_400)
+        let tNew = Date(timeIntervalSince1970: 1_796_126_500)
+
+        let slowTask = Task {
+            try await service.refreshRemote(policy: .direct, now: tOld)
+        }
+        for await _ in firstEnteredStream { break }
+
+        let fastOutcome = try await service.refreshRemote(policy: .direct, now: tNew)
+        let expectedNewRate = Decimal(string: "9.99", locale: Locale(identifier: "en_US_POSIX"))!
+        #expect(fastOutcome.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == expectedNewRate)
+
+        releaseFirstCont.yield()
+        releaseFirstCont.finish()
+        _ = try await slowTask.value
+
+        // In-memory state MUST retain the newer generation's catalog, ETag, and timestamp
+        let snapshot = try #require(await service.persistedStateSnapshot())
+        #expect(snapshot.lastSuccessfulRefreshAt == tNew)
+        #expect(snapshot.etagsByURL[ModelPricingService.defaultPrimaryURL.absoluteString] == "\"etag-new\"")
+        #expect(snapshot.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == expectedNewRate)
+
+        // Disk cache MUST ALSO retain the newer generation (never overwritten by slow older response)
+        let reloaded = ModelPricingService(cacheDirectory: dir)
+        let loaded = await reloaded.loadCachedState(now: tNew.addingTimeInterval(60))
+        #expect(loaded.lastRefreshedAt == tNew)
+        #expect(loaded.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == expectedNewRate)
     }
 }

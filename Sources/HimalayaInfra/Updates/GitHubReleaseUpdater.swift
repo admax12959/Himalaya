@@ -483,10 +483,11 @@ public enum GitHubReleaseUpdater {
         )
     }
 
-    private static func stageUpdateCore(
+    internal static func stageUpdateCore(
         release: GitHubReleaseInfo,
         currentBundleURL: URL,
         stagingRootURL: URL,
+        workDirName: String? = nil,
         route: HTTPProxyRoute,
         origin: AppUpdateTriggerOrigin,
         onStageFraction: @escaping @Sendable (AppUpdateInstallStage, Double?) -> Void,
@@ -527,7 +528,16 @@ public enum GitHubReleaseUpdater {
         )
         try AtomicFileStore.rejectIfSymlink(at: stagingRootURL)
 
-        let workDir = stagingRootURL.appendingPathComponent("work-\(UUID().uuidString)", isDirectory: true)
+        let resolvedWorkDirName: String
+        if let workDirName,
+           workDirName.hasPrefix("work-"),
+           !workDirName.contains("/"),
+           !workDirName.contains("..") {
+            resolvedWorkDirName = workDirName
+        } else {
+            resolvedWorkDirName = "work-\(UUID().uuidString)"
+        }
+        let workDir = stagingRootURL.appendingPathComponent(resolvedWorkDirName, isDirectory: true)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         var preserveWorkDir = false

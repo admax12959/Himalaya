@@ -38,12 +38,18 @@ public enum AntigravityInstaller {
             to: ProcessInfo.processInfo.environment
         )
 
+        try Task.checkCancellation()
+
         let result = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: brewPath),
             arguments: ["install", "--cask", "antigravity"],
             environment: env,
             timeout: .seconds(600)
         )
+
+        if Task.isCancelled {
+            throw CancellationError()
+        }
 
         guard result.exitCode == 0 else {
             let detail = result.timedOut

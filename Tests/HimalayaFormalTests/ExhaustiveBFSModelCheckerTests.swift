@@ -8,16 +8,18 @@ struct ExhaustiveBFSModelCheckerTests {
         initialStates: [State],
         events: [Event],
         step: (State, Event) -> (State, Bool) // returns (nextState, invariantHeld)
-    ) -> (statesVisited: Int, edgesExplored: Int, violations: Int) {
+    ) -> (statesVisited: Int, edgesExplored: Int, violations: Int, deadlocksFound: Int) {
         var visited = Set<State>(initialStates)
         var queue = initialStates
         var head = 0
         var edges = 0
         var violations = 0
+        var deadlocksFound = 0
 
         while head < queue.count {
             let current = queue[head]
             head += 1
+            var hasProgressTransition = false
 
             for event in events {
                 edges += 1
@@ -25,13 +27,20 @@ struct ExhaustiveBFSModelCheckerTests {
                 if !ok {
                     violations += 1
                 }
+                if next != current {
+                    hasProgressTransition = true
+                }
                 if !visited.contains(next) {
                     visited.insert(next)
                     queue.append(next)
                 }
             }
+
+            if !hasProgressTransition {
+                deadlocksFound += 1
+            }
         }
-        return (visited.count, edges, violations)
+        return (visited.count, edges, violations, deadlocksFound)
     }
 
     // MARK: - 1. LaunchGateMachine (v2)
@@ -191,6 +200,7 @@ struct ExhaustiveBFSModelCheckerTests {
         }
 
         #expect(result.violations == 0)
+        #expect(result.deadlocksFound == 0)
         // 1 idle + 1 checkingConflict + 2 runningDiagnostics(runID: 1,2) + 2 readyToExec(direct/gated) + 8 blocked = 14 states
         #expect(result.statesVisited == 14)
         // 14 states x 26 events = 364 edges
@@ -310,6 +320,7 @@ struct ExhaustiveBFSModelCheckerTests {
         }
 
         #expect(result.violations == 0)
+        #expect(result.deadlocksFound == 0)
         #expect(result.statesVisited == 4)
         #expect(result.edgesExplored == 68)
 
@@ -430,6 +441,7 @@ struct ExhaustiveBFSModelCheckerTests {
         }
 
         #expect(result.violations == 0)
+        #expect(result.deadlocksFound == 0)
         #expect(result.statesVisited == 3)
         #expect(result.edgesExplored == 15)
     }
@@ -528,6 +540,7 @@ struct ExhaustiveBFSModelCheckerTests {
         }
 
         #expect(result.violations == 0)
+        #expect(result.deadlocksFound == 0)
         // 1 idle + 6 scanning(3x2) + 2 ready(empty/populated) + 12 failed(3x4) = 21 exact reachable states
         #expect(result.statesVisited == 21)
         // 21 states x 8 events = 168 transitions
@@ -652,6 +665,7 @@ struct ExhaustiveBFSModelCheckerTests {
         }
 
         #expect(result.violations == 0)
+        #expect(result.deadlocksFound == 0)
         // 5 baselines x (1 idle + 2 refreshing + 6 backoff) = 45 exact reachable states
         #expect(result.statesVisited == 45)
         // 45 states x 18 events = 810 transitions
@@ -893,6 +907,7 @@ struct ExhaustiveBFSModelCheckerTests {
         }
 
         #expect(result.violations == 0)
+        #expect(result.deadlocksFound == 0)
         #expect(result.statesVisited >= 90)
         #expect(result.edgesExplored >= 4000)
     }
@@ -1034,6 +1049,10 @@ struct ExhaustiveBFSModelCheckerTests {
         case warn
         case failUnreachable
         case failHttpOnlyPort
+        case failAuthRequired
+        case failEgressBlocked
+        case failInternetFailed
+        case failPolicyViolation
         case failOriginalAppRunning
         case skipped
 
@@ -1047,6 +1066,14 @@ struct ExhaustiveBFSModelCheckerTests {
                 return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "unreachable", blockReason: .unreachable)
             case .failHttpOnlyPort:
                 return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "httpOnly", blockReason: .httpOnlyPort)
+            case .failAuthRequired:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "authRequired", blockReason: .authRequired)
+            case .failEgressBlocked:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "egressBlocked", blockReason: .egressBlocked)
+            case .failInternetFailed:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "internetFailed", blockReason: .internetFailed)
+            case .failPolicyViolation:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "policyViolation", blockReason: .policyViolation)
             case .failOriginalAppRunning:
                 return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "conflict", blockReason: .originalAppRunning)
             case .skipped:
@@ -1055,9 +1082,27 @@ struct ExhaustiveBFSModelCheckerTests {
         }
     }
 
+    /// Exact bisimulation quotient summary for finished probe prefixes, distinguishing `.pass` vs `.skipped`
+    /// and `.singleInstance` pass status so fail-closed `reduceVerdict` semantics are preserved exactly.
+    private enum DiagnosticPrefixSummary: Hashable {
+        case failed(LaunchBlockReason)
+        case nonFailed(hasWarn: Bool, hasPass: Bool, singleInstancePassed: Bool)
+
+        init(finishedResults: [DiagnosticProbeResult]) {
+            if let firstFail = finishedResults.first(where: { $0.severity == .fail }) {
+                self = .failed(firstFail.blockReason ?? .internetFailed)
+                return
+            }
+            let hasWarn = finishedResults.contains(where: { $0.severity == .warn })
+            let hasPass = finishedResults.contains(where: { $0.severity == .pass })
+            let singleInstancePassed = finishedResults.contains(where: {
+                $0.probe == .singleInstance && $0.severity == .pass
+            })
+            self = .nonFailed(hasWarn: hasWarn, hasPass: hasPass, singleInstancePassed: singleInstancePassed)
+        }
+    }
+
     /// Exact bisimulation quotient key for bounded BFS over `NetworkDiagnosticsMachine`.
-    /// Because `reduceVerdict` is an associative monoid homomorphism (first failure > warn > pass/skipped),
-    /// any two finished prefixes of length `k` with the same accumulated verdict exhibit identical transitions.
     private enum DiagnosticBFSKey: Hashable {
         case untested(nextRunID: UInt64)
         case running(
@@ -1066,7 +1111,7 @@ struct ExhaustiveBFSModelCheckerTests {
             activeProbe: DiagnosticProbeID,
             finishedCount: Int,
             nextRowIsRunning: Bool,
-            accumulatedVerdict: DiagnosticVerdict,
+            prefixSummary: DiagnosticPrefixSummary,
             previousVerdict: DiagnosticVerdict?,
             nextRunID: UInt64
         )
@@ -1099,14 +1144,14 @@ struct ExhaustiveBFSModelCheckerTests {
                     if case .running = rows[finishedCount] { return true }
                     return false
                 }()
-                let accumulatedVerdict = NetworkDiagnosticsMachine.reduceVerdict(from: finishedResults)
+                let prefixSummary = DiagnosticPrefixSummary(finishedResults: finishedResults)
                 self = .running(
                     runID: runID,
                     trigger: trigger,
                     activeProbe: activeProbe,
                     finishedCount: finishedCount,
                     nextRowIsRunning: nextRowIsRunning,
-                    accumulatedVerdict: accumulatedVerdict,
+                    prefixSummary: prefixSummary,
                     previousVerdict: previous?.verdict,
                     nextRunID: nextRunID
                 )
@@ -1427,15 +1472,52 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(report.statesVisited >= 995, "Expected >= 995 bounded states, got \(report.statesVisited)")
         #expect(report.edgesExplored >= 26_138, "Expected >= 26,138 explored edges, got \(report.edgesExplored)")
 
-        // All 5 projected verdicts must be reached
+        // All 9 projected verdicts (ready, restricted, and all 7 non-cancelled block reasons) must be reached
         let expectedVerdicts: Set<DiagnosticVerdict> = [
             .ready,
             .restricted,
             .blocked(.unreachable),
             .blocked(.httpOnlyPort),
+            .blocked(.authRequired),
+            .blocked(.egressBlocked),
+            .blocked(.internetFailed),
+            .blocked(.policyViolation),
             .blocked(.originalAppRunning)
         ]
         #expect(report.reachedVerdicts == expectedVerdicts)
+
+        // Explicit fail-closed verdict reduction proofs (empty, partial, all-skipped, non-passing singleInstance)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: []) == .blocked(.internetFailed))
+        let partialPass = [
+            DiagnosticProbeResult(probe: .localProxyHandshake, severity: .pass, summary: "ok"),
+            DiagnosticProbeResult(probe: .singleInstance, severity: .pass, summary: "ok")
+        ]
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: partialPass) == .blocked(.internetFailed))
+        let allSkipped = DiagnosticProbeID.allCases.map {
+            DiagnosticProbeResult.skipped(probe: $0, summary: "skipped")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: allSkipped) == .blocked(.internetFailed))
+        let singleInstanceSkipped = DiagnosticProbeID.allCases.map { probe -> DiagnosticProbeResult in
+            if probe == .singleInstance {
+                return DiagnosticProbeResult.skipped(probe: probe, summary: "skipped")
+            }
+            return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: singleInstanceSkipped) == .blocked(.internetFailed))
+        let singleInstanceWarn = DiagnosticProbeID.allCases.map { probe -> DiagnosticProbeResult in
+            if probe == .singleInstance {
+                return DiagnosticProbeResult(probe: probe, severity: .warn, summary: "warn")
+            }
+            return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: singleInstanceWarn) == .blocked(.internetFailed))
+        let singleInstanceFail = DiagnosticProbeID.allCases.map { probe -> DiagnosticProbeResult in
+            if probe == .singleInstance {
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "conflict", blockReason: .originalAppRunning)
+            }
+            return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: singleInstanceFail) == .blocked(.originalAppRunning))
 
         // All critical adversarial paths genuinely explored
         #expect(report.staleCallbacksRejected > 0)
@@ -1486,6 +1568,10 @@ struct ExhaustiveBFSModelCheckerTests {
             .diagProbeComplete(.warn),
             .diagProbeComplete(.failUnreachable),
             .diagProbeComplete(.failHttpOnlyPort),
+            .diagProbeComplete(.failAuthRequired),
+            .diagProbeComplete(.failEgressBlocked),
+            .diagProbeComplete(.failInternetFailed),
+            .diagProbeComplete(.failPolicyViolation),
             .diagProbeComplete(.failOriginalAppRunning),
             .diagProbeComplete(.skipped),
             .diagFinishRun,
