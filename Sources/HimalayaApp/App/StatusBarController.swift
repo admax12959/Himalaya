@@ -104,7 +104,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             button.toolTip = "Himalaya"
             button.target = self
             button.action = #selector(togglePopover(_:))
-            // Single-trigger leftMouseUp prevents left-down / right-up double-flash (`DESIGN.md` §9.1).
+            // Single-trigger leftMouseUp prevents left-down / right-up double-flash.
             button.sendAction(on: [.leftMouseUp])
         }
         statusItem = item
@@ -271,7 +271,7 @@ private struct MenuBarPopoverView: View {
                 )
             }
 
-            // Inline error slot with Retry & Open Main Window (zero silent failure, DESIGN.md §9.1)
+            // Inline error slot with Retry & Open Main Window (zero silent failure)
             if let activeError, !activeError.isEmpty {
                 let isRetrying = antigravityViewModel.lastLaunchErrorMessage != nil
                     ? (antigravityViewModel.isBusy || isRunning)

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Terminate only this repo's build/Himalaya.app instance, package, launch, and verify liveness.
-# Host Safety Red Line (AGENTS.md §3): NEVER touches Antigravity.app or any user proxy process.
+# Host Safety Red Line (AGENTS.md): NEVER touches Antigravity.app or any user proxy process.
 set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"

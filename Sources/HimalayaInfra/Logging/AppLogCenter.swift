@@ -31,47 +31,132 @@ public struct AppLogSnapshot: Sendable, Equatable {
     }
 }
 
-/// Redacts sensitive credentials, query tokens, and Bearer headers before logging or persistence.
+/// Redacts sensitive credentials, query tokens, Bearer headers, home paths, and non-loopback IPv4 literals.
 public enum AppLogRedactor {
-    private static let urlCredentialsRegex: NSRegularExpression = {
-        // Matches scheme://userinfo@ (including scheme://user:pass@ and proxy URI credentials)
-        try! NSRegularExpression(
-            pattern: #"([A-Za-z][A-Za-z0-9+.-]*://)([^\s/@?#]+)@"#,
-            options: []
-        )
-    }()
-
-    private static let sensitiveQueryRegex: NSRegularExpression = {
-        // Matches ?token=..., &password=..., &api_key=..., &obfs-password=..., &secret=..., &auth=...
-        try! NSRegularExpression(
-            pattern: #"([?&](?:[A-Za-z0-9._-]*[_-])?(?:token|password|key|secret|auth)=)([^&#\s"'<>]+)"#,
-            options: [.caseInsensitive]
-        )
-    }()
-
-    private static let bearerTokenRegex: NSRegularExpression = {
-        try! NSRegularExpression(
-            pattern: #"\b(Bearer\s+)([^\s"';,]+)"#,
-            options: [.caseInsensitive]
-        )
-    }()
-
     public static func redact(_ message: String) -> String {
         guard !message.isEmpty else { return message }
-        var output = message
-        output = replace(in: output, using: urlCredentialsRegex, template: "$1***@")
-        output = replace(in: output, using: sensitiveQueryRegex, template: "$1***")
-        output = replace(in: output, using: bearerTokenRegex, template: "$1***")
+        // Compile-time validated Swift regex literals (zero runtime `try!` and zero non-Sendable static state).
+        var output = message.replacing(/([A-Za-z][A-Za-z0-9+.-]*:\/\/)([^\s\/@?#]+)@/) { match in
+            "\(match.output.1)***@"
+        }
+        output = output.replacing(
+            /([?&](?:[A-Za-z0-9._-]*[_-])?(?:token|password|key|secret|auth)=)([^&#\s"'<>]+)/.ignoresCase()
+        ) { match in
+            "\(match.output.1)***"
+        }
+        output = output.replacing(/\b(Bearer\s+)([^\s"';,]+)/.ignoresCase()) { match in
+            "\(match.output.1)***"
+        }
         return output
     }
 
-    private static func replace(
-        in input: String,
-        using regex: NSRegularExpression,
-        template: String
+    /// Replaces `homePath` with `~` only on strict path boundaries so `/home/al` never mangles `/home/alice`.
+    public static func redactHomePath(_ message: String, homePath: String) -> String {
+        let trimmed = homePath.hasSuffix("/") && homePath.count > 1
+            ? String(homePath.dropLast())
+            : homePath
+        guard !message.isEmpty, !trimmed.isEmpty, trimmed != "/" else { return message }
+
+        var result = ""
+        var cursor = message.startIndex
+        while let range = message.range(of: trimmed, range: cursor..<message.endIndex) {
+            let isLeadingBoundary: Bool
+            if range.lowerBound == message.startIndex {
+                isLeadingBoundary = true
+            } else {
+                let prevChar = message[message.index(before: range.lowerBound)]
+                isLeadingBoundary = prevChar.isWhitespace
+                    || prevChar == "="
+                    || prevChar == ":"
+                    || prevChar == "\""
+                    || prevChar == "'"
+                    || prevChar == ","
+                    || prevChar == ";"
+                    || prevChar == "("
+                    || prevChar == "["
+                    || prevChar == "{"
+            }
+
+            let after = range.upperBound
+            let isTrailingBoundary: Bool
+            if after == message.endIndex {
+                isTrailingBoundary = true
+            } else {
+                let nextChar = message[after]
+                isTrailingBoundary = nextChar == "/"
+                    || nextChar.isWhitespace
+                    || nextChar == "\""
+                    || nextChar == "'"
+                    || nextChar == ","
+                    || nextChar == ";"
+                    || nextChar == ")"
+                    || nextChar == "]"
+                    || nextChar == "}"
+                    || nextChar == ":"
+            }
+
+            if isLeadingBoundary && isTrailingBoundary {
+                result.append(contentsOf: message[cursor..<range.lowerBound])
+                result.append("~")
+            } else {
+                result.append(contentsOf: message[cursor..<range.upperBound])
+            }
+            cursor = range.upperBound
+        }
+        result.append(contentsOf: message[cursor..<message.endIndex])
+        return result
+    }
+
+    /// Redacts valid non-loopback IPv4 literals while preserving `127.x.x.x` and `0.0.0.0`.
+    public static func redactNonLoopbackIPv4(
+        _ message: String,
+        placeholder: String = "<redacted-ip>"
     ) -> String {
-        let range = NSRange(input.startIndex..<input.endIndex, in: input)
-        return regex.stringByReplacingMatches(in: input, options: [], range: range, withTemplate: template)
+        guard !message.isEmpty else { return message }
+        var result = ""
+        var cursor = message.startIndex
+
+        for match in message.matches(of: /\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3}/) {
+            let range = match.range
+            let beforeOK: Bool
+            if range.lowerBound == message.startIndex {
+                beforeOK = true
+            } else {
+                let prev = message[message.index(before: range.lowerBound)]
+                beforeOK = !(prev.isASCII && (prev.isLetter || prev.isNumber || prev == "_" || prev == "."))
+            }
+
+            let afterOK: Bool
+            if range.upperBound == message.endIndex {
+                afterOK = true
+            } else {
+                let next = message[range.upperBound]
+                if next.isASCII && (next.isLetter || next.isNumber || next == "_") {
+                    afterOK = false
+                } else if next == "." {
+                    let afterDot = message.index(after: range.upperBound)
+                    afterOK = afterDot == message.endIndex || !(message[afterDot].isASCII && message[afterDot].isNumber)
+                } else {
+                    afterOK = true
+                }
+            }
+
+            let candidate = String(message[range])
+            let octets = candidate.split(separator: ".").compactMap { Int($0) }
+            let shouldRedact = beforeOK
+                && afterOK
+                && octets.count == 4
+                && octets.allSatisfy { $0 >= 0 && $0 <= 255 }
+                && octets[0] != 127
+                && candidate != "0.0.0.0"
+
+            result.append(contentsOf: message[cursor..<range.lowerBound])
+            result.append(shouldRedact ? placeholder : candidate)
+            cursor = range.upperBound
+        }
+
+        result.append(contentsOf: message[cursor..<message.endIndex])
+        return result
     }
 }
 

@@ -308,7 +308,7 @@ private struct LogsFilterBarView: View {
 }
 
 /// Filter menu pill with accent-tinted active state and independent trailing `×` reset button
-/// mounted via `.overlay(alignment: .trailing)` (`DESIGN.md` §8.1).
+/// mounted via `.overlay(alignment: .trailing)`.
 private struct LogsFilterMenuPill<MenuContent: View>: View {
     let title: String
     let isActive: Bool
@@ -654,7 +654,7 @@ private struct LogsStreamCardView: View {
     }
 }
 
-/// Floating `24pt` capsule pill shown when scroll-follow is paused and new logs arrive (`DESIGN.md` §8.1).
+/// Floating `24pt` capsule pill shown when scroll-follow is paused and new logs arrive.
 /// Strictly follows 5-step modifier order (`24pt` visual capsule -> `.background` -> `.overlay` with
 /// solid-surface `HimalayaFocusRing` -> `44pt` invisible hit target -> `.focusEffectDisabled()`).
 private struct LogsScrollToTopPill: View {

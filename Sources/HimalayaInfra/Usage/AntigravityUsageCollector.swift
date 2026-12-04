@@ -548,7 +548,7 @@ public actor AntigravityUsageCollector {
                     case .directory:
                         break
                     case .rejectedSymlink:
-                        Self.logger.warning("Rejected symlinked brain session directory \(convID, privacy: .public)")
+                        Self.logger.warning("Rejected symlinked brain session directory \(convID, privacy: .private)")
                         continue
                     case .error(let code) where code == EACCES || code == EPERM:
                         result.recordPermissionDenied(convDir.path)
@@ -584,7 +584,7 @@ public actor AntigravityUsageCollector {
                         result.transcripts.append(DiscoveredTranscript(url: fullURL, conversationID: convID))
                     case .rejectedSymlink, .rejectedNonRegular:
                         Self.logger.warning(
-                            "Rejected non-regular/symlink transcript_full.jsonl for \(convID, privacy: .public)"
+                            "Rejected non-regular/symlink transcript_full.jsonl for \(convID, privacy: .private)"
                         )
                     case .error(let code) where code == EACCES || code == EPERM:
                         result.recordPermissionDenied(fullURL.path)
@@ -595,7 +595,7 @@ public actor AntigravityUsageCollector {
                             result.transcripts.append(DiscoveredTranscript(url: compactURL, conversationID: convID))
                         case .rejectedSymlink, .rejectedNonRegular:
                             Self.logger.warning(
-                                "Rejected non-regular/symlink transcript.jsonl for \(convID, privacy: .public)"
+                                "Rejected non-regular/symlink transcript.jsonl for \(convID, privacy: .private)"
                             )
                         case .error(let code) where code == EACCES || code == EPERM:
                             result.recordPermissionDenied(compactURL.path)

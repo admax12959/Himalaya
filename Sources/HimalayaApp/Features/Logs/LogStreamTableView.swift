@@ -165,7 +165,7 @@ struct LogStreamTableView: NSViewRepresentable {
             let removedTailCount: Int
         }
 
-        /// Strict 2.0pt auto-follow anchor threshold (`DESIGN.md` §8.1).
+        /// Strict 2.0pt auto-follow anchor threshold.
         private static let topPinThreshold: CGFloat = 2.0
         private static let maxIncrementalInsertDelta: Int = 64
 
