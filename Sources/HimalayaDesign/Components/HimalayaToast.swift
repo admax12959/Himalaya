@@ -74,7 +74,7 @@ public final class HimalayaToastCenter {
         self.presentsPanel = presentsPanel
     }
 
-    /// CJK-weighted dynamic dwell time (`DESIGN.md` §7.3):
+    /// CJK-weighted dynamic dwell time:
     /// CJK/Kana/Hangul scalar = `1.0` unit, ASCII/other = `0.5` unit;
     /// `min(6.0, max(1.5, 1.0 + units * 0.08))`; toasts with an action stay `5.0s`.
     public nonisolated static func computeDuration(message: String, hasAction: Bool) -> Double {
@@ -201,7 +201,7 @@ public final class HimalayaToastCenter {
         syncPanelPresentation()
     }
 
-    /// Hover Linger (`DESIGN.md` §7.3): pauses all countdowns on pointer enter;
+    /// Hover Linger: pauses all countdowns on pointer enter;
     /// schedules a `1.0s` linger countdown for non-loading toasts on pointer exit.
     public func setHovering(_ hovering: Bool) {
         let nextState: ToastHoverState = hovering ? .hovering : .idle

@@ -1074,7 +1074,7 @@ public final class AppUpdateViewModel {
         let stageChanged = progressSnapshot?.stage != snapshot.stage
         let indeterminateChanged = isProgressIndeterminate != snapshot.isIndeterminate
 
-        // 1% quantized UI publish throttling (`DESIGN.md` §6.2) to prevent raw byte-tick redraw storms.
+        // 1% quantized UI publish throttling to prevent raw byte-tick redraw storms.
         guard stageChanged || indeterminateChanged || nextPercent > currentPercent else {
             return
         }

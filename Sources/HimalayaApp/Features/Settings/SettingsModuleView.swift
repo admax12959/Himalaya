@@ -396,7 +396,7 @@ private struct SettingsUpdatesCardView: View {
     }
 }
 
-/// Strictly zero-displacement single-line update status row (`DESIGN.md` §6.3, P0-2):
+/// Strictly zero-displacement single-line update status row:
 /// - Left: constant `Version` label (`13pt medium`, `rowMin = 48pt` homogeneous with sibling setting rows).
 /// - Right: monospaced status text (`height: 18`, `.settingsUpdateVersion`) + `minWidth: 112` action slot
 ///   (`.settingsUpdateAction`, Retry on failure, `isDisabled: viewModel.isBusy` across non-cancel branches).

@@ -133,7 +133,7 @@ public final class AntigravityViewModel {
     }
 
     /// App termination hook (`HimalayaApp.swift`): cancels only pending diagnostics, gate, and Homebrew tasks.
-    /// Hard Host Safety Red Line (`AGENTS.md` §3): NEVER terminates any launched original Antigravity.app process.
+    /// Hard Host Safety Red Line (`AGENTS.md`): NEVER terminates any launched original Antigravity.app process.
     public func handleApplicationWillTerminate() {
         launchEpoch &+= 1
         pendingLaunchSourceApp = nil

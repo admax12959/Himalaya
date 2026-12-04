@@ -19,7 +19,7 @@ public enum LogEntryCopyFeedback: Equatable, Sendable {
     case copied(UInt64)
 }
 
-/// Explicit two-step in-place clear confirmation FSM (`DESIGN.md` §8.2: 3.0s countdown, zero modal).
+/// Explicit two-step in-place clear confirmation FSM (3.0s countdown, zero modal).
 public enum LogsClearMachine: Equatable, Sendable {
     case idle
     case confirmingClear(remainingSeconds: Int)

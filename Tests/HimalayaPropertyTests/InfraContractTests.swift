@@ -1454,9 +1454,9 @@ struct InfraContractTests {
         #expect(chunkedHead.isChunked)
         #expect(chunkedHead.contentLength == nil)
 
-        let chunkedPayload = Data("5;ext=1\r\nip=1.\r\n4\r\n2.3.\r\n1\r\n4\r\n0\r\n\r\n".utf8)
+        let chunkedPayload = Data("5;ext=1\r\nip=19\r\n5\r\n2.0.2\r\n2\r\n.4\r\n0\r\n\r\n".utf8)
         let decoded = try Socks5hHTTPSClient.decodeChunkedBody(chunkedPayload, maxBytes: 1024)
-        #expect(decoded == .complete(Data("ip=1.2.3.4".utf8)))
+        #expect(decoded == .complete(Data("ip=192.0.2.4".utf8)))
         #expect(try Socks5hHTTPSClient.decodeChunkedBody(Data("5\r\nabc".utf8), maxBytes: 1024) == .incomplete)
         #expect(throws: HTTPClientError.responseTooLarge(limit: 4)) {
             _ = try Socks5hHTTPSClient.decodeChunkedBody(chunkedPayload, maxBytes: 4)

@@ -7,7 +7,7 @@ import SwiftUI
 
 /// Real-window macOS GUI + DisplayLink automated smoke engine (`--gui-smoke`).
 ///
-/// Host Safety Red Line (`AGENTS.md` §3):
+/// Host Safety Red Line (`AGENTS.md`):
 /// - Runs strictly with `enableIO: false`, `enableDiskPersistence: false`, sandbox-isolated
 ///   `OriginalAppConflictDetector`, and deterministic offline `SmokeMockDiagnosticsService`.
 /// - NEVER touches `/Applications/Antigravity.app`, LaunchAgents, host processes, user proxy services, or disk config.
@@ -1041,7 +1041,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                 usageRequestsFailures.append("Usage Requests tab did not mount UsageRequestScrollView")
             } else {
                 for sv in reqScrollViews where sv.hasHorizontalScroller {
-                    usageRequestsFailures.append("UsageRequestScrollView unexpectedly enabled horizontal scrolling (DESIGN.md §9.3)")
+                    usageRequestsFailures.append("UsageRequestScrollView unexpectedly enabled horizontal scrolling")
                 }
             }
         }

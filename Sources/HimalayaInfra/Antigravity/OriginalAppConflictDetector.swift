@@ -112,7 +112,7 @@ public struct OriginalAppConflictResult: Sendable, Equatable, Hashable {
 
 /// Strictly read-only single-instance conflict detector for original `Antigravity.app`.
 ///
-/// Hard Host Safety guarantees (`AGENTS.md` §3):
+/// Hard Host Safety guarantees (`AGENTS.md`):
 /// - Strictly read-only: NEVER deletes, creates, or modifies `SingletonLock`.
 /// - NEVER terminates or signals any process (only probes liveness via `kill(pid, 0)`).
 /// - Requires explicit dependency injection in `init(...)` so unit tests, E2E tests, and

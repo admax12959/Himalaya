@@ -1,0 +1,529 @@
+import Foundation
+import Testing
+import HimalayaInfra
+
+@Suite("Architecture, Privacy, Host Safety & App-Wide Design Contracts")
+struct ArchitectureAndSafetyContractTests {
+
+    private var repoRoot: URL {
+        URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+    }
+
+    private func swiftFilesRecursively(in relativePath: String) throws -> [URL] {
+        let dir = repoRoot.appendingPathComponent(relativePath).resolvingSymlinksInPath()
+        let enumerator = FileManager.default.enumerator(
+            at: dir,
+            includingPropertiesForKeys: [.isRegularFileKey],
+            options: [.skipsHiddenFiles]
+        )
+        var result: [URL] = []
+        while let url = enumerator?.nextObject() as? URL {
+            if url.pathExtension == "swift" {
+                result.append(url)
+            }
+        }
+        return result.sorted { $0.path < $1.path }
+    }
+
+    private func nonCommentLines(in source: String) -> [(lineNumber: Int, text: String)] {
+        source.components(separatedBy: .newlines).enumerated().compactMap { index, line in
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            if trimmed.hasPrefix("//") || trimmed.hasPrefix("/*") || trimmed.hasPrefix("*") {
+                return nil
+            }
+            return (index + 1, line)
+        }
+    }
+
+    private func relativePath(of url: URL) -> String {
+        let resolvedRoot = repoRoot.resolvingSymlinksInPath().path + "/"
+        return url.resolvingSymlinksInPath().path.replacingOccurrences(of: resolvedRoot, with: "")
+    }
+
+    // MARK: - 1. Module-Agnostic Shell
+
+    @Test("Shell layer never hardcodes business feature ViewModels or ModuleViews")
+    func verifyModuleAgnosticShell() throws {
+        let shellFiles = try swiftFilesRecursively(in: "Sources/HimalayaApp/Shell")
+        #expect(!shellFiles.isEmpty)
+
+        let forbiddenSymbols = [
+            "ProxyHubViewModel",
+            "ProxyHubModuleView",
+            "AntigravityViewModel",
+            "AntigravityModuleView",
+            "UsageViewModel",
+            "UsageModuleView",
+            "LogsViewModel",
+            "LogsModuleView",
+            "AppUpdateViewModel",
+            "SettingsModuleView"
+        ]
+
+        var violations: [String] = []
+        for file in shellFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: source) {
+                for symbol in forbiddenSymbols where line.contains(symbol) {
+                    violations.append("\(rel):\(lineNo): references \(symbol)")
+                }
+            }
+        }
+
+        #expect(
+            violations.isEmpty,
+            "Shell must remain module-agnostic (attach features via WorkspaceModule only): \(violations.joined(separator: "; "))"
+        )
+    }
+
+    // MARK: - 2. ProxyConfig Single Source of Truth
+
+    @Test("Downstream feature views do not own duplicate ProxyConfig state or external proxy cards")
+    func verifyProxyConfigSingleSourceOfTruth() throws {
+        let downstreamDirs = [
+            "Sources/HimalayaApp/Features/Antigravity",
+            "Sources/HimalayaApp/Features/Usage",
+            "Sources/HimalayaApp/Features/Logs",
+            "Sources/HimalayaApp/Features/Settings"
+        ]
+        let stateProxyRegex = try NSRegularExpression(pattern: #"@State\b.*\bProxyConfig\b"#)
+        var violations: [String] = []
+
+        for dir in downstreamDirs {
+            for file in try swiftFilesRecursively(in: dir) {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                let rel = relativePath(of: file)
+                for (lineNo, line) in nonCommentLines(in: source) {
+                    let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                    if stateProxyRegex.firstMatch(in: line, range: nsRange) != nil {
+                        violations.append("\(rel):\(lineNo): owns local @State ProxyConfig")
+                    }
+                    if line.contains("ProxyHubExternalCard(") {
+                        violations.append("\(rel):\(lineNo): duplicates ProxyHubExternalCard")
+                    }
+                }
+            }
+        }
+
+        #expect(
+            violations.isEmpty,
+            "ProxyHubViewModel is the single source of truth for ProxyConfig: \(violations.joined(separator: "; "))"
+        )
+    }
+
+    // MARK: - 3. Explicit State Machines & 7-Machine Formal Spec Sync
+
+    @Test("ViewModels forbid loose lifecycle booleans and all 7 core state machines stay synced across Code, BFS, and TLA+")
+    func verifyExplicitStateMachinesAndFormalSync() throws {
+        let appFiles = try swiftFilesRecursively(in: "Sources/HimalayaApp")
+        let vmFiles = appFiles.filter { $0.lastPathComponent.contains("ViewModel") }
+        #expect(vmFiles.count >= 5)
+
+        let looseBoolRegex = try NSRegularExpression(
+            pattern: #"\bvar\s+(isLoading|isReady|hasError)\s*[:=]"#
+        )
+        let hoverBoolRegex = try NSRegularExpression(
+            pattern: #"\bvar\s+(isTriggerHovered|isCardHovered)\b"#
+        )
+
+        var violations: [String] = []
+        for file in vmFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: source) {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if looseBoolRegex.firstMatch(in: line, range: nsRange) != nil {
+                    violations.append("\(rel):\(lineNo): loose lifecycle boolean flag")
+                }
+            }
+        }
+
+        let uiFiles = appFiles + (try swiftFilesRecursively(in: "Sources/HimalayaDesign"))
+        for file in uiFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: source) {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if hoverBoolRegex.firstMatch(in: line, range: nsRange) != nil {
+                    violations.append("\(rel):\(lineNo): loose hover boolean pair (use PopoverHoverPhase)")
+                }
+            }
+        }
+
+        #expect(
+            violations.isEmpty,
+            "Implicit boolean state machines are forbidden: \(violations.joined(separator: "; "))"
+        )
+
+        let coreMachines = [
+            "LaunchGateMachine",
+            "NetworkDiagnosticsMachine",
+            "SidebarMachine",
+            "AppPresentationPolicyMachine",
+            "UsageTelemetryMachine",
+            "PricingCatalogMachine",
+            "AppUpdateMachine"
+        ]
+        let coreSources = try swiftFilesRecursively(in: "Sources/HimalayaCore")
+            .map { try String(contentsOf: $0, encoding: .utf8) }
+            .joined(separator: "\n")
+        let bfsSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Tests/HimalayaFormalTests/ExhaustiveBFSModelCheckerTests.swift"),
+            encoding: .utf8
+        )
+        let tlaSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("specs/HimalayaMachines.tla"),
+            encoding: .utf8
+        )
+
+        for machine in coreMachines {
+            #expect(coreSources.contains("enum \(machine)") || coreSources.contains("struct \(machine)"), "Missing \(machine) in HimalayaCore")
+            #expect(bfsSource.contains(machine), "Missing \(machine) in ExhaustiveBFSModelCheckerTests.swift")
+            #expect(tlaSource.contains(machine), "Missing \(machine) in specs/HimalayaMachines.tla")
+        }
+    }
+
+    // MARK: - 4. CFNetwork & SOCKS5h Anti-Bypass Static Invariants
+
+    @Test("Sources enforce CFNetwork fail-closed proxyConfigurations and zero nw_parameters_create_secure_tcp disable sentinel")
+    func verifyCFNetworkAndSocks5hAntiBypass() throws {
+        let sourceFiles = try swiftFilesRecursively(in: "Sources")
+        var violations: [String] = []
+
+        for file in sourceFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            let codeLines = nonCommentLines(in: source)
+            let codeOnly = codeLines.map(\.text).joined(separator: "\n")
+
+            if codeOnly.contains("proxyConfigurations") {
+                if !codeOnly.contains("allowFailover = false") {
+                    violations.append("\(rel): uses proxyConfigurations without allowFailover = false")
+                }
+                if !codeOnly.contains("waitsForConnectivity = false") {
+                    violations.append("\(rel): uses proxyConfigurations without waitsForConnectivity = false")
+                }
+                if codeOnly.contains("allowFailover = true") {
+                    violations.append("\(rel): sets allowFailover = true")
+                }
+            }
+
+            for (lineNo, line) in codeLines {
+                if line.contains("nw_parameters_create_secure_tcp") {
+                    violations.append("\(rel):\(lineNo): forbidden nw_parameters_create_secure_tcp bridge")
+                }
+            }
+        }
+
+        #expect(
+            violations.isEmpty,
+            "CFNetwork / SOCKS5h anti-bypass invariant violated: \(violations.joined(separator: "; "))"
+        )
+    }
+
+    // MARK: - 5. Zero Repo PII & Private Logging Hygiene
+
+    @Test("Repo contains zero host user paths, non-RFC5737 private/public IPs, or public logging of sensitive identifiers")
+    func verifyZeroRepoPIIAndPrivateLoggingHygiene() throws {
+        let hostHomePrefix = "/" + "Users" + "/"
+        var filesToScanForHostPaths: [URL] = []
+        filesToScanForHostPaths += try swiftFilesRecursively(in: "Sources")
+        filesToScanForHostPaths += try swiftFilesRecursively(in: "Tests")
+
+        let scriptsDir = repoRoot.appendingPathComponent("scripts")
+        if let scriptEntries = try? FileManager.default.contentsOfDirectory(
+            at: scriptsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            filesToScanForHostPaths += scriptEntries.filter {
+                $0.pathExtension == "sh" || $0.pathExtension == "swift"
+            }
+        }
+        for doc in ["README.md", "README.zh-CN.md", "AGENTS.md"] {
+            let url = repoRoot.appendingPathComponent(doc)
+            if FileManager.default.fileExists(atPath: url.path) {
+                filesToScanForHostPaths.append(url)
+            }
+        }
+
+        var pathViolations: [String] = []
+        for file in filesToScanForHostPaths {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (index, line) in content.components(separatedBy: .newlines).enumerated() {
+                if line.contains(hostHomePrefix) {
+                    pathViolations.append("\(rel):\(index + 1)")
+                }
+            }
+        }
+        #expect(
+            pathViolations.isEmpty,
+            "Host-specific user paths are forbidden in repo files: \(pathViolations.joined(separator: ", "))"
+        )
+
+        // Check for hardcoded non-RFC5737 IPv4 addresses in Sources/ and Tests/
+        let ipv4Regex = try NSRegularExpression(pattern: #"(?<![0-9.])(\d{1,3}\.\d{1,3}\.\d{1,3}\.\d{1,3})(?![0-9.])"#)
+        let allowedExactIPs: Set<String> = [
+            "127.0.0.1", "0.0.0.0", "255.255.255.255",
+            "1.1.1.1", "8.8.8.8",
+            "127.0.0.0", "10.0.0.0", "172.16.0.0", "192.168.0.0", "169.254.0.0"
+        ]
+        let allowedPrefixes = ["192.0.2.", "198.51.100.", "203.0.113."]
+        var ipViolations: [String] = []
+
+        for file in (try swiftFilesRecursively(in: "Sources")) + (try swiftFilesRecursively(in: "Tests")) {
+            if file.lastPathComponent == "ArchitectureAndSafetyContractTests.swift" { continue }
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: content) {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                for match in ipv4Regex.matches(in: line, range: nsRange) {
+                    guard let range = Range(match.range(at: 1), in: line) else { continue }
+                    let ip = String(line[range])
+                    let octets = ip.split(separator: ".").compactMap { Int($0) }
+                    guard octets.count == 4, octets.allSatisfy({ $0 >= 0 && $0 <= 255 }) else { continue }
+                    if octets[0] == 0 && ip != "0.0.0.0" {
+                        continue // 4-component semver strings like "0.5.1.2"
+                    }
+                    if allowedExactIPs.contains(ip) || allowedPrefixes.contains(where: { ip.hasPrefix($0) }) {
+                        continue
+                    }
+                    // Allow explicit RFC 1918/link-local unit tests for NoProxyMatcher CIDR rules
+                    if rel.contains("CorePropertyTests.swift") || rel.contains("NoProxyMatcher") {
+                        continue
+                    }
+                    ipViolations.append("\(rel):\(lineNo): \(ip)")
+                }
+            }
+        }
+        #expect(
+            ipViolations.isEmpty,
+            "Use RFC 5737 documentation IPs (192.0.2.x / 198.51.100.x / 203.0.113.x) or 127.0.0.1 instead of raw IPs: \(ipViolations.joined(separator: "; "))"
+        )
+
+        // os.Logger must never log sensitive identifiers with `privacy: .public`
+        let sensitivePublicLogRegex = try NSRegularExpression(
+            pattern: #"\\\([^)]*\b(convID|conversationID|sessionID|egressIP|publicIP|homeDirectory|homePath|brainDir|password|secret|apiKey|url\.path)\b[^)]*privacy:\s*\.public"#
+        )
+        var logViolations: [String] = []
+        for file in try swiftFilesRecursively(in: "Sources") {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: content) {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if sensitivePublicLogRegex.firstMatch(in: line, range: nsRange) != nil {
+                    logViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+        }
+        #expect(
+            logViolations.isEmpty,
+            "Sensitive identifiers must use privacy: .private in os.Logger: \(logViolations.joined(separator: "; "))"
+        )
+    }
+
+    // MARK: - 6. Hard Host Safety Red Lines in Code & Tests
+
+    @Test("Sources and Tests never invoke launchctl, touch LaunchAgents, or execute host Antigravity.app")
+    func verifyHostSafetyRedLinesInCodeAndTests() throws {
+        let launchctlToken = "launch" + "ctl"
+        let launchAgentsToken = "Launch" + "Agents"
+        let hostAppPath = "/Applications/" + "Antigravity.app"
+
+        var launchdViolations: [String] = []
+        for file in (try swiftFilesRecursively(in: "Sources")) + (try swiftFilesRecursively(in: "Tests")) {
+            if file.lastPathComponent == "ArchitectureAndSafetyContractTests.swift" { continue }
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: content) {
+                if line.contains(launchctlToken) || line.contains(launchAgentsToken) {
+                    launchdViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+        }
+        #expect(
+            launchdViolations.isEmpty,
+            "Sources and Tests must never invoke launchctl or touch LaunchAgents: \(launchdViolations.joined(separator: "; "))"
+        )
+
+        // Tests must never launch, signal, or open the real host /Applications/Antigravity.app
+        let dangerousTestOps = ["executableURL", "openApplication", "launchApplication", "kill(", "terminate(", "codesign"]
+        var hostExecViolations: [String] = []
+        for file in try swiftFilesRecursively(in: "Tests") {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: content) {
+                if line.contains(hostAppPath) && dangerousTestOps.contains(where: { line.contains($0) }) {
+                    hostExecViolations.append("\(rel):\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+                }
+            }
+        }
+        #expect(
+            hostExecViolations.isEmpty,
+            "Tests must target ephemeral MockTarget.app in temp dirs, never real host Antigravity.app: \(hostExecViolations.joined(separator: "; "))"
+        )
+    }
+
+    // MARK: - 7. App-Wide Design & Interaction Safety
+
+    @Test("Sources/HimalayaApp enforces zero .brightness/Canvas/subpixel-offset/borderlessButton, unified SheetChrome, destructive safety, theme-backed logs, and StatusBar contract")
+    func verifyAppWideDesignAndInteractionSafety() throws {
+        let appFiles = try swiftFilesRecursively(in: "Sources/HimalayaApp")
+        let canvasRegex = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])Canvas\s*[\(\{]"#)
+        let subpixelOffsetRegex = try NSRegularExpression(pattern: #"\.offset\([^)]*(?:x|y):\s*-?\d+\.\d+"#)
+        var styleViolations: [String] = []
+
+        for file in appFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: content) {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if line.contains(".brightness(") {
+                    styleViolations.append("\(rel):\(lineNo): forbidden .brightness(")
+                }
+                if canvasRegex.firstMatch(in: line, range: nsRange) != nil {
+                    styleViolations.append("\(rel):\(lineNo): forbidden Canvas (DisplayLink SIGTRAP hazard)")
+                }
+                if line.contains(".menuStyle(.borderlessButton)") {
+                    styleViolations.append("\(rel):\(lineNo): forbidden .menuStyle(.borderlessButton)")
+                }
+                if subpixelOffsetRegex.firstMatch(in: line, range: nsRange) != nil {
+                    styleViolations.append("\(rel):\(lineNo): forbidden non-integer .offset")
+                }
+            }
+
+            // Every *Sheet.swift must adopt HimalayaSheetChrome
+            if file.lastPathComponent.hasSuffix("Sheet.swift") {
+                #expect(
+                    content.contains("HimalayaSheetChrome("),
+                    "\(rel) must adopt unified HimalayaSheetChrome"
+                )
+            }
+
+            // Destructive buttons must never pair with .keyboardShortcut(.defaultAction)
+            let lines = content.components(separatedBy: .newlines)
+            for (idx, line) in lines.enumerated() where line.contains("HimalayaDestructiveButton") || line.contains("role: .destructive") {
+                let end = min(lines.count, idx + 12)
+                let window = lines[idx..<end].joined(separator: "\n")
+                if window.contains(".keyboardShortcut(.defaultAction)") {
+                    styleViolations.append("\(rel):\(idx + 1): destructive button paired with .defaultAction shortcut")
+                }
+            }
+        }
+
+        #expect(
+            styleViolations.isEmpty,
+            "App-wide visual/interaction safety contract violated: \(styleViolations.joined(separator: "; "))"
+        )
+
+        // LogStreamTableView must use theme tokens, never hardcoded sRGB literals
+        let logTableSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Logs/LogStreamTableView.swift"),
+            encoding: .utf8
+        )
+        #expect(!logTableSource.contains("srgbRed:"), "LogStreamTableView must derive palette from HimalayaTheme/HimalayaColor, not srgbRed literals")
+        #expect(!logTableSource.contains("Color(red:"), "LogStreamTableView must not hardcode Color(red:)")
+
+        // StatusBarController single-trigger leftMouseUp & immediate teardown on close
+        let statusBarSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/App/StatusBarController.swift"),
+            encoding: .utf8
+        )
+        #expect(statusBarSource.contains("sendAction(on: [.leftMouseUp])"))
+        #expect(statusBarSource.contains("popover?.contentViewController = nil"))
+    }
+
+    // MARK: - 8. Ablation-Hardened Recurring Failure-Mode Lints
+
+    @Test("App-wide recurring failure-mode guards: no duplicate RevealPhase, no ICU formatters, no inline Binding(, reduceMotion on animated views, zero try! across all Sources, and zero dangling DESIGN.md refs")
+    func verifyAblationHardenedFailureModeGuards() throws {
+        let appFiles = try swiftFilesRecursively(in: "Sources/HimalayaApp")
+        let allSourceFiles = try swiftFilesRecursively(in: "Sources")
+
+        let dupRevealRegex = try NSRegularExpression(pattern: #"\benum\s+[A-Za-z0-9_]*RevealPhase\b"#)
+        let icuFormatterRegex = try NSRegularExpression(pattern: #"\b(NumberFormatter|DateFormatter)\b"#)
+        let motionTokens = [".snappy(", ".smooth(", ".spring(", ".scaleEffect(", "repeatForever"]
+
+        var violations: [String] = []
+        for file in appFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            let codeLines = nonCommentLines(in: content)
+            let codeOnly = codeLines.map(\.text).joined(separator: "\n")
+
+            let usesMotion = motionTokens.contains { codeOnly.contains($0) }
+            if usesMotion && !codeOnly.contains("accessibilityReduceMotion") {
+                violations.append("\(rel): animated view missing accessibilityReduceMotion")
+            }
+
+            for (lineNo, line) in codeLines {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                if dupRevealRegex.firstMatch(in: line, range: nsRange) != nil {
+                    violations.append("\(rel):\(lineNo): duplicate RevealPhase enum (reuse HimalayaDesign.ProbingRevealPhase)")
+                }
+                if icuFormatterRegex.firstMatch(in: line, range: nsRange) != nil {
+                    violations.append("\(rel):\(lineNo): forbidden NumberFormatter/DateFormatter in HimalayaApp")
+                }
+                if line.contains("Binding(") {
+                    violations.append("\(rel):\(lineNo): forbidden inline Binding(get:set:)")
+                }
+            }
+        }
+
+        for file in allSourceFiles {
+            let content = try String(contentsOf: file, encoding: .utf8)
+            let rel = relativePath(of: file)
+            for (lineNo, line) in nonCommentLines(in: content) where line.contains("try!") {
+                violations.append("\(rel):\(lineNo): forbidden force-try (`try!`) in Sources")
+            }
+            if content.contains("DESIGN.md") {
+                violations.append("\(rel): dangling reference to deleted DESIGN.md")
+            }
+        }
+
+        #expect(
+            violations.isEmpty,
+            "Ablation-hardened recurring failure-mode guard violated: \(violations.joined(separator: "; "))"
+        )
+    }
+
+    @Test("AppLogRedactor enforces path-boundary home redaction and non-loopback IPv4 redaction")
+    func verifyAppLogRedactorHardenedPrimitives() {
+        let shortHome = "/" + "home" + "/al"
+        let siblingHome = "/" + "home" + "/alice/notes"
+        let exactHome = "\(shortHome)/Library/Logs"
+        #expect(AppLogRedactor.redactHomePath(exactHome, homePath: shortHome) == "~/Library/Logs")
+        #expect(AppLogRedactor.redactHomePath(siblingHome, homePath: shortHome) == siblingHome)
+        #expect(AppLogRedactor.redactHomePath("dir=\(shortHome) end", homePath: "\(shortHome)/") == "dir=~ end")
+
+        let text = "local=127.0.0.1 zero=0.0.0.0 egress=192.0.2.10. ver=v1.2.3.4 bad=999.1.1.1 peer=203.0.113.42:7897"
+        let redacted = AppLogRedactor.redactNonLoopbackIPv4(text)
+        #expect(redacted.contains("local=127.0.0.1"))
+        #expect(redacted.contains("zero=0.0.0.0"))
+        #expect(redacted.contains("egress=<redacted-ip>."))
+        #expect(redacted.contains("ver=v1.2.3.4"))
+        #expect(redacted.contains("bad=999.1.1.1"))
+        #expect(redacted.contains("peer=<redacted-ip>:7897"))
+        #expect(!redacted.contains("192.0.2.10"))
+        #expect(!redacted.contains("203.0.113.42"))
+    }
+
+    // MARK: - 9. Strict Swift 6 & Scripted Verification Gate
+
+    @Test("Package.swift, verify_all.sh, and CI enforce Swift 6 strict concurrency and -warnings-as-errors")
+    func verifyScriptAndCIStrictConcurrencyGate() throws {
+        let packageSource = try String(contentsOf: repoRoot.appendingPathComponent("Package.swift"), encoding: .utf8)
+        let verifyScript = try String(contentsOf: repoRoot.appendingPathComponent("scripts/verify_all.sh"), encoding: .utf8)
+        let ciWorkflow = try String(contentsOf: repoRoot.appendingPathComponent(".github/workflows/ci.yml"), encoding: .utf8)
+
+        #expect(packageSource.contains("swift-tools-version: 6.0"))
+        #expect(verifyScript.contains("swift build -Xswiftc -warnings-as-errors"))
+        #expect(verifyScript.contains("-warnings-as-errors"))
+        #expect(ciWorkflow.contains("scripts/verify_all.sh"))
+    }
+}
