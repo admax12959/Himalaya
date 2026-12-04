@@ -98,7 +98,7 @@ private struct SettingsAppearanceCardView: View {
         }
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "01", title: l10n.sectionAppearance)
+            HimalayaSectionHeader(l10n.sectionAppearance)
             ConcentricCard {
                 LabeledRow(l10n.themeLabel) {
                     HimalayaSegmentedControl(
@@ -242,7 +242,7 @@ private struct SettingsWorkspaceCardView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "02", title: l10n.sectionWorkspace)
+            HimalayaSectionHeader(l10n.sectionWorkspace)
             ConcentricCard {
                 HimalayaToggleRow(l10n.autoCollapseSidebar, isOn: $preferencesController.autoCollapseSidebar)
                 HimalayaRowDivider()
@@ -255,7 +255,7 @@ private struct SettingsWorkspaceCardView: View {
                 HimalayaErrorCardView(
                     title: l10n.launchAtLoginRevertedTitle,
                     summary: loginError,
-                    details: loginError,
+                    details: nil,
                     showDetailsLabel: l10n.showDetails,
                     hideDetailsLabel: l10n.hideDetails,
                     copyHelpText: l10n.copyError
@@ -330,7 +330,7 @@ private struct SettingsDataAndLogsCardView: View {
         ]
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "03", title: l10n.sectionDataAndLogs)
+            HimalayaSectionHeader(l10n.sectionDataAndLogs)
             ConcentricCard {
                 LabeledRow(l10n.settingsUsageRefreshInterval, helpText: l10n.usageRefreshIntervalHelp) {
                     HimalayaMenuButton(l10n.usageRefreshIntervalOptionLabel(currentInterval)) {
@@ -361,9 +361,27 @@ private struct SettingsUpdatesCardView: View {
     let viewModel: AppUpdateViewModel
     let l10n: L10n
 
+    private var visibleUpdateError: String? {
+        guard !viewModel.isChecking,
+              !viewModel.isDownloading,
+              !viewModel.isLaunchingRelaunchSwap,
+              !viewModel.isRelaunchScheduled else {
+            return nil
+        }
+        if let message = viewModel.errorMessage, !message.isEmpty {
+            return message
+        }
+        switch viewModel.state {
+        case .failed, .backoff:
+            return l10n.updateCheckFailedShort
+        default:
+            return nil
+        }
+    }
+
     var body: some View {
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "04", title: l10n.sectionUpdates)
+            HimalayaSectionHeader(l10n.sectionUpdates)
             ConcentricCard {
                 SettingsUpdateStatusRowView(
                     viewModel: viewModel,
@@ -392,14 +410,53 @@ private struct SettingsUpdatesCardView: View {
                     )
                 }
             }
+
+            if let updateError = visibleUpdateError {
+                HimalayaErrorCardView(
+                    title: l10n.updateCheckFailedShort,
+                    summary: updateError,
+                    details: nil,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError,
+                    retryTitle: l10n.retry,
+                    isRetrying: viewModel.isChecking,
+                    onRetry: {
+                        viewModel.checkForUpdates()
+                    }
+                )
+                .padding(.top, 8)
+            }
+        }
+    }
+}
+
+private enum SettingsUpdateRowWidthTier: Equatable, Sendable {
+    case regular
+    case compact
+
+    static let breakpoint: CGFloat = 420
+    static let hysteresisHalfBand: CGFloat = 7
+
+    static func classify(width: CGFloat) -> SettingsUpdateRowWidthTier {
+        width < breakpoint ? .compact : .regular
+    }
+
+    static func classify(width: CGFloat, current: SettingsUpdateRowWidthTier) -> SettingsUpdateRowWidthTier {
+        switch current {
+        case .regular:
+            return width < (breakpoint - hysteresisHalfBand) ? .compact : .regular
+        case .compact:
+            return width >= (breakpoint + hysteresisHalfBand) ? .regular : .compact
         }
     }
 }
 
 /// Strictly zero-displacement single-line update status row:
-/// - Left: constant `Version` label (`13pt medium`, `rowMin = 48pt` homogeneous with sibling setting rows).
+/// - Left: constant `Version` label (`13pt medium`, `rowMin = 48pt` homogeneous with sibling setting rows;
+///   collapses cleanly under `< 420pt` with hysteresis so version numbers never crush into `2...`).
 /// - Right: monospaced status text (`height: 18`, `.settingsUpdateVersion`) + `minWidth: 112` action slot
-///   (`.settingsUpdateAction`, Retry on failure, `isDisabled: viewModel.isBusy` across non-cancel branches).
+///   (`.settingsUpdateAction`, Retry on failure, width-locked Cancel while checking past 150ms gate).
 /// - Bottom inner rail: `2pt` progress track overlaid via `.overlay(alignment: .bottom)` toggled exclusively
 ///   by `.opacity(isDownloading ? 1 : 0)` for `0.0pt` vertical displacement across all 7 FSM states.
 private struct SettingsUpdateStatusRowView: View {
@@ -411,6 +468,11 @@ private struct SettingsUpdateStatusRowView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
 
+    @State private var widthTier: SettingsUpdateRowWidthTier = .regular
+    @State private var hasMeasuredWidth = false
+    @State private var checkRevealPhase: ProbingRevealPhase = .hidden
+    @State private var checkSessionCounter: UInt64 = 0
+
     private struct StatusPresentation {
         let text: String
         let color: Color
@@ -419,11 +481,19 @@ private struct SettingsUpdateStatusRowView: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let statusPresentation = Self.statusLine(for: viewModel, l10n: l10n, isDark: isDark, accent: theme.accent)
+        let isCompactWidth = widthTier == .compact
+        let statusPresentation = Self.statusLine(
+            for: viewModel,
+            l10n: l10n,
+            isDark: isDark,
+            accent: theme.accent,
+            isCompactWidth: isCompactWidth
+        )
         let isDownloading = viewModel.isDownloading
             || viewModel.isLaunchingRelaunchSwap
             || viewModel.isRelaunchScheduled
         let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
+        let showCheckingCancel = viewModel.isChecking && checkRevealPhase.isRevealed(for: checkSessionCounter)
         let showsRetryButton: Bool = {
             switch viewModel.state {
             case .failed, .backoff:
@@ -435,19 +505,25 @@ private struct SettingsUpdateStatusRowView: View {
             }
         }()
 
-        HStack(alignment: .center, spacing: 12) {
-            Text(l10n.settingsVersionLabel)
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                .lineLimit(1)
-                .layoutPriority(1)
+        HStack(alignment: .center, spacing: isCompactWidth ? 6 : 12) {
+            if !isCompactWidth {
+                Text(l10n.settingsVersionLabel)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                    .layoutPriority(1)
 
-            Spacer(minLength: 8)
+                Spacer(minLength: 8)
+            }
 
-            HStack(alignment: .center, spacing: 10) {
-                statusTextView(presentation: statusPresentation)
+            HStack(alignment: .center, spacing: isCompactWidth ? 6 : 10) {
+                statusTextView(presentation: statusPresentation, isCompactWidth: isCompactWidth)
                     .accessibilityIdentifier("settings.updates.versionText")
                     .smokeLayoutReport(.settingsUpdateVersion, using: smokeLayoutProbe)
+
+                if isCompactWidth {
+                    Spacer(minLength: 4)
+                }
 
                 HStack(spacing: 6) {
                     if viewModel.hasSupersedingUpdate, let stagedTag = viewModel.stagedManifest?.release.tagName {
@@ -459,20 +535,33 @@ private struct SettingsUpdateStatusRowView: View {
                             viewModel.relaunchToApplyStagedUpdate()
                         }
                     } else if hasStagedBundle && !isDownloading {
-                        HimalayaIconButton(
-                            systemImage: "arrow.triangle.2.circlepath",
-                            helpText: l10n.checkForUpdates,
-                            isLoading: viewModel.isChecking,
-                            isDisabled: viewModel.isBusy
-                        ) {
-                            viewModel.checkForUpdates()
+                        if showCheckingCancel {
+                            HimalayaIconButton(
+                                systemImage: "xmark",
+                                helpText: l10n.cancelUpdate,
+                                isDisabled: false
+                            ) {
+                                viewModel.cancelActiveUpdate()
+                            }
+                        } else {
+                            HimalayaIconButton(
+                                systemImage: "arrow.triangle.2.circlepath",
+                                helpText: l10n.checkForUpdates,
+                                isLoading: viewModel.isChecking,
+                                isDisabled: viewModel.isBusy && !viewModel.isChecking
+                            ) {
+                                if viewModel.isChecking {
+                                    viewModel.cancelActiveUpdate()
+                                } else {
+                                    viewModel.checkForUpdates()
+                                }
+                            }
                         }
                     }
 
                     // Right action slot anchored to minWidth: 112pt, alignment: .trailing (P0-2).
-                    // Keeping the active trigger label invariant during in-flight checks (Retry stays Retry,
-                    // Check for Updates stays Check for Updates) prevents button elongation & status crowding
-                    // without inflating narrow non-Chinese layouts to Download & Update width.
+                    // Width-locked Check/Retry <-> Cancel button exposes liveness cancellation while checking
+                    // with strict 0.0pt horizontal displacement across idle <-> checking and failed <-> retrying.
                     ZStack(alignment: .trailing) {
                         if viewModel.isDownloading {
                             HimalayaSecondaryButton(
@@ -519,23 +608,29 @@ private struct SettingsUpdateStatusRowView: View {
                                 viewModel.installAvailableUpdate()
                             }
                         } else if showsRetryButton {
-                            HimalayaSecondaryButton(
-                                l10n.retry,
-                                systemImage: "arrow.clockwise",
-                                isLoading: viewModel.isChecking,
-                                isDisabled: viewModel.isBusy
-                            ) {
-                                viewModel.checkForUpdates()
-                            }
+                            SettingsUpdateCheckActionButton(
+                                idleLabel: l10n.retry,
+                                idleSymbol: "arrow.clockwise",
+                                cancelLabel: l10n.cancel,
+                                cancelAccessibilityLabel: l10n.cancelUpdate,
+                                isChecking: viewModel.isChecking,
+                                isCancelingMode: showCheckingCancel,
+                                isDisabled: viewModel.isBusy && !viewModel.isChecking,
+                                onTrigger: { viewModel.checkForUpdates() },
+                                onCancel: { viewModel.cancelActiveUpdate() }
+                            )
                         } else {
-                            HimalayaSecondaryButton(
-                                l10n.checkForUpdates,
-                                systemImage: "arrow.triangle.2.circlepath",
-                                isLoading: viewModel.isChecking,
-                                isDisabled: viewModel.isBusy
-                            ) {
-                                viewModel.checkForUpdates()
-                            }
+                            SettingsUpdateCheckActionButton(
+                                idleLabel: l10n.checkForUpdates,
+                                idleSymbol: "arrow.triangle.2.circlepath",
+                                cancelLabel: l10n.cancel,
+                                cancelAccessibilityLabel: l10n.cancelUpdate,
+                                isChecking: viewModel.isChecking,
+                                isCancelingMode: showCheckingCancel,
+                                isDisabled: viewModel.isBusy && !viewModel.isChecking,
+                                onTrigger: { viewModel.checkForUpdates() },
+                                onCancel: { viewModel.cancelActiveUpdate() }
+                            )
                         }
                     }
                     .frame(minWidth: 112, alignment: .trailing)
@@ -568,20 +663,57 @@ private struct SettingsUpdateStatusRowView: View {
             .accessibilityHidden(!isDownloading)
             .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isDownloading)
         }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let next: SettingsUpdateRowWidthTier
+            if hasMeasuredWidth {
+                next = SettingsUpdateRowWidthTier.classify(width: width, current: widthTier)
+            } else {
+                hasMeasuredWidth = true
+                next = SettingsUpdateRowWidthTier.classify(width: width)
+            }
+            if widthTier != next {
+                widthTier = next
+            }
+        }
+        .task(id: viewModel.isChecking) {
+            await updateCheckRevealPhase(isChecking: viewModel.isChecking)
+        }
         .accessibilityIdentifier("settings.updates.statusRow")
         .smokeLayoutReport(.settingsUpdateRow, using: smokeLayoutProbe)
     }
 
+    private func updateCheckRevealPhase(isChecking: Bool) async {
+        guard isChecking else {
+            checkRevealPhase = .hidden
+            return
+        }
+        checkSessionCounter &+= 1
+        let session = checkSessionCounter
+        checkRevealPhase = .waiting(taskID: session)
+        do {
+            try await Task.sleep(for: .milliseconds(150))
+        } catch {
+            return
+        }
+        if !Task.isCancelled && viewModel.isChecking && checkSessionCounter == session {
+            checkRevealPhase = .revealed(taskID: session)
+        }
+    }
+
     @ViewBuilder
-    private func statusTextView(presentation: StatusPresentation) -> some View {
+    private func statusTextView(presentation: StatusPresentation, isCompactWidth: Bool) -> some View {
         let label = Text(verbatim: presentation.text)
             .font(.system(size: 12, weight: .medium, design: .monospaced))
             .monospacedDigit()
             .contentTransition(reduceMotion ? .identity : .numericText())
             .foregroundStyle(presentation.color)
             .lineLimit(1)
+            .minimumScaleFactor(isCompactWidth ? 0.85 : 1.0)
             .truncationMode(.tail)
-            .frame(height: 18, alignment: .trailing)
+            .frame(height: 18, alignment: isCompactWidth ? .leading : .trailing)
             .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: presentation.text)
 
         if let helpText = presentation.helpText, !helpText.isEmpty {
@@ -595,7 +727,8 @@ private struct SettingsUpdateStatusRowView: View {
         for viewModel: AppUpdateViewModel,
         l10n: L10n,
         isDark: Bool,
-        accent: Color
+        accent: Color,
+        isCompactWidth: Bool
     ) -> StatusPresentation {
         let ver = viewModel.currentVersion
         if viewModel.isRelaunchScheduled {
@@ -619,7 +752,7 @@ private struct SettingsUpdateStatusRowView: View {
         }
         if viewModel.isChecking {
             return StatusPresentation(
-                text: "\(ver) · \(l10n.updateCheckingShort)",
+                text: isCompactWidth ? ver : "\(ver) · \(l10n.updateCheckingShort)",
                 color: HimalayaColor.textSecondary(isDark),
                 helpText: l10n.updateChecking
             )
@@ -629,7 +762,7 @@ private struct SettingsUpdateStatusRowView: View {
                 l10n.updateNewerAvailable(stagedTag: $0.release.tagName, latestTag: latestTag)
             } ?? l10n.updateAvailable(latestTag)
             return StatusPresentation(
-                text: "\(ver) → \(latestTag)",
+                text: isCompactWidth ? "→ \(latestTag)" : "\(ver) → \(latestTag)",
                 color: accent,
                 helpText: help
             )
@@ -637,65 +770,172 @@ private struct SettingsUpdateStatusRowView: View {
         let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
         if hasStagedBundle, let tag = viewModel.stagedManifest?.release.tagName {
             return StatusPresentation(
-                text: "\(ver) → \(tag) · \(l10n.updateStagedShort)",
+                text: isCompactWidth ? "→ \(tag)" : "\(ver) → \(tag) · \(l10n.updateStagedShort)",
                 color: HimalayaColor.statusGreen(isDark),
                 helpText: l10n.updateStagedReady(tag)
             )
         }
         if case .upToDate = viewModel.state, viewModel.upToDateStatusPhase == .showingUpToDate {
             return StatusPresentation(
-                text: "\(ver) · \(l10n.updateUpToDateShort)",
+                text: isCompactWidth ? ver : "\(ver) · \(l10n.updateUpToDateShort)",
                 color: HimalayaColor.statusGreen(isDark),
                 helpText: l10n.updateUpToDate
             )
         }
         if viewModel.machine.baseline == .available, let tag = viewModel.availableRelease?.tagName {
             return StatusPresentation(
-                text: "\(ver) → \(tag)",
+                text: isCompactWidth ? "→ \(tag)" : "\(ver) → \(tag)",
                 color: accent,
                 helpText: l10n.updateAvailable(tag)
             )
         }
         if case .failed = viewModel.state {
             return StatusPresentation(
-                text: "\(ver) · \(l10n.updateCheckFailedShort)",
+                text: isCompactWidth ? ver : "\(ver) · \(l10n.updateCheckFailedShort)",
                 color: HimalayaColor.statusRed(isDark),
                 helpText: viewModel.errorMessage ?? l10n.updateCheckFailedShort
             )
         }
         if case .backoff = viewModel.state {
             return StatusPresentation(
-                text: "\(ver) · \(l10n.updateCheckFailedShort)",
+                text: isCompactWidth ? ver : "\(ver) · \(l10n.updateCheckFailedShort)",
                 color: HimalayaColor.statusAmber(isDark),
                 helpText: viewModel.errorMessage ?? l10n.updateCheckFailedShort
             )
         }
         if viewModel.isOpenedInstaller {
             return StatusPresentation(
-                text: "\(ver) · \(l10n.updateInstallerOpened)",
+                text: isCompactWidth ? ver : "\(ver) · \(l10n.updateInstallerOpened)",
                 color: HimalayaColor.statusGreen(isDark),
-                helpText: nil
+                helpText: l10n.updateInstallerOpened
             )
         }
         if let error = viewModel.errorMessage, !error.isEmpty {
             return StatusPresentation(
-                text: "\(ver) · \(l10n.updateCheckFailedShort)",
+                text: isCompactWidth ? ver : "\(ver) · \(l10n.updateCheckFailedShort)",
                 color: HimalayaColor.statusRed(isDark),
                 helpText: error
             )
         }
         if let checkedTime = viewModel.lastCheckedTimeText {
             return StatusPresentation(
-                text: "\(ver) · \(checkedTime)",
+                text: isCompactWidth ? ver : "\(ver) · \(checkedTime)",
                 color: HimalayaColor.textTertiary(isDark),
                 helpText: l10n.updateLastCheckedAt(checkedTime)
             )
         }
         return StatusPresentation(
-            text: "\(ver) · \(l10n.updateNeverCheckedShort)",
+            text: isCompactWidth ? ver : "\(ver) · \(l10n.updateNeverCheckedShort)",
             color: HimalayaColor.textTertiary(isDark),
             helpText: l10n.updateLastCheckedNever
         )
+    }
+}
+
+/// Width-locked Check / Retry <-> Cancel button matching `HimalayaSecondaryButton` visual tokens
+/// and 5-step modifier order so `idle <-> checking` and `failed <-> retrying` incur 0.0pt shift.
+private struct SettingsUpdateCheckActionButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let idleLabel: String
+    let idleSymbol: String
+    let cancelLabel: String
+    let cancelAccessibilityLabel: String
+    let isChecking: Bool
+    let isCancelingMode: Bool
+    let isDisabled: Bool
+    let onTrigger: () -> Void
+    let onCancel: () -> Void
+
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let effectiveHovered = isHovered && !isDisabled
+
+        Button(action: handleTap) {
+            HStack(spacing: 0) {
+                LeadingIndicatorSlot(
+                    idleContent: .symbol(
+                        name: isCancelingMode ? "xmark" : idleSymbol,
+                        size: 12,
+                        color: HimalayaColor.textSecondary(isDark)
+                    ),
+                    isLoading: isChecking,
+                    isConfirmed: false,
+                    checkmarkSize: 12,
+                    checkmarkColor: HimalayaColor.statusGreen(isDark),
+                    spinnerTint: HimalayaColor.textSecondary(isDark),
+                    trailingSpacing: 6
+                )
+
+                ZStack {
+                    Text(idleLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                    Text(cancelLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                    Text(isCancelingMode ? cancelLabel : idleLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                effectiveHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .disabled(isDisabled)
+        .opacity(isDisabled ? HimalayaOpacity.disabled : 1.0)
+        .accessibilityLabel(isCancelingMode ? cancelAccessibilityLabel : idleLabel)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .onHover { hovering in
+            guard !isDisabled else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+
+    private func handleTap() {
+        HimalayaHaptics.tap()
+        if isChecking {
+            onCancel()
+        } else {
+            onTrigger()
+        }
     }
 }
 

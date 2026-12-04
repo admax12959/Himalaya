@@ -148,8 +148,57 @@ public enum SnapshotRenderer {
             collapsed: false
         ),
         SnapshotSpec(
+            filename: "logs-collapsed-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .logs,
+            collapsed: true
+        ),
+        SnapshotSpec(
             filename: "settings-light.png",
             size: CGSize(width: 900, height: 640),
+            colorScheme: .light,
+            module: .settings,
+            collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "settings-collapsed-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .settings,
+            collapsed: true
+        ),
+        SnapshotSpec(
+            filename: "proxy-expanded-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .proxy,
+            collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "antigravity-expanded-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .antigravity,
+            collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "usage-expanded-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "logs-expanded-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
+            colorScheme: .light,
+            module: .logs,
+            collapsed: false
+        ),
+        SnapshotSpec(
+            filename: "settings-expanded-light-640x560.png",
+            size: CGSize(width: 640, height: 560),
             colorScheme: .light,
             module: .settings,
             collapsed: false
@@ -294,9 +343,9 @@ public enum SnapshotRenderer {
             case .antigravity:
                 AntigravityModuleView(viewModel: agVM, proxyHub: proxyVM, l10n: l10n)
             case .usage:
-                UsageModuleView(viewModel: usageVM, l10n: l10n, onOpenSettings: {})
+                UsageModuleView(viewModel: usageVM, l10n: l10n)
             case .logs:
-                LogsModuleView(viewModel: logsVM, l10n: l10n, onOpenSettings: {})
+                LogsModuleView(viewModel: logsVM, l10n: l10n)
             case .settings:
                 SettingsModuleView(
                     preferencesController: prefsCtrl,

@@ -1299,6 +1299,8 @@ public struct L10n: Sendable, Equatable {
     public var usageColumnsMenuLabel: String { t(en: "Columns", zhHans: "列", zhHant: "欄位", ja: "列", de: "Spalten") }
     public var usageColumnsMenuTitle: String { t(en: "Visible Columns", zhHans: "显示的列", zhHant: "顯示的欄位", ja: "表示する列", de: "Sichtbare Spalten") }
     public var usageColumnsResetLabel: String { t(en: "Reset Columns", zhHans: "恢复默认列", zhHant: "還原預設欄位", ja: "既定に戻す", de: "Standardspalten") }
+    public var usageOverviewExpandTrend: String { t(en: "Trend Chart", zhHans: "展开趋势图", zhHant: "展開趨勢圖", ja: "トレンドを表示", de: "Trend anzeigen") }
+    public var usageOverviewCollapseTrend: String { t(en: "Hide Trend", zhHans: "收起趋势图", zhHant: "收合趨勢圖", ja: "トレンドを隠す", de: "Trend ausblenden") }
     public var usageEstimatedSpeedLabel: String { t(en: "Est. Speed (End-to-End)", zhHans: "估算速度（含首字）", zhHant: "估算速度（含首字）", ja: "推定速度（初回含む）", de: "Gesch. Tempo (E2E)") }
 
     public var usageSyncedJustNow: String { t(en: "Synced just now", zhHans: "刚刚同步", zhHant: "剛剛同步", ja: "たった今同期", de: "Gerade synchronisiert") }

@@ -126,19 +126,13 @@ struct MainWorkspaceRootView: View {
             case .usage:
                 UsageModuleView(
                     viewModel: usageViewModel,
-                    l10n: l10n,
-                    onOpenSettings: {
-                        navigationState.select(.settings)
-                    }
+                    l10n: l10n
                 )
             case .logs:
                 LogsModuleView(
                     viewModel: logsViewModel,
                     l10n: l10n,
-                    searchFocusToken: navigationState.searchFocusToken,
-                    onOpenSettings: {
-                        navigationState.select(.settings)
-                    }
+                    searchFocusToken: navigationState.searchFocusToken
                 )
             case .settings:
                 SettingsModuleView(
@@ -150,9 +144,13 @@ struct MainWorkspaceRootView: View {
         }
         .onAppear {
             HimalayaToastCenter.shared.updateTheme(theme)
+            HimalayaToastCenter.shared.updateDismissHelpText(l10n.dismiss)
         }
         .onChange(of: theme) { _, updatedTheme in
             HimalayaToastCenter.shared.updateTheme(updatedTheme)
+        }
+        .onChange(of: l10n.dismiss) { _, updatedDismissText in
+            HimalayaToastCenter.shared.updateDismissHelpText(updatedDismissText)
         }
         .onChange(of: navigationState.selectedModule) { _, newModule in
             switch newModule {

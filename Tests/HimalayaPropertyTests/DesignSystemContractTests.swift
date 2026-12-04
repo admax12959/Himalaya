@@ -1006,15 +1006,15 @@ struct DesignSystemContractTests {
         #expect(!viewSource.contains("UsageRefreshIntervalMenuView"), "UsageModuleView must not inline persistent refresh interval controls; configure in Settings")
         #expect(viewSource.contains("widthPolicy: .workbench"), "UsageModuleView must use .workbench full-width policy")
         #expect(viewSource.contains(".headerStatus {\n            UsageMethodologyHelpTrigger(l10n: l10n)"), "UsageModuleView must keep UsageMethodologyHelpTrigger visible in .compact via .headerStatus")
-        #expect(viewSource.contains("systemImage: \"gearshape\""), "UsageModuleView must provide a lightweight shortcut to Settings")
+        #expect(!viewSource.contains("systemImage: \"gearshape\""), "UsageModuleView must not duplicate the sidebar Settings shortcut in its page header")
 
-        // Settings hosts persistent Data & Logs preferences; Logs keeps a card-free filter bar + Settings shortcut
+        // Settings hosts persistent Data & Logs preferences; Logs keeps a card-free pinned filter bar without duplicate Settings gear
         let logsFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Logs/LogsModuleView.swift")
         let logsSource = try String(contentsOf: logsFile, encoding: .utf8)
         #expect(logsSource.contains("widthPolicy: .workbench"), "LogsModuleView must use .workbench full-width policy")
         #expect(!logsSource.contains("globalLogLevel"), "LogsModuleView must not inline global output level settings; configure in Settings")
         #expect(logsSource.contains("LogsFilterBarView("), "LogsModuleView must render a card-free single-row filter bar")
-        #expect(logsSource.contains("systemImage: \"gearshape\""), "LogsModuleView must provide a lightweight shortcut to Settings")
+        #expect(!logsSource.contains("systemImage: \"gearshape\""), "LogsModuleView must not duplicate the sidebar Settings shortcut in its page header")
         #expect(logsSource.contains("systemImage: \"ellipsis\""), "LogsModuleView must group secondary file actions inside an ellipsis menu")
         let logsFilterBlock = try #require(structBlock(named: "private struct LogsFilterBarView", in: logsSource))
         #expect(!logsFilterBlock.contains(".frame(width:"), "LogsFilterBarView must use minWidth/maxWidth instead of fixed width for localized pills")
@@ -1414,10 +1414,8 @@ struct DesignSystemContractTests {
         )
         #expect(!concentricSource.contains("ReservedErrorSlot"), "Dead code ReservedErrorSlot must remain deleted")
         let cleanHeader = HimalayaSectionHeader("Appearance")
-        let compatHeader = HimalayaSectionHeader(index: "01", title: "Appearance")
         #expect(cleanHeader.title == "Appearance")
-        #expect(cleanHeader.index == nil)
-        #expect(compatHeader.title == "Appearance")
+        #expect(!concentricSource.contains("index:"), "HimalayaSectionHeader must remove legacy index: compatibility parameter")
 
         let scaffoldSource = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaPageScaffold.swift"),
@@ -1426,6 +1424,7 @@ struct DesignSystemContractTests {
         #expect(scaffoldSource.contains("pinnedSubheader"), "HimalayaPageScaffold must expose optional pinnedSubheader slot")
         #expect(scaffoldSource.contains("scrollSeparatorThreshold"), "HimalayaPageScaffold must reveal hairline separator on scroll")
         #expect(!scaffoldSource.contains("alignment: .center"), "HimalayaPageScaffold must remain leading-anchored")
+        #expect(!scaffoldSource.contains("reserveStackedActionRow"), "HimalayaPageScaffold must remove deprecated reserveStackedActionRow parameter")
     }
 
     @Test("Brace-balanced structBlock handles nested private enums without premature truncation")

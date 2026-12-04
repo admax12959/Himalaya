@@ -136,8 +136,6 @@ public struct HimalayaPageScaffold<
     public let title: String
     public let layoutMode: HimalayaPageLayoutMode
     public let widthPolicy: HimalayaPageWidthPolicy
-    /// Retained for source compatibility during Wave 1 migration; no longer reserves an empty 50pt row.
-    public let reserveStackedActionRow: Bool
     public let overflowHelpText: String
 
     private let leadingIcon: LeadingIcon
@@ -159,7 +157,6 @@ public struct HimalayaPageScaffold<
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
         widthPolicy: HimalayaPageWidthPolicy = .reading,
-        reserveStackedActionRow: Bool = false,
         overflowHelpText: String = "More",
         @ViewBuilder leadingIcon: () -> LeadingIcon,
         @ViewBuilder badgeSlot: () -> BadgeSlot,
@@ -175,7 +172,6 @@ public struct HimalayaPageScaffold<
         self.title = title
         self.layoutMode = layoutMode
         self.widthPolicy = widthPolicy
-        self.reserveStackedActionRow = reserveStackedActionRow
         self.overflowHelpText = overflowHelpText
         self.leadingIcon = leadingIcon()
         self.badgeSlot = badgeSlot()
@@ -407,13 +403,12 @@ public struct HimalayaPageScaffold<
 // MARK: - Ergonomic Convenience Initializers & Fluent Slot Modifiers (Zero Type Erasure)
 
 extension HimalayaPageScaffold where PinnedSubheader == EmptyView {
-    /// Source-compatible initializer without `pinnedSubheader`.
+    /// Convenience initializer without `pinnedSubheader`.
     public init(
         moduleKey: String,
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
         widthPolicy: HimalayaPageWidthPolicy = .reading,
-        reserveStackedActionRow: Bool = false,
         overflowHelpText: String = "More",
         @ViewBuilder leadingIcon: () -> LeadingIcon,
         @ViewBuilder badgeSlot: () -> BadgeSlot,
@@ -429,7 +424,6 @@ extension HimalayaPageScaffold where PinnedSubheader == EmptyView {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: leadingIcon,
             badgeSlot: badgeSlot,
@@ -458,7 +452,6 @@ extension HimalayaPageScaffold where
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
         widthPolicy: HimalayaPageWidthPolicy = .reading,
-        reserveStackedActionRow: Bool = false,
         @ViewBuilder leadingIcon: () -> LeadingIcon,
         @ViewBuilder content: () -> Content
     ) {
@@ -467,7 +460,6 @@ extension HimalayaPageScaffold where
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: "More",
             leadingIcon: leadingIcon,
             badgeSlot: { EmptyView() },
@@ -495,7 +487,6 @@ extension HimalayaPageScaffold where
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
         widthPolicy: HimalayaPageWidthPolicy = .reading,
-        reserveStackedActionRow: Bool = false,
         @ViewBuilder leadingIcon: () -> LeadingIcon,
         @ViewBuilder pinnedSubheader: () -> PinnedSubheader,
         @ViewBuilder content: () -> Content
@@ -505,7 +496,6 @@ extension HimalayaPageScaffold where
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: "More",
             leadingIcon: leadingIcon,
             badgeSlot: { EmptyView() },
@@ -529,7 +519,6 @@ public extension HimalayaPageScaffold {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: builder,
@@ -551,7 +540,6 @@ public extension HimalayaPageScaffold {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -573,7 +561,6 @@ public extension HimalayaPageScaffold {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -595,7 +582,6 @@ public extension HimalayaPageScaffold {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -617,7 +603,6 @@ public extension HimalayaPageScaffold {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -640,7 +625,6 @@ public extension HimalayaPageScaffold {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: helpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -662,7 +646,6 @@ public extension HimalayaPageScaffold {
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },

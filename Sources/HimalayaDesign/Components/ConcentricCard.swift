@@ -51,17 +51,9 @@ public struct ConcentricCard<Content: View>: View {
 public struct HimalayaSectionHeader: View {
     @Environment(\.colorScheme) private var colorScheme
 
-    /// Retained as an optional compatibility parameter during Wave 1 migration; decorative `01 ·` indices are never rendered.
-    public let index: String?
     public let title: String
 
     public init(_ title: String) {
-        self.index = nil
-        self.title = title
-    }
-
-    public init(index: String? = nil, title: String) {
-        self.index = index
         self.title = title
     }
 
