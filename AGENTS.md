@@ -16,6 +16,10 @@
 - **Single Source of Truth**: `ProxyHubViewModel` owns the global `ProxyConfig` (external proxy endpoint, client presets, and live probe telemetry). Downstream modules (e.g. `Antigravity`, `Usage`, `Settings` updater) consume shared proxy state without duplicating proxy input fields.
 - **Explicit State Machines Only（禁止隐式状态机）**: **严禁使用隐式状态机**（如多个松散布尔标志 `isLoading` / `isReady` / `hasError` 隐式拼凑状态与转移）。所有状态驱动逻辑**必须使用显式状态机**（强类型 `enum` 状态 + 显式转移函数）；全部 7 台核心显式有限状态机（`LaunchGateMachine`、`NetworkDiagnosticsMachine`、`SidebarMachine`、`AppPresentationPolicyMachine`、`UsageTelemetryMachine`、`PricingCatalogMachine`、`AppUpdateMachine`）必须经穷举 BFS 模型检查（`HimalayaFormalTests`）验证并在 `specs/HimalayaMachines.tla` 中完整建模。
 - **Compile-Time Formal Verification & Full-Spectrum Testing**: 尽可能构建完备的验证体系——**形式化验证**（优先通过类型系统、不可达状态建模、静态约束与构建期检查，确保形式化错误在**编译时即报错阻断**）、**属性测试（Property-Based Testing）**、**单元测试（Unit Tests）**与 **E2E 测试**。
+- **Proxy Topology Neutrality（代理拓扑中立）**: 严禁隐式假设宿主机处于旁路由、已开启系统代理或必有本地代理端口；显式区分外部代理（`mixed` / `split` / `socks5Only`）与透明网关/直连（`.direct`）。协议健康探测必须按协议实测（禁止仅测 SOCKS5 却宣称 HTTP 可达），严禁用「默认强制直连公网对比出口 IP」作为硬门禁（既造成直连隐私泄漏，又会在旁路由/TUN 下必然误杀）。
+- **CFNetwork / SOCKS5h Anti-Bypass Invariants**: 使用 `URLSessionConfiguration.proxyConfigurations` 时 `connectionProxyDictionary` 必须为 `nil`（严禁设 `[:]`），并强制 `allowFailover = false`、`waitsForConnectivity = false`；强制远程 DNS 的关键链路必须走显式 `SOCKS5h (ATYP=0x03)` 或 `HTTP CONNECT`，且 `NWParameters` 禁止使用 `nw_parameters_create_secure_tcp` 的 disable sentinel 桥接。
+- **Privacy Fail-Closed & Child Launch Boundaries**: 声明受代理策略保护的链路（诊断、子进程、更新、定价、`agy` CLI）在未获显式允许时严禁静默 fail-open 直连或隐蔽发起本机直连探针；外部代理模式下直启 Antigravity 必须具备 `socks5h://`、`--host-resolver-rules`、大小写完整代理环境变量，并在启用 `blockUDP` 时同时具备 `--disable-quic` 与 WebRTC 非代理 UDP 禁用（`.socks5Only` 严禁注入 `HTTP_PROXY`/`NODE_USE_ENV_PROXY`，`.direct` 严禁注入本地代理端口）。
+- **Zero Repo PII & Private Logging Hygiene**: 源码、测试夹具与文档严禁出现真实运营商公网 IP、个人局域网段、本机绝对路径（`/Users/...`）或个人服务名（统一使用 RFC 5737 `192.0.2.0/24` / `198.51.100.0/24` / `203.0.113.0/24` 与 `127.0.0.1`）；`os.Logger` 禁止以 `privacy: .public` 输出含主目录路径、会话 ID 或明文公网 IP。
 
 ## 2. Visual & Interaction Restraint
 - **Single Source of Truth (`DESIGN.md`)**: [DESIGN.md](DESIGN.md) 为 Himalaya 全站 UI/UX、统一页壳、图标语义、五态动效、动作反馈分层、浮层保护及无障碍规范的**唯一权威真理源**；此处仅保留不可豁免的核心硬边界摘要，具体规格与门禁映射以 `DESIGN.md` 为准。
@@ -37,7 +41,7 @@
   - 收起态必须保留 `collapsedRailWidth >= trafficLightClearance` 的紧凑 Icon Rail 与 `1px` 100% 不透明 `shellDivider`，严禁 `0pt` 隐藏、`.opacity(0)` 或禁用点击；展开/收起切换图标水平中心严格锁定无跳动，受 `DesignSystemContractTests` 与 `--gui-smoke` 双重阻断保护。
 
 ## 3. Hard Host Safety Red Lines
-- **NEVER** kill, modify, re-sign, or launch the host machine's installed `/Applications/Antigravity.app`, `~/Applications/Antigravity.app`, or any existing user proxy service (e.g., `sb-1`).
+- **NEVER** kill, modify, re-sign, or launch the host machine's installed `/Applications/Antigravity.app`, `~/Applications/Antigravity.app`, or any existing user proxy daemon.
 - All direct-launch, conflict-detection, and sandbox tests MUST run inside isolated temporary directories with injected test doubles and NEVER launch, inspect, or terminate the real host Antigravity binary.
 - All launch/diagnostics/conflict E2E tests MUST exclusively target ephemeral pure Swift/POSIX sandbox `MockTarget.app` bundles created inside temporary directories and local loopback sockets (`127.0.0.1:0`).
 - Production code and unit/contract/E2E tests MUST NEVER invoke `launchctl` or touch the host user's `~/Library/LaunchAgents`.

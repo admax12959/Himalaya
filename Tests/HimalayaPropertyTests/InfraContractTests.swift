@@ -11,6 +11,7 @@ import HimalayaInfra
 final class EphemeralMockServer: @unchecked Sendable {
     enum Behavior: Sendable {
         case socks5NoAuth
+        case mixedNoAuth
         case socks5AuthRequired
         case httpOnly
         case immediateClose
@@ -108,6 +109,14 @@ final class EphemeralMockServer: @unchecked Sendable {
         case .socks5NoAuth:
             let rep: [UInt8] = [0x05, 0x00]
             _ = rep.withUnsafeBytes { send(client, $0.baseAddress!, 2, 0) }
+        case .mixedNoAuth:
+            if buf[0] == 0x05 {
+                let rep: [UInt8] = [0x05, 0x00]
+                _ = rep.withUnsafeBytes { send(client, $0.baseAddress!, 2, 0) }
+            } else {
+                let rep = Array("HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n".utf8)
+                _ = rep.withUnsafeBytes { send(client, $0.baseAddress!, rep.count, 0) }
+            }
         case .socks5AuthRequired:
             let rep: [UInt8] = [0x05, 0x02]
             _ = rep.withUnsafeBytes { send(client, $0.baseAddress!, 2, 0) }
@@ -509,6 +518,7 @@ struct InfraContractTests {
             mixedPlan.arguments == [
                 "--proxy-server=socks5://127.0.0.1:7897",
                 "--proxy-bypass-list=localhost;127.0.0.1;::1;*.local",
+                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
                 "--disable-quic",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
             ]
@@ -539,7 +549,8 @@ struct InfraContractTests {
         #expect(
             splitPlan.arguments == [
                 "--proxy-server=socks5://127.0.0.1:1080",
-                "--proxy-bypass-list=localhost;127.0.0.1"
+                "--proxy-bypass-list=localhost;127.0.0.1",
+                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
             ]
         )
         #expect(!splitPlan.arguments.contains("--disable-quic"))
@@ -994,7 +1005,7 @@ struct InfraContractTests {
                     throw HTTPClientError.insecureURL(request.url?.absoluteString ?? "")
                 }
             },
-            directBaselineProvider: { DirectEgressBaseline(ip: "101.69.10.20", countryCode: "CN") },
+            directBaselineProvider: { DirectEgressBaseline(ip: "192.0.2.20", countryCode: "CN") },
             systemProxyProvider: { nil },
             logCenter: logCenter
         )
@@ -1007,17 +1018,17 @@ struct InfraContractTests {
         #expect(cnProbe2.egressCountryCode == "CN")
         #expect(cnProbe2.egressIP == secretPublicIPv6)
         #expect(cnProbe2.detailLines.contains(where: { $0.contains("2001:db8:••••:••••") }))
-        #expect(cnProbe2.detailLines.contains(where: { $0.contains("101.69.•••.•••") }))
+        #expect(cnProbe2.detailLines.contains(where: { $0.contains("192.0.•••.•••") }))
 
         await logCenter.flushPersistence()
         for row in cnBlockedOutput.rows {
             #expect(!row.summary.contains(secretPublicIPv6))
-            #expect(!row.summary.contains("101.69.10.20"))
-            #expect(row.detailLines.allSatisfy { !$0.contains(secretPublicIPv6) && !$0.contains("101.69.10.20") })
+            #expect(!row.summary.contains("192.0.2.20"))
+            #expect(row.detailLines.allSatisfy { !$0.contains(secretPublicIPv6) && !$0.contains("192.0.2.20") })
         }
         let diskLogAfterCN = String(data: try AtomicFileStore.readData(at: logCenter.paths.appLogURL), encoding: .utf8) ?? ""
         #expect(!diskLogAfterCN.contains(secretPublicIPv6))
-        #expect(!diskLogAfterCN.contains("101.69.10.20"))
+        #expect(!diskLogAfterCN.contains("192.0.2.20"))
         #expect(diskLogAfterCN.contains("region=CN"))
 
         // 3. Scenario B2: Proxy egress IP matches direct baseline IP (tunnel leak, even if loc=US) -> hard-fail .blocked(.egressBlocked)
@@ -1056,7 +1067,7 @@ struct InfraContractTests {
                 }
                 return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
             },
-            directBaselineProvider: { DirectEgressBaseline(ip: "101.69.10.20", countryCode: "CN") },
+            directBaselineProvider: { DirectEgressBaseline(ip: "192.0.2.20", countryCode: "CN") },
             systemProxyProvider: { nil },
             logCenter: logCenter
         )
@@ -1458,11 +1469,11 @@ struct InfraContractTests {
             #expect(route == .direct)
             #expect(allowedHosts == ["cloudflare.com"])
             fetchCount.withLock { $0 += 1 }
-            return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=101.69.1.2\nloc=CN\n".utf8))
+            return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=192.0.2.10\nloc=CN\n".utf8))
         }
         let first = try await NetworkDiagnosticsService.fetchDirectBaseline(cache: cache, httpTransport: stubTransport)
         let second = try await NetworkDiagnosticsService.fetchDirectBaseline(cache: cache, httpTransport: stubTransport)
-        #expect(first == DirectEgressBaseline(ip: "101.69.1.2", countryCode: "CN"))
+        #expect(first == DirectEgressBaseline(ip: "192.0.2.10", countryCode: "CN"))
         #expect(second == first)
         #expect(fetchCount.withLock { $0 } == 1)
 
@@ -1475,5 +1486,244 @@ struct InfraContractTests {
             }
         )
         #expect(failingResult == nil)
+    }
+
+    @Test("25. ProxyHealthProbe & ProxyAutoDetector distinguish true mixed-port from SOCKS5-only and direct/transparent mode")
+    func mixedVsSocks5OnlyAndDirectProbingContract() async throws {
+        // 1. Direct / transparent gateway mode succeeds without opening any local port
+        let directCfg = ProxyConfig(routingMode: .direct, host: "", mixedPort: 0, socksPort: 0, httpPort: 0, httpsPort: 0)
+        try directCfg.validate()
+        let directReport = await ProxyHealthProbe.probe(config: directCfg, timeoutMs: 300)
+        #expect(directReport.isHealthy)
+        #expect(!directReport.socksReachable)
+        #expect(!directReport.httpReachable)
+
+        // 2. True mixed mock server reports both SOCKS5 and HTTP/HTTPS reachable
+        let mixedSrv = try EphemeralMockServer(behavior: .mixedNoAuth)
+        defer { mixedSrv.stop() }
+        let mixedCfg = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: mixedSrv.port)
+        let mixedReport = await ProxyHealthProbe.probe(config: mixedCfg, timeoutMs: 800)
+        #expect(mixedReport.isHealthy)
+        #expect(mixedReport.socksReachable)
+        #expect(mixedReport.httpReachable)
+        #expect(mixedReport.httpsReachable)
+
+        // 3. SOCKS5-only mock server probed in mixed mode truthfully reports httpReachable == false
+        let socksOnlySrv = try EphemeralMockServer(behavior: .socks5NoAuth)
+        defer { socksOnlySrv.stop() }
+        let misconfiguredMixed = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: socksOnlySrv.port)
+        let misconfiguredReport = await ProxyHealthProbe.probe(config: misconfiguredMixed, timeoutMs: 800)
+        #expect(misconfiguredReport.isHealthy)
+        #expect(misconfiguredReport.socksReachable)
+        #expect(!misconfiguredReport.httpReachable)
+        #expect(!misconfiguredReport.httpsReachable)
+
+        // 4. ProxyAutoDetector classifies true mixed as .mixed and SOCKS5-only as .socks5Only (never falsely .mixed)
+        let specs = [
+            ProxyAutoDetector.ProbeSpec(preset: .clashVerge, portMode: .mixed, socksPort: mixedSrv.port, httpPort: mixedSrv.port, httpsPort: mixedSrv.port),
+            ProxyAutoDetector.ProbeSpec(preset: .v2ray, portMode: .split, socksPort: socksOnlySrv.port, httpPort: socksOnlySrv.port, httpsPort: socksOnlySrv.port)
+        ]
+        let detected = await ProxyAutoDetector.scan(specs: specs, timeoutMs: 800)
+        #expect(detected.count == 2)
+        let detectedMixed = try #require(detected.first(where: { $0.socksPort == mixedSrv.port }))
+        let detectedSocksOnly = try #require(detected.first(where: { $0.socksPort == socksOnlySrv.port }))
+        #expect(detectedMixed.portMode == .mixed)
+        #expect(detectedSocksOnly.portMode == .socks5Only)
+    }
+
+    @Test("26. DirectOriginalEngine & NetworkDiagnosticsService handle direct/transparent, socks5Only, and hardened NO_PROXY fail-closed")
+    func directAndSocks5OnlyEngineAndDiagnosticsContract() async throws {
+        let dir = try makeTempDir("topology-diag")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fakeApp = try createMinimalMockBundle(in: dir, name: "Fake.app")
+        let engine = DirectOriginalEngine()
+
+        // 1. Direct / transparent mode injects zero proxy args/env and strips inherited proxy env vars
+        let directCfg = ProxyConfig(routingMode: .direct, host: "", mixedPort: 0, blockUDP: true)
+        let directPlan = try engine.prepareLaunchPlan(sourceAppURL: fakeApp, config: directCfg)
+        #expect(directPlan.arguments == ["--disable-quic", "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"])
+        #expect(directPlan.environment.isEmpty)
+        let cleanedDirectEnv = DirectOriginalEngine.applyEnvironment(
+            directPlan.environment,
+            for: directCfg,
+            to: ["PATH": "/usr/bin", "HTTP_PROXY": "http://127.0.0.1:7897", "ALL_PROXY": "socks5h://127.0.0.1:7897", "NODE_USE_ENV_PROXY": "1"]
+        )
+        #expect(cleanedDirectEnv["PATH"] == "/usr/bin")
+        #expect(cleanedDirectEnv["HTTP_PROXY"] == nil)
+        #expect(cleanedDirectEnv["ALL_PROXY"] == nil)
+        #expect(cleanedDirectEnv["NODE_USE_ENV_PROXY"] == nil)
+
+        // 2. SOCKS5-only mode injects socks5h + --host-resolver-rules and omits/strips HTTP_PROXY + NODE_USE_ENV_PROXY
+        let socksOnlyCfg = ProxyConfig(portMode: .socks5Only, host: "127.0.0.1", socksPort: 1080, blockUDP: true)
+        let socksOnlyPlan = try engine.prepareLaunchPlan(sourceAppURL: fakeApp, config: socksOnlyCfg)
+        #expect(socksOnlyPlan.arguments.contains("--proxy-server=socks5://127.0.0.1:1080"))
+        #expect(socksOnlyPlan.arguments.contains("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"))
+        #expect(socksOnlyPlan.environment["ALL_PROXY"] == "socks5h://127.0.0.1:1080")
+        #expect(socksOnlyPlan.environment["HTTP_PROXY"] == nil)
+        #expect(socksOnlyPlan.environment["HTTPS_PROXY"] == nil)
+        #expect(socksOnlyPlan.environment["NODE_USE_ENV_PROXY"] == nil)
+        let cleanedSocksEnv = DirectOriginalEngine.applyEnvironment(
+            socksOnlyPlan.environment,
+            for: socksOnlyCfg,
+            to: ["HTTP_PROXY": "http://127.0.0.1:8888", "NODE_USE_ENV_PROXY": "1"]
+        )
+        #expect(cleanedSocksEnv["HTTP_PROXY"] == nil)
+        #expect(cleanedSocksEnv["NODE_USE_ENV_PROXY"] == nil)
+        #expect(cleanedSocksEnv["ALL_PROXY"] == "socks5h://127.0.0.1:1080")
+
+        // 3. Direct / transparent diagnostics never probe local proxy and route Probes 2/3 over .systemProxy (never .direct leak)
+        let logCenter = AppLogCenter(paths: AppSupportPaths(rootURL: dir.appendingPathComponent("logs")), enableDiskPersistence: false)
+        let conflictDetector = OriginalAppConflictDetector(
+            singletonLockURL: dir.appendingPathComponent("SingletonLock"),
+            runningAppsProvider: { [] }
+        )
+        let observedRoutes = OSAllocatedUnfairLock<[HTTPProxyRoute]>(initialState: [])
+        let directDiag = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                Issue.record("Direct/transparent mode must not invoke local proxy probe")
+                return ProxyHealthReport(isHealthy: false, latencyMs: nil, socksReachable: false, httpReachable: false, httpsReachable: false)
+            },
+            httpTransport: { request, route, _, _, _ in
+                observedRoutes.withLock { $0.append(route) }
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.55\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let directOut = try await directDiag.runDiagnostics(context: NetworkDiagnosticsContext(config: directCfg))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: directOut.rows) == .ready)
+        #expect(directOut.rows.allSatisfy { $0.severity == .pass })
+        let routes = observedRoutes.withLock { $0 }
+        #expect(routes.count == 3)
+        #expect(routes.allSatisfy { $0 == .systemProxy })
+
+        // 4. Probe 4 catches catch-all CIDR (0.0.0.0/0) and antigravity.google in NO_PROXY
+        let badNoProxyCfg = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: 7897, noProxy: "localhost,0.0.0.0/0,antigravity.google")
+        let badDiag = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.66\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let badOut = try await badDiag.runDiagnostics(context: NetworkDiagnosticsContext(config: badNoProxyCfg))
+        let p4 = badOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue]
+        #expect(p4.severity == .fail)
+        #expect(p4.blockReason == .policyViolation)
+    }
+
+    @Test("27. AgyCLIDiscovery & AgyCLILauncher build topology-safe terminal login scripts with 0700 permissions and isolated opener")
+    @MainActor
+    func agyCLIDiscoveryAndTerminalLauncherContract() async throws {
+        let dir = try makeTempDir("agy-cli")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Read-only discovery finds executable mock binary and ignores non-executable files
+        let nonExec = dir.appendingPathComponent("agy-noexec")
+        try Data("#!/bin/sh\n".utf8).write(to: nonExec)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o644))], ofItemAtPath: nonExec.path)
+
+        let mockAgy = dir.appendingPathComponent("agy")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockAgy)
+        try FileManager.default.setAttributes([.posixPermissions: NSNumber(value: Int16(0o755))], ofItemAtPath: mockAgy.path)
+
+        let discovered = AgyCLIDiscovery.discover(searchPaths: [nonExec.path, mockAgy.path])
+        #expect(discovered == DiscoveredAgyCLI(path: mockAgy.path))
+
+        // 2. Mixed mode launch plan exports full SOCKS5h + HTTP + NODE_USE_ENV_PROXY=1
+        let mixedCfg = ProxyConfig(portMode: .mixed, host: "127.0.0.1", mixedPort: 7897, noProxy: "localhost,127.0.0.1")
+        let mixedPlan = try AgyCLILauncher.buildLaunchPlan(executablePath: mockAgy.path, config: mixedCfg)
+        #expect(mixedPlan.unsetKeys.isEmpty)
+        #expect(mixedPlan.environment["ALL_PROXY"] == "socks5h://127.0.0.1:7897")
+        #expect(mixedPlan.environment["HTTPS_PROXY"] == "http://127.0.0.1:7897")
+        #expect(mixedPlan.environment["NODE_USE_ENV_PROXY"] == "1")
+        #expect(mixedPlan.shellCommand.contains("NODE_USE_ENV_PROXY=1"))
+        #expect(mixedPlan.terminalScriptContents.contains("rm -f -- \"$0\""))
+        #expect(mixedPlan.terminalScriptContents.contains("exec env "))
+
+        // 3. SOCKS5-only mode explicitly unsets HTTP_PROXY/HTTPS_PROXY/NODE_USE_ENV_PROXY
+        let socksCfg = ProxyConfig(portMode: .socks5Only, host: "127.0.0.1", socksPort: 1080)
+        let socksPlan = try AgyCLILauncher.buildLaunchPlan(executablePath: mockAgy.path, config: socksCfg)
+        #expect(socksPlan.unsetKeys == DirectOriginalEngine.httpOnlyProxyEnvironmentKeys)
+        #expect(socksPlan.shellCommand.contains("-u HTTP_PROXY"))
+        #expect(socksPlan.shellCommand.contains("-u NODE_USE_ENV_PROXY"))
+        #expect(socksPlan.shellCommand.contains("ALL_PROXY=socks5h://127.0.0.1:1080"))
+
+        // 4. Direct / transparent mode unsets all managed proxy env vars
+        let directCfg = ProxyConfig(routingMode: .direct, host: "", mixedPort: 0)
+        let directPlan = try AgyCLILauncher.buildLaunchPlan(executablePath: mockAgy.path, config: directCfg)
+        #expect(directPlan.environment.isEmpty)
+        #expect(directPlan.unsetKeys == DirectOriginalEngine.managedProxyEnvironmentKeys)
+        #expect(directPlan.shellCommand.contains("-u ALL_PROXY"))
+
+        // 5. Rejects newline / NUL injection in executable path
+        #expect(throws: AgyCLILaunchError.self) {
+            _ = try AgyCLILauncher.buildLaunchPlan(executablePath: "/tmp/agy\nrm -rf /", config: mixedCfg)
+        }
+
+        // 6. openInTerminal writes 0700 .command script and delegates to injected opener (never spawns host Terminal.app)
+        var openedURL: URL?
+        let scriptURL = try await AgyCLILauncher.openInTerminal(
+            plan: mixedPlan,
+            scriptDirectory: dir.appendingPathComponent("scripts", isDirectory: true),
+            terminalOpener: { url in
+                openedURL = url
+            }
+        )
+        #expect(openedURL == scriptURL)
+        #expect(scriptURL.pathExtension == "command")
+        var st = stat()
+        #expect(lstat(scriptURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o700)
+    }
+
+    @Test("28. ModelPricingService enforces .systemProxy routing and allowedHosts whitelist")
+    func modelPricingSystemProxyAndAllowedHostsContract() async throws {
+        let recorded = OSAllocatedUnfairLock<[(route: HTTPProxyRoute, hosts: Set<String>)]>(initialState: [])
+        let minimalModelsDevJSON = """
+        {
+          "google": {
+            "models": {
+              "gemini-2.5-pro": { "cost": { "input": 1.25, "output": 10.0, "cache_read": 0.31 } },
+              "gemini-2.5-flash": { "cost": { "input": 0.3, "output": 2.5, "cache_read": 0.075 } }
+            }
+          },
+          "anthropic": {
+            "models": {
+              "claude-sonnet-4-5": { "cost": { "input": 3.0, "output": 15.0, "cache_read": 0.3, "cache_write": 3.75 } },
+              "claude-opus-4-1": { "cost": { "input": 15.0, "output": 75.0, "cache_read": 1.5, "cache_write": 18.75 } }
+            }
+          },
+          "openai": {
+            "models": {
+              "gpt-5": { "cost": { "input": 1.25, "output": 10.0, "cache_read": 0.125 } },
+              "gpt-4o": { "cost": { "input": 2.5, "output": 10.0, "cache_read": 1.25 } }
+            }
+          }
+        }
+        """
+        let service = ModelPricingService(
+            cacheDirectory: nil,
+            routeTransport: { _, route, allowedHosts, _ in
+                recorded.withLock { $0.append((route: route, hosts: allowedHosts)) }
+                return HTTPByteResponse(statusCode: 200, etag: "\"v1\"", data: Data(minimalModelsDevJSON.utf8))
+            }
+        )
+        _ = try await service.refreshRemote(policy: .systemProxy)
+        let captured = recorded.withLock { $0 }
+        #expect(captured.count == 1)
+        #expect(captured[0].route == .systemProxy)
+        #expect(captured[0].hosts == ["models.dev", "raw.githubusercontent.com"])
     }
 }

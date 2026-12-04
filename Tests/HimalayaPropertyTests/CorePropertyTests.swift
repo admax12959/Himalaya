@@ -205,7 +205,7 @@ struct CorePropertyTests {
           "savedExternalProfile": {
             "preset": "custom",
             "portMode": "split",
-            "host": "192.168.31.123",
+            "host": "192.0.2.123",
             "mixedPort": 7890,
             "socksPort": 7891,
             "httpPort": 7892,
@@ -222,7 +222,7 @@ struct CorePropertyTests {
         let restoredSplit = try decoder.decode(ProxyConfig.self, from: Data(v1ManagedWithSplitExternal.utf8))
         #expect(restoredSplit.preset == .custom)
         #expect(restoredSplit.portMode == .split)
-        #expect(restoredSplit.host == "192.168.31.123")
+        #expect(restoredSplit.host == "192.0.2.123")
         #expect(restoredSplit.mixedPort == 7890)
         #expect(restoredSplit.socksPort == 7891)
         #expect(restoredSplit.httpPort == 7892)

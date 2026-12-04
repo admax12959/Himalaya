@@ -67,7 +67,7 @@ enum CLIStatusRunner {
             }
             return 0
         } catch {
-            Self.logger.error("CLI status failed: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("CLI status failed: \(error.localizedDescription, privacy: .private)")
             fputs("CLI status error: \(error.localizedDescription)\n", stderr)
             return 1
         }
@@ -85,7 +85,7 @@ enum CLIStatusRunner {
             return try AtomicFileStore.readJSON(type, from: url)
         } catch {
             Self.logger.error(
-                "Failed to read \(url.lastPathComponent, privacy: .public) at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Failed to read \(url.lastPathComponent, privacy: .public) at \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
             return defaultValue
         }

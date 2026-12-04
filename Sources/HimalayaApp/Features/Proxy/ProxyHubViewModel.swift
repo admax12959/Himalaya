@@ -326,6 +326,10 @@ public final class ProxyHubViewModel {
 
     public func bootstrap() async {
         guard enableIO, autoStartTasks else { return }
+        guard config.routingMode == .externalProxy else {
+            logApp(.debug, category: .proxy, "Bootstrapping proxy hub in direct/transparent mode (skipping local port probe)")
+            return
+        }
         logApp(
             .debug,
             category: .proxy,
@@ -348,7 +352,8 @@ public final class ProxyHubViewModel {
     }
 
     private static func hasProxyEndpointChanged(from old: ProxyConfig, to new: ProxyConfig) -> Bool {
-        old.preset != new.preset
+        old.routingMode != new.routingMode
+            || old.preset != new.preset
             || old.portMode != new.portMode
             || old.host != new.host
             || old.mixedPort != new.mixedPort
@@ -359,6 +364,14 @@ public final class ProxyHubViewModel {
     }
 
     // MARK: - Writable Properties (KeyPath Bindings)
+
+    public var routingMode: ProxyRoutingMode {
+        get { config.routingMode }
+        set {
+            guard config.routingMode != newValue else { return }
+            setRoutingMode(newValue)
+        }
+    }
 
     public var portMode: ProxyPortMode {
         get { config.portMode }
@@ -394,6 +407,9 @@ public final class ProxyHubViewModel {
     }
 
     public static func endpointDisplayString(for config: ProxyConfig) -> String {
+        if config.routingMode == .direct {
+            return "Direct / Transparent"
+        }
         let host = config.formattedHostForURL.isEmpty ? config.host : config.formattedHostForURL
         return "\(host):\(config.effectiveSocksPort)"
     }
@@ -428,12 +444,17 @@ public final class ProxyHubViewModel {
     }
 
     public var isExternalEndpointValid: Bool {
+        if config.routingMode == .direct {
+            return false
+        }
         guard isHostValid else { return false }
         switch config.portMode {
         case .mixed:
             return isMixedPortValid
         case .split:
             return isSocksPortValid && isHttpPortValid && isHttpsPortValid
+        case .socks5Only:
+            return isSocksPortValid
         }
     }
 
@@ -530,6 +551,9 @@ public final class ProxyHubViewModel {
     }
 
     public var sidebarBadgeTone: StatusDotTone? {
+        if config.routingMode == .direct {
+            return .green
+        }
         guard let report = probeState.displayReport else { return nil }
         return Self.statusTone(for: report)
     }
@@ -544,6 +568,9 @@ public final class ProxyHubViewModel {
     }
 
     public var statusPillTone: StatusDotTone {
+        if config.routingMode == .direct {
+            return .green
+        }
         switch probeState {
         case .completed(let report, _):
             return Self.statusTone(for: report)
@@ -560,6 +587,9 @@ public final class ProxyHubViewModel {
     }
 
     public func statusPillText(l10n: L10n) -> String {
+        if config.routingMode == .direct {
+            return l10n.routingModeDirectShort
+        }
         let port = config.effectiveSocksPort
         switch probeState {
         case .completed(let report, _):
@@ -576,6 +606,9 @@ public final class ProxyHubViewModel {
 
     /// Shared latency capsule presentation consumed identically by Proxy Status card & Menu Bar.
     public func latencyCapsulePresentation(l10n: L10n) -> (tone: StatusDotTone, text: String) {
+        if config.routingMode == .direct {
+            return (.green, l10n.routingModeDirectBadge)
+        }
         guard let report = probeState.displayReport else {
             return (.neutral, "— ms")
         }
@@ -771,6 +804,9 @@ public final class ProxyHubViewModel {
     }
 
     private func externalEndpointValidationError(l10n: L10n) -> String? {
+        if config.routingMode == .direct {
+            return nil
+        }
         guard isHostValid else {
             return l10n.probeInvalidHost
         }
@@ -781,6 +817,8 @@ public final class ProxyHubViewModel {
             guard isSocksPortValid && isHttpPortValid && isHttpsPortValid else {
                 return l10n.probeInvalidPort
             }
+        case .socks5Only:
+            guard isSocksPortValid else { return l10n.probeInvalidPort }
         }
         do {
             try config.validate()

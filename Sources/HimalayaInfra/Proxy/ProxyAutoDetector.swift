@@ -82,26 +82,53 @@ public enum ProxyAutoDetector {
                         return nil
                     }
                     if spec.portMode == .split {
-                        let httpOK = await ProxyHealthProbe.probeTCP(
+                        let httpOK = await ProxyHealthProbe.probeHTTPProxy(
                             host: spec.host,
                             port: spec.httpPort,
                             timeoutMs: timeoutMs
                         )
-                        let resolvedHTTP = httpOK ? spec.httpPort : spec.socksPort
+                        let httpsOK = spec.httpsPort == spec.httpPort
+                            ? httpOK
+                            : await ProxyHealthProbe.probeHTTPProxy(
+                                host: spec.host,
+                                port: spec.httpsPort,
+                                timeoutMs: timeoutMs
+                            )
+                        if httpOK && httpsOK {
+                            return DetectedProxyCandidate(
+                                preset: spec.preset,
+                                host: spec.host,
+                                portMode: .split,
+                                socksPort: spec.socksPort,
+                                httpPort: spec.httpPort,
+                                httpsPort: spec.httpsPort,
+                                latencyMs: latency
+                            )
+                        }
+                        let socksPortSpeaksHTTP = await ProxyHealthProbe.probeHTTPProxy(
+                            host: spec.host,
+                            port: spec.socksPort,
+                            timeoutMs: timeoutMs
+                        )
                         return DetectedProxyCandidate(
                             preset: spec.preset,
                             host: spec.host,
-                            portMode: httpOK ? .split : .mixed,
+                            portMode: socksPortSpeaksHTTP ? .mixed : .socks5Only,
                             socksPort: spec.socksPort,
-                            httpPort: resolvedHTTP,
-                            httpsPort: resolvedHTTP,
+                            httpPort: spec.socksPort,
+                            httpsPort: spec.socksPort,
                             latencyMs: latency
                         )
                     }
+                    let mixedSpeaksHTTP = await ProxyHealthProbe.probeHTTPProxy(
+                        host: spec.host,
+                        port: spec.socksPort,
+                        timeoutMs: timeoutMs
+                    )
                     return DetectedProxyCandidate(
                         preset: spec.preset,
                         host: spec.host,
-                        portMode: .mixed,
+                        portMode: mixedSpeaksHTTP ? .mixed : .socks5Only,
                         socksPort: spec.socksPort,
                         httpPort: spec.httpPort,
                         httpsPort: spec.httpsPort,

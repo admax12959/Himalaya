@@ -142,9 +142,25 @@ public struct L10n: Sendable, Equatable {
     public var proxyHttpsPortHint: String { t(en: "Written to HTTPS_PROXY", zhHans: "写入 HTTPS_PROXY", zhHant: "寫入 HTTPS_PROXY", ja: "HTTPS_PROXY に設定", de: "Für HTTPS_PROXY") }
     public var proxyTestShort: String { t(en: "Test", zhHans: "测速", zhHant: "測速", ja: "テスト", de: "Testen") }
     public var proxyProbeCancelledToast: String { t(en: "Proxy test cancelled", zhHans: "已取消测速", zhHant: "已取消測速", ja: "接続テストをキャンセルしました", de: "Proxy-Test abgebrochen") }
+    public var routingModeLabel: String { t(en: "Routing Mode", zhHans: "网络模式", zhHant: "網路模式", ja: "ルーティング方式", de: "Routing-Modus") }
+    public var routingModeExternal: String { t(en: "External Proxy", zhHans: "外部代理", zhHant: "外部代理", ja: "外部プロキシ", de: "Externer Proxy") }
+    public var routingModeDirect: String { t(en: "Direct / Gateway", zhHans: "旁路由 / 直连", zhHant: "旁路由 / 直連", ja: "直接 / ゲートウェイ", de: "Direkt / Gateway") }
+    public var routingModeDirectShort: String { t(en: "Direct / Transparent Gateway", zhHans: "旁路由 / 直连模式", zhHant: "旁路由 / 直連模式", ja: "直接 / 透過ゲートウェイ", de: "Direkt / Transparenter Gateway") }
+    public var routingModeDirectBadge: String { t(en: "Direct", zhHans: "直连", zhHant: "直連", ja: "直接", de: "Direkt") }
+    public var routingModeDirectHint: String {
+        t(
+            en: "For bypass routers, TUN, VPNs, or direct networks. No local proxy port or proxy env vars will be injected.",
+            zhHans: "适用于旁路由、TUN、系统 VPN 或直连网络；无需本地代理端口，启动时不注入代理环境变量。",
+            zhHant: "適用於旁路由、TUN、系統 VPN 或直連環境；無須本機代理連接埠，啟動時不注入代理環境變數。",
+            ja: "バイパスルーター・TUN・VPN・直接接続向け。ローカルポート不要でプロキシ環境変数を注入しません。",
+            de: "Für Bypass-Router, TUN, VPN oder direkte Netze. Kein lokaler Proxy-Port und keine Proxy-Umgebungsvariablen."
+        )
+    }
     public var portModeLabel: String { t(en: "Port Mode", zhHans: "端口模式", zhHant: "連接埠模式", ja: "ポート方式", de: "Port-Modus") }
     public var portModeMixed: String { t(en: "Mixed Port", zhHans: "混合端口", zhHant: "混合連接埠", ja: "混合ポート", de: "Gemischter Port") }
     public var portModeSplit: String { t(en: "Split Ports", zhHans: "分协议", zhHant: "分協定", ja: "プロトコル別", de: "Getrennte Ports") }
+    public var portModeSocks5Only: String { t(en: "SOCKS5 Only", zhHans: "纯 SOCKS5", zhHant: "純 SOCKS5", ja: "SOCKS5 専用", de: "Nur SOCKS5") }
+    public var proxySocksOnlyPortHint: String { t(en: "SOCKS5h only · omits HTTP_PROXY / NODE_USE_ENV_PROXY", zhHans: "仅注入 SOCKS5h，不写入 HTTP_PROXY / NODE_USE_ENV_PROXY", zhHant: "僅注入 SOCKS5h，不寫入 HTTP_PROXY / NODE_USE_ENV_PROXY", ja: "SOCKS5h のみ設定（HTTP_PROXY を除外）", de: "Nur SOCKS5h · ohne HTTP_PROXY / NODE_USE_ENV_PROXY") }
     public var hostLabel: String { t(en: "Address", zhHans: "地址", zhHant: "位址", ja: "アドレス", de: "Adresse") }
     public var portLabel: String { t(en: "Port", zhHans: "端口", zhHant: "連接埠", ja: "ポート", de: "Port") }
     public var noSystemProxyFound: String { t(en: "No active macOS system proxy found", zhHans: "未检测到开启的 macOS 系统代理", zhHant: "未偵測到啟用的 macOS 系統代理", ja: "有効な macOS システムプロキシが見つかりません", de: "Kein aktiver macOS-Systemproxy gefunden") }
@@ -286,6 +302,22 @@ public struct L10n: Sendable, Equatable {
         )
     }
     public var agViewArgumentsButton: String { t(en: "Inspect…", zhHans: "查看…", zhHant: "檢視…", ja: "確認…", de: "Ansehen…") }
+    public var sectionAgyCLI: String { t(en: "Antigravity CLI (agy)", zhHans: "Antigravity CLI (agy)", zhHant: "Antigravity CLI (agy)", ja: "Antigravity CLI (agy)", de: "Antigravity CLI (agy)") }
+    public var agAgyTerminalLaunchLabel: String { t(en: "Terminal Login & Launch", zhHans: "终端登录启动", zhHant: "終端機登入啟動", ja: "ターミナルログイン起動", de: "Terminal-Login & Start") }
+    public var agAgyTerminalLaunchHelp: String {
+        t(
+            en: "Opens macOS Terminal running agy with Himalaya's exact proxy environment for first-run Google OAuth login or CLI sessions",
+            zhHans: "在 macOS 终端中携带 Himalaya 当前代理环境启动 agy，用于首次 Google OAuth 终端登录或日常 CLI 会话",
+            zhHant: "在 macOS 終端機中攜帶 Himalaya 目前代理環境啟動 agy，用於首次 Google OAuth 終端登入或日常 CLI 工作階段",
+            ja: "Himalaya のプロキシ環境で macOS ターミナルから agy を起動し、初回 Google OAuth ログインや CLI セッションを実行します",
+            de: "Öffnet das macOS-Terminal mit agy und Himalayas aktiver Proxy-Umgebung für den Google-OAuth-Login oder CLI-Sitzungen"
+        )
+    }
+    public var agAgyLaunchTerminalButton: String { t(en: "Open Terminal", zhHans: "终端启动", zhHant: "終端啟動", ja: "ターミナル起動", de: "Terminal öffnen") }
+    public var agAgyCopyCommandHelp: String { t(en: "Copy agy terminal command", zhHans: "复制 agy 终端启动命令", zhHant: "複製 agy 終端啟動指令", ja: "agy 起動コマンドをコピー", de: "agy-Terminalbefehl kopieren") }
+    public var agAgyNotDetected: String { t(en: "agy not detected", zhHans: "未检测到 agy", zhHant: "未偵測到 agy", ja: "agy 未検出", de: "agy nicht gefunden") }
+    public var agAgyTerminalLaunchedToast: String { t(en: "Opened Terminal to launch & sign in with agy", zhHans: "已打开终端，可启动 agy 并登录", zhHant: "已開啟終端機，可啟動 agy 並登入", ja: "ターミナルを開きました（agy を起動してログインできます）", de: "Terminal für agy-Start und -Login geöffnet") }
+    public var argsSectionAgyCLI: String { t(en: "Antigravity CLI (agy) Terminal Command", zhHans: "Antigravity CLI (agy) 终端启动命令", zhHant: "Antigravity CLI (agy) 終端啟動指令", ja: "Antigravity CLI (agy) ターミナルコマンド", de: "Antigravity CLI (agy) Terminalbefehl") }
 
     public func agRunningWithPID(_ pid: Int32) -> String {
         t(

@@ -95,6 +95,11 @@ public struct AntigravityModuleView: View {
                     argumentsSheet = .presented
                 }
             )
+
+            AntigravityCLILaunchCard(
+                viewModel: viewModel,
+                l10n: l10n
+            )
         }
         .headerStatus {
             AntigravityHeaderActivitySlot(
@@ -107,6 +112,7 @@ public struct AntigravityModuleView: View {
             LaunchArgumentsSheet(
                 config: proxyHub.config,
                 sourceAppPath: viewModel.selectedSourceApp?.path ?? "/Applications/Antigravity.app",
+                agyCLIPath: viewModel.discoveredAgyCLI?.path,
                 l10n: l10n
             ) {
                 argumentsSheet = .hidden
@@ -658,7 +664,15 @@ private struct AntigravityHeroDirectLaunchCard: View {
     }
 
     private func resolvedGateDisplay(isDark: Bool) -> GateDisplayMeta {
-        let endpointText = "SOCKS5 · \(viewModel.proxyHub.endpointDisplayString())"
+        let cfg = viewModel.proxyHub.config
+        let endpointText: String = switch cfg.routingMode {
+        case .direct:
+            l10n.routingModeDirectShort
+        case .externalProxy:
+            cfg.portMode == .socks5Only
+                ? "\(l10n.portModeSocks5Only) · \(viewModel.proxyHub.endpointDisplayString())"
+                : "SOCKS5 · \(viewModel.proxyHub.endpointDisplayString())"
+        }
         let defaultLine1Color = HimalayaColor.textPrimary(isDark)
         let secondaryColor = HimalayaColor.textSecondary(isDark)
         let tertiaryColor = HimalayaColor.textTertiary(isDark)
@@ -1041,5 +1055,69 @@ private struct AntigravityLaunchPolicyCard: View {
                 }
             }
         }
+    }
+}
+
+// MARK: - Card 03 · Antigravity CLI (`agy`) Terminal Login & Launch
+
+private struct AntigravityCLILaunchCard: View {
+    @Bindable var viewModel: AntigravityViewModel
+    let l10n: L10n
+
+    var body: some View {
+        let cli = viewModel.discoveredAgyCLI
+        let isLaunching = viewModel.agyCLIFeedback == .launching
+        let isLaunched = viewModel.agyCLIFeedback == .launched
+        let isCopied = viewModel.agyCLIFeedback == .copied
+        let badgeText = cli.map { Self.displayPath($0.path) } ?? l10n.agAgyNotDetected
+        let badgeTone: HimalayaBadgeTone = (cli != nil) ? .green : .neutral
+
+        VStack(alignment: .leading, spacing: 0) {
+            HimalayaSectionHeader(index: "03", title: l10n.sectionAgyCLI)
+
+            ConcentricCard {
+                LabeledRow(l10n.agAgyTerminalLaunchLabel, helpText: l10n.agAgyTerminalLaunchHelp) {
+                    HStack(spacing: 8) {
+                        HimalayaBadge(badgeText, tone: badgeTone, monospaced: cli != nil)
+
+                        HimalayaSecondaryButton(
+                            l10n.agAgyLaunchTerminalButton,
+                            systemImage: "terminal",
+                            isLoading: isLaunching,
+                            isConfirmed: isLaunched,
+                            isDisabled: cli == nil || isLaunching
+                        ) {
+                            viewModel.launchAgyCLIInTerminal(l10n: l10n)
+                        }
+
+                        HimalayaIconButton(
+                            systemImage: "doc.on.doc",
+                            helpText: l10n.agAgyCopyCommandHelp,
+                            isConfirmed: isCopied
+                        ) {
+                            viewModel.copyAgyCLICommand(l10n: l10n)
+                        }
+                    }
+                }
+            }
+
+            if let errorMessage = viewModel.lastAgyCLIErrorMessage {
+                HimalayaErrorCardView(
+                    summary: errorMessage,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyAction
+                )
+                .padding(.top, 12)
+            }
+        }
+    }
+
+    private static func displayPath(_ rawPath: String) -> String {
+        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+        if rawPath.hasPrefix(home + "/") {
+            return "~" + rawPath.dropFirst(home.count)
+        }
+        return rawPath
     }
 }

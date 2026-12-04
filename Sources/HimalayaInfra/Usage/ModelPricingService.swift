@@ -5,9 +5,11 @@ internal import os
 
 /// Network routing policy for remote model pricing catalog refreshes.
 public enum PricingNetworkPolicy: Sendable, Equatable {
-    /// Route through the specified fail-closed SOCKS5 proxy configuration.
-    case useProxy(ProxyConfig)
-    /// Connect directly via HTTPS without proxy.
+    /// Route through the specified fail-closed external proxy configuration.
+    case useProxy(ProxyConfig, transport: AppProxyTransport = .socks5)
+    /// Route via macOS system proxy / transparent gateway (falls back to system network when unset).
+    case systemProxy
+    /// Connect directly via HTTPS without consulting proxy settings (explicit opt-in / tests).
     case direct
     /// Fail-closed policy (when proxy routing is strictly required and unavailable):
     /// MUST NOT issue any network request; immediately throws `PricingRefreshError.blockedFailClosed`.
@@ -118,24 +120,35 @@ public enum PricingRefreshError: LocalizedError, Sendable, Equatable {
 ///   rate schedules never vanish.
 public actor ModelPricingService {
     public typealias Transport = @Sendable (URLRequest, ProxyConfig?, Int64) async throws -> HTTPByteResponse
+    public typealias RouteTransport = @Sendable (URLRequest, HTTPProxyRoute, Set<String>, Int64) async throws -> HTTPByteResponse
 
     public static let cacheSchemaVersion: Int = 1
     public static let defaultPrimaryURL = URL(string: "https://models.dev/api.json")!
     public static let defaultFallbackURL = URL(
         string: "https://raw.githubusercontent.com/BerriAI/litellm/main/model_prices_and_context_window.json"
     )!
+    public static let defaultAllowedHosts: Set<String> = [
+        "models.dev",
+        "raw.githubusercontent.com"
+    ]
     public static let defaultTTL: TimeInterval = 24 * 60 * 60
     public static let defaultBackoffInterval: TimeInterval = 15 * 60
     public static let defaultMaxResponseBytes: Int64 = ProxyAwareHTTPClient.defaultMaxResponseBytes
 
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ModelPricingService")
 
-    public static let defaultTransport: Transport = { request, proxyConfig, maxBytes in
+    public static let defaultRouteTransport: RouteTransport = { request, route, allowedHosts, maxBytes in
         try await ProxyAwareHTTPClient.fetchBytesLimited(
             request: request,
-            proxyConfig: proxyConfig,
+            route: route,
+            allowedHosts: allowedHosts,
             maxBytes: maxBytes
         )
+    }
+
+    public static let defaultTransport: Transport = { request, proxyConfig, maxBytes in
+        let route: HTTPProxyRoute = proxyConfig.map { .appProxy($0, transport: .socks5) } ?? .direct
+        return try await defaultRouteTransport(request, route, defaultAllowedHosts, maxBytes)
     }
 
     public static func defaultCacheDirectory(paths: AppSupportPaths = AppSupportPaths()) -> URL {
@@ -157,7 +170,8 @@ public actor ModelPricingService {
     public nonisolated let fallbackURL: URL
     public nonisolated let maxResponseBytes: Int64
 
-    private let transport: Transport
+    private let routeTransport: RouteTransport
+    private let allowedHosts: Set<String>
     private var inMemoryState: PersistedPricingState?
     private var hasAttemptedDiskHydration: Bool = false
 
@@ -168,7 +182,8 @@ public actor ModelPricingService {
         primaryURL: URL = ModelPricingService.defaultPrimaryURL,
         fallbackURL: URL = ModelPricingService.defaultFallbackURL,
         maxResponseBytes: Int64 = ModelPricingService.defaultMaxResponseBytes,
-        transport: @escaping Transport = ModelPricingService.defaultTransport
+        transport: Transport? = nil,
+        routeTransport: RouteTransport? = nil
     ) {
         self.cacheDirectory = cacheDirectory
         self.ttl = max(0, ttl)
@@ -176,7 +191,29 @@ public actor ModelPricingService {
         self.primaryURL = primaryURL
         self.fallbackURL = fallbackURL
         self.maxResponseBytes = max(1, maxResponseBytes)
-        self.transport = transport
+        var hosts = Self.defaultAllowedHosts
+        if let primaryHost = primaryURL.host?.lowercased(), !primaryHost.isEmpty {
+            hosts.insert(primaryHost)
+        }
+        if let fallbackHost = fallbackURL.host?.lowercased(), !fallbackHost.isEmpty {
+            hosts.insert(fallbackHost)
+        }
+        self.allowedHosts = hosts
+        if let routeTransport {
+            self.routeTransport = routeTransport
+        } else if let transport {
+            self.routeTransport = { request, route, _, maxBytes in
+                let legacyConfig: ProxyConfig? = switch route {
+                case .appProxy(let cfg, _):
+                    cfg
+                case .systemProxy, .direct:
+                    nil
+                }
+                return try await transport(request, legacyConfig, maxBytes)
+            }
+        } else {
+            self.routeTransport = Self.defaultRouteTransport
+        }
     }
 
     /// Loads the active cached pricing state (hydrating from disk once if available), always merging
@@ -225,15 +262,17 @@ public actor ModelPricingService {
         policy: PricingNetworkPolicy,
         now: Date = Date()
     ) async throws -> PricingRefreshOutcome {
-        let proxyConfig: ProxyConfig?
+        let route: HTTPProxyRoute
         switch policy {
         case .blockedFailClosed:
             Self.logger.info("Skipping remote pricing refresh: fail-closed proxy policy active")
             throw PricingRefreshError.blockedFailClosed
         case .direct:
-            proxyConfig = nil
-        case .useProxy(let config):
-            proxyConfig = config
+            route = .direct
+        case .systemProxy:
+            route = .systemProxy
+        case .useProxy(let config, let transport):
+            route = .appProxy(config, transport: transport)
         }
 
         try Task.checkCancellation()
@@ -245,7 +284,7 @@ public actor ModelPricingService {
             return try await fetchAndApplySource(
                 source: .modelsDev,
                 url: primaryURL,
-                proxyConfig: proxyConfig,
+                route: route,
                 now: now
             )
         } catch is CancellationError {
@@ -253,12 +292,12 @@ public actor ModelPricingService {
         } catch let error as PricingRefreshError {
             primaryError = error
             Self.logger.warning(
-                "Primary pricing feed (models.dev) failed: \(error.localizedDescription, privacy: .public); attempting LiteLLM fallback"
+                "Primary pricing feed (models.dev) failed: \(error.localizedDescription, privacy: .private); attempting LiteLLM fallback"
             )
         } catch {
             primaryError = .networkError(error.localizedDescription)
             Self.logger.warning(
-                "Primary pricing feed (models.dev) failed unexpectedly: \(error.localizedDescription, privacy: .public); attempting LiteLLM fallback"
+                "Primary pricing feed (models.dev) failed unexpectedly: \(error.localizedDescription, privacy: .private); attempting LiteLLM fallback"
             )
         }
 
@@ -269,20 +308,20 @@ public actor ModelPricingService {
             return try await fetchAndApplySource(
                 source: .liteLLM,
                 url: fallbackURL,
-                proxyConfig: proxyConfig,
+                route: route,
                 now: now
             )
         } catch is CancellationError {
             throw CancellationError()
         } catch let fallbackError as PricingRefreshError {
             Self.logger.error(
-                "Fallback pricing feed (LiteLLM) also failed: \(fallbackError.localizedDescription, privacy: .public) (primary error: \(primaryError.localizedDescription, privacy: .public))"
+                "Fallback pricing feed (LiteLLM) also failed: \(fallbackError.localizedDescription, privacy: .private) (primary error: \(primaryError.localizedDescription, privacy: .private))"
             )
             throw fallbackError
         } catch {
             let mapped = PricingRefreshError.networkError(error.localizedDescription)
             Self.logger.error(
-                "Fallback pricing feed (LiteLLM) failed unexpectedly: \(error.localizedDescription, privacy: .public) (primary error: \(primaryError.localizedDescription, privacy: .public))"
+                "Fallback pricing feed (LiteLLM) failed unexpectedly: \(error.localizedDescription, privacy: .private) (primary error: \(primaryError.localizedDescription, privacy: .private))"
             )
             throw mapped
         }
@@ -300,7 +339,7 @@ public actor ModelPricingService {
     private func fetchAndApplySource(
         source: RemotePricingSource,
         url: URL,
-        proxyConfig: ProxyConfig?,
+        route: HTTPProxyRoute,
         now: Date
     ) async throws -> PricingRefreshOutcome {
         let previousState = inMemoryState
@@ -325,7 +364,7 @@ public actor ModelPricingService {
 
         let response: HTTPByteResponse
         do {
-            response = try await transport(request, proxyConfig, maxResponseBytes)
+            response = try await routeTransport(request, route, allowedHosts, maxResponseBytes)
         } catch is CancellationError {
             throw CancellationError()
         } catch let clientError as HTTPClientError {
@@ -471,12 +510,12 @@ public actor ModelPricingService {
                 return
             }
             Self.logger.warning(
-                "Unable to hydrate persisted pricing cache from \(directory.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Unable to hydrate persisted pricing cache from \(directory.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
             return
         } catch {
             Self.logger.warning(
-                "Unable to hydrate persisted pricing cache from \(directory.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                "Unable to hydrate persisted pricing cache from \(directory.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
             )
             return
         }
@@ -500,7 +539,7 @@ public actor ModelPricingService {
             )
         } catch {
             Self.logger.warning(
-                "Failed decoding persisted pricing cache JSON: \(error.localizedDescription, privacy: .public)"
+                "Failed decoding persisted pricing cache JSON: \(error.localizedDescription, privacy: .private)"
             )
         }
     }
@@ -521,7 +560,7 @@ public actor ModelPricingService {
             )
             metaData = try encoder.encode(metaRecord)
         } catch {
-            Self.logger.error("Failed encoding pricing state: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed encoding pricing state: \(error.localizedDescription, privacy: .private)")
             throw PricingRefreshError.persistenceFailed(error.localizedDescription)
         }
 
@@ -531,7 +570,7 @@ public actor ModelPricingService {
             try AtomicFileStore.writeAtomically(catalogData, to: catalogURL, permissions: 0o600)
             try AtomicFileStore.writeAtomically(metaData, to: metaURL, permissions: 0o600)
         } catch {
-            Self.logger.error("Failed atomically writing pricing cache: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed atomically writing pricing cache: \(error.localizedDescription, privacy: .private)")
             throw PricingRefreshError.persistenceFailed(error.localizedDescription)
         }
     }
@@ -550,7 +589,7 @@ public actor ModelPricingService {
             )
             metaData = try encoder.encode(metaRecord)
         } catch {
-            Self.logger.error("Failed encoding pricing metadata: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed encoding pricing metadata: \(error.localizedDescription, privacy: .private)")
             throw PricingRefreshError.persistenceFailed(error.localizedDescription)
         }
 
@@ -558,7 +597,7 @@ public actor ModelPricingService {
         do {
             try AtomicFileStore.writeAtomically(metaData, to: metaURL, permissions: 0o600)
         } catch {
-            Self.logger.error("Failed atomically writing pricing metadata: \(error.localizedDescription, privacy: .public)")
+            Self.logger.error("Failed atomically writing pricing metadata: \(error.localizedDescription, privacy: .private)")
             throw PricingRefreshError.persistenceFailed(error.localizedDescription)
         }
     }

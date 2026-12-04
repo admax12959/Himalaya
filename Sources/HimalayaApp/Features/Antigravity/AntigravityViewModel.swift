@@ -16,6 +16,13 @@ public enum AntigravityRescanFeedback: Equatable, Sendable {
     case confirmed
 }
 
+public enum AgyCLILaunchFeedback: Equatable, Sendable {
+    case idle
+    case launching
+    case launched
+    case copied
+}
+
 public enum DiagnosticsDetailsDisclosure: Equatable, Sendable {
     case collapsed
     case expanded
@@ -41,11 +48,14 @@ public final class AntigravityViewModel {
     public private(set) var processState: DirectLaunchProcessState = .notRunning
     public private(set) var homebrewState: AntigravityHomebrewState = .idle
     public private(set) var rescanFeedback: AntigravityRescanFeedback = .idle
+    public private(set) var agyCLIFeedback: AgyCLILaunchFeedback = .idle
     public var detailsDisclosure: DiagnosticsDetailsDisclosure = .collapsed
     public var egressIPMaskState: EgressIPMaskState = .masked
 
     public private(set) var discoveredApps: [DiscoveredApp]
+    public private(set) var discoveredAgyCLI: DiscoveredAgyCLI?
     public private(set) var lastLaunchErrorMessage: String?
+    public private(set) var lastAgyCLIErrorMessage: String?
     public private(set) var lastDiagnosticsCompletedAt: Date?
     public let homebrewAvailable: Bool
 
@@ -55,12 +65,15 @@ public final class AntigravityViewModel {
     private let conflictDetector: OriginalAppConflictDetector
     private let diagnosticsService: any NetworkDiagnosticsProbing
     private let systemBridge: SystemBridge
+    private let agyTerminalOpener: (@MainActor (URL) async throws -> Void)?
     private let enableIO: Bool
     private let autoStartTasks: Bool
     private let l10nProvider: (@MainActor () -> L10n)?
 
     @ObservationIgnored private var diagnosticsTask: Task<Void, Never>?
     @ObservationIgnored private var launchTask: Task<Void, Never>?
+    @ObservationIgnored private var agyLaunchTask: Task<Void, Never>?
+    @ObservationIgnored private var agyFeedbackResetTask: Task<Void, Never>?
     @ObservationIgnored private var homebrewTask: Task<Void, Never>?
     @ObservationIgnored private var rescanResetTask: Task<Void, Never>?
     @ObservationIgnored private var launchEpoch: UInt64 = 0
@@ -73,7 +86,9 @@ public final class AntigravityViewModel {
         diagnosticsService: any NetworkDiagnosticsProbing = NetworkDiagnosticsService.live(),
         enableIO: Bool = true,
         overrideDiscoveredApps: [DiscoveredApp]? = nil,
+        overrideDiscoveredAgyCLI: DiscoveredAgyCLI?? = nil,
         overrideHomebrewAvailable: Bool? = nil,
+        agyTerminalOpener: (@MainActor (URL) async throws -> Void)? = nil,
         autoStartTasks: Bool = true,
         l10nProvider: (@MainActor () -> L10n)? = nil
     ) {
@@ -82,16 +97,22 @@ public final class AntigravityViewModel {
         self.conflictDetector = conflictDetector
         self.diagnosticsService = diagnosticsService
         self.systemBridge = SystemBridge()
+        self.agyTerminalOpener = agyTerminalOpener
         self.enableIO = enableIO
         self.autoStartTasks = autoStartTasks
         self.l10nProvider = l10nProvider
 
         let apps = overrideDiscoveredApps ?? (enableIO ? AppDiscovery.discoverAntigravityApps() : [])
         self.discoveredApps = apps
+        if let overrideDiscoveredAgyCLI {
+            self.discoveredAgyCLI = overrideDiscoveredAgyCLI
+        } else {
+            self.discoveredAgyCLI = enableIO ? AgyCLIDiscovery.discover() : nil
+        }
         self.homebrewAvailable = overrideHomebrewAvailable ?? (enableIO && AntigravityInstaller.detectHomebrewPath() != nil)
 
         if enableIO {
-            logApp(.debug, "Initialized AntigravityViewModel (discoveredApps=\(apps.count), homebrew=\(self.homebrewAvailable))")
+            logApp(.debug, "Initialized AntigravityViewModel (discoveredApps=\(apps.count), agyCLI=\(self.discoveredAgyCLI != nil), homebrew=\(self.homebrewAvailable))")
         }
     }
 
@@ -120,6 +141,10 @@ public final class AntigravityViewModel {
         diagnosticsTask = nil
         launchTask?.cancel()
         launchTask = nil
+        agyLaunchTask?.cancel()
+        agyLaunchTask = nil
+        agyFeedbackResetTask?.cancel()
+        agyFeedbackResetTask = nil
         homebrewTask?.cancel()
         homebrewTask = nil
         rescanResetTask?.cancel()
@@ -283,9 +308,117 @@ public final class AntigravityViewModel {
     private func refreshInstalledAppsSilently() {
         let found = AppDiscovery.discoverAntigravityApps()
         discoveredApps = found
+        discoveredAgyCLI = AgyCLIDiscovery.discover()
         if let saved = proxyHub.config.selectedSourceAppPath,
            !found.contains(where: { $0.path == saved }) {
             proxyHub.config.selectedSourceAppPath = found.first?.path
+        }
+    }
+
+    // MARK: - Antigravity CLI (`agy`) Terminal Login & Launch
+
+    public func agyCLILaunchPlan() throws -> AgyCLILaunchPlan {
+        let executablePath = discoveredAgyCLI?.path ?? "agy"
+        return try AgyCLILauncher.buildLaunchPlan(
+            executablePath: executablePath,
+            config: proxyHub.config
+        )
+    }
+
+    public func launchAgyCLIInTerminal(l10n: L10n? = nil) {
+        let activeL10n = resolveL10n(l10n)
+        lastAgyCLIErrorMessage = nil
+
+        guard let discoveredAgyCLI else {
+            lastAgyCLIErrorMessage = activeL10n.agAgyNotDetected
+            return
+        }
+
+        let plan: AgyCLILaunchPlan
+        do {
+            plan = try AgyCLILauncher.buildLaunchPlan(
+                executablePath: discoveredAgyCLI.path,
+                config: proxyHub.config
+            )
+        } catch {
+            let message = error.localizedDescription
+            lastAgyCLIErrorMessage = message
+            logApp(.error, "Failed preparing agy terminal launch plan: \(message)")
+            return
+        }
+
+        guard enableIO || agyTerminalOpener != nil else {
+            flashAgyCLIFeedback(.launched)
+            return
+        }
+
+        agyCLIFeedback = .launching
+        agyLaunchTask?.cancel()
+        let opener = agyTerminalOpener
+        agyLaunchTask = Task { [weak self] in
+            guard let self else { return }
+            defer { self.agyLaunchTask = nil }
+            do {
+                _ = try await AgyCLILauncher.openInTerminal(
+                    plan: plan,
+                    terminalOpener: opener
+                )
+                guard !Task.isCancelled else {
+                    self.agyCLIFeedback = .idle
+                    return
+                }
+                self.lastAgyCLIErrorMessage = nil
+                self.flashAgyCLIFeedback(.launched)
+                HimalayaHaptics.success()
+                self.logApp(.info, "Opened Terminal for agy CLI login/launch (\(plan.routeSummary))")
+                HimalayaToastCenter.shared.show(
+                    activeL10n.agAgyTerminalLaunchedToast,
+                    tone: .success,
+                    deduplicationKey: "antigravity.agy.launch"
+                )
+            } catch is CancellationError {
+                self.agyCLIFeedback = .idle
+            } catch {
+                self.agyCLIFeedback = .idle
+                let message = error.localizedDescription
+                self.lastAgyCLIErrorMessage = message
+                self.logApp(.error, "Failed opening Terminal for agy CLI: \(message)")
+            }
+        }
+    }
+
+    public func copyAgyCLICommand(l10n: L10n? = nil) {
+        let activeL10n = resolveL10n(l10n)
+        lastAgyCLIErrorMessage = nil
+        do {
+            let plan = try agyCLILaunchPlan()
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(plan.shellCommand, forType: .string)
+            flashAgyCLIFeedback(.copied)
+            HimalayaToastCenter.shared.show(
+                activeL10n.copiedToast,
+                tone: .success,
+                deduplicationKey: "antigravity.agy.copied"
+            )
+        } catch {
+            lastAgyCLIErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func flashAgyCLIFeedback(_ state: AgyCLILaunchFeedback) {
+        agyFeedbackResetTask?.cancel()
+        agyCLIFeedback = state
+        agyFeedbackResetTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1200))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            if self.agyCLIFeedback == state {
+                self.agyCLIFeedback = .idle
+            }
         }
     }
 
@@ -736,11 +869,11 @@ public final class AntigravityViewModel {
         let process = Process()
         process.executableURL = plan.executableURL
         process.arguments = plan.arguments
-        var mergedEnv = ProcessInfo.processInfo.environment
-        for (key, value) in plan.environment {
-            mergedEnv[key] = value
-        }
-        process.environment = mergedEnv
+        process.environment = DirectOriginalEngine.applyEnvironment(
+            plan.environment,
+            for: proxyHub.config,
+            to: ProcessInfo.processInfo.environment
+        )
 
         process.terminationHandler = { [weak self] terminated in
             let exitedPID = terminated.processIdentifier

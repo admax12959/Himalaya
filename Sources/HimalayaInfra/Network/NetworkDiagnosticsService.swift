@@ -162,7 +162,8 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     public static let protectedNoProxyHosts: [String] = [
         "googleapis.com",
         "gstatic.com",
-        "google.com"
+        "google.com",
+        "antigravity.google"
     ]
 
     public static let sharedDirectBaselineCache = DirectBaselineCache(ttl: directBaselineCacheTTL)
@@ -262,14 +263,17 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     }
 
     /// Production configuration backed by live local proxy probing, raw SOCKS5h HTTPS transport,
-    /// 60s-cached direct baseline leak detection, macOS system proxy reader, and read-only host
-    /// conflict inspection.
+    /// macOS system proxy reader, and read-only host conflict inspection.
+    ///
+    /// Privacy & topology hard rule: NEVER issues an unrequested direct (non-proxied) baseline probe
+    /// by default — doing so both leaks local DNS / real ISP egress IP and falsely blocks bypass-router
+    /// or TUN topologies whose direct and proxy egress share the same overseas node.
     public static func live(logCenter: AppLogCenter = .shared) -> NetworkDiagnosticsService {
         NetworkDiagnosticsService(
             conflictDetector: .live(),
             proxyProbe: defaultProxyProbe,
             httpTransport: defaultHTTPTransport,
-            directBaselineProvider: defaultDirectBaselineProvider,
+            directBaselineProvider: nil,
             systemProxyProvider: { SystemProxyReader.readCurrent() },
             logCenter: logCenter
         )
@@ -333,20 +337,27 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 await onProbeCompleted(skipped)
             }
 
-        case .socksAvailable, .httpOnly:
-            let transport: AppProxyTransport = {
-                if case .httpOnly = localProxyOutcome {
-                    return .httpConnect
+        case .directTransparent, .socksAvailable, .httpOnly:
+            let route: HTTPProxyRoute = {
+                switch localProxyOutcome {
+                case .directTransparent:
+                    return .systemProxy
+                case .httpOnly:
+                    return .appProxy(context.config, transport: .httpConnect)
+                case .socksAvailable, .authRequired, .unreachable:
+                    return .appProxy(context.config, transport: .socks5)
                 }
-                return .socks5
             }()
 
             // Probe 2: Public egress IP & regional availability
             try Task.checkCancellation()
             await onProbeStarted(.egressGeo)
             let probe2Result = try await runProbe2EgressGeo(
-                config: context.config,
-                transport: transport
+                route: route,
+                isDirectTransparent: {
+                    if case .directTransparent = localProxyOutcome { return true }
+                    return false
+                }()
             )
             try Task.checkCancellation()
             results.append(probe2Result)
@@ -355,10 +366,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
             // Probe 3: Public HTTPS/TLS reachability
             try Task.checkCancellation()
             await onProbeStarted(.upstreamTLS)
-            let probe3Result = try await runProbe3UpstreamTLS(
-                config: context.config,
-                transport: transport
-            )
+            let probe3Result = try await runProbe3UpstreamTLS(route: route)
             try Task.checkCancellation()
             results.append(probe3Result)
             await onProbeCompleted(probe3Result)
@@ -413,6 +421,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     // MARK: - Probe 1: Local Proxy Handshake
 
     private enum LocalProxyOutcome: Sendable {
+        case directTransparent
         case socksAvailable(ProxyHealthReport)
         case httpOnly(ProxyHealthReport)
         case authRequired(ProxyHealthReport)
@@ -422,6 +431,21 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     private func runProbe1LocalProxyHandshake(
         config: ProxyConfig
     ) async throws -> (DiagnosticProbeResult, LocalProxyOutcome) {
+        if config.routingMode == .direct {
+            return (
+                DiagnosticProbeResult(
+                    probe: .localProxyHandshake,
+                    severity: .pass,
+                    summary: "透明网关 / 直连模式 · 无需本地代理端口",
+                    detailLines: [
+                        "Routing mode: direct (bypass router / TUN / VPN / direct)",
+                        "Local proxy handshake: not required"
+                    ]
+                ),
+                .directTransparent
+            )
+        }
+
         do {
             try config.validate()
         } catch {
@@ -458,12 +482,14 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         }
 
         if report.socksReachable {
-            let splitHTTPHealthy = (config.portMode == .mixed) || (report.httpReachable && report.httpsReachable)
+            let httpMissingOnMixed = (config.portMode == .mixed) && (!report.httpReachable || !report.httpsReachable)
+            let splitHTTPHealthy = (config.portMode != .split) || (report.httpReachable && report.httpsReachable)
             let latencyMs = report.latencyMs
             let isHighLatency = (latencyMs ?? 0) >= Self.highLatencyWarningThresholdMs
 
-            if splitHTTPHealthy && !isHighLatency {
-                let summary = latencyMs.map { "SOCKS5 可达 · \($0) ms" } ?? "SOCKS5 可达"
+            if splitHTTPHealthy && !httpMissingOnMixed && !isHighLatency {
+                let modeTag = (config.portMode == .socks5Only) ? "（纯 SOCKS5）" : ""
+                let summary = latencyMs.map { "SOCKS5 可达\(modeTag) · \($0) ms" } ?? "SOCKS5 可达\(modeTag)"
                 return (
                     DiagnosticProbeResult(
                         probe: .localProxyHandshake,
@@ -479,6 +505,10 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 if !splitHTTPHealthy {
                     summary = latencyMs.map { "SOCKS5 可达（\($0) ms），HTTP/HTTPS 分端口不可达" }
                         ?? "SOCKS5 可达，HTTP/HTTPS 分端口不可达"
+                } else if httpMissingOnMixed {
+                    details.append("Hint: Port responded to SOCKS5 but not HTTP CONNECT; switch to SOCKS5-only mode if your proxy is not mixed-port.")
+                    summary = latencyMs.map { "SOCKS5 可达（\($0) ms），未检测到 HTTP CONNECT" }
+                        ?? "SOCKS5 可达，未检测到 HTTP CONNECT"
                 } else {
                     summary = "SOCKS5 可达但延迟较高 · \(latencyMs ?? Self.highLatencyWarningThresholdMs) ms"
                 }
@@ -544,13 +574,14 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     }
 
     private func runProbe2EgressGeo(
-        config: ProxyConfig,
-        transport: AppProxyTransport
+        route: HTTPProxyRoute,
+        isDirectTransparent: Bool
     ) async throws -> DiagnosticProbeResult {
-        let route: HTTPProxyRoute = .appProxy(config, transport: transport)
-        let baselineProvider = directBaselineProvider
+        let baselineProvider = isDirectTransparent ? nil : directBaselineProvider
+        let transportLabel = Self.describeRouteTransport(route)
 
-        // Fetch direct baseline concurrently with proxied egress check (zero extra latency when cached or fast).
+        // Optional baseline provider (nil in production live() to avoid leaking direct ISP traffic
+        // and to avoid false positives on bypass-router / TUN topologies).
         async let directBaselineTask: DirectEgressBaseline? = {
             guard let baselineProvider else { return nil }
             return try await baselineProvider()
@@ -644,18 +675,18 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
             return Self.buildEgressResult(
                 attempt: attempt,
                 directBaseline: directBaseline,
-                transport: transport,
+                transportLabel: transportLabel,
                 fallbackNotes: resolvedAttempt == nil ? failureNotes : (resolvedAttempt?.provider == "ipinfo.io/json" ? failureNotes : [])
             )
         }
 
         Self.logger.error(
-            "Egress IP lookup failed (transport=\(transport.rawValue, privacy: .public), timeout=\(sawTimeout, privacy: .public))"
+            "Egress IP lookup failed (transport=\(transportLabel, privacy: .public), timeout=\(sawTimeout, privacy: .public))"
         )
         let summary = sawTimeout
-            ? "经代理查询出口 IP 超时"
-            : "经代理查询出口 IP 失败"
-        var details = ["Transport: \(transport == .socks5 ? "socks5h (raw ATYP=0x03)" : transport.rawValue)"]
+            ? (isDirectTransparent ? "查询出口 IP 超时" : "经代理查询出口 IP 超时")
+            : (isDirectTransparent ? "查询出口 IP 失败" : "经代理查询出口 IP 失败")
+        var details = ["Transport: \(transportLabel)"]
         details.append(contentsOf: failureNotes)
         return DiagnosticProbeResult(
             probe: .egressGeo,
@@ -669,11 +700,10 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     private static func buildEgressResult(
         attempt: EgressLookupAttempt,
         directBaseline: DirectEgressBaseline?,
-        transport: AppProxyTransport,
+        transportLabel: String,
         fallbackNotes: [String]
     ) -> DiagnosticProbeResult {
         let maskedIP = maskEgressIP(attempt.ip)
-        let transportLabel = (transport == .socks5) ? "socks5h (raw ATYP=0x03)" : transport.rawValue
         var details: [String] = [
             "Provider: \(attempt.provider)",
             "Transport: \(transportLabel)",
@@ -759,11 +789,9 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     // MARK: - Probe 3: Public HTTPS / TLS Reachability
 
     private func runProbe3UpstreamTLS(
-        config: ProxyConfig,
-        transport: AppProxyTransport
+        route: HTTPProxyRoute
     ) async throws -> DiagnosticProbeResult {
-        let route: HTTPProxyRoute = .appProxy(config, transport: transport)
-        let transportLabel = (transport == .socks5) ? "socks5h (raw ATYP=0x03)" : transport.rawValue
+        let transportLabel = Self.describeRouteTransport(route)
         var details: [String] = ["Transport: \(transportLabel)"]
 
         // Step 1: GET https://connectivitycheck.gstatic.com/generate_204 (assert HTTP 204 + measure latency)
@@ -882,6 +910,42 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
             )
         }
 
+        if case .directTransparent = localProxyOutcome {
+            let hasDisableQUIC = launchArguments.contains("--disable-quic")
+            let hasWebRTCDisable = launchArguments.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
+            let noLocalProxyInjected = launchEnvironment.isEmpty && !launchArguments.contains(where: { $0.hasPrefix("--proxy-server=") })
+            let udpOK = !config.blockUDP || (hasDisableQUIC && hasWebRTCDisable)
+            let details: [String] = [
+                "Plan source: \(planSource)",
+                "Routing mode: direct / transparent gateway (zero local proxy flags injected)",
+                "[1/2] Clean direct launch plan: \(noLocalProxyInjected ? "PASS" : "FAIL")",
+                "[2/2] UDP/QUIC policy: \(udpOK ? "PASS" : "FAIL") (blockUDP=\(config.blockUDP), --disable-quic=\(hasDisableQUIC), WebRTC policy=\(hasWebRTCDisable))"
+            ]
+            if !noLocalProxyInjected {
+                return DiagnosticProbeResult(
+                    probe: .dnsAndProtocolPolicy,
+                    severity: .fail,
+                    summary: "直连模式下检测到残留代理参数",
+                    detailLines: details,
+                    blockReason: .policyViolation
+                )
+            }
+            if !config.blockUDP {
+                return DiagnosticProbeResult(
+                    probe: .dnsAndProtocolPolicy,
+                    severity: .warn,
+                    summary: "直连 / 旁路由模式（未启用 QUIC / UDP 阻断）",
+                    detailLines: details
+                )
+            }
+            return DiagnosticProbeResult(
+                probe: .dnsAndProtocolPolicy,
+                severity: .pass,
+                summary: "直连 / 旁路由策略已就绪",
+                detailLines: details
+            )
+        }
+
         let probe1SocksConfirmed: Bool
         let probe1HTTPOnly: Bool
         switch localProxyOutcome {
@@ -891,29 +955,39 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         case .httpOnly:
             probe1SocksConfirmed = false
             probe1HTTPOnly = true
-        case .authRequired, .unreachable:
+        case .directTransparent, .authRequired, .unreachable:
             probe1SocksConfirmed = false
             probe1HTTPOnly = false
         }
 
-        // Sub-check 1: ALL_PROXY / all_proxy use socks5h:// remote DNS & Probe 1 confirmed SOCKS5
+        // Sub-check 1: ALL_PROXY / all_proxy use socks5h://, Chromium --host-resolver-rules blocks local DNS, & Probe 1 confirmed SOCKS5
         let allProxyUpper = launchEnvironment["ALL_PROXY"] ?? ""
         let allProxyLower = launchEnvironment["all_proxy"] ?? ""
         let hasSocks5hEnv = allProxyUpper.hasPrefix("socks5h://") && allProxyLower.hasPrefix("socks5h://")
-        let subcheck1OK = hasSocks5hEnv && probe1SocksConfirmed
+        let expectedResolverRule = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE \(config.normalizedHost)"
+        let hasHostResolverRule = launchArguments.contains(expectedResolverRule)
+        let subcheck1OK = hasSocks5hEnv && hasHostResolverRule && probe1SocksConfirmed
 
         // Sub-check 2: blockUDP enabled & Chromium QUIC/WebRTC UDP leak-prevention flags present
         let hasDisableQUIC = launchArguments.contains("--disable-quic")
         let hasWebRTCDisable = launchArguments.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         let subcheck2OK = config.blockUDP && hasDisableQUIC && hasWebRTCDisable
 
-        // Sub-check 3: NoProxyMatcher must not accidentally match critical Google domains or wildcard "*"
+        // Sub-check 3: NoProxyMatcher must not accidentally match critical Google domains, wildcard "*", or catch-all CIDRs
         let matcher = NoProxyMatcher(raw: config.noProxy)
         let offendingNoProxyMatches = Self.findOffendingNoProxyRules(matcher: matcher)
         let subcheck3OK = offendingNoProxyMatches.isEmpty
 
-        // Sub-check 4: NODE_USE_ENV_PROXY=1 for Electron / Node helper processes & informational system proxy snapshot
-        let hasNodeEnvProxy = launchEnvironment["NODE_USE_ENV_PROXY"] == "1"
+        // Sub-check 4: Protocol-appropriate Node/HTTP proxy env vars
+        let hasNodeEnvProxy: Bool
+        if config.supportsHTTPProxy {
+            hasNodeEnvProxy = launchEnvironment["NODE_USE_ENV_PROXY"] == "1"
+        } else {
+            // In SOCKS5-only mode, HTTP_PROXY/HTTPS_PROXY/NODE_USE_ENV_PROXY MUST be omitted so Node/Go/curl don't send HTTP to a SOCKS5 port.
+            hasNodeEnvProxy = launchEnvironment["NODE_USE_ENV_PROXY"] == nil
+                && launchEnvironment["HTTP_PROXY"] == nil
+                && launchEnvironment["HTTPS_PROXY"] == nil
+        }
         let systemProxy = systemProxyProvider()
         let systemProxySummary: String
         if let systemProxy {
@@ -928,23 +1002,32 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
 
         var details: [String] = [
             "Plan source: \(planSource)",
-            "[1/4] Remote DNS (socks5h): \(subcheck1OK ? "PASS" : "FAIL") (ALL_PROXY=\(allProxyUpper), probe1Socks=\(probe1SocksConfirmed))",
+            "[1/4] Remote DNS (socks5h + host-resolver-rules): \(subcheck1OK ? "PASS" : "FAIL") (ALL_PROXY=\(allProxyUpper), hostResolverRule=\(hasHostResolverRule), probe1Socks=\(probe1SocksConfirmed))",
             "[2/4] UDP/QUIC block: \(subcheck2OK ? "PASS" : "FAIL") (blockUDP=\(config.blockUDP), --disable-quic=\(hasDisableQUIC), WebRTC policy=\(hasWebRTCDisable))",
             "[3/4] NO_PROXY scope: \(subcheck3OK ? "PASS" : "FAIL") (rules=\(matcher.rules.count))",
-            "[4/4] Node env proxy: \(hasNodeEnvProxy ? "PASS" : "FAIL") (NODE_USE_ENV_PROXY=\(launchEnvironment["NODE_USE_ENV_PROXY"] ?? "unset"))",
+            "[4/4] Node/HTTP env policy: \(hasNodeEnvProxy ? "PASS" : "FAIL") (mode=\(config.portMode.rawValue), NODE_USE_ENV_PROXY=\(launchEnvironment["NODE_USE_ENV_PROXY"] ?? "unset"))",
             "macOS system proxy snapshot: \(systemProxySummary)"
         ]
         for conflict in offendingNoProxyMatches {
             details.append("NO_PROXY conflict: \(conflict)")
         }
 
-        if probe1HTTPOnly || !subcheck1OK {
+        if probe1HTTPOnly {
             return DiagnosticProbeResult(
                 probe: .dnsAndProtocolPolicy,
                 severity: .fail,
-                summary: "SOCKS5h 远程 DNS 不可用（可能存在本地 DNS 泄漏）",
+                summary: "仅检测到 HTTP 代理端口（Antigravity 直启需要 SOCKS5 或混合端口）",
                 detailLines: details,
-                blockReason: probe1HTTPOnly ? .httpOnlyPort : .policyViolation
+                blockReason: .httpOnlyPort
+            )
+        }
+        if !subcheck1OK {
+            return DiagnosticProbeResult(
+                probe: .dnsAndProtocolPolicy,
+                severity: .fail,
+                summary: "SOCKS5h / Chromium 远程 DNS 隔离策略未满足（可能存在本地 DNS 泄漏）",
+                detailLines: details,
+                blockReason: .policyViolation
             )
         }
 
@@ -1085,16 +1168,32 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     }
 
     public static func formatEndpointSummary(for config: ProxyConfig) -> String {
+        if config.routingMode == .direct {
+            return "Direct / Transparent Gateway"
+        }
         let host = config.formattedHostForURL
         guard !host.isEmpty else { return "<invalid>" }
         switch config.portMode {
         case .mixed:
             return "\(host):\(config.effectiveSocksPort)"
+        case .socks5Only:
+            return "SOCKS5 \(host):\(config.effectiveSocksPort)"
         case .split:
             if config.effectiveHttpPort == config.effectiveHttpsPort {
                 return "SOCKS \(host):\(config.effectiveSocksPort) · HTTP \(config.effectiveHttpPort)"
             }
             return "SOCKS \(host):\(config.effectiveSocksPort) · HTTP \(config.effectiveHttpPort) · HTTPS \(config.effectiveHttpsPort)"
+        }
+    }
+
+    private static func describeRouteTransport(_ route: HTTPProxyRoute) -> String {
+        switch route {
+        case .direct:
+            return "direct"
+        case .systemProxy:
+            return "system/transparent"
+        case .appProxy(_, let transport):
+            return (transport == .socks5) ? "socks5h (raw ATYP=0x03)" : transport.rawValue
         }
     }
 
@@ -1113,6 +1212,14 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         var conflicts: [String] = []
         if matcher.rules.contains("*") {
             conflicts.append("wildcard '*' bypasses all domains")
+        }
+        for rule in matcher.rules {
+            let lower = rule.lowercased()
+            if lower == "0.0.0.0/0" || lower == "::/0" {
+                conflicts.append("catch-all CIDR '\(rule)' bypasses all IPs")
+            } else if lower == "*.google" || lower == ".google" || lower == "google" {
+                conflicts.append("broad TLD rule '\(rule)' bypasses *.google domains")
+            }
         }
         for host in protectedNoProxyHosts where matcher.matches(host: host) {
             let matchingRules = matcher.rules.filter { rule in

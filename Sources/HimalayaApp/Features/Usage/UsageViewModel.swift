@@ -902,16 +902,39 @@ public final class UsageViewModel {
         !rawTurns.isEmpty || (overrideSnapshot?.isEmpty == false)
     }
 
-    /// Resolves the external-proxy network policy for public pricing catalog refreshes.
-    /// Falls back to `.direct` when no valid external proxy is configured or the latest probe failed.
+    /// Resolves the outbound network policy for public pricing catalog refreshes, honoring both
+    /// `ProxyConfig.routingMode` and `AppPreferences.updateProxyPolicy`.
+    ///
+    /// Privacy rule: NEVER silently bypasses system proxy via `.direct`; under `.appProxyOnly`,
+    /// unavailable/invalid proxies fail closed with `.blockedFailClosed`.
     public func resolvePricingNetworkPolicy() -> PricingNetworkPolicy {
-        guard let proxyHub, (try? proxyHub.config.validate()) != nil else {
-            return .direct
+        let updatePolicy = preferencesController?.preferences.updateProxyPolicy ?? .automatic
+        if updatePolicy == .systemDirect {
+            return .systemProxy
         }
-        if case .completed(let report, _) = proxyHub.probeState, !report.isHealthy {
-            return .direct
+
+        guard let proxyHub else {
+            return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
         }
-        return .useProxy(proxyHub.config)
+        let config = proxyHub.config
+        guard config.usesExternalProxy, (try? config.validate()) != nil else {
+            return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
+        }
+
+        if case .completed(let report, _) = proxyHub.probeState {
+            if report.socksReachable {
+                if report.httpsReachable && config.supportsHTTPProxy {
+                    return .useProxy(config, transport: .httpConnect)
+                }
+                return .useProxy(config, transport: .socks5)
+            }
+            if report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
+                return .useProxy(config, transport: .httpConnect)
+            }
+            return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
+        }
+
+        return .useProxy(config, transport: .socks5)
     }
 
     // MARK: - Visibility, Window Activity, Auto-Refresh & Full Disk Access Auto-Recheck Loop
@@ -3942,8 +3965,11 @@ public final class UsageViewModel {
 
     private static func policyDescription(_ policy: PricingNetworkPolicy) -> String {
         switch policy {
-        case .useProxy(let config):
-            return "proxy(\(config.normalizedHost):\(config.effectiveSocksPort))"
+        case .useProxy(let config, let transport):
+            let port = (transport == .httpConnect) ? config.effectiveHttpsPort : config.effectiveSocksPort
+            return "proxy(\(transport.rawValue):\(config.normalizedHost):\(port))"
+        case .systemProxy:
+            return "systemProxy"
         case .direct:
             return "direct"
         case .blockedFailClosed:

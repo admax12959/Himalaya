@@ -935,20 +935,24 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(AppUpdateProgressSnapshot(stage: .stagingApp).displayPercent == 92)
         #expect(AppUpdateProgressSnapshot(stage: .schedulingSwap).displayPercent == 97)
 
-        // 2. Exhaustive truth table for v2 external-only AppUpdateRouteResolver:
-        //    3 policies x 6 config variants x 9 probe states (nil + 2^3 boolean combinations) = 162 cells
+        // 2. Exhaustive truth table for v2 topology-aware AppUpdateRouteResolver:
+        //    3 policies x 8 config variants (incl. direct & socks5Only) x 9 probe states = 216 cells
         let validMixed = ProxyConfig(preset: .clashVerge, portMode: .mixed, host: "127.0.0.1", mixedPort: 7897)
         let validSplit = ProxyConfig(preset: .v2ray, portMode: .split, host: "127.0.0.1", socksPort: 10808, httpPort: 10809, httpsPort: 10809)
+        let validSocks5Only = ProxyConfig(preset: .custom, portMode: .socks5Only, host: "127.0.0.1", socksPort: 1080)
         let validExternalSingBox = ProxyConfig(preset: .singBox, portMode: .mixed, host: "127.0.0.1", mixedPort: 2081, socksPort: 2081, httpPort: 2081, httpsPort: 2081)
+        let directGateway = ProxyConfig(routingMode: .direct, host: "", mixedPort: 0, socksPort: 0, httpPort: 0, httpsPort: 0)
         let invalidEmptyHost = ProxyConfig(host: "", mixedPort: 7897)
         let invalidZeroPort = ProxyConfig(host: "127.0.0.1", mixedPort: 0, socksPort: 0, httpPort: 0, httpsPort: 0)
 
-        let configCases: [(label: String, config: ProxyConfig?, isValid: Bool)] = [
+        let configCases: [(label: String, config: ProxyConfig?, isUsableExternal: Bool)] = [
             ("nil", nil, false),
             ("invalidEmptyHost", invalidEmptyHost, false),
             ("invalidZeroPort", invalidZeroPort, false),
+            ("directGateway", directGateway, false),
             ("validMixed", validMixed, true),
             ("validSplit", validSplit, true),
+            ("validSocks5Only", validSocks5Only, true),
             ("validExternalSingBox", validExternalSingBox, true)
         ]
 
@@ -983,7 +987,7 @@ struct ExhaustiveBFSModelCheckerTests {
                         case .systemDirect:
                             return .systemProxy
                         case .appProxyOnly:
-                            guard let cfg = entry.config, entry.isValid else {
+                            guard let cfg = entry.config, entry.isUsableExternal else {
                                 return .blockedFailClosed
                             }
                             guard let r = report else {
@@ -992,12 +996,12 @@ struct ExhaustiveBFSModelCheckerTests {
                             if r.socksReachable {
                                 return .appProxy(cfg, transport: .socks5)
                             }
-                            if r.httpOnlyDetected && r.httpsReachable {
+                            if cfg.supportsHTTPProxy && r.httpsReachable && (r.httpOnlyDetected || cfg.portMode == .split) {
                                 return .appProxy(cfg, transport: .httpConnect)
                             }
                             return .blockedFailClosed
                         case .automatic:
-                            guard let cfg = entry.config, entry.isValid else {
+                            guard let cfg = entry.config, entry.isUsableExternal else {
                                 return .systemProxy
                             }
                             guard let r = report else {
@@ -1006,7 +1010,7 @@ struct ExhaustiveBFSModelCheckerTests {
                             if r.socksReachable {
                                 return .appProxy(cfg, transport: .socks5)
                             }
-                            if r.httpOnlyDetected && r.httpsReachable {
+                            if cfg.supportsHTTPProxy && r.httpsReachable && (r.httpOnlyDetected || cfg.portMode == .split) {
                                 return .appProxy(cfg, transport: .httpConnect)
                             }
                             return .systemProxy
@@ -1020,7 +1024,7 @@ struct ExhaustiveBFSModelCheckerTests {
                 }
             }
         }
-        #expect(cellsVerified == 3 * 6 * 9)
+        #expect(cellsVerified == 3 * 8 * 9)
     }
 
     // MARK: - 7. NetworkDiagnosticsMachine (Bounded Equivalence Abstraction BFS)

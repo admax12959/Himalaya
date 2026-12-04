@@ -280,7 +280,7 @@ struct HimalayaDesktopApp: App {
             proxyProbe: { config, timeoutMs in
                 await proxyVM.probeForGate(config: config, timeoutMs: timeoutMs)
             },
-            directBaselineProvider: NetworkDiagnosticsService.defaultDirectBaselineProvider
+            directBaselineProvider: nil
         )
         let agVM = AntigravityViewModel(
             proxyHub: proxyVM,

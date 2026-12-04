@@ -8,12 +8,14 @@ private enum ArgumentsCopyTarget: Equatable, Sendable {
     case none
     case argv
     case env
+    case agyCLI
     case fullCommand
 }
 
 public struct LaunchArgumentsSheet: View {
     public let config: ProxyConfig
     public let sourceAppPath: String
+    public let agyCLIPath: String?
     public let l10n: L10n
     public let onClose: () -> Void
 
@@ -26,11 +28,13 @@ public struct LaunchArgumentsSheet: View {
     public init(
         config: ProxyConfig,
         sourceAppPath: String,
+        agyCLIPath: String? = nil,
         l10n: L10n,
         onClose: @escaping () -> Void
     ) {
         self.config = config
         self.sourceAppPath = sourceAppPath
+        self.agyCLIPath = agyCLIPath
         self.l10n = l10n
         self.onClose = onClose
     }
@@ -83,6 +87,15 @@ public struct LaunchArgumentsSheet: View {
                     code: preview.envText,
                     copyHelpText: l10n.argsCopyEnvHelp,
                     target: .env,
+                    isDark: isDark,
+                    increasedContrast: increasedContrast
+                )
+
+                codeSection(
+                    title: l10n.argsSectionAgyCLI,
+                    code: preview.agyCLICommandText,
+                    copyHelpText: l10n.agAgyCopyCommandHelp,
+                    target: .agyCLI,
                     isDark: isDark,
                     increasedContrast: increasedContrast
                 )
@@ -160,6 +173,7 @@ public struct LaunchArgumentsSheet: View {
     private struct LaunchPreviewPayload {
         let argvText: String
         let envText: String
+        let agyCLICommandText: String
         let fullCommandText: String
     }
 
@@ -181,15 +195,35 @@ public struct LaunchArgumentsSheet: View {
                     || (lhs.key.caseInsensitiveCompare(rhs.key) == .orderedSame && lhs.key < rhs.key)
             }
             let envLines = sortedEnv.map { "\($0.key)=\(Self.shellQuote($0.value))" }
-            let envText = envLines.joined(separator: "\n")
+            let envText = envLines.isEmpty ? "# (direct / transparent gateway — no proxy env vars injected)" : envLines.joined(separator: "\n")
 
-            let envInline = envLines.joined(separator: " \\\n  ")
-            let fullCommandText = "env \\\n  \(envInline) \\\n  \(argvText)"
+            let unsetKeys: [String] = switch config.routingMode {
+            case .direct:
+                DirectOriginalEngine.managedProxyEnvironmentKeys
+            case .externalProxy:
+                config.supportsHTTPProxy ? [] : DirectOriginalEngine.httpOnlyProxyEnvironmentKeys
+            }
+            let unsetArgs = unsetKeys.map { "-u \($0)" }
+            let envPrefixItems = unsetArgs + envLines
+
+            let fullCommandText: String
+            if envPrefixItems.isEmpty {
+                fullCommandText = argvText
+            } else {
+                let envInline = envPrefixItems.joined(separator: " \\\n  ")
+                fullCommandText = "env \\\n  \(envInline) \\\n  \(argvText)"
+            }
+
+            let agyPlan = try AgyCLILauncher.buildLaunchPlan(
+                executablePath: agyCLIPath ?? "agy",
+                config: config
+            )
 
             return .ready(
                 LaunchPreviewPayload(
                     argvText: argvText,
                     envText: envText,
+                    agyCLICommandText: agyPlan.shellCommand,
                     fullCommandText: fullCommandText
                 )
             )

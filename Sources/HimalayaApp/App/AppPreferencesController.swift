@@ -132,7 +132,7 @@ public final class AppPreferencesController {
                 initial = try AtomicFileStore.readJSON(AppPreferences.self, from: paths.preferencesURL)
             } catch {
                 Self.logger.error(
-                    "Failed to decode preferences at \(paths.preferencesURL.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    "Failed to decode preferences at \(paths.preferencesURL.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
                 )
                 AppLogCenter.shared.error(
                     category: .storage,
@@ -266,7 +266,7 @@ public final class AppPreferencesController {
             )
         case .failure(let error):
             Self.logger.error(
-                "Launch at login update (\(enabled ? "enable" : "disable", privacy: .public)) failed: \(error.localizedDescription, privacy: .public)"
+                "Launch at login update (\(enabled ? "enable" : "disable", privacy: .public)) failed: \(error.localizedDescription, privacy: .private)"
             )
             AppLogCenter.shared.error(
                 category: .system,
@@ -319,7 +319,7 @@ public final class AppPreferencesController {
                 lastCommittedLaunchAtLogin = false
                 launchAtLoginError = launchAtLoginReconcileFailureMessage(detail: error.localizedDescription)
                 Self.logger.warning(
-                    "Launch at login re-registration failed after status drift: \(error.localizedDescription, privacy: .public)"
+                    "Launch at login re-registration failed after status drift: \(error.localizedDescription, privacy: .private)"
                 )
                 AppLogCenter.shared.warning(
                     category: .system,
@@ -411,7 +411,7 @@ public final class AppPreferencesController {
                 try AtomicFileStore.writeJSON(snapshot, to: url, permissions: 0o600)
             } catch {
                 logger.error(
-                    "Failed to persist preferences at \(url.path, privacy: .public): \(error.localizedDescription, privacy: .public)"
+                    "Failed to persist preferences at \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
                 )
                 AppLogCenter.shared.error(
                     category: .storage,

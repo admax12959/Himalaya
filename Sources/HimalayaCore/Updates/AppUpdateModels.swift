@@ -387,7 +387,7 @@ public enum AppUpdateRouteResolver {
             return .systemProxy
 
         case .appProxyOnly:
-            guard let config, (try? config.validate()) != nil else {
+            guard let config, config.usesExternalProxy, (try? config.validate()) != nil else {
                 return .blockedFailClosed
             }
             guard let report = probeCompletedReport else {
@@ -396,13 +396,13 @@ public enum AppUpdateRouteResolver {
             if report.socksReachable {
                 return .appProxy(config, transport: .socks5)
             }
-            if report.httpOnlyDetected && report.httpsReachable {
+            if config.supportsHTTPProxy && report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
                 return .appProxy(config, transport: .httpConnect)
             }
             return .blockedFailClosed
 
         case .automatic:
-            guard let config, (try? config.validate()) != nil else {
+            guard let config, config.usesExternalProxy, (try? config.validate()) != nil else {
                 return .systemProxy
             }
             guard let report = probeCompletedReport else {
@@ -411,7 +411,7 @@ public enum AppUpdateRouteResolver {
             if report.socksReachable {
                 return .appProxy(config, transport: .socks5)
             }
-            if report.httpOnlyDetected && report.httpsReachable {
+            if config.supportsHTTPProxy && report.httpsReachable && (report.httpOnlyDetected || config.portMode == .split) {
                 return .appProxy(config, transport: .httpConnect)
             }
             return .systemProxy

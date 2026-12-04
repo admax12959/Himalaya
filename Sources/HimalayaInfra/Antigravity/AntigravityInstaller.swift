@@ -31,12 +31,12 @@ public enum AntigravityInstaller {
             )
         }
 
-        let host = proxyConfig.formattedHostForURL
-        var env = ProcessInfo.processInfo.environment
-        env["ALL_PROXY"] = "socks5h://\(host):\(proxyConfig.effectiveSocksPort)"
-        env["HTTP_PROXY"] = "http://\(host):\(proxyConfig.effectiveHttpPort)"
-        env["HTTPS_PROXY"] = "http://\(host):\(proxyConfig.effectiveHttpsPort)"
-        env["NO_PROXY"] = proxyConfig.noProxy
+        let params = try DirectOriginalEngine.buildLaunchParameters(config: proxyConfig)
+        let env = DirectOriginalEngine.applyEnvironment(
+            params.environment,
+            for: proxyConfig,
+            to: ProcessInfo.processInfo.environment
+        )
 
         let result = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: brewPath),

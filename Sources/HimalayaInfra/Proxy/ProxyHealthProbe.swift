@@ -52,6 +52,19 @@ public enum ProxyHealthProbe {
     )
 
     public static func probe(config: ProxyConfig, timeoutMs: Int = 1200) async -> ProxyHealthReport {
+        if config.routingMode == .direct {
+            return ProxyHealthReport(
+                isHealthy: true,
+                latencyMs: 0,
+                socksReachable: false,
+                httpReachable: false,
+                httpsReachable: false,
+                httpOnlyDetected: false,
+                authRequired: false,
+                errorSummary: nil
+            )
+        }
+
         do {
             try config.validate()
         } catch {
@@ -76,10 +89,18 @@ public enum ProxyHealthProbe {
         let httpsPort = config.effectiveHttpsPort
 
         async let socksTask = probeSocks5(host: host, port: socksPort, timeoutMs: timeoutMs)
-        async let httpTask = probeTCP(host: host, port: httpPort, timeoutMs: timeoutMs)
-        async let separateHttpsTask: Bool? = (httpsPort == httpPort)
-            ? nil
-            : await probeTCP(host: host, port: httpsPort, timeoutMs: timeoutMs)
+        async let httpTask: Bool = {
+            if config.portMode == .socks5Only {
+                return false
+            }
+            return await probeHTTPProxy(host: host, port: httpPort, timeoutMs: timeoutMs)
+        }()
+        async let separateHttpsTask: Bool? = {
+            if config.portMode == .socks5Only || httpsPort == httpPort {
+                return nil
+            }
+            return await probeHTTPProxy(host: host, port: httpsPort, timeoutMs: timeoutMs)
+        }()
 
         let socksResult = await socksTask
         let httpOK = await httpTask
@@ -98,13 +119,26 @@ public enum ProxyHealthProbe {
 
         switch socksResult {
         case .reachable(let latency):
-            let overallHealthy = (config.portMode == .mixed) ? true : (httpOK && httpsOK)
+            let overallHealthy: Bool = switch config.portMode {
+            case .mixed, .socks5Only:
+                true
+            case .split:
+                httpOK && httpsOK
+            }
             if overallHealthy {
-                AppLogCenter.shared.debug(
-                    category: .proxy,
-                    source: "ProxyHealthProbe",
-                    "Proxy healthy at \(host):\(socksPort) (\(latency)ms)"
-                )
+                if config.portMode == .mixed && (!httpOK || !httpsOK) {
+                    AppLogCenter.shared.warning(
+                        category: .proxy,
+                        source: "ProxyHealthProbe",
+                        "SOCKS5 reachable at \(host):\(socksPort) (\(latency)ms), but HTTP CONNECT did not respond on mixed port (port appears SOCKS5-only)"
+                    )
+                } else {
+                    AppLogCenter.shared.debug(
+                        category: .proxy,
+                        source: "ProxyHealthProbe",
+                        "Proxy healthy at \(host):\(socksPort) (\(latency)ms, mode=\(config.portMode.rawValue), http=\(httpOK), https=\(httpsOK))"
+                    )
+                }
             } else {
                 AppLogCenter.shared.warning(
                     category: .proxy,
@@ -116,8 +150,8 @@ public enum ProxyHealthProbe {
                 isHealthy: overallHealthy,
                 latencyMs: latency,
                 socksReachable: true,
-                httpReachable: config.portMode == .mixed ? true : httpOK,
-                httpsReachable: config.portMode == .mixed ? true : httpsOK,
+                httpReachable: config.portMode == .socks5Only ? false : httpOK,
+                httpsReachable: config.portMode == .socks5Only ? false : httpsOK,
                 httpOnlyDetected: false,
                 authRequired: false,
                 errorSummary: overallHealthy ? nil : "HTTP/HTTPS port unreachable"
@@ -132,8 +166,8 @@ public enum ProxyHealthProbe {
                 isHealthy: false,
                 latencyMs: nil,
                 socksReachable: false,
-                httpReachable: httpOK,
-                httpsReachable: httpsOK,
+                httpReachable: config.portMode == .socks5Only ? true : httpOK,
+                httpsReachable: config.portMode == .socks5Only ? true : httpsOK,
                 httpOnlyDetected: true,
                 authRequired: false,
                 errorSummary: "HTTP-only port detected; SOCKS5 or mixed port required"
@@ -148,8 +182,8 @@ public enum ProxyHealthProbe {
                 isHealthy: false,
                 latencyMs: nil,
                 socksReachable: false,
-                httpReachable: httpOK,
-                httpsReachable: httpsOK,
+                httpReachable: config.portMode == .socks5Only ? false : httpOK,
+                httpsReachable: config.portMode == .socks5Only ? false : httpsOK,
                 httpOnlyDetected: false,
                 authRequired: true,
                 errorSummary: "SOCKS5 authentication required"
@@ -164,12 +198,40 @@ public enum ProxyHealthProbe {
                 isHealthy: false,
                 latencyMs: nil,
                 socksReachable: false,
-                httpReachable: httpOK,
-                httpsReachable: httpsOK,
+                httpReachable: config.portMode == .socks5Only ? false : httpOK,
+                httpsReachable: config.portMode == .socks5Only ? false : httpsOK,
                 httpOnlyDetected: false,
                 authRequired: false,
                 errorSummary: "Proxy unreachable"
             )
+        }
+    }
+
+    /// Probes whether `host:port` speaks HTTP proxy protocol (HTTP CONNECT / HTTP status line)
+    /// without opening any external upstream connection.
+    public static func probeHTTPProxy(host: String, port: Int, timeoutMs: Int = 800) async -> Bool {
+        let cancelPipe = ProbeCancelPipe()
+        if Task.isCancelled {
+            cancelPipe.cancel()
+            cancelPipe.close()
+            return false
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                probeQueue.async {
+                    defer { cancelPipe.close() }
+                    let deadline = CFAbsoluteTimeGetCurrent() + Double(max(1, timeoutMs)) / 1000.0
+                    let ok = isLikelyHTTPProxy(
+                        host: host,
+                        port: port,
+                        deadline: deadline,
+                        cancelPipe: cancelPipe
+                    )
+                    continuation.resume(returning: ok)
+                }
+            }
+        } onCancel: {
+            cancelPipe.cancel()
         }
     }
 
@@ -357,11 +419,14 @@ public enum ProxyHealthProbe {
             return false
         }
         defer { _ = Darwin.close(fd) }
-        var req = Array("GET http://localhost/ HTTP/1.0\r\nHost: localhost\r\n\r\n".utf8)
+        // Use CONNECT to an unconnectable local port 0: every HTTP CONNECT / mixed proxy responds
+        // with an HTTP/1.x status line (400/403/407/502/503) without making any external request,
+        // whereas SOCKS5-only listeners reject non-0x05 bytes and close or reply with binary SOCKS.
+        var req = Array("CONNECT 127.0.0.1:0 HTTP/1.1\r\nHost: 127.0.0.1:0\r\n\r\n".utf8)
         guard sendAll(fd: fd, bytes: &req, deadline: deadline, cancelPipe: cancelPipe) else { return false }
-        var header = [UInt8](repeating: 0, count: 4)
+        var header = [UInt8](repeating: 0, count: 5)
         guard recvExact(fd: fd, into: &header, deadline: deadline, cancelPipe: cancelPipe) else { return false }
-        return String(bytes: header, encoding: .ascii) == "HTTP"
+        return String(bytes: header, encoding: .ascii) == "HTTP/"
     }
 
     private static func connectWithTimeout(

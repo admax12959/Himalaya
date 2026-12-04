@@ -780,7 +780,7 @@ struct DesignSystemContractTests {
         #expect(vmSource.contains("if Task.isCancelled {\n            return Self.cancelledHealthReport()"), "probeForGate must only return cancelled report when outer Task.isCancelled is true")
         #expect(vmSource.contains("func resumeCommittedProbeIfStale()"), "ProxyHubViewModel must expose stale-recovery helper for invalid-draft rollbacks")
         let staleResumeCount = vmExtSource.components(separatedBy: "resumeCommittedProbeIfStale()").count - 1
-        #expect(staleResumeCount == 3, "handleHostFieldChange, commitMixedPort, and commitSplitPort must all invoke resumeCommittedProbeIfStale() before equality early-return")
+        #expect(staleResumeCount == 4, "handleHostFieldChange, commitMixedPort, commitSocksOnlyPort, and commitSplitPort must all invoke resumeCommittedProbeIfStale() before equality early-return")
 
         let probeButtonBlock = try #require(structBlock(named: "private struct TelemetryProbeActionButton", in: telemetrySource))
         #expect(probeButtonBlock.contains("HimalayaPressButtonStyle()"))
