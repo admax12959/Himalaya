@@ -174,6 +174,7 @@ public actor ModelPricingService {
     private let allowedHosts: Set<String>
     private var inMemoryState: PersistedPricingState?
     private var hasAttemptedDiskHydration: Bool = false
+    private var refreshGeneration: UInt64 = 0
 
     public init(
         cacheDirectory: URL? = nil,
@@ -277,6 +278,8 @@ public actor ModelPricingService {
 
         try Task.checkCancellation()
         hydrateFromDiskIfNeeded()
+        refreshGeneration &+= 1
+        let generation = refreshGeneration
 
         // 1. Primary feed: models.dev
         let primaryError: PricingRefreshError
@@ -285,7 +288,8 @@ public actor ModelPricingService {
                 source: .modelsDev,
                 url: primaryURL,
                 route: route,
-                now: now
+                now: now,
+                expectedGeneration: generation
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -302,6 +306,9 @@ public actor ModelPricingService {
         }
 
         try Task.checkCancellation()
+        guard refreshGeneration == generation else {
+            throw primaryError
+        }
 
         // 2. Fallback feed: LiteLLM
         do {
@@ -309,7 +316,8 @@ public actor ModelPricingService {
                 source: .liteLLM,
                 url: fallbackURL,
                 route: route,
-                now: now
+                now: now,
+                expectedGeneration: generation
             )
         } catch is CancellationError {
             throw CancellationError()
@@ -340,7 +348,8 @@ public actor ModelPricingService {
         source: RemotePricingSource,
         url: URL,
         route: HTTPProxyRoute,
-        now: Date
+        now: Date,
+        expectedGeneration: UInt64
     ) async throws -> PricingRefreshOutcome {
         let previousState = inMemoryState
         let urlKey = url.absoluteString
@@ -397,8 +406,10 @@ public actor ModelPricingService {
                 etagsByURL: updatedETags
             )
 
-            try persistMetadataOnly(from: updatedState)
-            inMemoryState = updatedState
+            if refreshGeneration == expectedGeneration {
+                try persistMetadataOnly(from: updatedState)
+                inMemoryState = updatedState
+            }
 
             let effectiveCatalog = updatedState.catalog.mergingFallbackPricing(
                 from: BundledPricingSnapshot.defaultCatalog
@@ -435,31 +446,35 @@ public actor ModelPricingService {
         }
 
         // Merge with previous verified remote catalog so retired/omitted upstream models survive.
+        let baselineState = (refreshGeneration == expectedGeneration ? inMemoryState : previousState) ?? previousState
         let mergedRemoteCatalog: PricingCatalog
-        if let previousCatalog = previousState?.catalog {
+        if let previousCatalog = baselineState?.catalog {
             mergedRemoteCatalog = parsed.mergingFallbackPricing(from: previousCatalog)
         } else {
             mergedRemoteCatalog = parsed
         }
 
-        var updatedETags = previousState?.etagsByURL ?? [:]
-        if let newETag = response.etag?.trimmingCharacters(in: .whitespacesAndNewlines), !newETag.isEmpty {
-            updatedETags[urlKey] = newETag
-        } else {
-            updatedETags.removeValue(forKey: urlKey)
+        if refreshGeneration == expectedGeneration {
+            var updatedETags = baselineState?.etagsByURL ?? [:]
+            if let newETag = response.etag?.trimmingCharacters(in: .whitespacesAndNewlines), !newETag.isEmpty {
+                updatedETags[urlKey] = newETag
+            } else {
+                updatedETags.removeValue(forKey: urlKey)
+            }
+
+            let newState = PersistedPricingState(
+                schemaVersion: Self.cacheSchemaVersion,
+                catalog: mergedRemoteCatalog,
+                lastSource: source,
+                lastSuccessfulRefreshAt: now,
+                etagsByURL: updatedETags
+            )
+
+            // Atomically persist catalog first, then metadata + per-URL ETag ONLY after validation succeeds
+            // and only if this refresh generation is still current.
+            try persistFullState(newState)
+            inMemoryState = newState
         }
-
-        let newState = PersistedPricingState(
-            schemaVersion: Self.cacheSchemaVersion,
-            catalog: mergedRemoteCatalog,
-            lastSource: source,
-            lastSuccessfulRefreshAt: now,
-            etagsByURL: updatedETags
-        )
-
-        // Atomically persist catalog first, then metadata + per-URL ETag ONLY after validation succeeds.
-        try persistFullState(newState)
-        inMemoryState = newState
 
         let effectiveCatalog = mergedRemoteCatalog.mergingFallbackPricing(
             from: BundledPricingSnapshot.defaultCatalog

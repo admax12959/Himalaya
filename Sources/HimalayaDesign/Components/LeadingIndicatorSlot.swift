@@ -59,15 +59,23 @@ public struct LeadingIndicatorSlot: View {
         case visible
     }
 
-    private enum ResolvedVisual: Equatable {
+    public enum ResolvedVisual: Equatable, Sendable {
         case spinner
         case confirmed
         case idle
         case empty
     }
 
-    private var resolvedVisual: ResolvedVisual {
-        if isLoading, spinnerPhase == .visible {
+    /// Pure visual precedence resolver for `LeadingIndicatorSlot` (unit-testable without hosting views).
+    /// - Spinner only appears after the `150ms` anti-flicker delay has elapsed while `isLoading == true`.
+    /// - During the initial `150ms` window, confirmation or idle content remains undisturbed in-place.
+    public nonisolated static func resolveVisual(
+        idleContent: LeadingIndicatorIdleContent,
+        isLoading: Bool,
+        isSpinnerDelayElapsed: Bool,
+        isConfirmed: Bool
+    ) -> ResolvedVisual {
+        if isLoading, isSpinnerDelayElapsed {
             return .spinner
         }
         if isConfirmed {
@@ -77,6 +85,15 @@ public struct LeadingIndicatorSlot: View {
             return .idle
         }
         return .empty
+    }
+
+    private var resolvedVisual: ResolvedVisual {
+        Self.resolveVisual(
+            idleContent: idleContent,
+            isLoading: isLoading,
+            isSpinnerDelayElapsed: spinnerPhase == .visible,
+            isConfirmed: isConfirmed
+        )
     }
 
     public init(

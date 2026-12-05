@@ -1726,4 +1726,89 @@ struct InfraContractTests {
         #expect(captured[0].route == .systemProxy)
         #expect(captured[0].hosts == ["models.dev", "raw.githubusercontent.com"])
     }
+
+    @Test("29. AsyncProcessRunner converges in bounded time when grandchild inherits stdout/stderr pipes (timeout + cancel + runSync)")
+    func asyncProcessRunnerGrandchildPipeTeardown() async throws {
+        let shURL = URL(fileURLWithPath: "/bin/sh")
+
+        // 1. Async timeout with early-exiting parent + 30s grandchild holding stdout/stderr write ends
+        let t0 = ContinuousClock.now
+        let timedOutResult = await AsyncProcessRunner.run(
+            executable: shURL,
+            arguments: ["-c", "sleep 30 & echo started"],
+            timeout: .milliseconds(250)
+        )
+        let timeoutElapsed = t0.duration(to: .now)
+        #expect(timeoutElapsed < .seconds(3), "Expected bounded teardown (< 3s), got \(timeoutElapsed)")
+        #expect(timedOutResult.timedOut)
+        #expect(timedOutResult.exitCode == -1)
+        #expect(timedOutResult.stdout.contains("started"))
+
+        // 2. Cooperative Task cancellation with grandchild holding pipes open
+        let t1 = ContinuousClock.now
+        let cancelTask = Task {
+            await AsyncProcessRunner.run(
+                executable: shURL,
+                arguments: ["-c", "sleep 30 & echo started; wait"],
+                timeout: .seconds(20)
+            )
+        }
+        try await Task.sleep(for: .milliseconds(150))
+        cancelTask.cancel()
+        let cancelledResult = await cancelTask.value
+        let cancelElapsed = t1.duration(to: .now)
+        #expect(cancelElapsed < .seconds(3), "Expected bounded cancel teardown (< 3s), got \(cancelElapsed)")
+        #expect(cancelledResult.exitCode != 0)
+
+        // 3. Synchronous runSync also converges in bounded time under grandchild pipe inheritance
+        //    (dispatched onto a non-cooperative GCD queue so it never blocks Swift's cooperative pool)
+        let (syncResult, syncElapsed): (SubprocessOutput, Duration) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let start = ContinuousClock.now
+                let output = AsyncProcessRunner.runSync(
+                    executable: shURL,
+                    arguments: ["-c", "sleep 30 & echo sync-started"],
+                    timeout: .milliseconds(250)
+                )
+                let elapsed = start.duration(to: .now)
+                continuation.resume(returning: (output, elapsed))
+            }
+        }
+        #expect(syncElapsed < .seconds(3), "Expected bounded runSync teardown (< 3s), got \(syncElapsed)")
+        #expect(syncResult.timedOut)
+        #expect(syncResult.exitCode == -1)
+        #expect(syncResult.stdout.contains("sync-started"))
+    }
+
+    @Test("30. Socks5hHTTPSClient caps raw chunked buffer, AgyCLILauncher rejects symlinked script dir, and SystemBridge conforms to SystemBridgeControlling")
+    @MainActor
+    func chunkedRawCapSymlinkScriptRejectionAndSystemBridgeProtocol() throws {
+        // 1. Malformed chunked stream without CRLF exceeding raw wire cap fails closed with .responseTooLarge
+        let maxDecoded: Int64 = 1024
+        let rawCap = Socks5hHTTPSClient.maxRawChunkedBufferBytes(forMaxDecodedBytes: maxDecoded)
+        let malformedOversized = Data(repeating: UInt8(ascii: "a"), count: Int(rawCap) + 1)
+        #expect(throws: HTTPClientError.responseTooLarge(limit: maxDecoded)) {
+            _ = try Socks5hHTTPSClient.decodeChunkedBody(malformedOversized, maxBytes: maxDecoded)
+        }
+
+        // 2. AgyCLILauncher.writeEphemeralCommandScript rejects symlinked script directory via AtomicFileStore
+        let dir = try makeTempDir("agy-symlink")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let realTarget = dir.appendingPathComponent("real-dir", isDirectory: true)
+        try FileManager.default.createDirectory(at: realTarget, withIntermediateDirectories: true)
+        let symlinkDir = dir.appendingPathComponent("link-dir", isDirectory: true)
+        try FileManager.default.createSymbolicLink(at: symlinkDir, withDestinationURL: realTarget)
+
+        let plan = try AgyCLILauncher.buildLaunchPlan(
+            executablePath: "/usr/local/bin/agy",
+            config: ProxyConfig(routingMode: .direct, host: "", mixedPort: 0)
+        )
+        #expect(throws: AgyCLILaunchError.self) {
+            _ = try AgyCLILauncher.writeEphemeralCommandScript(for: plan, in: symlinkDir)
+        }
+
+        // 3. SystemBridge conforms to SystemBridgeControlling
+        let bridge: any SystemBridgeControlling = SystemBridge()
+        _ = bridge.isLaunchAtLoginEnabled()
+    }
 }

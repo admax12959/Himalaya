@@ -40,14 +40,22 @@ let package = Package(
             path: "Sources/HimalayaDesign",
             swiftSettings: librarySwiftSettings
         ),
-        .executableTarget(
-            name: "HimalayaApp",
+        .target(
+            name: "HimalayaFeatures",
             dependencies: [
                 "HimalayaCore",
                 "HimalayaInfra",
                 "HimalayaDesign"
             ],
             path: "Sources/HimalayaApp",
+            swiftSettings: appSwiftSettings
+        ),
+        .executableTarget(
+            name: "HimalayaApp",
+            dependencies: [
+                "HimalayaFeatures"
+            ],
+            path: "Sources/HimalayaLauncher",
             swiftSettings: appSwiftSettings
         ),
         .testTarget(
@@ -61,7 +69,8 @@ let package = Package(
             dependencies: [
                 "HimalayaCore",
                 "HimalayaInfra",
-                "HimalayaDesign"
+                "HimalayaDesign",
+                "HimalayaFeatures"
             ],
             path: "Tests/HimalayaPropertyTests",
             swiftSettings: appSwiftSettings

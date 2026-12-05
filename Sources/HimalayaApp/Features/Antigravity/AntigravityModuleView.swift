@@ -27,8 +27,41 @@ private enum GateBoxLayoutOrientation: Equatable, Sendable {
     case horizontal
     case stacked
 
+    static let breakpoint: CGFloat = 420
+    static let hysteresisHalfBand: CGFloat = 7
+
     static func classify(width: CGFloat) -> GateBoxLayoutOrientation {
-        width < 420 ? .stacked : .horizontal
+        width < breakpoint ? .stacked : .horizontal
+    }
+
+    static func classify(width: CGFloat, current: GateBoxLayoutOrientation) -> GateBoxLayoutOrientation {
+        switch current {
+        case .horizontal:
+            return width < (breakpoint - hysteresisHalfBand) ? .stacked : .horizontal
+        case .stacked:
+            return width >= (breakpoint + hysteresisHalfBand) ? .horizontal : .stacked
+        }
+    }
+}
+
+private enum NarrowRowOrientation: Equatable, Sendable {
+    case inline
+    case stacked
+
+    static let breakpoint: CGFloat = 440
+    static let hysteresisHalfBand: CGFloat = 7
+
+    static func classify(width: CGFloat) -> NarrowRowOrientation {
+        width < breakpoint ? .stacked : .inline
+    }
+
+    static func classify(width: CGFloat, current: NarrowRowOrientation) -> NarrowRowOrientation {
+        switch current {
+        case .inline:
+            return width < (breakpoint - hysteresisHalfBand) ? .stacked : .inline
+        case .stacked:
+            return width >= (breakpoint + hysteresisHalfBand) ? .inline : .stacked
+        }
     }
 }
 
@@ -67,8 +100,7 @@ public struct AntigravityModuleView: View {
     public var body: some View {
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.antigravity.rawValue,
-            title: l10n.moduleAntigravity,
-            reserveStackedActionRow: true
+            title: l10n.moduleAntigravity
         ) {
             WorkspaceModuleIconView(moduleID: .antigravity, size: 20)
         } content: {
@@ -402,6 +434,9 @@ private struct AntigravityNotInstalledCardView: View {
     let viewModel: AntigravityViewModel
     let l10n: L10n
 
+    @State private var actionsLayout: NarrowRowOrientation = .inline
+    @State private var hasMeasuredActionsWidth = false
+
     var body: some View {
         ConcentricCard {
             VStack(spacing: 12) {
@@ -413,35 +448,87 @@ private struct AntigravityNotInstalledCardView: View {
                     AntigravityModuleMark(size: 22, isSelected: true)
                 }
 
-                HStack(spacing: 8) {
-                    HimalayaPrimaryButton(
-                        l10n.downloadAntigravity,
-                        systemImage: "arrow.down.circle"
-                    ) {
-                        viewModel.openOfficialDownload()
-                    }
+                ZStack {
+                    if actionsLayout == .stacked {
+                        VStack(spacing: 8) {
+                            HimalayaPrimaryButton(
+                                l10n.downloadAntigravity,
+                                systemImage: "arrow.down.circle",
+                                fullWidth: true
+                            ) {
+                                viewModel.openOfficialDownload()
+                            }
 
-                    if viewModel.homebrewAvailable {
-                        HimalayaSecondaryButton(
-                            l10n.installViaHomebrew,
-                            systemImage: "terminal",
-                            isLoading: viewModel.isInstallingHomebrew,
-                            isDisabled: viewModel.isBusy && !viewModel.isInstallingHomebrew
-                        ) {
-                            viewModel.installWithHomebrew()
+                            HStack(spacing: 8) {
+                                if viewModel.homebrewAvailable {
+                                    HimalayaSecondaryButton(
+                                        l10n.installViaHomebrew,
+                                        systemImage: "terminal",
+                                        isLoading: viewModel.isInstallingHomebrew,
+                                        isDisabled: viewModel.isBusy && !viewModel.isInstallingHomebrew
+                                    ) {
+                                        viewModel.installWithHomebrew()
+                                    }
+                                }
+
+                                HimalayaSecondaryButton(
+                                    l10n.rescan,
+                                    systemImage: "arrow.clockwise",
+                                    isConfirmed: viewModel.isRescanConfirmed,
+                                    isDisabled: viewModel.isBusy
+                                ) {
+                                    viewModel.rescanInstalledApps()
+                                }
+                            }
+                        }
+                    } else {
+                        HStack(spacing: 8) {
+                            HimalayaPrimaryButton(
+                                l10n.downloadAntigravity,
+                                systemImage: "arrow.down.circle"
+                            ) {
+                                viewModel.openOfficialDownload()
+                            }
+
+                            if viewModel.homebrewAvailable {
+                                HimalayaSecondaryButton(
+                                    l10n.installViaHomebrew,
+                                    systemImage: "terminal",
+                                    isLoading: viewModel.isInstallingHomebrew,
+                                    isDisabled: viewModel.isBusy && !viewModel.isInstallingHomebrew
+                                ) {
+                                    viewModel.installWithHomebrew()
+                                }
+                            }
+
+                            HimalayaSecondaryButton(
+                                l10n.rescan,
+                                systemImage: "arrow.clockwise",
+                                isConfirmed: viewModel.isRescanConfirmed,
+                                isDisabled: viewModel.isBusy
+                            ) {
+                                viewModel.rescanInstalledApps()
+                            }
                         }
                     }
-
-                    HimalayaSecondaryButton(
-                        l10n.rescan,
-                        systemImage: "arrow.clockwise",
-                        isConfirmed: viewModel.isRescanConfirmed,
-                        isDisabled: viewModel.isBusy
-                    ) {
-                        viewModel.rescanInstalledApps()
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.bottom, 8)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    guard width > 0 else { return }
+                    let next: NarrowRowOrientation
+                    if hasMeasuredActionsWidth {
+                        next = NarrowRowOrientation.classify(width: width, current: actionsLayout)
+                    } else {
+                        hasMeasuredActionsWidth = true
+                        next = NarrowRowOrientation.classify(width: width)
+                    }
+                    if actionsLayout != next {
+                        actionsLayout = next
                     }
                 }
-                .padding(.bottom, 8)
 
                 if case .failed(let message) = viewModel.homebrewState {
                     HimalayaErrorCardView(
@@ -473,6 +560,7 @@ private struct AntigravityHeroDirectLaunchCard: View {
     @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
 
     @State private var gateOrientation: GateBoxLayoutOrientation = .horizontal
+    @State private var hasMeasuredGateWidth = false
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -569,7 +657,13 @@ private struct AntigravityHeroDirectLaunchCard: View {
             proxy.size.width
         } action: { width in
             guard width > 0 else { return }
-            let next = GateBoxLayoutOrientation.classify(width: width)
+            let next: GateBoxLayoutOrientation
+            if hasMeasuredGateWidth {
+                next = GateBoxLayoutOrientation.classify(width: width, current: gateOrientation)
+            } else {
+                hasMeasuredGateWidth = true
+                next = GateBoxLayoutOrientation.classify(width: width)
+            }
             if gateOrientation != next {
                 gateOrientation = next
             }
@@ -1021,7 +1115,7 @@ private struct AntigravityLaunchPolicyCard: View {
         let isBusy = viewModel.isBusy
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "02", title: l10n.sectionLaunchPolicy)
+            HimalayaSectionHeader(l10n.sectionLaunchPolicy)
 
             ConcentricCard {
                 HimalayaToggleRow(l10n.preLaunchGate, isOn: $viewModel.preLaunchGateEnabled) {
@@ -1064,7 +1158,12 @@ private struct AntigravityCLILaunchCard: View {
     @Bindable var viewModel: AntigravityViewModel
     let l10n: L10n
 
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var rowLayout: NarrowRowOrientation = .inline
+    @State private var hasMeasuredRowWidth = false
+
     var body: some View {
+        let isDark = colorScheme == .dark
         let cli = viewModel.discoveredAgyCLI
         let isLaunching = viewModel.agyCLIFeedback == .launching
         let isLaunched = viewModel.agyCLIFeedback == .launched
@@ -1073,30 +1172,96 @@ private struct AntigravityCLILaunchCard: View {
         let badgeTone: HimalayaBadgeTone = (cli != nil) ? .green : .neutral
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "03", title: l10n.sectionAgyCLI)
+            HimalayaSectionHeader(l10n.sectionAgyCLI)
 
             ConcentricCard {
-                LabeledRow(l10n.agAgyTerminalLaunchLabel, helpText: l10n.agAgyTerminalLaunchHelp) {
-                    HStack(spacing: 8) {
-                        HimalayaBadge(badgeText, tone: badgeTone, monospaced: cli != nil)
+                ZStack(alignment: .leading) {
+                    if rowLayout == .stacked {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack(spacing: 8) {
+                                Text(l10n.agAgyTerminalLaunchLabel)
+                                    .font(.system(size: 13, weight: .medium))
+                                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                    .help(l10n.agAgyTerminalLaunchHelp)
 
-                        HimalayaSecondaryButton(
-                            l10n.agAgyLaunchTerminalButton,
-                            systemImage: "terminal",
-                            isLoading: isLaunching,
-                            isConfirmed: isLaunched,
-                            isDisabled: cli == nil || isLaunching
-                        ) {
-                            viewModel.launchAgyCLIInTerminal(l10n: l10n)
-                        }
+                                Spacer(minLength: 6)
 
-                        HimalayaIconButton(
-                            systemImage: "doc.on.doc",
-                            helpText: l10n.agAgyCopyCommandHelp,
-                            isConfirmed: isCopied
-                        ) {
-                            viewModel.copyAgyCLICommand(l10n: l10n)
+                                HimalayaBadge(badgeText, tone: badgeTone, monospaced: cli != nil)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: 196, alignment: .trailing)
+                                    .help(badgeText)
+                            }
+
+                            HStack(spacing: 8) {
+                                Spacer(minLength: 0)
+
+                                HimalayaSecondaryButton(
+                                    l10n.agAgyLaunchTerminalButton,
+                                    systemImage: "terminal",
+                                    isLoading: isLaunching,
+                                    isConfirmed: isLaunched,
+                                    isDisabled: cli == nil || isLaunching
+                                ) {
+                                    viewModel.launchAgyCLIInTerminal(l10n: l10n)
+                                }
+
+                                HimalayaIconButton(
+                                    systemImage: "doc.on.doc",
+                                    helpText: l10n.agAgyCopyCommandHelp,
+                                    isConfirmed: isCopied
+                                ) {
+                                    viewModel.copyAgyCLICommand(l10n: l10n)
+                                }
+                            }
                         }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 6)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    } else {
+                        LabeledRow(l10n.agAgyTerminalLaunchLabel, helpText: l10n.agAgyTerminalLaunchHelp) {
+                            HStack(spacing: 8) {
+                                HimalayaBadge(badgeText, tone: badgeTone, monospaced: cli != nil)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: 180, alignment: .trailing)
+                                    .help(badgeText)
+
+                                HimalayaSecondaryButton(
+                                    l10n.agAgyLaunchTerminalButton,
+                                    systemImage: "terminal",
+                                    isLoading: isLaunching,
+                                    isConfirmed: isLaunched,
+                                    isDisabled: cli == nil || isLaunching
+                                ) {
+                                    viewModel.launchAgyCLIInTerminal(l10n: l10n)
+                                }
+
+                                HimalayaIconButton(
+                                    systemImage: "doc.on.doc",
+                                    helpText: l10n.agAgyCopyCommandHelp,
+                                    isConfirmed: isCopied
+                                ) {
+                                    viewModel.copyAgyCLICommand(l10n: l10n)
+                                }
+                            }
+                        }
+                    }
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    guard width > 0 else { return }
+                    let next: NarrowRowOrientation
+                    if hasMeasuredRowWidth {
+                        next = NarrowRowOrientation.classify(width: width, current: rowLayout)
+                    } else {
+                        hasMeasuredRowWidth = true
+                        next = NarrowRowOrientation.classify(width: width)
+                    }
+                    if rowLayout != next {
+                        rowLayout = next
                     }
                 }
             }

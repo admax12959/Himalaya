@@ -39,6 +39,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
         if loadedReps > 0 {
             composite.isTemplate = true
+            composite.accessibilityDescription = "Himalaya"
             return composite
         }
         if let fallback = NSImage(systemSymbolName: "mountain.2.fill", accessibilityDescription: "Himalaya") {
@@ -46,6 +47,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             return fallback
         }
         composite.isTemplate = true
+        composite.accessibilityDescription = "Himalaya"
         return composite
     }()
 

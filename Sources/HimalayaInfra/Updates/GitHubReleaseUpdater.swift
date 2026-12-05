@@ -102,6 +102,10 @@ public enum GitHubReleaseUpdater {
     public static let maxDownloadBytes: Int64 = 256 * 1024 * 1024
     public static let maxAPIResponseBytes: Int64 = 2 * 1024 * 1024
     public static let maxChecksumBytes: Int64 = 1 * 1024 * 1024
+    /// Strict worst-case wall-clock timeout budget for synchronous quit-time code signature
+    /// verification (`verifyCodeSignatureSync` / `applyStagedUpdateSyncOnQuit`).
+    /// Strictly bounded `<= 3.0s` so `@MainActor` termination never stalls on serial subprocess timeouts.
+    public static let syncCodeSignatureVerificationTimeoutSeconds: TimeInterval = 2.5
     public static let allowedGitHubHosts: Set<String> = [
         "api.github.com",
         "github.com",
@@ -483,10 +487,11 @@ public enum GitHubReleaseUpdater {
         )
     }
 
-    private static func stageUpdateCore(
+    internal static func stageUpdateCore(
         release: GitHubReleaseInfo,
         currentBundleURL: URL,
         stagingRootURL: URL,
+        workDirName: String? = nil,
         route: HTTPProxyRoute,
         origin: AppUpdateTriggerOrigin,
         onStageFraction: @escaping @Sendable (AppUpdateInstallStage, Double?) -> Void,
@@ -527,7 +532,16 @@ public enum GitHubReleaseUpdater {
         )
         try AtomicFileStore.rejectIfSymlink(at: stagingRootURL)
 
-        let workDir = stagingRootURL.appendingPathComponent("work-\(UUID().uuidString)", isDirectory: true)
+        let resolvedWorkDirName: String
+        if let workDirName,
+           workDirName.hasPrefix("work-"),
+           !workDirName.contains("/"),
+           !workDirName.contains("..") {
+            resolvedWorkDirName = workDirName
+        } else {
+            resolvedWorkDirName = "work-\(UUID().uuidString)"
+        }
+        let workDir = stagingRootURL.appendingPathComponent(resolvedWorkDirName, isDirectory: true)
         try fm.createDirectory(at: workDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
 
         var preserveWorkDir = false
@@ -832,8 +846,8 @@ public enum GitHubReleaseUpdater {
     /// (`applicationWillTerminate`, when the system is NOT shutting down).
     ///
     /// Enforces staging-root containment, optional strict version monotonicity, full-bundle SHA-256
-    /// integrity verification, and short-timeout synchronous `codesign --verify --deep --strict` +
-    /// signing-origin parity before atomically replacing `currentBundleURL`.
+    /// integrity verification, and bounded-budget (`<= 3.0s`) in-process `Security.framework` strict
+    /// code signature verification + signing-origin parity before atomically replacing `currentBundleURL`.
     /// Returns `true` if replacement completed atomically, or `false` if skipped or rejected.
     @discardableResult
     public static func applyStagedUpdateSyncOnQuit(
@@ -1425,7 +1439,11 @@ public enum GitHubReleaseUpdater {
         currentBundleIdentifier: String?,
         candidateBundleIdentifier: String?,
         currentTeamIdentifier: String?,
-        candidateTeamIdentifier: String?
+        candidateTeamIdentifier: String?,
+        currentSigningAuthority: String? = nil,
+        candidateSigningAuthority: String? = nil,
+        currentIsAdHoc: Bool? = nil,
+        candidateIsAdHoc: Bool? = nil
     ) throws {
         guard let normalizedCandidateBundleID = normalizedIdentifier(candidateBundleIdentifier) else {
             throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
@@ -1450,6 +1468,37 @@ public enum GitHubReleaseUpdater {
                     "Team identifier mismatch: expected \(expectedTeam), got \(actualDescription)"
                 )
             }
+            if candidateIsAdHoc == true {
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                    "Signing mode mismatch: cannot downgrade Team-signed app to ad-hoc signature"
+                )
+            }
+            return
+        }
+
+        // When the running app is certificate-signed without a TeamIdentifier (e.g., custom/local CA
+        // or Apple Software Signing), refuse downgrade to ad-hoc and require matching Authority.
+        if let expectedAuthority = normalizedIdentifier(currentSigningAuthority) {
+            if candidateIsAdHoc == true {
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                    "Signing mode mismatch: cannot downgrade certificate-signed app (\(expectedAuthority)) to ad-hoc signature"
+                )
+            }
+            guard let actualAuthority = normalizedIdentifier(candidateSigningAuthority),
+                  actualAuthority == expectedAuthority
+            else {
+                let actualDescription = normalizedIdentifier(candidateSigningAuthority) ?? "none"
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                    "Signing authority mismatch: expected \(expectedAuthority), got \(actualDescription)"
+                )
+            }
+            return
+        }
+
+        if currentIsAdHoc == false && candidateIsAdHoc == true {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Signing mode mismatch: cannot downgrade non-ad-hoc signed app to ad-hoc signature"
+            )
         }
     }
 
@@ -1804,7 +1853,145 @@ public enum GitHubReleaseUpdater {
         return (st.st_mode & S_IFMT) == S_IFDIR
     }
 
-    private static func extractCurrentProcessSigningMetadata() -> (bundleIdentifier: String?, teamIdentifier: String?)? {
+    private struct SigningIdentityMetadata: Sendable, Equatable {
+        let bundleIdentifier: String?
+        let teamIdentifier: String?
+        let signingAuthority: String?
+        let isAdHoc: Bool
+
+        static let empty = SigningIdentityMetadata(
+            bundleIdentifier: nil,
+            teamIdentifier: nil,
+            signingAuthority: nil,
+            isAdHoc: false
+        )
+    }
+
+    private static func extractLeafAuthorityName(from certificates: [SecCertificate]) -> String? {
+        guard let leaf = certificates.first else { return nil }
+        var commonNameCF: CFString?
+        if SecCertificateCopyCommonName(leaf, &commonNameCF) == errSecSuccess,
+           let name = normalizedIdentifier(commonNameCF as String?)
+        {
+            return name
+        }
+        if let summary = SecCertificateCopySubjectSummary(leaf) as String?,
+           let normalized = normalizedIdentifier(summary)
+        {
+            return normalized
+        }
+        return nil
+    }
+
+    private static func extractSigningMetadata(
+        from staticCode: SecStaticCode,
+        standardizedURL: URL?,
+        failClosedOnInspectFailure: Bool
+    ) throws -> SigningIdentityMetadata {
+        let label = standardizedURL?.lastPathComponent ?? "current process"
+        var infoCF: CFDictionary?
+        let infoStatus = SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: kSecCSSigningInformation),
+            &infoCF
+        )
+        guard infoStatus == errSecSuccess,
+              let info = infoCF as? [String: Any]
+        else {
+            let detail = "SecCodeCopySigningInformation failed (OSStatus \(infoStatus)) for \(label)"
+            if failClosedOnInspectFailure {
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
+            }
+            logger.debug("\(detail, privacy: .public)")
+            return .empty
+        }
+
+        let sealedIdentifier = normalizedIdentifier(info[kSecCodeInfoIdentifier as String] as? String)
+        let teamIdentifier = normalizedTeamIdentifier(info[kSecCodeInfoTeamIdentifier as String] as? String)
+        let rawFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let isAdHoc = (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        let isLinkerSigned = (rawFlags & SecCodeSignatureFlags.linkerSigned.rawValue) != 0
+        let certificates = info[kSecCodeInfoCertificates as String] as? [SecCertificate] ?? []
+        let signingAuthority = extractLeafAuthorityName(from: certificates)
+
+        guard let standardizedURL else {
+            return SigningIdentityMetadata(
+                bundleIdentifier: sealedIdentifier,
+                teamIdentifier: teamIdentifier,
+                signingAuthority: signingAuthority,
+                isAdHoc: isAdHoc
+            )
+        }
+
+        let plistBundleIdentifier = try readBundleIdentifierFromInfoPlist(of: standardizedURL)
+
+        if standardizedURL.pathExtension.lowercased() == "app" {
+            if isLinkerSigned {
+                let detail = "App bundle only carries a linker-generated signature (not bundle-signed): \(label)"
+                if failClosedOnInspectFailure {
+                    throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
+                }
+                logger.debug("\(detail, privacy: .public)")
+                return .empty
+            }
+            guard let sealedIdentifier else {
+                if failClosedOnInspectFailure {
+                    throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                        "Missing sealed Identifier in code signature metadata for \(label)"
+                    )
+                }
+                return SigningIdentityMetadata(
+                    bundleIdentifier: plistBundleIdentifier,
+                    teamIdentifier: teamIdentifier,
+                    signingAuthority: signingAuthority,
+                    isAdHoc: isAdHoc
+                )
+            }
+            guard let plistBundleIdentifier else {
+                if failClosedOnInspectFailure {
+                    throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                        "Missing CFBundleIdentifier in Info.plist for \(label)"
+                    )
+                }
+                return SigningIdentityMetadata(
+                    bundleIdentifier: sealedIdentifier,
+                    teamIdentifier: teamIdentifier,
+                    signingAuthority: signingAuthority,
+                    isAdHoc: isAdHoc
+                )
+            }
+            guard sealedIdentifier == plistBundleIdentifier else {
+                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                    "Sealed codesign Identifier (\(sealedIdentifier)) does not match Info.plist CFBundleIdentifier (\(plistBundleIdentifier))"
+                )
+            }
+            return SigningIdentityMetadata(
+                bundleIdentifier: sealedIdentifier,
+                teamIdentifier: teamIdentifier,
+                signingAuthority: signingAuthority,
+                isAdHoc: isAdHoc
+            )
+        }
+
+        if sealedIdentifier == nil && failClosedOnInspectFailure {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Code object is not signed: \(label)"
+            )
+        }
+        if let sealedIdentifier, let plistBundleIdentifier, sealedIdentifier != plistBundleIdentifier {
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+                "Sealed codesign Identifier (\(sealedIdentifier)) does not match Info.plist CFBundleIdentifier (\(plistBundleIdentifier))"
+            )
+        }
+        return SigningIdentityMetadata(
+            bundleIdentifier: sealedIdentifier ?? plistBundleIdentifier,
+            teamIdentifier: teamIdentifier,
+            signingAuthority: signingAuthority,
+            isAdHoc: isAdHoc
+        )
+    }
+
+    private static func extractCurrentProcessSigningMetadata() -> SigningIdentityMetadata? {
         var selfCode: SecCode?
         let copyStatus = SecCodeCopySelf(SecCSFlags(), &selfCode)
         guard copyStatus == errSecSuccess, let selfCode else {
@@ -1817,24 +2004,16 @@ public enum GitHubReleaseUpdater {
             return nil
         }
 
-        var infoCF: CFDictionary?
-        let infoStatus = SecCodeCopySigningInformation(
-            staticCode,
-            SecCSFlags(rawValue: kSecCSSigningInformation),
-            &infoCF
-        )
-        guard infoStatus == errSecSuccess,
-              let info = infoCF as? [String: Any]
+        guard let metadata = try? extractSigningMetadata(
+            from: staticCode,
+            standardizedURL: nil,
+            failClosedOnInspectFailure: false
+        ),
+              metadata.bundleIdentifier != nil
         else {
             return nil
         }
-
-        let identifier = normalizedIdentifier(info[kSecCodeInfoIdentifier as String] as? String)
-        let teamIdentifier = normalizedTeamIdentifier(info[kSecCodeInfoTeamIdentifier as String] as? String)
-        guard identifier != nil else {
-            return nil
-        }
-        return (identifier, teamIdentifier)
+        return metadata
     }
 
     private static func readBundleIdentifierFromInfoPlist(of bundleURL: URL) throws -> String? {
@@ -1871,7 +2050,7 @@ public enum GitHubReleaseUpdater {
     private static func resolveMissingBundleSigningMetadata(
         standardizedURL: URL,
         failClosedOnInspectFailure: Bool
-    ) throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
+    ) throws -> SigningIdentityMetadata {
         if standardizedURL == Bundle.main.bundleURL.standardizedFileURL,
            let selfMetadata = extractCurrentProcessSigningMetadata()
         {
@@ -1882,133 +2061,82 @@ public enum GitHubReleaseUpdater {
                 "Bundle not found for signing inspection: \(standardizedURL.lastPathComponent)"
             )
         }
-        return (nil, nil)
+        return .empty
     }
 
-    private static func parseAndValidateCodesignMetadata(
-        result: SubprocessOutput,
-        standardizedURL: URL,
+    private static func extractSigningMetadataInProcess(
+        of bundleURL: URL,
         failClosedOnInspectFailure: Bool
-    ) throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
-        guard result.exitCode == 0 else {
-            let detail = result.timedOut
-                ? "codesign -dvv timed out for \(standardizedURL.lastPathComponent)"
-                : "codesign -dvv exited \(result.exitCode) for \(standardizedURL.lastPathComponent)"
+    ) throws -> SigningIdentityMetadata {
+        let standardizedURL = bundleURL.standardizedFileURL
+        guard FileManager.default.fileExists(atPath: standardizedURL.path) else {
+            return try resolveMissingBundleSigningMetadata(
+                standardizedURL: standardizedURL,
+                failClosedOnInspectFailure: failClosedOnInspectFailure
+            )
+        }
+
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(
+            standardizedURL as CFURL,
+            SecCSFlags(),
+            &staticCode
+        )
+        guard createStatus == errSecSuccess, let staticCode else {
+            let detail = "SecStaticCodeCreateWithPath failed (OSStatus \(createStatus)) for \(standardizedURL.lastPathComponent)"
             if failClosedOnInspectFailure {
                 throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
             }
             logger.debug("\(detail, privacy: .public)")
-            return (nil, nil)
+            return .empty
         }
 
-        let combinedOutput = result.stderr + "\n" + result.stdout
-        let sealedIdentifier = parseSigningIdentifier(fromCodesignOutput: combinedOutput)
-        let teamIdentifier = parseTeamIdentifier(fromCodesignOutput: combinedOutput)
-        let plistBundleIdentifier = try readBundleIdentifierFromInfoPlist(of: standardizedURL)
+        return try extractSigningMetadata(
+            from: staticCode,
+            standardizedURL: standardizedURL,
+            failClosedOnInspectFailure: failClosedOnInspectFailure
+        )
+    }
 
-        if standardizedURL.pathExtension.lowercased() == "app" {
-            guard let sealedIdentifier else {
-                if failClosedOnInspectFailure {
-                    throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
-                        "Missing sealed Identifier in codesign metadata for \(standardizedURL.lastPathComponent)"
-                    )
-                }
-                return (plistBundleIdentifier, teamIdentifier)
-            }
-            guard let plistBundleIdentifier else {
-                if failClosedOnInspectFailure {
-                    throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
-                        "Missing CFBundleIdentifier in Info.plist for \(standardizedURL.lastPathComponent)"
-                    )
-                }
-                return (sealedIdentifier, teamIdentifier)
-            }
-            guard sealedIdentifier == plistBundleIdentifier else {
-                throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
-                    "Sealed codesign Identifier (\(sealedIdentifier)) does not match Info.plist CFBundleIdentifier (\(plistBundleIdentifier))"
-                )
-            }
-            return (sealedIdentifier, teamIdentifier)
-        }
-
-        if let sealedIdentifier, let plistBundleIdentifier, sealedIdentifier != plistBundleIdentifier {
+    private static func createAndValidateStaticCodeInProcess(
+        at appURL: URL,
+        noNetworkAccess: Bool
+    ) throws -> SecStaticCode {
+        let standardizedURL = appURL.standardizedFileURL
+        var staticCode: SecStaticCode?
+        let createStatus = SecStaticCodeCreateWithPath(
+            standardizedURL as CFURL,
+            SecCSFlags(),
+            &staticCode
+        )
+        guard createStatus == errSecSuccess, let staticCode else {
             throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
-                "Sealed codesign Identifier (\(sealedIdentifier)) does not match Info.plist CFBundleIdentifier (\(plistBundleIdentifier))"
-            )
-        }
-        return (sealedIdentifier ?? plistBundleIdentifier, teamIdentifier)
-    }
-
-    private static func extractSigningMetadata(
-        of bundleURL: URL,
-        failClosedOnInspectFailure: Bool
-    ) async throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
-        let standardizedURL = bundleURL.standardizedFileURL
-        guard FileManager.default.fileExists(atPath: standardizedURL.path) else {
-            return try resolveMissingBundleSigningMetadata(
-                standardizedURL: standardizedURL,
-                failClosedOnInspectFailure: failClosedOnInspectFailure
+                "SecStaticCodeCreateWithPath failed (OSStatus \(createStatus)) for \(standardizedURL.lastPathComponent)"
             )
         }
 
-        let result = await AsyncProcessRunner.run(
-            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
-            arguments: ["-dvv", standardizedURL.path],
-            timeout: .seconds(15)
-        )
-        return try parseAndValidateCodesignMetadata(
-            result: result,
-            standardizedURL: standardizedURL,
-            failClosedOnInspectFailure: failClosedOnInspectFailure
-        )
-    }
-
-    private static func extractSigningMetadataSync(
-        of bundleURL: URL,
-        failClosedOnInspectFailure: Bool
-    ) throws -> (bundleIdentifier: String?, teamIdentifier: String?) {
-        let standardizedURL = bundleURL.standardizedFileURL
-        guard FileManager.default.fileExists(atPath: standardizedURL.path) else {
-            return try resolveMissingBundleSigningMetadata(
-                standardizedURL: standardizedURL,
-                failClosedOnInspectFailure: failClosedOnInspectFailure
-            )
+        var rawFlags: UInt32 = kSecCSCheckAllArchitectures | kSecCSCheckNestedCode | kSecCSStrictValidate
+        if noNetworkAccess {
+            rawFlags |= SecCSFlags.noNetworkAccess.rawValue
         }
-
-        let result = AsyncProcessRunner.runSync(
-            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
-            arguments: ["-dvv", standardizedURL.path],
-            timeout: .seconds(3)
+        var cfError: Unmanaged<CFError>?
+        let validStatus = SecStaticCodeCheckValidityWithErrors(
+            staticCode,
+            SecCSFlags(rawValue: rawFlags),
+            nil,
+            &cfError
         )
-        return try parseAndValidateCodesignMetadata(
-            result: result,
-            standardizedURL: standardizedURL,
-            failClosedOnInspectFailure: failClosedOnInspectFailure
-        )
-    }
-
-    private static func parseSigningIdentifier(fromCodesignOutput output: String) -> String? {
-        for line in output.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("Identifier=") {
-                let rawValue = String(trimmed.dropFirst("Identifier=".count))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return rawValue.isEmpty ? nil : rawValue
+        guard validStatus == errSecSuccess else {
+            let detail: String
+            if let error = cfError?.takeRetainedValue() {
+                detail = "SecStaticCodeCheckValidity failed (OSStatus \(validStatus)): \(error.localizedDescription)"
+            } else {
+                detail = "SecStaticCodeCheckValidity failed (OSStatus \(validStatus))"
             }
+            throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
         }
-        return nil
-    }
 
-    private static func parseTeamIdentifier(fromCodesignOutput output: String) -> String? {
-        for line in output.components(separatedBy: .newlines) {
-            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmed.hasPrefix("TeamIdentifier=") {
-                let rawValue = String(trimmed.dropFirst("TeamIdentifier=".count))
-                    .trimmingCharacters(in: .whitespacesAndNewlines)
-                return rawValue.isEmpty ? nil : rawValue
-            }
-        }
-        return nil
+        return staticCode
     }
 
     private static func normalizedIdentifier(_ raw: String?) -> String? {
@@ -2044,20 +2172,30 @@ public enum GitHubReleaseUpdater {
             throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
         }
 
-        let currentMetadata = try await extractSigningMetadata(
-            of: currentBundleURL,
-            failClosedOnInspectFailure: true
-        )
-        let candidateMetadata = try await extractSigningMetadata(
-            of: appURL,
-            failClosedOnInspectFailure: true
-        )
+        let standardizedCurrentURL = currentBundleURL.standardizedFileURL
+        let standardizedCandidateURL = appURL.standardizedFileURL
+        let (currentMetadata, candidateMetadata) = try await Task.detached(priority: .userInitiated) {
+            let current = try extractSigningMetadataInProcess(
+                of: standardizedCurrentURL,
+                failClosedOnInspectFailure: true
+            )
+            let candidate = try extractSigningMetadataInProcess(
+                of: standardizedCandidateURL,
+                failClosedOnInspectFailure: true
+            )
+            return (current, candidate)
+        }.value
+
         do {
             try validateUpdateSigningIdentity(
                 currentBundleIdentifier: currentMetadata.bundleIdentifier,
                 candidateBundleIdentifier: candidateMetadata.bundleIdentifier,
                 currentTeamIdentifier: currentMetadata.teamIdentifier,
-                candidateTeamIdentifier: candidateMetadata.teamIdentifier
+                candidateTeamIdentifier: candidateMetadata.teamIdentifier,
+                currentSigningAuthority: currentMetadata.signingAuthority,
+                candidateSigningAuthority: candidateMetadata.signingAuthority,
+                currentIsAdHoc: currentMetadata.isAdHoc,
+                candidateIsAdHoc: candidateMetadata.isAdHoc
             )
         } catch let error as GitHubReleaseUpdaterError {
             AppLogCenter.shared.error(
@@ -2069,35 +2207,75 @@ public enum GitHubReleaseUpdater {
         }
     }
 
-    private static func verifyCodeSignatureSync(
+    /// Synchronously validates `appURL`'s strict deep code signature and signing-origin parity
+    /// against `currentBundleURL` in-process using macOS `Security.framework` (zero subprocess
+    /// spawns), enforcing a hard wall-clock ceiling of `syncCodeSignatureVerificationTimeoutSeconds`
+    /// (`<= 3.0s`) and failing closed on timeout or any integrity/identity mismatch.
+    public static func verifyCodeSignatureSync(
         of appURL: URL,
         currentBundleURL: URL
     ) throws {
-        let result = AsyncProcessRunner.runSync(
-            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
-            arguments: ["--verify", "--deep", "--strict", appURL.path],
-            timeout: .seconds(5)
-        )
-        guard result.exitCode == 0 else {
-            let detail = result.timedOut ? "codesign verify timed out" : (result.stderr.isEmpty ? "exit \(result.exitCode)" : result.stderr.trimmingCharacters(in: .whitespacesAndNewlines))
-            AppLogCenter.shared.error(category: .app, source: logSource, "Sync code signature verification failed: \(detail)")
+        let boundedTimeout = syncCodeSignatureVerificationTimeoutSeconds
+        let standardizedAppURL = appURL.standardizedFileURL
+        let standardizedCurrentURL = currentBundleURL.standardizedFileURL
+
+        let resultBox = OSAllocatedUnfairLock<Result<Void, any Error>?>(initialState: nil)
+        let doneSemaphore = DispatchSemaphore(value: 0)
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let outcome: Result<Void, any Error>
+            do {
+                let candidateStaticCode = try createAndValidateStaticCodeInProcess(
+                    at: standardizedAppURL,
+                    noNetworkAccess: true
+                )
+                let currentMetadata = try extractSigningMetadataInProcess(
+                    of: standardizedCurrentURL,
+                    failClosedOnInspectFailure: true
+                )
+                let candidateMetadata = try extractSigningMetadata(
+                    from: candidateStaticCode,
+                    standardizedURL: standardizedAppURL,
+                    failClosedOnInspectFailure: true
+                )
+                try validateUpdateSigningIdentity(
+                    currentBundleIdentifier: currentMetadata.bundleIdentifier,
+                    candidateBundleIdentifier: candidateMetadata.bundleIdentifier,
+                    currentTeamIdentifier: currentMetadata.teamIdentifier,
+                    candidateTeamIdentifier: candidateMetadata.teamIdentifier,
+                    currentSigningAuthority: currentMetadata.signingAuthority,
+                    candidateSigningAuthority: candidateMetadata.signingAuthority,
+                    currentIsAdHoc: currentMetadata.isAdHoc,
+                    candidateIsAdHoc: candidateMetadata.isAdHoc
+                )
+                outcome = .success(())
+            } catch {
+                outcome = .failure(error)
+            }
+            resultBox.withLock { $0 = outcome }
+            doneSemaphore.signal()
+        }
+
+        let waitResult = doneSemaphore.wait(timeout: .now() + boundedTimeout)
+        guard waitResult == .success, let outcome = resultBox.withLock({ $0 }) else {
+            let detail = String(
+                format: "Sync code signature verification timed out after %.1fs",
+                boundedTimeout
+            )
+            AppLogCenter.shared.error(category: .app, source: logSource, detail)
             throw GitHubReleaseUpdaterError.codeSignatureVerificationFailed(detail)
         }
 
-        let currentMetadata = try extractSigningMetadataSync(
-            of: currentBundleURL,
-            failClosedOnInspectFailure: true
-        )
-        let candidateMetadata = try extractSigningMetadataSync(
-            of: appURL,
-            failClosedOnInspectFailure: true
-        )
-        try validateUpdateSigningIdentity(
-            currentBundleIdentifier: currentMetadata.bundleIdentifier,
-            candidateBundleIdentifier: candidateMetadata.bundleIdentifier,
-            currentTeamIdentifier: currentMetadata.teamIdentifier,
-            candidateTeamIdentifier: candidateMetadata.teamIdentifier
-        )
+        do {
+            try outcome.get()
+        } catch let error as GitHubReleaseUpdaterError {
+            AppLogCenter.shared.error(
+                category: .app,
+                source: logSource,
+                "Sync code signature verification failed: \(error.localizedDescription)"
+            )
+            throw error
+        }
     }
 
     private static func stageAppBundle(from sourceAppURL: URL, to stagedAppURL: URL) async throws {

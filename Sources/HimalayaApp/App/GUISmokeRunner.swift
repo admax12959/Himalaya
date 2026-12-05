@@ -20,8 +20,8 @@ import SwiftUI
 /// - Gate 3: Settings update row / version / action `abs(ΔminY) < 0.5pt` & `abs(Δheight) < 0.5pt` across 7 FSM states
 /// - Gate 4: Logs scroll-pinning (`> 2pt`) preserves reading position on new row insertion & shows `~24pt` back-to-top pill
 @MainActor
-enum GUISmokeRunner {
-    static func run() -> Never {
+public enum GUISmokeRunner {
+    public static func run() -> Never {
         let app = NSApplication.shared
         let delegate = GUISmokeAppDelegate()
         app.delegate = delegate
@@ -58,6 +58,8 @@ private struct GUISmokeReport: Codable, Sendable {
     let antigravityZeroDisplacementOK: Bool
     let settingsUpdateZeroJumpOK: Bool
     let logsScrollPinningOK: Bool
+    let narrow640OverflowOK: Bool
+    let narrow640Audits: Int
     let trafficLights: TrafficLightMetrics
     let elapsedMs: Int
     let failures: [String]
@@ -443,6 +445,9 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
 
     private var logsScrollPinningOK = true
     private var logsScrollPinningFailures: [String] = []
+    private var narrow640OverflowOK = true
+    private var narrow640Audits = 0
+    private var narrow640OverflowFailures: [String] = []
     private var usageRequestsFailures: [String] = []
 
     private var completed = false
@@ -853,7 +858,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         self.modulesVisited.append("proxy")
 
         // Watchdog guarantees --gui-smoke can never hang indefinitely.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 15.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 25.0) { [weak self] in
             guard let self, !self.completed else { return }
             fputs("{\"guiSmoke\":\"fail\",\"failures\":[\"Timed out waiting for GUI smoke sequence\"]}\n", stderr)
             fflush(stderr)
@@ -968,22 +973,81 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         manualExpandOK = !state.navigation.sidebarMachine.isCollapsed
         await settle(300)
 
-        // Resize to 640x560 (verifies hysteresis auto-collapse & collapsed icon rail)
+        // Resize to 640x560 (verifies hysteresis auto-collapse, collapsed icon rail & 5-module collapsed bounds)
         resizeWindow(width: 640, height: 560)
         await settle(340)
         autoCollapseAt640OK = state.navigation.sidebarMachine.isCollapsed
         auditCollapsedIconRail(context: "auto-collapse-640x560")
 
-        // Gate 2b: Antigravity zero-displacement at 640x560 narrow window
-        state.navigation.selectModule(.antigravity)
-        modulesVisited.append("antigravity:640x560")
-        await settle(240)
-        await verifyAntigravityZeroDisplacement(sizeLabel: "640x560")
+        for moduleID in WorkspaceModuleID.allCases {
+            state.navigation.selectModule(moduleID)
+            modulesVisited.append("\(moduleID.rawValue):640x560-collapsed")
+            await settle(150)
+            auditNarrow640ModuleBounds(
+                module: moduleID,
+                sidebarMode: "collapsed",
+                expectedRailWidth: AppShellMetrics.collapsedRailWidth
+            )
+            if moduleID == .usage {
+                state.usageViewModel.selectActiveTab(.requests)
+                await settle(150)
+                auditNarrow640ModuleBounds(
+                    module: .usage,
+                    sidebarMode: "collapsed-requests",
+                    expectedRailWidth: AppShellMetrics.collapsedRailWidth
+                )
+                state.usageViewModel.selectActiveTab(.models)
+                await settle(150)
+            }
+            if moduleID == .antigravity {
+                await verifyAntigravityZeroDisplacement(sizeLabel: "640x560")
+            }
+        }
 
-        // Resize back to 900x680 (verifies lockout-free auto-expand)
+        // Resize back to 900x680 (verifies lockout-free auto-expand from collapsed_auto -> expanded_auto)
         state.navigation.selectModule(.proxy)
         resizeWindow(width: 900, height: 680)
         await settle(300)
+        self.autoExpandAt900OK = !state.navigation.sidebarMachine.isCollapsed
+
+        // Narrow 640x560 with EXPANDED sidebar (208pt rail, 431pt stage): audit all 5 modules for subview overflow
+        resizeWindow(width: 640, height: 560)
+        await settle(260)
+        if state.navigation.sidebarMachine.isCollapsed {
+            state.navigation.toggleSidebar()
+            await settle(280)
+        }
+        if state.navigation.sidebarMachine.isCollapsed {
+            narrow640OverflowOK = false
+            narrow640OverflowFailures.append("[640x560-expanded] Failed to expand sidebar at 640x560")
+        } else {
+            for moduleID in WorkspaceModuleID.allCases {
+                state.navigation.selectModule(moduleID)
+                modulesVisited.append("\(moduleID.rawValue):640x560-expanded")
+                await settle(150)
+                auditNarrow640ModuleBounds(
+                    module: moduleID,
+                    sidebarMode: "expanded",
+                    expectedRailWidth: AppShellMetrics.expandedRailWidth
+                )
+                if moduleID == .usage {
+                    state.usageViewModel.selectActiveTab(.requests)
+                    await settle(150)
+                    auditNarrow640ModuleBounds(
+                        module: .usage,
+                        sidebarMode: "expanded-requests",
+                        expectedRailWidth: AppShellMetrics.expandedRailWidth
+                    )
+                    state.usageViewModel.selectActiveTab(.models)
+                    await settle(150)
+                }
+            }
+        }
+
+        // Restore 900x680 for appearance sync checks
+        state.navigation.selectModule(.proxy)
+        resizeWindow(width: 900, height: 680)
+        await settle(260)
 
         // Appearance sync transitions: .dark -> .system -> .light
         state.preferencesController.appearance = .dark
@@ -1877,13 +1941,146 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Gate 5: 640x560 Narrow-Window Subview Bounds Overflow Audit (Collapsed & Expanded Sidebar)
+
+    private func auditNarrow640ModuleBounds(
+        module: WorkspaceModuleID,
+        sidebarMode: String,
+        expectedRailWidth: CGFloat
+    ) {
+        narrow640Audits += 1
+        let tag = "640x560-\(sidebarMode):\(module.rawValue)"
+
+        guard let win = window, let rootView = win.contentView else {
+            narrow640OverflowOK = false
+            narrow640OverflowFailures.append("[\(tag)] Missing window or contentView")
+            return
+        }
+
+        rootView.layoutSubtreeIfNeeded()
+        win.displayIfNeeded()
+
+        let windowWidth = rootView.bounds.width
+        let tolerance: CGFloat = 2.0
+
+        // 1. Verify sidebar divider stayed anchored at expectedRailWidth (no wide module content pushed the rail)
+        if let divider = layoutRecorder.dividerFrame {
+            if abs(divider.minX - expectedRailWidth) > 2.0 {
+                narrow640OverflowOK = false
+                narrow640OverflowFailures.append(
+                    "[\(tag)] Sidebar divider drifted to minX=\(String(format: "%.1f", divider.minX))pt (expected \(expectedRailWidth)pt)"
+                )
+            }
+        } else {
+            narrow640OverflowOK = false
+            narrow640OverflowFailures.append("[\(tag)] Missing sidebar divider geometry")
+        }
+
+        // 2. Verify page header title frame sits strictly within the right content pane
+        if let titleFrame = smokeRecorder.pageHeaderTitles[module.rawValue] {
+            if titleFrame.minX < expectedRailWidth - 1.0 || titleFrame.maxX > windowWidth + tolerance {
+                narrow640OverflowOK = false
+                narrow640OverflowFailures.append(
+                    "[\(tag)] Header title overflowed pane (title=\(titleFrame), pane=\(expectedRailWidth)...\(windowWidth))"
+                )
+            }
+        } else {
+            narrow640OverflowOK = false
+            narrow640OverflowFailures.append("[\(tag)] Missing page.header.title.\(module.rawValue) geometry")
+        }
+
+        // 3. Audit every visible NSScrollView for horizontal document overflow
+        let scrollViews = collectScrollViews(in: rootView)
+        for scrollView in scrollViews where !scrollView.isHiddenOrHasHiddenAncestor {
+            let clipWidth = scrollView.contentView.bounds.width
+            guard clipWidth > 1.0 else { continue }
+            if let docView = scrollView.documentView {
+                let docWidth = docView.bounds.width
+                if docWidth > clipWidth + tolerance {
+                    narrow640OverflowOK = false
+                    narrow640OverflowFailures.append(
+                        "[\(tag)] NSScrollView(\(scrollView.identifier?.rawValue ?? String(describing: type(of: scrollView)))) documentView width \(String(format: "%.1f", docWidth))pt exceeds clipWidth \(String(format: "%.1f", clipWidth))pt"
+                    )
+                }
+            }
+        }
+
+        // 4. Recursively verify visible NSView subviews stay within horizontal container bounds
+        var overflowSamples: [String] = []
+        auditSubviewHorizontalBounds(
+            view: rootView,
+            rootView: rootView,
+            windowWidth: windowWidth,
+            tolerance: tolerance,
+            activeClipView: nil,
+            overflows: &overflowSamples
+        )
+        if !overflowSamples.isEmpty {
+            narrow640OverflowOK = false
+            let summary = overflowSamples.prefix(4).joined(separator: "; ")
+            narrow640OverflowFailures.append("[\(tag)] Subview horizontal overflow (\(overflowSamples.count)): \(summary)")
+        }
+    }
+
+    private func auditSubviewHorizontalBounds(
+        view: NSView,
+        rootView: NSView,
+        windowWidth: CGFloat,
+        tolerance: CGFloat,
+        activeClipView: NSClipView?,
+        overflows: inout [String]
+    ) {
+        guard !view.isHidden, view.alphaValue > 0.01 else { return }
+        let typeName = String(describing: type(of: view))
+
+        // Skip internal AppKit scrollers, titlebar chrome, and SwiftUI invisible focus-ring KeyViewProxy sentinels
+        if view is NSScroller
+            || typeName.contains("Titlebar")
+            || typeName.contains("Toolbar")
+            || typeName.contains("KeyViewProxy")
+        {
+            return
+        }
+
+        let bounds = view.bounds
+        if bounds.width > 1.0 && bounds.height > 1.0 {
+            if let clipView = activeClipView {
+                let rectInClip = view.convert(bounds, to: clipView)
+                let clipWidth = clipView.bounds.width
+                if clipWidth > 1.0 && (rectInClip.minX < -tolerance || rectInClip.maxX > clipWidth + tolerance) {
+                    overflows.append(
+                        "\(typeName)(x=\(String(format: "%.1f", rectInClip.minX))...\(String(format: "%.1f", rectInClip.maxX)) > clipW=\(String(format: "%.1f", clipWidth)))"
+                    )
+                }
+            } else {
+                let rectInRoot = view.convert(bounds, to: rootView)
+                if rectInRoot.minX < -tolerance || rectInRoot.maxX > windowWidth + tolerance {
+                    overflows.append(
+                        "\(typeName)(x=\(String(format: "%.1f", rectInRoot.minX))...\(String(format: "%.1f", rectInRoot.maxX)) > winW=\(String(format: "%.1f", windowWidth)))"
+                    )
+                }
+            }
+        }
+
+        let nextClipView: NSClipView? = (view as? NSClipView) ?? activeClipView
+        for subview in view.subviews {
+            auditSubviewHorizontalBounds(
+                view: subview,
+                rootView: rootView,
+                windowWidth: windowWidth,
+                tolerance: tolerance,
+                activeClipView: nextClipView,
+                overflows: &overflows
+            )
+        }
+    }
+
     // MARK: - Final Report & Exit
 
     private func finishAndExit() {
         guard !completed else { return }
         completed = true
 
-        self.autoExpandAt900OK = !state.navigation.sidebarMachine.isCollapsed
         auditOverlayScrollers(context: "final")
 
         guard let win = window else {
@@ -1965,6 +2162,13 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !logsScrollPinningOK {
             failures.append(contentsOf: logsScrollPinningFailures)
         }
+        if narrow640Audits < 10 {
+            narrow640OverflowOK = false
+            failures.append("Expected >= 10 narrow 640x560 module audits (5 collapsed + 5 expanded), got \(narrow640Audits)")
+        }
+        if !narrow640OverflowOK {
+            failures.append(contentsOf: narrow640OverflowFailures)
+        }
         if !usageRequestsFailures.isEmpty {
             failures.append(contentsOf: usageRequestsFailures)
         }
@@ -1997,6 +2201,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             antigravityZeroDisplacementOK: antigravityZeroDisplacementOK,
             settingsUpdateZeroJumpOK: settingsUpdateZeroJumpOK,
             logsScrollPinningOK: logsScrollPinningOK,
+            narrow640OverflowOK: narrow640OverflowOK,
+            narrow640Audits: narrow640Audits,
             trafficLights: GUISmokeReport.TrafficLightMetrics(
                 closePresent: closePresent,
                 miniaturizePresent: miniPresent,

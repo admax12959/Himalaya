@@ -16,7 +16,7 @@ public struct ProxyHubExternalCard: View {
         let isAnyJobActive = viewModel.activeJob != nil
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "02", title: l10n.sectionExternalProxy)
+            HimalayaSectionHeader(l10n.sectionExternalProxy)
 
             ConcentricCard {
                 LabeledRow(l10n.routingModeLabel, helpText: l10n.routingModeDirectHint) {
@@ -41,17 +41,7 @@ public struct ProxyHubExternalCard: View {
 
                     HimalayaRowDivider()
 
-                    LabeledRow(l10n.portModeLabel) {
-                        HimalayaSegmentedControl(
-                            options: [
-                                HimalayaSegmentedOption(.mixed, title: l10n.portModeMixed),
-                                HimalayaSegmentedOption(.split, title: l10n.portModeSplit),
-                                HimalayaSegmentedOption(.socks5Only, title: l10n.portModeSocks5Only)
-                            ],
-                            selection: $viewModel.portMode
-                        )
-                        .disabled(isAnyJobActive)
-                    }
+                    ExternalPortModeRowView(viewModel: viewModel, l10n: l10n, isDisabled: isAnyJobActive)
 
                     HimalayaRowDivider()
 
@@ -324,6 +314,7 @@ private struct ExternalHostRowView: View {
                 .frame(width: HimalayaFieldWidth.host)
                 .disabled(isDisabled)
                 .optionalHelp(feedbackText)
+                .accessibilityLabel(l10n.hostLabel)
                 .accessibilityValue(feedbackText ?? viewModel.hostText)
                 .onChange(of: viewModel.hostText) { oldVal, newVal in
                     viewModel.handleHostFieldChange(oldValue: oldVal, newValue: newVal, l10n: l10n)
@@ -366,6 +357,7 @@ private struct ExternalPortSectionView: View {
                     .frame(width: HimalayaFieldWidth.port)
                     .disabled(isDisabled)
                     .optionalHelp(feedbackText)
+                    .accessibilityLabel(l10n.portLabel)
                     .accessibilityValue(feedbackText ?? viewModel.mixedPortText)
                     .onChange(of: viewModel.mixedPortText) { _, newVal in
                         viewModel.commitMixedPort(newVal)
@@ -507,6 +499,7 @@ private struct SplitPortRowView: View {
                 .frame(width: HimalayaFieldWidth.port)
                 .disabled(isDisabled)
                 .optionalHelp(feedbackText)
+                .accessibilityLabel(label)
                 .accessibilityValue(feedbackText ?? text)
                 .onChange(of: text) { _, newVal in
                     onCommit(newVal)
@@ -539,6 +532,7 @@ private struct ExternalNoProxyRowView: View {
                 .himalayaInputChrome()
                 .frame(maxWidth: .infinity)
                 .disabled(isDisabled)
+                .accessibilityLabel("NO_PROXY")
                 .onSubmit {
                     viewModel.commitNoProxy(viewModel.noProxyText, normalizeFieldText: true)
                 }
@@ -558,6 +552,209 @@ private extension View {
             help(text)
         } else {
             self
+        }
+    }
+}
+
+// MARK: - Responsive Port Mode Row (< 400pt Deterministic Stack with Hysteresis)
+
+private enum PortModeRowLayout: Equatable, Sendable {
+    case inline
+    case stacked
+
+    static let breakpoint: CGFloat = 400
+    static let hysteresisHalfBand: CGFloat = 7
+
+    static func classify(width: CGFloat) -> PortModeRowLayout {
+        width < breakpoint ? .stacked : .inline
+    }
+
+    static func classify(width: CGFloat, current: PortModeRowLayout) -> PortModeRowLayout {
+        switch current {
+        case .inline:
+            return width < (breakpoint - hysteresisHalfBand) ? .stacked : .inline
+        case .stacked:
+            return width >= (breakpoint + hysteresisHalfBand) ? .inline : .stacked
+        }
+    }
+}
+
+private struct ExternalPortModeRowView: View {
+    @Bindable var viewModel: ProxyHubViewModel
+    let l10n: L10n
+    let isDisabled: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var layout: PortModeRowLayout = .inline
+    @State private var hasMeasured = false
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let options: [HimalayaSegmentedOption<ProxyPortMode>] = [
+            HimalayaSegmentedOption(.mixed, title: l10n.portModeMixed),
+            HimalayaSegmentedOption(.split, title: l10n.portModeSplit),
+            HimalayaSegmentedOption(.socks5Only, title: l10n.portModeSocks5Only)
+        ]
+
+        ZStack(alignment: .leading) {
+            if layout == .stacked {
+                let trackShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+                let selectedMode = viewModel.portMode
+                let onSelect: @MainActor @Sendable (ProxyPortMode) -> Void = { mode in
+                    guard !isDisabled, viewModel.portMode != mode else { return }
+                    HimalayaHaptics.snap()
+                    withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
+                        viewModel.portMode = mode
+                    }
+                }
+
+                VStack(alignment: .leading, spacing: 8) {
+                    Text(l10n.portModeLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+
+                    VStack(spacing: 2) {
+                        ForEach(options) { @Sendable option in
+                            StackedPortModeSegmentButton(
+                                option: option,
+                                isSelected: selectedMode == option.id,
+                                isDisabled: isDisabled,
+                                isDark: isDark,
+                                increasedContrast: increasedContrast,
+                                onSelect: onSelect
+                            )
+                        }
+                    }
+                    .padding(2)
+                    .background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
+                    .overlay(
+                        trackShape.strokeBorder(
+                            HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                            lineWidth: 1
+                        )
+                    )
+                    .opacity(isDisabled ? HimalayaOpacity.disabled : 1.0)
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 8)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            } else {
+                LabeledRow(l10n.portModeLabel) {
+                    HimalayaSegmentedControl(
+                        options: options,
+                        selection: $viewModel.portMode
+                    )
+                    .disabled(isDisabled)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let next: PortModeRowLayout
+            if hasMeasured {
+                next = PortModeRowLayout.classify(width: width, current: layout)
+            } else {
+                hasMeasured = true
+                next = PortModeRowLayout.classify(width: width)
+            }
+            if layout != next {
+                layout = next
+            }
+        }
+    }
+}
+
+private struct StackedPortModeSegmentButton: View {
+    let option: HimalayaSegmentedOption<ProxyPortMode>
+    let isSelected: Bool
+    let isDisabled: Bool
+    let isDark: Bool
+    let increasedContrast: Bool
+    let onSelect: @MainActor @Sendable (ProxyPortMode) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    nonisolated init(
+        option: HimalayaSegmentedOption<ProxyPortMode>,
+        isSelected: Bool,
+        isDisabled: Bool,
+        isDark: Bool,
+        increasedContrast: Bool,
+        onSelect: @escaping @MainActor @Sendable (ProxyPortMode) -> Void
+    ) {
+        self.option = option
+        self.isSelected = isSelected
+        self.isDisabled = isDisabled
+        self.isDark = isDark
+        self.increasedContrast = increasedContrast
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        let thumbShape = RoundedRectangle(cornerRadius: HimalayaRadius.segmentThumb, style: .continuous)
+        let effectiveHovered = isHovered && !isDisabled && !isSelected
+
+        Button {
+            onSelect(option.id)
+        } label: {
+            Text(option.title)
+                .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(
+                    (isSelected || effectiveHovered)
+                        ? HimalayaColor.textPrimary(isDark)
+                        : HimalayaColor.textSecondary(isDark)
+                )
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.horizontal, 10)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(height: 28)
+                .background(
+                    isSelected
+                        ? HimalayaColor.cardSurface(isDark)
+                        : (effectiveHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear),
+                    in: thumbShape
+                )
+                .overlay(
+                    ZStack {
+                        if isSelected {
+                            thumbShape.strokeBorder(
+                                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                                lineWidth: 1
+                            )
+                        }
+                        HimalayaFocusRing(shape: thumbShape, isVisible: isKeyboardFocused)
+                    }
+                )
+                .frame(minHeight: HimalayaControlHeight.standard)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .disabled(isDisabled)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .onHover { hovering in
+            guard !isDisabled && !isSelected else {
+                isHovered = false
+                return
+            }
+            isHovered = hovering
+        }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }

@@ -20,9 +20,11 @@ struct DesignSystemContractTests {
             includingPropertiesForKeys: nil,
             options: [.skipsHiddenFiles]
         )
-        return entries
+        let result = entries
             .filter { $0.pathExtension == "swift" }
             .sorted { $0.lastPathComponent < $1.lastPathComponent }
+        #expect(!result.isEmpty, "Anti-false-green: expected Swift files in \(directory.path)")
+        return result
     }
 
     private func swiftFilesRecursively(in directory: URL) throws -> [URL] {
@@ -38,7 +40,9 @@ struct DesignSystemContractTests {
                 result.append(url)
             }
         }
-        return result.sorted { $0.path < $1.path }
+        let sorted = result.sorted { $0.path < $1.path }
+        #expect(!sorted.isEmpty, "Anti-false-green: expected Swift files recursively under \(directory.path)")
+        return sorted
     }
 
     private func nonCommentLines(in source: String) -> [(lineNumber: Int, text: String)] {
@@ -51,26 +55,124 @@ struct DesignSystemContractTests {
         }
     }
 
+    /// Extracts a complete Swift type declaration block starting at `marker` using real brace-depth
+    /// balancing (skipping `//` line comments, nested `/* */` block comments, and string literals)
+    /// so nested `private enum` / `struct` declarations inside a struct never truncate the block.
     private func structBlock(named marker: String, in source: String) -> String? {
         guard let startRange = source.range(of: marker) else {
             return nil
         }
-        let tail = source[startRange.lowerBound...]
-        let searchStart = tail.index(tail.startIndex, offsetBy: marker.count)
-        let searchTail = tail[searchStart...]
 
-        let candidateBoundaries = [
-            searchTail.range(of: "\npublic struct ")?.lowerBound,
-            searchTail.range(of: "\nprivate struct ")?.lowerBound,
-            searchTail.range(of: "\nstruct ")?.lowerBound,
-            searchTail.range(of: "\npublic enum ")?.lowerBound,
-            searchTail.range(of: "\nprivate enum ")?.lowerBound
-        ].compactMap { $0 }
+        let chars = Array(source[startRange.lowerBound...])
+        var idx = marker.count
+        var braceDepth = 0
+        var hasOpenedBrace = false
+        var blockCommentDepth = 0
+        var inLineComment = false
+        var inString = false
+        var inMultilineString = false
+        var escapeNext = false
 
-        if let nextBoundary = candidateBoundaries.min() {
-            return String(tail[..<nextBoundary])
+        while idx < chars.count {
+            let ch = chars[idx]
+            let next: Character? = (idx + 1 < chars.count) ? chars[idx + 1] : nil
+            let next2: Character? = (idx + 2 < chars.count) ? chars[idx + 2] : nil
+
+            if inLineComment {
+                if ch == "\n" {
+                    inLineComment = false
+                }
+                idx += 1
+                continue
+            }
+
+            if blockCommentDepth > 0 {
+                if ch == "/" && next == "*" {
+                    blockCommentDepth += 1
+                    idx += 2
+                    continue
+                }
+                if ch == "*" && next == "/" {
+                    blockCommentDepth -= 1
+                    idx += 2
+                    continue
+                }
+                idx += 1
+                continue
+            }
+
+            if inMultilineString {
+                if escapeNext {
+                    escapeNext = false
+                    idx += 1
+                    continue
+                }
+                if ch == "\\" {
+                    escapeNext = true
+                    idx += 1
+                    continue
+                }
+                if ch == "\"" && next == "\"" && next2 == "\"" {
+                    inMultilineString = false
+                    idx += 3
+                    continue
+                }
+                idx += 1
+                continue
+            }
+
+            if inString {
+                if escapeNext {
+                    escapeNext = false
+                    idx += 1
+                    continue
+                }
+                if ch == "\\" {
+                    escapeNext = true
+                    idx += 1
+                    continue
+                }
+                if ch == "\"" {
+                    inString = false
+                }
+                idx += 1
+                continue
+            }
+
+            if ch == "/" && next == "/" {
+                inLineComment = true
+                idx += 2
+                continue
+            }
+            if ch == "/" && next == "*" {
+                blockCommentDepth = 1
+                idx += 2
+                continue
+            }
+            if ch == "\"" && next == "\"" && next2 == "\"" {
+                inMultilineString = true
+                idx += 3
+                continue
+            }
+            if ch == "\"" {
+                inString = true
+                idx += 1
+                continue
+            }
+
+            if ch == "{" {
+                braceDepth += 1
+                hasOpenedBrace = true
+            } else if ch == "}" && hasOpenedBrace {
+                braceDepth -= 1
+                if braceDepth == 0 {
+                    return String(chars[0...idx])
+                }
+            }
+            idx += 1
         }
-        return String(tail)
+
+        return nil
     }
 
     @Test("Authoritative 34pt control height ladder tokens match specification")
@@ -904,15 +1006,15 @@ struct DesignSystemContractTests {
         #expect(!viewSource.contains("UsageRefreshIntervalMenuView"), "UsageModuleView must not inline persistent refresh interval controls; configure in Settings")
         #expect(viewSource.contains("widthPolicy: .workbench"), "UsageModuleView must use .workbench full-width policy")
         #expect(viewSource.contains(".headerStatus {\n            UsageMethodologyHelpTrigger(l10n: l10n)"), "UsageModuleView must keep UsageMethodologyHelpTrigger visible in .compact via .headerStatus")
-        #expect(viewSource.contains("systemImage: \"gearshape\""), "UsageModuleView must provide a lightweight shortcut to Settings")
+        #expect(!viewSource.contains("systemImage: \"gearshape\""), "UsageModuleView must not duplicate the sidebar Settings shortcut in its page header")
 
-        // Settings hosts persistent Data & Logs preferences; Logs keeps a card-free filter bar + Settings shortcut
+        // Settings hosts persistent Data & Logs preferences; Logs keeps a card-free pinned filter bar without duplicate Settings gear
         let logsFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Logs/LogsModuleView.swift")
         let logsSource = try String(contentsOf: logsFile, encoding: .utf8)
         #expect(logsSource.contains("widthPolicy: .workbench"), "LogsModuleView must use .workbench full-width policy")
         #expect(!logsSource.contains("globalLogLevel"), "LogsModuleView must not inline global output level settings; configure in Settings")
         #expect(logsSource.contains("LogsFilterBarView("), "LogsModuleView must render a card-free single-row filter bar")
-        #expect(logsSource.contains("systemImage: \"gearshape\""), "LogsModuleView must provide a lightweight shortcut to Settings")
+        #expect(!logsSource.contains("systemImage: \"gearshape\""), "LogsModuleView must not duplicate the sidebar Settings shortcut in its page header")
         #expect(logsSource.contains("systemImage: \"ellipsis\""), "LogsModuleView must group secondary file actions inside an ellipsis menu")
         let logsFilterBlock = try #require(structBlock(named: "private struct LogsFilterBarView", in: logsSource))
         #expect(!logsFilterBlock.contains(".frame(width:"), "LogsFilterBarView must use minWidth/maxWidth instead of fixed width for localized pills")
@@ -1140,35 +1242,45 @@ struct DesignSystemContractTests {
         )
     }
 
-    @Test("Sources/HimalayaApp custom controls using .focusEffectDisabled() pair every occurrence with HimalayaFocusRing")
+    @Test("Sources/HimalayaApp and Sources/HimalayaDesign custom controls using .focusEffectDisabled() pair every occurrence with HimalayaFocusRing")
     func verifyAppCustomButtonsPairFocusRingWithFocusEffectDisabled() throws {
-        let appRoot = repoRoot.appendingPathComponent("Sources/HimalayaApp")
-        let files = try swiftFilesRecursively(in: appRoot)
-        #expect(!files.isEmpty, "Expected Swift files under Sources/HimalayaApp")
+        let roots = [
+            repoRoot.appendingPathComponent("Sources/HimalayaApp"),
+            repoRoot.appendingPathComponent("Sources/HimalayaDesign")
+        ]
 
         var violations: [String] = []
-        var scannedFilesWithFocusDisabled = 0
+        var scannedAppFiles = 0
+        var scannedDesignFiles = 0
 
-        for file in files {
-            let source = try String(contentsOf: file, encoding: .utf8)
-            let codeOnly = nonCommentLines(in: source).map(\.text).joined(separator: "\n")
-            let disabledCount = codeOnly.components(separatedBy: ".focusEffectDisabled()").count - 1
-            guard disabledCount > 0 else { continue }
+        for (rootIndex, root) in roots.enumerated() {
+            let files = try swiftFilesRecursively(in: root)
+            for file in files {
+                let source = try String(contentsOf: file, encoding: .utf8)
+                let codeOnly = nonCommentLines(in: source).map(\.text).joined(separator: "\n")
+                let disabledCount = codeOnly.components(separatedBy: ".focusEffectDisabled()").count - 1
+                guard disabledCount > 0 else { continue }
 
-            scannedFilesWithFocusDisabled += 1
-            let focusRingCount = codeOnly.components(separatedBy: "HimalayaFocusRing(").count - 1
-            if focusRingCount < disabledCount {
-                let relativePath = file.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
-                violations.append(
-                    "\(relativePath): found \(disabledCount) `.focusEffectDisabled()` vs \(focusRingCount) `HimalayaFocusRing(`"
-                )
+                if rootIndex == 0 {
+                    scannedAppFiles += 1
+                } else {
+                    scannedDesignFiles += 1
+                }
+                let focusRingCount = codeOnly.components(separatedBy: "HimalayaFocusRing(").count - 1
+                if focusRingCount < disabledCount {
+                    let relativePath = file.path.replacingOccurrences(of: repoRoot.path + "/", with: "")
+                    violations.append(
+                        "\(relativePath): found \(disabledCount) `.focusEffectDisabled()` vs \(focusRingCount) `HimalayaFocusRing(`"
+                    )
+                }
             }
         }
 
-        #expect(scannedFilesWithFocusDisabled >= 8, "Expected >= 8 custom-control files under Sources/HimalayaApp")
+        #expect(scannedAppFiles >= 8, "Expected >= 8 custom-control files under Sources/HimalayaApp")
+        #expect(scannedDesignFiles >= 6, "Expected >= 6 custom-control files under Sources/HimalayaDesign (including HimalayaToast.swift)")
         #expect(
             violations.isEmpty,
-            "Every custom button in Sources/HimalayaApp/** that disables default focus ring MUST pair with HimalayaFocusRing: \(violations.joined(separator: "; "))"
+            "Every custom button in Sources/HimalayaApp/** and Sources/HimalayaDesign/** that disables default focus ring MUST pair with HimalayaFocusRing: \(violations.joined(separator: "; "))"
         )
     }
 
@@ -1248,5 +1360,288 @@ struct DesignSystemContractTests {
         let stagePreflight = try #require(runStageSlice.range(of: "resolveEffectiveRoutePreflightAsync()")?.lowerBound)
         let stageCall = try #require(runStageSlice.range(of: "service.stageUpdate(")?.lowerBound)
         #expect(stagePreflight < stageCall, "runStageDownload must execute live proxy preflight before calling service.stageUpdate")
+    }
+
+    @Test("Plan C unified layout tokens, hysteresis density transitions, number-free section headers, and sheet width")
+    @MainActor
+    func verifyPlanCLayoutTokensAndHysteresis() throws {
+        // Unified layout metrics
+        #expect(HimalayaPageMetrics.readingMaxWidth == 960)
+        #expect(HimalayaPageMetrics.maxContentWidth == 960)
+        #expect(HimalayaPageMetrics.horizontalPadding == 28)
+        #expect(HimalayaPageMetrics.sectionSpacing == 16)
+        #expect(HimalayaPageMetrics.toolbarSpacing == 10)
+        #expect(HimalayaPageMetrics.headerDensityHysteresis == 14)
+        #expect(HimalayaPageWidthPolicy.reading.maxWidth == 960)
+        #expect(HimalayaPageWidthPolicy.workbench.maxWidth == .infinity)
+        #expect(HimalayaSheetSize.standard.width == 520)
+        #expect(HimalayaSheetSize.editor.width == 600)
+
+        // Stateless initial classification
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 560) == .inline)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 559) == .compact)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 440) == .compact)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 439) == .stacked)
+
+        // Hysteresis deadband [553, 567) around inlineBreakpoint (560) prevents 1px oscillation
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 554, current: .inline) == .inline)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 552, current: .inline) == .compact)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 566, current: .compact) == .compact)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 567, current: .compact) == .inline)
+
+        // Hysteresis deadband [433, 447) around compactBreakpoint (440) prevents 1px oscillation
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 434, current: .compact) == .compact)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 432, current: .compact) == .stacked)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 446, current: .stacked) == .stacked)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 447, current: .stacked) == .compact)
+
+        // Direct multi-tier jumps
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 380, current: .inline) == .stacked)
+        #expect(HimalayaHeaderDensity.classify(contentWidth: 700, current: .stacked) == .inline)
+
+        // Permission guide 640pt narrow-window action row classification + hysteresis
+        #expect(HimalayaPermissionGuideView.ActionRowLayout.classify(width: 460) == .inline)
+        #expect(HimalayaPermissionGuideView.ActionRowLayout.classify(width: 459) == .stacked)
+        #expect(HimalayaPermissionGuideView.ActionRowLayout.classify(width: 454, current: .inline) == .inline)
+        #expect(HimalayaPermissionGuideView.ActionRowLayout.classify(width: 452, current: .inline) == .stacked)
+        #expect(HimalayaPermissionGuideView.ActionRowLayout.classify(width: 466, current: .stacked) == .stacked)
+        #expect(HimalayaPermissionGuideView.ActionRowLayout.classify(width: 467, current: .stacked) == .inline)
+
+        // Structural contracts on ConcentricCard & HimalayaPageScaffold
+        let concentricSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/ConcentricCard.swift"),
+            encoding: .utf8
+        )
+        #expect(!concentricSource.contains("ReservedErrorSlot"), "Dead code ReservedErrorSlot must remain deleted")
+        let cleanHeader = HimalayaSectionHeader("Appearance")
+        #expect(cleanHeader.title == "Appearance")
+        #expect(!concentricSource.contains("index:"), "HimalayaSectionHeader must remove legacy index: compatibility parameter")
+
+        let scaffoldSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaPageScaffold.swift"),
+            encoding: .utf8
+        )
+        #expect(scaffoldSource.contains("pinnedSubheader"), "HimalayaPageScaffold must expose optional pinnedSubheader slot")
+        #expect(scaffoldSource.contains("scrollSeparatorThreshold"), "HimalayaPageScaffold must reveal hairline separator on scroll")
+        #expect(!scaffoldSource.contains("alignment: .center"), "HimalayaPageScaffold must remain leading-anchored")
+        #expect(!scaffoldSource.contains("reserveStackedActionRow"), "HimalayaPageScaffold must remove deprecated reserveStackedActionRow parameter")
+    }
+
+    @Test("Brace-balanced structBlock handles nested private enums without premature truncation")
+    func verifyStructBlockBraceBalancing() throws {
+        let stateViewsSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaStateViews.swift"),
+            encoding: .utf8
+        )
+        let errorCardBlock = try #require(structBlock(named: "public struct HimalayaErrorCardView", in: stateViewsSource))
+        #expect(errorCardBlock.contains("private enum DetailsPhase"))
+        #expect(errorCardBlock.contains("private func performCopy()"), "structBlock must not truncate at nested private enum")
+        #expect(!errorCardBlock.contains("public struct HimalayaPermissionGuideView"), "structBlock must terminate at closing brace")
+    }
+
+    @Test("PopoverHoverPhase enforces 200ms open delay, 120ms close coyote-time grace, and pointer bridge cancellation")
+    func verifyPopoverHoverPhaseStateMachine() {
+        #expect(PopoverHoverPhase.hoverOpenDelayMs == 200)
+        #expect(PopoverHoverPhase.hoverCloseGraceMs == 120)
+
+        var phase: PopoverHoverPhase = .idle
+        #expect(!phase.isHoveringTrigger)
+
+        // Hover enter arms 200ms timer; leaving before 200ms cancels cleanly
+        #expect(phase.transition(.triggerHoverChanged(true)) == [.scheduleOpenTimer])
+        #expect(phase == .armingOpen)
+        #expect(phase.isHoveringTrigger)
+        #expect(phase.transition(.triggerHoverChanged(false)) == [.cancelTimer])
+        #expect(phase == .idle)
+
+        // Open timer fires -> activeOnTrigger + emits trigger hoverChanged(true)
+        #expect(phase.transition(.triggerHoverChanged(true)) == [.scheduleOpenTimer])
+        #expect(phase.transition(.openTimerFired) == [.emitTrigger(.hoverChanged(true))])
+        #expect(phase == .activeOnTrigger)
+
+        // Pointer exits trigger -> enters 120ms closingGrace (coyote time)
+        #expect(phase.transition(.triggerHoverChanged(false)) == [.scheduleCloseTimer])
+        #expect(phase == .closingGrace)
+
+        // Pointer enters popover during grace window -> cancels close timer
+        #expect(phase.transition(.popoverHoverChanged(true)) == [.cancelTimer])
+        #expect(phase == .activeInsidePopover)
+
+        // Pointer leaves popover -> re-enters closingGrace; returning to trigger cancels close
+        #expect(phase.transition(.popoverHoverChanged(false)) == [.scheduleCloseTimer])
+        #expect(phase == .closingGrace)
+        #expect(phase.transition(.triggerHoverChanged(true)) == [.cancelTimer])
+        #expect(phase == .activeOnTrigger)
+
+        // Full exit -> close timer fires -> idle + emits hoverChanged(false)
+        #expect(phase.transition(.triggerHoverChanged(false)) == [.scheduleCloseTimer])
+        #expect(phase.transition(.closeTimerFired) == [.emitTrigger(.hoverChanged(false))])
+        #expect(phase == .idle)
+
+        // Reset from any state cancels timers and returns to idle
+        _ = phase.transition(.triggerHoverChanged(true))
+        #expect(phase.transition(.reset) == [.cancelTimer])
+        #expect(phase == .idle)
+    }
+
+    @Test("LeadingIndicatorSlot visual precedence enforces 150ms anti-flicker gate before showing spinner")
+    func verifyLeadingIndicatorSlotVisualResolution() {
+        let sym: LeadingIndicatorIdleContent = .symbol(name: "arrow.clockwise", size: 12)
+        let dot: LeadingIndicatorIdleContent = .dot(color: .green, diameter: 7)
+
+        // First 150ms of loading: spinner must NOT appear; idle/confirmed stays undisturbed
+        #expect(
+            LeadingIndicatorSlot.resolveVisual(
+                idleContent: sym,
+                isLoading: true,
+                isSpinnerDelayElapsed: false,
+                isConfirmed: false
+            ) == .idle
+        )
+        #expect(
+            LeadingIndicatorSlot.resolveVisual(
+                idleContent: .none,
+                isLoading: true,
+                isSpinnerDelayElapsed: false,
+                isConfirmed: true
+            ) == .confirmed
+        )
+        #expect(
+            LeadingIndicatorSlot.resolveVisual(
+                idleContent: .none,
+                isLoading: true,
+                isSpinnerDelayElapsed: false,
+                isConfirmed: false
+            ) == .empty
+        )
+
+        // After 150ms delay while still loading: spinner takes precedence
+        #expect(
+            LeadingIndicatorSlot.resolveVisual(
+                idleContent: sym,
+                isLoading: true,
+                isSpinnerDelayElapsed: true,
+                isConfirmed: true
+            ) == .spinner
+        )
+
+        // Non-loading states: confirmed > idle > empty
+        #expect(
+            LeadingIndicatorSlot.resolveVisual(
+                idleContent: sym,
+                isLoading: false,
+                isSpinnerDelayElapsed: true,
+                isConfirmed: true
+            ) == .confirmed
+        )
+        #expect(
+            LeadingIndicatorSlot.resolveVisual(
+                idleContent: dot,
+                isLoading: false,
+                isSpinnerDelayElapsed: false,
+                isConfirmed: false
+            ) == .idle
+        )
+        #expect(
+            LeadingIndicatorSlot.resolveVisual(
+                idleContent: .none,
+                isLoading: false,
+                isSpinnerDelayElapsed: false,
+                isConfirmed: false
+            ) == .empty
+        )
+    }
+
+    @Test("HimalayaErrorCardView prevents silent 3-line truncation and deduplicates identical details")
+    func verifyErrorCardContentResolution() {
+        // Short single-line summary without details -> non-expandable
+        let shortRes = HimalayaErrorCardView.resolveContent(summary: "Connection refused", details: nil)
+        #expect(shortRes.mode == .none)
+        #expect(!shortRes.canExpand)
+        #expect(shortRes.copyPayload == "Connection refused")
+
+        // Multi-line summary without details -> expands in-place
+        let multiLine = "Proxy handshake failed\nDetail: EOF from 127.0.0.1:7897"
+        let multiRes = HimalayaErrorCardView.resolveContent(summary: multiLine, details: nil)
+        #expect(multiRes.mode == .expandSummaryInPlace)
+        #expect(multiRes.canExpand)
+        #expect(multiRes.copyPayload == multiLine)
+
+        // Long summary (> 120 chars) without details -> expands in-place
+        let longSummary = String(repeating: "a", count: HimalayaErrorCardView.inlineExpandCharacterThreshold + 1)
+        let longRes = HimalayaErrorCardView.resolveContent(summary: longSummary, details: nil)
+        #expect(longRes.mode == .expandSummaryInPlace)
+        #expect(longRes.canExpand)
+        #expect(longRes.copyPayload == longSummary)
+
+        // Duplicate short details == summary -> non-expandable and no doubled copy payload
+        let dupShort = HimalayaErrorCardView.resolveContent(summary: "Authorization denied", details: "Authorization denied")
+        #expect(dupShort.mode == .none)
+        #expect(!dupShort.canExpand)
+        #expect(dupShort.copyPayload == "Authorization denied")
+
+        // Duplicate long details == summary -> expands in-place without redundant details box or doubled copy
+        let dupLong = HimalayaErrorCardView.resolveContent(summary: longSummary, details: longSummary)
+        #expect(dupLong.mode == .expandSummaryInPlace)
+        #expect(dupLong.canExpand)
+        #expect(dupLong.copyPayload == longSummary)
+
+        // Distinct summary & details -> separate monospaced detail box + combined copy payload
+        let distinct = HimalayaErrorCardView.resolveContent(summary: "Scan failed", details: "SQLITE_BUSY: database locked")
+        #expect(distinct.mode == .separateDetailsBox("SQLITE_BUSY: database locked"))
+        #expect(distinct.canExpand)
+        #expect(distinct.copyPayload == "Scan failed\n\nSQLITE_BUSY: database locked")
+    }
+
+    @Test("HimalayaToastCenter enforces CJK duration, eviction, localization, and panel-shrink hover recovery")
+    @MainActor
+    func verifyToastCenterBehaviorAndShrinkHoverRecovery() async throws {
+        _ = NSApplication.shared
+
+        // Duration formula: clamps [1.5, 6.0], CJK weighted 2x ASCII, action fixed at 5.0s
+        #expect(HimalayaToastCenter.computeDuration(message: "OK", hasAction: false) == 1.5)
+        #expect(HimalayaToastCenter.computeDuration(message: "Saved", hasAction: true) == 5.0)
+        let asciiDur = HimalayaToastCenter.computeDuration(message: String(repeating: "a", count: 30), hasAction: false)
+        let cjkDur = HimalayaToastCenter.computeDuration(message: String(repeating: "测", count: 30), hasAction: false)
+        #expect(cjkDur > asciiDur)
+        #expect(HimalayaToastCenter.computeDuration(message: String(repeating: "测", count: 200), hasAction: false) == 6.0)
+
+        let center = HimalayaToastCenter(presentsPanel: true)
+        defer { center.dismissAll() }
+
+        // Localized dismiss tooltip propagation
+        center.updateDismissHelpText("关闭")
+        #expect(center.dismissHelpText == "关闭")
+
+        // Deduplication + max 3 visible + loading exemption
+        let loadingID = center.show("Loading…", tone: .loading)
+        let t1 = center.show("First toast", tone: .info, deduplicationKey: "k1")
+        let t1Dup = center.show("First toast updated", tone: .info, deduplicationKey: "k1")
+        #expect(t1 == t1Dup)
+        let t2 = center.show("Second toast", tone: .success)
+        let t3 = center.show("Third toast", tone: .warning)
+        #expect(center.visibleItems.count == HimalayaToastCenter.maxVisibleCount)
+        #expect(center.visibleItems.contains { $0.id == loadingID }, "Loading toast must be exempt from eviction")
+        #expect(!center.visibleItems.contains { $0.id == t1 }, "Oldest non-loading toast should be evicted first")
+        #expect(center.visibleItems.contains { $0.id == t2 })
+        #expect(center.visibleItems.contains { $0.id == t3 })
+
+        // Panel-shrink hover unstuck regression:
+        // Enter hover -> dismiss one toast (shrinking panel) -> reconcile with pointer outside shrunk panel ->
+        // hoverState must exit to idle and remaining non-loading toast must auto-dismiss after hover-linger.
+        center.dismiss(id: loadingID)
+        center.setHovering(true)
+        #expect(center.isHovering)
+
+        center.reconcileHoverState(pointerInsideBounds: true)
+        #expect(center.isHovering, "Pointer still inside panel must keep hover pause active")
+
+        center.dismiss(id: t2)
+        center.reconcilePanelHoverIfNeeded(screenMouseLocation: NSPoint(x: -10_000, y: -10_000))
+        #expect(!center.isHovering, "Pointer outside shrunk toast panel must immediately clear stuck hover state")
+
+        // Verify the 1.0s hover-linger countdown actually fires and clears the remaining non-loading toast
+        try await Task.sleep(for: .milliseconds(1_250))
+        #expect(center.visibleItems.isEmpty, "Remaining non-loading toast must auto-dismiss after 1.0s hover-linger")
     }
 }

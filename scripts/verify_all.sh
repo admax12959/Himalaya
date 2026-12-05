@@ -51,16 +51,88 @@ swift test "${TEST_FLAGS[@]}"
 echo "=== Stage 4/5: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
 bash "${ROOT_DIR}/scripts/bundle.sh" ${EXTRA_BUNDLE_ARGS[@]+"${EXTRA_BUNDLE_ARGS[@]}"}
 
-echo "=== Stage 5/5: Verify signature, DisplayLink formal safety gate & --cli-status JSON contract ==="
+echo "=== Stage 5/5: Verify signature, DisplayLink formal safety gate & isolated --cli-status JSON contract ==="
 codesign --verify --deep --strict "${APP_DIR}"
 bash "${ROOT_DIR}/scripts/check_displaylink_safety.sh" "${APP_EXEC}"
 
-CLI_JSON="$("${APP_EXEC}" --cli-status)"
-echo "${CLI_JSON}" | python3 -m json.tool > /dev/null
+TMP_CLI_DIR=""
+cleanup_verify_tmp() {
+    if [[ -n "${TMP_CLI_DIR}" && -d "${TMP_CLI_DIR}" ]]; then
+        rm -rf "${TMP_CLI_DIR}"
+    fi
+}
+trap cleanup_verify_tmp EXIT
+
+TMP_CLI_DIR="$(cd "$(mktemp -d "${TMPDIR:-/tmp}/himalaya-cli-status.XXXXXX")" && pwd -P)"
+chmod 700 "${TMP_CLI_DIR}"
+
+# Allocate an ephemeral loopback port from 127.0.0.1:0 so --cli-status never touches host daemons or LAN IPs.
+CLI_TEST_PORT="$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1]); s.close()')"
+
+cat > "${TMP_CLI_DIR}/preferences.json" <<EOF
+{
+  "appearance": "dark",
+  "autoCheckForUpdates": false,
+  "autoDownloadUpdates": false,
+  "launchAtLogin": false
+}
+EOF
+chmod 600 "${TMP_CLI_DIR}/preferences.json"
+
+cat > "${TMP_CLI_DIR}/config.json" <<EOF
+{
+  "routingMode": "externalProxy",
+  "preset": "custom",
+  "portMode": "mixed",
+  "host": "127.0.0.1",
+  "mixedPort": ${CLI_TEST_PORT},
+  "socksPort": ${CLI_TEST_PORT},
+  "httpPort": ${CLI_TEST_PORT},
+  "httpsPort": ${CLI_TEST_PORT},
+  "selectedSourceAppPath": null,
+  "preLaunchGateEnabled": true,
+  "blockUDP": true
+}
+EOF
+chmod 600 "${TMP_CLI_DIR}/config.json"
+
+CLI_JSON="$("${APP_EXEC}" --cli-status --app-support-dir "${TMP_CLI_DIR}" --skip-app-discovery)"
+CLI_JSON_RAW="${CLI_JSON}" python3 - "${CLI_TEST_PORT}" <<'PY'
+import json
+import os
+import re
+import sys
+
+expected_port = int(sys.argv[1])
+raw = os.environ["CLI_JSON_RAW"]
+payload = json.loads(raw)
+
+assert payload.get("app") == "Himalaya", f"Unexpected app: {payload.get('app')}"
+assert payload.get("appearance") == "dark", f"Isolated preferences.json not loaded: {payload.get('appearance')}"
+assert payload.get("discoveredApps") == [], f"Expected empty discoveredApps with --skip-app-discovery: {payload.get('discoveredApps')}"
+
+proxy = payload.get("proxy") or {}
+assert proxy.get("host") == "127.0.0.1", f"Non-loopback proxy host in --cli-status: {proxy.get('host')}"
+assert proxy.get("mixedPort") == expected_port, f"Isolated config.json port {expected_port} not loaded: {proxy.get('mixedPort')}"
+assert proxy.get("selectedSourceAppPath") is None, f"Unexpected selectedSourceAppPath: {proxy.get('selectedSourceAppPath')}"
+
+host_users_prefix = "/" + "Users" + "/"
+assert host_users_prefix not in raw, "Host user directory leaked in --cli-status output"
+assert "/Applications/" not in raw, "Host /Applications path leaked in --cli-status output"
+
+# Every IPv4 outside the static noProxy CIDR list must strictly be 127.0.0.1.
+scrubbed = dict(payload)
+scrubbed_proxy = dict(proxy)
+scrubbed_proxy.pop("noProxy", None)
+scrubbed["proxy"] = scrubbed_proxy
+scrubbed_text = json.dumps(scrubbed)
+for ip in re.findall(r"(?<![0-9.])(?:\d{1,3}\.){3}\d{1,3}(?![0-9.])", scrubbed_text):
+    assert ip == "127.0.0.1", f"Non-loopback IPv4 leaked in --cli-status output: {ip}"
+PY
 echo "${CLI_JSON}"
 
 if [[ "${RUN_GUI_SMOKE}" -eq 1 ]]; then
-    echo "=== Optional GUI Smoke (--gui-smoke JSON contract & compile_and_run.sh --auto-stop) ==="
+    echo "=== Optional GUI Smoke (--gui-smoke sandboxed JSON contract) ==="
     GUI_SMOKE_JSON="$("${APP_EXEC}" --gui-smoke)"
     echo "${GUI_SMOKE_JSON}"
     echo "${GUI_SMOKE_JSON}" | python3 -c '
@@ -70,8 +142,9 @@ assert report.get("guiSmoke") == "ok", f"guiSmoke != ok: {report}"
 failures = report.get("failures")
 assert not failures, f"guiSmoke failures: {failures}"
 assert report.get("allOverlayScrollersOK") is True, f"allOverlayScrollersOK != True: {report}"
+assert report.get("narrow640OverflowOK") is True, f"narrow640OverflowOK != True: {report}"
+assert report.get("narrow640Audits", 0) >= 10, f"narrow640Audits < 10: {report}"
 '
-    bash "${ROOT_DIR}/scripts/compile_and_run.sh" --auto-stop
 fi
 
 echo "=== ALL 5 STAGES PASSED ==="

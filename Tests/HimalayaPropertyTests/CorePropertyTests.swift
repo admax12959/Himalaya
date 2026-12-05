@@ -1005,4 +1005,64 @@ struct CorePropertyTests {
         #expect(invalidatedFromRunning > 0)
         #expect(invalidatedFromCanceling > 0)
     }
+
+    @Test("NetworkDiagnosticsMachine.reduceVerdict fails closed on empty, partial, all-skipped, and non-passing singleInstance rows")
+    func networkDiagnosticsReduceVerdictFailClosed() {
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: []) == .blocked(.internetFailed))
+
+        let allSkipped = DiagnosticProbeID.allCases.map {
+            DiagnosticProbeResult.skipped(probe: $0, summary: "skipped")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: allSkipped) == .blocked(.internetFailed))
+
+        // Finishing a run where all 5 probes were skipped MUST produce .blocked(.internetFailed), never .ready
+        var machine = NetworkDiagnosticsMachine()
+        let startEffects = machine.transition(.start(trigger: .preLaunchGate))
+        guard case .beginExecution(let runID, _) = startEffects.first else {
+            Issue.record("Expected beginExecution")
+            return
+        }
+        for row in allSkipped {
+            _ = machine.transition(.probeCompleted(runID: runID, result: row))
+        }
+        let finishEffects = machine.transition(.finishRun(runID: runID, endpointSummary: "127.0.0.1:7897", elapsedMs: 12))
+        guard case .notifyVerdict(_, let session) = finishEffects.first else {
+            Issue.record("Expected notifyVerdict")
+            return
+        }
+        #expect(session.verdict == .blocked(.internetFailed))
+
+        // 4 pass + singleInstance skipped -> fail-closed
+        let missingSingleInstancePass = DiagnosticProbeID.allCases.map { probe -> DiagnosticProbeResult in
+            if probe == .singleInstance {
+                return .skipped(probe: probe, summary: "skipped")
+            }
+            return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: missingSingleInstancePass) == .blocked(.internetFailed))
+
+        // 4 pass + singleInstance failed with originalAppRunning -> preserves exact block reason
+        let singleInstanceConflict = DiagnosticProbeID.allCases.map { probe -> DiagnosticProbeResult in
+            if probe == .singleInstance {
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "conflict", blockReason: .originalAppRunning)
+            }
+            return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: singleInstanceConflict) == .blocked(.originalAppRunning))
+
+        // 3 pass + 1 warn + singleInstance pass -> .restricted
+        let validRestricted = DiagnosticProbeID.allCases.map { probe -> DiagnosticProbeResult in
+            if probe == .egressGeo {
+                return DiagnosticProbeResult(probe: probe, severity: .warn, summary: "restricted region")
+            }
+            return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: validRestricted) == .restricted)
+
+        // All 5 pass -> .ready
+        let validReady = DiagnosticProbeID.allCases.map {
+            DiagnosticProbeResult(probe: $0, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: validReady) == .ready)
+    }
 }

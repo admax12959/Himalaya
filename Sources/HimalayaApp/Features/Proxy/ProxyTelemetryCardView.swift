@@ -51,7 +51,7 @@ struct ProxyTelemetryCardView: View {
         let capsule = viewModel.latencyCapsulePresentation(l10n: l10n)
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "01", title: l10n.sectionProxyStatus)
+            HimalayaSectionHeader(l10n.sectionProxyStatus)
 
             ConcentricCard {
                 LabeledRow(l10n.proxyLatencyLabel) {

@@ -66,10 +66,21 @@ public final class AntigravityViewModel {
     private let diagnosticsService: any NetworkDiagnosticsProbing
     private let systemBridge: SystemBridge
     private let agyTerminalOpener: (@MainActor (URL) async throws -> Void)?
+    private let homebrewInstaller: @Sendable (ProxyConfig) async throws -> Void
     private let enableIO: Bool
     private let autoStartTasks: Bool
     private let l10nProvider: (@MainActor () -> L10n)?
 
+    private enum ManagedTaskSlot: Hashable, Sendable {
+        case diagnostics
+        case launch
+        case agyLaunch
+        case agyFeedbackReset
+        case homebrew
+        case rescanReset
+    }
+
+    @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
     @ObservationIgnored private var diagnosticsTask: Task<Void, Never>?
     @ObservationIgnored private var launchTask: Task<Void, Never>?
     @ObservationIgnored private var agyLaunchTask: Task<Void, Never>?
@@ -77,6 +88,8 @@ public final class AntigravityViewModel {
     @ObservationIgnored private var homebrewTask: Task<Void, Never>?
     @ObservationIgnored private var rescanResetTask: Task<Void, Never>?
     @ObservationIgnored private var launchEpoch: UInt64 = 0
+    @ObservationIgnored private var homebrewGeneration: UInt64 = 0
+    @ObservationIgnored private var agyLaunchGeneration: UInt64 = 0
     @ObservationIgnored private var pendingLaunchSourceApp: DiscoveredApp?
 
     public init(
@@ -90,7 +103,8 @@ public final class AntigravityViewModel {
         overrideHomebrewAvailable: Bool? = nil,
         agyTerminalOpener: (@MainActor (URL) async throws -> Void)? = nil,
         autoStartTasks: Bool = true,
-        l10nProvider: (@MainActor () -> L10n)? = nil
+        l10nProvider: (@MainActor () -> L10n)? = nil,
+        homebrewInstaller: (@Sendable (ProxyConfig) async throws -> Void)? = nil
     ) {
         self.proxyHub = proxyHub
         self.paths = paths
@@ -98,6 +112,9 @@ public final class AntigravityViewModel {
         self.diagnosticsService = diagnosticsService
         self.systemBridge = SystemBridge()
         self.agyTerminalOpener = agyTerminalOpener
+        self.homebrewInstaller = homebrewInstaller ?? { config in
+            try await AntigravityInstaller.installViaHomebrew(proxyConfig: config)
+        }
         self.enableIO = enableIO
         self.autoStartTasks = autoStartTasks
         self.l10nProvider = l10nProvider
@@ -113,6 +130,32 @@ public final class AntigravityViewModel {
 
         if enableIO {
             logApp(.debug, "Initialized AntigravityViewModel (discoveredApps=\(apps.count), agyCLI=\(self.discoveredAgyCLI != nil), homebrew=\(self.homebrewAvailable))")
+        }
+    }
+
+    deinit {
+        let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in
+            let active = Array(table.values)
+            table.removeAll()
+            return active
+        }
+        for task in tasks {
+            task.cancel()
+        }
+    }
+
+    private func setManagedTask(_ task: Task<Void, Never>?, for slot: ManagedTaskSlot) {
+        let previous = managedTasksLock.withLock { table -> Task<Void, Never>? in
+            let old = table[slot]
+            if let task {
+                table[slot] = task
+            } else {
+                table.removeValue(forKey: slot)
+            }
+            return old
+        }
+        if let previous, previous != task {
+            previous.cancel()
         }
     }
 
@@ -136,6 +179,8 @@ public final class AntigravityViewModel {
     /// Hard Host Safety Red Line (`AGENTS.md`): NEVER terminates any launched original Antigravity.app process.
     public func handleApplicationWillTerminate() {
         launchEpoch &+= 1
+        homebrewGeneration &+= 1
+        agyLaunchGeneration &+= 1
         pendingLaunchSourceApp = nil
         diagnosticsTask?.cancel()
         diagnosticsTask = nil
@@ -149,6 +194,14 @@ public final class AntigravityViewModel {
         homebrewTask = nil
         rescanResetTask?.cancel()
         rescanResetTask = nil
+        let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in
+            let active = Array(table.values)
+            table.removeAll()
+            return active
+        }
+        for task in tasks {
+            task.cancel()
+        }
     }
 
     // MARK: - Policy & Target App Bindings
@@ -354,15 +407,23 @@ public final class AntigravityViewModel {
 
         agyCLIFeedback = .launching
         agyLaunchTask?.cancel()
+        agyLaunchGeneration &+= 1
+        let expectedGeneration = agyLaunchGeneration
         let opener = agyTerminalOpener
-        agyLaunchTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.agyLaunchTask = nil }
+            defer {
+                if self.agyLaunchGeneration == expectedGeneration {
+                    self.agyLaunchTask = nil
+                    self.setManagedTask(nil, for: .agyLaunch)
+                }
+            }
             do {
                 _ = try await AgyCLILauncher.openInTerminal(
                     plan: plan,
                     terminalOpener: opener
                 )
+                guard self.agyLaunchGeneration == expectedGeneration else { return }
                 guard !Task.isCancelled else {
                     self.agyCLIFeedback = .idle
                     return
@@ -377,14 +438,21 @@ public final class AntigravityViewModel {
                     deduplicationKey: "antigravity.agy.launch"
                 )
             } catch is CancellationError {
+                guard self.agyLaunchGeneration == expectedGeneration else { return }
                 self.agyCLIFeedback = .idle
             } catch {
+                guard self.agyLaunchGeneration == expectedGeneration else { return }
                 self.agyCLIFeedback = .idle
+                if Task.isCancelled {
+                    return
+                }
                 let message = error.localizedDescription
                 self.lastAgyCLIErrorMessage = message
                 self.logApp(.error, "Failed opening Terminal for agy CLI: \(message)")
             }
         }
+        agyLaunchTask = task
+        setManagedTask(task, for: .agyLaunch)
     }
 
     public func copyAgyCLICommand(l10n: L10n? = nil) {
@@ -409,31 +477,39 @@ public final class AntigravityViewModel {
     private func flashAgyCLIFeedback(_ state: AgyCLILaunchFeedback) {
         agyFeedbackResetTask?.cancel()
         agyCLIFeedback = state
-        agyFeedbackResetTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(1200))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
+            self.agyFeedbackResetTask = nil
+            self.setManagedTask(nil, for: .agyFeedbackReset)
             if self.agyCLIFeedback == state {
                 self.agyCLIFeedback = .idle
             }
         }
+        agyFeedbackResetTask = task
+        setManagedTask(task, for: .agyFeedbackReset)
     }
 
     private func flashRescanConfirmed() {
         rescanResetTask?.cancel()
         rescanFeedback = .confirmed
-        rescanResetTask = Task { [weak self] in
+        let task = Task { [weak self] in
             do {
                 try await Task.sleep(for: .milliseconds(1200))
             } catch {
                 return
             }
             guard !Task.isCancelled, let self else { return }
+            self.rescanResetTask = nil
+            self.setManagedTask(nil, for: .rescanReset)
             self.rescanFeedback = .idle
         }
+        rescanResetTask = task
+        setManagedTask(task, for: .rescanReset)
     }
 
     public func openOfficialDownload() {
@@ -445,14 +521,23 @@ public final class AntigravityViewModel {
         lastLaunchErrorMessage = nil
         homebrewState = .installing
         let configSnapshot = proxyHub.config
+        let installer = homebrewInstaller
         logApp(.info, "Starting Homebrew cask installation for antigravity")
 
         homebrewTask?.cancel()
-        homebrewTask = Task { [weak self] in
+        homebrewGeneration &+= 1
+        let expectedGeneration = homebrewGeneration
+        let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.homebrewTask = nil }
+            defer {
+                if self.homebrewGeneration == expectedGeneration {
+                    self.homebrewTask = nil
+                    self.setManagedTask(nil, for: .homebrew)
+                }
+            }
             do {
-                try await AntigravityInstaller.installViaHomebrew(proxyConfig: configSnapshot)
+                try await installer(configSnapshot)
+                guard self.homebrewGeneration == expectedGeneration else { return }
                 guard !Task.isCancelled else {
                     self.homebrewState = .idle
                     return
@@ -462,21 +547,32 @@ public final class AntigravityViewModel {
                 HimalayaHaptics.success()
                 self.logApp(.info, "Homebrew install finished (discoveredApps=\(self.discoveredApps.count))")
             } catch is CancellationError {
+                guard self.homebrewGeneration == expectedGeneration else { return }
                 self.homebrewState = .idle
                 self.logApp(.info, "Homebrew installation cancelled")
             } catch {
+                guard self.homebrewGeneration == expectedGeneration else { return }
+                if Task.isCancelled {
+                    self.homebrewState = .idle
+                    self.logApp(.info, "Homebrew installation cancelled")
+                    return
+                }
                 let message = error.localizedDescription
                 self.homebrewState = .failed(message)
                 self.lastLaunchErrorMessage = message
                 self.logApp(.error, "Homebrew installation failed: \(message)")
             }
         }
+        homebrewTask = task
+        setManagedTask(task, for: .homebrew)
     }
 
     public func cancelHomebrewInstall() {
         guard homebrewState == .installing else { return }
+        homebrewGeneration &+= 1
         homebrewTask?.cancel()
         homebrewTask = nil
+        setManagedTask(nil, for: .homebrew)
         homebrewState = .idle
         logApp(.info, "Cancelled Homebrew installation")
     }
@@ -484,6 +580,7 @@ public final class AntigravityViewModel {
     // MARK: - Network Diagnostics (Explicit NetworkDiagnosticsMachine)
 
     public func runNetworkDiagnostics(l10n: L10n? = nil) {
+        guard !launchGateMachine.isBusy else { return }
         if case .blocked = launchGateMachine.state {
             launchGateMachine.transition(event: .reset)
             lastLaunchErrorMessage = nil
@@ -542,11 +639,12 @@ public final class AntigravityViewModel {
         let service = diagnosticsService
 
         diagnosticsTask?.cancel()
-        diagnosticsTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
             defer {
                 if self.diagnosticsMachine.activeRunID == runID || !self.diagnosticsMachine.isBusy {
                     self.diagnosticsTask = nil
+                    self.setManagedTask(nil, for: .diagnostics)
                 }
             }
             do {
@@ -626,6 +724,8 @@ public final class AntigravityViewModel {
                 self.lastLaunchErrorMessage = error.localizedDescription
             }
         }
+        diagnosticsTask = task
+        setManagedTask(task, for: .diagnostics)
 
         return runID
     }
@@ -719,9 +819,14 @@ public final class AntigravityViewModel {
         let trackedPID = processState.pid
 
         launchTask?.cancel()
-        launchTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.launchTask = nil }
+            defer {
+                if self.launchEpoch == expectedEpoch {
+                    self.launchTask = nil
+                    self.setManagedTask(nil, for: .launch)
+                }
+            }
 
             let conflictResult = detector.detect(source: sourceApp, managedPID: trackedPID)
             guard !Task.isCancelled,
@@ -768,6 +873,8 @@ public final class AntigravityViewModel {
                 }
             }
         }
+        launchTask = task
+        setManagedTask(task, for: .launch)
     }
 
     public func cancelLaunch() {

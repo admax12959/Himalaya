@@ -59,6 +59,11 @@ public final class HimalayaToastCenter {
 
     public private(set) var visibleItems: [HimalayaToastItem] = []
     public private(set) var theme: HimalayaTheme = HimalayaTheme()
+    public private(set) var dismissHelpText: String = "Dismiss"
+
+    public var isHovering: Bool {
+        hoverState == .hovering
+    }
 
     @ObservationIgnored private let presentsPanel: Bool
     @ObservationIgnored private var dismissTasks: [UUID: Task<Void, Never>] = [:]
@@ -111,6 +116,13 @@ public final class HimalayaToastCenter {
     public func updateTheme(_ newTheme: HimalayaTheme) {
         guard theme != newTheme else { return }
         theme = newTheme
+        syncPanelPresentation()
+    }
+
+    public func updateDismissHelpText(_ text: String) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, dismissHelpText != trimmed else { return }
+        dismissHelpText = trimmed
         syncPanelPresentation()
     }
 
@@ -220,6 +232,20 @@ public final class HimalayaToastCenter {
         }
     }
 
+    /// Reconciles hover state after panel resizing/shrinking so dismissing a toast while hovered
+    /// never leaves `hoverState` permanently stuck when the pointer falls outside the shrunk bounds.
+    public func reconcileHoverState(pointerInsideBounds: Bool) {
+        if !pointerInsideBounds && hoverState == .hovering {
+            setHovering(false)
+        }
+    }
+
+    /// Evaluates the live floating panel's tracking bounds against `screenMouseLocation` (defaulting to
+    /// `NSEvent.mouseLocation`) and exits hover-pause when the pointer is outside the shrunk panel.
+    public func reconcilePanelHoverIfNeeded(screenMouseLocation: NSPoint? = nil) {
+        panelController?.reconcileHoverState(screenMouseLocation: screenMouseLocation ?? NSEvent.mouseLocation)
+    }
+
     private func evictExcessNonLoadingItems() {
         while visibleItems.count > Self.maxVisibleCount {
             guard let evictIndex = visibleItems.firstIndex(where: { $0.tone != .loading }) else {
@@ -276,6 +302,7 @@ private final class NonActivatingToastPanel: NSPanel {
 private final class ToastTrackingContainerView: NSView {
     var onHoverChanged: (@MainActor (Bool) -> Void)?
     private var hoverTrackingArea: NSTrackingArea?
+    private var isPointerInside = false
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
@@ -290,16 +317,40 @@ private final class ToastTrackingContainerView: NSView {
         )
         addTrackingArea(area)
         hoverTrackingArea = area
+        reconcilePointerHoverState()
     }
 
     override func mouseEntered(with event: NSEvent) {
         super.mouseEntered(with: event)
+        isPointerInside = true
         onHoverChanged?(true)
     }
 
     override func mouseExited(with event: NSEvent) {
         super.mouseExited(with: event)
+        isPointerInside = false
         onHoverChanged?(false)
+    }
+
+    func reconcilePointerHoverState(screenMouseLocation: NSPoint = NSEvent.mouseLocation) {
+        guard let window, window.isVisible else {
+            isPointerInside = false
+            onHoverChanged?(false)
+            return
+        }
+        let windowPoint = window.convertPoint(fromScreen: screenMouseLocation)
+        let localPoint = convert(windowPoint, from: nil)
+        let currentlyInside = bounds.contains(localPoint)
+        if currentlyInside {
+            isPointerInside = true
+        } else {
+            isPointerInside = false
+            onHoverChanged?(false)
+        }
+    }
+
+    func resetPointerHoverState() {
+        isPointerInside = false
     }
 }
 
@@ -349,6 +400,7 @@ private final class ToastPanelController {
         ToastStackHostView(
             items: center.visibleItems,
             theme: center.theme,
+            dismissHelpText: center.dismissHelpText,
             onDismiss: { [weak center] id in
                 center?.dismiss(id: id)
             }
@@ -372,9 +424,15 @@ private final class ToastPanelController {
         let originY = anchorRect.minY + 20
         panel.setFrame(NSRect(x: originX, y: originY, width: width, height: height), display: true)
         panel.orderFront(nil)
+        containerView.reconcilePointerHoverState()
+    }
+
+    func reconcileHoverState(screenMouseLocation: NSPoint) {
+        containerView.reconcilePointerHoverState(screenMouseLocation: screenMouseLocation)
     }
 
     func hide() {
+        containerView.resetPointerHoverState()
         panel.orderOut(nil)
     }
 }
@@ -384,17 +442,20 @@ private final class ToastPanelController {
 private struct ToastStackHostView: View {
     let items: [HimalayaToastItem]
     let theme: HimalayaTheme
+    let dismissHelpText: String
     let onDismiss: @MainActor @Sendable (UUID) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
+        let dismissLabel = dismissHelpText
         VStack(alignment: .trailing, spacing: 8) {
             ForEach(items) { @Sendable item in
                 ToastRowView(
                     item: item,
                     isDark: theme.isDark,
                     accent: theme.accent,
+                    dismissHelpText: dismissLabel,
                     onDismiss: onDismiss
                 )
             }
@@ -414,17 +475,20 @@ private struct ToastRowView: View {
     let item: HimalayaToastItem
     let isDark: Bool
     let accent: Color
+    let dismissHelpText: String
     let onDismiss: @MainActor @Sendable (UUID) -> Void
 
     nonisolated init(
         item: HimalayaToastItem,
         isDark: Bool,
         accent: Color,
+        dismissHelpText: String = "Dismiss",
         onDismiss: @escaping @MainActor @Sendable (UUID) -> Void
     ) {
         self.item = item
         self.isDark = isDark
         self.accent = accent
+        self.dismissHelpText = dismissHelpText
         self.onDismiss = onDismiss
     }
 
@@ -466,18 +530,12 @@ private struct ToastRowView: View {
             }
 
             if item.tone != .loading {
-                Button {
+                ToastDismissButton(
+                    isDark: isDark,
+                    helpText: dismissHelpText
+                ) {
                     onDismiss(item.id)
-                } label: {
-                    HimalayaIcon("xmark", size: 10.5)
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        .frame(width: 24, height: 24)
-                        .contentShape(Rectangle())
                 }
-                .buttonStyle(HimalayaPressButtonStyle())
-                .focusEffectDisabled()
-                .accessibilityLabel("Dismiss")
-                .help("Dismiss")
             }
         }
         .padding(.horizontal, 12)
@@ -525,6 +583,64 @@ private struct ToastRowView: View {
             return .symbol(name: "xmark.octagon.fill", size: 13, color: tint)
         case .loading:
             return .dot(color: tint, diameter: 7)
+        }
+    }
+}
+
+private struct ToastDismissButton: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let isDark: Bool
+    let helpText: String
+    let action: @MainActor () -> Void
+
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+
+        Button {
+            HimalayaHaptics.tap()
+            action()
+        } label: {
+            HimalayaIcon("xmark", size: 10.5)
+                .foregroundStyle(
+                    isHovered
+                        ? HimalayaColor.textPrimary(isDark)
+                        : HimalayaColor.textTertiary(isDark)
+                )
+                .frame(width: 24, height: 24)
+                .background(
+                    isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear,
+                    in: shape
+                )
+                .overlay(
+                    ZStack {
+                        shape.strokeBorder(
+                            isHovered
+                                ? HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
+                                : Color.clear,
+                            lineWidth: 1
+                        )
+                        HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                    }
+                )
+                .frame(minWidth: 32, minHeight: 32)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .accessibilityLabel(helpText)
+        .help(helpText)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }

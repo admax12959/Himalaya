@@ -239,25 +239,72 @@ SidebarStates == {
     "collapsed_userOverride"
 }
 
-VARIABLES sidebarState, sidebarAutoCollapseEnabled, sidebarZone, sidebarLastEvent
+VARIABLES sidebarState, sidebarPrevState, sidebarAutoCollapseEnabled, sidebarZone, sidebarLastEvent
+
+SidebarVars == <<sidebarState, sidebarPrevState, sidebarAutoCollapseEnabled, sidebarZone, sidebarLastEvent>>
 
 SidebarInit ==
     /\ sidebarState = "expanded_auto"
+    /\ sidebarPrevState = "expanded_auto"
     /\ sidebarAutoCollapseEnabled \in BOOLEAN
     /\ sidebarZone \in SidebarZones
     /\ sidebarLastEvent = "init"
 
+SidebarReconcileForAutoCollapse(s, z) ==
+    IF s \in {"expanded_auto", "expanded_userOverride"} /\ z = "below728" THEN "collapsed_auto"
+    ELSE IF s = "collapsed_auto" /\ z = "above752" THEN "expanded_auto"
+    ELSE IF s = "expanded_userOverride" /\ z = "above752" THEN "expanded_auto"
+    ELSE s
+
+SidebarToggleCommand ==
+    /\ sidebarPrevState' = sidebarState
+    /\ sidebarState' =
+        IF sidebarState \in {"expanded_auto", "expanded_userOverride"}
+        THEN "collapsed_userOverride"
+        ELSE "expanded_userOverride"
+    /\ sidebarAutoCollapseEnabled' = sidebarAutoCollapseEnabled
+    /\ sidebarZone' = sidebarZone
+    /\ sidebarLastEvent' = "toggleCommand"
+
+SidebarWidthZoneChanged(z, autoEnabled) ==
+    /\ sidebarPrevState' = sidebarState
+    /\ sidebarAutoCollapseEnabled' = autoEnabled
+    /\ sidebarZone' = z
+    /\ sidebarState' =
+        IF autoEnabled
+        THEN SidebarReconcileForAutoCollapse(sidebarState, z)
+        ELSE IF sidebarState = "collapsed_auto" THEN "expanded_auto" ELSE sidebarState
+    /\ sidebarLastEvent' = "widthZoneChanged"
+
+SidebarAutoCollapseSettingChanged(autoEnabled, currentZone) ==
+    /\ sidebarPrevState' = sidebarState
+    /\ sidebarAutoCollapseEnabled' = autoEnabled
+    /\ sidebarZone' = currentZone
+    /\ sidebarState' =
+        IF autoEnabled
+        THEN SidebarReconcileForAutoCollapse(sidebarState, currentZone)
+        ELSE IF sidebarState = "collapsed_auto" THEN "expanded_auto" ELSE sidebarState
+    /\ sidebarLastEvent' = "autoCollapseSettingChanged"
+
+SidebarNext ==
+    \/ SidebarToggleCommand
+    \/ \E z \in SidebarZones : SidebarWidthZoneChanged(z, sidebarAutoCollapseEnabled)
+    \/ \E en \in BOOLEAN, z \in SidebarZones : SidebarAutoCollapseSettingChanged(en, z)
+
+SidebarSpec == SidebarInit /\ [][SidebarNext]_SidebarVars
+
 SidebarSafetyInvariant ==
     (* 1. State remains within the 4 explicit states *)
     /\ sidebarState \in SidebarStates
+    /\ sidebarPrevState \in SidebarStates
     (* 2. Disabling auto-collapse releases collapsed_auto so no zombie auto-collapsed state remains *)
     /\ (~sidebarAutoCollapseEnabled => sidebarState /= "collapsed_auto")
     (* 3. Hysteresis deadband width events never collapse or expand *)
     /\ ((sidebarLastEvent = "widthZoneChanged" /\ sidebarZone \in {"midBelow740", "midAbove740"})
-        => TRUE)
+        => sidebarState = sidebarPrevState)
     (* 4. Narrow auto-collapse (<728) from any expanded state transitions to collapsed_auto,
           guaranteeing widening (>752) restores expanded_auto; only collapsed_userOverride stays collapsed *)
-    /\ ((sidebarLastEvent = "autoCollapseAbove752" /\ sidebarAutoCollapseEnabled)
+    /\ ((sidebarLastEvent = "widthZoneChanged" /\ sidebarZone = "above752" /\ sidebarAutoCollapseEnabled)
         => (sidebarState /= "collapsed_auto"))
 
 (***************************************************************************)
@@ -270,10 +317,53 @@ MenuBarVisible(s) == s \in {"dockAndMenuBar", "menuBarAccessoryOnly"}
 
 VARIABLES presentationState, presentationPolicyEffect, presentationMainWindowWoken
 
+PresentationVars == <<presentationState, presentationPolicyEffect, presentationMainWindowWoken>>
+
 PresentationInit ==
     /\ presentationState = "dockAndMenuBar"
     /\ presentationPolicyEffect = "regular"
     /\ presentationMainWindowWoken = FALSE
+
+PresentationMainWindowVisibilityChanged(isVisible) ==
+    IF isVisible THEN
+        /\ presentationState' = IF presentationState = "menuBarAccessoryOnly" THEN "dockAndMenuBar" ELSE presentationState
+        /\ presentationPolicyEffect' = "regular"
+        /\ presentationMainWindowWoken' = FALSE
+    ELSE
+        IF presentationState = "dockAndMenuBar" THEN
+            /\ presentationState' = "menuBarAccessoryOnly"
+            /\ presentationPolicyEffect' = "accessory"
+            /\ presentationMainWindowWoken' = FALSE
+        ELSE IF presentationState = "dockOnly" THEN
+            /\ presentationState' = "dockOnly"
+            /\ presentationPolicyEffect' = "regular"
+            /\ presentationMainWindowWoken' = FALSE
+        ELSE
+            /\ presentationState' = "menuBarAccessoryOnly"
+            /\ presentationPolicyEffect' = "accessory"
+            /\ presentationMainWindowWoken' = FALSE
+
+PresentationMenuBarPreferenceChanged(enabled) ==
+    IF enabled THEN
+        /\ presentationState' = IF presentationState = "dockOnly" THEN "dockAndMenuBar" ELSE presentationState
+        /\ presentationPolicyEffect' = IF presentationState = "menuBarAccessoryOnly" THEN "accessory" ELSE "regular"
+        /\ presentationMainWindowWoken' = FALSE
+    ELSE
+        /\ presentationState' = "dockOnly"
+        /\ presentationPolicyEffect' = "regular"
+        /\ presentationMainWindowWoken' = (presentationState = "menuBarAccessoryOnly")
+
+PresentationReopenRequested ==
+    /\ presentationState' = IF presentationState = "menuBarAccessoryOnly" THEN "dockAndMenuBar" ELSE presentationState
+    /\ presentationPolicyEffect' = "regular"
+    /\ presentationMainWindowWoken' = TRUE
+
+PresentationNext ==
+    \/ \E vis \in BOOLEAN : PresentationMainWindowVisibilityChanged(vis)
+    \/ \E en \in BOOLEAN : PresentationMenuBarPreferenceChanged(en)
+    \/ PresentationReopenRequested
+
+PresentationSpec == PresentationInit /\ [][PresentationNext]_PresentationVars
 
 PresentationSafetyInvariant ==
     (* 1. Anti-ghost-process invariant: Dock and Menu Bar are NEVER simultaneously hidden *)
@@ -303,6 +393,17 @@ VARIABLES
     usagePrevPresence,
     usageLastEvent
 
+UsageTelemetryVars == <<
+    usageMode,
+    usagePresence,
+    usagePendingRescan,
+    usageErrorKind,
+    usageLastEffect,
+    usagePrevMode,
+    usagePrevPresence,
+    usageLastEvent
+>>
+
 UsageTelemetryInit ==
     /\ usageMode = "idle"
     /\ usagePresence = "none"
@@ -312,6 +413,90 @@ UsageTelemetryInit ==
     /\ usagePrevMode = "idle"
     /\ usagePrevPresence = "none"
     /\ usageLastEvent = "init"
+
+RecordUsagePrev ==
+    /\ usagePrevMode' = usageMode
+    /\ usagePrevPresence' = usagePresence
+
+UsageReset ==
+    /\ RecordUsagePrev
+    /\ usageMode' = "idle"
+    /\ usagePresence' = "none"
+    /\ usagePendingRescan' = FALSE
+    /\ usageErrorKind' = "none"
+    /\ usageLastEffect' = "none"
+    /\ usageLastEvent' = "reset"
+
+UsageScanRequested ==
+    /\ RecordUsagePrev
+    /\ IF usageMode = "scanning" THEN
+           /\ usageMode' = "scanning"
+           /\ usagePresence' = usagePresence
+           /\ usagePendingRescan' = TRUE
+           /\ usageErrorKind' = "none"
+           /\ usageLastEffect' = "none"
+       ELSE
+           /\ usageMode' = "scanning"
+           /\ usagePresence' = usagePresence
+           /\ usagePendingRescan' = FALSE
+           /\ usageErrorKind' = "none"
+           /\ usageLastEffect' = "startScan"
+    /\ usageLastEvent' = "scanRequested"
+
+UsageScanSucceeded(isEmpty) ==
+    LET nextPresence == IF isEmpty THEN "empty" ELSE "populated" IN
+    /\ RecordUsagePrev
+    /\ IF usageMode = "scanning" THEN
+           IF usagePendingRescan THEN
+               /\ usageMode' = "scanning"
+               /\ usagePresence' = nextPresence
+               /\ usagePendingRescan' = FALSE
+               /\ usageErrorKind' = "none"
+               /\ usageLastEffect' = "startScan"
+           ELSE
+               /\ usageMode' = "ready"
+               /\ usagePresence' = nextPresence
+               /\ usagePendingRescan' = FALSE
+               /\ usageErrorKind' = "none"
+               /\ usageLastEffect' = "none"
+       ELSE
+           /\ usageMode' = usageMode
+           /\ usagePresence' = usagePresence
+           /\ usagePendingRescan' = usagePendingRescan
+           /\ usageErrorKind' = usageErrorKind
+           /\ usageLastEffect' = "none"
+    /\ usageLastEvent' = "scanSucceeded"
+
+UsageScanFailed(kind) ==
+    /\ RecordUsagePrev
+    /\ IF usageMode = "scanning" THEN
+           IF usagePendingRescan THEN
+               /\ usageMode' = "scanning"
+               /\ usagePresence' = usagePresence
+               /\ usagePendingRescan' = FALSE
+               /\ usageErrorKind' = "none"
+               /\ usageLastEffect' = "startScan"
+           ELSE
+               /\ usageMode' = "failed"
+               /\ usagePresence' = usagePresence
+               /\ usagePendingRescan' = FALSE
+               /\ usageErrorKind' = kind
+               /\ usageLastEffect' = "none"
+       ELSE
+           /\ usageMode' = usageMode
+           /\ usagePresence' = usagePresence
+           /\ usagePendingRescan' = usagePendingRescan
+           /\ usageErrorKind' = usageErrorKind
+           /\ usageLastEffect' = "none"
+    /\ usageLastEvent' = "scanFailed"
+
+UsageTelemetryNext ==
+    \/ UsageReset
+    \/ UsageScanRequested
+    \/ \E empty \in BOOLEAN : UsageScanSucceeded(empty)
+    \/ \E k \in UsageScanErrorKinds : UsageScanFailed(k)
+
+UsageTelemetrySpec == UsageTelemetryInit /\ [][UsageTelemetryNext]_UsageTelemetryVars
 
 UsageTelemetrySafetyInvariant ==
     (* 1. Finite non-recursive state domain *)
@@ -353,6 +538,15 @@ PricingCatalogModes == {"idle", "refreshing", "backoff"}
 
 IsRemoteBaseline(b) == b /= "bundledOnly"
 IsFreshRemoteBaseline(b) == b \in {"remoteCached_modelsDev_fresh", "remoteCached_liteLLM_fresh"}
+MakeRemoteBaseline(src, isStale) ==
+    IF src = "modelsDev" THEN
+        IF isStale THEN "remoteCached_modelsDev_stale" ELSE "remoteCached_modelsDev_fresh"
+    ELSE
+        IF isStale THEN "remoteCached_liteLLM_stale" ELSE "remoteCached_liteLLM_fresh"
+ExpireBaseline(b) ==
+    IF b = "remoteCached_modelsDev_fresh" THEN "remoteCached_modelsDev_stale"
+    ELSE IF b = "remoteCached_liteLLM_fresh" THEN "remoteCached_liteLLM_stale"
+    ELSE b
 
 VARIABLES
     pricingMode,
@@ -364,6 +558,17 @@ VARIABLES
     pricingPrevBaseline,
     pricingLastEvent
 
+PricingCatalogVars == <<
+    pricingMode,
+    pricingBaseline,
+    pricingPendingForce,
+    pricingBackoffReason,
+    pricingLastEffect,
+    pricingPrevMode,
+    pricingPrevBaseline,
+    pricingLastEvent
+>>
+
 PricingCatalogInit ==
     /\ pricingMode = "idle"
     /\ pricingBaseline = "bundledOnly"
@@ -373,6 +578,163 @@ PricingCatalogInit ==
     /\ pricingPrevMode = "idle"
     /\ pricingPrevBaseline = "bundledOnly"
     /\ pricingLastEvent = "init"
+
+RecordPricingPrev ==
+    /\ pricingPrevMode' = pricingMode
+    /\ pricingPrevBaseline' = pricingBaseline
+
+PricingHydratedFromDisk(src, isStale) ==
+    /\ RecordPricingPrev
+    /\ IF pricingMode = "idle" THEN
+           /\ pricingMode' = "idle"
+           /\ pricingBaseline' = MakeRemoteBaseline(src, isStale)
+       ELSE
+           /\ pricingMode' = pricingMode
+           /\ pricingBaseline' = pricingBaseline
+    /\ pricingPendingForce' = pricingPendingForce
+    /\ pricingBackoffReason' = pricingBackoffReason
+    /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "hydratedFromDisk"
+
+PricingCacheExpired ==
+    /\ RecordPricingPrev
+    /\ pricingMode' = pricingMode
+    /\ pricingBaseline' = ExpireBaseline(pricingBaseline)
+    /\ pricingPendingForce' = pricingPendingForce
+    /\ pricingBackoffReason' = pricingBackoffReason
+    /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "cacheExpired"
+
+PricingAutoRefreshRequested ==
+    /\ RecordPricingPrev
+    /\ IF pricingMode = "idle" /\ ~IsFreshRemoteBaseline(pricingBaseline) THEN
+           /\ pricingMode' = "refreshing"
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = FALSE
+           /\ pricingBackoffReason' = "none"
+           /\ pricingLastEffect' = "fetchRemote_auto"
+       ELSE
+           /\ pricingMode' = pricingMode
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = pricingPendingForce
+           /\ pricingBackoffReason' = pricingBackoffReason
+           /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "autoRefreshRequested"
+
+PricingForceRefreshRequested ==
+    /\ RecordPricingPrev
+    /\ IF pricingMode \in {"idle", "backoff"} THEN
+           /\ pricingMode' = "refreshing"
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = FALSE
+           /\ pricingBackoffReason' = "none"
+           /\ pricingLastEffect' = "fetchRemote_force"
+       ELSE
+           /\ pricingMode' = "refreshing"
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = TRUE
+           /\ pricingBackoffReason' = "none"
+           /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "forceRefreshRequested"
+
+PricingRefreshSucceeded(src) ==
+    LET nextBase == MakeRemoteBaseline(src, FALSE) IN
+    /\ RecordPricingPrev
+    /\ IF pricingMode = "refreshing" THEN
+           IF pricingPendingForce THEN
+               /\ pricingMode' = "refreshing"
+               /\ pricingBaseline' = nextBase
+               /\ pricingPendingForce' = FALSE
+               /\ pricingBackoffReason' = "none"
+               /\ pricingLastEffect' = "fetchRemote_force"
+           ELSE
+               /\ pricingMode' = "idle"
+               /\ pricingBaseline' = nextBase
+               /\ pricingPendingForce' = FALSE
+               /\ pricingBackoffReason' = "none"
+               /\ pricingLastEffect' = "none"
+       ELSE
+           /\ pricingMode' = pricingMode
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = pricingPendingForce
+           /\ pricingBackoffReason' = pricingBackoffReason
+           /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "refreshSucceeded"
+
+PricingRefreshNotModified(src) ==
+    LET nextBase == IF pricingBaseline = "bundledOnly" THEN "bundledOnly" ELSE MakeRemoteBaseline(src, FALSE) IN
+    /\ RecordPricingPrev
+    /\ IF pricingMode = "refreshing" THEN
+           IF pricingPendingForce THEN
+               /\ pricingMode' = "refreshing"
+               /\ pricingBaseline' = nextBase
+               /\ pricingPendingForce' = FALSE
+               /\ pricingBackoffReason' = "none"
+               /\ pricingLastEffect' = "fetchRemote_force"
+           ELSE
+               /\ pricingMode' = "idle"
+               /\ pricingBaseline' = nextBase
+               /\ pricingPendingForce' = FALSE
+               /\ pricingBackoffReason' = "none"
+               /\ pricingLastEffect' = "none"
+       ELSE
+           /\ pricingMode' = pricingMode
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = pricingPendingForce
+           /\ pricingBackoffReason' = pricingBackoffReason
+           /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "refreshNotModified"
+
+PricingRefreshFailed(reason) ==
+    /\ RecordPricingPrev
+    /\ IF pricingMode = "refreshing" THEN
+           IF pricingPendingForce THEN
+               /\ pricingMode' = "refreshing"
+               /\ pricingBaseline' = pricingBaseline
+               /\ pricingPendingForce' = FALSE
+               /\ pricingBackoffReason' = "none"
+               /\ pricingLastEffect' = "fetchRemote_force"
+           ELSE
+               /\ pricingMode' = "backoff"
+               /\ pricingBaseline' = pricingBaseline
+               /\ pricingPendingForce' = FALSE
+               /\ pricingBackoffReason' = reason
+               /\ pricingLastEffect' = "none"
+       ELSE
+           /\ pricingMode' = pricingMode
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = pricingPendingForce
+           /\ pricingBackoffReason' = pricingBackoffReason
+           /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "refreshFailed"
+
+PricingBackoffElapsed ==
+    /\ RecordPricingPrev
+    /\ IF pricingMode = "backoff" THEN
+           /\ pricingMode' = "idle"
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = FALSE
+           /\ pricingBackoffReason' = "none"
+           /\ pricingLastEffect' = "none"
+       ELSE
+           /\ pricingMode' = pricingMode
+           /\ pricingBaseline' = pricingBaseline
+           /\ pricingPendingForce' = pricingPendingForce
+           /\ pricingBackoffReason' = pricingBackoffReason
+           /\ pricingLastEffect' = "none"
+    /\ pricingLastEvent' = "backoffElapsed"
+
+PricingCatalogNext ==
+    \/ \E s \in PricingRemoteSources, st \in BOOLEAN : PricingHydratedFromDisk(s, st)
+    \/ PricingCacheExpired
+    \/ PricingAutoRefreshRequested
+    \/ PricingForceRefreshRequested
+    \/ \E s \in PricingRemoteSources : PricingRefreshSucceeded(s)
+    \/ \E s \in PricingRemoteSources : PricingRefreshNotModified(s)
+    \/ \E r \in PricingFailureKinds : PricingRefreshFailed(r)
+    \/ PricingBackoffElapsed
+
+PricingCatalogSpec == PricingCatalogInit /\ [][PricingCatalogNext]_PricingCatalogVars
 
 PricingCatalogSafetyInvariant ==
     (* 1. Finite non-recursive state domain (5 baselines x {idle, refreshing[2], backoff[6]} = 45 states) *)
@@ -1062,12 +1424,16 @@ DiagCanonicalRowsForVerdict(v, br) ==
 
 DiagReduceVerdict(rows) ==
     IF \E i \in DiagProbeIDs : DiagIsFail(rows[i]) THEN "blocked"
+    ELSE IF rows[4] /= "pass" \/ ~(\E i \in DiagProbeIDs : rows[i] = "pass") THEN "blocked"
     ELSE IF \E i \in DiagProbeIDs : rows[i] = "warn" THEN "restricted"
     ELSE "ready"
 
 DiagFirstFailReason(rows) ==
     LET failIndices == {i \in DiagProbeIDs : DiagIsFail(rows[i])} IN
-    IF failIndices = {} THEN "none"
+    IF failIndices = {} THEN
+        IF rows[4] /= "pass" \/ ~(\E i \in DiagProbeIDs : rows[i] = "pass")
+        THEN "internetFailed"
+        ELSE "none"
     ELSE
         LET firstIdx == CHOOSE i \in failIndices : \A j \in failIndices : i <= j
             phase == rows[firstIdx]
@@ -1527,10 +1893,13 @@ CombinedDiagFinishRun(id) ==
 
 CombinedGateCancel ==
     IF gateState = "runningDiagnostics" THEN
-        /\ GateCancel
+        /\ GateReset
         /\ IF diagState = "running" THEN DiagRequestCancel ELSE UNCHANGED DiagVars
+    ELSE IF gateState = "checkingConflict" THEN
+        /\ GateReset
+        /\ UNCHANGED DiagVars
     ELSE
-        /\ GateCancel
+        /\ GateNoOp("cancel")
         /\ UNCHANGED DiagVars
 
 CombinedDiagManualCancel ==

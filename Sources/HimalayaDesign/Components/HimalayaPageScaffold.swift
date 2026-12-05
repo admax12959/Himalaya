@@ -3,21 +3,29 @@ public import SwiftUI
 // MARK: - Unified Page Scaffold Metrics & Responsive Header Density
 
 public enum HimalayaPageMetrics {
-    public static let readingMaxWidth: CGFloat = 760
+    public static let readingMaxWidth: CGFloat = 960
     public static let maxContentWidth: CGFloat = readingMaxWidth
     public static let horizontalPadding: CGFloat = 28
     public static let topPadding: CGFloat = 18
     public static let bottomPadding: CGFloat = 24
-    public static let sectionSpacing: CGFloat = 18
+    public static let sectionSpacing: CGFloat = 16
+    public static let toolbarSpacing: CGFloat = 10
     public static let headerIconSize: CGFloat = 20
     public static let inlineBreakpoint: CGFloat = 560
     public static let compactBreakpoint: CGFloat = 440
+    /// Total hysteresis deadband width (~14pt, ±7pt around each breakpoint) preventing 1px resize jitter.
+    public static let headerDensityHysteresis: CGFloat = 14
+    /// Negative top-relative scroll offset (in pt) past which the pinned header hairline fades in.
+    public static let scrollSeparatorThreshold: CGFloat = -4
 }
 
 /// Content width semantics shared by `HimalayaPageScaffold`.
-/// All workspace modules share a unified leading anchor (`28pt` from the sidebar divider).
+/// All workspace modules share a unified leading anchor (`28pt` from the sidebar divider)
+/// and full-width pinned headers; `.reading` fills `640–1169pt` windows symmetrically (`28pt:28pt`)
+/// and caps form eye-travel at `960pt` on ultrawide screens.
 public enum HimalayaPageWidthPolicy: Sendable, Equatable {
-    /// Form and settings pages: left-anchored at `760pt` max width so label-to-control eye travel stays short.
+    /// Control and settings pages: `960pt` outer max width (`904pt` inner) so default `1080pt` windows
+    /// stay symmetrically full-bleed while ultrawide viewports keep label-to-control eye travel comfortable.
     case reading
     /// Data-dense workbench pages (Usage, Logs): left-anchored full width (`maxWidth: .infinity`).
     case workbench
@@ -33,18 +41,19 @@ public enum HimalayaPageWidthPolicy: Sendable, Equatable {
 }
 
 public enum HimalayaPageLayoutMode: Sendable, Equatable {
-    /// Wraps page header and body inside `HimalayaScrollView` and reports vertical scroll offset.
+    /// Wraps page body below the pinned header inside `HimalayaScrollView` and reports vertical scroll offset.
     case scrolling
-    /// Fills remaining viewport height without an outer scroll view (for AppKit virtualized tables like Logs).
+    /// Fills remaining viewport height below the pinned header without an outer scroll view (for AppKit virtualized tables).
     case fillViewport
 }
 
-/// Deterministic 3-tier header density driven by `.onGeometryChange` (never dynamic multi-pass layout).
+/// Deterministic 3-tier header density driven by `.onGeometryChange` with hysteresis (never dynamic multi-pass layout).
 public enum HimalayaHeaderDensity: Sendable, Equatable {
     case inline
     case compact
     case stacked
 
+    /// Initial stateless classification used on first geometry measurement.
     public static func classify(contentWidth: CGFloat) -> HimalayaHeaderDensity {
         if contentWidth >= HimalayaPageMetrics.inlineBreakpoint {
             return .inline
@@ -54,14 +63,57 @@ public enum HimalayaHeaderDensity: Sendable, Equatable {
         }
         return .stacked
     }
+
+    /// Hysteresis-guarded transition preventing 1px boundary thrashing across `inlineBreakpoint` and `compactBreakpoint`.
+    public static func classify(
+        contentWidth: CGFloat,
+        current: HimalayaHeaderDensity
+    ) -> HimalayaHeaderDensity {
+        let halfBand = HimalayaPageMetrics.headerDensityHysteresis / 2.0
+        let inlineExit = HimalayaPageMetrics.inlineBreakpoint - halfBand
+        let inlineEnter = HimalayaPageMetrics.inlineBreakpoint + halfBand
+        let compactExit = HimalayaPageMetrics.compactBreakpoint - halfBand
+        let compactEnter = HimalayaPageMetrics.compactBreakpoint + halfBand
+
+        switch current {
+        case .inline:
+            if contentWidth < compactExit {
+                return .stacked
+            }
+            if contentWidth < inlineExit {
+                return .compact
+            }
+            return .inline
+
+        case .compact:
+            if contentWidth >= inlineEnter {
+                return .inline
+            }
+            if contentWidth < compactExit {
+                return .stacked
+            }
+            return .compact
+
+        case .stacked:
+            if contentWidth >= inlineEnter {
+                return .inline
+            }
+            if contentWidth >= compactEnter {
+                return .compact
+            }
+            return .stacked
+        }
+    }
 }
 
 // MARK: - Unified Page Scaffold (One-Way Dependency: Never Imports HimalayaApp)
 
 /// Authoritative page shell shared by all 5 workspace modules.
-/// Guarantees unified left-anchored alignment (`28pt` horizontal margins, zero cross-page title drift),
-/// explicit `.reading` (`760pt`) vs `.workbench` (full width) width semantics, deterministic 3-tier narrow-window
-/// degradation, zero-displacement header slot heights, scroll-edge cover reporting, and `--gui-smoke` title probes.
+/// Guarantees full-bleed pinned headers across both `.scrolling` and `.fillViewport` modes,
+/// unified left-anchored alignment (`28pt` horizontal margins, zero cross-page title drift),
+/// explicit `.reading` (`960pt`) vs `.workbench` (full width) width semantics, optional `pinnedSubheader`
+/// toolbar slot, hysteresis-guarded 3-tier narrow-window degradation, scroll-revealed 1px hairline separator,
+/// and `--gui-smoke` title probes.
 public struct HimalayaPageScaffold<
     LeadingIcon: View,
     BadgeSlot: View,
@@ -70,9 +122,13 @@ public struct HimalayaPageScaffold<
     SecondarySlot: View,
     PrimarySlot: View,
     OverflowMenu: View,
+    PinnedSubheader: View,
     Content: View
 >: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @Environment(\.displayScale) private var displayScale
     @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
     @Environment(\.himalayaScrollOffsetObserver) private var scrollOffsetObserver
 
@@ -80,7 +136,6 @@ public struct HimalayaPageScaffold<
     public let title: String
     public let layoutMode: HimalayaPageLayoutMode
     public let widthPolicy: HimalayaPageWidthPolicy
-    public let reserveStackedActionRow: Bool
     public let overflowHelpText: String
 
     private let leadingIcon: LeadingIcon
@@ -90,16 +145,18 @@ public struct HimalayaPageScaffold<
     private let secondarySlot: SecondarySlot
     private let primarySlot: PrimarySlot
     private let overflowMenu: OverflowMenu
+    private let pinnedSubheader: PinnedSubheader
     private let content: Content
 
     @State private var headerDensity: HimalayaHeaderDensity = .inline
+    @State private var hasMeasuredHeaderWidth = false
+    @State private var showScrollSeparator = false
 
     public init(
         moduleKey: String,
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
         widthPolicy: HimalayaPageWidthPolicy = .reading,
-        reserveStackedActionRow: Bool = false,
         overflowHelpText: String = "More",
         @ViewBuilder leadingIcon: () -> LeadingIcon,
         @ViewBuilder badgeSlot: () -> BadgeSlot,
@@ -108,13 +165,13 @@ public struct HimalayaPageScaffold<
         @ViewBuilder secondarySlot: () -> SecondarySlot,
         @ViewBuilder primarySlot: () -> PrimarySlot,
         @ViewBuilder overflowMenu: () -> OverflowMenu,
+        @ViewBuilder pinnedSubheader: () -> PinnedSubheader,
         @ViewBuilder content: () -> Content
     ) {
         self.moduleKey = moduleKey
         self.title = title
         self.layoutMode = layoutMode
         self.widthPolicy = widthPolicy
-        self.reserveStackedActionRow = reserveStackedActionRow
         self.overflowHelpText = overflowHelpText
         self.leadingIcon = leadingIcon()
         self.badgeSlot = badgeSlot()
@@ -123,60 +180,105 @@ public struct HimalayaPageScaffold<
         self.secondarySlot = secondarySlot()
         self.primarySlot = primarySlot()
         self.overflowMenu = overflowMenu()
+        self.pinnedSubheader = pinnedSubheader()
         self.content = content()
     }
 
-    private var hasTrailingSlots: Bool {
-        StatusSlot.self != EmptyView.self
-            || UtilitiesSlot.self != EmptyView.self
+    private var hasActionSlots: Bool {
+        UtilitiesSlot.self != EmptyView.self
             || SecondarySlot.self != EmptyView.self
             || PrimarySlot.self != EmptyView.self
+            || hasOverflowMenu
     }
 
     private var hasOverflowMenu: Bool {
         OverflowMenu.self != EmptyView.self
     }
 
+    private var hasPinnedSubheader: Bool {
+        PinnedSubheader.self != EmptyView.self
+    }
+
     public var body: some View {
-        switch layoutMode {
-        case .scrolling:
-            let observer = scrollOffsetObserver
-            HimalayaScrollView(
-                .vertical,
-                indicators: .overlay,
-                onScrollOffsetChange: observer.map { obs in
-                    { @MainActor @Sendable offset in
-                        obs.report(offset: offset)
-                    }
-                }
-            ) {
-                VStack(alignment: .leading, spacing: HimalayaPageMetrics.sectionSpacing) {
-                    pageHeader
-                    content
-                }
-                .padding(.horizontal, HimalayaPageMetrics.horizontalPadding)
-                .padding(.top, HimalayaPageMetrics.topPadding)
-                .padding(.bottom, HimalayaPageMetrics.bottomPadding)
-                .frame(maxWidth: widthPolicy.maxWidth, alignment: .leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-        case .fillViewport:
-            VStack(alignment: .leading, spacing: HimalayaPageMetrics.sectionSpacing) {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let physicalHairlineHeight = 1.0 / max(1.0, displayScale)
+        let contentTopInset: CGFloat = 4
+        let headerBottomPadding: CGFloat = hasPinnedSubheader
+            ? max(0, HimalayaPageMetrics.toolbarSpacing - contentTopInset)
+            : max(0, HimalayaPageMetrics.sectionSpacing - contentTopInset)
+
+        VStack(alignment: .leading, spacing: 0) {
+            VStack(alignment: .leading, spacing: HimalayaPageMetrics.toolbarSpacing) {
                 pageHeader
-                content
-                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+                if hasPinnedSubheader {
+                    pinnedSubheader
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
             }
             .padding(.horizontal, HimalayaPageMetrics.horizontalPadding)
             .padding(.top, HimalayaPageMetrics.topPadding)
-            .padding(.bottom, HimalayaPageMetrics.bottomPadding)
-            .frame(maxWidth: widthPolicy.maxWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            .padding(.bottom, headerBottomPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .overlay(alignment: .bottom) {
+                Rectangle()
+                    .fill(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast))
+                    .frame(height: physicalHairlineHeight)
+                    .opacity(showScrollSeparator ? 1 : 0)
+                    .allowsHitTesting(false)
+                    .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: showScrollSeparator)
+            }
+
+            switch layoutMode {
+            case .scrolling:
+                let observer = scrollOffsetObserver
+                let separatorBinding = $showScrollSeparator
+                HimalayaScrollView(
+                    .vertical,
+                    indicators: .overlay,
+                    onScrollOffsetChange: { @MainActor @Sendable offset in
+                        let shouldShow = offset <= HimalayaPageMetrics.scrollSeparatorThreshold
+                        if separatorBinding.wrappedValue != shouldShow {
+                            separatorBinding.wrappedValue = shouldShow
+                        }
+                        observer?.report(offset: offset)
+                    }
+                ) {
+                    VStack(alignment: .leading, spacing: HimalayaPageMetrics.sectionSpacing) {
+                        content
+                    }
+                    .padding(.horizontal, HimalayaPageMetrics.horizontalPadding)
+                    .padding(.top, contentTopInset)
+                    .padding(.bottom, HimalayaPageMetrics.bottomPadding)
+                    .frame(maxWidth: widthPolicy.maxWidth, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+
+            case .fillViewport:
+                VStack(alignment: .leading, spacing: HimalayaPageMetrics.sectionSpacing) {
+                    content
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                }
+                .padding(.horizontal, HimalayaPageMetrics.horizontalPadding)
+                .padding(.top, contentTopInset)
+                .padding(.bottom, HimalayaPageMetrics.bottomPadding)
+                .frame(maxWidth: widthPolicy.maxWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .onChange(of: moduleKey) { _, _ in
+            if showScrollSeparator {
+                showScrollSeparator = false
+            }
         }
     }
 
     private var pageHeader: some View {
         let isDark = colorScheme == .dark
-        let showStackedActionRow = headerDensity == .stacked && (hasTrailingSlots || reserveStackedActionRow)
+        let showStackedActionRow = headerDensity == .stacked && hasActionSlots
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -208,6 +310,8 @@ public struct HimalayaPageScaffold<
                     inlineTrailingCluster
                 } else if headerDensity == .compact {
                     compactTrailingCluster
+                } else if !hasActionSlots && StatusSlot.self != EmptyView.self {
+                    statusSlot
                 }
             }
             .frame(maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
@@ -235,7 +339,6 @@ public struct HimalayaPageScaffold<
                     }
                 }
                 .frame(maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
-                .frame(height: HimalayaHitTarget.minimum, alignment: .leading)
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -243,7 +346,13 @@ public struct HimalayaPageScaffold<
             proxy.size.width
         } action: { width in
             guard width > 0 else { return }
-            let nextDensity = HimalayaHeaderDensity.classify(contentWidth: width)
+            let nextDensity: HimalayaHeaderDensity
+            if hasMeasuredHeaderWidth {
+                nextDensity = HimalayaHeaderDensity.classify(contentWidth: width, current: headerDensity)
+            } else {
+                hasMeasuredHeaderWidth = true
+                nextDensity = HimalayaHeaderDensity.classify(contentWidth: width)
+            }
             if headerDensity != nextDensity {
                 headerDensity = nextDensity
             }
@@ -291,7 +400,79 @@ public struct HimalayaPageScaffold<
     }
 }
 
-// MARK: - Ergonomic Convenience Initializer & Fluent Slot Modifiers (Zero Type Erasure)
+// MARK: - Ergonomic Convenience Initializers & Fluent Slot Modifiers (Zero Type Erasure)
+
+extension HimalayaPageScaffold where PinnedSubheader == EmptyView {
+    /// Convenience initializer without `pinnedSubheader`.
+    public init(
+        moduleKey: String,
+        title: String,
+        layoutMode: HimalayaPageLayoutMode = .scrolling,
+        widthPolicy: HimalayaPageWidthPolicy = .reading,
+        overflowHelpText: String = "More",
+        @ViewBuilder leadingIcon: () -> LeadingIcon,
+        @ViewBuilder badgeSlot: () -> BadgeSlot,
+        @ViewBuilder statusSlot: () -> StatusSlot,
+        @ViewBuilder utilitiesSlot: () -> UtilitiesSlot,
+        @ViewBuilder secondarySlot: () -> SecondarySlot,
+        @ViewBuilder primarySlot: () -> PrimarySlot,
+        @ViewBuilder overflowMenu: () -> OverflowMenu,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            moduleKey: moduleKey,
+            title: title,
+            layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
+            overflowHelpText: overflowHelpText,
+            leadingIcon: leadingIcon,
+            badgeSlot: badgeSlot,
+            statusSlot: statusSlot,
+            utilitiesSlot: utilitiesSlot,
+            secondarySlot: secondarySlot,
+            primarySlot: primarySlot,
+            overflowMenu: overflowMenu,
+            pinnedSubheader: { EmptyView() },
+            content: content
+        )
+    }
+}
+
+extension HimalayaPageScaffold where
+    BadgeSlot == EmptyView,
+    StatusSlot == EmptyView,
+    UtilitiesSlot == EmptyView,
+    SecondarySlot == EmptyView,
+    PrimarySlot == EmptyView,
+    OverflowMenu == EmptyView,
+    PinnedSubheader == EmptyView
+{
+    public init(
+        moduleKey: String,
+        title: String,
+        layoutMode: HimalayaPageLayoutMode = .scrolling,
+        widthPolicy: HimalayaPageWidthPolicy = .reading,
+        @ViewBuilder leadingIcon: () -> LeadingIcon,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            moduleKey: moduleKey,
+            title: title,
+            layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
+            overflowHelpText: "More",
+            leadingIcon: leadingIcon,
+            badgeSlot: { EmptyView() },
+            statusSlot: { EmptyView() },
+            utilitiesSlot: { EmptyView() },
+            secondarySlot: { EmptyView() },
+            primarySlot: { EmptyView() },
+            overflowMenu: { EmptyView() },
+            pinnedSubheader: { EmptyView() },
+            content: content
+        )
+    }
+}
 
 extension HimalayaPageScaffold where
     BadgeSlot == EmptyView,
@@ -306,8 +487,8 @@ extension HimalayaPageScaffold where
         title: String,
         layoutMode: HimalayaPageLayoutMode = .scrolling,
         widthPolicy: HimalayaPageWidthPolicy = .reading,
-        reserveStackedActionRow: Bool = false,
         @ViewBuilder leadingIcon: () -> LeadingIcon,
+        @ViewBuilder pinnedSubheader: () -> PinnedSubheader,
         @ViewBuilder content: () -> Content
     ) {
         self.init(
@@ -315,7 +496,6 @@ extension HimalayaPageScaffold where
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: "More",
             leadingIcon: leadingIcon,
             badgeSlot: { EmptyView() },
@@ -324,6 +504,7 @@ extension HimalayaPageScaffold where
             secondarySlot: { EmptyView() },
             primarySlot: { EmptyView() },
             overflowMenu: { EmptyView() },
+            pinnedSubheader: pinnedSubheader,
             content: content
         )
     }
@@ -332,13 +513,12 @@ extension HimalayaPageScaffold where
 public extension HimalayaPageScaffold {
     func headerBadge<NewBadge: View>(
         @ViewBuilder _ builder: () -> NewBadge
-    ) -> HimalayaPageScaffold<LeadingIcon, NewBadge, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, Content> {
-        HimalayaPageScaffold<LeadingIcon, NewBadge, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, NewBadge, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, NewBadge, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: builder,
@@ -347,19 +527,19 @@ public extension HimalayaPageScaffold {
             secondarySlot: { secondarySlot },
             primarySlot: { primarySlot },
             overflowMenu: { overflowMenu },
+            pinnedSubheader: { pinnedSubheader },
             content: { content }
         )
     }
 
     func headerStatus<NewStatus: View>(
         @ViewBuilder _ builder: () -> NewStatus
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -368,19 +548,19 @@ public extension HimalayaPageScaffold {
             secondarySlot: { secondarySlot },
             primarySlot: { primarySlot },
             overflowMenu: { overflowMenu },
+            pinnedSubheader: { pinnedSubheader },
             content: { content }
         )
     }
 
     func headerUtilities<NewUtilities: View>(
         @ViewBuilder _ builder: () -> NewUtilities
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -389,19 +569,19 @@ public extension HimalayaPageScaffold {
             secondarySlot: { secondarySlot },
             primarySlot: { primarySlot },
             overflowMenu: { overflowMenu },
+            pinnedSubheader: { pinnedSubheader },
             content: { content }
         )
     }
 
     func headerSecondary<NewSecondary: View>(
         @ViewBuilder _ builder: () -> NewSecondary
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -410,19 +590,19 @@ public extension HimalayaPageScaffold {
             secondarySlot: builder,
             primarySlot: { primarySlot },
             overflowMenu: { overflowMenu },
+            pinnedSubheader: { pinnedSubheader },
             content: { content }
         )
     }
 
     func headerPrimary<NewPrimary: View>(
         @ViewBuilder _ builder: () -> NewPrimary
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -431,6 +611,7 @@ public extension HimalayaPageScaffold {
             secondarySlot: { secondarySlot },
             primarySlot: builder,
             overflowMenu: { overflowMenu },
+            pinnedSubheader: { pinnedSubheader },
             content: { content }
         )
     }
@@ -438,13 +619,12 @@ public extension HimalayaPageScaffold {
     func headerOverflowMenu<NewOverflow: View>(
         helpText: String,
         @ViewBuilder _ builder: () -> NewOverflow
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
             widthPolicy: widthPolicy,
-            reserveStackedActionRow: reserveStackedActionRow,
             overflowHelpText: helpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
@@ -453,6 +633,28 @@ public extension HimalayaPageScaffold {
             secondarySlot: { secondarySlot },
             primarySlot: { primarySlot },
             overflowMenu: builder,
+            pinnedSubheader: { pinnedSubheader },
+            content: { content }
+        )
+    }
+
+    func pinnedSubheader<NewSubheader: View>(
+        @ViewBuilder _ builder: () -> NewSubheader
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, NewSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, NewSubheader, Content>(
+            moduleKey: moduleKey,
+            title: title,
+            layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
+            overflowHelpText: overflowHelpText,
+            leadingIcon: { leadingIcon },
+            badgeSlot: { badgeSlot },
+            statusSlot: { statusSlot },
+            utilitiesSlot: { utilitiesSlot },
+            secondarySlot: { secondarySlot },
+            primarySlot: { primarySlot },
+            overflowMenu: { overflowMenu },
+            pinnedSubheader: builder,
             content: { content }
         )
     }

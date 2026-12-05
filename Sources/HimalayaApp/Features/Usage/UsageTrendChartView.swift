@@ -51,13 +51,16 @@ internal struct UsageTrendChartView: View {
                             .font(.system(size: 11, weight: .medium))
                             .monospacedDigit()
                             .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .lineLimit(1)
                         Text(verbatim: hovered.formattedValue)
                             .font(.system(size: 11, weight: .semibold))
                             .monospacedDigit()
                             .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
                         Text(verbatim: "·")
                             .font(.system(size: 11, weight: .regular))
                             .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            .lineLimit(1)
                         Text(verbatim: hovered.secondaryDetail)
                             .font(.system(size: 11, weight: .regular))
                             .monospacedDigit()
@@ -493,7 +496,10 @@ private struct UsageTrendStyleOptionButton: View {
     private let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
 
     var body: some View {
-        Button(action: action) {
+        Button {
+            HimalayaHaptics.snap()
+            action()
+        } label: {
             HimalayaIcon(systemImage, size: 11)
                 .foregroundStyle(isActive ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
                 .frame(width: 24, height: 22)
@@ -504,9 +510,10 @@ private struct UsageTrendStyleOptionButton: View {
                     in: shape
                 )
                 .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+                .frame(minWidth: 28, minHeight: 28)
                 .contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
+        .buttonStyle(HimalayaPressButtonStyle())
         .focused($isFocused)
         .focusEffectDisabled()
         .onHover { isHovered = $0 }

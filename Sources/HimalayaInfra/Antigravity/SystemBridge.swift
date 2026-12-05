@@ -5,7 +5,16 @@ import ServiceManagement
 import os
 
 @MainActor
-public final class SystemBridge {
+public protocol SystemBridgeControlling: Sendable {
+    @discardableResult
+    func setLaunchAtLogin(_ enabled: Bool) -> Result<Void, any Error>
+    func isLaunchAtLoginEnabled() -> Bool
+    func revealInFinder(_ url: URL)
+    func openExternalURL(_ url: URL)
+}
+
+@MainActor
+public final class SystemBridge: SystemBridgeControlling {
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "SystemBridge")
 
     public init() {}

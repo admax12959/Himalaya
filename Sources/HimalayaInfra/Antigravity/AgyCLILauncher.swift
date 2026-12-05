@@ -205,7 +205,7 @@ public enum AgyCLILauncher {
         )
     }
 
-    /// Writes the ephemeral `0700` `.command` launcher script into an isolated `0700` directory.
+    /// Writes the ephemeral `0700` `.command` launcher script atomically into an isolated `0700` directory.
     public static func writeEphemeralCommandScript(
         for plan: AgyCLILaunchPlan,
         in directory: URL? = nil
@@ -213,16 +213,17 @@ public enum AgyCLILauncher {
         let fm = FileManager.default
         let baseDir = directory ?? fm.temporaryDirectory.appendingPathComponent("himalaya-agy-launch", isDirectory: true)
         do {
+            try AtomicFileStore.rejectIfSymlink(at: baseDir)
             try fm.createDirectory(
                 at: baseDir,
                 withIntermediateDirectories: true,
                 attributes: [.posixPermissions: NSNumber(value: Int16(0o700))]
             )
+            try AtomicFileStore.rejectIfSymlink(at: baseDir)
             try fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: baseDir.path)
             let scriptURL = baseDir.appendingPathComponent("agy-login-\(UUID().uuidString).command", isDirectory: false)
             let data = Data(plan.terminalScriptContents.utf8)
-            try data.write(to: scriptURL, options: .atomic)
-            try fm.setAttributes([.posixPermissions: NSNumber(value: Int16(0o700))], ofItemAtPath: scriptURL.path)
+            try AtomicFileStore.writeAtomically(data, to: scriptURL, permissions: 0o700)
             return scriptURL
         } catch {
             throw AgyCLILaunchError.scriptWriteFailed(error.localizedDescription)
@@ -239,7 +240,9 @@ public enum AgyCLILauncher {
         terminalAppURL: URL = defaultTerminalAppURL,
         terminalOpener: (@MainActor (URL) async throws -> Void)? = nil
     ) async throws -> URL {
-        let scriptURL = try writeEphemeralCommandScript(for: plan, in: scriptDirectory)
+        let scriptURL = try await Task.detached(priority: .userInitiated) {
+            try writeEphemeralCommandScript(for: plan, in: scriptDirectory)
+        }.value
         if let terminalOpener {
             do {
                 try await terminalOpener(scriptURL)

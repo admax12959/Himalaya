@@ -39,50 +39,38 @@ public struct LogsModuleView: View {
             widthPolicy: .workbench
         ) {
             WorkspaceModuleIconView(moduleID: .logs, size: 20)
+        } pinnedSubheader: {
+            LogsFilterBarView(
+                viewModel: viewModel,
+                l10n: l10n,
+                searchFocusToken: searchFocusToken
+            )
         } content: {
-            VStack(alignment: .leading, spacing: 12) {
-                LogsFilterBarView(
-                    viewModel: viewModel,
-                    l10n: l10n,
-                    searchFocusToken: searchFocusToken
-                )
-
-                LogsStreamCardView(
-                    viewModel: viewModel,
-                    entries: entries,
-                    theme: theme,
-                    isWindowActive: controlActiveState != .inactive,
-                    isDark: colorScheme == .dark,
-                    l10n: l10n
-                )
-            }
+            LogsStreamCardView(
+                viewModel: viewModel,
+                entries: entries,
+                theme: theme,
+                isWindowActive: controlActiveState != .inactive,
+                isDark: colorScheme == .dark,
+                l10n: l10n
+            )
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .headerBadge {
             HimalayaBadge(countBadgeText, tone: .neutral, monospaced: true)
         }
         .headerUtilities {
-            HStack(spacing: 6) {
-                HimalayaIconMenuButton(
-                    systemImage: "ellipsis",
-                    helpText: l10n.moreActions
-                ) {
-                    Button(l10n.logsExport) {
-                        viewModel.exportVisibleLogs()
-                    }
-                    .disabled(entries.isEmpty)
-
-                    Button(l10n.logsRevealInFinder) {
-                        viewModel.revealLogFile()
-                    }
+            HimalayaIconMenuButton(
+                systemImage: "ellipsis",
+                helpText: l10n.moreActions
+            ) {
+                Button(l10n.logsExport) {
+                    viewModel.exportVisibleLogs()
                 }
+                .disabled(entries.isEmpty)
 
-                if let onOpenSettings {
-                    HimalayaIconButton(
-                        systemImage: "gearshape",
-                        helpText: l10n.openSettings,
-                        action: onOpenSettings
-                    )
+                Button(l10n.logsRevealInFinder) {
+                    viewModel.revealLogFile()
                 }
             }
         }
@@ -119,11 +107,6 @@ public struct LogsModuleView: View {
 
             Button(l10n.logsRevealInFinder) {
                 viewModel.revealLogFile()
-            }
-
-            if let onOpenSettings {
-                Divider()
-                Button(l10n.openSettings, action: onOpenSettings)
             }
         }
         .onAppear {

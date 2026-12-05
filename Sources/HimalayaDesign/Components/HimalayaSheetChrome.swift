@@ -5,13 +5,13 @@ public import SwiftUI
 public enum HimalayaSheetSize: Sendable, Equatable {
     /// Standard confirmation / guide sheet (`520 × 360...560`).
     case standard
-    /// Editor / arguments / preview sheet (`640 × 480...680`).
+    /// Editor / arguments / preview sheet (`600 × 480...680`).
     case editor
 
     public var width: CGFloat {
         switch self {
         case .standard: return 520
-        case .editor: return 640
+        case .editor: return 600
         }
     }
 

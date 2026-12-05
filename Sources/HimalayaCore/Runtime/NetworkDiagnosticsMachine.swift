@@ -333,8 +333,10 @@ public struct NetworkDiagnosticsMachine: Sendable, Equatable, Hashable {
     public var completedProbeCount: Int { state.completedProbeCount }
     public var allProbesFinished: Bool { state.allProbesFinished }
 
-    /// Deterministic verdict reduction over an ordered list of probe results:
+    /// Deterministic fail-closed verdict reduction over an ordered list of probe results:
     /// - Any `.fail` -> `.blocked(first non-nil blockReason among failed rows, else .internetFailed)`
+    /// - Requires all 5 probes, `.singleInstance` severity == `.pass`, and at least one `.pass`
+    ///   (empty, partial, all-`.skipped`, or non-passing `.singleInstance` fails closed to `.blocked(.internetFailed)`)
     /// - Else any `.warn` -> `.restricted`
     /// - Else -> `.ready`
     public static func reduceVerdict(from rows: [DiagnosticProbeResult]) -> DiagnosticVerdict {
@@ -342,6 +344,13 @@ public struct NetworkDiagnosticsMachine: Sendable, Equatable, Hashable {
         if !failedRows.isEmpty {
             let reason = failedRows.compactMap(\.blockReason).first ?? .internetFailed
             return .blocked(reason)
+        }
+        guard rows.count == Self.probeCount,
+              let singleInstanceRow = rows.first(where: { $0.probe == .singleInstance }),
+              singleInstanceRow.severity == .pass,
+              rows.contains(where: { $0.severity == .pass })
+        else {
+            return .blocked(.internetFailed)
         }
         if rows.contains(where: { $0.severity == .warn }) {
             return .restricted

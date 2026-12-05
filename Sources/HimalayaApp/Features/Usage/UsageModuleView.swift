@@ -11,6 +11,7 @@ public struct UsageModuleView: View {
     public let onOpenSettings: (() -> Void)?
 
     @Environment(\.controlActiveState) private var controlActiveState
+    @State private var isRequestTrendExpanded = false
 
     public init(
         viewModel: UsageViewModel,
@@ -23,26 +24,37 @@ public struct UsageModuleView: View {
     }
 
     public var body: some View {
+        let isRequestsTab = viewModel.activeTab == .requests
+
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.usage.rawValue,
             title: l10n.moduleUsage,
-            layoutMode: .scrolling,
+            layoutMode: isRequestsTab ? .fillViewport : .scrolling,
             widthPolicy: .workbench
         ) {
             WorkspaceModuleIconView(moduleID: .usage, size: 20)
+        } pinnedSubheader: {
+            UsageControlBarSectionView(viewModel: viewModel, l10n: l10n)
         } content: {
             VStack(alignment: .leading, spacing: HimalayaPageMetrics.sectionSpacing) {
-                UsageControlBarSectionView(viewModel: viewModel, l10n: l10n)
-
                 UsagePermissionGuideContainerView(viewModel: viewModel, l10n: l10n)
 
-                UsageHeroMetricStripSection(viewModel: viewModel, l10n: l10n)
+                UsageHeroMetricStripSection(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    isCompactRequestMode: isRequestsTab,
+                    isRequestTrendExpanded: $isRequestTrendExpanded
+                )
 
                 UsageModelsTableContainerView(viewModel: viewModel, l10n: l10n)
 
                 UsageScanErrorCardContainerView(viewModel: viewModel, l10n: l10n)
             }
-            .frame(maxWidth: .infinity, alignment: .topLeading)
+            .frame(
+                maxWidth: .infinity,
+                maxHeight: isRequestsTab ? .infinity : nil,
+                alignment: .topLeading
+            )
         }
         .headerBadge {
             UsageOfflineSnapshotBadgeContainer(viewModel: viewModel, l10n: l10n)
@@ -51,13 +63,7 @@ public struct UsageModuleView: View {
             UsageMethodologyHelpTrigger(l10n: l10n)
         }
         .headerUtilities {
-            if let onOpenSettings {
-                HimalayaIconButton(
-                    systemImage: "gearshape",
-                    helpText: l10n.openSettings,
-                    action: onOpenSettings
-                )
-            }
+            UsageHeaderSyncStatusView(viewModel: viewModel, l10n: l10n)
         }
         .headerSecondary {
             UsageHeaderRescanButtonView(viewModel: viewModel, l10n: l10n)
@@ -65,8 +71,7 @@ public struct UsageModuleView: View {
         .headerOverflowMenu(helpText: l10n.moreActions) {
             UsageHeaderOverflowMenuContent(
                 viewModel: viewModel,
-                l10n: l10n,
-                onOpenSettings: onOpenSettings
+                l10n: l10n
             )
         }
         .sheet(item: $viewModel.inspectedRequestKey) { _ in
@@ -111,17 +116,16 @@ private struct UsageRequestDetailSheetHost: View {
 private struct UsageHeaderOverflowMenuContent: View {
     let viewModel: UsageViewModel
     let l10n: L10n
-    let onOpenSettings: (() -> Void)?
 
     var body: some View {
-        Button(l10n.rescan) {
-            viewModel.manualRescan()
-        }
-        .disabled(viewModel.isScanning)
-
-        if let onOpenSettings {
-            Divider()
-            Button(l10n.openSettings, action: onOpenSettings)
+        if viewModel.isScanning {
+            Button(l10n.cancel) {
+                viewModel.cancelActiveScan()
+            }
+        } else {
+            Button(l10n.rescan) {
+                viewModel.manualRescan()
+            }
         }
     }
 }
@@ -142,20 +146,169 @@ private struct UsageOfflineSnapshotBadgeContainer: View {
     }
 }
 
+private struct UsageHeaderSyncStatusView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let statusText = viewModel.syncStatusText(l10n: l10n)
+        if !statusText.isEmpty && statusText != l10n.rescan {
+            Text(verbatim: statusText)
+                .font(.system(size: 11.5, weight: .medium))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+    }
+}
+
 private struct UsageHeaderRescanButtonView: View {
     let viewModel: UsageViewModel
     let l10n: L10n
 
     var body: some View {
-        HimalayaSecondaryButton(
-            viewModel.syncStatusText(l10n: l10n),
-            systemImage: "arrow.clockwise",
-            isLoading: viewModel.isScanning,
-            isConfirmed: viewModel.isScanConfirmed
-        ) {
-            viewModel.manualRescan()
+        UsageCancelableActionButton(
+            idleLabel: l10n.rescan,
+            idleSymbol: "arrow.clockwise",
+            cancelLabel: l10n.cancel,
+            isRunning: viewModel.isScanning,
+            isConfirmed: viewModel.isScanConfirmed,
+            onTrigger: { viewModel.manualRescan() },
+            onCancel: { viewModel.cancelActiveScan() }
+        )
+        .fixedSize(horizontal: true, vertical: false)
+    }
+}
+
+/// Width-locked secondary action button that switches in-place to Cancel after a single
+/// 150ms anti-flicker gate (`ProbingRevealPhase` + `LeadingIndicatorSlot`) with 0px shift.
+private struct UsageCancelableActionButton: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let idleLabel: String
+    let idleSymbol: String
+    let cancelLabel: String
+    let isRunning: Bool
+    let isConfirmed: Bool
+    let onTrigger: @MainActor () -> Void
+    let onCancel: @MainActor () -> Void
+
+    @State private var revealPhase: ProbingRevealPhase = .hidden
+    @State private var sessionCounter: UInt64 = 0
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let green = HimalayaColor.statusGreen(isDark)
+        let showCancel = isRunning && revealPhase.isRevealed(for: sessionCounter)
+        let effectiveConfirmed = isConfirmed && !isRunning && !showCancel
+
+        Button(action: handleTap) {
+            HStack(spacing: 0) {
+                LeadingIndicatorSlot(
+                    idleContent: .symbol(
+                        name: showCancel ? "xmark" : idleSymbol,
+                        size: 12,
+                        color: HimalayaColor.textSecondary(isDark)
+                    ),
+                    isLoading: isRunning,
+                    isConfirmed: effectiveConfirmed,
+                    checkmarkSize: 12,
+                    checkmarkColor: green,
+                    spinnerTint: HimalayaColor.textSecondary(isDark),
+                    trailingSpacing: 6
+                )
+
+                ZStack {
+                    Text(idleLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                    Text(cancelLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                    Text(showCancel ? cancelLabel : idleLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+            .padding(.horizontal, 12)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        effectiveConfirmed
+                            ? green.opacity(0.65)
+                            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
         }
-        .help(l10n.rescan)
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .accessibilityLabel(showCancel ? cancelLabel : idleLabel)
+        .help(showCancel ? cancelLabel : idleLabel)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+        .task(id: isRunning) {
+            await updateRevealPhase(running: isRunning)
+        }
+    }
+
+    private func updateRevealPhase(running: Bool) async {
+        guard running else {
+            revealPhase = .hidden
+            return
+        }
+        sessionCounter &+= 1
+        if sessionCounter == 0 {
+            sessionCounter = 1
+        }
+        let expectedSession = sessionCounter
+        revealPhase = .waiting(taskID: expectedSession)
+        do {
+            try await Task.sleep(for: .milliseconds(150))
+        } catch {
+            return
+        }
+        if !Task.isCancelled && isRunning && sessionCounter == expectedSession {
+            revealPhase = .revealed(taskID: expectedSession)
+        }
+    }
+
+    private func handleTap() {
+        HimalayaHaptics.tap()
+        if isRunning {
+            onCancel()
+        } else {
+            onTrigger()
+        }
     }
 }
 
@@ -176,31 +329,118 @@ private struct UsageMethodologyHelpTrigger: View {
     }
 }
 
+// MARK: - Responsive Threshold State Machines (Hysteresis-Guarded)
+
+private enum UsageToolbarRowLayout: Equatable, Sendable {
+    case singleRow
+    case twoRows
+
+    static let breakpoint: CGFloat = HimalayaPageMetrics.inlineBreakpoint
+    static let hysteresisHalfBand: CGFloat = HimalayaPageMetrics.headerDensityHysteresis / 2.0
+
+    static func classify(width: CGFloat) -> UsageToolbarRowLayout {
+        width < breakpoint ? .twoRows : .singleRow
+    }
+
+    static func classify(width: CGFloat, current: UsageToolbarRowLayout) -> UsageToolbarRowLayout {
+        switch current {
+        case .singleRow:
+            return width < (breakpoint - hysteresisHalfBand) ? .twoRows : .singleRow
+        case .twoRows:
+            return width >= (breakpoint + hysteresisHalfBand) ? .singleRow : .twoRows
+        }
+    }
+}
+
+private enum UsageHeroGridLayout: Equatable, Sendable {
+    case fourColumns
+    case twoByTwo
+
+    static let breakpoint: CGFloat = HimalayaPageMetrics.compactBreakpoint
+    static let hysteresisHalfBand: CGFloat = HimalayaPageMetrics.headerDensityHysteresis / 2.0
+
+    static func classify(width: CGFloat) -> UsageHeroGridLayout {
+        width < breakpoint ? .twoByTwo : .fourColumns
+    }
+
+    static func classify(width: CGFloat, current: UsageHeroGridLayout) -> UsageHeroGridLayout {
+        switch current {
+        case .fourColumns:
+            return width < (breakpoint - hysteresisHalfBand) ? .twoByTwo : .fourColumns
+        case .twoByTwo:
+            return width >= (breakpoint + hysteresisHalfBand) ? .fourColumns : .twoByTwo
+        }
+    }
+}
+
 // MARK: - Time Range & Pricing Control Strip
 
 private struct UsageControlBarSectionView: View {
     let viewModel: UsageViewModel
     let l10n: L10n
 
+    @State private var rowLayout: UsageToolbarRowLayout = .singleRow
+    @State private var hasMeasuredWidth = false
+    @State private var isCompactChips = false
+
     var body: some View {
-        HStack(spacing: 8) {
-            UsageRangePresetStripView(
-                selectedPreset: viewModel.selectedRangePreset,
-                l10n: l10n,
-                onSelect: { preset in
-                    viewModel.selectRangePreset(preset)
+        ZStack(alignment: .leading) {
+            if rowLayout == .twoRows {
+                VStack(alignment: .leading, spacing: 8) {
+                    UsageRangePresetStripView(
+                        selectedPreset: viewModel.selectedRangePreset,
+                        isCompactChips: isCompactChips,
+                        l10n: l10n,
+                        onSelect: { preset in
+                            viewModel.selectRangePreset(preset)
+                        }
+                    )
+
+                    UsagePricingControlsClusterView(viewModel: viewModel, l10n: l10n)
                 }
-            )
+            } else {
+                HStack(spacing: 8) {
+                    UsageRangePresetStripView(
+                        selectedPreset: viewModel.selectedRangePreset,
+                        isCompactChips: false,
+                        l10n: l10n,
+                        onSelect: { preset in
+                            viewModel.selectRangePreset(preset)
+                        }
+                    )
 
-            Spacer(minLength: 8)
+                    Spacer(minLength: 8)
 
-            UsagePricingControlsClusterView(viewModel: viewModel, l10n: l10n)
+                    UsagePricingControlsClusterView(viewModel: viewModel, l10n: l10n)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let next: UsageToolbarRowLayout
+            if hasMeasuredWidth {
+                next = UsageToolbarRowLayout.classify(width: width, current: rowLayout)
+            } else {
+                hasMeasuredWidth = true
+                next = UsageToolbarRowLayout.classify(width: width)
+            }
+            if rowLayout != next {
+                rowLayout = next
+            }
+            let nextCompactChips = width < 400
+            if isCompactChips != nextCompactChips {
+                isCompactChips = nextCompactChips
+            }
         }
     }
 }
 
 private struct UsageRangePresetStripView: View {
     let selectedPreset: UsageRangePreset
+    let isCompactChips: Bool
     let l10n: L10n
     let onSelect: @MainActor (UsageRangePreset) -> Void
 
@@ -211,36 +451,43 @@ private struct UsageRangePresetStripView: View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
         let trackShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let chipPadding: CGFloat = isCompactChips ? 5 : 8
 
         HStack(spacing: 2) {
             UsageRangePresetOptionButton(
                 title: l10n.usageRangePresetLabel(.today),
                 isSelected: selectedPreset == .today,
+                horizontalPadding: chipPadding,
                 action: { onSelect(.today) }
             )
             UsageRangePresetOptionButton(
                 title: l10n.usageRangePresetLabel(.last24h),
                 isSelected: selectedPreset == .last24h,
+                horizontalPadding: chipPadding,
                 action: { onSelect(.last24h) }
             )
             UsageRangePresetOptionButton(
                 title: l10n.usageRangePresetLabel(.days7),
                 isSelected: selectedPreset == .days7,
+                horizontalPadding: chipPadding,
                 action: { onSelect(.days7) }
             )
             UsageRangePresetOptionButton(
                 title: l10n.usageRangePresetLabel(.days14),
                 isSelected: selectedPreset == .days14,
+                horizontalPadding: chipPadding,
                 action: { onSelect(.days14) }
             )
             UsageRangePresetOptionButton(
                 title: l10n.usageRangePresetLabel(.days30),
                 isSelected: selectedPreset == .days30,
+                horizontalPadding: chipPadding,
                 action: { onSelect(.days30) }
             )
             UsageRangePresetOptionButton(
                 title: l10n.usageRangePresetLabel(.all),
                 isSelected: selectedPreset == .all,
+                horizontalPadding: chipPadding,
                 action: { onSelect(.all) }
             )
         }
@@ -259,6 +506,7 @@ private struct UsageRangePresetStripView: View {
 private struct UsageRangePresetOptionButton: View {
     let title: String
     let isSelected: Bool
+    let horizontalPadding: CGFloat
     let action: @MainActor () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -291,7 +539,7 @@ private struct UsageRangePresetOptionButton: View {
                 )
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8)
+                .padding(.horizontal, horizontalPadding)
                 .frame(height: 28)
                 .background(bgColor, in: shape)
                 .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
@@ -325,14 +573,15 @@ private struct UsagePricingControlsClusterView: View {
             )
             .help(viewModel.pricingStatusTooltip(l10n: l10n))
 
-            HimalayaSecondaryButton(
-                l10n.usageRefreshPrices,
-                systemImage: "arrow.triangle.2.circlepath",
-                isLoading: viewModel.isRefreshingPrices,
-                isConfirmed: viewModel.isPricingRefreshConfirmed
-            ) {
-                viewModel.manualRefreshPrices()
-            }
+            UsageCancelableActionButton(
+                idleLabel: l10n.usageRefreshPrices,
+                idleSymbol: "arrow.triangle.2.circlepath",
+                cancelLabel: l10n.cancel,
+                isRunning: viewModel.isRefreshingPrices,
+                isConfirmed: viewModel.isPricingRefreshConfirmed,
+                onTrigger: { viewModel.manualRefreshPrices() },
+                onCancel: { viewModel.cancelActivePricingRefresh() }
+            )
         }
     }
 
@@ -383,7 +632,7 @@ private struct UsageScanErrorCardContainerView: View {
             HimalayaErrorCardView(
                 title: l10n.usageScanErrorTitle(kind),
                 summary: viewModel.lastScanErrorMessage ?? l10n.usageScanErrorTitle(kind),
-                details: viewModel.lastScanErrorMessage,
+                details: nil,
                 showDetailsLabel: l10n.showDetails,
                 hideDetailsLabel: l10n.hideDetails,
                 copyHelpText: l10n.copyError,
@@ -473,6 +722,8 @@ private struct UsageMethodologyItem: View {
 private struct UsageHeroMetricStripSection: View {
     let viewModel: UsageViewModel
     let l10n: L10n
+    let isCompactRequestMode: Bool
+    @Binding var isRequestTrendExpanded: Bool
 
     var body: some View {
         UsageHeroMetricStripView(
@@ -481,7 +732,12 @@ private struct UsageHeroMetricStripSection: View {
             breakdownState: viewModel.tokenBreakdownState,
             trendSeries: viewModel.trendChartSeries(l10n: l10n),
             chartStyle: viewModel.trendChartStyle,
+            isCompactRequestMode: isCompactRequestMode,
+            isRequestTrendExpanded: isRequestTrendExpanded,
             l10n: l10n,
+            onToggleRequestTrend: {
+                isRequestTrendExpanded.toggle()
+            },
             onSelectMetric: { metric in
                 viewModel.selectOverviewMetric(metric)
             },
@@ -501,7 +757,10 @@ private struct UsageHeroMetricStripView: View {
     let breakdownState: UsageTokenBreakdownState
     let trendSeries: UsageTrendSeriesSnapshot
     let chartStyle: UsageTrendChartStyle
+    let isCompactRequestMode: Bool
+    let isRequestTrendExpanded: Bool
     let l10n: L10n
+    let onToggleRequestTrend: @MainActor () -> Void
     let onSelectMetric: @MainActor (UsageOverviewMetric) -> Void
     let onToggleBreakdown: @MainActor () -> Void
     let onSelectChartStyle: @MainActor (UsageTrendChartStyle) -> Void
@@ -510,134 +769,312 @@ private struct UsageHeroMetricStripView: View {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
+    @State private var gridLayout: UsageHeroGridLayout = .fourColumns
+    @State private var hasMeasuredWidth = false
+
     var body: some View {
         let isDark = colorScheme == .dark
         let cacheTone = UsageCacheTone.classify(metrics.overallCacheHitRate)
         let cacheValueColor = UsageColorStyle.cacheColor(for: cacheTone, isDark: isDark)
+        let showExpandedBody = !isCompactRequestMode || isRequestTrendExpanded
 
         ConcentricCard {
-            VStack(alignment: .leading, spacing: 10) {
-                // 4 Clickable Hero Metric Tiles (switching the active trend chart metric)
-                HStack(spacing: 0) {
-                    UsageHeroMetricTileButton(
-                        label: l10n.usageHeroTotalCostTitle,
-                        tooltip: nil,
-                        primaryValue: UsageViewModel.formatCostUSD(metrics.totalCostUSD),
-                        primaryColor: HimalayaColor.textPrimary(isDark),
-                        accentBarColor: theme.accent,
-                        isSelected: activeMetric == .cost,
-                        isDark: isDark,
-                        reduceMotion: reduceMotion
-                    ) {
-                        onSelectMetric(.cost)
+            VStack(alignment: .leading, spacing: showExpandedBody ? 10 : 0) {
+                if isCompactRequestMode && !isRequestTrendExpanded {
+                    compactRequestKPIStrip(isDark: isDark, cacheValueColor: cacheValueColor)
+                } else {
+                    if isCompactRequestMode {
+                        HStack(spacing: 8) {
+                            Spacer(minLength: 0)
+                            HimalayaSecondaryButton(
+                                l10n.usageOverviewCollapseTrend,
+                                systemImage: "chevron.up"
+                            ) {
+                                withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
+                                    onToggleRequestTrend()
+                                }
+                            }
+                        }
                     }
 
-                    UsageVerticalHairline(isDark: isDark)
+                    // 4 Clickable Hero Metric Tiles (degrades to 2x2 grid under < 440pt with hysteresis)
+                    heroMetricGrid(isDark: isDark, cacheValueColor: cacheValueColor)
 
-                    UsageHeroMetricTileButton(
-                        label: l10n.usageHeroTotalRequestsTitle,
-                        tooltip: nil,
-                        primaryValue: UsageViewModel.formatExactInteger(Int64(metrics.totalRequests)),
-                        primaryColor: HimalayaColor.textPrimary(isDark),
-                        accentBarColor: theme.accent,
-                        isSelected: activeMetric == .requests,
-                        isDark: isDark,
-                        reduceMotion: reduceMotion
-                    ) {
-                        onSelectMetric(.requests)
+                    // Centered expandable 4-column token breakdown drawer toggle (CC Switch style)
+                    ZStack {
+                        Rectangle()
+                            .fill(HimalayaColor.borderSubtle(isDark))
+                            .frame(height: 1)
+
+                        UsageTokenBreakdownToggleButton(
+                            isExpanded: breakdownState == .expanded,
+                            helpText: l10n.usageTokenBreakdownExpandHelp,
+                            action: onToggleBreakdown
+                        )
                     }
 
-                    UsageVerticalHairline(isDark: isDark)
-
-                    UsageHeroMetricTileButton(
-                        label: l10n.usageHeroRealTokensTitle,
-                        tooltip: l10n.usageHeroRealTokensTooltip,
-                        primaryValue: UsageViewModel.formatCCSwitchTokens(metrics.totalTokens),
-                        primaryColor: HimalayaColor.textPrimary(isDark),
-                        accentBarColor: theme.accent,
-                        isSelected: activeMetric == .tokens,
-                        isDark: isDark,
-                        reduceMotion: reduceMotion
-                    ) {
-                        onSelectMetric(.tokens)
+                    if breakdownState == .expanded {
+                        tokenBreakdownGrid(isDark: isDark)
+                            .padding(.vertical, 4)
+                            .background(
+                                HimalayaColor.inputSurface(isDark),
+                                in: RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            )
                     }
 
-                    UsageVerticalHairline(isDark: isDark)
-
-                    UsageHeroMetricTileButton(
-                        label: l10n.usageHeroCacheHitRateTitle,
-                        tooltip: l10n.usageHeroCacheHitRateTooltip,
-                        primaryValue: UsageViewModel.formatCCSwitchHitRate(metrics.overallCacheHitRate),
-                        primaryColor: cacheValueColor,
-                        accentBarColor: HimalayaColor.statusGreen(isDark),
-                        isSelected: activeMetric == .hitRate,
-                        isDark: isDark,
-                        reduceMotion: reduceMotion
-                    ) {
-                        onSelectMetric(.hitRate)
-                    }
+                    // Embedded interactive hourly/daily trend chart
+                    UsageTrendChartView(
+                        series: trendSeries,
+                        style: chartStyle,
+                        l10n: l10n,
+                        onSelectStyle: onSelectChartStyle
+                    )
                 }
+            }
+            .padding(.vertical, showExpandedBody ? 4 : 0)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                guard width > 0 else { return }
+                let next: UsageHeroGridLayout
+                if hasMeasuredWidth {
+                    next = UsageHeroGridLayout.classify(width: width, current: gridLayout)
+                } else {
+                    hasMeasuredWidth = true
+                    next = UsageHeroGridLayout.classify(width: width)
+                }
+                if gridLayout != next {
+                    gridLayout = next
+                }
+            }
+        }
+    }
 
-                // Centered expandable 4-column token breakdown drawer toggle (CC Switch style)
-                ZStack {
+    @ViewBuilder
+    private func compactRequestKPIStrip(isDark: Bool, cacheValueColor: Color) -> some View {
+        let costText = UsageViewModel.formatCostUSD(metrics.totalCostUSD)
+        let reqText = UsageViewModel.formatExactInteger(Int64(metrics.totalRequests))
+        let tokText = UsageViewModel.formatCCSwitchTokens(metrics.totalTokens)
+        let hitText = UsageViewModel.formatCCSwitchHitRate(metrics.overallCacheHitRate)
+
+        if gridLayout == .twoByTwo {
+            HStack(alignment: .center, spacing: 6) {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 0) {
+                        UsageCompactKPIItem(label: l10n.usageHeroTotalCostTitle, value: costText, valueColor: HimalayaColor.textPrimary(isDark), isDark: isDark)
+                        UsageVerticalHairline(isDark: isDark, height: 24)
+                        UsageCompactKPIItem(label: l10n.usageHeroTotalRequestsTitle, value: reqText, valueColor: HimalayaColor.textPrimary(isDark), isDark: isDark)
+                    }
                     Rectangle()
                         .fill(HimalayaColor.borderSubtle(isDark))
                         .frame(height: 1)
-
-                    UsageTokenBreakdownToggleButton(
-                        isExpanded: breakdownState == .expanded,
-                        helpText: l10n.usageTokenBreakdownExpandHelp,
-                        action: onToggleBreakdown
-                    )
-                }
-
-                if breakdownState == .expanded {
                     HStack(spacing: 0) {
-                        UsageTokenBreakdownCell(
-                            label: l10n.usageTokenBreakdownFreshInput,
-                            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalInputTokens),
-                            exactValue: UsageViewModel.formatExactInteger(metrics.totalInputTokens),
-                            isDark: isDark
-                        )
-                        UsageVerticalHairline(isDark: isDark)
-                        UsageTokenBreakdownCell(
-                            label: l10n.usageTokenBreakdownOutput,
-                            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalOutputTokens),
-                            exactValue: UsageViewModel.formatExactInteger(metrics.totalOutputTokens),
-                            isDark: isDark
-                        )
-                        UsageVerticalHairline(isDark: isDark)
-                        UsageTokenBreakdownCell(
-                            label: l10n.usageTokenBreakdownCacheWrite,
-                            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalCacheWriteTokens),
-                            exactValue: UsageViewModel.formatExactInteger(metrics.totalCacheWriteTokens),
-                            isDark: isDark
-                        )
-                        UsageVerticalHairline(isDark: isDark)
-                        UsageTokenBreakdownCell(
-                            label: l10n.usageTokenBreakdownCacheRead,
-                            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalCacheReadTokens),
-                            exactValue: UsageViewModel.formatExactInteger(metrics.totalCacheReadTokens),
-                            isDark: isDark
-                        )
+                        UsageCompactKPIItem(label: l10n.usageHeroRealTokensTitle, value: tokText, valueColor: HimalayaColor.textPrimary(isDark), isDark: isDark)
+                        UsageVerticalHairline(isDark: isDark, height: 24)
+                        UsageCompactKPIItem(label: l10n.usageHeroCacheHitRateTitle, value: hitText, valueColor: cacheValueColor, isDark: isDark)
                     }
-                    .padding(.vertical, 4)
-                    .background(
-                        HimalayaColor.inputSurface(isDark),
-                        in: RoundedRectangle(cornerRadius: 8, style: .continuous)
-                    )
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                // Embedded interactive hourly/daily trend chart
-                UsageTrendChartView(
-                    series: trendSeries,
-                    style: chartStyle,
-                    l10n: l10n,
-                    onSelectStyle: onSelectChartStyle
-                )
+                HimalayaIconButton(
+                    systemImage: "chevron.down",
+                    helpText: l10n.usageOverviewExpandTrend
+                ) {
+                    withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
+                        onToggleRequestTrend()
+                    }
+                }
             }
-            .padding(.vertical, 4)
+        } else {
+            HStack(spacing: 0) {
+                UsageCompactKPIItem(label: l10n.usageHeroTotalCostTitle, value: costText, valueColor: HimalayaColor.textPrimary(isDark), isDark: isDark)
+                UsageVerticalHairline(isDark: isDark, height: 26)
+                UsageCompactKPIItem(label: l10n.usageHeroTotalRequestsTitle, value: reqText, valueColor: HimalayaColor.textPrimary(isDark), isDark: isDark)
+                UsageVerticalHairline(isDark: isDark, height: 26)
+                UsageCompactKPIItem(label: l10n.usageHeroRealTokensTitle, value: tokText, valueColor: HimalayaColor.textPrimary(isDark), isDark: isDark)
+                UsageVerticalHairline(isDark: isDark, height: 26)
+                UsageCompactKPIItem(label: l10n.usageHeroCacheHitRateTitle, value: hitText, valueColor: cacheValueColor, isDark: isDark)
+
+                HimalayaSecondaryButton(
+                    l10n.usageOverviewExpandTrend,
+                    systemImage: "chevron.down"
+                ) {
+                    withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
+                        onToggleRequestTrend()
+                    }
+                }
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.leading, 8)
+            }
+            .padding(.vertical, 2)
         }
+    }
+
+    @ViewBuilder
+    private func heroMetricGrid(isDark: Bool, cacheValueColor: Color) -> some View {
+        let costTile = UsageHeroMetricTileButton(
+            label: l10n.usageHeroTotalCostTitle,
+            tooltip: nil,
+            primaryValue: UsageViewModel.formatCostUSD(metrics.totalCostUSD),
+            primaryColor: HimalayaColor.textPrimary(isDark),
+            accentBarColor: theme.accent,
+            isSelected: activeMetric == .cost,
+            isDark: isDark,
+            reduceMotion: reduceMotion
+        ) {
+            onSelectMetric(.cost)
+        }
+
+        let requestsTile = UsageHeroMetricTileButton(
+            label: l10n.usageHeroTotalRequestsTitle,
+            tooltip: nil,
+            primaryValue: UsageViewModel.formatExactInteger(Int64(metrics.totalRequests)),
+            primaryColor: HimalayaColor.textPrimary(isDark),
+            accentBarColor: theme.accent,
+            isSelected: activeMetric == .requests,
+            isDark: isDark,
+            reduceMotion: reduceMotion
+        ) {
+            onSelectMetric(.requests)
+        }
+
+        let tokensTile = UsageHeroMetricTileButton(
+            label: l10n.usageHeroRealTokensTitle,
+            tooltip: l10n.usageHeroRealTokensTooltip,
+            primaryValue: UsageViewModel.formatCCSwitchTokens(metrics.totalTokens),
+            primaryColor: HimalayaColor.textPrimary(isDark),
+            accentBarColor: theme.accent,
+            isSelected: activeMetric == .tokens,
+            isDark: isDark,
+            reduceMotion: reduceMotion
+        ) {
+            onSelectMetric(.tokens)
+        }
+
+        let hitRateTile = UsageHeroMetricTileButton(
+            label: l10n.usageHeroCacheHitRateTitle,
+            tooltip: l10n.usageHeroCacheHitRateTooltip,
+            primaryValue: UsageViewModel.formatCCSwitchHitRate(metrics.overallCacheHitRate),
+            primaryColor: cacheValueColor,
+            accentBarColor: HimalayaColor.statusGreen(isDark),
+            isSelected: activeMetric == .hitRate,
+            isDark: isDark,
+            reduceMotion: reduceMotion
+        ) {
+            onSelectMetric(.hitRate)
+        }
+
+        if gridLayout == .twoByTwo {
+            VStack(spacing: 6) {
+                HStack(spacing: 0) {
+                    costTile
+                    UsageVerticalHairline(isDark: isDark)
+                    requestsTile
+                }
+                Rectangle()
+                    .fill(HimalayaColor.borderSubtle(isDark))
+                    .frame(height: 1)
+                HStack(spacing: 0) {
+                    tokensTile
+                    UsageVerticalHairline(isDark: isDark)
+                    hitRateTile
+                }
+            }
+        } else {
+            HStack(spacing: 0) {
+                costTile
+                UsageVerticalHairline(isDark: isDark)
+                requestsTile
+                UsageVerticalHairline(isDark: isDark)
+                tokensTile
+                UsageVerticalHairline(isDark: isDark)
+                hitRateTile
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func tokenBreakdownGrid(isDark: Bool) -> some View {
+        let freshCell = UsageTokenBreakdownCell(
+            label: l10n.usageTokenBreakdownFreshInput,
+            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalInputTokens),
+            exactValue: UsageViewModel.formatExactInteger(metrics.totalInputTokens),
+            isDark: isDark
+        )
+        let outputCell = UsageTokenBreakdownCell(
+            label: l10n.usageTokenBreakdownOutput,
+            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalOutputTokens),
+            exactValue: UsageViewModel.formatExactInteger(metrics.totalOutputTokens),
+            isDark: isDark
+        )
+        let cacheWriteCell = UsageTokenBreakdownCell(
+            label: l10n.usageTokenBreakdownCacheWrite,
+            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalCacheWriteTokens),
+            exactValue: UsageViewModel.formatExactInteger(metrics.totalCacheWriteTokens),
+            isDark: isDark
+        )
+        let cacheReadCell = UsageTokenBreakdownCell(
+            label: l10n.usageTokenBreakdownCacheRead,
+            compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalCacheReadTokens),
+            exactValue: UsageViewModel.formatExactInteger(metrics.totalCacheReadTokens),
+            isDark: isDark
+        )
+
+        if gridLayout == .twoByTwo {
+            VStack(spacing: 4) {
+                HStack(spacing: 0) {
+                    freshCell
+                    UsageVerticalHairline(isDark: isDark, height: 32)
+                    outputCell
+                }
+                Rectangle()
+                    .fill(HimalayaColor.borderSubtle(isDark))
+                    .frame(height: 1)
+                    .padding(.horizontal, 8)
+                HStack(spacing: 0) {
+                    cacheWriteCell
+                    UsageVerticalHairline(isDark: isDark, height: 32)
+                    cacheReadCell
+                }
+            }
+        } else {
+            HStack(spacing: 0) {
+                freshCell
+                UsageVerticalHairline(isDark: isDark)
+                outputCell
+                UsageVerticalHairline(isDark: isDark)
+                cacheWriteCell
+                UsageVerticalHairline(isDark: isDark)
+                cacheReadCell
+            }
+        }
+    }
+}
+
+private struct UsageCompactKPIItem: View {
+    let label: String
+    let value: String
+    let valueColor: Color
+    let isDark: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(label)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                .lineLimit(1)
+                .minimumScaleFactor(0.84)
+            Text(verbatim: value)
+                .font(.system(size: 15, weight: .semibold))
+                .monospacedDigit()
+                .foregroundStyle(valueColor)
+                .lineLimit(1)
+                .minimumScaleFactor(0.72)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 3)
+        .frame(maxWidth: .infinity, alignment: .leading)
     }
 }
 
@@ -688,7 +1125,7 @@ private struct UsageHeroMetricTileButton: View {
                     .contentTransition(reduceMotion ? .identity : .numericText())
                     .foregroundStyle(primaryColor)
                     .lineLimit(1)
-                    .minimumScaleFactor(0.78)
+                    .minimumScaleFactor(0.72)
             }
             .padding(.horizontal, 9)
             .padding(.vertical, 6)
@@ -786,6 +1223,7 @@ private struct UsageTokenBreakdownCell: View {
                 .monospacedDigit()
                 .foregroundStyle(HimalayaColor.textPrimary(isDark))
                 .lineLimit(1)
+                .minimumScaleFactor(0.72)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
@@ -796,19 +1234,25 @@ private struct UsageTokenBreakdownCell: View {
 
 private struct UsageVerticalHairline: View {
     let isDark: Bool
+    var height: CGFloat = 38
 
     var body: some View {
         Rectangle()
             .fill(HimalayaColor.borderSubtle(isDark))
-            .frame(width: 1, height: 38)
+            .frame(width: 1, height: height)
     }
 }
 
 // MARK: - Per-Model Telemetry Table (DisplayLink-Safe Pure Snapshot Rows)
 
 private enum UsageTableColumns {
-    static let compactThreshold: CGFloat = 480
+    /// Must stay strictly above the 5-column unbreakable sum (~496pt) so narrow viewports
+    /// (including 640×560 with collapsed 76pt or expanded 208pt sidebar) deterministically collapse
+    /// to the 3-column compact layout (~312pt) instead of deadlocking in a minWidth feedback loop.
+    static let compactThreshold: CGFloat = 520
+    static let compactHysteresisHalfBand: CGFloat = 7
     static let modelMinWidth: CGFloat = 140
+    static let compactModelMinWidth: CGFloat = 104
     static let speedWidth: CGFloat = 86
     static let cacheWidth: CGFloat = 66
     static let tokensWidth: CGFloat = 100
@@ -828,6 +1272,9 @@ private struct UsageModelsTableContainerView: View {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.controlActiveState) private var controlActiveState
 
+    @State private var toolbarLayout: UsageToolbarRowLayout = .singleRow
+    @State private var hasMeasuredToolbarWidth = false
+
     var body: some View {
         let isDark = colorScheme == .dark
         let isRequestsTab = viewModel.activeTab == .requests
@@ -838,17 +1285,46 @@ private struct UsageModelsTableContainerView: View {
             HimalayaSegmentedOption(.models, title: "\(l10n.usageTabModelsShortTitle) (\(modelCount))")
         ]
 
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                HimalayaSegmentedControl(
-                    options: tabOptions,
-                    selection: $viewModel.activeTab
-                )
+        VStack(alignment: .leading, spacing: HimalayaPageMetrics.toolbarSpacing) {
+            ZStack(alignment: .leading) {
+                if toolbarLayout == .twoRows && isRequestsTab {
+                    VStack(alignment: .leading, spacing: 8) {
+                        HimalayaSegmentedControl(
+                            options: tabOptions,
+                            selection: $viewModel.activeTab
+                        )
 
-                Spacer(minLength: 8)
+                        UsageRequestsFilterClusterView(viewModel: viewModel, l10n: l10n)
+                    }
+                } else {
+                    HStack(spacing: 8) {
+                        HimalayaSegmentedControl(
+                            options: tabOptions,
+                            selection: $viewModel.activeTab
+                        )
 
-                if isRequestsTab {
-                    UsageRequestsFilterClusterView(viewModel: viewModel, l10n: l10n)
+                        Spacer(minLength: 8)
+
+                        if isRequestsTab {
+                            UsageRequestsFilterClusterView(viewModel: viewModel, l10n: l10n)
+                        }
+                    }
+                }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                guard width > 0 else { return }
+                let next: UsageToolbarRowLayout
+                if hasMeasuredToolbarWidth {
+                    next = UsageToolbarRowLayout.classify(width: width, current: toolbarLayout)
+                } else {
+                    hasMeasuredToolbarWidth = true
+                    next = UsageToolbarRowLayout.classify(width: width)
+                }
+                if toolbarLayout != next {
+                    toolbarLayout = next
                 }
             }
 
@@ -860,7 +1336,7 @@ private struct UsageModelsTableContainerView: View {
                     theme: theme,
                     isWindowActive: controlActiveState != .inactive
                 )
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .transaction(value: viewModel.activeTab) { transaction in
                     transaction.animation = nil
                     transaction.disablesAnimations = true
@@ -877,7 +1353,11 @@ private struct UsageModelsTableContainerView: View {
                 }
             }
         }
-        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .frame(
+            maxWidth: .infinity,
+            maxHeight: isRequestsTab ? .infinity : nil,
+            alignment: .topLeading
+        )
     }
 }
 
@@ -1352,42 +1832,43 @@ private struct UsageRequestsCardContentView: View {
         let hasAnyInWindow = viewModel.hasRequestsInWindow
         let isFiltering = viewModel.requestQueryState.isFiltering
         let orderedColumns = UsageRequestTableColumns.orderedVisibleColumns(from: viewModel.visibleRequestColumns)
-        let idealTableHeight = min(
-            max(
-                CGFloat(requests.count) * tableLayoutMode.rowHeight
-                    + UsageRequestTableColumns.headerHeight
-                    + 6,
-                190
-            ),
-            480
-        )
 
         ConcentricCard {
             if !hasAnyInWindow {
-                UsageModelsEmptyStateView(
-                    viewModel: viewModel,
-                    l10n: l10n,
-                    isDark: isDark
-                )
+                VStack {
+                    Spacer(minLength: 0)
+                    UsageModelsEmptyStateView(
+                        viewModel: viewModel,
+                        l10n: l10n,
+                        isDark: isDark
+                    )
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .transition(.identity)
             } else {
                 VStack(alignment: .leading, spacing: 0) {
                     if requests.isEmpty && !isFiltering {
-                        HimalayaEmptyStateView(
-                            kind: .filtered,
-                            title: l10n.usageEmptyRequestsFiltered,
-                            actionTitle: l10n.usageResetFilter,
-                            actionSystemImage: "line.3.horizontal.decrease.circle"
-                        ) {
-                            viewModel.resetRequestFilters()
-                        } icon: {
-                            UsageModuleMark(size: 20, isSelected: false)
+                        VStack {
+                            Spacer(minLength: 0)
+                            HimalayaEmptyStateView(
+                                kind: .filtered,
+                                title: l10n.usageEmptyRequestsFiltered,
+                                actionTitle: l10n.usageResetFilter,
+                                actionSystemImage: "line.3.horizontal.decrease.circle"
+                            ) {
+                                viewModel.resetRequestFilters()
+                            } icon: {
+                                UsageModuleMark(size: 20, isSelected: false)
+                            }
+                            Spacer(minLength: 0)
                         }
-                        .frame(maxWidth: .infinity, minHeight: 180)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                         .transition(.identity)
                     } else if requests.isEmpty {
                         Color.clear
-                            .frame(maxWidth: .infinity, minHeight: 180)
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .transition(.identity)
                     } else {
                         UsageRequestTableView(
@@ -1421,8 +1902,8 @@ private struct UsageRequestsCardContentView: View {
                                 viewModel.fastRowIndexInFilteredRequests(for: key)
                             }
                         )
-                        .frame(maxWidth: .infinity)
-                        .frame(height: idealTableHeight)
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                        .clipped()
                         .transition(.identity)
 
                         HimalayaRowDivider()
@@ -1439,7 +1920,7 @@ private struct UsageRequestsCardContentView: View {
                         .padding(.bottom, 2)
                     }
                 }
-                .frame(maxWidth: .infinity, alignment: .topLeading)
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
                 .onGeometryChange(for: UsageRequestTableLayoutMode.self) { proxy in
                     UsageRequestTableColumns.layoutMode(
                         for: orderedColumns,
@@ -1452,6 +1933,7 @@ private struct UsageRequestsCardContentView: View {
                 }
             }
         }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         .transaction(value: viewModel.requestDataRevision) { transaction in
             transaction.animation = nil
             transaction.disablesAnimations = true
@@ -1546,6 +2028,7 @@ private struct UsageModelsTableSectionView: View {
     let onInspectModelRequests: @MainActor @Sendable (String) -> Void
 
     @State private var isCompactWidth = false
+    @State private var hasMeasuredWidth = false
 
     var body: some View {
         let compact = isCompactWidth
@@ -1576,9 +2059,22 @@ private struct UsageModelsTableSectionView: View {
                 }
             }
         }
-        .onGeometryChange(for: Bool.self) { proxy in
-            proxy.size.width > 0 && proxy.size.width < UsageTableColumns.compactThreshold
-        } action: { nextCompact in
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let nextCompact: Bool
+            if hasMeasuredWidth {
+                if isCompactWidth {
+                    nextCompact = width < (UsageTableColumns.compactThreshold + UsageTableColumns.compactHysteresisHalfBand)
+                } else {
+                    nextCompact = width < (UsageTableColumns.compactThreshold - UsageTableColumns.compactHysteresisHalfBand)
+                }
+            } else {
+                hasMeasuredWidth = true
+                nextCompact = width < UsageTableColumns.compactThreshold
+            }
             if isCompactWidth != nextCompact {
                 isCompactWidth = nextCompact
             }
@@ -1613,7 +2109,11 @@ private struct UsageTableHeaderRowView: View {
                     onSelectSort(.requestsDescending)
                 }
             }
-            .frame(minWidth: UsageTableColumns.modelMinWidth, maxWidth: .infinity, alignment: .leading)
+            .frame(
+                minWidth: isCompactWidth ? UsageTableColumns.compactModelMinWidth : UsageTableColumns.modelMinWidth,
+                maxWidth: .infinity,
+                alignment: .leading
+            )
 
             if !isCompactWidth {
                 UsageSortHeaderButton(
@@ -1770,47 +2270,14 @@ private struct UsageModelRowView: View, Equatable {
             }
 
             HStack(spacing: UsageTableColumns.spacing) {
-                // Column 1: Model display name & provenance/requests subtitle (minWidth >= 140pt)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text(verbatim: row.displayName)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    HStack(spacing: 5) {
-                        Text(verbatim: row.requestsSubtitle)
-                            .font(.system(size: 10.5, weight: .medium))
-                            .monospacedDigit()
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                            .lineLimit(1)
-
-                        if row.isUnpriced {
-                            HStack(spacing: 3) {
-                                Circle()
-                                    .fill(HimalayaColor.statusAmber(isDark))
-                                    .frame(width: 5, height: 5)
-                                Text(verbatim: row.unpricedShortLabel)
-                                    .font(.system(size: 10, weight: .semibold))
-                                    .foregroundStyle(HimalayaColor.statusAmber(isDark))
-                                    .lineLimit(1)
-                            }
-                        } else if row.hasHistoricalRateBadge {
-                            Text(verbatim: "· \(row.provenanceShortText)")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                                .lineLimit(1)
-                        }
-                    }
-                }
-                .frame(minWidth: UsageTableColumns.modelMinWidth, maxWidth: .infinity, alignment: .leading)
-                .contentShape(Rectangle())
-                .help(drillDownHelp)
-                .onTapGesture {
-                    guard let onInspectRequests else { return }
-                    HimalayaHaptics.snap()
-                    onInspectRequests(row.id)
-                }
+                // Column 1: Model display name & provenance/requests subtitle (minWidth >= 140pt, keyboard-focusable Button)
+                UsageModelRowDrillDownButton(
+                    row: row,
+                    isDark: isDark,
+                    isCompactWidth: isCompactWidth,
+                    drillDownHelp: drillDownHelp,
+                    onInspectRequests: onInspectRequests
+                )
 
                 if !isCompactWidth {
                     // Column 2: CC Switch Estimated Speed + Median First-Token Time
@@ -1889,6 +2356,86 @@ private struct UsageModelRowView: View, Equatable {
             .frame(minHeight: HimalayaControlHeight.rowMin)
         }
         .transition(.identity)
+    }
+}
+
+private struct UsageModelRowDrillDownButton: View {
+    let row: UsageModelRowSnapshot
+    let isDark: Bool
+    let isCompactWidth: Bool
+    let drillDownHelp: String
+    let onInspectRequests: (@MainActor @Sendable (String) -> Void)?
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+
+        Button {
+            guard let onInspectRequests else { return }
+            HimalayaHaptics.snap()
+            onInspectRequests(row.id)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                Text(verbatim: row.displayName)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                HStack(spacing: 5) {
+                    Text(verbatim: row.requestsSubtitle)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .lineLimit(1)
+
+                    if row.isUnpriced {
+                        HStack(spacing: 3) {
+                            Circle()
+                                .fill(HimalayaColor.statusAmber(isDark))
+                                .frame(width: 5, height: 5)
+                            Text(verbatim: row.unpricedShortLabel)
+                                .font(.system(size: 10, weight: .semibold))
+                                .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                                .lineLimit(1)
+                        }
+                    } else if row.hasHistoricalRateBadge {
+                        Text(verbatim: "· \(row.provenanceShortText)")
+                            .font(.system(size: 10, weight: .medium))
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            .lineLimit(1)
+                    }
+                }
+            }
+            .padding(.horizontal, 4)
+            .padding(.vertical, 4)
+            .frame(
+                minWidth: isCompactWidth ? UsageTableColumns.compactModelMinWidth : UsageTableColumns.modelMinWidth,
+                maxWidth: .infinity,
+                alignment: .leading
+            )
+            .background(
+                isHovered && onInspectRequests != nil ? HimalayaColor.hoverNeutral(isDark) : Color.clear,
+                in: shape
+            )
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .disabled(onInspectRequests == nil)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .accessibilityLabel("\(row.displayName), \(row.requestsSubtitle)")
+        .help(drillDownHelp)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
     }
 }
 

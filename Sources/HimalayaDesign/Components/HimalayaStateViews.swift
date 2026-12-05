@@ -178,11 +178,55 @@ public struct HimalayaErrorCardView: View {
         self.onRetry = onRetry
     }
 
-    private var hasDetails: Bool {
-        if let details {
-            return !details.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    public nonisolated static let inlineExpandCharacterThreshold: Int = 120
+
+    public enum ExpandableMode: Equatable, Sendable {
+        case none
+        case expandSummaryInPlace
+        case separateDetailsBox(String)
+    }
+
+    public struct ContentResolution: Equatable, Sendable {
+        public let mode: ExpandableMode
+        public let copyPayload: String
+
+        public var canExpand: Bool {
+            mode != .none
         }
-        return false
+    }
+
+    /// Resolves progressive-disclosure expansion and deduplicated clipboard payload:
+    /// - Distinct non-empty `details` renders in an expandable monospaced detail box.
+    /// - When `details` is `nil`/empty or duplicates `summary`, long (`> 120` chars) or multi-line
+    ///   summaries still expand in-place without duplicating text or silently truncating at 3 lines.
+    public nonisolated static func resolveContent(
+        summary: String,
+        details: String?
+    ) -> ContentResolution {
+        let trimmedSummary = summary.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedDetails = details?.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let details, let trimmedDetails, !trimmedDetails.isEmpty, trimmedDetails != trimmedSummary {
+            let payload = trimmedSummary.isEmpty ? details : "\(summary)\n\n\(details)"
+            return ContentResolution(
+                mode: .separateDetailsBox(details),
+                copyPayload: payload
+            )
+        }
+
+        let isLongOrMultilineSummary = trimmedSummary.count > inlineExpandCharacterThreshold
+            || summary.contains("\n")
+            || summary.contains("\r")
+        if isLongOrMultilineSummary {
+            return ContentResolution(
+                mode: .expandSummaryInPlace,
+                copyPayload: summary
+            )
+        }
+
+        return ContentResolution(
+            mode: .none,
+            copyPayload: summary
+        )
     }
 
     public var body: some View {
@@ -191,6 +235,8 @@ public struct HimalayaErrorCardView: View {
         let red = HimalayaColor.statusRed(isDark)
         let cardShape = RoundedRectangle(cornerRadius: HimalayaRadius.control + 3, style: .continuous)
         let codeShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
+        let resolution = Self.resolveContent(summary: summary, details: details)
+        let isExpandedInPlace = detailsPhase == .expanded && resolution.mode == .expandSummaryInPlace
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .top, spacing: 10) {
@@ -206,12 +252,22 @@ public struct HimalayaErrorCardView: View {
                             .foregroundStyle(HimalayaColor.textPrimary(isDark))
                             .lineLimit(1)
                     }
-                    Text(summary)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .lineSpacing(2)
-                        .lineLimit(3)
-                        .fixedSize(horizontal: false, vertical: true)
+                    if isExpandedInPlace {
+                        Text(summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineSpacing(2)
+                            .lineLimit(nil)
+                            .textSelection(.enabled)
+                            .fixedSize(horizontal: false, vertical: true)
+                    } else {
+                        Text(summary)
+                            .font(.system(size: 12))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineSpacing(2)
+                            .lineLimit(3)
+                            .fixedSize(horizontal: false, vertical: true)
+                    }
                 }
 
                 Spacer(minLength: 6)
@@ -224,9 +280,9 @@ public struct HimalayaErrorCardView: View {
                 )
             }
 
-            if hasDetails || (retryTitle != nil && onRetry != nil) {
+            if resolution.canExpand || (retryTitle != nil && onRetry != nil) {
                 HStack(spacing: 8) {
-                    if hasDetails {
+                    if resolution.canExpand {
                         HimalayaSecondaryButton(
                             detailsPhase == .expanded ? hideDetailsLabel : showDetailsLabel,
                             systemImage: detailsPhase == .expanded ? "chevron.up" : "chevron.down",
@@ -247,9 +303,9 @@ public struct HimalayaErrorCardView: View {
                 }
             }
 
-            if detailsPhase == .expanded, let details, !details.isEmpty {
+            if detailsPhase == .expanded, case .separateDetailsBox(let detailText) = resolution.mode {
                 HimalayaScrollView(.vertical, indicators: .overlay) {
-                    Text(verbatim: details)
+                    Text(verbatim: detailText)
                         .font(.system(size: 11.5, weight: .regular, design: .monospaced))
                         .foregroundStyle(HimalayaColor.textSecondary(isDark))
                         .textSelection(.enabled)
@@ -291,12 +347,7 @@ public struct HimalayaErrorCardView: View {
         if let onCopy {
             onCopy()
         } else {
-            let payload: String
-            if let details, !details.isEmpty {
-                payload = "\(summary)\n\n\(details)"
-            } else {
-                payload = summary
-            }
+            let payload = Self.resolveContent(summary: summary, details: details).copyPayload
             let pasteboard = NSPasteboard.general
             pasteboard.clearContents()
             pasteboard.setString(payload, forType: .string)
@@ -354,6 +405,31 @@ public struct HimalayaPermissionGuideView: View {
         string: "x-apple.systempreferences:com.apple.preference.security?Privacy_AllFiles"
     )!
 
+    public enum ActionRowLayout: Equatable, Sendable {
+        case inline
+        case stacked
+
+        public static let stackedBreakpoint: CGFloat = 460
+        public static let hysteresis: CGFloat = 14
+
+        public nonisolated static func classify(
+            width: CGFloat,
+            current: ActionRowLayout? = nil
+        ) -> ActionRowLayout {
+            guard width > 0 else { return current ?? .inline }
+            guard let current else {
+                return width < stackedBreakpoint ? .stacked : .inline
+            }
+            let half = hysteresis / 2.0
+            switch current {
+            case .inline:
+                return width < (stackedBreakpoint - half) ? .stacked : .inline
+            case .stacked:
+                return width >= (stackedBreakpoint + half) ? .inline : .stacked
+            }
+        }
+    }
+
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
@@ -367,6 +443,9 @@ public struct HimalayaPermissionGuideView: View {
     public let onOpenSettings: (() -> Void)?
     public let onRevealApp: (() -> Void)?
     public let onRecheck: (() -> Void)?
+
+    @State private var actionRowLayout: ActionRowLayout = .inline
+    @State private var hasMeasuredWidth = false
 
     public init(
         title: String,
@@ -433,28 +512,74 @@ public struct HimalayaPermissionGuideView: View {
                 .padding(.leading, 2)
             }
 
-            HStack(spacing: 8) {
-                HimalayaPrimaryButton(
-                    openSettingsTitle,
-                    systemImage: "gearshape",
-                    action: handleOpenSettings
-                )
-
-                HimalayaSecondaryButton(
-                    revealAppTitle,
-                    systemImage: "folder",
-                    action: handleRevealApp
-                )
-
-                if let recheckTitle, let onRecheck {
-                    Spacer(minLength: 4)
-                    HimalayaSecondaryButton(
-                        recheckTitle,
-                        systemImage: "arrow.clockwise",
-                        isLoading: isRechecking,
-                        action: onRecheck
+            if actionRowLayout == .stacked {
+                VStack(alignment: .leading, spacing: 8) {
+                    HimalayaPrimaryButton(
+                        openSettingsTitle,
+                        systemImage: "gearshape",
+                        fullWidth: true,
+                        action: handleOpenSettings
                     )
+
+                    HStack(spacing: 8) {
+                        HimalayaSecondaryButton(
+                            revealAppTitle,
+                            systemImage: "folder",
+                            fullWidth: recheckTitle == nil || onRecheck == nil,
+                            action: handleRevealApp
+                        )
+
+                        if let recheckTitle, let onRecheck {
+                            Spacer(minLength: 4)
+                            HimalayaSecondaryButton(
+                                recheckTitle,
+                                systemImage: "arrow.clockwise",
+                                isLoading: isRechecking,
+                                action: onRecheck
+                            )
+                        }
+                    }
                 }
+            } else {
+                HStack(spacing: 8) {
+                    HimalayaPrimaryButton(
+                        openSettingsTitle,
+                        systemImage: "gearshape",
+                        action: handleOpenSettings
+                    )
+
+                    HimalayaSecondaryButton(
+                        revealAppTitle,
+                        systemImage: "folder",
+                        action: handleRevealApp
+                    )
+
+                    if let recheckTitle, let onRecheck {
+                        Spacer(minLength: 4)
+                        HimalayaSecondaryButton(
+                            recheckTitle,
+                            systemImage: "arrow.clockwise",
+                            isLoading: isRechecking,
+                            action: onRecheck
+                        )
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let nextLayout: ActionRowLayout
+            if hasMeasuredWidth {
+                nextLayout = ActionRowLayout.classify(width: width, current: actionRowLayout)
+            } else {
+                hasMeasuredWidth = true
+                nextLayout = ActionRowLayout.classify(width: width)
+            }
+            if actionRowLayout != nextLayout {
+                actionRowLayout = nextLayout
             }
         }
         .padding(14)

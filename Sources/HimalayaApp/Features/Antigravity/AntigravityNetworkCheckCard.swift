@@ -63,7 +63,7 @@ public struct AntigravityNetworkCheckCard: View {
         }
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(index: "01", title: l10n.sectionNetworkDiagnostics)
+            HimalayaSectionHeader(l10n.sectionNetworkDiagnostics)
 
             ConcentricCard {
                 verdictSummaryRow(isDark: isDark, isRunningRevealed: isRunningRevealed)
@@ -472,6 +472,27 @@ private struct DiagnosticChecklistRowItem: View {
     }
 }
 
+private enum DiagnosticRowWidthTier: Equatable, Sendable {
+    case wide
+    case narrow
+
+    static let breakpoint: CGFloat = 420
+    static let hysteresisHalfBand: CGFloat = 7
+
+    static func classify(width: CGFloat) -> DiagnosticRowWidthTier {
+        width < breakpoint ? .narrow : .wide
+    }
+
+    static func classify(width: CGFloat, current: DiagnosticRowWidthTier) -> DiagnosticRowWidthTier {
+        switch current {
+        case .wide:
+            return width < (breakpoint - hysteresisHalfBand) ? .narrow : .wide
+        case .narrow:
+            return width >= (breakpoint + hysteresisHalfBand) ? .wide : .narrow
+        }
+    }
+}
+
 private struct DiagnosticChecklistRowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
@@ -486,6 +507,9 @@ private struct DiagnosticChecklistRowView: View {
     let onToggleIPMask: @MainActor @Sendable () -> Void
     let onCopyIP: @MainActor @Sendable (String) -> Void
     let onContextAction: @MainActor @Sendable (DiagnosticsRowActionKind) -> Void
+
+    @State private var widthTier: DiagnosticRowWidthTier = .wide
+    @State private var hasMeasuredWidth = false
 
     nonisolated init(
         probe: DiagnosticProbeID,
@@ -513,32 +537,74 @@ private struct DiagnosticChecklistRowView: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let isNarrowEgressFailure: Bool = {
+            guard widthTier == .narrow, probe == .egressGeo, case .finished(let result) = phase else {
+                return false
+            }
+            return result.severity == .fail
+        }()
 
-        HStack(spacing: 10) {
-            LeadingIndicatorSlot(
-                idleContent: idleIndicatorContent(isDark: isDark),
-                isLoading: phase == .running,
-                isConfirmed: false,
-                checkmarkSize: 12,
-                checkmarkColor: HimalayaColor.statusGreen(isDark),
-                spinnerTint: theme.accent,
-                trailingSpacing: 0
-            )
+        ZStack(alignment: .leading) {
+            if isNarrowEgressFailure, case .finished(let result) = phase {
+                DiagnosticNarrowEgressFailureRow(
+                    title: l10n.diagProbeTitle(probe),
+                    helpText: l10n.diagProbeIdleHint(probe, endpoint: endpoint),
+                    result: result,
+                    idleContent: idleIndicatorContent(isDark: isDark),
+                    isIPRevealed: isIPRevealed,
+                    isIPCopyConfirmed: isIPCopyConfirmed,
+                    isBusy: isBusy,
+                    isDark: isDark,
+                    accentColor: theme.accent,
+                    l10n: l10n,
+                    onToggleIPMask: onToggleIPMask,
+                    onCopyIP: onCopyIP,
+                    onOpenDetails: { onContextAction(.openDetails) }
+                )
+            } else {
+                HStack(spacing: 10) {
+                    LeadingIndicatorSlot(
+                        idleContent: idleIndicatorContent(isDark: isDark),
+                        isLoading: phase == .running,
+                        isConfirmed: false,
+                        checkmarkSize: 12,
+                        checkmarkColor: HimalayaColor.statusGreen(isDark),
+                        spinnerTint: theme.accent,
+                        trailingSpacing: 0
+                    )
 
-            Text(l10n.diagProbeTitle(probe))
-                .font(.system(size: 13, weight: .medium))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                .lineLimit(1)
-                .truncationMode(.tail)
-                .layoutPriority(1)
-                .help(l10n.diagProbeIdleHint(probe, endpoint: endpoint))
+                    Text(l10n.diagProbeTitle(probe))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .layoutPriority(1)
+                        .help(l10n.diagProbeIdleHint(probe, endpoint: endpoint))
 
-            Spacer(minLength: 8)
+                    Spacer(minLength: 8)
 
-            trailingSlot(isDark: isDark)
+                    trailingSlot(isDark: isDark)
+                }
+                .padding(.horizontal, 4)
+                .frame(height: HimalayaControlHeight.rowMin)
+            }
         }
-        .padding(.horizontal, 4)
-        .frame(height: HimalayaControlHeight.rowMin)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            let next: DiagnosticRowWidthTier
+            if hasMeasuredWidth {
+                next = DiagnosticRowWidthTier.classify(width: width, current: widthTier)
+            } else {
+                hasMeasuredWidth = true
+                next = DiagnosticRowWidthTier.classify(width: width)
+            }
+            if widthTier != next {
+                widthTier = next
+            }
+        }
     }
 
     private func idleIndicatorContent(isDark: Bool) -> LeadingIndicatorIdleContent {
@@ -682,6 +748,85 @@ private struct DiagnosticChecklistRowView: View {
                 action: onToggleIPMask
             )
         }
+    }
+}
+
+// MARK: - Narrow-Viewport Egress Geo Failure Row (< 420pt Deterministic Wrap)
+
+private struct DiagnosticNarrowEgressFailureRow: View {
+    let title: String
+    let helpText: String
+    let result: DiagnosticProbeResult
+    let idleContent: LeadingIndicatorIdleContent
+    let isIPRevealed: Bool
+    let isIPCopyConfirmed: Bool
+    let isBusy: Bool
+    let isDark: Bool
+    let accentColor: Color
+    let l10n: L10n
+    let onToggleIPMask: @MainActor @Sendable () -> Void
+    let onCopyIP: @MainActor @Sendable (String) -> Void
+    let onOpenDetails: @MainActor () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 10) {
+                LeadingIndicatorSlot(
+                    idleContent: idleContent,
+                    isLoading: false,
+                    isConfirmed: false,
+                    checkmarkSize: 12,
+                    checkmarkColor: HimalayaColor.statusGreen(isDark),
+                    spinnerTint: accentColor,
+                    trailingSpacing: 0
+                )
+
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .help(helpText)
+
+                Spacer(minLength: 6)
+
+                Text(verbatim: result.summary)
+                    .font(.system(size: 12, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.statusRed(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(result.summary)
+            }
+
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+
+                if let rawIP = result.egressIP, !rawIP.isEmpty {
+                    let displayIP = isIPRevealed ? rawIP : NetworkDiagnosticsService.maskEgressIP(rawIP)
+                    HStack(spacing: 4) {
+                        EgressIPCopyButton(
+                            displayText: displayIP,
+                            helpText: l10n.diagCopyIPHelp,
+                            isConfirmed: isIPCopyConfirmed
+                        ) {
+                            onCopyIP(displayIP)
+                        }
+
+                        HimalayaIconButton(
+                            systemImage: isIPRevealed ? "eye.slash" : "eye",
+                            helpText: isIPRevealed ? l10n.diagMaskIPHelp : l10n.diagRevealIPHelp,
+                            action: onToggleIPMask
+                        )
+                    }
+                }
+
+                HimalayaSecondaryButton(l10n.showDetails, isDisabled: isBusy, action: onOpenDetails)
+            }
+        }
+        .padding(.horizontal, 4)
+        .padding(.vertical, 8)
+        .frame(maxWidth: .infinity, minHeight: HimalayaControlHeight.rowMin, alignment: .leading)
     }
 }
 
