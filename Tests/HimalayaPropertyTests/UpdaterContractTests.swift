@@ -913,6 +913,71 @@ struct UpdaterContractTests {
             currentTeamIdentifier: nil,
             candidateTeamIdentifier: "not set"
         )
+
+        // 6. Certificate Authority parity (when TeamID is absent) & non-ad-hoc downgrade protection
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: "dev.himalaya.app",
+            candidateBundleIdentifier: "dev.himalaya.app",
+            currentTeamIdentifier: nil,
+            candidateTeamIdentifier: nil,
+            currentSigningAuthority: "Software Signing",
+            candidateSigningAuthority: "Software Signing",
+            currentIsAdHoc: false,
+            candidateIsAdHoc: false
+        )
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Signing authority mismatch: expected Software Signing, got Evil CA"
+        )) {
+            try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                currentBundleIdentifier: "dev.himalaya.app",
+                candidateBundleIdentifier: "dev.himalaya.app",
+                currentTeamIdentifier: nil,
+                candidateTeamIdentifier: nil,
+                currentSigningAuthority: "Software Signing",
+                candidateSigningAuthority: "Evil CA",
+                currentIsAdHoc: false,
+                candidateIsAdHoc: false
+            )
+        }
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Signing mode mismatch: cannot downgrade certificate-signed app (Software Signing) to ad-hoc signature"
+        )) {
+            try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                currentBundleIdentifier: "dev.himalaya.app",
+                candidateBundleIdentifier: "dev.himalaya.app",
+                currentTeamIdentifier: nil,
+                candidateTeamIdentifier: nil,
+                currentSigningAuthority: "Software Signing",
+                candidateSigningAuthority: nil,
+                currentIsAdHoc: false,
+                candidateIsAdHoc: true
+            )
+        }
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Signing mode mismatch: cannot downgrade non-ad-hoc signed app to ad-hoc signature"
+        )) {
+            try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+                currentBundleIdentifier: "dev.himalaya.app",
+                candidateBundleIdentifier: "dev.himalaya.app",
+                currentTeamIdentifier: nil,
+                candidateTeamIdentifier: nil,
+                currentSigningAuthority: nil,
+                candidateSigningAuthority: nil,
+                currentIsAdHoc: false,
+                candidateIsAdHoc: true
+            )
+        }
+        // Upgrading from ad-hoc to certificate-signed or Team-signed remains permitted
+        try GitHubReleaseUpdater.validateUpdateSigningIdentity(
+            currentBundleIdentifier: "dev.himalaya.app",
+            candidateBundleIdentifier: "dev.himalaya.app",
+            currentTeamIdentifier: nil,
+            candidateTeamIdentifier: "TEAM123456",
+            currentSigningAuthority: nil,
+            candidateSigningAuthority: "Developer ID Application: Himalaya",
+            currentIsAdHoc: true,
+            candidateIsAdHoc: false
+        )
     }
 
     // MARK: - DMG Plist Parsing & Atomic Swap Script Contract
@@ -1253,6 +1318,211 @@ struct UpdaterContractTests {
             try fm.attributesOfItem(atPath: liveApp.path)[.modificationDate] as? Date
         )
         #expect(afterMtime > beforeMtime, "Expected sync-on-quit swap to refresh target bundle mtime")
+    }
+
+    @Test("Sync-on-quit signature verification enforces <= 3.0s timeout budget, accepts valid same-origin ad-hoc bundles, and fails closed on tampered binary/resources or identity mismatch")
+    func syncOnQuitSignatureBudgetAndFailClosedContracts() throws {
+        // 1. Explicit timeout budget guard: prevents regression back to 5s + 3s + 3s = 11s serial blocking
+        #expect(GitHubReleaseUpdater.syncCodeSignatureVerificationTimeoutSeconds > 0)
+        #expect(GitHubReleaseUpdater.syncCodeSignatureVerificationTimeoutSeconds <= 3.0)
+
+        let fm = FileManager.default
+        let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-sync-sig-\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? fm.removeItem(at: tempDir) }
+
+        let liveApp = tempDir.appendingPathComponent("Himalaya.app", isDirectory: true)
+        try makeSignedMinimalApp(
+            at: liveApp,
+            version: "0.5.1",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let originalLiveHashes = try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp)
+
+        // 2. Tampered Mach-O executable (with recomputed manifest so verifyCodeSignatureSync is provably the rejecting gate)
+        let binTamperRoot = tempDir.appendingPathComponent("staged-bin-tamper", isDirectory: true)
+        let binTamperApp = binTamperRoot.appendingPathComponent("bundles/v0.5.2-bin/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: binTamperApp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(
+            at: binTamperApp,
+            version: "0.5.2",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let tamperedBinaryURL = binTamperApp.appendingPathComponent("Contents/MacOS/Himalaya")
+        var binaryBytes = try Data(contentsOf: tamperedBinaryURL)
+        #expect(binaryBytes.count > 4096)
+        binaryBytes[4096] ^= 0x55
+        try binaryBytes.write(to: tamperedBinaryURL)
+
+        #expect {
+            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: binTamperApp, currentBundleURL: liveApp)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
+            return false
+        }
+        let binTamperManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "1", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2-bin/Himalaya.app",
+            criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: binTamperApp)
+        )
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: binTamperManifest,
+            stagedAppURL: binTamperApp,
+            stagingRootURL: binTamperRoot,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
+        ))
+        #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
+        #expect(fm.fileExists(atPath: binTamperRoot.path))
+
+        // 3. Tampered resource & injected unsealed file (recomputed manifest so signature check rejects)
+        let resTamperRoot = tempDir.appendingPathComponent("staged-res-tamper", isDirectory: true)
+        let resTamperApp = resTamperRoot.appendingPathComponent("bundles/v0.5.2-res/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: resTamperApp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(
+            at: resTamperApp,
+            version: "0.5.2",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let payloadURL = resTamperApp.appendingPathComponent("Contents/Resources/payload.txt")
+        let originalPayload = try Data(contentsOf: payloadURL)
+        try Data("tampered-resource-payload".utf8).write(to: payloadURL)
+
+        #expect {
+            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: resTamperApp, currentBundleURL: liveApp)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
+            return false
+        }
+        let resTamperManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "2", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2-res/Himalaya.app",
+            criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: resTamperApp)
+        )
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: resTamperManifest,
+            stagedAppURL: resTamperApp,
+            stagingRootURL: resTamperRoot,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
+        ))
+        #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
+
+        // Restore payload and inject an unsealed extra resource file
+        try originalPayload.write(to: payloadURL)
+        let unsealedExtra = resTamperApp.appendingPathComponent("Contents/Resources/injected.txt")
+        try Data("unsealed".utf8).write(to: unsealedExtra)
+        #expect {
+            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: resTamperApp, currentBundleURL: liveApp)
+        } throws: { error in
+            if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
+            return false
+        }
+        let unsealedManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "3", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2-res/Himalaya.app",
+            criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: resTamperApp)
+        )
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: unsealedManifest,
+            stagedAppURL: resTamperApp,
+            stagingRootURL: resTamperRoot,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
+        ))
+        #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
+
+        // 4. Signing origin / BundleID mismatch (validly signed bundle with foreign BundleID)
+        let foreignRoot = tempDir.appendingPathComponent("staged-foreign", isDirectory: true)
+        let foreignApp = foreignRoot.appendingPathComponent("bundles/v0.5.2-foreign/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: foreignApp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(
+            at: foreignApp,
+            version: "0.5.2",
+            bundleIdentifier: "com.attacker.himalaya",
+            tempWorkDir: tempDir
+        )
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Bundle identifier mismatch: expected dev.himalaya.macos, got com.attacker.himalaya"
+        )) {
+            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: foreignApp, currentBundleURL: liveApp)
+        }
+        let foreignManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "4", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2-foreign/Himalaya.app",
+            criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: foreignApp)
+        )
+        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: foreignManifest,
+            stagedAppURL: foreignApp,
+            stagingRootURL: foreignRoot,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
+        ))
+        #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
+
+        // 5. Sealed Identifier vs Info.plist CFBundleIdentifier mismatch must fail closed
+        let mismatchedSealApp = tempDir.appendingPathComponent("MismatchedSeal.app", isDirectory: true)
+        try makeSignedMinimalApp(
+            at: mismatchedSealApp,
+            version: "0.5.2",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let resignResult = AsyncProcessRunner.runSync(
+            executable: URL(fileURLWithPath: "/usr/bin/codesign"),
+            arguments: ["--force", "--sign", "-", "--identifier", "com.evil.sealed", mismatchedSealApp.path],
+            timeout: .seconds(20)
+        )
+        #expect(resignResult.exitCode == 0, "codesign re-sign failed: \(resignResult.stderr)")
+        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+            "Sealed codesign Identifier (com.evil.sealed) does not match Info.plist CFBundleIdentifier (dev.himalaya.macos)"
+        )) {
+            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: mismatchedSealApp, currentBundleURL: liveApp)
+        }
+
+        // 6. Valid same-origin ad-hoc bundle passes in-process verification quickly and swaps atomically
+        let validRoot = tempDir.appendingPathComponent("staged-valid", isDirectory: true)
+        let validApp = validRoot.appendingPathComponent("bundles/v0.5.2-valid/Himalaya.app", isDirectory: true)
+        try fm.createDirectory(at: validApp.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try makeSignedMinimalApp(
+            at: validApp,
+            version: "0.5.2",
+            bundleIdentifier: "dev.himalaya.macos",
+            tempWorkDir: tempDir
+        )
+        let clock = ContinuousClock()
+        let elapsed = try clock.measure {
+            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: validApp, currentBundleURL: liveApp)
+        }
+        #expect(
+            elapsed < .seconds(GitHubReleaseUpdater.syncCodeSignatureVerificationTimeoutSeconds),
+            "Expected in-process verifyCodeSignatureSync to finish well within timeout budget, took \(elapsed)"
+        )
+
+        let validManifest = StagedUpdateManifest(
+            release: makeSampleRelease(tag: "v0.5.2"),
+            dmgSHA256: String(repeating: "5", count: 64),
+            stagedAppRelativePath: "bundles/v0.5.2-valid/Himalaya.app",
+            criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: validApp)
+        )
+        #expect(GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+            manifest: validManifest,
+            stagedAppURL: validApp,
+            stagingRootURL: validRoot,
+            currentBundleURL: liveApp,
+            currentVersionString: "0.5.1"
+        ))
+        let swappedPlist = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
+        #expect(swappedPlist.contains("<string>0.5.2</string>"))
+        #expect(!fm.fileExists(atPath: validRoot.path))
     }
 
     @Test("Process-wide Zero-Double-Swap mutex blocks duplicate and concurrent swaps for the same targetAppURL while releasing failed attempts")
