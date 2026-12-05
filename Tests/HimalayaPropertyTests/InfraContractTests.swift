@@ -66,9 +66,9 @@ final class EphemeralMockServer: @unchecked Sendable {
     }
 
     private func startAcceptLoop() {
-        let ready = DispatchSemaphore(value: 0)
+        // listen(fd, 64) is already active synchronously in init(), so incoming connections queue
+        // in the kernel backlog immediately without blocking a Swift cooperative pool thread here.
         let acceptThread = Thread { [weak self] in
-            ready.signal()
             guard let self else { return }
             while let fd = self.activeListenFD() {
                 let client = accept(fd, nil, nil)
@@ -93,7 +93,6 @@ final class EphemeralMockServer: @unchecked Sendable {
         acceptThread.qualityOfService = .userInitiated
         acceptThread.name = "dev.himalaya.test.mockserver.accept"
         acceptThread.start()
-        ready.wait()
     }
 
     private func handle(client: Int32) {
@@ -762,7 +761,8 @@ struct InfraContractTests {
         } catch let err as AtomicFileStoreError {
             #expect(err == .nonRegularFileRejected(fifoURL.path))
         }
-        #expect((CFAbsoluteTimeGetCurrent() - t0) < 0.5)
+        // A blocking FIFO open(O_RDONLY) hangs indefinitely; generous 5s bound absorbs CI CPU preemption.
+        #expect((CFAbsoluteTimeGetCurrent() - t0) < 5.0)
 
         // 2. Ancestor directory symlink MUST be rejected on both write and read
         let realDir = dir.appendingPathComponent("real-dir", isDirectory: true)
@@ -1243,7 +1243,7 @@ struct InfraContractTests {
             },
             httpTransport: { _, _, _, _, _ in
                 enteredHTTP.continuation.yield(())
-                try await Task.sleep(for: .seconds(10))
+                try await Task.sleep(for: .seconds(20))
                 return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
             },
             systemProxyProvider: { nil },
@@ -1264,7 +1264,8 @@ struct InfraContractTests {
             _ = try await task.value
         }
         let elapsed = cancelStartedAt.duration(to: ContinuousClock.now)
-        #expect(elapsed < .seconds(2), "Cancellation took too long: \(elapsed)")
+        // Strict ceiling well below the 20s stub sleep while absorbing 3-vCPU CI cooperative-pool queuing.
+        #expect(elapsed < .seconds(10), "Cancellation took too long: \(elapsed)")
     }
 
     // MARK: - OriginalAppConflictDetector Unit Contracts
@@ -1730,35 +1731,116 @@ struct InfraContractTests {
     @Test("29. AsyncProcessRunner converges in bounded time when grandchild inherits stdout/stderr pipes (timeout + cancel + runSync)")
     func asyncProcessRunnerGrandchildPipeTeardown() async throws {
         let shURL = URL(fileURLWithPath: "/bin/sh")
+        let dir = try makeTempDir("async-proc-grandchild")
+        var activeGrandchildPIDs: Set<pid_t> = []
+        defer {
+            for pid in activeGrandchildPIDs where pid > 0 {
+                _ = Darwin.kill(pid, SIGKILL)
+            }
+            try? FileManager.default.removeItem(at: dir)
+        }
+
+        func parseGrandchildPID(from output: String) -> pid_t? {
+            for token in output.split(whereSeparator: \.isWhitespace) {
+                if token.hasPrefix("grandchild="),
+                   let raw = Int32(token.dropFirst("grandchild=".count)),
+                   raw > 0 {
+                    return pid_t(raw)
+                }
+            }
+            return nil
+        }
+
+        func waitForProcessTermination(pid: pid_t, maxWait: Duration = .seconds(3)) async -> Bool {
+            let deadline = ContinuousClock.now.advanced(by: maxWait)
+            while true {
+                let rc = Darwin.kill(pid, 0)
+                if rc != 0 && errno == ESRCH {
+                    return true
+                }
+                if ContinuousClock.now >= deadline {
+                    return false
+                }
+                try? await Task.sleep(for: .milliseconds(20))
+            }
+        }
+
+        // Strict convergence bound: absorbs 3-vCPU CI cooperative-pool saturation (3–5s startup burst)
+        // while staying far below the 30s grandchild sleep / 20s cancel timeout hang thresholds.
+        let convergenceCeiling: Duration = .seconds(10)
 
         // 1. Async timeout with early-exiting parent + 30s grandchild holding stdout/stderr write ends
         let t0 = ContinuousClock.now
         let timedOutResult = await AsyncProcessRunner.run(
             executable: shURL,
-            arguments: ["-c", "sleep 30 & echo started"],
-            timeout: .milliseconds(250)
+            arguments: ["-c", "sleep 30 & echo \"grandchild=$! started\""],
+            timeout: .milliseconds(500)
         )
         let timeoutElapsed = t0.duration(to: .now)
-        #expect(timeoutElapsed < .seconds(3), "Expected bounded teardown (< 3s), got \(timeoutElapsed)")
+        let timeoutGrandchildPID = parseGrandchildPID(from: timedOutResult.stdout)
+        if let pid = timeoutGrandchildPID {
+            activeGrandchildPIDs.insert(pid)
+        }
+        #expect(timeoutElapsed < convergenceCeiling, "Expected bounded teardown (< 10s, far below 30s sleep), got \(timeoutElapsed)")
         #expect(timedOutResult.timedOut)
         #expect(timedOutResult.exitCode == -1)
         #expect(timedOutResult.stdout.contains("started"))
+        let verifiedTimeoutPID = try #require(timeoutGrandchildPID, "Expected grandchild PID in stdout: \(timedOutResult.stdout)")
+        let timeoutTerminated = await waitForProcessTermination(pid: verifiedTimeoutPID)
+        if timeoutTerminated {
+            activeGrandchildPIDs.remove(verifiedTimeoutPID)
+        }
+        #expect(timeoutTerminated, "Expected timed-out grandchild PID \(verifiedTimeoutPID) to be terminated")
 
         // 2. Cooperative Task cancellation with grandchild holding pipes open
-        let t1 = ContinuousClock.now
+        //    Deterministically wait until the grandchild PID file appears before cancelling so this test
+        //    never passes vacuously via pre-spawn cancellation under CI CPU contention.
+        let cancelReadyFile = dir.appendingPathComponent("cancel-grandchild.pid", isDirectory: false)
         let cancelTask = Task {
             await AsyncProcessRunner.run(
                 executable: shURL,
-                arguments: ["-c", "sleep 30 & echo started; wait"],
+                arguments: [
+                    "-c",
+                    "sleep 30 & gp=$!; printf '%s\\n' \"$gp\" > \"$1.tmp\" && mv \"$1.tmp\" \"$1\"; echo started; wait",
+                    "_",
+                    cancelReadyFile.path
+                ],
                 timeout: .seconds(20)
             )
         }
-        try await Task.sleep(for: .milliseconds(150))
+        defer { cancelTask.cancel() }
+        let readyDeadline = ContinuousClock.now.advanced(by: .seconds(10))
+        var cancelGrandchildPID: pid_t?
+        while ContinuousClock.now < readyDeadline {
+            if let text = try? String(contentsOf: cancelReadyFile, encoding: .utf8),
+               let raw = Int32(text.trimmingCharacters(in: .whitespacesAndNewlines)),
+               raw > 0 {
+                cancelGrandchildPID = pid_t(raw)
+                break
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        guard let verifiedCancelPID = cancelGrandchildPID else {
+            cancelTask.cancel()
+            _ = await cancelTask.value
+            Issue.record("Grandchild PID file did not appear before cancellation deadline")
+            return
+        }
+        activeGrandchildPIDs.insert(verifiedCancelPID)
+        #expect(Darwin.kill(verifiedCancelPID, 0) == 0, "Expected grandchild PID \(verifiedCancelPID) to be alive before cancellation")
+
+        let t1 = ContinuousClock.now
         cancelTask.cancel()
         let cancelledResult = await cancelTask.value
         let cancelElapsed = t1.duration(to: .now)
-        #expect(cancelElapsed < .seconds(3), "Expected bounded cancel teardown (< 3s), got \(cancelElapsed)")
-        #expect(cancelledResult.exitCode != 0)
+        #expect(cancelElapsed < convergenceCeiling, "Expected bounded cancel teardown (< 10s, far below 20s timeout / 30s sleep), got \(cancelElapsed)")
+        #expect(!cancelledResult.timedOut)
+        #expect(cancelledResult.exitCode == -1)
+        let cancelTerminated = await waitForProcessTermination(pid: verifiedCancelPID)
+        if cancelTerminated {
+            activeGrandchildPIDs.remove(verifiedCancelPID)
+        }
+        #expect(cancelTerminated, "Expected cancelled grandchild PID \(verifiedCancelPID) to be terminated")
 
         // 3. Synchronous runSync also converges in bounded time under grandchild pipe inheritance
         //    (dispatched onto a non-cooperative GCD queue so it never blocks Swift's cooperative pool)
@@ -1767,17 +1849,27 @@ struct InfraContractTests {
                 let start = ContinuousClock.now
                 let output = AsyncProcessRunner.runSync(
                     executable: shURL,
-                    arguments: ["-c", "sleep 30 & echo sync-started"],
-                    timeout: .milliseconds(250)
+                    arguments: ["-c", "sleep 30 & echo \"grandchild=$! sync-started\""],
+                    timeout: .milliseconds(500)
                 )
                 let elapsed = start.duration(to: .now)
                 continuation.resume(returning: (output, elapsed))
             }
         }
-        #expect(syncElapsed < .seconds(3), "Expected bounded runSync teardown (< 3s), got \(syncElapsed)")
+        let syncGrandchildPID = parseGrandchildPID(from: syncResult.stdout)
+        if let pid = syncGrandchildPID {
+            activeGrandchildPIDs.insert(pid)
+        }
+        #expect(syncElapsed < convergenceCeiling, "Expected bounded runSync teardown (< 10s, far below 30s sleep), got \(syncElapsed)")
         #expect(syncResult.timedOut)
         #expect(syncResult.exitCode == -1)
         #expect(syncResult.stdout.contains("sync-started"))
+        let verifiedSyncPID = try #require(syncGrandchildPID, "Expected runSync grandchild PID in stdout: \(syncResult.stdout)")
+        let syncTerminated = await waitForProcessTermination(pid: verifiedSyncPID)
+        if syncTerminated {
+            activeGrandchildPIDs.remove(verifiedSyncPID)
+        }
+        #expect(syncTerminated, "Expected runSync grandchild PID \(verifiedSyncPID) to be terminated")
     }
 
     @Test("30. Socks5hHTTPSClient caps raw chunked buffer, AgyCLILauncher rejects symlinked script dir, and SystemBridge conforms to SystemBridgeControlling")

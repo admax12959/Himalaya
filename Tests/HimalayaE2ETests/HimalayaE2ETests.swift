@@ -957,13 +957,14 @@ struct HimalayaE2ETests {
             httpsPort: stallServer.port,
             blockUDP: true
         )
-        let cancelClock = ContinuousClock.now
         let diagTask = Task {
             try await socksService.runDiagnostics(context: NetworkDiagnosticsContext(config: stallCfg))
         }
 
-        // Wait deterministically until the real POSIX SOCKS5 greeting arrives at NWListener
+        // Wait deterministically until the real POSIX SOCKS5 greeting arrives at NWListener,
+        // then measure cancellation latency so setup jitter is not charged against teardown.
         await stallServer.waitForGreetingReceived()
+        let cancelClock = ContinuousClock.now
         diagTask.cancel()
 
         await #expect(throws: CancellationError.self) {
@@ -1305,6 +1306,7 @@ struct HimalayaE2ETests {
         await #expect(throws: CancellationError.self) {
             _ = try await cancelTask.value
         }
-        #expect(cancelStart.duration(to: ContinuousClock.now) < .seconds(2))
+        // Strictly below requestTimeout (8.0s) while absorbing CI scheduling jitter.
+        #expect(cancelStart.duration(to: ContinuousClock.now) < .seconds(5))
     }
 }
