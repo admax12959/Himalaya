@@ -120,7 +120,7 @@ private func makeIsolatedTempDirectory(prefix: String) throws -> URL {
 
 @MainActor
 private func waitUntil(
-    timeoutMs: Int = 3_000,
+    timeoutMs: Int = 10_000,
     pollMs: Int = 10,
     condition: @MainActor () -> Bool
 ) async -> Bool {

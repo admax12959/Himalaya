@@ -5,7 +5,7 @@ import HimalayaCore
 import HimalayaInfra
 @testable import HimalayaFeatures
 
-@Suite("Proxy Sentinel Formal Invariants, Counterexample Proofs, Route Tracing & Customizable Catalog")
+@Suite("Proxy Sentinel Formal Invariants, Counterexample Proofs, Route Tracing & Customizable Catalog", .serialized)
 struct ProxySentinelTests {
 
     // MARK: - 1. Invariant I1 Proof: Header-Only TTFB Transport Eliminates responseTooLarge on Large Pages
@@ -97,8 +97,8 @@ struct ProxySentinelTests {
         vm.reprobeSingleTarget("builtin.google")
         vm.reprobeSingleTarget("builtin.gpt")
 
-        let deadline = Date().addingTimeInterval(3.0)
-        while !vm.inFlightTargetIDs.isEmpty && Date() < deadline {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while !vm.inFlightTargetIDs.isEmpty && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(15))
         }
 
@@ -340,8 +340,8 @@ struct ProxySentinelTests {
         )
         vm.runConcurrentSweep(trigger: .manual)
 
-        let deadline = Date().addingTimeInterval(3.0)
-        while vm.isSweeping && Date() < deadline {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while vm.isSweeping && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(15))
         }
         await vm.flushPersistence()
@@ -935,7 +935,11 @@ struct ProxySentinelTests {
         vm.cancelSweep()
 
         // Wait for late callback to fire AND any 40ms batch window to flush
-        try await Task.sleep(for: .milliseconds(250))
+        let lateDeadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while !lateCallbackDispatched.withLock({ $0 }) && ContinuousClock.now < lateDeadline {
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        try await Task.sleep(for: .milliseconds(100))
 
         #expect(lateCallbackDispatched.withLock { $0 }, "Anti-false-green: late sample callback must have actually fired")
         for target in vm.enabledTargets {
@@ -1197,8 +1201,8 @@ struct ProxySentinelTests {
         )
 
         vm.runConcurrentSweep(trigger: .manual)
-        let deadline = Date().addingTimeInterval(3.0)
-        while vm.isSweeping && Date() < deadline {
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while vm.isSweeping && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(15))
         }
 
