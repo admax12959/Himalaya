@@ -57,6 +57,10 @@ public struct L10n: Sendable, Equatable {
         }
     }
 
+    public var prefersChineseCities: Bool {
+        lang == .zhHans || lang == .zhHant
+    }
+
     // MARK: - Modules & Shell
     public var menuWorkspace: String { t(en: "Workspace", zhHans: "工作区", zhHant: "工作區", ja: "ワークスペース", de: "Arbeitsbereich") }
     public var moduleProxy: String { t(en: "Proxy", zhHans: "代理", zhHant: "代理", ja: "プロキシ", de: "Proxy") }
@@ -522,6 +526,14 @@ public struct L10n: Sendable, Equatable {
             )
         case .originalAppRunning:
             return originalAppRunningConflict
+        case .targetUnavailable:
+            return t(
+                en: "Pre-launch gate blocked: target application, agy CLI binary, or selected terminal app is unavailable.",
+                zhHans: "启动前门禁已拦截：目标应用、agy 可执行文件或所选终端不可用。",
+                zhHant: "啟動前門禁已攔截：目標應用、agy 可執行檔或所選終端機無法使用。",
+                ja: "起動前ゲートが遮断しました：対象アプリ、agy 実行ファイル、または選択したターミナルが見つかりません。",
+                de: "Start-Gate blockiert: Ziel-App, agy-CLI-Binärdatei oder gewähltes Terminal nicht verfügbar."
+            )
         case .cancelled:
             return t(
                 en: "Launch cancelled during pre-launch gate check.",
@@ -529,6 +541,343 @@ public struct L10n: Sendable, Equatable {
                 zhHant: "啟動前門禁驗證已取消。",
                 ja: "起動前ゲートの確認がキャンセルされました。",
                 de: "Start während der Gate-Prüfung abgebrochen."
+            )
+        }
+    }
+
+    // MARK: - Antigravity v4 Cockpit, Diagnostics Details & Editable Parameters
+    public var agTabApp: String { "App" }
+    public var agTabCLI: String { "CLI" }
+    public var agTargetSwitcherA11y: String { t(en: "Target Switcher", zhHans: "启动目标切换", zhHant: "啟動目標切換", ja: "起動ターゲット切替", de: "Zielauswahl") }
+    public var agOneClickLaunchApp: String { t(en: "Launch App", zhHans: "一键启动 App", zhHant: "一鍵啟動 App", ja: "App を起動", de: "App starten") }
+    public var agOneClickLaunchCLI: String { t(en: "Launch CLI", zhHans: "一键启动 CLI", zhHant: "一鍵啟動 CLI", ja: "CLI を起動", de: "CLI starten") }
+    public var agStopApp: String { t(en: "Stop App", zhHans: "关闭 App", zhHant: "關閉 App", ja: "App を終了", de: "App beenden") }
+    public var agStopCLI: String { t(en: "Stop CLI", zhHans: "关闭 CLI", zhHant: "關閉 CLI", ja: "CLI を終了", de: "CLI beenden") }
+    public var agCancelCheck: String { t(en: "Cancel Check", zhHans: "取消检测", zhHant: "取消檢測", ja: "診断をキャンセル", de: "Prüfung abbrechen") }
+    public var agStopping: String { t(en: "Stopping…", zhHans: "正在关闭…", zhHant: "正在關閉…", ja: "終了中…", de: "Wird beendet…") }
+    public var agTargetReadyHitstop: String { t(en: "Ready", zhHans: "已就绪", zhHant: "已就緒", ja: "準備完了", de: "Bereit") }
+    public var agTargetBlockedTapHint: String { t(en: "Inspect details below", zhHans: "点击底部查看检测细节", zhHant: "點擊底部檢視檢測細節", ja: "下部から診断詳細を確認", de: "Details unten prüfen") }
+    public var agTargetFailedTitle: String { t(en: "Action Failed", zhHans: "操作失败", zhHant: "操作失敗", ja: "操作に失敗", de: "Aktion fehlgeschlagen") }
+
+    public func agTargetLabel(_ target: AntigravityLaunchTarget) -> String {
+        switch target {
+        case .app: return agTabApp
+        case .cli: return agTabCLI
+        }
+    }
+
+    public func agOneClickLaunch(_ target: AntigravityLaunchTarget) -> String {
+        switch target {
+        case .app: return agOneClickLaunchApp
+        case .cli: return agOneClickLaunchCLI
+        }
+    }
+
+    public func agStopTarget(_ target: AntigravityLaunchTarget) -> String {
+        switch target {
+        case .app: return agStopApp
+        case .cli: return agStopCLI
+        }
+    }
+
+    public func agTargetCheckingTitle(completed: Int, total: Int) -> String {
+        t(
+            en: "Checking · \(completed)/\(total)",
+            zhHans: "检测中 · \(completed)/\(total)",
+            zhHant: "檢測中 · \(completed)/\(total)",
+            ja: "診断中 · \(completed)/\(total)",
+            de: "Prüfe · \(completed)/\(total)"
+        )
+    }
+
+    public func agTargetLaunchingTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "Launching \(name)…",
+            zhHans: "正在启动 \(name)…",
+            zhHant: "正在啟動 \(name)…",
+            ja: "\(name) を起動中…",
+            de: "\(name) wird gestartet…"
+        )
+    }
+
+    public func agTargetLaunchedTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "\(name) Launched",
+            zhHans: "\(name) 已启动",
+            zhHant: "\(name) 已啟動",
+            ja: "\(name) を起動しました",
+            de: "\(name) gestartet"
+        )
+    }
+
+    public func agTargetRunningTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "\(name) Running",
+            zhHans: "\(name) 运行中",
+            zhHant: "\(name) 執行中",
+            ja: "\(name) 実行中",
+            de: "\(name) aktiv"
+        )
+    }
+
+    public func agTargetStoppingTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "Stopping \(name)…",
+            zhHans: "正在关闭 \(name)…",
+            zhHant: "正在關閉 \(name)…",
+            ja: "\(name) を終了中…",
+            de: "\(name) wird beendet…"
+        )
+    }
+
+    public func agTargetStoppedTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "\(name) Stopped Safely",
+            zhHans: "\(name) 已安全关闭",
+            zhHant: "\(name) 已安全關閉",
+            ja: "\(name) を安全に終了しました",
+            de: "\(name) sicher beendet"
+        )
+    }
+
+    public func agStoppedToast(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "Stopped \(name) safely",
+            zhHans: "已安全关闭 \(name)",
+            zhHant: "已安全關閉 \(name)",
+            ja: "\(name) を安全に終了しました",
+            de: "\(name) sicher beendet"
+        )
+    }
+
+    public func agCLILaunchedRestrictedToast() -> String {
+        t(
+            en: "Launched CLI · egress region may be restricted, consider switching node",
+            zhHans: "已启动 CLI · 出口地域可能受限，建议切换节点",
+            zhHant: "已啟動 CLI · 出口地域可能受限，建議切換節點",
+            ja: "CLI を起動しました（出口地域が制限される可能性あり）",
+            de: "CLI gestartet · Ausgangsregion evtl. eingeschränkt"
+        )
+    }
+
+    public func agBlockedReasonShort(_ reason: LaunchBlockReason) -> String {
+        switch reason {
+        case .unreachable:
+            return t(en: "Proxy Unreachable", zhHans: "代理不可达", zhHant: "代理無法連線", ja: "プロキシ到達不可", de: "Proxy unerreichbar")
+        case .httpOnlyPort:
+            return t(en: "HTTP-Only Port", zhHans: "仅 HTTP 端口", zhHant: "僅 HTTP 連接埠", ja: "HTTP 専用ポート", de: "Nur-HTTP-Port")
+        case .authRequired:
+            return t(en: "Auth Required", zhHans: "需要代理鉴权", zhHant: "需要代理驗證", ja: "認証が必要", de: "Authentifizierung nötig")
+        case .egressBlocked:
+            return t(en: "CN Egress Blocked", zhHans: "CN 出口受限", zhHant: "CN 出口受限", ja: "CN 出口制限", de: "CN-Ausgang blockiert")
+        case .internetFailed:
+            return t(en: "Network Check Failed", zhHans: "网络探测失败", zhHant: "網路探測失敗", ja: "ネットワーク診断失敗", de: "Netzwerkprüfung fehlgeschlagen")
+        case .policyViolation:
+            return t(en: "Policy Conflict", zhHans: "防泄漏策略冲突", zhHant: "防洩漏策略衝突", ja: "ポリシー競合", de: "Richtlinienkonflikt")
+        case .originalAppRunning:
+            return t(en: "External App Running", zhHans: "外部 App 已运行", zhHant: "外部 App 已執行", ja: "外部 App 実行中", de: "Externe App aktiv")
+        case .targetUnavailable:
+            return t(en: "Target Unavailable", zhHans: "启动目标不可用", zhHant: "啟動目標不可用", ja: "対象が利用不可", de: "Ziel nicht verfügbar")
+        case .cancelled:
+            return t(en: "Cancelled", zhHans: "已取消", zhHant: "已取消", ja: "キャンセル済み", de: "Abgebrochen")
+        }
+    }
+
+    public func agBlockedStageTitle(_ reason: LaunchBlockReason) -> String {
+        t(
+            en: "Blocked · \(agBlockedReasonShort(reason))",
+            zhHans: "已拦截 · \(agBlockedReasonShort(reason))",
+            zhHant: "已攔截 · \(agBlockedReasonShort(reason))",
+            ja: "ブロック · \(agBlockedReasonShort(reason))",
+            de: "Blockiert · \(agBlockedReasonShort(reason))"
+        )
+    }
+
+    // Bottom Diagnostics Capsule & Subpage
+    public var agCheckCapsuleUntested: String { t(en: "Pre-launch Check · Untested", zhHans: "启动前检测 · 未检测", zhHant: "啟動前檢測 · 未檢測", ja: "起動前診断 · 未実施", de: "Vorabprüfung · Ungeprüft") }
+    public var agCheckCapsuleStale: String { t(en: "Pre-launch Check · Config Changed", zhHans: "启动前检测 · 参数已变更", zhHant: "啟動前檢測 · 參數已變更", ja: "起動前診断 · 設定変更あり", de: "Vorabprüfung · Geändert") }
+    public var agCheckCapsuleInspect: String { t(en: "Details", zhHans: "查看细节", zhHant: "檢視細節", ja: "詳細", de: "Details") }
+    public var agCheckCapsuleHelp: String { t(en: "Open full 5-probe launch diagnostics", zhHans: "查看完整 5 项启动检测细节", zhHant: "檢視完整 5 項啟動檢測細節", ja: "5 項目起動診断の詳細を開く", de: "Vollständige 5-Punkte-Startdiagnose öffnen") }
+    public var agDetailsBackTitle: String { t(en: "Back", zhHans: "返回", zhHant: "返回", ja: "戻る", de: "Zurück") }
+    public var agDetailsHeaderTitle: String { t(en: "Launch Check Details", zhHans: "启动检测细节", zhHant: "啟動檢測細節", ja: "起動診断の詳細", de: "Startprüfung-Details") }
+    public var agDetailsParallelFooter: String { t(en: "Parallel live probes · Independent App & CLI readiness", zhHans: "并发真实探测 · App 与 CLI 独立就绪", zhHant: "並行真實探測 · App 與 CLI 獨立就緒", ja: "並列ライブ診断 · App / CLI 独立判定", de: "Parallele Live-Prüfungen · App & CLI unabhängig") }
+    public var agDetailsRawShow: String { t(en: "Raw Details", zhHans: "原始报文", zhHant: "原始報文", ja: "生データ", de: "Rohdaten") }
+    public var agDetailsRawHide: String { t(en: "Hide Raw", zhHans: "收起报文", zhHant: "收合報文", ja: "閉じる", de: "Ausblenden") }
+
+    public func agCheckCapsuleChecking(completed: Int, total: Int) -> String {
+        t(
+            en: "Pre-launch Check · \(completed)/\(total)",
+            zhHans: "启动前检测 · \(completed)/\(total)",
+            zhHant: "啟動前檢測 · \(completed)/\(total)",
+            ja: "起動前診断 · \(completed)/\(total)",
+            de: "Vorabprüfung · \(completed)/\(total)"
+        )
+    }
+
+    public func agCheckCapsuleReady(country: String?, duration: String) -> String {
+        let geo = country.map { " · \($0)" } ?? ""
+        return t(
+            en: "Pre-launch Check · Passed\(geo) · \(duration)",
+            zhHans: "启动前检测 · 通过\(geo) · \(duration)",
+            zhHant: "啟動前檢測 · 通過\(geo) · \(duration)",
+            ja: "起動前診断 · 合格\(geo) · \(duration)",
+            de: "Vorabprüfung · OK\(geo) · \(duration)"
+        )
+    }
+
+    public func agCheckCapsulePartial(duration: String) -> String {
+        t(
+            en: "Pre-launch Check · Attention · \(duration)",
+            zhHans: "启动前检测 · 需注意 · \(duration)",
+            zhHant: "啟動前檢測 · 需注意 · \(duration)",
+            ja: "起動前診断 · 注意あり · \(duration)",
+            de: "Vorabprüfung · Hinweis · \(duration)"
+        )
+    }
+
+    public func agCheckCapsuleRestricted(country: String?, duration: String) -> String {
+        let geo = country.map { " · \($0)" } ?? ""
+        return t(
+            en: "Pre-launch Check · Restricted\(geo) · \(duration)",
+            zhHans: "启动前检测 · 需注意\(geo) · \(duration)",
+            zhHant: "啟動前檢測 · 需注意\(geo) · \(duration)",
+            ja: "起動前診断 · 制限注意\(geo) · \(duration)",
+            de: "Vorabprüfung · Eingeschränkt\(geo) · \(duration)"
+        )
+    }
+
+    public func agCheckCapsuleBlocked(reason: LaunchBlockReason) -> String {
+        t(
+            en: "Pre-launch Check · \(agBlockedReasonShort(reason))",
+            zhHans: "启动前检测 · \(agBlockedReasonShort(reason))",
+            zhHant: "啟動前檢測 · \(agBlockedReasonShort(reason))",
+            ja: "起動前診断 · \(agBlockedReasonShort(reason))",
+            de: "Vorabprüfung · \(agBlockedReasonShort(reason))"
+        )
+    }
+
+    // Editable Launch Parameters Sheet
+    public var agParamsButton: String { t(en: "Params", zhHans: "参数", zhHant: "參數", ja: "パラメータ", de: "Parameter") }
+    public var agParamsButtonHelp: String { t(en: "Edit Antigravity App & CLI launch parameters", zhHans: "编辑 Antigravity App 与 CLI 启动参数", zhHant: "編輯 Antigravity App 與 CLI 啟動參數", ja: "Antigravity App・CLI の起動パラメータを編集", de: "Startparameter für Antigravity App & CLI bearbeiten") }
+    public var agParamsSheetTitle: String { t(en: "Launch Parameters", zhHans: "启动参数", zhHant: "啟動參數", ja: "起動パラメータ", de: "Startparameter") }
+    public var agParamsTabBasic: String { t(en: "Basic", zhHans: "基础", zhHant: "基礎", ja: "基本", de: "Basis") }
+    public var agParamsTabFlags: String { t(en: "Flags & Env", zhHans: "标志与环境", zhHant: "旗標與環境", ja: "引数と環境", de: "Flags & Env") }
+    public var agParamsTabPreview: String { t(en: "Effective Command", zhHans: "生效命令", zhHant: "生效指令", ja: "実行コマンド", de: "Befehlsvorschau") }
+    public var agParamsModifiedBadge: String { t(en: "Modified", zhHans: "已修改", zhHant: "已修改", ja: "変更あり", de: "Geändert") }
+    public var agParamsResetDefaults: String { t(en: "Reset Defaults", zhHans: "恢复默认", zhHant: "恢復預設", ja: "初期値に戻す", de: "Zurücksetzen") }
+    public var agParamsResetToast: String { t(en: "Antigravity launch parameters reset to defaults", zhHans: "已恢复 Antigravity 默认启动参数", zhHant: "已恢復 Antigravity 預設啟動參數", ja: "起動パラメータを初期値に戻しました", de: "Startparameter auf Standard zurückgesetzt") }
+    public var agParamsSavedToast: String { t(en: "Launch parameters saved", zhHans: "启动参数已保存", zhHant: "啟動參數已儲存", ja: "起動パラメータを保存しました", de: "Startparameter gespeichert") }
+    public var agParamsAppPathLabel: String { t(en: "App Path", zhHans: "App 路径", zhHant: "App 路徑", ja: "App パス", de: "App-Pfad") }
+    public var agParamsAutoDetect: String { t(en: "Auto Detect", zhHans: "自动检测", zhHant: "自動偵測", ja: "自動検出", de: "Automatisch") }
+    public var agParamsCliPathLabel: String { t(en: "CLI Binary Path", zhHans: "CLI 路径", zhHant: "CLI 路徑", ja: "CLI パス", de: "CLI-Pfad") }
+    public var agParamsCliPathPlaceholder: String { t(en: "Auto (~/.local/bin/agy)", zhHans: "留空自动检测（如 ~/.local/bin/agy）", zhHant: "留空自動偵測（如 ~/.local/bin/agy）", ja: "空欄で自動検出（例: ~/.local/bin/agy）", de: "Leer = automatisch (~/.local/bin/agy)") }
+    public var agParamsCliTerminalLabel: String { t(en: "CLI Terminal", zhHans: "CLI 终端", zhHant: "CLI 終端機", ja: "CLI ターミナル", de: "CLI-Terminal") }
+    public var agParamsNoProxyLabel: String { "NO_PROXY" }
+    public var agParamsCustomAppArgsLabel: String { t(en: "Custom App Flags", zhHans: "App 附加标志", zhHant: "App 附加旗標", ja: "App 追加フラグ", de: "Eigene App-Flags") }
+    public var agParamsCustomAppArgsPlaceholder: String { t(en: "e.g. --verbose", zhHans: "自定义标志，如 --verbose", zhHant: "自訂旗標，如 --verbose", ja: "例: --verbose", de: "z. B. --verbose") }
+    public var agParamsCustomCliArgsLabel: String { t(en: "Custom CLI Arguments", zhHans: "CLI 附加参数", zhHant: "CLI 附加參數", ja: "CLI 追加引数", de: "Eigene CLI-Argumente") }
+    public var agParamsCustomCliArgsPlaceholder: String { t(en: "e.g. --model gemini-3-pro", zhHans: "例如 --model gemini-3-pro", zhHant: "例如 --model gemini-3-pro", ja: "例: --model gemini-3-pro", de: "z. B. --model gemini-3-pro") }
+    public var agParamsCustomEnvLabel: String { t(en: "Custom Environment (App & CLI)", zhHans: "附加环境变量（App 与 CLI 共享）", zhHant: "附加環境變數（App 與 CLI 共享）", ja: "追加環境変数（App・CLI 共通）", de: "Eigene Umgebungsvariablen (App & CLI)") }
+    public var agParamsEnvKeyPlaceholder: String { "KEY" }
+    public var agParamsEnvValuePlaceholder: String { "VALUE" }
+    public var agParamsAddButton: String { t(en: "Add", zhHans: "添加", zhHant: "新增", ja: "追加", de: "Hinzufügen") }
+    public var agParamsRemoveItemHelp: String { t(en: "Remove", zhHans: "移除", zhHant: "移除", ja: "削除", de: "Entfernen") }
+    public var agParamsNoCustomFlags: String { t(en: "No custom App flags", zhHans: "无自定义 App 标志", zhHant: "無自訂 App 旗標", ja: "カスタム App フラグなし", de: "Keine eigenen App-Flags") }
+    public var agParamsNoCustomEnv: String { t(en: "No custom environment variables", zhHans: "无自定义环境变量", zhHant: "無自訂環境變數", ja: "カスタム環境変数なし", de: "Keine eigenen Umgebungsvariablen") }
+    public var agParamsEffectiveAppCmd: String { t(en: "Effective App Command", zhHans: "App 生效命令", zhHant: "App 生效指令", ja: "App 実行コマンド", de: "Effektiver App-Befehl") }
+    public var agParamsEffectiveCliCmd: String { t(en: "Effective CLI Command", zhHans: "CLI 生效命令", zhHant: "CLI 生效指令", ja: "CLI 実行コマンド", de: "Effektiver CLI-Befehl") }
+    public var agParamsCopyAppCmdHelp: String { t(en: "Copy App launch command", zhHans: "复制 App 启动命令", zhHant: "複製 App 啟動指令", ja: "App 起動コマンドをコピー", de: "App-Startbefehl kopieren") }
+
+    public func agParamsTerminalName(_ preference: AgyTerminalPreference) -> String {
+        switch preference {
+        case .systemDefault:
+            return t(en: "System Default (Terminal)", zhHans: "系统默认（Terminal）", zhHant: "系統預設（Terminal）", ja: "システム標準（Terminal）", de: "Systemstandard (Terminal)")
+        case .terminal:
+            return "Terminal.app"
+        case .iTerm2:
+            return "iTerm2"
+        case .ghostty:
+            return "Ghostty"
+        case .warp:
+            return "Warp"
+        case .kitty:
+            return "Kitty"
+        case .alacritty:
+            return "Alacritty"
+        }
+    }
+
+    public func agParamsOverrideValidationMessage(_ error: AntigravityLaunchOverrideValidationError) -> String {
+        switch error {
+        case .protectedAppFlag(let flag):
+            return t(
+                en: "Protected proxy flag cannot be overridden: \(flag)",
+                zhHans: "核心代理标志受保护不可覆写：\(flag)",
+                zhHant: "核心代理旗標受保護不可覆寫：\(flag)",
+                ja: "保護されたプロキシフラグは上書きできません：\(flag)",
+                de: "Geschütztes Proxy-Flag darf nicht überschrieben werden: \(flag)"
+            )
+        case .invalidAppArgument(let arg):
+            return t(
+                en: "Invalid App argument: \(arg)",
+                zhHans: "App 附加参数格式无效：\(arg)",
+                zhHant: "App 附加參數格式無效：\(arg)",
+                ja: "無効な App 引数：\(arg)",
+                de: "Ungültiges App-Argument: \(arg)"
+            )
+        case .protectedEnvironmentKey(let key):
+            return t(
+                en: "Protected proxy environment variable cannot be overridden: \(key)",
+                zhHans: "核心代理环境变量受保护不可覆写：\(key)",
+                zhHant: "核心代理環境變數受保護不可覆寫：\(key)",
+                ja: "保護されたプロキシ環境変数は上書きできません：\(key)",
+                de: "Geschützte Proxy-Umgebungsvariable darf nicht überschrieben werden: \(key)"
+            )
+        case .invalidEnvironmentKey(let key):
+            return t(
+                en: "Invalid environment key (use [A-Za-z_][A-Za-z0-9_]*): \(key)",
+                zhHans: "环境变量名无效（仅允许字母、数字与下划线）：\(key)",
+                zhHant: "環境變數名無效（僅允許字母、數字與底線）：\(key)",
+                ja: "無効な環境変数キー：\(key)",
+                de: "Ungültiger Umgebungsvariablen-Name: \(key)"
+            )
+        case .invalidEnvironmentValue(let key):
+            return t(
+                en: "Invalid control character in environment value for \(key)",
+                zhHans: "环境变量 \(key) 包含非法换行或控制字符",
+                zhHant: "環境變數 \(key) 包含非法換行或控制字元",
+                ja: "環境変数 \(key) の値に無効な制御文字が含まれています",
+                de: "Ungültiges Steuerzeichen im Wert von \(key)"
+            )
+        case .invalidCustomAgyPath:
+            return t(
+                en: "Invalid custom CLI path",
+                zhHans: "自定义 CLI 路径包含非法字符",
+                zhHant: "自訂 CLI 路徑包含非法字元",
+                ja: "カスタム CLI パスが無効です",
+                de: "Ungültiger benutzerdefinierter CLI-Pfad"
+            )
+        case .invalidAgyArgument(let arg):
+            return t(
+                en: "Invalid CLI argument: \(arg)",
+                zhHans: "CLI 附加参数格式无效：\(arg)",
+                zhHant: "CLI 附加參數格式無效：\(arg)",
+                ja: "無効な CLI 引数：\(arg)",
+                de: "Ungültiges CLI-Argument: \(arg)"
+            )
+        case .protectedNoProxyHost(let host):
+            return t(
+                en: "NO_PROXY must not bypass protected host: \(host)",
+                zhHans: "NO_PROXY 禁止旁路受保护域名：\(host)",
+                zhHant: "NO_PROXY 禁止旁路受保護網域：\(host)",
+                ja: "NO_PROXY で保護対象ホストをバイパスできません：\(host)",
+                de: "NO_PROXY darf geschützten Host nicht umgehen: \(host)"
             )
         }
     }
@@ -1415,4 +1764,727 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Pricing feed failed sanity validation (kept previous cache)", zhHans: "远端定价完整性校验未通过（已保留旧缓存）", zhHant: "遠端定價完整性驗證未通過（已保留舊快取）", ja: "価格データの妥当性検証に失敗（前回キャッシュを維持）", de: "Plausibilitätsprüfung fehlgeschlagen (alter Cache behalten)")
         }
     }
+
+    // MARK: - Proxy Sentinel Monitor & Leak Guard
+
+    public var sentinelConfigureProxy: String { t(en: "Configure", zhHans: "配置代理", zhHant: "設定代理", ja: "プロキシ設定", de: "Konfigurieren") }
+    public var sentinelConfigureProxyHelp: String { t(en: "Open proxy connection settings", zhHans: "打开代理连接配置", zhHant: "開啟代理連線設定", ja: "プロキシ接続設定を開く", de: "Proxy-Verbindungseinstellungen öffnen") }
+    public var sentinelConfigSheetTitle: String { t(en: "Proxy Configuration", zhHans: "代理连接配置", zhHant: "代理連線設定", ja: "プロキシ設定", de: "Proxy-Konfiguration") }
+    public var sentinelSaveAndProbe: String { t(en: "Done & Probe", zhHans: "完成并探测", zhHant: "完成並探測", ja: "完了して計測", de: "Fertig & Prüfen") }
+    public var sentinelRunSweep: String { t(en: "Probe All", zhHans: "并发全检", zhHant: "並發全檢", ja: "一括計測", de: "Alle prüfen") }
+    public var sentinelRunSweepHelp: String { t(en: "Probe Google, Antigravity, GPT, Claude, egress IP & leak policy concurrently", zhHans: "并发探测 Google / Antigravity / GPT / Claude 延迟、出口 IP、时区与防泄漏策略", zhHant: "並發探測 Google / Antigravity / GPT / Claude 延遲、出口 IP、時區與防洩漏策略", ja: "Google・Antigravity・GPT・Claudeの遅延とリーク検査を並列実行", de: "Google, Antigravity, GPT, Claude, Exit-IP und Leak-Schutz parallel prüfen") }
+    public var sentinelSweepingShort: String { t(en: "Probing…", zhHans: "并发探测中…", zhHant: "並發探測中…", ja: "計測中…", de: "Prüfe…") }
+    public var sentinelSectionAIServices: String { t(en: "AI Services Latency & History", zhHans: "AI 服务连通与延迟记录", zhHant: "AI 服務連通與延遲記錄", ja: "AIサービス遅延・履歴", de: "KI-Dienste Latenz & Verlauf") }
+    public var sentinelSectionLeakGuard: String { t(en: "Egress Identity & Leak Sentinel", zhHans: "出口身份与泄漏哨兵", zhHant: "出口身分與洩漏哨兵", ja: "出口ID・リーク監視", de: "Exit-Identität & Leak-Wächter") }
+    public var sentinelReprobeServiceHelp: String { t(en: "Re-probe this service only", zhHans: "仅重测当前服务", zhHant: "僅重測目前服務", ja: "このサービスのみ再計測", de: "Nur diesen Dienst neu prüfen") }
+    public var sentinelStatusUntested: String { t(en: "Untested", zhHans: "未测", zhHant: "未測", ja: "未計測", de: "Ungeprüft") }
+    public var sentinelStatusRestricted: String { t(en: "403 Blocked", zhHans: "403 受限", zhHant: "403 受限", ja: "403 制限", de: "403 Gesperrt") }
+    public var sentinelStatusUnreachable: String { t(en: "Offline", zhHans: "不可达", zhHant: "不可達", ja: "到達不可", de: "Offline") }
+    public var sentinelZeroKeyHint: String { t(en: "Zero API keys · Public endpoints", zhHans: "零 Key / 零 Token 消耗", zhHant: "零 Key / 零 Token 消耗", ja: "APIキー不要・公開エンドポイント", de: "Ohne API-Key · Öffentliche Endpunkte") }
+    public var sentinelChartEmpty: String { t(en: "Run a probe to record latency history", zhHans: "点击「并发全检」后开始记录延迟曲线", zhHant: "點擊「並發全檢」後開始記錄延遲曲線", ja: "計測を実行すると遅延履歴が記録されます", de: "Prüfung starten, um Latenzverlauf aufzuzeichnen") }
+    public var sentinelClearHistory: String { t(en: "Clear History", zhHans: "清空记录", zhHant: "清空記錄", ja: "履歴を消去", de: "Verlauf löschen") }
+    public var sentinelRangeRecent: String { t(en: "Recent", zhHans: "近期", zhHant: "近期", ja: "直近", de: "Aktuell") }
+    public var sentinelRange1h: String { "1h" }
+    public var sentinelRange24h: String { "24h" }
+    public var sentinelRange7d: String { "7d" }
+
+    public func sentinelRangeLabel(_ range: ProxyMonitorTimeRange) -> String {
+        switch range {
+        case .recent: return sentinelRangeRecent
+        case .hour1: return sentinelRange1h
+        case .hours24: return sentinelRange24h
+        case .days7: return sentinelRange7d
+        }
+    }
+
+    public var sentinelMonitorSection: String { t(en: "Sentinel Schedule", zhHans: "哨兵自动巡检", zhHant: "哨兵自動巡檢", ja: "自動巡回スケジュール", de: "Automatische Prüfung") }
+    public var sentinelMonitorIntervalLabel: String { t(en: "Auto Probe Cadence", zhHans: "后台巡检频率", zhHant: "背景巡檢頻率", ja: "自動巡回間隔", de: "Prüfintervall") }
+    public var sentinelMonitorIntervalHelp: String { t(en: "Periodically checks AI services & proxy health; pauses automatically during sleep", zhHans: "后台定期检测连通性与出口状态，系统休眠自动暂停，网卡变化自动复检", zhHant: "背景定期檢測連通性與出口狀態，系統休眠自動暫停，網卡變化自動複檢", ja: "定期的に接続状態を確認します（スリープ中は自動停止）", de: "Prüft regelmäßig die Verbindung; pausiert im Ruhezustand automatisch") }
+
+    public func sentinelMonitorIntervalTitle(_ interval: ProxyMonitorInterval) -> String {
+        switch interval {
+        case .off: return t(en: "Manual", zhHans: "仅手动", zhHant: "僅手動", ja: "手動のみ", de: "Manuell")
+        case .minutes1: return t(en: "1 min", zhHans: "1 分钟", zhHant: "1 分鐘", ja: "1 分", de: "1 Min")
+        case .minutes5: return t(en: "5 min", zhHans: "5 分钟", zhHant: "5 分鐘", ja: "5 分", de: "5 Min")
+        case .minutes15: return t(en: "15 min", zhHans: "15 分钟", zhHant: "15 分鐘", ja: "15 分", de: "15 Min")
+        case .minutes30: return t(en: "30 min", zhHans: "30 分钟", zhHant: "30 分鐘", ja: "30 分", de: "30 Min")
+        }
+    }
+
+    // MARK: - Separated Sentinel Sections, Categorized Targets & Route Path
+
+    public var sentinelTabConnectivity: String { t(en: "Connectivity", zhHans: "连通探测", zhHant: "連通探測", ja: "接続計測", de: "Verbindung") }
+    public var sentinelTabRoutePath: String { t(en: "Route Path", zhHans: "链路追踪", zhHant: "鏈路追蹤", ja: "経路解析", de: "Routenpfad") }
+    public var sentinelTabLeakAudit: String { t(en: "Leak Security", zhHans: "泄漏安全", zhHant: "洩漏安全", ja: "リーク診断", de: "Leak-Schutz") }
+
+    public func sentinelCategoryFilterTitle(_ filter: ProbeCategoryFilter) -> String {
+        switch filter {
+        case .all: return t(en: "All", zhHans: "全部", zhHant: "全部", ja: "すべて", de: "Alle")
+        case .ai: return "AI"
+        case .dev: return t(en: "Dev", zhHans: "开发", zhHant: "開發", ja: "開発", de: "Entwicklung")
+        case .general: return t(en: "General", zhHans: "通用", zhHant: "通用", ja: "一般", de: "Allgemein")
+        case .custom: return t(en: "Custom", zhHans: "自定义", zhHant: "自訂", ja: "カスタム", de: "Eigene")
+        }
+    }
+
+    public func sentinelCategoryTitle(_ category: ProbeCategory) -> String {
+        switch category {
+        case .ai: return "AI"
+        case .dev: return t(en: "Dev", zhHans: "开发", zhHant: "開發", ja: "開発", de: "Entwicklung")
+        case .general: return t(en: "General", zhHans: "通用", zhHant: "通用", ja: "一般", de: "Allgemein")
+        case .custom: return t(en: "Custom", zhHans: "自定义", zhHant: "自訂", ja: "カスタム", de: "Eigene")
+        }
+    }
+
+    public var sentinelManageTargets: String { t(en: "Targets", zhHans: "管理探测点", zhHant: "管理探測點", ja: "計測先管理", de: "Ziele verwalten") }
+    public var sentinelManageTargetsHelp: String { t(en: "Enable presets or add custom HTTPS endpoints", zhHans: "勾选内置预设或添加自定义 HTTPS 探测地址", zhHant: "勾選內建預設或新增自訂 HTTPS 探測位址", ja: "プリセット選択やカスタムHTTPS先を追加", de: "Vorlagen aktivieren oder eigene HTTPS-Ziele hinzufügen") }
+    public var sentinelTargetSheetTitle: String { t(en: "Probe Targets & Presets", zhHans: "探测点预设与自定义", zhHant: "探測點預設與自訂", ja: "計測先プリセット・カスタム", de: "Prüfziele & Vorlagen") }
+    public var sentinelAddCustomSection: String { t(en: "Add Custom HTTPS Target", zhHans: "添加自定义 HTTPS 探测点", zhHant: "新增自訂 HTTPS 探測點", ja: "カスタムHTTPS計測先を追加", de: "Eigenes HTTPS-Ziel hinzufügen") }
+    public var sentinelTargetNameLabel: String { t(en: "Name", zhHans: "名称", zhHant: "名稱", ja: "名前", de: "Name") }
+    public var sentinelTargetURLLabel: String { t(en: "HTTPS URL", zhHans: "HTTPS 地址", zhHant: "HTTPS 位址", ja: "HTTPS URL", de: "HTTPS-URL") }
+    public var sentinelTargetCategoryLabel: String { t(en: "Category", zhHans: "分类", zhHant: "分類", ja: "カテゴリ", de: "Kategorie") }
+    public var sentinelTargetAddButton: String { t(en: "Add Target", zhHans: "添加探测点", zhHant: "新增探測點", ja: "追加", de: "Hinzufügen") }
+    public var sentinelTargetResetPresets: String { t(en: "Reset Defaults", zhHans: "恢复默认", zhHant: "恢復預設", ja: "初期値に戻す", de: "Zurücksetzen") }
+    public var sentinelTargetCatalogSection: String { t(en: "Built-in Presets & Custom Endpoints", zhHans: "内置预设与已添加探测点", zhHant: "內建預設與已新增探測點", ja: "プリセット・登録済み計測先", de: "Vorlagen & Eigene Ziele") }
+    public var sentinelTargetInvalidURL: String { t(en: "Enter a valid https:// host", zhHans: "请输入有效的 https:// 域名或地址", zhHant: "請輸入有效的 https:// 網域或位址", ja: "有効な https:// アドレスを入力してください", de: "Gültige https://-Adresse eingeben") }
+    public var sentinelNoTargetsInCategory: String { t(en: "No enabled probe targets in this category. Click “Targets” to add or enable.", zhHans: "当前分类下暂无已启用的探测点，可点击右上角「管理探测点」开启预设或自定义添加。", zhHant: "目前分類下暫無已啟用的探測點，可點擊右上角「管理探測點」開啟預設或自訂新增。", ja: "このカテゴリに有効な計測先がありません。「計測先管理」から追加できます。", de: "Keine aktiven Ziele in dieser Kategorie.") }
+    public var sentinelDeleteTargetHelp: String { t(en: "Remove custom target", zhHans: "删除自定义探测点", zhHant: "刪除自訂探測點", ja: "カスタム計測先を削除", de: "Eigenes Ziel löschen") }
+
+    public var sentinelRouteSectionTitle: String { t(en: "Traffic Path to VPN / Proxy Server", zhHans: "本机到 VPN / 代理服务器的链路拓扑", zhHant: "本機到 VPN / 代理伺服器的鏈路拓撲", ja: "VPN / プロキシサーバーへの通信経路", de: "Verkehrspfad zum VPN-/Proxy-Server") }
+    public var sentinelRouteRefreshButton: String { t(en: "Trace Path", zhHans: "刷新链路", zhHant: "重新追蹤", ja: "経路を再解析", de: "Pfad prüfen") }
+    public var sentinelRouteUntested: String { t(en: "Click “Trace Path” or “Probe All” to inspect your active NIC, TUN/VPN interface, proxy handoff, egress ASN, and edge POP.", zhHans: "点击「刷新链路」或「并发全检」，查看本机网卡、TUN/VPN 虚拟接口、代理交接、VPN 出口 ASN 与边缘机房完整链路。", zhHant: "點擊「重新追蹤」或「並發全檢」，查看本機網卡、TUN/VPN 虛擬介面、代理交接、VPN 出口 ASN 與邊緣機房完整鏈路。", ja: "「経路を再解析」でNIC・TUN/VPN・プロキシ・出口ASN・エッジPOPを確認できます。", de: "Pfad prüfen zeigt NIC, TUN/VPN, Proxy-Übergabe, Exit-ASN und Edge-POP.") }
+
+    public func sentinelTopologyTitle(_ topology: ProxyLinkTopologyKind) -> String {
+        switch topology {
+        case .localLoopbackProxy:
+            return t(en: "Local Proxy Tunnel (Loopback)", zhHans: "本机代理客户端接管（回环隧道）", zhHant: "本機代理用戶端接管（回環隧道）", ja: "ローカルプロキシ経由", de: "Lokaler Proxy-Tunnel")
+        case .remoteProxyServer:
+            return t(en: "Remote / LAN Proxy Server", zhHans: "旁路由 / 远端代理服务器", zhHant: "旁路由 / 遠端代理伺服器", ja: "リモート / LAN プロキシ", de: "Remote-/LAN-Proxy")
+        case .transparentTUNOrVPN:
+            return t(en: "OS-Level TUN / VPN Interface", zhHans: "系统级 TUN / VPN 虚拟网卡接管", zhHant: "系統級 TUN / VPN 虛擬網卡接管", ja: "OSレベル TUN / VPN 経路", de: "OS-TUN-/VPN-Schnittstelle")
+        case .systemProxyTransparent:
+            return t(en: "macOS System Proxy", zhHans: "macOS 系统代理接管", zhHant: "macOS 系統代理接管", ja: "macOS システムプロキシ", de: "macOS-Systemproxy")
+        case .directPhysicalNetwork:
+            return t(en: "Direct Physical Network", zhHans: "物理网卡直连（未检测到代理或 TUN）", zhHant: "實體網卡直連（未偵測到代理或 TUN）", ja: "物理NIC直接接続", de: "Direkte physische Verbindung")
+        }
+    }
+
+    public var sentinelLeakTileTitle: String { t(en: "IP / DNS Leak & Dual-Path", zhHans: "IP / DNS 泄漏与双路比对", zhHant: "IP / DNS 洩漏與雙路比對", ja: "IP / DNS リーク & 二経路比較", de: "IP-/DNS-Leak & Dual-Path") }
+    public var sentinelActiveLeakButton: String { t(en: "Run Dual-Path Leak Audit", zhHans: "主动双路泄漏体检", zhHant: "主動雙路洩漏體檢", ja: "二経路リーク検査を実行", de: "Dual-Path-Leak prüfen") }
+    public var sentinelActiveLeakHelp: String { t(en: "Sends one direct IPv4 + IPv6 baseline request to compare against proxy egress", zhHans: "显式发起一次直连 IPv4 + IPv6 基线探测，与代理出口精确比对是否存在泄漏", zhHant: "顯式發起一次直連 IPv4 + IPv6 基線探測，與代理出口精確比對是否存在洩漏", ja: "直接IPv4/IPv6経路とプロキシ出口を比較します", de: "Vergleicht direkten IPv4/IPv6-Ausgang mit dem Proxy-Ausgang") }
+    public var sentinelActiveLeakAuditing: String { t(en: "Auditing…", zhHans: "双路比对中…", zhHant: "雙路比對中…", ja: "検査中…", de: "Prüfe…") }
+
+    public var sentinelIPv6TileTitle: String { t(en: "IPv6 Bypass Guard", zhHans: "IPv6 绕过泄漏检测", zhHant: "IPv6 繞過洩漏檢測", ja: "IPv6 バイパス監視", de: "IPv6-Bypass-Schutz") }
+    public var sentinelIPv6Untested: String { t(en: "Untested", zhHans: "未检测", zhHant: "未檢測", ja: "未検査", de: "Ungeprüft") }
+    public var sentinelIPv6Clean: String { t(en: "Protected", zhHans: "无泄漏", zhHant: "無洩漏", ja: "保護済み", de: "Geschützt") }
+    public var sentinelIPv6LocalExposed: String { t(en: "Global IPv6 Active", zhHans: "本机含公网 IPv6", zhHant: "本機含公網 IPv6", ja: "グローバルIPv6あり", de: "Globales IPv6 aktiv") }
+    public var sentinelIPv6Leaked: String { t(en: "IPv6 Leak Detected", zhHans: "IPv6 直连泄漏", zhHant: "IPv6 直連洩漏", ja: "IPv6リーク検出", de: "IPv6-Leak erkannt") }
+    public var sentinelIPv6Unavailable: String { t(en: "Proxy Offline", zhHans: "通道中断", zhHant: "通道中斷", ja: "プロキシ未接続", de: "Proxy offline") }
+
+    public var sentinelIPv6CleanDetail: String { t(en: "No unproxied direct IPv6 egress detected.", zhHans: "未发现绕过代理的直连 IPv6 出口。", zhHant: "未發現繞過代理的直連 IPv6 出口。", ja: "プロキシを迂回するIPv6出口は検出されませんでした。", de: "Kein direkter IPv6-Ausgang erkannt.") }
+    public var sentinelIPv6LocalExposedDetail: String { t(en: "Active global IPv6 interface found. Run Dual-Path Audit to verify proxy captures IPv6.", zhHans: "检测到本机网卡分配了公网 IPv6，建议点击「主动双路泄漏体检」验证是否被代理接管。", zhHant: "偵測到本機網卡分配了公網 IPv6，建議點擊「主動雙路洩漏體檢」驗證是否被代理接管。", ja: "グローバルIPv6を検出。二経路検査でプロキシ経由を確認できます。", de: "Globales IPv6 gefunden. Dual-Path-Prüfung empfohlen.") }
+    public var sentinelIPv6UnavailableDetail: String { t(en: "Local proxy is unreachable; remote checks paused (fail-closed).", zhHans: "本地代理端口不可达，已按 fail-closed 暂停远端探测。", zhHant: "本機代理連接埠不可達，已按 fail-closed 暫停遠端探測。", ja: "ローカルプロキシ未接続のため遠隔検査を一時停止中。", de: "Lokaler Proxy nicht erreichbar; Fernprüfung pausiert.") }
+
+    public var sentinelDualPathIsolated: String { t(en: "Isolated", zhHans: "已隔离", zhHant: "已隔離", ja: "隔離済み", de: "Isoliert") }
+    public var sentinelDualPathLeaked: String { t(en: "IP Leak!", zhHans: "检测到泄漏", zhHant: "偵測到洩漏", ja: "IPリーク検出", de: "IP-Leak!") }
+    public var sentinelDualPathTransparent: String { t(en: "Transparent Exit", zhHans: "透明同出口", zhHant: "透明同出口", ja: "透過ゲートウェイ", de: "Transparenter Exit") }
+
+    public var sentinelTimezoneTileTitle: String { t(en: "Timezone Alignment", zhHans: "时区一致性", zhHant: "時區一致性", ja: "タイムゾーン一致", de: "Zeitzonen-Abgleich") }
+    public var sentinelTimezoneAligned: String { t(en: "Aligned", zhHans: "时区一致", zhHant: "時區一致", ja: "一致", de: "Übereinstimmend") }
+    public var sentinelTimezoneUntested: String { t(en: "Untested", zhHans: "未检测", zhHant: "未檢測", ja: "未計測", de: "Ungeprüft") }
+    public var sentinelTimezoneUnavailable: String { t(en: "Unavailable", zhHans: "出口无时区", zhHant: "出口無時區", ja: "取得不可", de: "Nicht verfügbar") }
+    public var sentinelTimezoneMutedBadge: String { t(en: "Muted", zhHans: "已静音", zhHant: "已靜音", ja: "ミュート中", de: "Stumm") }
+    public var sentinelTimezoneMuteAction: String { t(en: "Mute", zhHans: "静音", zhHant: "靜音", ja: "ミュート", de: "Stumm") }
+    public var sentinelTimezoneUnmuteAction: String { t(en: "Unmute", zhHans: "恢复", zhHant: "恢復", ja: "解除", de: "Aktiv") }
+    public var sentinelTimezoneLocalLabel: String { t(en: "Local", zhHans: "本机", zhHant: "本機", ja: "ローカル", de: "Lokal") }
+    public var sentinelTimezoneEgressLabel: String { t(en: "Egress", zhHans: "出口", zhHant: "出口", ja: "出口", de: "Ausgang") }
+
+    public func sentinelTimezoneDeltaBadge(hours: Int) -> String {
+        t(en: "Δ \(hours)h", zhHans: "偏差 \(hours)h", zhHant: "偏差 \(hours)h", ja: "差 \(hours)h", de: "Δ \(hours)h")
+    }
+
+    public var sentinelEventsTileTitle: String { t(en: "Recent Changes & Alerts", zhHans: "近期状态变更与告警", zhHant: "近期狀態變更與告警", ja: "最近の変動・アラート", de: "Letzte Ereignisse") }
+    public var sentinelEventsEmpty: String { t(en: "No anomalies or node drifts recorded yet.", zhHans: "暂无异常断连或节点漂移记录。", zhHant: "暫無異常斷連或節點漂移記錄。", ja: "異常やノード変動はまだありません。", de: "Keine Ausfälle oder Drift-Ereignisse.") }
+
+    public var menuBarShortOffline: String { t(en: "Offline", zhHans: "离线", zhHant: "離線", ja: "切断", de: "Offline") }
+    public var menuBarShortLeak: String { t(en: "Leak", zhHans: "泄漏", zhHant: "洩漏", ja: "リーク", de: "Leak") }
+    public var menuBarSentinelTitle: String { t(en: "AI Services", zhHans: "AI 服务连通", zhHant: "AI 服務連通", ja: "AIサービス", de: "KI-Dienste") }
+
+    public func sentinelAlertBannerTitle(for cause: ProxyAlertCause) -> String {
+        switch cause {
+        case .proxyUnreachable:
+            return t(en: "Local proxy unreachable", zhHans: "本地代理端口不可达", zhHant: "本機代理連接埠不可達", ja: "ローカルプロキシ未接続", de: "Lokaler Proxy nicht erreichbar")
+        case .proxyHTTPOnly:
+            return t(en: "HTTP-only port detected", zhHans: "检测到纯 HTTP 端口（需 SOCKS5）", zhHant: "偵測到純 HTTP 連接埠（需 SOCKS5）", ja: "HTTP専用ポートを検出", de: "Nur HTTP-Port erkannt")
+        case .ipv6Leak:
+            return t(en: "IPv6 bypass leak detected", zhHans: "警告：检测到 IPv6 绕过代理泄漏", zhHant: "警告：偵測到 IPv6 繞過代理洩漏", ja: "警告：IPv6バイパスリーク検出", de: "Warnung: IPv6-Bypass-Leak erkannt")
+        case .dualPathLeak:
+            return t(en: "Proxy IP leak detected", zhHans: "警告：代理出口与本机直连 IP 一致", zhHant: "警告：代理出口與本機直連 IP 一致", ja: "警告：プロキシ出口が直接IPと一致", de: "Warnung: Proxy-IP entspricht direkter IP")
+        case .egressBlockedRegion:
+            return t(en: "Egress region blocked (CN)", zhHans: "警告：出口落入受限国内地区", zhHant: "警告：出口落入受限地區", ja: "警告：制限地域からの出口を検出", de: "Warnung: Blockierte Exit-Region")
+        case .egressRestrictedRegion:
+            return t(en: "Egress region restricted", zhHans: "出口地区可能受部分 AI 限制", zhHant: "出口地區可能受部分 AI 限制", ja: "出口地域が制限対象の可能性", de: "Exit-Region ggf. eingeschränkt")
+        case .serviceOutage:
+            return t(en: "AI service connectivity degraded", zhHans: "部分或全部 AI 服务不可达", zhHant: "部分或全部 AI 服務不可達", ja: "AIサービスへの接続が低下", de: "KI-Dienste nicht erreichbar")
+        case .serviceRestricted:
+            return t(en: "AI service returned 403 block", zhHans: "检测到 AI 服务区域/风控拦截 (403)", zhHant: "偵測到 AI 服務區域/風控攔截 (403)", ja: "AIサービスが403制限を返却", de: "KI-Dienst meldet 403-Sperre")
+        case .highLatency:
+            return t(en: "High latency detected", zhHans: "检测到代理节点延迟偏高", zhHant: "偵測到代理節點延遲偏高", ja: "高レイテンシを検出", de: "Hohe Latenz erkannt")
+        case .timezoneMismatch:
+            return t(en: "Local & egress timezone mismatch", zhHans: "本机与出口时区存在偏差", zhHant: "本機與出口時區存在偏差", ja: "ローカルと出口のタイムゾーン不一致", de: "Zeitzonen-Abweichung erkannt")
+        }
+    }
+
+    // MARK: - Proxy Sentinel A3 (Lock-Width CTA, Split Workbench, Route Traceroute, Leak Ledger & Dual-Tab Sheet)
+
+    public var sentinelSweepCompletedShort: String { t(en: "Done", zhHans: "已完成", zhHant: "已完成", ja: "完了", de: "Fertig") }
+    public var sentinelCancelAction: String { t(en: "Cancel", zhHans: "取消", zhHant: "取消", ja: "キャンセル", de: "Abbrechen") }
+    public var sentinelCancelingShort: String { t(en: "Canceling…", zhHans: "取消中…", zhHant: "取消中…", ja: "キャンセル中…", de: "Breche ab…") }
+    public var sentinelRouteTracingShort: String { t(en: "Tracing…", zhHans: "追踪中…", zhHant: "追蹤中…", ja: "解析中…", de: "Prüfe…") }
+    public var sentinelRouteCompletedShort: String { t(en: "Updated", zhHans: "已更新", zhHant: "已更新", ja: "更新済み", de: "Aktualisiert") }
+    public var sentinelLeakAuditCompletedShort: String { t(en: "Audit Done", zhHans: "体检完成", zhHant: "體檢完成", ja: "診断完了", de: "Prüfung fertig") }
+    public var sentinelReprobeSingleShort: String { t(en: "Re-probe", zhHans: "重测当前", zhHant: "重測目前", ja: "再計測", de: "Neu prüfen") }
+    public var sentinelReprobeCompletedShort: String { t(en: "Refreshed", zhHans: "已刷新", zhHant: "已刷新", ja: "更新済み", de: "Aktualisiert") }
+
+    public var sentinelStatusReachable: String { t(en: "Reachable", zhHans: "可达", zhHant: "可達", ja: "到達可能", de: "Erreichbar") }
+    public var sentinelMetricCurrent: String { t(en: "Current", zhHans: "当前", zhHant: "目前", ja: "現在", de: "Aktuell") }
+    public var sentinelMetricP50: String { "P50" }
+    public var sentinelMetricP95: String { "P95" }
+    public var sentinelMetricJitter: String { t(en: "Jitter", zhHans: "抖动", zhHant: "抖動", ja: "ジッター", de: "Jitter") }
+    public var sentinelMetricUptime: String { t(en: "Uptime", zhHans: "可用率", zhHant: "可用率", ja: "稼働率", de: "Verfügbarkeit") }
+
+    public var sentinelChartSinglePointHint: String {
+        t(
+            en: "1 sample recorded · run more probes or wait for auto cadence to form a trend curve",
+            zhHans: "已采集 1 个基准点 · 继续探测或等待后台巡检后将连成趋势曲线",
+            zhHant: "已採集 1 個基準點 · 繼續探測或等待背景巡檢後將連成趨勢曲線",
+            ja: "1 件の基準点を記録済み・追加計測で推移曲線を表示します",
+            de: "1 Messpunkt erfasst · weitere Prüfungen bilden die Verlaufskurve"
+        )
+    }
+
+    public func sentinelChartCoverageLabel(samples: Int, coverageText: String) -> String {
+        t(
+            en: "\(samples) samples · \(coverageText)",
+            zhHans: "\(samples) 次采样 · 覆盖 \(coverageText)",
+            zhHant: "\(samples) 次採樣 · 涵蓋 \(coverageText)",
+            ja: "\(samples) 件・期間 \(coverageText)",
+            de: "\(samples) Messungen · \(coverageText)"
+        )
+    }
+
+    public var sentinelChartOutageBand: String { t(en: "Outage", zhHans: "故障中断", zhHant: "故障中斷", ja: "障害帯", de: "Ausfall") }
+
+    public func sentinelChartDeltaFromP50(deltaMs: Int) -> String {
+        let sign = deltaMs >= 0 ? "+" : ""
+        return t(
+            en: "\(sign)\(deltaMs) ms vs P50",
+            zhHans: "较 P50 \(sign)\(deltaMs) ms",
+            zhHant: "較 P50 \(sign)\(deltaMs) ms",
+            ja: "P50 比 \(sign)\(deltaMs) ms",
+            de: "\(sign)\(deltaMs) ms ggü. P50"
+        )
+    }
+
+    public var sentinelBackToTargetList: String { t(en: "All Targets", zhHans: "返回探测列表", zhHant: "返回探測列表", ja: "計測先一覧へ", de: "Zur Zielliste") }
+    public var sentinelAnomalyBannerTitle: String { t(en: "Connectivity Anomaly", zhHans: "连通性异常诊断", zhHant: "連通性異常診斷", ja: "接続異常の診断", de: "Verbindungsstörung") }
+    public var sentinelAnomalyHintRestricted: String {
+        t(
+            en: "Endpoint returned HTTP 403. Your current egress IP or region may be rate-limited or blocked by this service.",
+            zhHans: "目标返回 HTTP 403，当前出口 IP 或地区可能被该服务风控或区域限制，建议切换出口节点后重试。",
+            zhHant: "目標回傳 HTTP 403，目前出口 IP 或地區可能受該服務風控或區域限制，建議切換出口節點後重試。",
+            ja: "HTTP 403 を検出しました。現在の出口 IP または地域が制限されている可能性があります。",
+            de: "Endpunkt meldete HTTP 403. Die aktuelle Exit-IP oder Region ist ggf. eingeschränkt."
+        )
+    }
+    public var sentinelAnomalyHintUnreachable: String {
+        t(
+            en: "Connection timed out or refused through the active proxy route. Verify local proxy port and upstream node availability.",
+            zhHans: "经当前代理链路连接超时或被拒绝，请检查本地代理端口状态及上游节点可用性。",
+            zhHant: "經目前代理鏈路連線逾時或被拒絕，請檢查本機代理連接埠狀態及上游節點可用性。",
+            ja: "プロキシ経由の接続がタイムアウトまたは拒否されました。プロキシとノードを確認してください。",
+            de: "Verbindung über den Proxy fehlgeschlagen oder Zeitüberschreitung. Proxy und Knoten prüfen."
+        )
+    }
+
+    // MARK: - Route Traceroute (Targets, Verdicts, Waterfall Table & TUN Early-Stop)
+
+    public var sentinelRouteTargetLabel: String { t(en: "Trace Target", zhHans: "追踪目标", zhHant: "追蹤目標", ja: "追跡対象", de: "Ziel") }
+    public var sentinelRouteTargetVPNEgress: String { t(en: "VPN Egress", zhHans: "VPN 出口", zhHant: "VPN 出口", ja: "VPN 出口", de: "VPN-Ausgang") }
+    public var sentinelRouteTargetProxyHost: String { t(en: "Proxy Host (Direct ISP)", zhHans: "指定代理主机（直连底层 ISP）", zhHant: "指定代理主機（直連底層 ISP）", ja: "プロキシホスト（直結ISP経路）", de: "Proxy-Host (Direkt-ISP)") }
+    public var sentinelRouteTargetProbeEndpoint: String { t(en: "AI Endpoint", zhHans: "AI 端点", zhHant: "AI 端點", ja: "AI エンドポイント", de: "KI-Endpunkt") }
+    public var sentinelRouteProxyHostPlaceholder: String { t(en: "Enter proxy server IP or domain", zhHans: "输入代理服务器 IP 或域名", zhHant: "輸入代理伺服器 IP 或網域", ja: "プロキシサーバーの IP またはドメイン", de: "Proxy-Server-IP oder Domain eingeben") }
+    public var sentinelRouteStartTrace: String { t(en: "Start Trace", zhHans: "开始追踪", zhHant: "開始追蹤", ja: "追跡開始", de: "Verfolgen") }
+    public var sentinelRoutePhaseAnchor: String {
+        t(
+            en: "Egress anchor resolved · streaming hop-by-hop trace…",
+            zhHans: "出口锚点已就绪 · 正在逐跳流式追踪…",
+            zhHant: "出口錨點已就緒 · 正在逐跳串流追蹤…",
+            ja: "出口アンカー確定済み・ホップを逐次取得中…",
+            de: "Exit-Anker ermittelt · Hops werden gestreamt…"
+        )
+    }
+
+    public func sentinelRouteVerdictTitle(_ status: RouteDetourStatus) -> String {
+        switch status {
+        case .directOptimal:
+            return t(en: "Direct Optimal Route", zhHans: "直连优质线路", zhHant: "直連優質線路", ja: "最適ダイレクト経路", de: "Optimaler Direktpfad")
+        case .directStandard:
+            return t(en: "Direct Standard Route", zhHans: "常规直连线路", zhHant: "常規直連線路", ja: "標準ダイレクト経路", de: "Standard-Direktpfad")
+        case .detourDetected:
+            return t(en: "Route Detour Detected", zhHans: "检测到跨区绕路", zhHant: "偵測到跨區繞路", ja: "迂回経路を検出", de: "Umweg erkannt")
+        case .egressRestricted:
+            return t(en: "Egress Region Restricted", zhHans: "出口地区受限", zhHant: "出口地區受限", ja: "出口地域が制限対象", de: "Exit-Region eingeschränkt")
+        case .tunEncapsulated:
+            return t(en: "TUN / Fake-IP Encapsulated", zhHans: "已由 TUN / Fake-IP 虚拟网卡封装", zhHant: "已由 TUN / Fake-IP 虛擬網卡封裝", ja: "TUN / Fake-IP でカプセル化", de: "Per TUN / Fake-IP gekapselt")
+        case .blocked:
+            return t(en: "Target Blocked (Fail-Closed)", zhHans: "目标被安全策略拦截", zhHant: "目標被安全策略攔截", ja: "安全ポリシーによりブロック", de: "Ziel blockiert (Fail-Closed)")
+        case .inconclusive:
+            return t(en: "Route Inconclusive", zhHans: "链路样本不足", zhHant: "鏈路樣本不足", ja: "経路判定保留", de: "Pfad unbestimmt")
+        case .failed:
+            return t(en: "Trace Failed", zhHans: "路由追踪失败", zhHant: "路由追蹤失敗", ja: "経路追跡に失敗", de: "Pfadprüfung fehlgeschlagen")
+        }
+    }
+
+    public func sentinelRouteEarlyStopTitle(_ reason: RouteTraceEarlyStopReason) -> String {
+        switch reason {
+        case .fakeIPHop:
+            return t(en: "Stopped early at TUN / Fake-IP hop (198.18/15)", zhHans: "首跳落入 TUN / Fake-IP（198.18/15），已自动早停", zhHant: "首跳落入 TUN / Fake-IP（198.18/15），已自動早停", ja: "TUN / Fake-IP (198.18/15) 検出により早期終了", de: "Bei TUN / Fake-IP-Hop (198.18/15) gestoppt")
+        case .consecutiveSilentHops:
+            return t(en: "Stopped early after 4 consecutive silent hops (* * *)", zhHans: "连续 4 跳无响应（* * *），已自动早停", zhHant: "連續 4 跳無回應（* * *），已自動早停", ja: "4 ホップ連続無応答 (* * *) により早期終了", de: "Nach 4 stummen Hops (* * *) gestoppt")
+        case .targetReached:
+            return t(en: "Target reached", zhHans: "已抵达目标节点", zhHant: "已抵達目標節點", ja: "目標ノードに到達", de: "Ziel erreicht")
+        case .timeBudgetExceeded:
+            return t(en: "Stopped at 8s safety time budget", zhHans: "达到 8 秒安全时间上限，已返回已采集跳数", zhHant: "達到 8 秒安全時間上限，已返回已採集跳數", ja: "8 秒の上限に達したため取得済みホップを表示", de: "8-Sekunden-Zeitlimit erreicht")
+        case .cancelled:
+            return t(en: "Trace cancelled", zhHans: "已取消追踪", zhHant: "已取消追蹤", ja: "追跡をキャンセルしました", de: "Prüfung abgebrochen")
+        }
+    }
+
+    public var sentinelRoutePhysicsGuardedNote: String {
+        t(
+            en: "GeoIP coordinate anomaly filtered by fiber speed-of-light guardrail (100 km/ms)",
+            zhHans: "已按光纤光速物理护栏（100 km/ms）自动剔除异常 GeoIP 坐标漂移",
+            zhHant: "已按光纖光速物理護欄（100 km/ms）自動剔除異常 GeoIP 座標漂移",
+            ja: "光速ガードレール (100 km/ms) により異常な GeoIP 座標を除外しました",
+            de: "Unplausible GeoIP-Koordinaten per Lichtgeschwindigkeits-Guardrail (100 km/ms) gefiltert"
+        )
+    }
+
+    public var sentinelRouteMapToggleShow: String { t(en: "Show Geo Arc", zhHans: "展开地理弧线", zhHant: "展開地理弧線", ja: "地理アークを表示", de: "Geo-Bogen anzeigen") }
+    public var sentinelRouteMapToggleHide: String { t(en: "Hide Geo Arc", zhHans: "收起地理弧线", zhHant: "收起地理弧線", ja: "地理アークを隠す", de: "Geo-Bogen ausblenden") }
+
+    public var sentinelRouteTableColHop: String { t(en: "Hop", zhHans: "跳", zhHant: "跳", ja: "Hop", de: "Hop") }
+    public var sentinelRouteTableColIP: String { t(en: "Router / ASN", zhHans: "路由节点 / ASN", zhHant: "路由節點 / ASN", ja: "ルーター / ASN", de: "Router / ASN") }
+    public var sentinelRouteTableColCarrier: String { t(en: "Carrier", zhHans: "运营商线路", zhHant: "電信線路", ja: "キャリア", de: "Carrier") }
+    public var sentinelRouteTableColRTT: String { t(en: "RTT", zhHans: "累计延迟", zhHant: "累計延遲", ja: "累計RTT", de: "RTT") }
+    public var sentinelRouteTableColDelta: String { t(en: "ΔRTT", zhHans: "本跳增量", zhHant: "本跳增量", ja: "増分", de: "ΔRTT") }
+    public var sentinelRouteTableColLoss: String { t(en: "Loss", zhHans: "丢包", zhHant: "丟包", ja: "損失", de: "Verlust") }
+
+    public func sentinelRouteSilentHopsCollapsed(count: Int) -> String {
+        t(
+            en: "\(count) silent hops (* * *) collapsed",
+            zhHans: "已折叠 \(count) 个静音跳（* * *）",
+            zhHant: "已摺疊 \(count) 個靜音跳（* * *）",
+            ja: "無応答 \(count) ホップ (* * *) を折りたたみ中",
+            de: "\(count) stumme Hops (* * *) eingeklappt"
+        )
+    }
+
+    public var sentinelRouteCopyIPHelp: String { t(en: "Copy hop IP address", zhHans: "复制该跳 IP 地址", zhHant: "複製該跳 IP 位址", ja: "このホップの IP をコピー", de: "Hop-IP kopieren") }
+    public var sentinelRouteCopiedIPToast: String { t(en: "Copied IP address", zhHans: "已复制 IP 地址", zhHant: "已複製 IP 位址", ja: "IP アドレスをコピーしました", de: "IP-Adresse kopiert") }
+    public var sentinelRouteExpandRDNSHelp: String { t(en: "Toggle reverse DNS details", zhHans: "展开或收起反向域名 (rDNS)", zhHant: "展開或收起反向網域 (rDNS)", ja: "逆引きドメイン (rDNS) を切替", de: "Reverse-DNS ein-/ausblenden") }
+
+    public var sentinelRouteTUNTitle: String {
+        t(
+            en: "Underlying ISP path is encapsulated by system TUN / Fake-IP",
+            zhHans: "底层运营商路由已被系统 TUN / Fake-IP 虚拟网卡封装",
+            zhHant: "底層電信路由已被系統 TUN / Fake-IP 虛擬網卡封裝",
+            ja: "システム TUN / Fake-IP により実経路がカプセル化されています",
+            de: "Physischer ISP-Pfad wird durch System-TUN / Fake-IP gekapselt"
+        )
+    }
+    public var sentinelRouteTUNBody: String {
+        t(
+            en: "When TUN mode intercepts traffic at hop 1, tracing an external domain only sees the virtual adapter. Enter your proxy server's public IP or domain below to trace the real ISP route directly to your node.",
+            zhHans: "TUN 模式下第 1 跳即进入虚拟网卡，直接追踪公网域名无法穿透隧道查看物理 ISP 跃点。可在下方输入代理服务器公网 IP 或域名，绕过隧道实测本机到代理节点的真实运营商路径。",
+            zhHant: "TUN 模式下第 1 跳即進入虛擬網卡，直接追蹤公網網域無法穿透隧道查看實體 ISP 躍點。可在下方輸入代理伺服器公網 IP 或網域，實測本機到代理節點的真實電信路徑。",
+            ja: "TUN モードでは最初のホップで仮想 NIC に吸収されます。下にプロキシサーバーの実 IP またはドメインを入力すると、底層の ISP 経路を直接追跡できます。",
+            de: "Im TUN-Modus endet Hop 1 im virtuellen Adapter. Geben Sie unten die öffentliche IP oder Domain Ihres Proxy-Servers ein, um den echten ISP-Pfad zu prüfen."
+        )
+    }
+    public var sentinelRouteTUNAction: String { t(en: "Trace Proxy Host", zhHans: "追踪指定代理主机", zhHant: "追蹤指定代理主機", ja: "プロキシホストを追跡", de: "Proxy-Host verfolgen") }
+
+    // MARK: - Leak Security Ledger, Egress Identity & Timezone
+
+    public var sentinelEgressRevealIPHelp: String { t(en: "Show full egress IP", zhHans: "显示完整出口 IP", zhHant: "顯示完整出口 IP", ja: "出口 IP を表示", de: "Vollständige Exit-IP anzeigen") }
+    public var sentinelEgressHideIPHelp: String { t(en: "Mask egress IP", zhHans: "隐藏出口 IP", zhHant: "隱藏出口 IP", ja: "出口 IP をマスク", de: "Exit-IP maskieren") }
+    public var sentinelEgressCopyIPHelp: String { t(en: "Copy egress IP", zhHans: "复制出口 IP", zhHant: "複製出口 IP", ja: "出口 IP をコピー", de: "Exit-IP kopieren") }
+    public var sentinelEgressCopiedIPToast: String { t(en: "Copied egress IP", zhHans: "已复制出口 IP", zhHant: "已複製出口 IP", ja: "出口 IP をコピーしました", de: "Exit-IP kopiert") }
+
+    public var sentinelLeakLedgerDualPath: String { t(en: "Dual-Path IP Isolation", zhHans: "双路 IP 隔离核验", zhHant: "雙路 IP 隔離核驗", ja: "二経路 IP 隔離検証", de: "Dual-Path-IP-Isolation") }
+    public var sentinelLeakLedgerIPv6: String { t(en: "IPv6 Bypass Guard", zhHans: "IPv6 绕过防泄漏", zhHant: "IPv6 繞過防洩漏", ja: "IPv6 バイパス防御", de: "IPv6-Bypass-Schutz") }
+    public var sentinelLeakLedgerPolicy: String { t(en: "DNS / QUIC / WebRTC Policy", zhHans: "DNS / QUIC / WebRTC 防漏策略", zhHant: "DNS / QUIC / WebRTC 防漏策略", ja: "DNS / QUIC / WebRTC ポリシー", de: "DNS-/QUIC-/WebRTC-Richtlinie") }
+
+    public func sentinelLeakDualPathStatusTitle(_ status: DualPathLeakStatus) -> String {
+        switch status {
+        case .untested:
+            return t(en: "Untested", zhHans: "未实测", zhHant: "未實測", ja: "未検査", de: "Ungeprüft")
+        case .isolated:
+            return sentinelDualPathIsolated
+        case .leaked:
+            return sentinelDualPathLeaked
+        case .gatewayManaged:
+            return t(en: "Gateway / TUN Managed", zhHans: "旁路由 / TUN 托管", zhHant: "旁路由 / TUN 託管", ja: "ゲートウェイ / TUN 管理", de: "Gateway / TUN verwaltet")
+        case .inconclusive:
+            return t(en: "Inconclusive", zhHans: "无法判定", zhHant: "無法判定", ja: "判定不可", de: "Unbestimmt")
+        }
+    }
+
+    public func sentinelLeakIPv6StatusTitle(_ status: IPv6LeakStatus) -> String {
+        switch status {
+        case .untested:
+            return sentinelIPv6Untested
+        case .passiveNoLocalIPv6:
+            return t(en: "No Local Global IPv6", zhHans: "本机无公网 IPv6（被动）", zhHant: "本機無公網 IPv6（被動）", ja: "ローカル IPv6 なし（受動）", de: "Kein lokales IPv6 (passiv)")
+        case .verifiedClean:
+            return t(en: "Verified Clean", zhHans: "实测无泄漏", zhHant: "實測無洩漏", ja: "リークなし確認済み", de: "Geprüft sicher")
+        case .localInterfaceExposed:
+            return sentinelIPv6LocalExposed
+        case .leaked:
+            return sentinelIPv6Leaked
+        case .inconclusive:
+            return t(en: "Inconclusive", zhHans: "无法判定", zhHant: "無法判定", ja: "判定不可", de: "Unbestimmt")
+        case .unavailable:
+            return sentinelIPv6Unavailable
+        }
+    }
+
+    public var sentinelLeakRunNowInline: String { t(en: "Test Now", zhHans: "立即实测", zhHant: "立即實測", ja: "今すぐ検査", de: "Jetzt prüfen") }
+    public var sentinelLeakEvidenceProxyIP: String { t(en: "Proxy Egress IP", zhHans: "代理出口 IP", zhHant: "代理出口 IP", ja: "プロキシ出口 IP", de: "Proxy-Exit-IP") }
+    public var sentinelLeakEvidenceDirectIP: String { t(en: "Direct Baseline IP", zhHans: "直连基线 IP", zhHant: "直連基線 IP", ja: "直結ベースライン IP", de: "Direkte Basis-IP") }
+    public var sentinelLeakEvidenceRemediation: String { t(en: "Remediation", zhHans: "修复建议", zhHant: "修復建議", ja: "対処方法", de: "Abhilfe") }
+
+    public var sentinelLeakDualPathRemediation: String {
+        t(
+            en: "Proxy egress matches your direct ISP IP. Check proxy rules (avoid DIRECT fallback for AI domains) and verify the local proxy port is routing to an overseas node.",
+            zhHans: "代理出口与本机直连 IP 一致。请检查代理分流规则（避免目标域名命中 DIRECT 直连），并确认当前节点已切换至海外出口。",
+            zhHant: "代理出口與本機直連 IP 一致。請檢查代理分流規則（避免目標網域命中 DIRECT 直連），並確認目前節點已切換至海外出口。",
+            ja: "プロキシ出口が直接 IP と一致しています。分流ルールと選択中の海外ノードを確認してください。",
+            de: "Proxy-Exit stimmt mit der direkten IP überein. Prüfen Sie Routing-Regeln und den gewählten Knoten."
+        )
+    }
+
+    public var sentinelLeakIPv6Remediation: String {
+        t(
+            en: "Direct IPv6 traffic bypassed the proxy. Enable IPv6 handling in your proxy client or disable IPv6 on the active macOS network interface.",
+            zhHans: "检测到 IPv6 流量绕过代理直接出网。建议在代理客户端中开启 IPv6 接管，或在 macOS 网络设置中将 IPv6 设为仅链路本地。",
+            zhHant: "偵測到 IPv6 流量繞過代理直接出網。建議在代理用戶端中開啟 IPv6 接管，或在 macOS 網路設定中將 IPv6 設為僅鏈路本機。",
+            ja: "IPv6 通信がプロキシを迂回しています。プロキシ側で IPv6 を有効化するか、macOS の IPv6 をリンクローカルのみにしてください。",
+            de: "IPv6-Verkehr umgeht den Proxy. Aktivieren Sie IPv6 im Proxy-Client oder deaktivieren Sie IPv6 lokal."
+        )
+    }
+
+    public var sentinelLeakPolicyRemediation: String {
+        t(
+            en: "Enable SOCKS5h remote DNS, disable QUIC, and block non-proxied WebRTC UDP in Proxy Configuration to enforce full leak protection.",
+            zhHans: "请在「配置代理」中开启禁用 QUIC 与阻断非代理 WebRTC UDP，并使用 SOCKS5h 远端域名解析，确保零本地 DNS/UDP 泄漏。",
+            zhHant: "請在「設定代理」中開啟停用 QUIC 與阻斷非代理 WebRTC UDP，並使用 SOCKS5h 遠端網域解析，確保零本機 DNS/UDP 洩漏。",
+            ja: "プロキシ設定で QUIC 無効化・非プロキシ UDP 遮断・SOCKS5h 遠隔 DNS を有効にしてください。",
+            de: "Aktivieren Sie in der Proxy-Konfiguration SOCKS5h, QUIC-Sperre und WebRTC-UDP-Schutz."
+        )
+    }
+
+    public var sentinelLeakGatewayManagedNote: String {
+        t(
+            en: "Direct / gateway routing mode delegates traffic to your router or TUN adapter; Himalaya does not inject local SOCKS5h proxy flags.",
+            zhHans: "当前为旁路由 / TUN 透明模式，流量由网关或虚拟网卡统一接管，Himalaya 不注入本地 SOCKS5h 代理参数。",
+            zhHant: "目前為旁路由 / TUN 透明模式，流量由閘道或虛擬網卡統一接管，Himalaya 不注入本機 SOCKS5h 代理參數。",
+            ja: "透過ゲートウェイ / TUN モードのため、ローカル SOCKS5h フラグは注入されません。",
+            de: "Im Gateway-/TUN-Modus verwaltet der Router bzw. Adapter den Verkehr ohne lokale SOCKS5h-Flags."
+        )
+    }
+
+    public var sentinelLeakInconclusiveNote: String {
+        t(
+            en: "Baseline probe timed out or could not be verified. No assumption of isolation is made (fail-closed).",
+            zhHans: "基线探测超时或未取得完整对比数据，按 fail-closed 原则不视为已隔离，请稍后重试实测。",
+            zhHant: "基線探測逾時或未取得完整比對資料，按 fail-closed 原則不視為已隔離，請稍後重試實測。",
+            ja: "ベースライン計測がタイムアウトまたは未完了のため、隔離済みとは判定しません。",
+            de: "Basisprüfung fehlgeschlagen oder Zeitüberschreitung; Fail-Closed ohne Isolationsannahme."
+        )
+    }
+
+    public var sentinelTimezoneAlertToggle: String { t(en: "Alert on mismatch", zhHans: "偏差时告警", zhHant: "偏差時告警", ja: "不一致時に警告", de: "Bei Abweichung warnen") }
+    public var sentinelTimezoneInfoOnlyHint: String {
+        t(
+            en: "Informational by default; enable alerts only if strict timezone matching is required.",
+            zhHans: "默认仅作为参考信息展示，不触发告警红灯；如需严格校验可开启提醒。",
+            zhHant: "預設僅作為參考資訊顯示，不觸發告警紅燈；如需嚴格校驗可開啟提醒。",
+            ja: "既定では情報表示のみ（警告なし）。厳格一致が必要な場合のみ有効化してください。",
+            de: "Standardmäßig nur informativ; Warnung bei Bedarf aktivieren."
+        )
+    }
+
+    // MARK: - Structured Sentinel Event Localization
+
+    public func sentinelEventMessage(for kind: ProxySentinelEventKind) -> String {
+        switch kind {
+        case .sweepCompleted(let reachableCount, let totalCount, let elapsedMs, let medianMs):
+            if let medianMs {
+                return t(
+                    en: "Sweep completed: \(reachableCount)/\(totalCount) reachable · \(elapsedMs) ms (P50 \(medianMs) ms)",
+                    zhHans: "并发全检完成：\(reachableCount)/\(totalCount) 可达 · 耗时 \(elapsedMs) ms（中位 \(medianMs) ms）",
+                    zhHant: "並發全檢完成：\(reachableCount)/\(totalCount) 可達 · 耗時 \(elapsedMs) ms（中位 \(medianMs) ms）",
+                    ja: "一括計測完了：\(reachableCount)/\(totalCount) 到達・\(elapsedMs) ms（中央値 \(medianMs) ms）",
+                    de: "Prüfung fertig: \(reachableCount)/\(totalCount) erreichbar · \(elapsedMs) ms (P50 \(medianMs) ms)"
+                )
+            }
+            return t(
+                en: "Sweep completed: \(reachableCount)/\(totalCount) reachable · \(elapsedMs) ms",
+                zhHans: "并发全检完成：\(reachableCount)/\(totalCount) 可达 · 耗时 \(elapsedMs) ms",
+                zhHant: "並發全檢完成：\(reachableCount)/\(totalCount) 可達 · 耗時 \(elapsedMs) ms",
+                ja: "一括計測完了：\(reachableCount)/\(totalCount) 到達・\(elapsedMs) ms",
+                de: "Prüfung fertig: \(reachableCount)/\(totalCount) erreichbar · \(elapsedMs) ms"
+            )
+        case .localProxyUnreachable(let endpoint):
+            return t(
+                en: "Local proxy unreachable at \(endpoint) (fail-closed)",
+                zhHans: "本地代理端口 \(endpoint) 不可达（已按 fail-closed 阻断）",
+                zhHant: "本機代理連接埠 \(endpoint) 不可達（已按 fail-closed 阻斷）",
+                ja: "ローカルプロキシ \(endpoint) に到達不可（fail-closed）",
+                de: "Lokaler Proxy unter \(endpoint) nicht erreichbar (Fail-Closed)"
+            )
+        case .allTargetsUnreachable:
+            return t(
+                en: "All enabled probe targets are unreachable",
+                zhHans: "全部已启用探测点均不可达",
+                zhHant: "全部已啟用探測點均不可達",
+                ja: "有効な計測先すべてに到達できません",
+                de: "Alle aktiven Prüfziele sind nicht erreichbar"
+            )
+        case .targetsRestricted(let targetNames):
+            let list = targetNames.joined(separator: ", ")
+            return t(
+                en: "403 restriction detected on: \(list)",
+                zhHans: "以下服务返回 403 访问受限：\(list)",
+                zhHant: "以下服務回傳 403 存取受限：\(list)",
+                ja: "次のサービスで 403 制限を検出：\(list)",
+                de: "403-Sperre erkannt bei: \(list)"
+            )
+        case .connectivityRecovered(let elapsedMs):
+            return t(
+                en: "Proxy connectivity recovered (\(elapsedMs) ms)",
+                zhHans: "代理连通性已恢复（\(elapsedMs) ms）",
+                zhHant: "代理連通性已恢復（\(elapsedMs) ms）",
+                ja: "プロキシ接続が復旧しました（\(elapsedMs) ms）",
+                de: "Proxy-Verbindung wiederhergestellt (\(elapsedMs) ms)"
+            )
+        case .egressNodeDrifted(let fromCountry, let toCountry, let maskedIP):
+            return t(
+                en: "Egress node changed: \(fromCountry) -> \(toCountry) (\(maskedIP))",
+                zhHans: "出口节点发生漂移：\(fromCountry) -> \(toCountry)（\(maskedIP)）",
+                zhHant: "出口節點發生漂移：\(fromCountry) -> \(toCountry)（\(maskedIP)）",
+                ja: "出口ノード変動：\(fromCountry) -> \(toCountry)（\(maskedIP)）",
+                de: "Exit-Knoten gewechselt: \(fromCountry) -> \(toCountry) (\(maskedIP))"
+            )
+        case .ipv6LeakDetected(let maskedIPv6):
+            return t(
+                en: "Direct IPv6 bypass leak detected (\(maskedIPv6))",
+                zhHans: "检测到 IPv6 直连绕过泄漏（\(maskedIPv6)）",
+                zhHant: "偵測到 IPv6 直連繞過洩漏（\(maskedIPv6)）",
+                ja: "IPv6 バイパスリークを検出（\(maskedIPv6)）",
+                de: "Direktes IPv6-Bypass-Leak erkannt (\(maskedIPv6))"
+            )
+        case .dualPathLeakDetected(let sharedMaskedIP):
+            return t(
+                en: "Dual-path IP leak: proxy and direct exit share \(sharedMaskedIP)",
+                zhHans: "双路比对异常：代理与直连共享出口 \(sharedMaskedIP)",
+                zhHant: "雙路比對異常：代理與直連共享出口 \(sharedMaskedIP)",
+                ja: "二経路リーク：プロキシと直結が \(sharedMaskedIP) で一致",
+                de: "Dual-Path-Leak: Proxy und Direkt nutzen \(sharedMaskedIP)"
+            )
+        case .activeLeakAuditPassed:
+            return t(
+                en: "Active dual-path & IPv6 leak audit passed",
+                zhHans: "主动双路与 IPv6 防泄漏体检通过",
+                zhHant: "主動雙路與 IPv6 防洩漏體檢通過",
+                ja: "二経路・IPv6 リーク診断に合格しました",
+                de: "Aktive Dual-Path- & IPv6-Prüfung bestanden"
+            )
+        case .activeLeakAuditInconclusive(let reason):
+            return t(
+                en: "Leak audit inconclusive: \(reason)",
+                zhHans: "主动防漏体检未能得出确定结论：\(reason)",
+                zhHant: "主動防漏體檢未能得出確定結論：\(reason)",
+                ja: "リーク診断が判定保留となりました：\(reason)",
+                de: "Leak-Prüfung unbestimmt: \(reason)"
+            )
+        case .transparentModeDetected:
+            return t(
+                en: "Gateway / TUN transparent routing active",
+                zhHans: "检测到旁路由 / TUN 透明代理模式",
+                zhHant: "偵測到旁路由 / TUN 透明代理模式",
+                ja: "ゲートウェイ / TUN 透過ルーティングを検出",
+                de: "Gateway-/TUN-Transparentmodus aktiv"
+            )
+        case .routeDetourDetected(let corridor, let ratio):
+            let ratioText = String(format: "%.2fx", ratio)
+            return t(
+                en: "Route detour detected via \(corridor) (\(ratioText))",
+                zhHans: "链路追踪检出绕路：经由 \(corridor)（绕路比 \(ratioText)）",
+                zhHant: "鏈路追蹤檢出繞路：經由 \(corridor)（繞路比 \(ratioText)）",
+                ja: "迂回経路を検出：\(corridor) 経由（倍率 \(ratioText)）",
+                de: "Routenumweg erkannt über \(corridor) (\(ratioText))"
+            )
+        case .sweepFailed(let reason):
+            return t(
+                en: "Concurrent sweep failed: \(reason)",
+                zhHans: "并发全检执行失败：\(reason)",
+                zhHant: "並發全檢執行失敗：\(reason)",
+                ja: "一括計測に失敗しました：\(reason)",
+                de: "Prüfung fehlgeschlagen: \(reason)"
+            )
+        case .routeTraceFailed(let reason):
+            return t(
+                en: "Route trace failed: \(reason)",
+                zhHans: "路由追踪失败：\(reason)",
+                zhHant: "路由追蹤失敗：\(reason)",
+                ja: "経路追跡に失敗しました：\(reason)",
+                de: "Pfadprüfung fehlgeschlagen: \(reason)"
+            )
+        case .leakAuditFailed(let reason):
+            return t(
+                en: "Leak audit failed: \(reason)",
+                zhHans: "防泄漏体检失败：\(reason)",
+                zhHant: "防洩漏體檢失敗：\(reason)",
+                ja: "リーク診断に失敗しました：\(reason)",
+                de: "Leak-Prüfung fehlgeschlagen: \(reason)"
+            )
+        case .legacyMessage(let text):
+            return text
+        }
+    }
+
+    // MARK: - Probe Target Dual-Tab Sheet
+
+    public var sentinelTargetSheetTabPresets: String { t(en: "Preset Catalog", zhHans: "预置库", zhHant: "預設庫", ja: "プリセット", de: "Vorlagen") }
+    public var sentinelTargetSheetTabCustom: String { t(en: "New / Edit Custom", zhHans: "新建 / 编辑自定义", zhHant: "新增 / 編輯自訂", ja: "カスタム作成・編集", de: "Eigenes Ziel") }
+    public var sentinelTargetSearchPlaceholder: String { t(en: "Search presets or domains…", zhHans: "搜索预置服务或域名…", zhHant: "搜尋預設服務或網域…", ja: "プリセットやドメインを検索…", de: "Vorlagen oder Domains suchen…") }
+    public var sentinelTargetEnableAllInCategory: String { t(en: "Enable All", zhHans: "本类全选", zhHant: "本類全選", ja: "すべて有効化", de: "Alle aktivieren") }
+    public var sentinelTargetEditTitle: String { t(en: "Edit Custom Target", zhHans: "编辑自定义探测点", zhHant: "編輯自訂探測點", ja: "カスタム計測先を編集", de: "Eigenes Ziel bearbeiten") }
+    public var sentinelTargetSaveChanges: String { t(en: "Save Changes", zhHans: "保存修改", zhHant: "儲存變更", ja: "変更を保存", de: "Änderungen speichern") }
+    public var sentinelTargetPreflightButton: String { t(en: "Test Now", zhHans: "即时试测", zhHant: "即時試測", ja: "接続テスト", de: "Sofort testen") }
+    public var sentinelTargetPreflightTesting: String { t(en: "Testing…", zhHans: "试测中…", zhHant: "試測中…", ja: "テスト中…", de: "Prüfe…") }
+
+    public func sentinelTargetPreflightSuccess(statusCode: Int, latencyMs: Int) -> String {
+        t(
+            en: "Reachable · HTTP \(statusCode) · \(latencyMs) ms",
+            zhHans: "连通正常 · HTTP \(statusCode) · \(latencyMs) ms",
+            zhHant: "連通正常 · HTTP \(statusCode) · \(latencyMs) ms",
+            ja: "到達可能・HTTP \(statusCode)・\(latencyMs) ms",
+            de: "Erreichbar · HTTP \(statusCode) · \(latencyMs) ms"
+        )
+    }
+
+    public func sentinelTargetPreflightFailed(detail: String) -> String {
+        t(
+            en: "Preflight failed: \(detail)",
+            zhHans: "试测未通过：\(detail)",
+            zhHant: "試測未通過：\(detail)",
+            ja: "接続テスト失敗：\(detail)",
+            de: "Test fehlgeschlagen: \(detail)"
+        )
+    }
+
+    public func sentinelTargetDuplicatePresetHint(name: String) -> String {
+        t(
+            en: "Matches built-in preset “\(name)”",
+            zhHans: "已匹配内置预置「\(name)」，可直接一键启用",
+            zhHant: "已符合內建預設「\(name)」，可直接一鍵啟用",
+            ja: "内蔵プリセット「\(name)」と一致します",
+            de: "Entspricht der Vorlage „\(name)“"
+        )
+    }
+
+    public var sentinelTargetEnableExistingPreset: String { t(en: "Enable Preset", zhHans: "一键启用预置", zhHant: "一鍵啟用預設", ja: "プリセットを有効化", de: "Vorlage aktivieren") }
+    public var sentinelTargetEditHelp: String { t(en: "Edit custom target", zhHans: "编辑自定义探测点", zhHant: "編輯自訂探測點", ja: "カスタム計測先を編集", de: "Eigenes Ziel bearbeiten") }
+
+    // MARK: - V2 3D Route Globe & Minimalist Proxy Config
+
+    public var globeReplayAction: String { t(en: "Replay", zhHans: "重放", zhHant: "重放", ja: "再生", de: "Abspielen") }
+    public var globeReplayHelp: String { t(en: "Replay route arc animation", zhHans: "重放链路轨迹动画", zhHant: "重放鏈路軌跡動畫", ja: "経路軌跡アニメーションを再生", de: "Routenverlauf erneut abspielen") }
+    public var globeIdealArcAction: String { t(en: "Ideal", zhHans: "理想弧", zhHant: "理想弧", ja: "最短弧", de: "Ideal") }
+    public var globeIdealArcHelp: String { t(en: "Toggle shortest great-circle reference arc", zhHans: "切换起点到终点最短球面弧对比", zhHant: "切換起點到終點最短球面弧對比", ja: "最短大圏コースの比較表示を切替", de: "Kürzesten Großkreis zum Vergleich umschalten") }
+    public var globeCenterAction: String { t(en: "Center", zhHans: "居中", zhHant: "置中", ja: "中央", de: "Zentrieren") }
+    public var globeCenterHelp: String { t(en: "Reset view to route center", zhHans: "居中回到当前链路视角", zhHant: "置中回到目前鏈路視角", ja: "経路の中心に視点を戻す", de: "Ansicht auf Routenmitte zentrieren") }
+    public var routeZoomInHelp: String { t(en: "Zoom in globe", zhHans: "放大地球视图", zhHant: "放大地球檢視", ja: "地球を拡大", de: "Globus vergrößern") }
+    public var routeZoomOutHelp: String { t(en: "Zoom out globe", zhHans: "缩小地球视图", zhHant: "縮小地球檢視", ja: "地球を縮小", de: "Globus verkleinern") }
+
+    public var routeTableColIPShort: String { "IP" }
+    public var routeTableColLocation: String { t(en: "Location / ASN", zhHans: "地点 / ASN", zhHant: "地點 / ASN", ja: "場所 / ASN", de: "Ort / ASN") }
+    public var routeTableColLineShort: String { t(en: "Line", zhHans: "线路", zhHant: "線路", ja: "回線", de: "Leitung") }
+    public var routeFakeIPTag: String { "Fake-IP" }
+    public var routeDirectTraceAction: String { t(en: "Direct Trace", zhHans: "直连追踪", zhHant: "直連追蹤", ja: "直接追跡", de: "Direkt prüfen") }
+
+    public func routePrivateGroupSummary(count: Int, rttMs: Int?) -> String {
+        if let rttMs {
+            return t(
+                en: "Local Access · \(count) hops · \(rttMs) ms",
+                zhHans: "本地接入 · \(count) 跳 · \(rttMs) ms",
+                zhHant: "本機接入 · \(count) 跳 · \(rttMs) ms",
+                ja: "ローカル接続 · \(count) ホップ · \(rttMs) ms",
+                de: "Lokaler Zugang · \(count) Hops · \(rttMs) ms"
+            )
+        }
+        return t(
+            en: "Local Access · \(count) hops",
+            zhHans: "本地接入 · \(count) 跳",
+            zhHant: "本機接入 · \(count) 跳",
+            ja: "ローカル接続 · \(count) ホップ",
+            de: "Lokaler Zugang · \(count) Hops"
+        )
+    }
+
+    public var routePrivateGroupToggleHelp: String {
+        t(
+            en: "Expand or collapse local access hops",
+            zhHans: "展开或收起本地接入跳",
+            zhHant: "展開或收合本機接入跳",
+            ja: "ローカル接続ホップを展開または折りたたみ",
+            de: "Lokale Zugangs-Hops ein- oder ausklappen"
+        )
+    }
+
+    public var routeMilestoneExit: String { t(en: "Exit", zhHans: "出海", zhHant: "出海", ja: "出国", de: "Exit") }
+    public var routeMilestoneBottleneck: String { t(en: "Slow", zhHans: "瓶颈", zhHant: "瓶頸", ja: "遅延", de: "Engpass") }
+    public var routeMilestoneDetour: String { t(en: "Detour", zhHans: "绕路", zhHant: "繞路", ja: "迂回", de: "Umweg") }
+    public var routeMilestoneDest: String { t(en: "Dest", zhHans: "终点", zhHant: "終點", ja: "終点", de: "Ziel") }
+    public var routeDrawerCoordLabel: String { t(en: "Coord", zhHans: "坐标", zhHant: "座標", ja: "座標", de: "Koord.") }
+    public var routeDrawerSpanLabel: String { t(en: "Span", zhHans: "跨距", zhHant: "跨距", ja: "距離", de: "Distanz") }
+
+    public var proxyDiscoveredSection: String { t(en: "Discovered", zhHans: "自动发现", zhHant: "自動發現", ja: "自動検出", de: "Erkannt") }
+    public var proxyScanShort: String { t(en: "Scan", zhHans: "扫描", zhHant: "掃描", ja: "スキャン", de: "Scannen") }
+    public var proxyScanHelp: String { t(en: "Scan local proxies, TUN adapters, and gateways", zhHans: "扫描本机代理端口、TUN 网卡与旁路由通道", zhHant: "掃描本機代理連接埠、TUN 網卡與旁路由通道", ja: "ローカルプロキシ・TUN・ゲートウェイをスキャン", de: "Lokale Proxys, TUN und Gateways scannen") }
+    public var proxyNoChannelsFound: String { t(en: "No active channels detected", zhHans: "未发现活跃通道", zhHant: "未發現活躍通道", ja: "アクティブな経路なし", de: "Keine aktiven Kanäle erkannt") }
+    public var proxyModeLabel: String { t(en: "Mode", zhHans: "模式", zhHant: "模式", ja: "モード", de: "Modus") }
+    public var proxyModePort: String { t(en: "Proxy Port", zhHans: "代理端口", zhHant: "代理連接埠", ja: "プロキシポート", de: "Proxy-Port") }
+    public var proxyModeTransparent: String { t(en: "Gateway / TUN", zhHans: "旁路由 / TUN", zhHant: "旁路由 / TUN", ja: "ゲートウェイ / TUN", de: "Gateway / TUN") }
+    public var proxyEndpointLabel: String { t(en: "Endpoint", zhHans: "地址", zhHant: "位址", ja: "接続先", de: "Endpunkt") }
+    public var proxyTransparentActiveBadge: String { t(en: "Transparent TUN / Gateway active", zhHans: "透明接管已启用", zhHant: "透明接管已啟用", ja: "透過ルーティング有効", de: "Transparenter Modus aktiv") }
+    public var proxyAdvancedSection: String { t(en: "Advanced", zhHans: "高级", zhHant: "進階", ja: "詳細設定", de: "Erweitert") }
+    public var proxyBlockUDPLabel: String { t(en: "Block QUIC / WebRTC UDP", zhHans: "阻断 QUIC / WebRTC UDP", zhHant: "阻斷 QUIC / WebRTC UDP", ja: "QUIC / WebRTC UDP を遮断", de: "QUIC / WebRTC UDP blockieren") }
+    public var proxyEndpointStatusMixed: String { "Mixed" }
+    public var proxyEndpointStatusSocks5Only: String { t(en: "SOCKS5 Only", zhHans: "仅 SOCKS5", zhHant: "僅 SOCKS5", ja: "SOCKS5 専用", de: "Nur SOCKS5") }
+    public var proxyEndpointStatusSplit: String { t(en: "Split", zhHans: "分协议", zhHant: "分協定", ja: "プロトコル別", de: "Getrennt") }
+    public var proxySetupBadgeUnconfigured: String { t(en: "Not Configured", zhHans: "未配置", zhHant: "未設定", ja: "未設定", de: "Nicht konfiguriert") }
+    public var proxySetupCardTitle: String { t(en: "Select Proxy Channel", zhHans: "选择代理通道", zhHant: "選擇代理通道", ja: "プロキシ経路を選択", de: "Proxy-Kanal wählen") }
+    public var proxySetupManualAction: String { t(en: "Manual Setup", zhHans: "手动配置", zhHant: "手動設定", ja: "手動設定", de: "Manuell") }
+    public var proxyOfflineBannerTitle: String { t(en: "Proxy Unreachable", zhHans: "代理端口不可达", zhHant: "代理連接埠無法連線", ja: "プロキシ到達不可", de: "Proxy nicht erreichbar") }
+    public var proxyHTTPOnlyBannerTitle: String { t(en: "HTTP-Only Port", zhHans: "端口仅支持 HTTP", zhHant: "連接埠僅支援 HTTP", ja: "HTTP 専用ポート", de: "Nur HTTP-Port") }
+    public var proxyChannelGatewayTitle: String { t(en: "Bypass / Gateway", zhHans: "旁路由 / 网关", zhHant: "旁路由 / 閘道", ja: "ゲートウェイ", de: "Gateway / Router") }
+    public var proxyChannelGatewayTag: String { t(en: "Transparent", zhHans: "透明接管", zhHant: "透明接管", ja: "透過", de: "Transparent") }
+    public var proxyChannelInterfacePrefix: String { t(en: "Interface", zhHans: "本机网卡", zhHant: "本機網卡", ja: "インターフェース", de: "Schnittstelle") }
+    public var proxyChannelTUNTitle: String { t(en: "TUN Virtual NIC", zhHans: "TUN 虚拟网卡", zhHant: "TUN 虛擬網卡", ja: "TUN 仮想 NIC", de: "TUN-Netzwerk") }
+    public var proxyChannelSystemProxyTitle: String { t(en: "System Proxy", zhHans: "系统代理", zhHant: "系統代理", ja: "システムプロキシ", de: "System-Proxy") }
 }

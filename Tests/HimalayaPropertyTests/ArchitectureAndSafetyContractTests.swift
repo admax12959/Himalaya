@@ -283,6 +283,7 @@ struct ArchitectureAndSafetyContractTests {
         let coreMachines: [(name: String, tlaInit: String, tlaNext: String, tlaSpec: String)] = [
             ("LaunchGateMachine", "GateInit ==", "GateNext ==", "GateSpec =="),
             ("NetworkDiagnosticsMachine", "DiagInit ==", "DiagNext ==", "DiagSpec =="),
+            ("AntigravityTargetLifecycleMachine", "TargetInit ==", "TargetNext ==", "TargetSpec =="),
             ("SidebarMachine", "SidebarInit ==", "SidebarNext ==", "SidebarSpec =="),
             ("AppPresentationPolicyMachine", "PresentationInit ==", "PresentationNext ==", "PresentationSpec =="),
             ("UsageTelemetryMachine", "UsageTelemetryInit ==", "UsageTelemetryNext ==", "UsageTelemetrySpec =="),
@@ -537,10 +538,21 @@ struct ArchitectureAndSafetyContractTests {
         )
 
         // Tests must never combine real host /Applications/Antigravity.app or ~/Applications/Antigravity.app with process execution, signaling, or mutation
-        let dangerousTestOps = [
-            "Process(", "executableURL", "openApplication", "launchApplication",
-            "kill(", "terminate(", "codesign", "removeItem", "moveItem", "replaceItem"
+        let dangerousTestOpPatterns: [(label: String, pattern: String)] = [
+            ("Process(", #"(?<![A-Za-z0-9_])Process\("#),
+            ("executableURL", #"\bexecutableURL\b"#),
+            ("openApplication", #"\bopenApplication\b"#),
+            ("launchApplication", #"\blaunchApplication\b"#),
+            ("kill(", #"(?<![A-Za-z0-9_])kill\("#),
+            ("terminate(", #"(?<![A-Za-z0-9_])terminate\("#),
+            ("codesign", #"\bcodesign\b"#),
+            ("removeItem", #"\bremoveItem\b"#),
+            ("moveItem", #"\bmoveItem\b"#),
+            ("replaceItem", #"\breplaceItem\b"#)
         ]
+        let compiledDangerousOps = try dangerousTestOpPatterns.map {
+            (label: $0.label, regex: try NSRegularExpression(pattern: $0.pattern))
+        }
         var hostExecViolations: [String] = []
         for file in try swiftFilesRecursively(in: "Tests") {
             if file.lastPathComponent == "ArchitectureAndSafetyContractTests.swift" { continue }
@@ -551,7 +563,10 @@ struct ArchitectureAndSafetyContractTests {
                 || codeOnly.contains(hostHomeAppPath)
                 || codeOnly.contains(hostRelAppPath)
             if referencesHostApp {
-                let matchedOps = dangerousTestOps.filter { codeOnly.contains($0) }
+                let range = NSRange(codeOnly.startIndex..<codeOnly.endIndex, in: codeOnly)
+                let matchedOps = compiledDangerousOps.compactMap { entry in
+                    entry.regex.firstMatch(in: codeOnly, range: range) != nil ? entry.label : nil
+                }
                 if !matchedOps.isEmpty {
                     hostExecViolations.append("\(rel): references host Antigravity.app alongside \(matchedOps.joined(separator: ", "))")
                 }
@@ -690,6 +705,25 @@ struct ArchitectureAndSafetyContractTests {
         )
         #expect(statusBarSource.contains("sendAction(on: [.leftMouseUp])"))
         #expect(statusBarSource.contains("popover?.contentViewController = nil"))
+
+        // Host Safety Red Line: AntigravityViewModel.handleApplicationWillTerminate must NEVER terminate launched processes
+        let agVMSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityViewModel.swift"),
+            encoding: .utf8
+        )
+        let willTermRange = try #require(
+            agVMSource.range(of: "public func handleApplicationWillTerminate()"),
+            "Missing AntigravityViewModel.handleApplicationWillTerminate()"
+        )
+        let willTermBlock = try #require(
+            extractBalancedBraces(in: agVMSource, from: willTermRange.upperBound)?.body,
+            "Unable to extract handleApplicationWillTerminate() body"
+        )
+        #expect(!willTermBlock.contains("stopManagedAppGracefully"))
+        #expect(!willTermBlock.contains("stopSession"))
+        #expect(!willTermBlock.contains("executeGracefulStop"))
+        #expect(!willTermBlock.contains("terminate("))
+        #expect(!willTermBlock.contains("kill("))
     }
 
     // MARK: - 8. Ablation-Hardened Recurring Failure-Mode Lints

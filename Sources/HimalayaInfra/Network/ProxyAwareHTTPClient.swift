@@ -38,7 +38,7 @@ public enum AppProxyTransport: String, Sendable, Equatable, Hashable {
 }
 
 /// Explicit outbound routing mode for `ProxyAwareHTTPClient`.
-public enum HTTPProxyRoute: Sendable, Equatable {
+public enum HTTPProxyRoute: Sendable, Equatable, Hashable {
     /// Direct HTTPS without consulting macOS system proxy settings (`connectionProxyDictionary = [:]`).
     case direct
     /// Respects macOS system proxy / PAC settings (falls back to direct when none configured).
@@ -159,41 +159,69 @@ public final class HTTPSOnlyRedirectDelegate: NSObject, URLSessionTaskDelegate, 
 public enum ProxyAwareHTTPClient {
     public static let defaultMaxResponseBytes: Int64 = 16 * 1024 * 1024
     private static let maxInitialReserveBytes: Int = 4 * 1024 * 1024
+    private static let maxPooledSessions: Int = 4
 
-    /// Builds an ephemeral `URLSession` protected by `HTTPSOnlyRedirectDelegate`.
-    ///
-    /// Backward-compatible overload: `proxyConfig == nil` produces `.direct` (`connectionProxyDictionary = [:]`),
-    /// and a non-nil `proxyConfig` routes fail-closed via SOCKS5 (`proxyConfigurations.count == 1`).
-    public static func makeEphemeralSession(
-        proxyConfig: ProxyConfig? = nil,
-        requestTimeout: TimeInterval = 20,
-        resourceTimeout: TimeInterval = 60
-    ) throws -> URLSession {
-        let route: HTTPProxyRoute = switch proxyConfig {
-        case .some(let cfg) where cfg.usesExternalProxy:
-            .appProxy(cfg, transport: .socks5)
-        case .some:
-            .systemProxy
-        case .none:
-            .direct
-        }
-        return try makeEphemeralSession(
-            route: route,
-            requestTimeout: requestTimeout,
-            resourceTimeout: resourceTimeout
-        )
+    private struct SessionPoolState {
+        var sessions: [HTTPProxyRoute: URLSession] = [:]
+        var lruOrder: [HTTPProxyRoute] = []
     }
 
-    /// Builds an ephemeral `URLSession` using an explicit `HTTPProxyRoute` and optional HTTPS host allowlist.
-    ///
-    /// Explicitly disables `URLCache` so conditional `ETag` / `304 Not Modified` requests are never
-    /// intercepted by local cache state.
-    public static func makeEphemeralSession(
+    private static let sessionPool = OSAllocatedUnfairLock<SessionPoolState>(initialState: SessionPoolState())
+
+    /// Invalidates and clears all pooled `URLSession` instances.
+    public static func clearPooledSessions() {
+        let removed: [URLSession] = sessionPool.withLock { state in
+            let all = Array(state.sessions.values)
+            state.sessions.removeAll()
+            state.lruOrder.removeAll()
+            return all
+        }
+        for session in removed {
+            session.invalidateAndCancel()
+        }
+    }
+
+    private static func pooledSession(for route: HTTPProxyRoute) throws -> URLSession {
+        let configuration = try buildSessionConfiguration(
+            route: route,
+            requestTimeout: 20,
+            resourceTimeout: 60
+        )
+
+        let (session, evictedSession) = sessionPool.withLock { state -> (URLSession, URLSession?) in
+            if let existing = state.sessions[route] {
+                if let idx = state.lruOrder.firstIndex(of: route) {
+                    state.lruOrder.remove(at: idx)
+                }
+                state.lruOrder.append(route)
+                return (existing, nil)
+            }
+
+            var evicted: URLSession?
+            if state.sessions.count >= maxPooledSessions, !state.lruOrder.isEmpty {
+                let oldest = state.lruOrder.removeFirst()
+                evicted = state.sessions.removeValue(forKey: oldest)
+            }
+
+            let created = URLSession(
+                configuration: configuration,
+                delegate: HTTPSOnlyRedirectDelegate(allowedHosts: nil),
+                delegateQueue: nil
+            )
+            state.sessions[route] = created
+            state.lruOrder.append(route)
+            return (created, evicted)
+        }
+
+        evictedSession?.invalidateAndCancel()
+        return session
+    }
+
+    private static func buildSessionConfiguration(
         route: HTTPProxyRoute,
-        allowedHosts: Set<String>? = nil,
-        requestTimeout: TimeInterval = 20,
-        resourceTimeout: TimeInterval = 60
-    ) throws -> URLSession {
+        requestTimeout: TimeInterval,
+        resourceTimeout: TimeInterval
+    ) throws -> URLSessionConfiguration {
         let config = URLSessionConfiguration.ephemeral
         config.urlCache = nil
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
@@ -254,6 +282,49 @@ public enum ProxyAwareHTTPClient {
             config.proxyConfigurations = [proxy]
         }
 
+        return config
+    }
+
+    /// Builds an ephemeral `URLSession` protected by `HTTPSOnlyRedirectDelegate`.
+    ///
+    /// Backward-compatible overload: `proxyConfig == nil` produces `.direct` (`connectionProxyDictionary = [:]`),
+    /// and a non-nil `proxyConfig` routes fail-closed via SOCKS5 (`proxyConfigurations.count == 1`).
+    public static func makeEphemeralSession(
+        proxyConfig: ProxyConfig? = nil,
+        requestTimeout: TimeInterval = 20,
+        resourceTimeout: TimeInterval = 60
+    ) throws -> URLSession {
+        let route: HTTPProxyRoute = switch proxyConfig {
+        case .some(let cfg) where cfg.usesExternalProxy:
+            .appProxy(cfg, transport: .socks5)
+        case .some:
+            .systemProxy
+        case .none:
+            .direct
+        }
+        return try makeEphemeralSession(
+            route: route,
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+    }
+
+    /// Builds an ephemeral `URLSession` using an explicit `HTTPProxyRoute` and optional HTTPS host allowlist.
+    ///
+    /// Explicitly disables `URLCache` so conditional `ETag` / `304 Not Modified` requests are never
+    /// intercepted by local cache state.
+    public static func makeEphemeralSession(
+        route: HTTPProxyRoute,
+        allowedHosts: Set<String>? = nil,
+        requestTimeout: TimeInterval = 20,
+        resourceTimeout: TimeInterval = 60
+    ) throws -> URLSession {
+        let config = try buildSessionConfiguration(
+            route: route,
+            requestTimeout: requestTimeout,
+            resourceTimeout: resourceTimeout
+        )
+
         return URLSession(
             configuration: config,
             delegate: HTTPSOnlyRedirectDelegate(allowedHosts: allowedHosts),
@@ -289,7 +360,8 @@ public enum ProxyAwareHTTPClient {
         )
     }
 
-    /// Streams an HTTPS response using an explicit `HTTPProxyRoute` and optional HTTPS host allowlist.
+    /// Streams an HTTPS response using a pooled `URLSession` per `HTTPProxyRoute` and a per-task
+    /// `BoundedChunkedTransferDelegate` enforcing `allowedHosts` and `maxBytes`.
     public static func fetchBytesLimited(
         request: URLRequest,
         route: HTTPProxyRoute,
@@ -299,24 +371,44 @@ public enum ProxyAwareHTTPClient {
         resourceTimeout: TimeInterval = 60
     ) async throws -> HTTPByteResponse {
         try validateHTTPSRequest(request, allowedHosts: allowedHosts)
-        let session = try makeEphemeralSession(
-            route: route,
+        let session = try pooledSession(for: route)
+        var scopedRequest = request
+        scopedRequest.timeoutInterval = min(request.timeoutInterval, min(requestTimeout, resourceTimeout))
+        return try await fetchBytesLimited(
+            request: scopedRequest,
+            using: session,
             allowedHosts: allowedHosts,
-            requestTimeout: requestTimeout,
-            resourceTimeout: resourceTimeout
+            maxBytes: maxBytes
         )
-        do {
-            let response = try await fetchBytesLimited(
-                request: request,
-                using: session,
-                allowedHosts: allowedHosts,
-                maxBytes: maxBytes
-            )
-            session.finishTasksAndInvalidate()
-            return response
-        } catch {
-            session.invalidateAndCancel()
-            throw error
+    }
+
+    /// Performs a pure TTFB header-only HTTPS probe over an explicit `HTTPProxyRoute`.
+    /// Completes immediately upon receiving the HTTP response headers (cancelling any body download
+    /// and stopping before following redirects) so arbitrary websites NEVER fail with `responseTooLarge`.
+    public static func probeHeadersOnly(
+        request: URLRequest,
+        route: HTTPProxyRoute,
+        allowedHosts: Set<String>? = nil,
+        requestTimeout: TimeInterval = 5.0
+    ) async throws -> HTTPByteResponse {
+        try validateHTTPSRequest(request, allowedHosts: allowedHosts)
+        try Task.checkCancellation()
+        let session = try pooledSession(for: route)
+        var sanitizedRequest = request
+        sanitizedRequest.cachePolicy = .reloadIgnoringLocalCacheData
+        sanitizedRequest.timeoutInterval = min(request.timeoutInterval, requestTimeout)
+        let delegate = BoundedChunkedTransferDelegate(
+            maxBytes: 0,
+            maxInitialReserveBytes: 0,
+            allowedHosts: allowedHosts,
+            stopAfterHeaders: true
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                delegate.start(request: sanitizedRequest, on: session, continuation: continuation)
+            }
+        } onCancel: {
+            delegate.cancel()
         }
     }
 
@@ -568,6 +660,7 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
     private let maxBytes: Int64
     private let maxInitialReserveBytes: Int
     private let allowedHosts: Set<String>?
+    private let stopAfterHeaders: Bool
     private let lock = NSLock()
 
     private var continuation: CheckedContinuation<HTTPByteResponse, any Error>?
@@ -581,10 +674,16 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
     private var isCancelled: Bool = false
     private var isFinished: Bool = false
 
-    init(maxBytes: Int64, maxInitialReserveBytes: Int, allowedHosts: Set<String>?) {
+    init(
+        maxBytes: Int64,
+        maxInitialReserveBytes: Int,
+        allowedHosts: Set<String>?,
+        stopAfterHeaders: Bool = false
+    ) {
         self.maxBytes = maxBytes
         self.maxInitialReserveBytes = maxInitialReserveBytes
         self.allowedHosts = allowedHosts.map { Set($0.map { $0.lowercased() }) }
+        self.stopAfterHeaders = stopAfterHeaders
         super.init()
     }
 
@@ -634,6 +733,11 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
+        if stopAfterHeaders {
+            // Do not chase redirects for header-only connectivity probes: let the 3xx itself complete immediately.
+            completionHandler(nil)
+            return
+        }
         if ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts) {
             completionHandler(request)
             return
@@ -690,7 +794,7 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         let extractedETag = (rawETag?.isEmpty == false) ? rawETag : nil
         let rateLimits = ProxyAwareHTTPClient.parseRateLimitHeaders(from: http)
 
-        if http.statusCode == 304 {
+        if stopAfterHeaders || http.statusCode == 304 {
             let cont = continuation
             continuation = nil
             activeTask = nil
@@ -700,7 +804,7 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
             completionHandler(.cancel)
             cont?.resume(
                 returning: HTTPByteResponse(
-                    statusCode: 304,
+                    statusCode: http.statusCode,
                     etag: extractedETag,
                     data: Data(),
                     retryAfterSeconds: rateLimits.retryAfterSeconds,

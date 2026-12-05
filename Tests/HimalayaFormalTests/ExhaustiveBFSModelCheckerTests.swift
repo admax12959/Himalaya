@@ -1,7 +1,8 @@
+import Foundation
 import Testing
 import HimalayaCore
 
-@Suite("Exhaustive BFS Model Checker (7 Formal State Machines)")
+@Suite("Exhaustive BFS Model Checker (12 Formal State Machines)")
 struct ExhaustiveBFSModelCheckerTests {
 
     private func runBFS<State: Hashable, Event>(
@@ -201,13 +202,13 @@ struct ExhaustiveBFSModelCheckerTests {
 
         #expect(result.violations == 0)
         #expect(result.deadlocksFound == 0)
-        // 1 idle + 1 checkingConflict + 2 runningDiagnostics(runID: 1,2) + 2 readyToExec(direct/gated) + 8 blocked = 14 states
-        #expect(result.statesVisited == 14)
-        // 14 states x 26 events = 364 edges
-        #expect(result.edgesExplored == 364)
+        // 1 idle + 1 checkingConflict + 2 runningDiagnostics(runID: 1,2) + 2 readyToExec(direct/gated) + 9 blocked = 15 states
+        #expect(result.statesVisited == 15)
+        // 15 states x 28 events = 420 edges
+        #expect(result.edgesExplored == 420)
 
-        // Explicit 100% LaunchBlockReason.allCases reachability proof (all 8 cases)
-        #expect(LaunchBlockReason.allCases.count == 8)
+        // Explicit 100% LaunchBlockReason.allCases reachability proof (all 9 cases)
+        #expect(LaunchBlockReason.allCases.count == 9)
         #expect(reachedBlockReasons == Set(LaunchBlockReason.allCases))
         #expect(reachedRunningRunIDs == [1, 2])
         #expect(reachedReadyViaDirect)
@@ -1054,6 +1055,7 @@ struct ExhaustiveBFSModelCheckerTests {
         case failInternetFailed
         case failPolicyViolation
         case failOriginalAppRunning
+        case failTargetUnavailable
         case skipped
 
         func result(for probe: DiagnosticProbeID) -> DiagnosticProbeResult {
@@ -1076,6 +1078,8 @@ struct ExhaustiveBFSModelCheckerTests {
                 return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "policyViolation", blockReason: .policyViolation)
             case .failOriginalAppRunning:
                 return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "conflict", blockReason: .originalAppRunning)
+            case .failTargetUnavailable:
+                return DiagnosticProbeResult(probe: probe, severity: .fail, summary: "targetUnavailable", blockReason: .targetUnavailable)
             case .skipped:
                 return .skipped(probe: probe, summary: "skipped")
             }
@@ -1472,7 +1476,7 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(report.statesVisited >= 995, "Expected >= 995 bounded states, got \(report.statesVisited)")
         #expect(report.edgesExplored >= 26_138, "Expected >= 26,138 explored edges, got \(report.edgesExplored)")
 
-        // All 9 projected verdicts (ready, restricted, and all 7 non-cancelled block reasons) must be reached
+        // All 10 projected verdicts (ready, restricted, and all 8 non-cancelled block reasons) must be reached
         let expectedVerdicts: Set<DiagnosticVerdict> = [
             .ready,
             .restricted,
@@ -1482,7 +1486,8 @@ struct ExhaustiveBFSModelCheckerTests {
             .blocked(.egressBlocked),
             .blocked(.internetFailed),
             .blocked(.policyViolation),
-            .blocked(.originalAppRunning)
+            .blocked(.originalAppRunning),
+            .blocked(.targetUnavailable)
         ]
         #expect(report.reachedVerdicts == expectedVerdicts)
 
@@ -1573,6 +1578,7 @@ struct ExhaustiveBFSModelCheckerTests {
             .diagProbeComplete(.failInternetFailed),
             .diagProbeComplete(.failPolicyViolation),
             .diagProbeComplete(.failOriginalAppRunning),
+            .diagProbeComplete(.failTargetUnavailable),
             .diagProbeComplete(.skipped),
             .diagFinishRun,
             .diagStaleFinishRun,
@@ -1852,5 +1858,1671 @@ struct ExhaustiveBFSModelCheckerTests {
         // = 1,370 states / 37,480 edges -> ~85% floor = 1,164 states / 31,858 edges.
         #expect(totalStates >= 1164, "Expected >= 1164 states across 7 FSMs, got \(totalStates)")
         #expect(totalEdges >= 31_858, "Expected >= 31858 edges across 7 FSMs, got \(totalEdges)")
+    }
+
+    // MARK: - 8. ProxySentinelAlertMachine (Exhaustive BFS Proof of C3/C7 & Alert Safety/Liveness Invariants)
+
+    @Test("ProxySentinelAlertMachine exhaustive BFS proves C3 cold-start safety, C7 coverage/wake-expiry/leak-priority consistency, 2-strike debounce, and zero deadlocks")
+    func verifyProxySentinelAlertMachineExhaustiveBFS() {
+        let events: [ProxySentinelAlertMachine.Event] = [
+            .reset,
+            .systemWillSleep,
+            .systemDidWake,
+            .wakeGraceExpired,
+            .timezoneAlertSettingChanged(enabled: true),
+            .timezoneAlertSettingChanged(enabled: false),
+            // C3 Cold start: proxyHealthKnown == false (even with cached full samples) MUST NEVER emit .healthy
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: false, proxyReachable: true, evaluatedServiceCount: 4, totalServiceCount: 4)),
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: false, proxyReachable: false, evaluatedServiceCount: 0, totalServiceCount: 4)),
+            // C7 Incomplete coverage & zero targets MUST NEVER emit .healthy
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, evaluatedServiceCount: 3, totalServiceCount: 4)),
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, evaluatedServiceCount: 0, totalServiceCount: 0)),
+            // Healthy full coverage
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, unreachableServiceCount: 0, evaluatedServiceCount: 4, totalServiceCount: 4)),
+            // Warning: high latency
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, evaluatedServiceCount: 4, totalServiceCount: 4, highLatencyServiceCount: 1)),
+            // Timezone mismatch: informational by default vs explicit alert enabled
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, evaluatedServiceCount: 4, totalServiceCount: 4, timezoneMismatch: true, alertOnTimezoneMismatch: false)),
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, evaluatedServiceCount: 4, totalServiceCount: 4, timezoneMismatch: true, alertOnTimezoneMismatch: true)),
+            // Outage: scheduled (2-strike debounced) vs manual (immediate)
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: false, unreachableServiceCount: 4, evaluatedServiceCount: 4, totalServiceCount: 4)),
+            .observed(ProxySentinelObservation(trigger: .manual, proxyHealthKnown: true, proxyReachable: false, unreachableServiceCount: 4, evaluatedServiceCount: 4, totalServiceCount: 4)),
+            // Hard leaks (including combined proxyReachable == false && ipv6Leaked == true C7 consistency)
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, ipv6Leaked: true, evaluatedServiceCount: 4, totalServiceCount: 4)),
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: false, ipv6Leaked: true, unreachableServiceCount: 4, evaluatedServiceCount: 4, totalServiceCount: 4)),
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, dualPathLeaked: true, evaluatedServiceCount: 4, totalServiceCount: 4)),
+            .observed(ProxySentinelObservation(trigger: .scheduled, proxyHealthKnown: true, proxyReachable: true, egressBlockedRegion: true, evaluatedServiceCount: 4, totalServiceCount: 4))
+        ]
+
+        struct CanonicalAlertState: Hashable {
+            let machine: ProxySentinelAlertMachine
+        }
+
+        var reachedColdStartNeutral = false
+        var reachedWakeGraceExpiryOutage = false
+        var reachedLeakWhileOffline = false
+        var reachedTimezoneInformationalHealthy = false
+        var reachedTimezoneExplicitWarning = false
+
+        let initMachine = ProxySentinelAlertMachine(initialSnapshot: .initial)
+        let result = runBFS(
+            initialStates: [CanonicalAlertState(machine: initMachine)],
+            events: events
+        ) { current, event in
+            var m = current.machine
+            let before = m.snapshot
+            let prevObs = m.lastObservation
+            let after = m.transition(event)
+
+            // Invariant A (C3 + C7 Anti-Vacuous-Truth): `.healthy` is NEVER emitted when
+            // `proxyHealthKnown == false`, `evaluatedServiceCount != totalServiceCount`, or `totalServiceCount == 0`.
+            let invAntiVacuous: Bool = {
+                if case .observed(let obs) = event {
+                    let canHealthy = obs.proxyHealthKnown && obs.totalServiceCount > 0 && obs.evaluatedServiceCount == obs.totalServiceCount
+                    if !canHealthy && after.severity == .healthy {
+                        return false
+                    }
+                    if !obs.proxyHealthKnown && obs.proxyReachable && !obs.ipv6Leaked && !obs.dualPathLeaked && !obs.egressBlockedRegion {
+                        reachedColdStartNeutral = reachedColdStartNeutral || (after.severity == .neutral)
+                    }
+                }
+                if after.severity == .healthy, let obs = m.lastObservation {
+                    guard obs.proxyHealthKnown && obs.totalServiceCount > 0 && obs.evaluatedServiceCount == obs.totalServiceCount else {
+                        return false
+                    }
+                }
+                return true
+            }()
+
+            // Invariant B (Immediate Hard-Leak Escalation + C7 Leak/Offline Priority Consistency):
+            // Any confirmed leak ALWAYS yields `.critical`, `.leak`, and `primaryCause?.isLeakCause == true`
+            // even when `proxyReachable == false`.
+            let invHardLeak: Bool = {
+                if case .observed(let obs) = event,
+                   (obs.ipv6Leaked || obs.dualPathLeaked || obs.egressBlockedRegion)
+                {
+                    let consistent = after.severity == .critical
+                        && after.menuBarShortTag == .leak
+                        && (after.primaryCause?.isLeakCause == true)
+                    if !obs.proxyReachable && obs.ipv6Leaked && consistent {
+                        reachedLeakWhileOffline = true
+                    }
+                    return consistent
+                }
+                return true
+            }()
+
+            // Invariant C (2-Strike Scheduled Anti-Flap): 1st scheduled outage from streak == 0 never jumps to `.critical`
+            let invTwoStrike: Bool = {
+                if case .observed(let obs) = event,
+                   obs.trigger == .scheduled,
+                   obs.proxyHealthKnown,
+                   !obs.proxyReachable,
+                   !obs.ipv6Leaked, !obs.dualPathLeaked, !obs.egressBlockedRegion,
+                   before.consecutiveFailureCount == 0
+                {
+                    return after.severity != .critical
+                }
+                return true
+            }()
+
+            // Invariant D (Wake Grace Suppression & C7 Immediate Re-evaluation on `.wakeGraceExpired`):
+            let invWakeGrace: Bool = {
+                if case .observed(let obs) = event,
+                   before.isWakeGraceActive,
+                   obs.trigger != .manual,
+                   !obs.ipv6Leaked, !obs.dualPathLeaked, !obs.egressBlockedRegion
+                {
+                    return after.severity != .critical
+                }
+                if case .wakeGraceExpired = event {
+                    guard !after.isWakeGraceActive else { return false }
+                    if let prevObs, prevObs.proxyHealthKnown, !prevObs.proxyReachable,
+                       !prevObs.ipv6Leaked, !prevObs.dualPathLeaked, !prevObs.egressBlockedRegion
+                    {
+                        reachedWakeGraceExpiryOutage = true
+                        return after.severity == .warning || after.severity == .critical
+                    }
+                }
+                return true
+            }()
+
+            // Invariant E (Timezone Informational by Default + Opt-In Alerting + Fast Recovery):
+            let invTimezoneAndRecovery: Bool = {
+                if case .observed(let obs) = event,
+                   obs.proxyHealthKnown,
+                   obs.proxyReachable,
+                   obs.totalServiceCount > 0,
+                   obs.evaluatedServiceCount == obs.totalServiceCount,
+                   obs.unreachableServiceCount == 0,
+                   obs.restrictedServiceCount == 0,
+                   obs.highLatencyServiceCount == 0,
+                   !obs.ipv6Leaked, !obs.dualPathLeaked, !obs.egressBlockedRegion, !obs.egressRestrictedRegion
+                {
+                    if obs.timezoneMismatch && !obs.alertOnTimezoneMismatch {
+                        reachedTimezoneInformationalHealthy = reachedTimezoneInformationalHealthy || (after.severity == .healthy)
+                        return after.severity == .healthy && !after.activeCauses.contains(.timezoneMismatch) && after.menuBarShortTag == nil
+                    } else if obs.timezoneMismatch && obs.alertOnTimezoneMismatch {
+                        reachedTimezoneExplicitWarning = reachedTimezoneExplicitWarning || (after.primaryCause == .timezoneMismatch)
+                        return after.severity == .warning && after.primaryCause == .timezoneMismatch && after.menuBarShortTag == nil
+                    } else {
+                        return after.severity == .healthy && after.consecutiveFailureCount == 0 && after.menuBarShortTag == nil
+                    }
+                }
+                return true
+            }()
+
+            // Invariant F (Menu Bar Tag Soundness): `.leak` <-> `primaryCause?.isLeakCause`, `.offline` <-> `primaryCause?.isOutageCause`
+            let invTagSoundness: Bool = {
+                switch after.menuBarShortTag {
+                case nil:
+                    return true
+                case .leak:
+                    return after.severity == .critical && (after.primaryCause?.isLeakCause == true)
+                case .offline:
+                    return after.severity == .critical && (after.primaryCause?.isOutageCause == true)
+                }
+            }()
+
+            let ok = invAntiVacuous && invHardLeak && invTwoStrike && invWakeGrace && invTimezoneAndRecovery && invTagSoundness
+            let capped = m.withCappedFailureStreak()
+            return (CanonicalAlertState(machine: capped), ok)
+        }
+
+        #expect(result.statesVisited >= 25, "Expected >= 25 reachable alert states, got \(result.statesVisited)")
+        #expect(result.violations == 0, "Found \(result.violations) alert FSM invariant violations")
+        #expect(result.deadlocksFound == 0, "Found \(result.deadlocksFound) deadlock states in ProxySentinelAlertMachine")
+        #expect(reachedColdStartNeutral)
+        #expect(reachedWakeGraceExpiryOutage)
+        #expect(reachedLeakWhileOffline)
+        #expect(reachedTimezoneInformationalHealthy)
+        #expect(reachedTimezoneExplicitWarning)
+    }
+
+    // MARK: - 9. RouteTraceMachine (Exhaustive Bounded BFS Proof)
+
+    private enum RouteTraceBFSKey: Hashable {
+        case idle(nextGen: UInt64)
+        case resolvingTarget(gen: UInt64, kind: RouteTraceTargetKind, nextGen: UInt64)
+        case blocked(reason: RouteTraceBlockReason, kind: RouteTraceTargetKind, nextGen: UInt64)
+        case tracing(
+            gen: UInt64,
+            kind: RouteTraceTargetKind,
+            nonSilentBucket: Int,
+            trailingSilent: Int,
+            isRestricted: Bool,
+            nextGen: UInt64
+        )
+        case canceling(
+            gen: UInt64,
+            kind: RouteTraceTargetKind,
+            dispositionKind: Int,
+            earlyReason: RouteTraceEarlyStopReason?,
+            nextGen: UInt64
+        )
+        case completed(
+            kind: RouteTraceTargetKind,
+            verdictStatus: RouteDetourStatus,
+            earlyReason: RouteTraceEarlyStopReason?,
+            isPartial: Bool,
+            nextGen: UInt64
+        )
+        case failed(kind: RouteTraceFailureKind, targetKind: RouteTraceTargetKind, nextGen: UInt64)
+
+        init(state: RouteTraceMachine.State, nextGen: UInt64) {
+            switch state {
+            case .idle:
+                self = .idle(nextGen: nextGen)
+            case .resolvingTarget(let gen, let kind, _):
+                self = .resolvingTarget(gen: gen, kind: kind, nextGen: nextGen)
+            case .blocked(let reason, let kind, _):
+                self = .blocked(reason: reason, kind: kind, nextGen: nextGen)
+            case .tracing(let gen, let kind, _, _, let hops, let trailingSilent, let restricted):
+                let nonSilentCount = hops.filter { !$0.isSilent }.count
+                self = .tracing(
+                    gen: gen,
+                    kind: kind,
+                    nonSilentBucket: min(2, nonSilentCount),
+                    trailingSilent: min(4, trailingSilent),
+                    isRestricted: restricted,
+                    nextGen: nextGen
+                )
+            case .canceling(let gen, let kind, _, let disposition):
+                let (dKind, early): (Int, RouteTraceEarlyStopReason?) = switch disposition {
+                case .userCancelled: (0, nil)
+                case .invalidated: (1, nil)
+                case .earlyStopped(let r, _, _, _): (2, r)
+                }
+                self = .canceling(gen: gen, kind: kind, dispositionKind: dKind, earlyReason: early, nextGen: nextGen)
+            case .completed(let report):
+                self = .completed(
+                    kind: report.targetKind,
+                    verdictStatus: report.verdict.status,
+                    earlyReason: report.earlyStoppedReason,
+                    isPartial: report.isPartial,
+                    nextGen: nextGen
+                )
+            case .failed(let failKind, let targetKind, _):
+                self = .failed(kind: failKind, targetKind: targetKind, nextGen: nextGen)
+            }
+        }
+    }
+
+    private struct RouteTraceBFSNode {
+        let state: RouteTraceMachine.State
+        let nextGeneration: UInt64
+    }
+
+    private static func ipv4Literal(_ a: UInt8, _ b: UInt8, _ c: UInt8, _ d: UInt8) -> String {
+        "\(a).\(b).\(c).\(d)"
+    }
+
+    @Test("RouteTraceMachine exhaustive BFS proves zero deadlocks, reaper non-reentrancy, Fake-IP/4-silent early stops, fail-closed gate, and generation isolation")
+    func verifyRouteTraceMachineExhaustiveBFS() {
+        let publicEgressIP = "198.51.100.19"
+        let carrierHopIP = "203.0.113.45"
+        let rfc1918LanIP = "192.168.0.0"
+        let rfc1918TenIP = "10.0.0.0"
+        let fakeIP = Self.ipv4Literal(198, 18, 0, 1)
+
+        let startNode = RouteTraceBFSNode(state: .idle, nextGeneration: 1)
+        var visited = Set<RouteTraceBFSKey>([RouteTraceBFSKey(state: startNode.state, nextGen: 1)])
+        var queue = [startNode]
+        var head = 0
+        var violations = 0
+        var deadlocksFound = 0
+        var edges = 0
+
+        var reachedBlockReasons = Set<RouteTraceBlockReason>()
+        var reachedEarlyStopFakeIP = false
+        var reachedEarlyStopSilent4 = false
+        var reachedCompletedNormal = false
+        var reachedFailed = false
+        var verifiedReaperNonReentrant = false
+        var verifiedInvalidationImmunity = false
+
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+
+            let active = current.state.activeGeneration
+            let staleGen: UInt64 = (active == 1) ? 2 : 1
+            let nextHopIdx = current.state.currentHops.count + 1
+
+            let events: [RouteTraceMachine.Event] = [
+                .start(targetKind: .vpnEgress, targetDisplay: publicEgressIP),
+                .start(targetKind: .proxyHost("-m 5"), targetDisplay: "-m 5"),
+                .start(targetKind: .proxyHost(rfc1918LanIP), targetDisplay: rfc1918LanIP),
+                .start(targetKind: .proxyHost(fakeIP), targetDisplay: fakeIP),
+                .start(targetKind: .proxyHost("proxy.example.com"), targetDisplay: "proxy.example.com"),
+                .targetResolved(generation: active, resolvedIP: publicEgressIP, isRestrictedRegion: false),
+                .targetResolved(generation: active, resolvedIP: fakeIP, isRestrictedRegion: false),
+                .targetResolved(generation: active, resolvedIP: rfc1918TenIP, isRestrictedRegion: false),
+                .targetResolved(generation: staleGen, resolvedIP: publicEgressIP, isRestrictedRegion: false),
+                .targetBlocked(generation: active, reason: .proxyUnreachable),
+                .targetBlocked(generation: staleGen, reason: .proxyUnreachable),
+                .targetResolutionFailed(generation: active, kind: .dnsResolutionFailed),
+                .targetResolutionFailed(generation: staleGen, kind: .dnsResolutionFailed),
+                .hopReceived(generation: active, hop: TracerouteHop(hop: nextHopIdx, ip: carrierHopIP, rttMs: 12, deltaRttMs: 11, asn: "AS4809", countryCode: "CN", latitude: 31.23, longitude: 121.47)),
+                .hopReceived(generation: active, hop: TracerouteHop(hop: nextHopIdx, ip: nil, isSilent: true)),
+                .hopReceived(generation: active, hop: TracerouteHop(hop: nextHopIdx, ip: fakeIP, rttMs: 1, deltaRttMs: 1, isPrivateOrFakeIP: true)),
+                .hopReceived(generation: staleGen, hop: TracerouteHop(hop: nextHopIdx, ip: fakeIP, rttMs: 1)),
+                .traceFinished(generation: active, earlyStopReason: .targetReached),
+                .traceFinished(generation: staleGen, earlyStopReason: .targetReached),
+                .traceFailed(generation: active, kind: .timedOut),
+                .traceFailed(generation: staleGen, kind: .timedOut),
+                .requestCancel,
+                .reaperSettled(generation: active),
+                .reaperSettled(generation: staleGen),
+                .invalidate,
+                .reset
+            ]
+
+            var hasProgressTransition = false
+
+            for event in events {
+                edges += 1
+                var m = RouteTraceMachine(initialState: current.state, nextGeneration: current.nextGeneration)
+                let effects = m.transition(event)
+                let after = m.state
+                let boundedNext = Self.boundedNextRunID(from: m.nextGeneration)
+
+                if after != current.state {
+                    hasProgressTransition = true
+                }
+
+                // R1: Single-flight & non-reentrancy before reaper confirms exit
+                if current.state.isBusy, case .start = event {
+                    if after != current.state || effects != [.none] {
+                        violations += 1
+                    }
+                    if current.state.isCanceling {
+                        verifiedReaperNonReentrant = true
+                    }
+                }
+
+                // R2: Stale generation isolation
+                let eventGen: UInt64? = switch event {
+                case .targetResolved(let g, _, _), .targetBlocked(let g, _), .targetResolutionFailed(let g, _),
+                     .hopReceived(let g, _), .traceFinished(let g, _), .traceFailed(let g, _), .reaperSettled(let g):
+                    g
+                case .start, .requestCancel, .invalidate, .reset:
+                    nil
+                }
+                if let eventGen, eventGen != active {
+                    if after != current.state || effects != [.none] {
+                        violations += 1
+                    }
+                }
+
+                // R3: Fail-Closed target gate — `.tracing` NEVER holds private/reserved/Fake-IP/invalid IP
+                if case .tracing(_, _, _, let resolvedIP, _, _, _) = after {
+                    if !OfflineCarrierClassifier.isPublicRoutableTarget(resolvedIP) {
+                        violations += 1
+                    }
+                }
+
+                // R4 & R5: Fake-IP hop and 4 consecutive silent hops MUST enter `.canceling` + emit `.terminateTraceroute`
+                if case .tracing(let activeGen, _, _, _, _, let prevSilent, _) = current.state,
+                   case .hopReceived(let gen, let hop) = event,
+                   gen == activeGen
+                {
+                    if hop.ip.map(OfflineCarrierClassifier.isFakeIP) == true {
+                        if !after.isCanceling || effects != [.terminateTraceroute(generation: activeGen)] {
+                            violations += 1
+                        }
+                    } else if hop.isSilent && prevSilent + 1 >= RouteTraceMachine.consecutiveSilentThreshold {
+                        if !after.isCanceling || effects != [.terminateTraceroute(generation: activeGen)] {
+                            violations += 1
+                        }
+                    }
+                }
+
+                // R6: Invalidation during canceling prevents publishing completed report
+                if case .canceling(let activeGen, _, _, .invalidated) = current.state,
+                   case .reaperSettled(let gen) = event,
+                   gen == activeGen
+                {
+                    verifiedInvalidationImmunity = true
+                    if after != .idle || effects != [.reportCancelled(generation: activeGen)] {
+                        violations += 1
+                    }
+                }
+
+                if case .blocked(let reason, _, _) = after {
+                    reachedBlockReasons.insert(reason)
+                }
+                if case .completed(let report) = after {
+                    if report.earlyStoppedReason == .fakeIPHop { reachedEarlyStopFakeIP = true }
+                    if report.earlyStoppedReason == .consecutiveSilentHops { reachedEarlyStopSilent4 = true }
+                    if report.earlyStoppedReason == .targetReached { reachedCompletedNormal = true }
+                }
+                if case .failed = after {
+                    reachedFailed = true
+                }
+
+                let nextKey = RouteTraceBFSKey(state: after, nextGen: boundedNext)
+                if !visited.contains(nextKey) {
+                    visited.insert(nextKey)
+                    queue.append(RouteTraceBFSNode(state: after, nextGeneration: boundedNext))
+                }
+            }
+
+            if !hasProgressTransition {
+                deadlocksFound += 1
+            }
+        }
+
+        #expect(violations == 0, "Found \(violations) RouteTraceMachine invariant violations")
+        #expect(deadlocksFound == 0, "Found \(deadlocksFound) deadlock states in RouteTraceMachine")
+        #expect(visited.count >= 40, "Expected >= 40 reachable states in RouteTraceMachine, got \(visited.count)")
+        #expect(edges >= 800, "Expected >= 800 edges explored in RouteTraceMachine, got \(edges)")
+        #expect(reachedBlockReasons == Set(RouteTraceBlockReason.allCases))
+        #expect(reachedEarlyStopFakeIP)
+        #expect(reachedEarlyStopSilent4)
+        #expect(reachedCompletedNormal)
+        #expect(reachedFailed)
+        #expect(verifiedReaperNonReentrant)
+        #expect(verifiedInvalidationImmunity)
+    }
+
+    // MARK: - 10. LeakAuditTruthMachine (Exhaustive BFS Anti-False-Green & C1/C2/C6 Proof for ExternalProxy + Direct/TUN)
+
+    private struct LeakAuditBFSKey: Hashable {
+        let phase: LeakAuditTruthMachine.Phase
+        let snapshot: LeakAuditSnapshot
+        let nextGeneration: UInt64
+    }
+
+    @Test("LeakAuditTruthMachine exhaustive BFS proves zero deadlocks, zero false-green across C1/C2/passive in both .externalProxy and .direct modes, and atomic C6 config clear")
+    func verifyLeakAuditTruthMachineExhaustiveBFS() {
+        let passPolicy = ProxyPolicyCheckSnapshot(passedCount: 4, totalCount: 4, issues: [])
+        let failPolicy = ProxyPolicyCheckSnapshot(passedCount: 2, totalCount: 4, issues: ["QUIC"])
+        let directPassPolicy = ProxyPolicyCheckSnapshot(passedCount: 2, totalCount: 2, issues: [])
+        let directFailPolicy = ProxyPolicyCheckSnapshot(passedCount: 1, totalCount: 2, issues: ["QUIC"])
+
+        let initialClean = LeakAuditTruthMachine(phase: .idle, snapshot: .initial, nextGeneration: 1)
+        let initialLegacyGateway = LeakAuditTruthMachine(
+            phase: .idle,
+            snapshot: LeakAuditSnapshot(
+                dualPath: .gatewayManaged(country: "US"),
+                ipv6: .untested,
+                policy: nil,
+                directMaskedIP: nil
+            ),
+            nextGeneration: 1
+        )
+        let initialStates = [initialClean, initialLegacyGateway]
+        var visited = Set<LeakAuditBFSKey>(
+            initialStates.map { LeakAuditBFSKey(phase: $0.phase, snapshot: $0.snapshot, nextGeneration: $0.nextGeneration) }
+        )
+        var queue = initialStates
+        var head = 0
+        var violations = 0
+        var deadlocksFound = 0
+        var edges = 0
+
+        var reachedExternalAllGreen = false
+        var reachedDirectAllGreen = false
+        var reachedDirectLeaked = false
+        var reachedDirectPolicyPreserved = false
+        var reachedC1InconclusiveExternal = false
+        var reachedC1InconclusiveDirect = false
+        var reachedC2RetainedExposed = false
+        var reachedC2Inconclusive = false
+        var reachedDirectAuditFailedInconclusive = false
+        var reachedC6AtomicClearDuringAudit = false
+
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+
+            let active = current.activeGeneration
+            let staleGen: UInt64 = (active == 1) ? 2 : 1
+
+            let extC1NoBaselineInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "JP",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                directBaseline: .unavailable(reason: "timeout"),
+                directIPv6: .confirmedBlocked
+            )
+            let extC1NoEgressInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: nil,
+                proxyEgressResolved: false,
+                hasLocalGlobalIPv6: false,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
+                directIPv6: .confirmedBlocked
+            )
+            let extC2ExposedTimeoutInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "JP",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: true,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
+                directIPv6: .failedOrTimedOut(reason: "ipv6 timeout")
+            )
+            let extC2NoLocalTimeoutInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "JP",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
+                directIPv6: .failedOrTimedOut(reason: "ipv6 timeout")
+            )
+            let extCleanInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "JP",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
+                directIPv6: .confirmedBlocked
+            )
+            let extLeakedBothInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "CN",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: true,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: true),
+                directIPv6: .escaped(maskedIPv6: "2001:db8:••••:••••")
+            )
+
+            // Direct / bypass-router / TUN mode real active audit payloads
+            let directC1NoEgressInput = ActiveLeakAuditTruthInput(
+                routingMode: .direct,
+                localProxyReachable: true,
+                proxyEgressCountryCode: nil,
+                proxyEgressResolved: false,
+                hasLocalGlobalIPv6: false,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
+                directIPv6: .confirmedBlocked
+            )
+            let directC1NoBaselineInput = ActiveLeakAuditTruthInput(
+                routingMode: .direct,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "US",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                directBaseline: .unavailable(reason: "timeout"),
+                directIPv6: .confirmedBlocked
+            )
+            let directC2ExposedTimeoutInput = ActiveLeakAuditTruthInput(
+                routingMode: .direct,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "US",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: true,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
+                directIPv6: .failedOrTimedOut(reason: "ipv6 timeout")
+            )
+            let directIsolatedCleanInput = ActiveLeakAuditTruthInput(
+                routingMode: .direct,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "US",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
+                directIPv6: .confirmedBlocked
+            )
+            let directLeakedBothInput = ActiveLeakAuditTruthInput(
+                routingMode: .direct,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "CN",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: true,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: true),
+                directIPv6: .escaped(maskedIPv6: "2001:db8:••••:••••")
+            )
+
+            let events: [LeakAuditTruthMachine.Event] = [
+                .passiveObserved(routingMode: .externalProxy, localProxyReachable: true, hasGlobalIPv6: false, egressCountryCode: "JP", policy: passPolicy),
+                .passiveObserved(routingMode: .externalProxy, localProxyReachable: true, hasGlobalIPv6: true, egressCountryCode: "JP", policy: failPolicy),
+                .passiveObserved(routingMode: .externalProxy, localProxyReachable: false, hasGlobalIPv6: false, egressCountryCode: nil, policy: failPolicy),
+                .passiveObserved(routingMode: .direct, localProxyReachable: true, hasGlobalIPv6: false, egressCountryCode: "US", policy: directPassPolicy),
+                .passiveObserved(routingMode: .direct, localProxyReachable: true, hasGlobalIPv6: true, egressCountryCode: "US", policy: directFailPolicy),
+                .startAudit(routingMode: .externalProxy),
+                .startAudit(routingMode: .direct),
+                .auditCompleted(generation: active, input: extC1NoBaselineInput),
+                .auditCompleted(generation: active, input: extC1NoEgressInput),
+                .auditCompleted(generation: active, input: extC2ExposedTimeoutInput),
+                .auditCompleted(generation: active, input: extC2NoLocalTimeoutInput),
+                .auditCompleted(generation: active, input: extCleanInput),
+                .auditCompleted(generation: active, input: extLeakedBothInput),
+                .auditCompleted(generation: active, input: directC1NoEgressInput),
+                .auditCompleted(generation: active, input: directC1NoBaselineInput),
+                .auditCompleted(generation: active, input: directC2ExposedTimeoutInput),
+                .auditCompleted(generation: active, input: directIsolatedCleanInput),
+                .auditCompleted(generation: active, input: directLeakedBothInput),
+                .auditCompleted(generation: staleGen, input: extCleanInput),
+                .auditCompleted(generation: staleGen, input: directIsolatedCleanInput),
+                .auditFailed(generation: active, reason: "transport error", hasLocalGlobalIPv6: true),
+                .auditFailed(generation: staleGen, reason: "transport error", hasLocalGlobalIPv6: false),
+                .requestCancel,
+                .cancelSettled(generation: active),
+                .cancelSettled(generation: staleGen),
+                .proxyConfigChanged,
+                .reset
+            ]
+
+            var hasProgressTransition = false
+
+            for event in events {
+                edges += 1
+                var m = current
+                let effects = m.transition(event)
+                let boundedNext = Self.boundedNextRunID(from: m.nextGeneration)
+
+                if m.phase != current.phase || m.snapshot != current.snapshot {
+                    hasProgressTransition = true
+                }
+
+                // L0: Machine NEVER fabricates `.gatewayManaged` from any non-gateway state
+                if !current.snapshot.dualPath.isGatewayManaged && m.snapshot.dualPath.isGatewayManaged {
+                    violations += 1
+                }
+
+                // L1: C1 Dual-Path Fail-Closed & Real Isolation/Leak Evaluation (BOTH .externalProxy and .direct)
+                if case .auditCompleted(let gen, let input) = event, gen == active, current.isAuditing {
+                    if m.snapshot.dualPath.isGatewayManaged {
+                        violations += 1
+                    }
+                    if m.snapshot.policy != current.snapshot.policy {
+                        violations += 1
+                    }
+
+                    let baselineUnavailable: Bool = {
+                        if case .unavailable = input.directBaseline { return true }
+                        return false
+                    }()
+
+                    if !input.proxyEgressResolved || baselineUnavailable || (input.routingMode == .externalProxy && !input.localProxyReachable) {
+                        if m.snapshot.dualPath.isVerifiedIsolated || m.snapshot.isAllGreen {
+                            violations += 1
+                        }
+                        if case .inconclusive = m.snapshot.dualPath {
+                            if input.routingMode == .direct {
+                                reachedC1InconclusiveDirect = true
+                            } else {
+                                reachedC1InconclusiveExternal = true
+                            }
+                        } else {
+                            violations += 1
+                        }
+                    } else if case .resolved(let maskedIP, let directCountry, let matchesProxyIP) = input.directBaseline {
+                        if matchesProxyIP {
+                            if m.snapshot.dualPath != .leaked(sharedMaskedIP: maskedIP) || m.snapshot.isAllGreen {
+                                violations += 1
+                            }
+                            if input.routingMode == .direct {
+                                reachedDirectLeaked = true
+                            }
+                        } else {
+                            let expected = DualPathLeakStatus.isolated(
+                                proxyCountry: input.proxyEgressCountryCode,
+                                directCountry: directCountry
+                            )
+                            if m.snapshot.dualPath != expected {
+                                violations += 1
+                            }
+                        }
+                    }
+
+                    // L2: C2 IPv6 Fail-Closed across BOTH modes
+                    if case .failedOrTimedOut = input.directIPv6 {
+                        if m.snapshot.ipv6.isVerifiedClean || m.snapshot.isAllGreen {
+                            violations += 1
+                        }
+                        if input.hasLocalGlobalIPv6 && m.snapshot.ipv6 == .localInterfaceExposed {
+                            reachedC2RetainedExposed = true
+                        }
+                        if !input.hasLocalGlobalIPv6, case .inconclusive = m.snapshot.ipv6 {
+                            reachedC2Inconclusive = true
+                        }
+                    }
+
+                    if m.snapshot.isAllGreen {
+                        if input.routingMode == .direct {
+                            reachedDirectAllGreen = true
+                        } else {
+                            reachedExternalAllGreen = true
+                        }
+                    }
+                }
+
+                // L3: Passive sweep NEVER creates `.isolated`, NEVER fabricates `.verifiedClean`,
+                // NEVER wipes `.leaked` IPv6, and preserves policy & active dualPath across BOTH modes.
+                if case .passiveObserved(let mode, let localReachable, let hasV6, _, let policy) = event {
+                    if m.snapshot.policy != policy {
+                        violations += 1
+                    }
+                    if mode == .direct && m.snapshot.policy != nil {
+                        reachedDirectPolicyPreserved = true
+                    }
+                    if m.snapshot.dualPath.isGatewayManaged {
+                        violations += 1
+                    }
+                    if current.snapshot.dualPath.isGatewayManaged {
+                        if m.snapshot.dualPath != .untested {
+                            violations += 1
+                        }
+                    } else if m.snapshot.dualPath != current.snapshot.dualPath {
+                        violations += 1
+                    }
+                    if m.snapshot.dualPath.isVerifiedIsolated && !current.snapshot.dualPath.isVerifiedIsolated {
+                        violations += 1
+                    }
+                    if current.snapshot.ipv6 != .verifiedClean && m.snapshot.ipv6 == .verifiedClean {
+                        violations += 1
+                    }
+                    if current.snapshot.ipv6.isLeaked && !m.snapshot.ipv6.isLeaked {
+                        violations += 1
+                    }
+                    if mode == .externalProxy && localReachable && !hasV6 && current.snapshot.ipv6 == .untested && m.snapshot.ipv6 != .passiveNoLocalIPv6 {
+                        violations += 1
+                    }
+                }
+
+                // L4: Audit failure is fail-closed in BOTH `.externalProxy` and `.direct` modes
+                if case .auditFailed(let gen, _, _) = event, gen == active, case .auditing(_, let auditMode) = current.phase {
+                    if m.snapshot.dualPath.isGatewayManaged || m.snapshot.ipv6.isVerifiedClean {
+                        violations += 1
+                    }
+                    if !current.snapshot.dualPath.isLeaked {
+                        if case .inconclusive = m.snapshot.dualPath {
+                            if auditMode == .direct {
+                                reachedDirectAuditFailedInconclusive = true
+                            }
+                        } else {
+                            violations += 1
+                        }
+                    }
+                    if m.snapshot.policy != current.snapshot.policy {
+                        violations += 1
+                    }
+                }
+
+                // L5: C6 Config change atomically clears all conclusions
+                if case .proxyConfigChanged = event {
+                    if m.snapshot != .initial {
+                        violations += 1
+                    }
+                    if current.isAuditing {
+                        if !m.isCanceling || !effects.contains(.cancelAudit(generation: active)) {
+                            violations += 1
+                        } else {
+                            reachedC6AtomicClearDuringAudit = true
+                        }
+                    }
+                }
+
+                // L6: Single-flight & stale generation rejection
+                if current.isBusy, case .startAudit = event {
+                    if m.phase != current.phase || m.snapshot != current.snapshot || effects != [.none] {
+                        violations += 1
+                    }
+                }
+                let evGen: UInt64? = switch event {
+                case .auditCompleted(let g, _), .auditFailed(let g, _, _), .cancelSettled(let g): g
+                default: nil
+                }
+                if let evGen, evGen != active {
+                    if m.phase != current.phase || m.snapshot != current.snapshot || effects != [.none] {
+                        violations += 1
+                    }
+                }
+
+                let nextKey = LeakAuditBFSKey(phase: m.phase, snapshot: m.snapshot, nextGeneration: boundedNext)
+                if !visited.contains(nextKey) {
+                    visited.insert(nextKey)
+                    queue.append(LeakAuditTruthMachine(phase: m.phase, snapshot: m.snapshot, nextGeneration: boundedNext))
+                }
+            }
+
+            if !hasProgressTransition {
+                deadlocksFound += 1
+            }
+        }
+
+        #expect(violations == 0, "Found \(violations) LeakAuditTruthMachine invariant violations")
+        #expect(deadlocksFound == 0, "Found \(deadlocksFound) deadlock states in LeakAuditTruthMachine")
+        #expect(visited.count >= 60, "Expected >= 60 reachable states in LeakAuditTruthMachine, got \(visited.count)")
+        #expect(edges >= 1_200, "Expected >= 1200 edges explored in LeakAuditTruthMachine, got \(edges)")
+        #expect(reachedExternalAllGreen)
+        #expect(reachedDirectAllGreen)
+        #expect(reachedDirectLeaked)
+        #expect(reachedDirectPolicyPreserved)
+        #expect(reachedC1InconclusiveExternal)
+        #expect(reachedC1InconclusiveDirect)
+        #expect(reachedC2RetainedExposed)
+        #expect(reachedC2Inconclusive)
+        #expect(reachedDirectAuditFailedInconclusive)
+        #expect(reachedC6AtomicClearDuringAudit)
+    }
+
+    // MARK: - 11. GlobeProjection & OfflineCarrierClassifier POP Coordinate Invariants
+
+    @Test("GlobeProjection orthographic projection, SLERP great-circle, focusCamera, and non-self-intersecting worldCoastlines")
+    func verifyGlobeProjectionAndCoastlines() {
+        // 1. Longitude normalization into [-180, 180]
+        #expect(GlobeProjection.normalizeLongitude(180) == 180)
+        #expect(GlobeProjection.normalizeLongitude(-180) == -180)
+        #expect(GlobeProjection.normalizeLongitude(181) == -179)
+        #expect(GlobeProjection.normalizeLongitude(-181) == 179)
+        #expect(GlobeProjection.normalizeLongitude(360) == 0)
+        #expect(GlobeProjection.normalizeLongitude(-540) == -180)
+        #expect(GlobeProjection.normalizeLongitude(.nan) == 0)
+        #expect(GlobeProjection.normalizeLongitude(.infinity) == 0)
+
+        // 2. Orthographic projection formulas & screen-space axes
+        let cam = GlobeCamera(lon: 140, lat: 30)
+        let centerPt = GlobeProjection.project(
+            lon: 140,
+            lat: 30,
+            camera: cam,
+            centerX: 200,
+            centerY: 150,
+            radius: 100
+        )
+        #expect(abs(centerPt.x - 200) < 1e-9)
+        #expect(abs(centerPt.y - 150) < 1e-9)
+        #expect(abs(centerPt.z - 1.0) < 1e-9)
+
+        let northPt = GlobeProjection.project(
+            lon: 140,
+            lat: 60,
+            camera: cam,
+            centerX: 200,
+            centerY: 150,
+            radius: 100
+        )
+        #expect(northPt.y < 150 && northPt.z > 0)
+
+        let eastPt = GlobeProjection.project(
+            lon: 170,
+            lat: 30,
+            camera: cam,
+            centerX: 200,
+            centerY: 150,
+            radius: 100
+        )
+        #expect(eastPt.x > 200 && eastPt.z > 0)
+
+        let elevatedPt = GlobeProjection.project(
+            lon: 170,
+            lat: 30,
+            camera: cam,
+            centerX: 200,
+            centerY: 150,
+            radius: 100,
+            altitude: 1.15
+        )
+        #expect(abs((elevatedPt.x - 200) - (eastPt.x - 200) * 1.15) < 1e-9)
+
+        let backPt = GlobeProjection.project(
+            lon: -40,
+            lat: -30,
+            camera: cam,
+            centerX: 200,
+            centerY: 150,
+            radius: 100
+        )
+        #expect(abs(backPt.z + 1.0) < 1e-9)
+
+        // 3. SLERP great circle + altitude lift + antipode/coincident edge cases
+        let sha = GlobeCoordinate(lon: 121.4737, lat: 31.2304)
+        let lax = GlobeCoordinate(lon: -118.2437, lat: 34.0522)
+        let arc = GlobeProjection.slerpGreatCircle(from: sha, to: lax, steps: 36, liftFactor: 0.14)
+        #expect(arc.count == 37)
+        #expect(abs((arc.first?.altitude ?? 0) - 1.0) < 1e-9)
+        #expect(abs((arc.last?.altitude ?? 0) - 1.0) < 1e-9)
+        #expect(arc[18].altitude > 1.10)
+        #expect(arc.allSatisfy { $0.lon.isFinite && $0.lat.isFinite && $0.altitude.isFinite })
+
+        let zeroArc = GlobeProjection.slerpGreatCircle(from: sha, to: sha, steps: 12)
+        #expect(zeroArc.count == 13)
+        #expect(zeroArc.allSatisfy { abs($0.altitude - 1.0) < 1e-9 })
+
+        let antipodeA = GlobeCoordinate(lon: 120, lat: 30)
+        let antipodeB = GlobeCoordinate(lon: -60, lat: -30)
+        let antiArc = GlobeProjection.slerpGreatCircle(from: antipodeA, to: antipodeB, steps: 24)
+        #expect(antiArc.count == 25)
+        #expect(antiArc.allSatisfy { $0.lon.isFinite && $0.lat.isFinite && $0.altitude.isFinite })
+
+        // 4. focusCamera unit-sphere barycenter + [-55, 55] clamping + empty fallback
+        #expect(GlobeProjection.focusCamera(for: []) == GlobeCamera(lon: 140, lat: 30))
+        let transPacificCam = GlobeProjection.focusCamera(for: [sha, lax])
+        #expect(abs(transPacificCam.lon) > 150.0, "Trans-Pacific barycenter must face Pacific, got lon=\(transPacificCam.lon)")
+        #expect((-55.0...55.0).contains(transPacificCam.lat))
+        let polarCam = GlobeProjection.focusCamera(for: [GlobeCoordinate(lon: 15, lat: 82)])
+        #expect(polarCam.lat == 55.0)
+        let southPolarCam = GlobeProjection.focusCamera(for: [GlobeCoordinate(lon: 15, lat: -82)])
+        #expect(southPolarCam.lat == -55.0)
+
+        // 5. worldCoastlines Natural Earth 110m-grade polygon count, vertex budget, bounds, and strict 0-intersection proof
+        let coastlines = GlobeProjection.worldCoastlines
+        #expect(coastlines.count >= 28, "Expected >= 28 coastline polygons, got \(coastlines.count)")
+        let totalVertices = coastlines.reduce(0) { $0 + $1.count }
+        #expect(totalVertices >= 800, "Expected >= 800 coastline vertices, got \(totalVertices)")
+
+        for (polyIndex, ring) in coastlines.enumerated() {
+            #expect(ring.count >= 4, "Coastline polygon \(polyIndex) must have >= 4 vertices")
+            #expect(ring.first == ring.last, "Coastline polygon \(polyIndex) must be cleanly closed")
+            for (vertexIndex, coord) in ring.enumerated() {
+                #expect(coord.lon.isFinite && (-180.0...180.0).contains(coord.lon))
+                #expect(coord.lat.isFinite && (-90.0...90.0).contains(coord.lat))
+                if vertexIndex < ring.count - 1 {
+                    #expect(
+                        coord != ring[vertexIndex + 1],
+                        "Duplicate consecutive vertex in coastline polygon \(polyIndex) at index \(vertexIndex)"
+                    )
+                }
+            }
+
+            let edgeCount = ring.count - 1
+            if edgeCount >= 4 {
+                for i in 0..<(edgeCount - 2) {
+                    let a = ring[i]
+                    let b = ring[i + 1]
+                    for j in (i + 2)..<edgeCount {
+                        if i == 0 && j == edgeCount - 1 { continue }
+                        let c = ring[j]
+                        let d = ring[j + 1]
+                        #expect(
+                            !Self.segmentsIntersect(a, b, c, d),
+                            "Self-intersection detected in coastline polygon \(polyIndex) between edge \(i) and edge \(j)"
+                        )
+                    }
+                }
+            }
+        }
+
+        for p1 in 0..<coastlines.count {
+            let ringA = coastlines[p1]
+            for p2 in (p1 + 1)..<coastlines.count {
+                let ringB = coastlines[p2]
+                for i in 0..<(ringA.count - 1) {
+                    for j in 0..<(ringB.count - 1) {
+                        #expect(
+                            !Self.segmentsIntersect(ringA[i], ringA[i + 1], ringB[j], ringB[j + 1]),
+                            "Cross-polygon intersection between polygon \(p1) edge \(i) and polygon \(p2) edge \(j)"
+                        )
+                    }
+                }
+            }
+        }
+
+        // 6. greatCircleDistanceKm accuracy & non-finite guards
+        let shaToLaxKm = GlobeProjection.greatCircleDistanceKm(from: sha, to: lax)
+        #expect((10_100.0...10_700.0).contains(shaToLaxKm), "SHA->LAX expected ~10400 km, got \(shaToLaxKm)")
+        let tyo = GlobeCoordinate(lon: 139.6503, lat: 35.6762)
+        let shaToTyoKm = GlobeProjection.greatCircleDistanceKm(from: sha, to: tyo)
+        #expect((1_600.0...1_950.0).contains(shaToTyoKm), "SHA->TYO expected ~1760 km, got \(shaToTyoKm)")
+        #expect(GlobeProjection.greatCircleDistanceKm(from: sha, to: sha) == 0)
+        #expect(GlobeProjection.greatCircleDistanceKm(from: GlobeCoordinate(lon: .nan, lat: 31), to: lax) == 0)
+        #expect(GlobeProjection.greatCircleDistanceKm(from: sha, to: GlobeCoordinate(lon: 100, lat: .infinity)) == 0)
+        let antipodalKm = GlobeProjection.greatCircleDistanceKm(from: antipodeA, to: antipodeB)
+        #expect(abs(antipodalKm - 6371.0 * .pi) < 1e-6)
+
+        // 7. autoFitZoom range [1.0, 2.0], anchor targets, and strict monotonicity
+        #expect(GlobeProjection.autoFitZoom(for: []) == 1.0)
+        #expect(GlobeProjection.autoFitZoom(for: [GlobeCoordinate(lon: .nan, lat: 10)]) == 1.0)
+        #expect(GlobeProjection.autoFitZoom(for: [sha]) == 1.35)
+        let sjc = GlobeCoordinate(lon: -121.8863, lat: 37.3382)
+        let sin = GlobeCoordinate(lon: 103.8198, lat: 1.3521)
+        let fra = GlobeCoordinate(lon: 8.6821, lat: 50.1109)
+        let gru = GlobeCoordinate(lon: -46.6333, lat: -23.5505)
+
+        let zoomRegional = GlobeProjection.autoFitZoom(for: [sha, tyo])
+        let zoomMid = GlobeProjection.autoFitZoom(for: [sha, sin])
+        let zoomTransPacific = GlobeProjection.autoFitZoom(for: [sha, lax])
+        let zoomTransPacificSJC = GlobeProjection.autoFitZoom(for: [sha, sjc])
+        let zoomDetour = GlobeProjection.autoFitZoom(for: [sha, lax, fra, gru])
+
+        for z in [zoomRegional, zoomMid, zoomTransPacific, zoomTransPacificSJC, zoomDetour] {
+            #expect((1.0...2.0).contains(z), "autoFitZoom must stay within [1.0, 2.0], got \(z)")
+        }
+        #expect((1.65...1.88).contains(zoomRegional), "Regional zoom expected ~1.75, got \(zoomRegional)")
+        #expect((1.15...1.32).contains(zoomTransPacific), "Trans-Pacific zoom expected ~1.22, got \(zoomTransPacific)")
+        #expect((1.15...1.32).contains(zoomTransPacificSJC), "Trans-Pacific SJC zoom expected ~1.22, got \(zoomTransPacificSJC)")
+        #expect((1.0...1.12).contains(zoomDetour), "Intercontinental detour zoom expected ~1.05, got \(zoomDetour)")
+        #expect(zoomRegional > zoomMid && zoomMid > zoomTransPacific && zoomTransPacific > zoomDetour)
+
+        // 8. localizedCityName & airportCode bilingual hub mapping
+        #expect(GlobeProjection.localizedCityName("Shanghai, CN", preferChinese: true) == "上海")
+        #expect(GlobeProjection.localizedCityName("Shanghai, CN", preferChinese: false) == "Shanghai")
+        #expect(GlobeProjection.localizedCityName("Tokyo", preferChinese: true) == "东京")
+        #expect(GlobeProjection.localizedCityName("Tokyo", preferChinese: false) == "Tokyo")
+        #expect(GlobeProjection.localizedCityName("圣何塞", preferChinese: false) == "San Jose")
+        #expect(GlobeProjection.localizedCityName("San Jose, US", preferChinese: true) == "圣何塞")
+        #expect(GlobeProjection.localizedCityName("Phoenix", preferChinese: true) == "菲尼克斯")
+        #expect(GlobeProjection.localizedCityName("Ashburn, US", preferChinese: true) == "阿什本")
+        #expect(GlobeProjection.localizedCityName("Ho Chi Minh City", preferChinese: true) == "胡志明市")
+        #expect(GlobeProjection.localizedCityName("São Paulo, BR", preferChinese: true) == "圣保罗")
+        #expect(GlobeProjection.localizedCityName("Zürich", preferChinese: true) == "苏黎世")
+        #expect(GlobeProjection.localizedCityName("Xi'an, CN", preferChinese: true) == "西安")
+        #expect(GlobeProjection.localizedCityName("US · LAX", preferChinese: true) == "洛杉矶")
+        #expect(GlobeProjection.localizedCityName("Unknown City", preferChinese: true) == "Unknown City")
+        #expect(GlobeProjection.localizedCityName("   ", preferChinese: true) == "")
+
+        let expectedAirports: [(String, String)] = [
+            ("Shanghai, CN", "PVG"), ("Beijing", "PEK"), ("Guangzhou", "CAN"), ("Shenzhen", "SZX"),
+            ("Hong Kong", "HKG"), ("Taipei", "TPE"), ("Tokyo, JP", "NRT"), ("Osaka", "KIX"),
+            ("Seoul", "ICN"), ("Singapore", "SIN"), ("San Jose", "SJC"), ("Los Angeles", "LAX"),
+            ("San Francisco", "SFO"), ("Seattle", "SEA"), ("Phoenix", "PHX"), ("Dallas", "DFW"),
+            ("Ashburn", "IAD"), ("New York", "JFK"), ("Frankfurt am Main", "FRA"), ("London", "LHR"),
+            ("Amsterdam", "AMS"), ("Paris", "CDG"), ("Sydney", "SYD"), ("Melbourne", "MEL"),
+            ("Zurich", "ZRH"), ("Stockholm", "ARN"), ("Dublin", "DUB"), ("Toronto", "YYZ"),
+            ("Vancouver", "YVR"), ("Mumbai", "BOM"), ("Bangkok", "BKK"), ("Kuala Lumpur", "KUL"),
+            ("上海", "PVG"), ("圣何塞", "SJC"), ("东京", "NRT"), ("法兰克福", "FRA"),
+            ("SHA", "SHA"), ("US · LAX", "LAX"), ("SAN JOSE", "SJC")
+        ]
+        for (query, expectedCode) in expectedAirports {
+            #expect(
+                GlobeProjection.airportCode(forCityOrPOP: query) == expectedCode,
+                "Expected airport code \(expectedCode) for '\(query)'"
+            )
+        }
+        #expect(GlobeProjection.airportCode(forCityOrPOP: "") == nil)
+        #expect(GlobeProjection.airportCode(forCityOrPOP: "ZZZ") == nil)
+        #expect(GlobeProjection.airportCode(forCityOrPOP: "Canada") == nil)
+        #expect(GlobeProjection.airportCode(forCityOrPOP: "苏州") == nil)
+    }
+
+    @Test("OfflineCarrierClassifier POP coordinate lookup and backward-compatible geo fields")
+    func verifyOfflineCarrierClassifierPOPAndGeoMetadata() {
+        let legacyMatch = OfflineCarrierMatch(carrier: .cn2GIA)
+        #expect(legacyMatch.location == nil)
+        #expect(legacyMatch.countryCode == nil)
+        #expect(legacyMatch.latitude == nil)
+        #expect(legacyMatch.longitude == nil)
+
+        let cn2IP = Self.ipv4Literal(59, 43, 187, 1)
+        let cn2Classified = OfflineCarrierClassifier.classify(ip: cn2IP)
+        #expect(cn2Classified?.carrier == .cn2GIA)
+        #expect(cn2Classified?.countryCode == "CN")
+        #expect(cn2Classified?.location == nil)
+        #expect(cn2Classified?.latitude == nil)
+
+        let cfIP = Self.ipv4Literal(104, 16, 1, 1)
+        let cfClassified = OfflineCarrierClassifier.classify(ip: cfIP)
+        #expect(cfClassified?.carrier == .cloudflare)
+        #expect(cfClassified?.countryCode == nil)
+
+        let requiredPOPs = [
+            "SJC", "LAX", "NRT", "HND", "TYO", "HKG", "SIN", "FRA", "LHR", "AMS",
+            "CDG", "EWR", "IAD", "SEA", "ORD", "DFW", "SYD", "ICN", "TPE", "SHA",
+            "PVG", "PEK", "CAN", "SZX", "MNL", "BKK", "KUL", "BOM", "DXB", "YVR",
+            "YYZ", "ZRH", "MIA", "ATL", "DEN"
+        ]
+        for code in requiredPOPs {
+            let hit = OfflineCarrierClassifier.lookupPOPCoordinate(coloOrCity: code)
+            #expect(hit != nil, "Missing POP coordinate for \(code)")
+            if let hit {
+                #expect((-90.0...90.0).contains(hit.latitude))
+                #expect((-180.0...180.0).contains(hit.longitude))
+                #expect(hit.countryCode.count == 2)
+            }
+        }
+
+        #expect(OfflineCarrierClassifier.lookupPOPCoordinate(coloOrCity: "Tokyo, JP")?.countryCode == "JP")
+        #expect(OfflineCarrierClassifier.lookupPOPCoordinate(coloOrCity: "US · LAX")?.countryCode == "US")
+        #expect(OfflineCarrierClassifier.lookupPOPCoordinate(coloOrCity: "San Jose")?.countryCode == "US")
+        #expect(OfflineCarrierClassifier.lookupPOPCoordinate(coloOrCity: "") == nil)
+        #expect(OfflineCarrierClassifier.lookupPOPCoordinate(coloOrCity: "ZZZ") == nil)
+        #expect(OfflineCarrierClassifier.lookupPOPCoordinate(coloOrCity: "Canada") == nil)
+    }
+
+    private static func segmentsIntersect(
+        _ a: GlobeCoordinate,
+        _ b: GlobeCoordinate,
+        _ c: GlobeCoordinate,
+        _ d: GlobeCoordinate
+    ) -> Bool {
+        func orient(_ p: GlobeCoordinate, _ q: GlobeCoordinate, _ r: GlobeCoordinate) -> Double {
+            (q.lon - p.lon) * (r.lat - p.lat) - (q.lat - p.lat) * (r.lon - p.lon)
+        }
+        func onSegment(_ p: GlobeCoordinate, _ q: GlobeCoordinate, _ r: GlobeCoordinate) -> Bool {
+            min(p.lon, r.lon) - 1e-9 <= q.lon && q.lon <= max(p.lon, r.lon) + 1e-9 &&
+            min(p.lat, r.lat) - 1e-9 <= q.lat && q.lat <= max(p.lat, r.lat) + 1e-9
+        }
+        let o1 = orient(a, b, c)
+        let o2 = orient(a, b, d)
+        let o3 = orient(c, d, a)
+        let o4 = orient(c, d, b)
+
+        if ((o1 > 1e-9 && o2 < -1e-9) || (o1 < -1e-9 && o2 > 1e-9)) &&
+           ((o3 > 1e-9 && o4 < -1e-9) || (o3 < -1e-9 && o4 > 1e-9)) {
+            return true
+        }
+        if abs(o1) <= 1e-9 && onSegment(a, c, b) { return true }
+        if abs(o2) <= 1e-9 && onSegment(a, d, b) { return true }
+        if abs(o3) <= 1e-9 && onSegment(c, a, d) { return true }
+        if abs(o4) <= 1e-9 && onSegment(c, b, d) { return true }
+        return false
+    }
+
+    // MARK: - 12. AntigravityTargetLifecycleMachine (Exhaustive BFS)
+
+    @Test("AntigravityTargetLifecycleMachine exhaustive BFS proves mandatory gate, 800ms Coyote Time, stale gen/PID isolation, invalidation safety, and zero deadlock")
+    func verifyAntigravityTargetLifecycleMachineExhaustiveBFS() {
+        let baseTime = Date(timeIntervalSinceReferenceDate: 1_000_000)
+        let withinCoyote = baseTime.addingTimeInterval(0.4)
+        let afterCoyote = baseTime.addingTimeInterval(AntigravityTargetLifecycleMachine.stopCoyoteGuardInterval)
+        let backwardSkew = baseTime.addingTimeInterval(-1.0)
+
+        struct TargetBFSKey: Hashable {
+            let state: AntigravityTargetLifecycleMachine.State
+            let nextGeneration: UInt64
+        }
+
+        for target in AntigravityLaunchTarget.allCases {
+            let start = AntigravityTargetLifecycleMachine(target: target, initialState: .idle, nextGeneration: 1)
+            var visited = Set<TargetBFSKey>([TargetBFSKey(state: start.state, nextGeneration: 1)])
+            var queue: [AntigravityTargetLifecycleMachine] = [start]
+            var head = 0
+            var edges = 0
+            var violations = 0
+            var deadlocksFound = 0
+
+            var reachedStates = Set<String>()
+            var reachedBlockReasons = Set<LaunchBlockReason>()
+            var verifiedCoyoteBlockedStop = false
+            var verifiedCoyoteAllowedStop = false
+            var verifiedBackwardSkewAllowedStop = false
+            var verifiedInvalidPIDRejected = false
+            var verifiedInvalidatePreservedRunning = false
+            var verifiedResetPreservedLivePID = false
+            var verifiedStopFailurePreservedPID = false
+            var verifiedStopTimeoutPreservedPID = false
+            var verifiedStaleGenRejected = false
+            var verifiedStalePIDRejected = false
+
+            while head < queue.count {
+                let current = queue[head]
+                head += 1
+
+                let activeGen = current.activeGeneration
+                let staleGen: UInt64 = (activeGen == 1) ? 2 : 1
+                let activePID = current.managedPID ?? 100
+                let stalePID: Int32 = (activePID == 100) ? 200 : 100
+
+                var events: [AntigravityTargetLifecycleMachine.Event] = [
+                    .requestLaunch,
+                    .gatePassed(generation: activeGen),
+                    .gatePassed(generation: staleGen),
+                    .gateTimedOut(generation: activeGen),
+                    .gateTimedOut(generation: staleGen),
+                    .launchSucceeded(generation: activeGen, pid: 100, ignitedAt: baseTime),
+                    .launchSucceeded(generation: activeGen, pid: 0, ignitedAt: baseTime),
+                    .launchSucceeded(generation: staleGen, pid: 200, ignitedAt: baseTime),
+                    .launchFailed(generation: activeGen, message: "spawn failed"),
+                    .launchFailed(generation: staleGen, message: "stale spawn failed"),
+                    .launchTimedOut(generation: activeGen),
+                    .launchTimedOut(generation: staleGen),
+                    .requestStop(now: withinCoyote),
+                    .requestStop(now: afterCoyote),
+                    .requestStop(now: backwardSkew),
+                    .stopCompleted(pid: activePID),
+                    .stopCompleted(pid: stalePID),
+                    .stopFailed(pid: activePID, message: "stop failed"),
+                    .stopFailed(pid: stalePID, message: "stale stop failed"),
+                    .stopTimedOut(pid: activePID),
+                    .stopTimedOut(pid: stalePID),
+                    .processExited(pid: activePID),
+                    .processExited(pid: stalePID),
+                    .cancel,
+                    .invalidate,
+                    .reset
+                ]
+                for reason in LaunchBlockReason.allCases {
+                    events.append(.gateBlocked(generation: activeGen, reason: reason))
+                    events.append(.gateBlocked(generation: staleGen, reason: reason))
+                }
+
+                var hasProgressTransition = false
+
+                for event in events {
+                    edges += 1
+                    var m = current
+                    let effects = m.transition(event)
+                    let after = m.state
+                    let boundedNext = Self.boundedNextRunID(from: m.nextGeneration)
+
+                    if after != current.state {
+                        hasProgressTransition = true
+                    }
+
+                    // Track coverage
+                    switch after {
+                    case .idle: reachedStates.insert("idle")
+                    case .gating: reachedStates.insert("gating")
+                    case .launching: reachedStates.insert("launching")
+                    case .running: reachedStates.insert("running")
+                    case .stopping: reachedStates.insert("stopping")
+                    case .blocked(let reason):
+                        reachedStates.insert("blocked")
+                        reachedBlockReasons.insert(reason)
+                    case .failed: reachedStates.insert("failed")
+                    }
+
+                    // T1: Structural & Mandatory Pre-Launch Gate (Anti-Bypass)
+                    let activeGenConsistent = (after.isGating || after.isLaunching) == (after.activeGeneration != 0)
+                    let pidConsistent: Bool = {
+                        switch after {
+                        case .running(let pid, _), .stopping(let pid):
+                            return pid > 0
+                        default:
+                            return after.managedPID == nil
+                        }
+                    }()
+                    if !activeGenConsistent || !pidConsistent {
+                        violations += 1
+                    }
+                    if after.isLaunching && !current.isLaunching {
+                        if !current.isGating || effects != [.launchTarget(target: target, generation: after.activeGeneration)] {
+                            violations += 1
+                        }
+                    }
+                    if after.isRunning && !current.isRunning {
+                        let validFromLaunching = current.isLaunching
+                        let validFromStopping: Bool = {
+                            if case .stopping(let prevPID) = current.state,
+                               case .running(let nextPID, _) = after,
+                               prevPID == nextPID
+                            {
+                                return true
+                            }
+                            return false
+                        }()
+                        if !validFromLaunching && !validFromStopping {
+                            violations += 1
+                        }
+                    }
+
+                    // T6: Live-PID preservation on reset, stopFailed, and stopTimedOut
+                    if case .reset = event {
+                        if current.isRunning || current.isStopping {
+                            verifiedResetPreservedLivePID = true
+                            if after != current.state || effects != [.none] || after.managedPID != current.managedPID {
+                                violations += 1
+                            }
+                        } else if after != .idle || effects != [.none] {
+                            violations += 1
+                        }
+                    }
+                    if case .stopping(let prevPID) = current.state {
+                        switch event {
+                        case .stopFailed(let p, let msg) where p == prevPID:
+                            verifiedStopFailurePreservedPID = true
+                            if !after.isRunning || after.managedPID != prevPID || m.failureMessage != msg || effects != [.none] {
+                                violations += 1
+                            }
+                        case .stopTimedOut(let p) where p == prevPID:
+                            verifiedStopTimeoutPreservedPID = true
+                            if !after.isRunning || after.managedPID != prevPID || m.failureMessage != "Stop timed out" || effects != [.none] {
+                                violations += 1
+                            }
+                        default:
+                            break
+                        }
+                    }
+
+                    // T2: Fail-closed invalid PID guard (pid <= 0 NEVER enters .running)
+                    if case .launching(let g) = current.state,
+                       case .launchSucceeded(let evGen, let pid, _) = event,
+                       evGen == g,
+                       pid <= 0
+                    {
+                        verifiedInvalidPIDRejected = true
+                        if !after.isFailed || after.isRunning {
+                            violations += 1
+                        }
+                    }
+
+                    // T3: 800ms Coyote Time Guard & Managed-PID-Only Termination
+                    if case .running(let pid, _) = current.state,
+                       case .requestStop(let now) = event
+                    {
+                        if current.coyoteGuardActive(now: now) {
+                            verifiedCoyoteBlockedStop = true
+                            if after != current.state || effects != [.none] {
+                                violations += 1
+                            }
+                        } else {
+                            if now == backwardSkew {
+                                verifiedBackwardSkewAllowedStop = true
+                            } else {
+                                verifiedCoyoteAllowedStop = true
+                            }
+                            if after != .stopping(pid: pid) || effects != [.terminateManagedProcess(target: target, pid: pid)] {
+                                violations += 1
+                            }
+                        }
+                    }
+                    if effects.contains(where: { if case .terminateManagedProcess = $0 { return true }; return false }) {
+                        if !current.isRunning || !after.isStopping {
+                            violations += 1
+                        }
+                    }
+
+                    // T4: Single-flight & Stale Generation / Stale PID isolation
+                    if (current.isBusy || current.isRunning), case .requestLaunch = event {
+                        if after != current.state || effects != [.none] {
+                            violations += 1
+                        }
+                    }
+                    let evGen: UInt64? = switch event {
+                    case .gatePassed(let g), .gateBlocked(let g, _), .gateTimedOut(let g),
+                         .launchSucceeded(let g, _, _), .launchFailed(let g, _), .launchTimedOut(let g):
+                        g
+                    default:
+                        nil
+                    }
+                    if let evGen, evGen != activeGen {
+                        verifiedStaleGenRejected = true
+                        if after != current.state || effects != [.none] {
+                            violations += 1
+                        }
+                    }
+                    let evPID: Int32? = switch event {
+                    case .stopCompleted(let p), .stopFailed(let p, _), .stopTimedOut(let p), .processExited(let p):
+                        p
+                    default:
+                        nil
+                    }
+                    if let evPID, let curPID = current.managedPID, evPID != curPID {
+                        verifiedStalePIDRejected = true
+                        if after != current.state || effects != [.none] {
+                            violations += 1
+                        }
+                    }
+
+                    // T5: Config invalidation safety — NEVER drops launching, running, or stopping
+                    if case .invalidate = event {
+                        switch current.state {
+                        case .launching, .running, .stopping:
+                            if current.isRunning { verifiedInvalidatePreservedRunning = true }
+                            if after != current.state || effects != [.none] {
+                                violations += 1
+                            }
+                        case .gating(let g):
+                            if after != .idle || effects != [.cancelDiagnosticsGate(target: target, generation: g)] {
+                                violations += 1
+                            }
+                        case .blocked:
+                            if after != .idle || effects != [.none] {
+                                violations += 1
+                            }
+                        case .idle, .failed:
+                            if after != current.state || effects != [.none] {
+                                violations += 1
+                            }
+                        }
+                    }
+
+                    let nextKey = TargetBFSKey(state: after, nextGeneration: boundedNext)
+                    if !visited.contains(nextKey) {
+                        visited.insert(nextKey)
+                        queue.append(
+                            AntigravityTargetLifecycleMachine(
+                                target: target,
+                                initialState: after,
+                                nextGeneration: boundedNext
+                            )
+                        )
+                    }
+                }
+
+                if !hasProgressTransition {
+                    deadlocksFound += 1
+                }
+            }
+
+            #expect(violations == 0, "Target \(target.rawValue): found \(violations) invariant violations")
+            #expect(deadlocksFound == 0, "Target \(target.rawValue): found \(deadlocksFound) deadlock states")
+            #expect(visited.count >= 24, "Target \(target.rawValue): expected >= 24 states, got \(visited.count)")
+            #expect(edges >= 1_000, "Target \(target.rawValue): expected >= 1000 edges, got \(edges)")
+            #expect(reachedStates == ["idle", "gating", "launching", "running", "stopping", "blocked", "failed"])
+            #expect(reachedBlockReasons == Set(LaunchBlockReason.allCases))
+            #expect(verifiedCoyoteBlockedStop)
+            #expect(verifiedCoyoteAllowedStop)
+            #expect(verifiedBackwardSkewAllowedStop)
+            #expect(verifiedInvalidPIDRejected)
+            #expect(verifiedInvalidatePreservedRunning)
+            #expect(verifiedResetPreservedLivePID)
+            #expect(verifiedStopFailurePreservedPID)
+            #expect(verifiedStopTimeoutPreservedPID)
+            #expect(verifiedStaleGenRejected)
+            #expect(verifiedStalePIDRejected)
+
+            // Direct continuity check: stopTimedOut / stopFailed preserve exact original ignitedAt
+            // and allow immediate retry of Stop without re-arming Coyote Time.
+            var live = AntigravityTargetLifecycleMachine(target: target)
+            _ = live.transition(.requestLaunch)
+            _ = live.transition(.gatePassed(generation: 1))
+            _ = live.transition(.launchSucceeded(generation: 1, pid: 7777, ignitedAt: baseTime))
+            #expect(live.transition(.reset) == [.none])
+            #expect(live.state == .running(pid: 7777, ignitedAt: baseTime))
+            #expect(live.transition(.requestStop(now: afterCoyote)) == [.terminateManagedProcess(target: target, pid: 7777)])
+            #expect(live.transition(.reset) == [.none])
+            #expect(live.state == .stopping(pid: 7777))
+            #expect(live.transition(.stopTimedOut(pid: 7777)) == [.none])
+            #expect(live.state == .running(pid: 7777, ignitedAt: baseTime))
+            #expect(live.failureMessage == "Stop timed out")
+            #expect(live.transition(.requestLaunch) == [.none])
+            #expect(live.transition(.requestStop(now: afterCoyote)) == [.terminateManagedProcess(target: target, pid: 7777)])
+            #expect(live.failureMessage == nil)
+            #expect(live.transition(.stopFailed(pid: 7777, message: "EPERM")) == [.none])
+            #expect(live.state == .running(pid: 7777, ignitedAt: baseTime))
+            #expect(live.failureMessage == "EPERM")
+            #expect(live.transition(.requestStop(now: afterCoyote)) == [.terminateManagedProcess(target: target, pid: 7777)])
+            #expect(live.transition(.stopCompleted(pid: 7777)) == [.none])
+            #expect(live.state == .idle)
+            #expect(live.failureMessage == nil)
+        }
+    }
+
+    // MARK: - 13. Dual-Target Antigravity Coexistence x Target-Scoped Diagnostics Proof
+
+    @Test("Dual-target App & CLI coexistence BFS proves independent running/stopping and App-conflict-does-not-block-CLI")
+    func verifyDualTargetAntigravityCoexistenceBFS() {
+        let baseTime = Date(timeIntervalSinceReferenceDate: 2_000_000)
+        let afterCoyote = baseTime.addingTimeInterval(AntigravityTargetLifecycleMachine.stopCoyoteGuardInterval)
+
+        // 1. Direct target-scoped reduceVerdict fail-closed & isolation proofs
+        func makeRows(
+            netSeverity: DiagnosticProbeSeverity = .pass,
+            netReason: LaunchBlockReason? = nil,
+            p5Severity: DiagnosticProbeSeverity = .pass,
+            p5Reason: LaunchBlockReason? = nil,
+            readiness: DiagnosticTargetReadiness?
+        ) -> [DiagnosticProbeResult] {
+            [
+                DiagnosticProbeResult(probe: .localProxyHandshake, severity: netSeverity, summary: "p1", blockReason: netReason),
+                DiagnosticProbeResult(probe: .egressGeo, severity: .pass, summary: "p2"),
+                DiagnosticProbeResult(probe: .upstreamTLS, severity: .pass, summary: "p3"),
+                DiagnosticProbeResult(probe: .dnsAndProtocolPolicy, severity: .pass, summary: "p4"),
+                DiagnosticProbeResult(
+                    probe: .singleInstance,
+                    severity: p5Severity,
+                    summary: "p5",
+                    blockReason: p5Reason,
+                    targetReadiness: readiness
+                )
+            ]
+        }
+
+        // App conflict blocks App ONLY, never CLI
+        let appConflictRows = makeRows(
+            p5Severity: .fail,
+            p5Reason: .originalAppRunning,
+            readiness: DiagnosticTargetReadiness(app: .fail(.originalAppRunning), cli: .pass)
+        )
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: appConflictRows) == .blocked(.originalAppRunning))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: appConflictRows, for: .app) == .blocked(.originalAppRunning))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: appConflictRows, for: .cli) == .ready)
+
+        // Missing agy blocks CLI ONLY, never App
+        let cliMissingRows = makeRows(
+            p5Severity: .pass,
+            readiness: DiagnosticTargetReadiness(app: .pass, cli: .fail(.targetUnavailable))
+        )
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: cliMissingRows) == .ready)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: cliMissingRows, for: .app) == .ready)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: cliMissingRows, for: .cli) == .blocked(.targetUnavailable))
+
+        // Shared network failure blocks BOTH App and CLI
+        let netUnreachableRows = makeRows(
+            netSeverity: .fail,
+            netReason: .unreachable,
+            readiness: DiagnosticTargetReadiness(app: .pass, cli: .pass)
+        )
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: netUnreachableRows, for: .app) == .blocked(.unreachable))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: netUnreachableRows, for: .cli) == .blocked(.unreachable))
+
+        // Anti-vacuously-true: empty, all-skipped network, or target-skipped P5 always fail closed
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: [], for: .app) == .blocked(.internetFailed))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: [], for: .cli) == .blocked(.internetFailed))
+        let allNetSkipped = [
+            DiagnosticProbeResult.skipped(probe: .localProxyHandshake, summary: "skip"),
+            DiagnosticProbeResult.skipped(probe: .egressGeo, summary: "skip"),
+            DiagnosticProbeResult.skipped(probe: .upstreamTLS, summary: "skip"),
+            DiagnosticProbeResult.skipped(probe: .dnsAndProtocolPolicy, summary: "skip"),
+            DiagnosticProbeResult(
+                probe: .singleInstance,
+                severity: .pass,
+                summary: "p5",
+                targetReadiness: DiagnosticTargetReadiness(app: .pass, cli: .pass)
+            )
+        ]
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: allNetSkipped, for: .app) == .blocked(.internetFailed))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: allNetSkipped, for: .cli) == .blocked(.internetFailed))
+        let cliSkippedP5 = makeRows(readiness: DiagnosticTargetReadiness(app: .pass, cli: .skipped))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: cliSkippedP5, for: .app) == .ready)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: cliSkippedP5, for: .cli) == .blocked(.internetFailed))
+
+        // 2. Joint Product BFS over (App FSM x CLI FSM) under shared target-scoped diagnostics scenarios
+        struct DualState: Hashable {
+            let app: AntigravityTargetLifecycleMachine.State
+            let cli: AntigravityTargetLifecycleMachine.State
+        }
+
+        enum DualEvent {
+            case requestLaunch(AntigravityLaunchTarget)
+            case resolveGate(rows: [DiagnosticProbeResult])
+            case launchSucceeded(AntigravityLaunchTarget)
+            case requestStop(AntigravityLaunchTarget)
+            case stopCompleted(AntigravityLaunchTarget)
+            case cancel(AntigravityLaunchTarget)
+            case invalidate
+        }
+
+        let bothReadyRows = makeRows(readiness: DiagnosticTargetReadiness(app: .pass, cli: .pass))
+        let events: [DualEvent] = [
+            .requestLaunch(.app),
+            .requestLaunch(.cli),
+            .resolveGate(rows: bothReadyRows),
+            .resolveGate(rows: appConflictRows),
+            .resolveGate(rows: cliMissingRows),
+            .resolveGate(rows: netUnreachableRows),
+            .launchSucceeded(.app),
+            .launchSucceeded(.cli),
+            .requestStop(.app),
+            .requestStop(.cli),
+            .stopCompleted(.app),
+            .stopCompleted(.cli),
+            .cancel(.app),
+            .cancel(.cli),
+            .invalidate
+        ]
+
+        let initial = DualState(app: .idle, cli: .idle)
+        var visited = Set<DualState>([initial])
+        var queue = [initial]
+        var head = 0
+        var violations = 0
+        var reachedBothRunningSimultaneously = false
+        var reachedAppStoppedWhileCLIRunning = false
+        var reachedCLIStoppedWhileAppRunning = false
+        var reachedAppBlockedWhileCLIRunning = false
+        var reachedCLIBlockedWhileAppRunning = false
+
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
+
+            for event in events {
+                var appM = AntigravityTargetLifecycleMachine(target: .app, initialState: cur.app, nextGeneration: 1)
+                var cliM = AntigravityTargetLifecycleMachine(target: .cli, initialState: cur.cli, nextGeneration: 1)
+
+                switch event {
+                case .requestLaunch(.app):
+                    _ = appM.transition(.requestLaunch)
+                case .requestLaunch(.cli):
+                    _ = cliM.transition(.requestLaunch)
+                case .resolveGate(let rows):
+                    let session = DiagnosticSessionResult(
+                        runID: 1,
+                        trigger: .preLaunchGate,
+                        verdict: NetworkDiagnosticsMachine.reduceVerdict(from: rows),
+                        rows: rows,
+                        endpointSummary: "127.0.0.1:7897",
+                        elapsedMs: 12
+                    )
+                    if case .gating(let g) = appM.state {
+                        switch session.verdict(for: .app) {
+                        case .ready, .restricted:
+                            _ = appM.transition(.gatePassed(generation: g))
+                        case .blocked(let reason):
+                            _ = appM.transition(.gateBlocked(generation: g, reason: reason))
+                        }
+                    }
+                    if case .gating(let g) = cliM.state {
+                        switch session.verdict(for: .cli) {
+                        case .ready, .restricted:
+                            _ = cliM.transition(.gatePassed(generation: g))
+                        case .blocked(let reason):
+                            _ = cliM.transition(.gateBlocked(generation: g, reason: reason))
+                        }
+                    }
+                case .launchSucceeded(.app):
+                    if case .launching(let g) = appM.state {
+                        _ = appM.transition(.launchSucceeded(generation: g, pid: 4100, ignitedAt: baseTime))
+                    }
+                case .launchSucceeded(.cli):
+                    if case .launching(let g) = cliM.state {
+                        _ = cliM.transition(.launchSucceeded(generation: g, pid: 5200, ignitedAt: baseTime))
+                    }
+                case .requestStop(.app):
+                    _ = appM.transition(.requestStop(now: afterCoyote))
+                case .requestStop(.cli):
+                    _ = cliM.transition(.requestStop(now: afterCoyote))
+                case .stopCompleted(.app):
+                    if let pid = appM.managedPID {
+                        _ = appM.transition(.stopCompleted(pid: pid))
+                    }
+                case .stopCompleted(.cli):
+                    if let pid = cliM.managedPID {
+                        _ = cliM.transition(.stopCompleted(pid: pid))
+                    }
+                case .cancel(.app):
+                    _ = appM.transition(.cancel)
+                case .cancel(.cli):
+                    _ = cliM.transition(.cancel)
+                case .invalidate:
+                    _ = appM.transition(.invalidate)
+                    _ = cliM.transition(.invalidate)
+                }
+
+                // Target isolation invariants: an action targeting App must NEVER mutate CLI, and vice versa
+                switch event {
+                case .requestLaunch(.app), .launchSucceeded(.app), .requestStop(.app), .stopCompleted(.app), .cancel(.app):
+                    if cliM.state != cur.cli { violations += 1 }
+                case .requestLaunch(.cli), .launchSucceeded(.cli), .requestStop(.cli), .stopCompleted(.cli), .cancel(.cli):
+                    if appM.state != cur.app { violations += 1 }
+                case .resolveGate, .invalidate:
+                    break
+                }
+
+                let next = DualState(app: appM.state, cli: cliM.state)
+                if next.app.isRunning && next.cli.isRunning && next.app.managedPID != next.cli.managedPID {
+                    reachedBothRunningSimultaneously = true
+                }
+                if cur.app.isStopping && next.app.isIdle && next.cli.isRunning {
+                    reachedAppStoppedWhileCLIRunning = true
+                }
+                if cur.cli.isStopping && next.cli.isIdle && next.app.isRunning {
+                    reachedCLIStoppedWhileAppRunning = true
+                }
+                if next.app == .blocked(reason: .originalAppRunning) && next.cli.isRunning {
+                    reachedAppBlockedWhileCLIRunning = true
+                }
+                if next.cli == .blocked(reason: .targetUnavailable) && next.app.isRunning {
+                    reachedCLIBlockedWhileAppRunning = true
+                }
+
+                if !visited.contains(next) {
+                    visited.insert(next)
+                    queue.append(next)
+                }
+            }
+        }
+
+        #expect(violations == 0)
+        // 7 App states x 7 CLI states = 49 exact independent product states
+        #expect(visited.count == 49)
+        #expect(reachedBothRunningSimultaneously)
+        #expect(reachedAppStoppedWhileCLIRunning)
+        #expect(reachedCLIStoppedWhileAppRunning)
+        #expect(reachedAppBlockedWhileCLIRunning)
+        #expect(reachedCLIBlockedWhileAppRunning)
     }
 }

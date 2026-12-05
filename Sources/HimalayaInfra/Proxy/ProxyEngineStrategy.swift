@@ -1,3 +1,4 @@
+import AppKit
 public import Foundation
 public import HimalayaCore
 
@@ -15,15 +16,135 @@ public struct LaunchPlan: Sendable, Equatable, Hashable {
 
 public enum DirectOriginalEngineError: LocalizedError, Sendable, Equatable {
     case invalidProxyConfiguration(ProxyConfigValidationError)
+    case invalidLaunchOverrides(AntigravityLaunchOverrideValidationError)
     case missingBundleExecutable(String)
 
     public var errorDescription: String? {
         switch self {
         case .invalidProxyConfiguration(let error):
             return "Invalid proxy configuration: \(error)"
+        case .invalidLaunchOverrides(let error):
+            return Self.describeOverrideError(error)
         case .missingBundleExecutable(let path):
             return "Missing executable in source app at \(path)"
         }
+    }
+
+    public static func describeOverrideError(_ error: AntigravityLaunchOverrideValidationError) -> String {
+        switch error {
+        case .protectedAppFlag(let flag):
+            return "Protected proxy flag cannot be overridden: \(flag)"
+        case .invalidAppArgument(let arg):
+            return "Invalid custom App argument: \(arg)"
+        case .protectedEnvironmentKey(let key):
+            return "Protected proxy environment variable cannot be overridden: \(key)"
+        case .invalidEnvironmentKey(let key):
+            return "Invalid custom environment variable name: \(key)"
+        case .invalidEnvironmentValue(let key):
+            return "Invalid control characters in environment value for \(key)"
+        case .invalidCustomAgyPath(let path):
+            return "Invalid custom agy executable path: \(path)"
+        case .invalidAgyArgument(let arg):
+            return "Invalid custom agy argument: \(arg)"
+        case .protectedNoProxyHost(let host):
+            return "NO_PROXY must not bypass protected host or catch-all rule: \(host)"
+        }
+    }
+}
+
+/// Deterministic outcome of a bounded graceful-stop attempt for a single Himalaya-managed PID.
+public enum GracefulStopOutcome: Sendable, Equatable, Hashable {
+    case alreadyExited(pid: Int32)
+    case terminated(pid: Int32)
+    case timedOutStillRunning(pid: Int32)
+    case requestRejected(pid: Int32)
+    case invalidPID(Int32)
+
+    public var didExit: Bool {
+        switch self {
+        case .alreadyExited, .terminated:
+            return true
+        case .timedOutStillRunning, .requestRejected, .invalidPID:
+            return false
+        }
+    }
+}
+
+/// Safe, bounded graceful-stop controller for a Himalaya-launched App PID.
+///
+/// Hard Host Safety guarantees (`AGENTS.md`):
+/// - Acts ONLY on the exact `managedPID` supplied by an explicit user Stop action.
+/// - Requests graceful termination via `NSRunningApplication(processIdentifier: pid)?.terminate()`
+///   behind an injectable closure so tests never signal real host processes.
+/// - NEVER sends automatic `SIGKILL`, NEVER invokes `pkill` / `killall`, and NEVER touches
+///   unmanaged external instances.
+public struct ManagedAppStopper: Sendable {
+    public typealias TerminateRequester = @Sendable (Int32) async -> Bool
+    public typealias PIDAliveChecker = @Sendable (Int32) -> Bool
+
+    public static let defaultTimeout: Duration = .seconds(5)
+    public static let defaultPollInterval: Duration = .milliseconds(100)
+
+    private let requestTerminate: TerminateRequester
+    private let isPIDAlive: PIDAliveChecker
+
+    public init(
+        requestTerminate: @escaping TerminateRequester,
+        isPIDAlive: @escaping PIDAliveChecker
+    ) {
+        self.requestTerminate = requestTerminate
+        self.isPIDAlive = isPIDAlive
+    }
+
+    /// Production stopper backed by `NSRunningApplication.terminate()` and `kill(pid, 0)` liveness polling.
+    public static func live() -> ManagedAppStopper {
+        ManagedAppStopper(
+            requestTerminate: { pid in
+                await MainActor.run {
+                    NSRunningApplication(processIdentifier: pid)?.terminate() ?? false
+                }
+            },
+            isPIDAlive: OriginalAppConflictDetector.liveIsPIDAlive
+        )
+    }
+
+    /// Requests graceful termination of `managedPID` and waits up to `timeout` for process exit.
+    /// Cooperatively honors `Task.checkCancellation()` on every polling tick.
+    public func stopGracefully(
+        managedPID: Int32,
+        timeout: Duration = ManagedAppStopper.defaultTimeout,
+        pollInterval: Duration = ManagedAppStopper.defaultPollInterval
+    ) async throws -> GracefulStopOutcome {
+        try Task.checkCancellation()
+        guard managedPID > 0 else {
+            return .invalidPID(managedPID)
+        }
+        guard isPIDAlive(managedPID) else {
+            return .alreadyExited(pid: managedPID)
+        }
+
+        let accepted = await requestTerminate(managedPID)
+        try Task.checkCancellation()
+
+        if !accepted {
+            if !isPIDAlive(managedPID) {
+                return .alreadyExited(pid: managedPID)
+            }
+            return .requestRejected(pid: managedPID)
+        }
+
+        let effectivePoll = pollInterval > .zero ? pollInterval : .milliseconds(25)
+        let deadline = ContinuousClock.now.advanced(by: timeout > .zero ? timeout : .zero)
+
+        while isPIDAlive(managedPID) {
+            try Task.checkCancellation()
+            if ContinuousClock.now >= deadline {
+                return .timedOutStillRunning(pid: managedPID)
+            }
+            try await Task.sleep(for: effectivePoll)
+        }
+
+        return .terminated(pid: managedPID)
     }
 }
 
@@ -54,15 +175,86 @@ public struct DirectOriginalEngine: Sendable {
         "NODE_USE_ENV_PROXY"
     ]
 
-    /// Builds the deterministic Chromium command-line switches and POSIX proxy environment variables
-    /// for `config`, respecting `.direct`, `.socks5Only`, `.mixed`, and `.split` topologies.
-    public static func buildLaunchParameters(
+    /// Validates `config.noProxy` against protected Google/Antigravity hosts, wildcards,
+    /// broad `.google` TLDs, and catch-all CIDRs (`0.0.0.0/0`, `::/0`).
+    public static func firstProtectedNoProxyViolation(matcher: NoProxyMatcher) -> String? {
+        if matcher.rules.contains("*") {
+            return "*"
+        }
+        for rule in matcher.rules {
+            let lower = rule.lowercased()
+            if lower == "0.0.0.0/0" || lower == "::/0" || lower == "*.google" || lower == ".google" || lower == "google" {
+                return rule
+            }
+        }
+        for host in AntigravityLaunchOverrides.protectedNoProxyHosts where matcher.matches(host: host) {
+            return host
+        }
+        return nil
+    }
+
+    /// Builds the validated POSIX proxy environment + validated custom environment overrides
+    /// without coupling CLI callers to App-only custom arguments.
+    public static func buildProxyEnvironment(
         config: ProxyConfig
-    ) throws -> (arguments: [String], environment: [String: String]) {
+    ) throws -> [String: String] {
         do {
             try config.validate()
         } catch {
             throw DirectOriginalEngineError.invalidProxyConfiguration(error)
+        }
+
+        let customEnv: [String: String]
+        do {
+            customEnv = try config.launchOverrides.validatedEnvironment()
+        } catch {
+            throw DirectOriginalEngineError.invalidLaunchOverrides(error)
+        }
+
+        if config.routingMode == .direct {
+            return customEnv
+        }
+
+        let matcher = NoProxyMatcher(raw: config.noProxy)
+        if let violation = firstProtectedNoProxyViolation(matcher: matcher) {
+            throw DirectOriginalEngineError.invalidLaunchOverrides(.protectedNoProxyHost(violation))
+        }
+
+        let host = config.formattedHostForURL
+        let socksPort = config.effectiveSocksPort
+        let httpPort = config.effectiveHttpPort
+        let httpsPort = config.effectiveHttpsPort
+
+        var env: [String: String] = customEnv
+        env["ALL_PROXY"] = "socks5h://\(host):\(socksPort)"
+        env["all_proxy"] = "socks5h://\(host):\(socksPort)"
+        env["NO_PROXY"] = config.noProxy
+        env["no_proxy"] = config.noProxy
+
+        if config.supportsHTTPProxy {
+            env["HTTP_PROXY"] = "http://\(host):\(httpPort)"
+            env["http_proxy"] = "http://\(host):\(httpPort)"
+            env["HTTPS_PROXY"] = "http://\(host):\(httpsPort)"
+            env["https_proxy"] = "http://\(host):\(httpsPort)"
+            env["NODE_USE_ENV_PROXY"] = "1"
+        }
+
+        return env
+    }
+
+    /// Builds the deterministic Chromium command-line switches and POSIX proxy environment variables
+    /// for `config`, respecting `.direct`, `.socks5Only`, `.mixed`, and `.split` topologies and
+    /// applying validated `config.launchOverrides` while strictly rejecting protected flag/env/NO_PROXY overrides.
+    public static func buildLaunchParameters(
+        config: ProxyConfig
+    ) throws -> (arguments: [String], environment: [String: String]) {
+        let env = try buildProxyEnvironment(config: config)
+
+        let customAppArgs: [String]
+        do {
+            customAppArgs = try config.launchOverrides.validatedAppArguments()
+        } catch {
+            throw DirectOriginalEngineError.invalidLaunchOverrides(error)
         }
 
         if config.routingMode == .direct {
@@ -71,14 +263,13 @@ public struct DirectOriginalEngine: Sendable {
                 directArgs.append("--disable-quic")
                 directArgs.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
             }
-            return (arguments: directArgs, environment: [:])
+            directArgs.append(contentsOf: customAppArgs)
+            return (arguments: directArgs, environment: env)
         }
 
         let host = config.formattedHostForURL
         let resolverExcludeHost = config.normalizedHost
         let socksPort = config.effectiveSocksPort
-        let httpPort = config.effectiveHttpPort
-        let httpsPort = config.effectiveHttpsPort
         let bypass = NoProxyMatcher(raw: config.noProxy).rules.joined(separator: ";")
 
         var args = [
@@ -90,20 +281,7 @@ public struct DirectOriginalEngine: Sendable {
             args.append("--disable-quic")
             args.append("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
         }
-
-        var env: [String: String] = [
-            "ALL_PROXY": "socks5h://\(host):\(socksPort)",
-            "all_proxy": "socks5h://\(host):\(socksPort)",
-            "NO_PROXY": config.noProxy,
-            "no_proxy": config.noProxy
-        ]
-        if config.supportsHTTPProxy {
-            env["HTTP_PROXY"] = "http://\(host):\(httpPort)"
-            env["http_proxy"] = "http://\(host):\(httpPort)"
-            env["HTTPS_PROXY"] = "http://\(host):\(httpsPort)"
-            env["https_proxy"] = "http://\(host):\(httpsPort)"
-            env["NODE_USE_ENV_PROXY"] = "1"
-        }
+        args.append(contentsOf: customAppArgs)
 
         return (arguments: args, environment: env)
     }
@@ -146,6 +324,20 @@ public struct DirectOriginalEngine: Sendable {
             executableURL: execURL.standardizedFileURL,
             arguments: params.arguments,
             environment: params.environment
+        )
+    }
+
+    /// Convenience helper forwarding to `ManagedAppStopper` for safe graceful stop of a tracked App PID.
+    public static func stopManagedAppGracefully(
+        managedPID: Int32,
+        stopper: ManagedAppStopper = .live(),
+        timeout: Duration = ManagedAppStopper.defaultTimeout,
+        pollInterval: Duration = ManagedAppStopper.defaultPollInterval
+    ) async throws -> GracefulStopOutcome {
+        try await stopper.stopGracefully(
+            managedPID: managedPID,
+            timeout: timeout,
+            pollInterval: pollInterval
         )
     }
 }

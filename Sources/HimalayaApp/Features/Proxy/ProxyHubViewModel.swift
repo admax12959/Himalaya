@@ -5,6 +5,42 @@ import HimalayaInfra
 import os
 import SwiftUI
 
+public enum DiscoveredProxyChannelKind: Sendable, Equatable, Hashable {
+    case externalProxy(
+        host: String,
+        port: Int,
+        portMode: ProxyPortMode,
+        preset: ProxyPreset,
+        httpPort: Int,
+        httpsPort: Int,
+        latencyMs: Int
+    )
+    case transparentTUN(interface: String)
+    case transparentGateway(interface: String)
+}
+
+public struct DiscoveredProxyChannel: Identifiable, Sendable, Equatable, Hashable {
+    public let id: String
+    public let title: String
+    public let detail: String
+    public let protocolSummary: String
+    public let kind: DiscoveredProxyChannelKind
+
+    public init(
+        id: String,
+        title: String,
+        detail: String,
+        protocolSummary: String,
+        kind: DiscoveredProxyChannelKind
+    ) {
+        self.id = id
+        self.title = title
+        self.detail = detail
+        self.protocolSummary = protocolSummary
+        self.kind = kind
+    }
+}
+
 public enum ProxyProbeReason: String, Sendable, Equatable {
     case launch
     case configCommitted
@@ -236,6 +272,7 @@ public final class ProxyHubViewModel {
     public var config: ProxyConfig {
         didSet {
             guard config != oldValue else { return }
+            hasExplicitConfig = true
             persistConfig()
             if Self.hasProxyEndpointChanged(from: oldValue, to: config) {
                 onConfigChanged?()
@@ -243,10 +280,14 @@ public final class ProxyHubViewModel {
         }
     }
 
+    public private(set) var hasExplicitConfig: Bool
+
     // Three orthogonal explicit state machines (zero loose boolean flags)
     public private(set) var probeState: ProbeMachineState
     public private(set) var workflowState: ProxyWorkflowState = .idle(banner: nil)
     public var candidatePickerState: CandidatePickerState = .closed
+    public var discoveredChannels: [DiscoveredProxyChannel] = []
+    public var isScanningChannels: Bool = false
 
     // Text field buffers for external proxy editing
     public var hostText: String
@@ -255,12 +296,13 @@ public final class ProxyHubViewModel {
     public var httpPortText: String
     public var httpsPortText: String
     public var noProxyText: String
+    public var smartEndpointText: String = ""
 
     public let paths: AppSupportPaths
     @ObservationIgnored public var onProbeCompleted: (@MainActor (ProxyHealthReport) -> Void)?
     @ObservationIgnored public var onConfigChanged: (@MainActor () -> Void)?
 
-    private let enableIO: Bool
+    let enableIO: Bool
     private let autoStartTasks: Bool
     private let l10nProvider: (@MainActor () -> L10n)?
     private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.proxy.fifo")
@@ -268,6 +310,8 @@ public final class ProxyHubViewModel {
     private var scheduledProbeTask: Task<Void, Never>?
     private var activeProbeTask: Task<ProxyHealthReport?, Never>?
     var externalDiscoveryTask: Task<Void, Never>?
+    var channelScanTask: Task<Void, Never>?
+    var channelScanGeneration: UInt64 = 0
     var probeGeneration: UInt64 = 0
     private var lastCompletedProbeGeneration: UInt64 = 0
 
@@ -276,6 +320,7 @@ public final class ProxyHubViewModel {
         enableIO: Bool = true,
         overrideConfig: ProxyConfig? = nil,
         overrideHealth: ProxyHealthReport? = nil,
+        overrideHasExplicitConfig: Bool? = nil,
         autoStartTasks: Bool = true,
         l10nProvider: (@MainActor () -> L10n)? = nil
     ) {
@@ -287,8 +332,10 @@ public final class ProxyHubViewModel {
         var initialBanner: ProxyFeedbackBanner? = nil
 
         let loadedConfig: ProxyConfig
+        let resolvedHasExplicitConfig: Bool
         if let overrideConfig {
             loadedConfig = overrideConfig
+            resolvedHasExplicitConfig = overrideHasExplicitConfig ?? true
         } else if enableIO && FileManager.default.fileExists(atPath: paths.configURL.path) {
             do {
                 loadedConfig = try AtomicFileStore.readJSON(ProxyConfig.self, from: paths.configURL)
@@ -302,17 +349,21 @@ public final class ProxyHubViewModel {
                 loadedConfig = ProxyConfig()
                 initialBanner = .externalError(error.localizedDescription)
             }
+            resolvedHasExplicitConfig = overrideHasExplicitConfig ?? true
         } else {
             loadedConfig = ProxyConfig()
+            resolvedHasExplicitConfig = overrideHasExplicitConfig ?? !enableIO
         }
 
         self.config = loadedConfig
+        self.hasExplicitConfig = resolvedHasExplicitConfig
         self.hostText = loadedConfig.host
         self.mixedPortText = String(loadedConfig.mixedPort)
         self.socksPortText = String(loadedConfig.socksPort)
         self.httpPortText = String(loadedConfig.httpPort)
         self.httpsPortText = String(loadedConfig.httpsPort)
         self.noProxyText = loadedConfig.noProxy
+        self.smartEndpointText = Self.formatSmartEndpoint(for: loadedConfig)
 
         if let overrideHealth {
             self.probeGeneration = 1
@@ -324,8 +375,20 @@ public final class ProxyHubViewModel {
         self.workflowState = .idle(banner: initialBanner)
     }
 
+    public func confirmCurrentConfig() {
+        let wasExplicit = hasExplicitConfig
+        hasExplicitConfig = true
+        if !wasExplicit {
+            persistConfig()
+        }
+    }
+
     public func bootstrap() async {
         guard enableIO, autoStartTasks else { return }
+        guard hasExplicitConfig else {
+            logApp(.debug, category: .proxy, "Bootstrapping proxy hub without saved config.json (awaiting user selection)")
+            return
+        }
         guard config.routingMode == .externalProxy else {
             logApp(.debug, category: .proxy, "Bootstrapping proxy hub in direct/transparent mode (skipping local port probe)")
             return
@@ -378,6 +441,17 @@ public final class ProxyHubViewModel {
         set {
             guard config.portMode != newValue else { return }
             setPortMode(newValue)
+        }
+    }
+
+    public var blockUDP: Bool {
+        get { config.blockUDP }
+        set {
+            guard config.blockUDP != newValue else { return }
+            var updated = config
+            updated.blockUDP = newValue
+            config = updated
+            logApp(.info, category: .proxy, "Updated blockUDP to \(newValue)")
         }
     }
 
@@ -1021,6 +1095,11 @@ public final class ProxyHubViewModel {
         }
     }
 
+    private static func formatSmartEndpoint(for config: ProxyConfig) -> String {
+        let host = config.formattedHostForURL.isEmpty ? config.normalizedHost : config.formattedHostForURL
+        return "\(host):\(config.effectiveSocksPort)"
+    }
+
     public func syncTextFieldsFromConfig() {
         hostText = config.host
         mixedPortText = String(config.mixedPort)
@@ -1028,6 +1107,31 @@ public final class ProxyHubViewModel {
         httpPortText = String(config.httpPort)
         httpsPortText = String(config.httpsPort)
         noProxyText = config.noProxy
+        smartEndpointText = Self.formatSmartEndpoint(for: config)
+    }
+
+    /// Synchronizes a freshly observed local proxy health report from the concurrent Sentinel sweep
+    /// back into `ProxyHubViewModel` so Antigravity Launch Gate, sidebar badges, and Update checks
+    /// share one unified truth without running duplicate local handshakes.
+    ///
+    /// Enforces C5 linearizability: rejects reports whose `forConfig` endpoint no longer matches
+    /// the current `config` (or when an external endpoint draft is invalid), preventing a stale port's
+    /// report from overwriting a `.stale` state on a newly switched port.
+    public func ingestSentinelHealthReport(
+        _ report: ProxyHealthReport,
+        forConfig expectedConfig: ProxyConfig? = nil
+    ) {
+        guard !probeState.isProbing else { return }
+        if let expectedConfig, Self.hasProxyEndpointChanged(from: expectedConfig, to: config) {
+            return
+        }
+        if config.routingMode == .externalProxy && !isExternalEndpointValid {
+            return
+        }
+        probeState = .completed(report, checkedAt: report.checkedAt)
+        if enableIO {
+            onProbeCompleted?(report)
+        }
     }
 
     // MARK: - Persistence (config.json only)

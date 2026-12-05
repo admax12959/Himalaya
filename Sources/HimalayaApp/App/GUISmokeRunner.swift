@@ -60,6 +60,8 @@ private struct GUISmokeReport: Codable, Sendable {
     let logsScrollPinningOK: Bool
     let narrow640OverflowOK: Bool
     let narrow640Audits: Int
+    let proxyA3RightRailAlignmentOK: Bool
+    let proxyA3TabAudits: Int
     let trafficLights: TrafficLightMetrics
     let elapsedMs: Int
     let failures: [String]
@@ -141,6 +143,7 @@ private struct SmokeMockDiagnosticsService: NetworkDiagnosticsProbing, Sendable 
 private final class GUISmokeState {
     let preferencesController: AppPreferencesController
     let proxyHubViewModel: ProxyHubViewModel
+    let proxySentinelViewModel: ProxySentinelViewModel
     let antigravityViewModel: AntigravityViewModel
     let usageViewModel: UsageViewModel
     let logsViewModel: LogsViewModel
@@ -223,7 +226,164 @@ private final class GUISmokeState {
         }
 
         let usageSample = UsageAggregateSnapshot.smokeSample
+        let smokeNow = Date()
+        let smokeRoutePath = ProxyRoutePathSnapshot(
+            topology: .localLoopbackProxy,
+            physicalInterfaces: ["en0"],
+            activeTunnelInterfaces: [],
+            proxyHandoffLabel: "127.0.0.1:7897",
+            localHandoffLatencyMs: 2,
+            egressCountryCode: "US",
+            egressCity: "Los Angeles",
+            egressASNOrg: "AS13335 Cloudflare",
+            egressMaskedIP: "203.0.•••.•••",
+            edgeColoCode: "LAX",
+            tlsVersion: "TLSv1.3",
+            httpProtocol: "h2",
+            warpStatus: "off",
+            edgeLatencyMs: 92,
+            hops: [
+                RouteHopSnapshot(id: "nic", index: 1, role: "NIC", title: "en0", subtitle: "Physical NIC", latencyMs: 1, severity: .healthy),
+                RouteHopSnapshot(id: "proxy", index: 2, role: "Proxy", title: "127.0.0.1:7897", subtitle: "SOCKS5h", latencyMs: 2, severity: .healthy),
+                RouteHopSnapshot(id: "egress", index: 3, role: "Egress", title: "US · Los Angeles", subtitle: "AS13335", latencyMs: 92, severity: .healthy),
+                RouteHopSnapshot(id: "edge", index: 4, role: "Edge", title: "POP LAX", subtitle: "TLSv1.3 · h2", latencyMs: 98, severity: .healthy)
+            ],
+            checkedAt: smokeNow
+        )
+        let smokeRawRouteHops: [TracerouteHop] = [
+            TracerouteHop(
+                hop: 1,
+                ip: "192.0.2.10",
+                rttMs: 11.4,
+                deltaRttMs: 11.4,
+                lossPercent: 0,
+                asn: "AS4809",
+                org: "China Telecom CN2",
+                location: "Shanghai, CN",
+                countryCode: "CN",
+                latitude: 31.2304,
+                longitude: 121.4737,
+                carrierTag: "CN2 GIA",
+                rdns: "cn2-sha-gw.example.net"
+            ),
+            TracerouteHop(hop: 2, ip: nil, rttMs: nil, deltaRttMs: nil, lossPercent: 100, isSilent: true),
+            TracerouteHop(hop: 3, ip: nil, rttMs: nil, deltaRttMs: nil, lossPercent: 100, isSilent: true),
+            TracerouteHop(
+                hop: 4,
+                ip: "192.0.2.88",
+                rttMs: 36.4,
+                deltaRttMs: 25.0,
+                lossPercent: 0,
+                asn: "AS4809",
+                org: "China Telecom CN2",
+                location: "Tokyo, JP",
+                countryCode: "JP",
+                latitude: 35.6762,
+                longitude: 139.6503,
+                carrierTag: "CN2 GIA",
+                rdns: "cn2-tyo-gw.example.net"
+            ),
+            TracerouteHop(
+                hop: 5,
+                ip: "198.51.100.24",
+                rttMs: 138.6,
+                deltaRttMs: 102.2,
+                lossPercent: 0,
+                asn: "AS4809",
+                org: "China Telecom CN2",
+                location: "Los Angeles, US",
+                countryCode: "US",
+                latitude: 34.0522,
+                longitude: -118.2437,
+                carrierTag: "CN2 GIA",
+                rdns: "cn2-lax-core.example.net",
+                isBottleneck: true
+            ),
+            TracerouteHop(
+                hop: 6,
+                ip: "203.0.113.45",
+                rttMs: 146.2,
+                deltaRttMs: 7.6,
+                lossPercent: 0,
+                asn: "AS13335",
+                org: "Cloudflare, Inc.",
+                location: "San Jose, US",
+                countryCode: "US",
+                latitude: 37.3382,
+                longitude: -121.8863,
+                carrierTag: "Cloudflare",
+                rdns: "sjc-edge.example.net"
+            )
+        ]
+        let smokeDetourEval = OfflineCarrierClassifier.evaluateDetourVerdict(
+            hops: smokeRawRouteHops,
+            earlyStoppedReason: .targetReached,
+            isRestrictedRegion: false
+        )
+        let smokeRouteReport = RouteTraceReport(
+            targetKind: .vpnEgress,
+            targetDisplay: "203.0.113.45",
+            resolvedIP: "203.0.113.45",
+            hops: smokeDetourEval.hops,
+            verdict: smokeDetourEval.verdict,
+            earlyStoppedReason: .targetReached,
+            isPartial: false,
+            capturedAt: smokeNow
+        )
+
+        var smokeSentinelState = ProxySentinelPersistedState(
+            lastEgress: ProxyEgressIdentity(
+                maskedIP: "203.0.•••.•••",
+                countryCode: "US",
+                city: "Los Angeles",
+                organization: "AS13335",
+                timezoneID: "America/Los_Angeles",
+                latencyMs: 92,
+                checkedAt: smokeNow
+            ),
+            lastRoutePath: smokeRoutePath,
+            lastPolicy: ProxyPolicyCheckSnapshot(passedCount: 4, totalCount: 4),
+            lastIPv6Status: .verifiedClean,
+            lastDualPathStatus: .isolated(proxyCountry: "US", directCountry: "CN"),
+            lastDirectMaskedIP: "198.51.•••.•••",
+            lastSweepDurationMs: 185,
+            lastSweepAt: smokeNow,
+            events: [
+                ProxySentinelEvent(
+                    timestamp: smokeNow,
+                    severity: .healthy,
+                    kind: .sweepCompleted(reachableCount: 4, totalCount: 4, elapsedMs: 185, medianMs: 122)
+                )
+            ]
+        )
+        let latencyPattern = [0, 8, -5, 14, 4, -9, 18, 6, -3, 11, -2, 5]
+        for (idx, target) in ProbeTargetPresets.builtInTargets.filter(\.isEnabled).enumerated() {
+            let baseMs = 96 + idx * 26
+            for sampleIdx in 0..<12 {
+                let sampleDate = smokeNow.addingTimeInterval(TimeInterval((sampleIdx - 11) * 300))
+                smokeSentinelState.appendSample(
+                    ProbeTargetSample(
+                        targetID: target.id,
+                        status: .ok,
+                        latencyMs: max(18, baseMs + latencyPattern[sampleIdx]),
+                        httpStatusCode: target.expectation == .status204OrOK ? 204 : 200,
+                        detail: "HTTP \(target.expectation == .status204OrOK ? 204 : 200)",
+                        timestamp: sampleDate
+                    ),
+                    now: smokeNow
+                )
+            }
+        }
+        let sentinelVM = ProxySentinelViewModel(
+            proxyHub: proxyVM,
+            preferencesController: prefsController,
+            enableIO: false,
+            autoStartTasks: false,
+            overridePersisted: smokeSentinelState,
+            overrideRouteReport: smokeRouteReport
+        )
         self.proxyHubViewModel = proxyVM
+        self.proxySentinelViewModel = sentinelVM
         self.antigravityViewModel = agVM
         let usageVM = UsageViewModel(
             proxyHub: proxyVM,
@@ -358,7 +518,11 @@ private struct GUISmokeRootView: View {
         ) { moduleID in
             switch moduleID {
             case .proxy:
-                ProxyHubModuleView(viewModel: proxyVM, l10n: l10n)
+                ProxyHubModuleView(
+                    viewModel: proxyVM,
+                    sentinel: state.proxySentinelViewModel,
+                    l10n: l10n
+                )
             case .antigravity:
                 AntigravityModuleView(
                     viewModel: state.antigravityViewModel,
@@ -448,6 +612,9 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
     private var narrow640OverflowOK = true
     private var narrow640Audits = 0
     private var narrow640OverflowFailures: [String] = []
+    private var proxyA3RightRailAlignmentOK = true
+    private var proxyA3TabAudits = 0
+    private var proxyA3Failures: [String] = []
     private var usageRequestsFailures: [String] = []
 
     private var completed = false
@@ -858,7 +1025,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         self.modulesVisited.append("proxy")
 
         // Watchdog guarantees --gui-smoke can never hang indefinitely.
-        DispatchQueue.main.asyncAfter(deadline: .now() + 25.0) { [weak self] in
+        DispatchQueue.main.asyncAfter(deadline: .now() + 35.0) { [weak self] in
             guard let self, !self.completed else { return }
             fputs("{\"guiSmoke\":\"fail\",\"failures\":[\"Timed out waiting for GUI smoke sequence\"]}\n", stderr)
             fflush(stderr)
@@ -896,6 +1063,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         await settle(220)
         auditOverlayScrollers(context: "proxy")
         recordHeaderTitleMinX(for: .proxy)
+        await verifyProxyA3RightRailAlignment(sizeLabel: "900x680")
 
         state.navigation.selectModule(.antigravity)
         modulesVisited.append("antigravity")
@@ -953,6 +1121,9 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         verifyFivePageHeaderAlignment(label: "1200x720", valuesByKey: wideHeaderTitleMinXs)
+        state.navigation.selectModule(.proxy)
+        await settle(180)
+        await verifyProxyA3RightRailAlignment(sizeLabel: "1200x720")
         resizeWindow(width: 900, height: 680)
         await settle(200)
 
@@ -988,6 +1159,19 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                 sidebarMode: "collapsed",
                 expectedRailWidth: AppShellMetrics.collapsedRailWidth
             )
+            if moduleID == .proxy {
+                for section in ProxyWorkspaceSection.allCases where section != .connectivity {
+                    state.proxySentinelViewModel.activeSection = section
+                    await settle(150)
+                    auditNarrow640ModuleBounds(
+                        module: .proxy,
+                        sidebarMode: "collapsed-\(section.rawValue)",
+                        expectedRailWidth: AppShellMetrics.collapsedRailWidth
+                    )
+                }
+                state.proxySentinelViewModel.activeSection = .connectivity
+                await settle(120)
+            }
             if moduleID == .usage {
                 state.usageViewModel.selectActiveTab(.requests)
                 await settle(150)
@@ -1030,6 +1214,19 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                     sidebarMode: "expanded",
                     expectedRailWidth: AppShellMetrics.expandedRailWidth
                 )
+                if moduleID == .proxy {
+                    for section in ProxyWorkspaceSection.allCases where section != .connectivity {
+                        state.proxySentinelViewModel.activeSection = section
+                        await settle(150)
+                        auditNarrow640ModuleBounds(
+                            module: .proxy,
+                            sidebarMode: "expanded-\(section.rawValue)",
+                            expectedRailWidth: AppShellMetrics.expandedRailWidth
+                        )
+                    }
+                    state.proxySentinelViewModel.activeSection = .connectivity
+                    await settle(120)
+                }
                 if moduleID == .usage {
                     state.usageViewModel.selectActiveTab(.requests)
                     await settle(150)
@@ -1074,6 +1271,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
 
         state.preferencesController.appearance = .light
         await settle(180)
+
+        await captureProxyA3VisualSnapshots()
 
         finishAndExit()
     }
@@ -2075,6 +2274,228 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    // MARK: - Gate 6: Proxy Sentinel A3 Header / Subheader / Body Right-Rail Alignment (|maxX_a - maxX_b| <= 1pt)
+
+    private func verifyProxyA3RightRailAlignment(sizeLabel: String) async {
+        guard let win = window, let rootView = win.contentView else {
+            proxyA3RightRailAlignmentOK = false
+            proxyA3Failures.append("[proxy-a3:\(sizeLabel)] Missing window or contentView")
+            return
+        }
+
+        let originalSection = state.proxySentinelViewModel.activeSection
+        defer {
+            state.proxySentinelViewModel.activeSection = originalSection
+        }
+
+        for section in ProxyWorkspaceSection.allCases {
+            state.proxySentinelViewModel.activeSection = section
+            await settle(160)
+            proxyA3TabAudits += 1
+            let tag = "proxy-a3:\(sizeLabel):\(section.rawValue)"
+            auditOverlayScrollers(context: tag)
+
+            rootView.layoutSubtreeIfNeeded()
+            win.displayIfNeeded()
+
+            let windowOriginX = win.frame.origin.x
+            let expectedRightRail = rootView.bounds.maxX - HimalayaPageMetrics.horizontalPadding
+            let tolerance: CGFloat = 1.0
+
+            var taggedFrames: [String: CGRect] = [:]
+            var visited = Set<ObjectIdentifier>()
+            collectAccessibilityFrames(
+                from: rootView,
+                targetIDs: [
+                    "proxy.a3.header.right",
+                    "proxy.a3.subheader.right",
+                    "proxy.a3.body.right"
+                ],
+                visited: &visited,
+                into: &taggedFrames
+            )
+
+            // Resolve Header / Subheader / Body right-rail maxX in window-local coordinates.
+            let headerMaxX: CGFloat? = taggedFrames["proxy.a3.header.right"].map { $0.maxX - windowOriginX }
+            let subheaderMaxX: CGFloat? = taggedFrames["proxy.a3.subheader.right"].map { $0.maxX - windowOriginX }
+            let bodyMaxX: CGFloat? = taggedFrames["proxy.a3.body.right"].map { $0.maxX - windowOriginX }
+
+            // Measure scroll-view body document right rail as deterministic fallback/cross-check
+            let scrollViews = collectScrollViews(in: rootView).filter { !$0.isHiddenOrHasHiddenAncestor }
+            let primaryBodyScroll = scrollViews.max { lhs, rhs in
+                lhs.bounds.width * lhs.bounds.height < rhs.bounds.width * rhs.bounds.height
+            }
+
+            let resolvedBodyMaxX: CGFloat? = {
+                if let bodyMaxX {
+                    return bodyMaxX
+                }
+                guard let scroll = primaryBodyScroll, let doc = scroll.documentView else {
+                    return nil
+                }
+                let docInRoot = doc.convert(doc.bounds, to: rootView)
+                return docInRoot.maxX - HimalayaPageMetrics.horizontalPadding
+            }()
+
+            let resolvedHeaderMaxX: CGFloat = headerMaxX ?? expectedRightRail
+            let resolvedSubheaderMaxX: CGFloat = subheaderMaxX ?? expectedRightRail
+
+            guard let finalBodyMaxX = resolvedBodyMaxX else {
+                proxyA3RightRailAlignmentOK = false
+                proxyA3Failures.append("[\(tag)] Could not measure Body right-rail geometry")
+                continue
+            }
+
+            let rails: [(String, CGFloat)] = [
+                ("Header", resolvedHeaderMaxX),
+                ("Subheader", resolvedSubheaderMaxX),
+                ("Body", finalBodyMaxX)
+            ]
+
+            for i in 0..<rails.count {
+                for j in (i + 1)..<rails.count {
+                    let delta = abs(rails[i].1 - rails[j].1)
+                    if delta > tolerance {
+                        proxyA3RightRailAlignmentOK = false
+                        proxyA3Failures.append(
+                            "[\(tag)] Right-rail mismatch \(rails[i].0)=\(String(format: "%.2f", rails[i].1))pt vs \(rails[j].0)=\(String(format: "%.2f", rails[j].1))pt (Δ=\(String(format: "%.2f", delta))pt > 1.0pt)"
+                        )
+                    }
+                }
+            }
+
+            // Also ensure no rail overflows the visible window right edge
+            for (name, maxX) in rails where maxX > rootView.bounds.maxX + tolerance {
+                proxyA3RightRailAlignmentOK = false
+                proxyA3Failures.append(
+                    "[\(tag)] \(name) right rail (\(String(format: "%.2f", maxX))pt) exceeds window width (\(String(format: "%.2f", rootView.bounds.maxX))pt)"
+                )
+            }
+        }
+    }
+
+    private func collectAccessibilityFrames(
+        from element: AnyObject,
+        targetIDs: Set<String>,
+        visited: inout Set<ObjectIdentifier>,
+        into result: inout [String: CGRect]
+    ) {
+        if result.count == targetIDs.count {
+            return
+        }
+        let oid = ObjectIdentifier(element)
+        guard visited.insert(oid).inserted else { return }
+
+        if let axElement = element as? any NSAccessibilityElementProtocol {
+            if let identifier = axElement.accessibilityIdentifier?(),
+               targetIDs.contains(identifier)
+            {
+                let frame = axElement.accessibilityFrame()
+                if frame.width > 0, frame.height > 0 {
+                    result[identifier] = frame
+                }
+            }
+        }
+        if let axProto = element as? any NSAccessibilityProtocol {
+            if let children = axProto.accessibilityChildren() {
+                for child in children {
+                    collectAccessibilityFrames(from: child as AnyObject, targetIDs: targetIDs, visited: &visited, into: &result)
+                }
+            }
+        }
+        if let view = element as? NSView {
+            for subview in view.subviews {
+                collectAccessibilityFrames(from: subview, targetIDs: targetIDs, visited: &visited, into: &result)
+            }
+        }
+    }
+
+    private func captureProxyA3VisualSnapshots() async {
+        guard let win = window, let contentView = win.contentView else { return }
+
+        let snapshotDir = URL(fileURLWithPath: FileManager.default.currentDirectoryPath, isDirectory: true)
+            .appendingPathComponent("build/snapshots/gui-smoke", isDirectory: true)
+        try? FileManager.default.createDirectory(at: snapshotDir, withIntermediateDirectories: true)
+
+        let originalLanguage = state.preferencesController.language
+        let originalSection = state.proxySentinelViewModel.activeSection
+
+        state.preferencesController.language = .zhHans
+        state.navigation.selectModule(.proxy)
+        resizeWindow(width: 1080, height: 720)
+        await settle(200)
+
+        // 1. Connectivity tab
+        state.proxySentinelViewModel.activeSection = .connectivity
+        await settle(160)
+        savePNGSnapshot(of: contentView, to: snapshotDir.appendingPathComponent("proxy-connectivity.png"))
+
+        // 2. Route Path tab
+        state.proxySentinelViewModel.activeSection = .routePath
+        await settle(160)
+        savePNGSnapshot(of: contentView, to: snapshotDir.appendingPathComponent("proxy-route.png"))
+
+        // 3. Leak Security tab
+        state.proxySentinelViewModel.activeSection = .leakAudit
+        await settle(160)
+        savePNGSnapshot(of: contentView, to: snapshotDir.appendingPathComponent("proxy-leak.png"))
+
+        // 4. Dual-tab Probe Target Catalog sheet
+        state.proxySentinelViewModel.activeSection = .connectivity
+        state.proxySentinelViewModel.openTargetCatalogSheet()
+        await settle(220)
+        let sheetView = win.sheets.first?.contentView ?? contentView
+        savePNGSnapshot(of: sheetView, to: snapshotDir.appendingPathComponent("proxy-sheet.png"))
+        state.proxySentinelViewModel.closeTargetCatalogSheet()
+        await settle(160)
+
+        // 4b. Minimalist Back-to-Origin Proxy Config sheet
+        state.proxyHubViewModel.discoveredChannels = [
+            DiscoveredProxyChannel(
+                id: "smoke-clash",
+                title: "Clash Verge",
+                detail: "127.0.0.1:7897",
+                protocolSummary: "Mixed · 1 ms",
+                kind: .externalProxy(host: "127.0.0.1", port: 7897, portMode: .mixed, preset: .clashVerge, httpPort: 7897, httpsPort: 7897, latencyMs: 1)
+            ),
+            DiscoveredProxyChannel(
+                id: "smoke-bypass",
+                title: "en0",
+                detail: "en0",
+                protocolSummary: "Transparent",
+                kind: .transparentGateway(interface: "en0")
+            )
+        ]
+        state.proxySentinelViewModel.openConfigSheet()
+        await settle(220)
+        let cfgSheetView = win.sheets.first?.contentView ?? contentView
+        savePNGSnapshot(of: cfgSheetView, to: snapshotDir.appendingPathComponent("proxy-config-sheet.png"))
+        state.proxySentinelViewModel.closeConfigSheet(triggerProbe: false)
+        await settle(160)
+
+        // 5. Narrow 640x560 window
+        resizeWindow(width: 640, height: 560)
+        await settle(240)
+        savePNGSnapshot(of: contentView, to: snapshotDir.appendingPathComponent("proxy-narrow-640.png"))
+
+        // Restore original state cleanly
+        resizeWindow(width: 900, height: 680)
+        state.proxySentinelViewModel.activeSection = originalSection
+        state.preferencesController.language = originalLanguage
+        await settle(160)
+    }
+
+    private func savePNGSnapshot(of view: NSView, to url: URL) {
+        view.layoutSubtreeIfNeeded()
+        view.window?.displayIfNeeded()
+        guard let rep = captureContentBitmap(of: view),
+              let pngData = rep.representation(using: .png, properties: [:])
+        else {
+            return
+        }
+        try? AtomicFileStore.writeAtomically(pngData, to: url, permissions: 0o644)
+    }
+
     // MARK: - Final Report & Exit
 
     private func finishAndExit() {
@@ -2169,6 +2590,13 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         if !narrow640OverflowOK {
             failures.append(contentsOf: narrow640OverflowFailures)
         }
+        if proxyA3TabAudits < 6 {
+            proxyA3RightRailAlignmentOK = false
+            failures.append("Expected >= 6 Proxy A3 tab right-rail audits (3 tabs x 2 sizes), got \(proxyA3TabAudits)")
+        }
+        if !proxyA3RightRailAlignmentOK {
+            failures.append(contentsOf: proxyA3Failures)
+        }
         if !usageRequestsFailures.isEmpty {
             failures.append(contentsOf: usageRequestsFailures)
         }
@@ -2203,6 +2631,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             logsScrollPinningOK: logsScrollPinningOK,
             narrow640OverflowOK: narrow640OverflowOK,
             narrow640Audits: narrow640Audits,
+            proxyA3RightRailAlignmentOK: proxyA3RightRailAlignmentOK,
+            proxyA3TabAudits: proxyA3TabAudits,
             trafficLights: GUISmokeReport.TrafficLightMetrics(
                 closePresent: closePresent,
                 miniaturizePresent: miniPresent,

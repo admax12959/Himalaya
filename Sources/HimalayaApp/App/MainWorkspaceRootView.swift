@@ -67,6 +67,7 @@ final class WorkspaceNavigationState {
 struct MainWorkspaceRootView: View {
     @Bindable var preferencesController: AppPreferencesController
     @Bindable var proxyHubViewModel: ProxyHubViewModel
+    @Bindable var proxySentinelViewModel: ProxySentinelViewModel
     @Bindable var antigravityViewModel: AntigravityViewModel
     @Bindable var usageViewModel: UsageViewModel
     @Bindable var logsViewModel: LogsViewModel
@@ -89,7 +90,7 @@ struct MainWorkspaceRootView: View {
         let l10n = preferencesController.l10n
         let moduleBadges: [WorkspaceModuleID: StatusDotTone] = {
             var badges: [WorkspaceModuleID: StatusDotTone] = [:]
-            if let proxyBadge = proxyHubViewModel.sidebarBadgeTone {
+            if let proxyBadge = proxySentinelViewModel.sidebarBadgeTone {
                 badges[.proxy] = proxyBadge
             }
             if let agBadge = antigravityViewModel.sidebarBadgeTone {
@@ -114,7 +115,11 @@ struct MainWorkspaceRootView: View {
         ) { moduleID in
             switch moduleID {
             case .proxy:
-                ProxyHubModuleView(viewModel: proxyHubViewModel, l10n: l10n)
+                ProxyHubModuleView(
+                    viewModel: proxyHubViewModel,
+                    sentinel: proxySentinelViewModel,
+                    l10n: l10n
+                )
             case .antigravity:
                 AntigravityModuleView(
                     viewModel: antigravityViewModel,

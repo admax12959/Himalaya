@@ -4,20 +4,25 @@ import HimalayaDesign
 import HimalayaInfra
 import SwiftUI
 
-/// Native AppKit menu bar controller (`NSStatusItem` + lazily mounted `NSPopover`).
-/// Single source of truth consuming `ProxyHubViewModel` and `AntigravityViewModel` directly,
-/// zero opaque card backing (preserves native translucent `NSPopover` material & seamless top arrow),
-/// `[.leftMouseUp]` single-trigger action, non-focus-stealing presentation, and immediate teardown on close.
+/// Native AppKit menu bar controller (`NSStatusItem` + lazily mounted `NSPopover`) with live Sentinel alerting.
+///
+/// Visual alerting policy (Zero Emoji, Zero Vacuous Green, Zero Inline Probing Icons):
+/// - `.healthy` / `.neutral`: Quiet monochrome template Himalaya mountain icon (`squareLength`).
+/// - `.warning`: Template mountain icon + crisp amber alert dot (`squareLength`).
+/// - `.critical`: Template mountain icon + red alert dot + compact localized status label (`variableLength`).
 @MainActor
 final class StatusBarController: NSObject, NSPopoverDelegate {
     private let preferencesController: AppPreferencesController
     private let proxyHubViewModel: ProxyHubViewModel
+    private let proxySentinelViewModel: ProxySentinelViewModel
     private let antigravityViewModel: AntigravityViewModel
     private let onOpenMainWindow: () -> Void
+    private let onOpenProxyConfig: () -> Void
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
     private var outsideClickMonitor: Any?
+    private var lastAppliedAlertSnapshot: ProxySentinelAlertSnapshot = .initial
 
     private static let cachedTemplateImage: NSImage = {
         let pointSize = NSSize(width: 18, height: 18)
@@ -54,19 +59,24 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     init(
         preferencesController: AppPreferencesController,
         proxyHubViewModel: ProxyHubViewModel,
+        proxySentinelViewModel: ProxySentinelViewModel,
         antigravityViewModel: AntigravityViewModel,
-        onOpenMainWindow: @escaping () -> Void
+        onOpenMainWindow: @escaping () -> Void,
+        onOpenProxyConfig: @escaping () -> Void = {}
     ) {
         self.preferencesController = preferencesController
         self.proxyHubViewModel = proxyHubViewModel
+        self.proxySentinelViewModel = proxySentinelViewModel
         self.antigravityViewModel = antigravityViewModel
         self.onOpenMainWindow = onOpenMainWindow
+        self.onOpenProxyConfig = onOpenProxyConfig
         super.init()
     }
 
     func setVisible(_ visible: Bool) {
         if visible {
             ensureStatusItem()
+            updateAlertAppearance(proxySentinelViewModel.alertSnapshot)
         } else {
             closePopover()
             if let item = statusItem {
@@ -74,6 +84,88 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
                 statusItem = nil
             }
         }
+    }
+
+    func updateAlertAppearance(_ snapshot: ProxySentinelAlertSnapshot) {
+        lastAppliedAlertSnapshot = snapshot
+        guard let item = statusItem, let button = item.button else { return }
+
+        let l10n = preferencesController.l10n
+        switch snapshot.severity {
+        case .healthy, .neutral:
+            item.length = NSStatusItem.squareLength
+            button.image = Self.cachedTemplateImage
+            button.title = ""
+            button.attributedTitle = NSAttributedString(string: "")
+            button.imagePosition = .imageOnly
+            button.toolTip = "Himalaya"
+
+        case .warning:
+            item.length = NSStatusItem.squareLength
+            button.image = Self.makeBadgedMenuBarImage(
+                dotColor: NSColor(red: 0.94, green: 0.65, blue: 0.12, alpha: 1.0),
+                isDarkBar: Self.isDarkMenuBar(for: button)
+            )
+            button.title = ""
+            button.attributedTitle = NSAttributedString(string: "")
+            button.imagePosition = .imageOnly
+            if let cause = snapshot.primaryCause {
+                button.toolTip = "Himalaya · \(l10n.sentinelAlertBannerTitle(for: cause))"
+            } else {
+                button.toolTip = "Himalaya"
+            }
+
+        case .critical:
+            let shortText: String = switch snapshot.menuBarShortTag {
+            case .leak: l10n.menuBarShortLeak
+            case .offline, .none: l10n.menuBarShortOffline
+            }
+            let redColor = NSColor(red: 0.92, green: 0.28, blue: 0.28, alpha: 1.0)
+            item.length = NSStatusItem.variableLength
+            button.image = Self.makeBadgedMenuBarImage(
+                dotColor: redColor,
+                isDarkBar: Self.isDarkMenuBar(for: button)
+            )
+            button.imagePosition = .imageLeading
+            button.attributedTitle = NSAttributedString(
+                string: " \(shortText)",
+                attributes: [
+                    .font: NSFont.monospacedSystemFont(ofSize: 11, weight: .semibold),
+                    .foregroundColor: redColor
+                ]
+            )
+            if let cause = snapshot.primaryCause {
+                button.toolTip = "Himalaya · \(l10n.sentinelAlertBannerTitle(for: cause))"
+            } else {
+                button.toolTip = "Himalaya · \(shortText)"
+            }
+        }
+    }
+
+    private static func isDarkMenuBar(for button: NSStatusBarButton) -> Bool {
+        let match = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+        return match == .darkAqua
+    }
+
+    /// Renders a crisp 18x18pt status icon with an upper-right semantic status dot.
+    private static func makeBadgedMenuBarImage(dotColor: NSColor, isDarkBar: Bool) -> NSImage {
+        let size = NSSize(width: 18, height: 18)
+        let image = NSImage(size: size, flipped: false) { rect in
+            let glyphTint: NSColor = isDarkBar ? .white : .black
+            if let tintedPeak = Self.cachedTemplateImage.copy() as? NSImage {
+                tintedPeak.isTemplate = false
+                tintedPeak.draw(in: rect)
+                glyphTint.set()
+                rect.fill(using: .sourceAtop)
+            }
+            let dotRect = NSRect(x: rect.maxX - 6.5, y: rect.maxY - 6.5, width: 6, height: 6)
+            dotColor.setFill()
+            NSBezierPath(ovalIn: dotRect).fill()
+            return true
+        }
+        image.isTemplate = false
+        image.accessibilityDescription = "Himalaya Alert"
+        return image
     }
 
     func closePopover() {
@@ -106,7 +198,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             button.toolTip = "Himalaya"
             button.target = self
             button.action = #selector(togglePopover(_:))
-            // Single-trigger leftMouseUp prevents left-down / right-up double-flash.
             button.sendAction(on: [.leftMouseUp])
         }
         statusItem = item
@@ -137,10 +228,15 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         let rootView = MenuBarPopoverView(
             preferencesController: preferencesController,
             proxyHubViewModel: proxyHubViewModel,
+            proxySentinelViewModel: proxySentinelViewModel,
             antigravityViewModel: antigravityViewModel,
             onOpenMainWindow: { [weak self] in
                 self?.closePopover()
                 self?.onOpenMainWindow()
+            },
+            onOpenProxyConfig: { [weak self] in
+                self?.closePopover()
+                self?.onOpenProxyConfig()
             }
         )
         let hostingController = NSHostingController(rootView: rootView)
@@ -156,8 +252,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
 
         activePopover.contentViewController = hostingController
-
-        // Never call `makeKey()` so opening the menu bar popover does not steal focus or raise the main window.
         activePopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
         installOutsideClickMonitor()
         if preferencesController.isIOEnabled {
@@ -191,10 +285,13 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 private struct MenuBarPopoverView: View {
     @Bindable var preferencesController: AppPreferencesController
     @Bindable var proxyHubViewModel: ProxyHubViewModel
+    @Bindable var proxySentinelViewModel: ProxySentinelViewModel
     @Bindable var antigravityViewModel: AntigravityViewModel
     let onOpenMainWindow: () -> Void
+    let onOpenProxyConfig: () -> Void
 
     @Environment(\.colorScheme) private var systemScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var probeRevealPhase: ProbingRevealPhase = .hidden
 
     var body: some View {
@@ -205,63 +302,97 @@ private struct MenuBarPopoverView: View {
         }
         let isDark = effectiveScheme == .dark
         let l10n = preferencesController.l10n
-        let diagnosticsSummary = Self.diagnosticsPresentation(for: antigravityViewModel, l10n: l10n)
         let directLaunchSummary = Self.directLaunchPresentation(for: antigravityViewModel, l10n: l10n)
+        let alertSnap = proxySentinelViewModel.alertSnapshot
         let activeError = antigravityViewModel.lastLaunchErrorMessage ?? proxyHubViewModel.activeErrorMessage
         let isGateActive = antigravityViewModel.launchGateMachine.isBusy
         let isLaunching = antigravityViewModel.processState.isLaunching
         let isRunning = antigravityViewModel.processState.isRunning
-        let activeProbeTaskID = proxyHubViewModel.activeProbeTaskID
-        let showProbeCancelLabel = probeRevealPhase.isRevealed(for: activeProbeTaskID)
+        let activeSweepRunID = proxySentinelViewModel.activeSweepRunID
+        let showProbeCancelLabel = probeRevealPhase.isRevealed(for: activeSweepRunID)
+        let egressLabel: String = {
+            if let egress = proxySentinelViewModel.lastEgress, let country = egress.countryCode {
+                return "\(country) · \(egress.maskedIP)"
+            }
+            return proxyHubViewModel.endpointDisplayString()
+        }()
 
         VStack(alignment: .leading, spacing: 10) {
-            // Header: Brand mark + wordmark (single status truth kept in rows below; no duplicate StatusPill)
+            // Header: Brand mark + wordmark + static Egress pill (zero inline spinner)
             HStack(spacing: 8) {
                 HimalayaPeakMark(style: .micro, size: 18)
                 HimalayaWordmark(fontSize: 14)
-                Spacer(minLength: 8)
+                Spacer(minLength: 6)
+                HimalayaBadge(
+                    egressLabel,
+                    tone: Self.badgeTone(for: alertSnap.severity),
+                    leading: .dot(Self.dotTone(for: alertSnap.severity)),
+                    isLoading: false,
+                    monospaced: true
+                )
+            }
+
+            // Sentinel Alert Banner (when warning or critical)
+            if let cause = alertSnap.primaryCause,
+               (alertSnap.severity == .critical || alertSnap.severity == .warning)
+            {
+                let isCritical = alertSnap.severity == .critical
+                let bannerTint = isCritical ? HimalayaColor.statusRed(isDark) : HimalayaColor.statusAmber(isDark)
+                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+
+                HStack(spacing: 8) {
+                    HimalayaIcon("exclamationmark.triangle.fill", size: 12)
+                        .foregroundStyle(bannerTint)
+                        .accessibilityHidden(true)
+                    Text(l10n.sentinelAlertBannerTitle(for: cause))
+                        .font(.system(size: 11.5, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(2)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 8)
+                .background(bannerTint.opacity(isDark ? 0.16 : 0.10), in: shape)
+                .overlay(shape.strokeBorder(bannerTint.opacity(0.42), lineWidth: 1))
             }
 
             HimalayaRowDivider()
 
-            // Single-source-of-truth single-line status key-value rows
-            VStack(alignment: .leading, spacing: 7) {
-                let proxyCapsule = proxyHubViewModel.latencyCapsulePresentation(l10n: l10n)
-                HStack(spacing: 8) {
-                    Text(l10n.menuBarProxyTitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .lineLimit(1)
-                        .layoutPriority(1)
-
-                    Spacer(minLength: 6)
-
+            // Compact 2x2 Dynamic Enabled Targets Grid (first 4 enabled targets, zero inline probing icons)
+            let topTargets = Array(proxySentinelViewModel.enabledTargets.prefix(4))
+            if !topTargets.isEmpty {
+                VStack(spacing: 6) {
                     HStack(spacing: 6) {
-                        Text(verbatim: proxyHubViewModel.endpointDisplayString())
-                            .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-
-                        HimalayaLatencyCapsule(
-                            tone: proxyCapsule.tone,
-                            text: proxyCapsule.text,
-                            isDimmed: showProbeCancelLabel
-                        )
+                        menuBarTargetCell(topTargets[0], l10n: l10n, isDark: isDark)
+                        if topTargets.count > 1 {
+                            menuBarTargetCell(topTargets[1], l10n: l10n, isDark: isDark)
+                        }
+                    }
+                    if topTargets.count > 2 {
+                        HStack(spacing: 6) {
+                            menuBarTargetCell(topTargets[2], l10n: l10n, isDark: isDark)
+                            if topTargets.count > 3 {
+                                menuBarTargetCell(topTargets[3], l10n: l10n, isDark: isDark)
+                            }
+                        }
                     }
                 }
-                .frame(minHeight: 26)
+            }
 
-                MenuBarStatusRow(
-                    label: l10n.menuBarDiagnosticsTitle,
-                    value: diagnosticsSummary.label,
-                    badgeTone: diagnosticsSummary.tone,
-                    dotTone: diagnosticsSummary.dotTone,
-                    isLoading: diagnosticsSummary.isLoading,
-                    monospaced: false,
-                    isDark: isDark
-                )
+            // Single-line Honest IPv6 + Timezone + Direct Launch Summary
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Text(verbatim: Self.ipv6CompactLabel(proxySentinelViewModel.leakTruthState.ipv6, l10n: l10n))
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Self.ipv6CompactColor(proxySentinelViewModel.leakTruthState.ipv6, isDark: isDark))
+                        .lineLimit(1)
+                    Spacer(minLength: 6)
+                    Text(verbatim: Self.timezoneCompactLabel(proxySentinelViewModel.timezoneReport, l10n: l10n))
+                        .font(.system(size: 11, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                }
 
                 MenuBarStatusRow(
                     label: l10n.menuBarAntigravityTitle,
@@ -273,11 +404,10 @@ private struct MenuBarPopoverView: View {
                 )
             }
 
-            // Inline error slot with Retry & Open Main Window (zero silent failure)
             if let activeError, !activeError.isEmpty {
                 let isRetrying = antigravityViewModel.lastLaunchErrorMessage != nil
                     ? (antigravityViewModel.isBusy || isRunning)
-                    : proxyHubViewModel.isProbing
+                    : proxySentinelViewModel.isSweeping
                 HimalayaErrorCardView(
                     summary: activeError,
                     copyHelpText: l10n.copyError,
@@ -287,7 +417,7 @@ private struct MenuBarPopoverView: View {
                         if antigravityViewModel.lastLaunchErrorMessage != nil {
                             antigravityViewModel.toggleLaunch(l10n: l10n)
                         } else {
-                            proxyHubViewModel.probeToggle(l10n: l10n)
+                            proxySentinelViewModel.toggleSweep(l10n: l10n)
                         }
                     }
                 )
@@ -295,24 +425,18 @@ private struct MenuBarPopoverView: View {
 
             HimalayaRowDivider()
 
-            // Primary quick action: Test/Cancel Proxy (never disabled while probing) + Launch/Cancel/Running Antigravity
+            // Primary quick action row: Width-Locked Probe/Cancel + Launch/Cancel Antigravity
             HStack(spacing: 8) {
                 MenuBarProbeActionButton(
                     testLabel: l10n.menuBarTestProxy,
                     cancelLabel: l10n.cancel,
-                    isProbing: proxyHubViewModel.isProbing,
+                    confirmedLabel: l10n.sentinelSweepCompletedShort,
+                    isProbing: proxySentinelViewModel.isSweeping,
                     isCancelingMode: showProbeCancelLabel,
-                    isConfirmed: proxyHubViewModel.isStatusProbeConfirmed,
-                    isDisabled: !proxyHubViewModel.isExternalEndpointValid && !proxyHubViewModel.isProbing
+                    isConfirmed: proxySentinelViewModel.confirmBadge == .sweep && !proxySentinelViewModel.isSweeping,
+                    isDisabled: false
                 ) {
-                    if preferencesController.isIOEnabled {
-                        AppLogCenter.shared.info(
-                            category: .app,
-                            source: "StatusBarController",
-                            "Menu bar quick action: toggle proxy test"
-                        )
-                    }
-                    proxyHubViewModel.probeToggle(l10n: l10n)
+                    proxySentinelViewModel.toggleSweep(l10n: l10n)
                 }
 
                 if isGateActive {
@@ -343,13 +467,6 @@ private struct MenuBarPopoverView: View {
                         isDisabled: primaryDisabled,
                         fullWidth: true
                     ) {
-                        if preferencesController.isIOEnabled {
-                            AppLogCenter.shared.info(
-                                category: .app,
-                                source: "StatusBarController",
-                                "Menu bar quick action: launch Antigravity"
-                            )
-                        }
                         antigravityViewModel.toggleLaunch(l10n: l10n)
                     }
                 }
@@ -357,38 +474,29 @@ private struct MenuBarPopoverView: View {
 
             HStack(spacing: 8) {
                 HimalayaSecondaryButton(
+                    l10n.sentinelConfigureProxy,
+                    systemImage: "slider.horizontal.3",
+                    fullWidth: true
+                ) {
+                    onOpenProxyConfig()
+                }
+                HimalayaSecondaryButton(
                     l10n.openHimalaya,
                     systemImage: "macwindow",
                     fullWidth: true
                 ) {
-                    if preferencesController.isIOEnabled {
-                        AppLogCenter.shared.info(
-                            category: .app,
-                            source: "StatusBarController",
-                            "Menu bar quick action: open main window"
-                        )
-                    }
                     onOpenMainWindow()
                 }
-                HimalayaSecondaryButton(
-                    l10n.quitHimalaya,
+                HimalayaIconButton(
                     systemImage: "power",
-                    fullWidth: true
+                    helpText: l10n.quitHimalaya
                 ) {
-                    if preferencesController.isIOEnabled {
-                        AppLogCenter.shared.info(
-                            category: .app,
-                            source: "StatusBarController",
-                            "Menu bar quick action: quit Himalaya"
-                        )
-                    }
                     NSApp.terminate(nil)
                 }
             }
         }
         .padding(14)
-        .frame(width: 332)
-        // Intentionally NO opaque `.background(cardSurface)` so native NSPopover translucency & arrow stay seamless.
+        .frame(width: 344)
         .preferredColorScheme(preferencesController.preferredColorScheme)
         .environment(
             \.himalayaTheme,
@@ -397,9 +505,61 @@ private struct MenuBarPopoverView: View {
                 colorScheme: effectiveScheme
             )
         )
-        .task(id: activeProbeTaskID) {
-            await updateProbeRevealPhase(for: activeProbeTaskID)
+        .task(id: activeSweepRunID) {
+            await updateProbeRevealPhase(for: activeSweepRunID)
         }
+    }
+
+    @ViewBuilder
+    private func menuBarTargetCell(_ target: ProbeTarget, l10n: L10n, isDark: Bool) -> some View {
+        let sample = proxySentinelViewModel.latestSampleByTargetID[target.id]
+        let isProbing = proxySentinelViewModel.isProbingTarget(target.id)
+        let dotColor: Color = switch sample?.status {
+        case .ok: HimalayaColor.statusGreen(isDark)
+        case .highLatency: HimalayaColor.statusAmber(isDark)
+        case .restricted, .unreachable: HimalayaColor.statusRed(isDark)
+        case .none: HimalayaColor.textTertiary(isDark)
+        }
+        let valueText: String = {
+            guard let sample else { return "—" }
+            switch sample.status {
+            case .ok, .highLatency:
+                return sample.latencyMs.map { "\($0) ms" } ?? "— ms"
+            case .restricted:
+                return l10n.sentinelStatusRestricted
+            case .unreachable:
+                return l10n.sentinelStatusUnreachable
+            }
+        }()
+
+        HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6.5, height: 6.5)
+
+            Text(verbatim: target.name)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 4)
+
+            Text(verbatim: valueText)
+                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(sample?.status == .ok || sample == nil ? HimalayaColor.textSecondary(isDark) : dotColor)
+                .opacity(isProbing ? 0.42 : 1.0)
+                .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isProbing)
+                .lineLimit(1)
+        }
+        .padding(.horizontal, 8)
+        .frame(height: 28)
+        .frame(maxWidth: .infinity)
+        .background(
+            HimalayaColor.segmentedTrack(isDark),
+            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+        )
     }
 
     private func updateProbeRevealPhase(for taskID: UInt64) async {
@@ -413,31 +573,52 @@ private struct MenuBarPopoverView: View {
         } catch {
             return
         }
-        if !Task.isCancelled && proxyHubViewModel.activeProbeTaskID == taskID {
+        if !Task.isCancelled && proxySentinelViewModel.activeSweepRunID == taskID {
             probeRevealPhase = .revealed(taskID: taskID)
         }
     }
 
-    private static func diagnosticsPresentation(
-        for viewModel: AntigravityViewModel,
-        l10n: L10n
-    ) -> (label: String, tone: HimalayaBadgeTone, dotTone: StatusDotTone, isLoading: Bool) {
-        switch viewModel.diagnosticsMachine.state {
-        case .running, .canceling:
-            return (l10n.menuBarDiagnosticsRunning, .accent, .neutral, true)
-        case .completed(let result):
-            switch result.verdict {
-            case .ready:
-                return (l10n.menuBarDiagnosticsReady, .green, .green, false)
-            case .restricted:
-                return (l10n.menuBarDiagnosticsRestricted, .amber, .amber, false)
-            case .blocked:
-                return (l10n.menuBarDiagnosticsBlocked, .red, .red, false)
-            }
-        case .stale:
-            return (l10n.diagVerdictStale, .amber, .amber, false)
-        case .untested:
-            return (l10n.menuBarDiagnosticsUntested, .neutral, .neutral, false)
+    private static func ipv6CompactLabel(_ status: IPv6LeakStatus, l10n: L10n) -> String {
+        "IPv6: \(l10n.sentinelLeakIPv6StatusTitle(status))"
+    }
+
+    private static func ipv6CompactColor(_ status: IPv6LeakStatus, isDark: Bool) -> Color {
+        switch status {
+        case .leaked:
+            return HimalayaColor.statusRed(isDark)
+        case .localInterfaceExposed, .inconclusive:
+            return HimalayaColor.statusAmber(isDark)
+        case .verifiedClean:
+            return HimalayaColor.statusGreen(isDark)
+        case .untested, .passiveNoLocalIPv6, .unavailable:
+            return HimalayaColor.textSecondary(isDark)
+        }
+    }
+
+    private static func timezoneCompactLabel(_ tz: TimezoneAlignmentReport, l10n: L10n) -> String {
+        switch tz.status {
+        case .untested: return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneUntested)"
+        case .unavailable: return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneUnavailable)"
+        case .aligned: return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneAligned)"
+        case .mismatched(let h): return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneDeltaBadge(hours: h))"
+        }
+    }
+
+    private static func badgeTone(for severity: ProxySentinelSeverity) -> HimalayaBadgeTone {
+        switch severity {
+        case .healthy: return .green
+        case .warning: return .amber
+        case .critical: return .red
+        case .neutral: return .neutral
+        }
+    }
+
+    private static func dotTone(for severity: ProxySentinelSeverity) -> StatusDotTone {
+        switch severity {
+        case .healthy: return .green
+        case .warning: return .amber
+        case .critical: return .red
+        case .neutral: return .neutral
         }
     }
 
@@ -489,8 +670,8 @@ private struct MenuBarStatusRow: View {
     }
 }
 
-/// Width-locked 34pt menu bar Test / Cancel proxy button aligned with `TelemetryProbeActionButton`.
-/// Never disabled while probing so clicking immediately invokes `probeToggle` to cancel.
+/// Width-locked 34pt menu bar Test / Cancel / Confirmed button aligned with `SentinelSweepActionButton`.
+/// Never disabled while sweeping so clicking immediately cancels.
 private struct MenuBarProbeActionButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
@@ -498,6 +679,7 @@ private struct MenuBarProbeActionButton: View {
 
     let testLabel: String
     let cancelLabel: String
+    let confirmedLabel: String
     let isProbing: Bool
     let isCancelingMode: Bool
     let isConfirmed: Bool
@@ -513,8 +695,23 @@ private struct MenuBarProbeActionButton: View {
         let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let green = HimalayaColor.statusGreen(isDark)
+        let red = HimalayaColor.statusRed(isDark)
         let effectiveHovered = isHovered && !isDisabled
         let iconName = isCancelingMode ? "xmark" : "bolt"
+        let liveLabel: String = if isCancelingMode {
+            cancelLabel
+        } else if isConfirmed && !isProbing {
+            confirmedLabel
+        } else {
+            testLabel
+        }
+        let textColor: Color = if isCancelingMode {
+            red
+        } else if isConfirmed && !isProbing {
+            green
+        } else {
+            HimalayaColor.textPrimary(isDark)
+        }
 
         Button(action: triggerAction) {
             HStack(spacing: 0) {
@@ -522,9 +719,9 @@ private struct MenuBarProbeActionButton: View {
                     idleContent: .symbol(
                         name: iconName,
                         size: 12,
-                        color: HimalayaColor.textSecondary(isDark)
+                        color: isCancelingMode ? red : HimalayaColor.textSecondary(isDark)
                     ),
-                    isLoading: isProbing,
+                    isLoading: isProbing && !isCancelingMode,
                     isConfirmed: isConfirmed && !isProbing && !isCancelingMode,
                     checkmarkSize: 12,
                     checkmarkColor: green,
@@ -541,26 +738,34 @@ private struct MenuBarProbeActionButton: View {
                         .font(.system(size: 13, weight: .medium))
                         .fixedSize(horizontal: true, vertical: false)
                         .hidden()
-                    Text(isCancelingMode ? cancelLabel : testLabel)
+                    Text(confirmedLabel)
                         .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .fixedSize(horizontal: true, vertical: false)
+                        .hidden()
+                    Text(liveLabel)
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(textColor)
                         .fixedSize(horizontal: true, vertical: false)
                 }
             }
             .padding(.horizontal, 12)
             .frame(height: HimalayaControlHeight.standard)
             .background(
-                effectiveHovered
-                    ? HimalayaColor.controlSurfaceHover(isDark)
-                    : HimalayaColor.controlSurface(isDark),
+                isCancelingMode
+                    ? red.opacity(effectiveHovered ? (isDark ? 0.22 : 0.15) : (isDark ? 0.14 : 0.09))
+                    : (effectiveHovered
+                        ? HimalayaColor.controlSurfaceHover(isDark)
+                        : HimalayaColor.controlSurface(isDark)),
                 in: shape
             )
             .overlay(
                 ZStack {
                     shape.strokeBorder(
-                        isConfirmed && !isProbing && !isCancelingMode
-                            ? green.opacity(0.65)
-                            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        isCancelingMode
+                            ? red.opacity(0.36)
+                            : (isConfirmed && !isProbing
+                                ? green.opacity(0.65)
+                                : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)),
                         lineWidth: 1
                     )
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)

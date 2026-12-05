@@ -23,6 +23,268 @@ public enum ProxyConfigValidationError: Error, Sendable, Equatable {
     case invalidHttpsPort(Int)
 }
 
+/// Terminal application preference for launching the interactive Antigravity CLI (`agy`).
+public enum AgyTerminalPreference: String, Codable, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
+    case systemDefault
+    case terminal
+    case iTerm2
+    case ghostty
+    case warp
+    case kitty
+    case alacritty
+
+    public var id: String { rawValue }
+}
+
+/// Deterministic validation errors for Antigravity launch parameter overrides and `NO_PROXY` policy.
+public enum AntigravityLaunchOverrideValidationError: Error, Sendable, Equatable, Hashable {
+    case protectedAppFlag(String)
+    case invalidAppArgument(String)
+    case protectedEnvironmentKey(String)
+    case invalidEnvironmentKey(String)
+    case invalidEnvironmentValue(key: String)
+    case invalidCustomAgyPath(String)
+    case invalidAgyArgument(String)
+    case protectedNoProxyHost(String)
+}
+
+/// Backward-compatible Codable overrides for Antigravity App and `agy` CLI launches.
+/// Persisted inside `ProxyConfig` as the single source of truth via `FIFOPersistenceQueue` + `AtomicFileStore`.
+public struct AntigravityLaunchOverrides: Codable, Sendable, Equatable, Hashable {
+    public var customAppArguments: [String]
+    public var customEnvironment: [String: String]
+    public var customAgyPath: String
+    public var agyTerminalApp: AgyTerminalPreference
+    public var customAgyArguments: [String]
+
+    public static let `default` = AntigravityLaunchOverrides()
+
+    /// Chromium proxy/leak-prevention switches managed exclusively by Himalaya that user overrides must never replace.
+    public static let protectedAppFlagNames: [String] = [
+        "--proxy-server",
+        "--proxy-bypass-list",
+        "--proxy-pac-url",
+        "--proxy-auto-detect",
+        "--no-proxy-server",
+        "--host-resolver-rules",
+        "--disable-quic",
+        "--force-webrtc-ip-handling-policy"
+    ]
+
+    /// Uppercase canonical proxy environment variable names managed exclusively by Himalaya.
+    public static let protectedEnvironmentKeys: Set<String> = [
+        "ALL_PROXY",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "NODE_USE_ENV_PROXY",
+        "FTP_PROXY",
+        "SOCKS_PROXY"
+    ]
+
+    /// Upstream Google / Antigravity domains that must never be bypassed by `NO_PROXY`.
+    public static let protectedNoProxyHosts: [String] = [
+        "googleapis.com",
+        "gstatic.com",
+        "google.com",
+        "antigravity.google"
+    ]
+
+    public init(
+        customAppArguments: [String] = [],
+        customEnvironment: [String: String] = [:],
+        customAgyPath: String = "",
+        agyTerminalApp: AgyTerminalPreference = .systemDefault,
+        customAgyArguments: [String] = []
+    ) {
+        self.customAppArguments = customAppArguments
+        self.customEnvironment = customEnvironment
+        self.customAgyPath = customAgyPath
+        self.agyTerminalApp = agyTerminalApp
+        self.customAgyArguments = customAgyArguments
+    }
+
+    public var isDefault: Bool {
+        self == .default
+    }
+
+    /// Returns `true` when `argument` targets any Himalaya-managed Chromium proxy or QUIC switch.
+    public static func isProtectedAppFlag(_ argument: String) -> Bool {
+        let trimmed = argument.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let flagName: String
+        if let eqIndex = trimmed.firstIndex(of: "=") {
+            flagName = String(trimmed[..<eqIndex]).lowercased()
+        } else {
+            flagName = trimmed.lowercased()
+        }
+        return protectedAppFlagNames.contains(flagName)
+    }
+
+    /// Returns `true` when `key` (case-insensitive) collides with a Himalaya-managed proxy environment variable.
+    public static func isProtectedEnvironmentKey(_ key: String) -> Bool {
+        let normalized = key.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        guard !normalized.isEmpty else { return false }
+        return protectedEnvironmentKeys.contains(normalized)
+    }
+
+    /// Validates strict POSIX shell environment identifier syntax (`[A-Za-z_][A-Za-z0-9_]*`).
+    /// Rejects leading/trailing whitespace so `"FOO"` and `" FOO "` can never silently collide.
+    public static func isValidEnvironmentKey(_ key: String) -> Bool {
+        guard !key.isEmpty,
+              key == key.trimmingCharacters(in: .whitespacesAndNewlines),
+              let first = key.unicodeScalars.first
+        else {
+            return false
+        }
+        let firstOK = (first >= "A" && first <= "Z") || (first >= "a" && first <= "z") || first == "_"
+        guard firstOK else { return false }
+        return key.unicodeScalars.allSatisfy { scalar in
+            (scalar >= "A" && scalar <= "Z")
+                || (scalar >= "a" && scalar <= "z")
+                || (scalar >= "0" && scalar <= "9")
+                || scalar == "_"
+        }
+    }
+
+    private static func containsForbiddenControlScalars(_ text: String) -> Bool {
+        text.unicodeScalars.contains { $0 == "\0" || $0 == "\r" || $0 == "\n" }
+    }
+
+    /// Returns all deterministic validation issues across App flags, ENV overrides, CLI path, and CLI args.
+    public func validationIssues() -> [AntigravityLaunchOverrideValidationError] {
+        var issues: [AntigravityLaunchOverrideValidationError] = []
+
+        for rawArg in customAppArguments {
+            let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || Self.containsForbiddenControlScalars(rawArg) {
+                issues.append(.invalidAppArgument(rawArg))
+            } else if Self.isProtectedAppFlag(trimmed) {
+                issues.append(.protectedAppFlag(trimmed))
+            }
+        }
+
+        for key in customEnvironment.keys.sorted() {
+            let value = customEnvironment[key] ?? ""
+            if !Self.isValidEnvironmentKey(key) || Self.containsForbiddenControlScalars(key) {
+                issues.append(.invalidEnvironmentKey(key))
+            } else if Self.isProtectedEnvironmentKey(key) {
+                issues.append(.protectedEnvironmentKey(key))
+            } else if Self.containsForbiddenControlScalars(value) {
+                issues.append(.invalidEnvironmentValue(key: key))
+            }
+        }
+
+        if Self.containsForbiddenControlScalars(customAgyPath) {
+            issues.append(.invalidCustomAgyPath(customAgyPath))
+        }
+
+        for rawArg in customAgyArguments {
+            let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty || Self.containsForbiddenControlScalars(rawArg) {
+                issues.append(.invalidAgyArgument(rawArg))
+            }
+        }
+
+        return issues
+    }
+
+    public func validate() throws(AntigravityLaunchOverrideValidationError) {
+        if let firstIssue = validationIssues().first {
+            throw firstIssue
+        }
+    }
+
+    /// Returns trimmed, validated custom App arguments, rejecting protected proxy switches.
+    public func validatedAppArguments() throws(AntigravityLaunchOverrideValidationError) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(customAppArguments.count)
+        for rawArg in customAppArguments {
+            let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !Self.containsForbiddenControlScalars(rawArg) else {
+                throw .invalidAppArgument(rawArg)
+            }
+            guard !Self.isProtectedAppFlag(trimmed) else {
+                throw .protectedAppFlag(trimmed)
+            }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    /// Returns trimmed, validated custom `agy` CLI arguments.
+    public func validatedAgyArguments() throws(AntigravityLaunchOverrideValidationError) -> [String] {
+        var result: [String] = []
+        result.reserveCapacity(customAgyArguments.count)
+        for rawArg in customAgyArguments {
+            let trimmed = rawArg.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmed.isEmpty, !Self.containsForbiddenControlScalars(rawArg) else {
+                throw .invalidAgyArgument(rawArg)
+            }
+            result.append(trimmed)
+        }
+        return result
+    }
+
+    /// Returns validated custom environment variables, rejecting protected proxy keys and invalid identifiers.
+    public func validatedEnvironment() throws(AntigravityLaunchOverrideValidationError) -> [String: String] {
+        var result: [String: String] = [:]
+        result.reserveCapacity(customEnvironment.count)
+        for key in customEnvironment.keys.sorted() {
+            let value = customEnvironment[key] ?? ""
+            guard Self.isValidEnvironmentKey(key), !Self.containsForbiddenControlScalars(key) else {
+                throw .invalidEnvironmentKey(key)
+            }
+            guard !Self.isProtectedEnvironmentKey(key) else {
+                throw .protectedEnvironmentKey(key)
+            }
+            guard !Self.containsForbiddenControlScalars(value) else {
+                throw .invalidEnvironmentValue(key: key)
+            }
+            result[key] = value
+        }
+        return result
+    }
+
+    /// Returns a trimmed custom `agy` path if configured, or `nil` when using automatic discovery.
+    /// Rejects forbidden control characters (`\0`, `\r`, `\n`) before treating whitespace-only strings as unset.
+    public func normalizedCustomAgyPath() throws(AntigravityLaunchOverrideValidationError) -> String? {
+        guard !Self.containsForbiddenControlScalars(customAgyPath) else {
+            throw .invalidCustomAgyPath(customAgyPath)
+        }
+        let trimmed = customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        return trimmed
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case customAppArguments
+        case customEnvironment
+        case customAgyPath
+        case agyTerminalApp
+        case customAgyArguments
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.customAppArguments = ((try? c.decodeIfPresent([String].self, forKey: .customAppArguments)) ?? nil) ?? []
+        self.customEnvironment = ((try? c.decodeIfPresent([String: String].self, forKey: .customEnvironment)) ?? nil) ?? [:]
+        self.customAgyPath = ((try? c.decodeIfPresent(String.self, forKey: .customAgyPath)) ?? nil) ?? ""
+        let rawTerminal = (try? c.decodeIfPresent(String.self, forKey: .agyTerminalApp)) ?? nil
+        self.agyTerminalApp = rawTerminal.flatMap(AgyTerminalPreference.init(rawValue:)) ?? .systemDefault
+        self.customAgyArguments = ((try? c.decodeIfPresent([String].self, forKey: .customAgyArguments)) ?? nil) ?? []
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(customAppArguments, forKey: .customAppArguments)
+        try c.encode(customEnvironment, forKey: .customEnvironment)
+        try c.encode(customAgyPath, forKey: .customAgyPath)
+        try c.encode(agyTerminalApp, forKey: .agyTerminalApp)
+        try c.encode(customAgyArguments, forKey: .customAgyArguments)
+    }
+}
+
 /// Global external proxy configuration and direct-launch Antigravity policy settings.
 ///
 /// v2 persists only clean external-proxy fields. Decoding transparently migrates v1 JSON payloads
@@ -42,6 +304,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
     public var selectedSourceAppPath: String?
     public var preLaunchGateEnabled: Bool
     public var blockUDP: Bool
+    public var launchOverrides: AntigravityLaunchOverrides
 
     public static let defaultNoProxy = "localhost,127.0.0.1,::1,127.0.0.0/8,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,*.local"
 
@@ -63,7 +326,8 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         noProxy: String = ProxyConfig.defaultNoProxy,
         selectedSourceAppPath: String? = nil,
         preLaunchGateEnabled: Bool = true,
-        blockUDP: Bool = true
+        blockUDP: Bool = true,
+        launchOverrides: AntigravityLaunchOverrides = .default
     ) {
         self.routingMode = routingMode
         self.preset = preset
@@ -77,6 +341,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         self.selectedSourceAppPath = selectedSourceAppPath
         self.preLaunchGateEnabled = preLaunchGateEnabled
         self.blockUDP = blockUDP
+        self.launchOverrides = launchOverrides
     }
 
     public var usesExternalProxy: Bool {
@@ -166,6 +431,63 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         self.httpsPort = spec.httpsPort
     }
 
+    /// Returns `true` when any Antigravity launch parameter differs from Himalaya's defaults.
+    public var hasCustomAntigravityLaunchSettings: Bool {
+        !launchOverrides.isDefault
+            || !blockUDP
+            || noProxy != Self.defaultNoProxy
+            || selectedSourceAppPath != nil
+            || !preLaunchGateEnabled
+    }
+
+    /// Validates `noProxy` against protected Google/Antigravity hosts, wildcards, and catch-all
+    /// CIDRs (`0.0.0.0/0`, `::/0`, `[::]/0`), and validates all `launchOverrides`.
+    public func antigravityLaunchValidationIssues() -> [AntigravityLaunchOverrideValidationError] {
+        var issues: [AntigravityLaunchOverrideValidationError] = []
+        let matcher = NoProxyMatcher(raw: noProxy)
+        var reportedRules = Set<String>()
+        for rule in matcher.rules {
+            let lower = rule.lowercased()
+            if rule == "*"
+                || lower == "0.0.0.0/0"
+                || lower == "::/0"
+                || lower == "[::]/0"
+                || lower == "*.google"
+                || lower == ".google"
+                || lower == "google"
+            {
+                if reportedRules.insert(rule).inserted {
+                    issues.append(.protectedNoProxyHost(rule))
+                }
+            }
+        }
+        for protectedHost in AntigravityLaunchOverrides.protectedNoProxyHosts where matcher.matches(host: protectedHost) {
+            if reportedRules.insert(protectedHost).inserted {
+                issues.append(.protectedNoProxyHost(protectedHost))
+            }
+        }
+        issues.append(contentsOf: launchOverrides.validationIssues())
+        return issues
+    }
+
+    /// Fail-closed validation for Antigravity launch policy and custom overrides.
+    public func validateAntigravityLaunchSettings() throws(AntigravityLaunchOverrideValidationError) {
+        if let firstIssue = antigravityLaunchValidationIssues().first {
+            throw firstIssue
+        }
+    }
+
+    /// Resets Antigravity launch parameters (`noProxy`, `blockUDP`, `selectedSourceAppPath`,
+    /// `preLaunchGateEnabled`, and `launchOverrides`) to clean defaults while preserving all
+    /// global proxy endpoint settings (`routingMode`, `preset`, `portMode`, `host`, and ports).
+    public mutating func resetAntigravityLaunchDefaults() {
+        noProxy = Self.defaultNoProxy
+        selectedSourceAppPath = nil
+        preLaunchGateEnabled = true
+        blockUDP = true
+        launchOverrides = .default
+    }
+
     private static func normalizeHost(_ raw: String) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("[") && trimmed.hasSuffix("]") && trimmed.count > 2 {
@@ -197,6 +519,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         case selectedSourceAppPath
         case preLaunchGateEnabled
         case blockUDP
+        case launchOverrides
     }
 
     public init(from decoder: any Decoder) throws {
@@ -320,6 +643,7 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         self.selectedSourceAppPath = (try? c.decodeIfPresent(String.self, forKey: .selectedSourceAppPath)) ?? nil
         self.preLaunchGateEnabled = ((try? c.decodeIfPresent(Bool.self, forKey: .preLaunchGateEnabled)) ?? nil) ?? true
         self.blockUDP = ((try? c.decodeIfPresent(Bool.self, forKey: .blockUDP)) ?? nil) ?? true
+        self.launchOverrides = ((try? c.decodeIfPresent(AntigravityLaunchOverrides.self, forKey: .launchOverrides)) ?? nil) ?? .default
     }
 
     private struct ResolvedEndpoint {
@@ -441,5 +765,6 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
         try c.encodeIfPresent(selectedSourceAppPath, forKey: .selectedSourceAppPath)
         try c.encode(preLaunchGateEnabled, forKey: .preLaunchGateEnabled)
         try c.encode(blockUDP, forKey: .blockUDP)
+        try c.encode(launchOverrides, forKey: .launchOverrides)
     }
 }

@@ -64,6 +64,28 @@ public enum UsageRefreshInterval: String, Codable, CaseIterable, Sendable, Equat
     }
 }
 
+/// Configurable background monitoring cadence for proxy connectivity & leak sentinel probes.
+public enum ProxyMonitorInterval: String, Codable, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
+    case off
+    case minutes1
+    case minutes5
+    case minutes15
+    case minutes30
+
+    public var id: String { rawValue }
+
+    /// Polling interval in seconds, or `nil` when manual-only (`.off`).
+    public var intervalSeconds: Int? {
+        switch self {
+        case .off: return nil
+        case .minutes1: return 60
+        case .minutes5: return 300
+        case .minutes15: return 900
+        case .minutes30: return 1_800
+        }
+    }
+}
+
 public struct AppPreferences: Codable, Sendable, Equatable {
     public var appearance: AppAppearance
     public var palette: AccentPalette
@@ -76,6 +98,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var autoDownloadUpdates: Bool
     public var updateProxyPolicy: AppUpdateProxyPolicy
     public var usageRefreshInterval: UsageRefreshInterval
+    public var proxyMonitorInterval: ProxyMonitorInterval
+    public var muteTimezoneMismatchAlert: Bool
 
     public init(
         appearance: AppAppearance = .system,
@@ -88,7 +112,9 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         autoCheckForUpdates: Bool = true,
         autoDownloadUpdates: Bool = true,
         updateProxyPolicy: AppUpdateProxyPolicy = .automatic,
-        usageRefreshInterval: UsageRefreshInterval = .seconds60
+        usageRefreshInterval: UsageRefreshInterval = .seconds60,
+        proxyMonitorInterval: ProxyMonitorInterval = .minutes5,
+        muteTimezoneMismatchAlert: Bool = false
     ) {
         self.appearance = appearance
         self.palette = palette
@@ -101,6 +127,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.autoDownloadUpdates = autoDownloadUpdates
         self.updateProxyPolicy = updateProxyPolicy
         self.usageRefreshInterval = usageRefreshInterval
+        self.proxyMonitorInterval = proxyMonitorInterval
+        self.muteTimezoneMismatchAlert = muteTimezoneMismatchAlert
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -115,6 +143,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         case autoDownloadUpdates
         case updateProxyPolicy
         case usageRefreshInterval
+        case proxyMonitorInterval
+        case muteTimezoneMismatchAlert
     }
 
     public init(from decoder: any Decoder) throws {
@@ -138,5 +168,11 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         } else {
             self.usageRefreshInterval = .seconds60
         }
+        if let rawMonitor = try c.decodeIfPresent(String.self, forKey: .proxyMonitorInterval) {
+            self.proxyMonitorInterval = ProxyMonitorInterval(rawValue: rawMonitor) ?? .minutes5
+        } else {
+            self.proxyMonitorInterval = .minutes5
+        }
+        self.muteTimezoneMismatchAlert = try c.decodeIfPresent(Bool.self, forKey: .muteTimezoneMismatchAlert) ?? false
     }
 }

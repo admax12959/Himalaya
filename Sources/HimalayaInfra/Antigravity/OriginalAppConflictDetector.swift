@@ -173,6 +173,13 @@ public struct OriginalAppConflictDetector: Sendable {
         return errno == EPERM
     }
 
+    /// Read-only liveness check routed through this detector's injected `isPIDAlive` seam
+    /// so tests never probe real host PIDs.
+    public func isPIDRunning(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+        return isPIDAlive(pid)
+    }
+
     /// Parses the trailing PID from a Chromium/Electron `SingletonLock` symlink target (`<host>-<pid>`).
     public static func parseSingletonLockPID(from target: String) -> Int32? {
         let trimmed = target.trimmingCharacters(in: .whitespacesAndNewlines)

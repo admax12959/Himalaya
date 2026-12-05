@@ -944,8 +944,17 @@ struct InfraContractTests {
             }
         )
 
-        #expect(startedOrder.withLock { $0 } == DiagnosticProbeID.allCases)
-        #expect(completedOrder.withLock { $0 } == DiagnosticProbeID.allCases)
+        let started = startedOrder.withLock { $0 }
+        let completed = completedOrder.withLock { $0 }
+        let stage1Set: Set<DiagnosticProbeID> = [.localProxyHandshake, .dnsAndProtocolPolicy, .singleInstance]
+        let stage2Set: Set<DiagnosticProbeID> = [.egressGeo, .upstreamTLS]
+        #expect(started.count == 5)
+        #expect(Set(started.prefix(3)) == stage1Set, "Stage 1 must run P1 || P4 || P5 in parallel before Stage 2")
+        #expect(Set(started.suffix(2)) == stage2Set, "Stage 2 must run P2 || P3 after Stage 1 completes")
+        #expect(completed.count == 5)
+        #expect(Set(completed.prefix(3)) == stage1Set)
+        #expect(Set(completed.suffix(2)) == stage2Set)
+        #expect(readyOutput.rows.map(\.probe) == DiagnosticProbeID.allCases, "Final output rows must ALWAYS be deterministically ordered 0...4")
         #expect(readyOutput.rows.count == 5)
         #expect(readyOutput.rows.allSatisfy { $0.severity == .pass })
         #expect(NetworkDiagnosticsMachine.reduceVerdict(from: readyOutput.rows) == .ready)
@@ -963,9 +972,12 @@ struct InfraContractTests {
         for req in recorded {
             #expect(req.route == .appProxy(cfg, transport: .socks5))
         }
-        #expect(recorded[0].allowedHosts == ["cloudflare.com", "ipinfo.io"])
-        #expect(recorded[1].allowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
-        #expect(recorded[2].allowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
+        let cloudflareReq = try #require(recorded.first { $0.url?.host == "cloudflare.com" })
+        let gstaticReq = try #require(recorded.first { $0.url?.host == "connectivitycheck.gstatic.com" })
+        let googleapisReq = try #require(recorded.first { $0.url?.host == "www.googleapis.com" })
+        #expect(cloudflareReq.allowedHosts == ["cloudflare.com", "ipinfo.io"])
+        #expect(gstaticReq.allowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
+        #expect(googleapisReq.allowedHosts == ["connectivitycheck.gstatic.com", "www.googleapis.com"])
 
         // Privacy hard-rule assertion: plaintext public IP MUST NEVER appear in detailLines, summaries, or AppLogCenter logs
         await logCenter.flushPersistence()
@@ -1118,15 +1130,18 @@ struct InfraContractTests {
         )
         #expect(httpCallsWhenUnreachable.withLock { $0 } == 0)
         let emitted = completedSequence.withLock { $0 }
-        #expect(emitted.map(\.probe) == DiagnosticProbeID.allCases)
-        #expect(emitted[0].severity == .fail && emitted[0].blockReason == .unreachable)
-        #expect(emitted[1].severity == .skipped)
-        #expect(emitted[2].severity == .skipped)
-        #expect(emitted[3].severity == .skipped)
-        #expect(emitted[4].severity == .pass)
+        #expect(emitted.count == 5)
+        #expect(Set(emitted.prefix(3).map(\.probe)) == [.localProxyHandshake, .dnsAndProtocolPolicy, .singleInstance])
+        #expect(emitted.suffix(2).map(\.probe) == [.egressGeo, .upstreamTLS])
+        #expect(unreachableOut.rows.map(\.probe) == DiagnosticProbeID.allCases)
+        #expect(unreachableOut.rows[0].severity == .fail && unreachableOut.rows[0].blockReason == .unreachable)
+        #expect(unreachableOut.rows[1].severity == .skipped)
+        #expect(unreachableOut.rows[2].severity == .skipped)
+        #expect(unreachableOut.rows[3].severity == .pass)
+        #expect(unreachableOut.rows[4].severity == .pass)
         #expect(NetworkDiagnosticsMachine.reduceVerdict(from: unreachableOut.rows) == .blocked(.unreachable))
 
-        // Scenario D1: HTTP-only port -> Probe 1 .fail(.httpOnlyPort), Probes 2/3 run via .httpConnect, Probe 4 .fail(.httpOnlyPort)
+        // Scenario D1: HTTP-only port -> Probe 1 .fail(.httpOnlyPort), Stage 2 fails closed (.skipped, zero HTTP calls)
         let observedTransports = OSAllocatedUnfairLock<[AppProxyTransport]>(initialState: [])
         let httpOnlyService = NetworkDiagnosticsService(
             conflictDetector: clearDetector,
@@ -1155,11 +1170,13 @@ struct InfraContractTests {
         )
 
         let httpOnlyOut = try await httpOnlyService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        #expect(httpOnlyOut.rows.map(\.probe) == DiagnosticProbeID.allCases)
         #expect(httpOnlyOut.rows[DiagnosticProbeID.localProxyHandshake.rawValue].severity == .fail)
         #expect(httpOnlyOut.rows[DiagnosticProbeID.localProxyHandshake.rawValue].blockReason == .httpOnlyPort)
-        #expect(httpOnlyOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue].severity == .fail)
-        #expect(httpOnlyOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue].blockReason == .httpOnlyPort)
-        #expect(observedTransports.withLock { $0 } == [.httpConnect, .httpConnect, .httpConnect])
+        #expect(httpOnlyOut.rows[DiagnosticProbeID.egressGeo.rawValue].severity == .skipped)
+        #expect(httpOnlyOut.rows[DiagnosticProbeID.upstreamTLS.rawValue].severity == .skipped)
+        #expect(httpOnlyOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue].severity == .pass)
+        #expect(observedTransports.withLock { $0 }.isEmpty, "Stage 2 must fail closed without upstream HTTP requests when P1 reports httpOnlyPort")
         #expect(NetworkDiagnosticsMachine.reduceVerdict(from: httpOnlyOut.rows) == .blocked(.httpOnlyPort))
 
         // Scenario D2: SOCKS5 works, but blockUDP=false & NO_PROXY accidentally covers googleapis.com -> Probe 4 hard-fail (.policyViolation)
@@ -1902,5 +1919,343 @@ struct InfraContractTests {
         // 3. SystemBridge conforms to SystemBridgeControlling
         let bridge: any SystemBridgeControlling = SystemBridge()
         _ = bridge.isLaunchAtLoginEnabled()
+    }
+
+    @Test("31. NetworkDiagnosticsService Stage 1/2 parallel ordering, App-conflict-does-not-block-CLI, and missing-CLI-does-not-block-App")
+    func parallelDiagnosticsTargetScopedReadinessContract() async throws {
+        let dir = try makeTempDir("diag-target-isolation")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logCenter = makeSandboxLogCenter(in: dir)
+        let cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897, blockUDP: true)
+
+        // Track concurrent in-flight HTTP calls in Stage 2 (P2 || P3a || P3b) to prove real parallelism
+        let inFlightHTTP = OSAllocatedUnfairLock<(current: Int, maxObserved: Int)>(initialState: (0, 0))
+        let parallelHTTPTransport: NetworkDiagnosticsService.HTTPTransport = { request, _, _, _, _ in
+            inFlightHTTP.withLock { state in
+                state.current += 1
+                if state.current > state.maxObserved {
+                    state.maxObserved = state.current
+                }
+            }
+            defer {
+                inFlightHTTP.withLock { $0.current -= 1 }
+            }
+            try await Task.sleep(for: .milliseconds(40))
+            if request.url?.host == "cloudflare.com" {
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.55\nloc=US\n".utf8))
+            }
+            return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+        }
+
+        // Case A: External App conflict present, CLI ready -> blocks .app ONLY, .cli stays .ready!
+        let mockAppBundle = try createMinimalMockBundle(in: dir, name: "MockTarget.app")
+        let appConflictDetector = makeSandboxConflictDetector(
+            in: dir,
+            runningApps: [
+                RunningAppSnapshot(
+                    pid: 55124,
+                    bundleIdentifier: "dev.himalaya.test.mocktarget",
+                    bundleURL: mockAppBundle
+                )
+            ]
+        )
+        let mockTerminalURL = dir.appendingPathComponent("MockTerminal.app", isDirectory: true)
+        let readyCLIReport = AgyCLIReadinessReport(
+            executablePath: dir.appendingPathComponent("agy").path,
+            executableFound: true,
+            isExecutable: true,
+            terminalPreference: .systemDefault,
+            resolvedTerminalURL: mockTerminalURL
+        )
+
+        let conflictService = NetworkDiagnosticsService(
+            conflictDetector: appConflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: parallelHTTPTransport,
+            systemProxyProvider: { nil },
+            cliReadinessProvider: { _ in readyCLIReport },
+            logCenter: logCenter
+        )
+
+        let conflictOut = try await conflictService.runDiagnostics(
+            context: NetworkDiagnosticsContext(
+                config: cfg,
+                target: .cli,
+                sourceAppURL: mockAppBundle,
+                sourceBundleIdentifier: "dev.himalaya.test.mocktarget"
+            )
+        )
+        #expect(conflictOut.rows.map(\.probe) == DiagnosticProbeID.allCases)
+        #expect(inFlightHTTP.withLock { $0.maxObserved } >= 2, "Stage 2 must execute P2 || P3a || P3b concurrently")
+        let probe5Conflict = conflictOut.rows[DiagnosticProbeID.singleInstance.rawValue]
+        #expect(probe5Conflict.targetReadiness?.app == .fail(.originalAppRunning))
+        #expect(probe5Conflict.targetReadiness?.cli == .pass)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: conflictOut.rows, for: .app) == .blocked(.originalAppRunning))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: conflictOut.rows, for: .cli) == .ready)
+
+        // Case B: No App conflict, CLI missing -> blocks .cli ONLY (.targetUnavailable), .app stays .ready!
+        let clearDetector = makeSandboxConflictDetector(in: dir)
+        let missingCLIReport = AgyCLIReadinessReport(
+            executablePath: nil,
+            executableFound: false,
+            isExecutable: false,
+            terminalPreference: .ghostty,
+            resolvedTerminalURL: nil
+        )
+        let missingCLIService = NetworkDiagnosticsService(
+            conflictDetector: clearDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.56\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            cliReadinessProvider: { _ in missingCLIReport },
+            logCenter: logCenter
+        )
+
+        let missingCLIOut = try await missingCLIService.runDiagnostics(
+            context: NetworkDiagnosticsContext(config: cfg, target: .app)
+        )
+        let probe5MissingCLI = missingCLIOut.rows[DiagnosticProbeID.singleInstance.rawValue]
+        #expect(probe5MissingCLI.targetReadiness?.app == .pass)
+        #expect(probe5MissingCLI.targetReadiness?.cli == .fail(.targetUnavailable))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: missingCLIOut.rows, for: .app) == .ready)
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: missingCLIOut.rows, for: .cli) == .blocked(.targetUnavailable))
+    }
+
+    @Test("32. DirectOriginalEngine & AgyCLILauncher apply validated launchOverrides, reject protected proxy flags/env/NO_PROXY, and emit 0700 PID tracking")
+    func launchOverridesAndCLIEphemeralPIDContract() throws {
+        let dir = try makeTempDir("launch-overrides")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        var validCfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897, blockUDP: true)
+        validCfg.launchOverrides = AntigravityLaunchOverrides(
+            customAppArguments: ["--new-window", "--disable-gpu"],
+            customEnvironment: ["CUSTOM_DEBUG": "verbose"],
+            customAgyPath: dir.appendingPathComponent("custom-agy").path,
+            agyTerminalApp: .iTerm2,
+            customAgyArguments: ["--model", "gemini-2.5-pro"]
+        )
+
+        let appParams = try DirectOriginalEngine.buildLaunchParameters(config: validCfg)
+        #expect(appParams.arguments.contains("--proxy-server=socks5://127.0.0.1:7897"))
+        #expect(appParams.arguments.contains("--new-window"))
+        #expect(appParams.arguments.contains("--disable-gpu"))
+        #expect(appParams.environment["ALL_PROXY"] == "socks5h://127.0.0.1:7897")
+        #expect(appParams.environment["CUSTOM_DEBUG"] == "verbose")
+
+        let runtimeDir = dir.appendingPathComponent("runtime", isDirectory: true)
+        let pidFileURL = try AgyCLILauncher.makeEphemeralPIDFileURL(in: runtimeDir)
+        var dirStat = stat()
+        #expect(lstat(runtimeDir.path, &dirStat) == 0)
+        #expect((dirStat.st_mode & 0o777) == 0o700)
+
+        let cliPlan = try AgyCLILauncher.buildLaunchPlan(
+            executablePath: "/fallback/agy",
+            config: validCfg,
+            pidFileURL: pidFileURL
+        )
+        #expect(cliPlan.executablePath == validCfg.launchOverrides.customAgyPath)
+        #expect(cliPlan.terminalPreference == .iTerm2)
+        #expect(cliPlan.arguments == ["--model", "gemini-2.5-pro"])
+        #expect(cliPlan.environment["CUSTOM_DEBUG"] == "verbose")
+        #expect(cliPlan.environment["ALL_PROXY"] == "socks5h://127.0.0.1:7897")
+        #expect(cliPlan.terminalScriptContents.contains("umask 077"))
+        #expect(cliPlan.terminalScriptContents.contains("printf '%s\\n' \"$$\" >"))
+        #expect(cliPlan.environmentPreviewLines.contains("CUSTOM_DEBUG=verbose"))
+
+        // Reject protected App flag override
+        var badFlagCfg = validCfg
+        badFlagCfg.launchOverrides.customAppArguments = ["--proxy-server=direct://"]
+        #expect(throws: DirectOriginalEngineError.invalidLaunchOverrides(.protectedAppFlag("--proxy-server=direct://"))) {
+            _ = try DirectOriginalEngine.buildLaunchParameters(config: badFlagCfg)
+        }
+
+        // Reject protected env var override
+        var badEnvCfg = validCfg
+        badEnvCfg.launchOverrides.customEnvironment = ["HTTP_PROXY": "http://127.0.0.1:1"]
+        #expect(throws: DirectOriginalEngineError.invalidLaunchOverrides(.protectedEnvironmentKey("HTTP_PROXY"))) {
+            _ = try DirectOriginalEngine.buildLaunchParameters(config: badEnvCfg)
+        }
+        #expect(throws: AgyCLILaunchError.invalidLaunchOverrides(.protectedEnvironmentKey("HTTP_PROXY"))) {
+            _ = try AgyCLILauncher.buildLaunchPlan(executablePath: "/fallback/agy", config: badEnvCfg)
+        }
+
+        // Reject wildcard / protected host NO_PROXY override
+        var wildcardNoProxyCfg = validCfg
+        wildcardNoProxyCfg.noProxy = "localhost,*"
+        #expect(throws: DirectOriginalEngineError.invalidLaunchOverrides(.protectedNoProxyHost("*"))) {
+            _ = try DirectOriginalEngine.buildLaunchParameters(config: wildcardNoProxyCfg)
+        }
+    }
+
+    @Test("33. ManagedAppStopper and AgyCLISessionStopper perform exact-PID graceful stop via isolated mock terminators (zero host process signaling)")
+    func managedPIDGracefulStopIsolatedContract() async throws {
+        let dir = try makeTempDir("managed-pid-stop")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. ManagedAppStopper: exact PID termination & bounded polling
+        let appState = OSAllocatedUnfairLock<(alivePIDs: Set<Int32>, terminatedPIDs: [Int32])>(
+            initialState: (alivePIDs: [41001, 99999], terminatedPIDs: [])
+        )
+        let appStopper = ManagedAppStopper(
+            requestTerminate: { pid in
+                appState.withLock { st in
+                    st.terminatedPIDs.append(pid)
+                    st.alivePIDs.remove(pid)
+                }
+                return true
+            },
+            isPIDAlive: { pid in
+                appState.withLock { $0.alivePIDs.contains(pid) }
+            }
+        )
+
+        #expect(try await appStopper.stopGracefully(managedPID: 0) == .invalidPID(0))
+        #expect(try await appStopper.stopGracefully(managedPID: 41002) == .alreadyExited(pid: 41002))
+
+        let appOutcome = try await appStopper.stopGracefully(
+            managedPID: 41001,
+            timeout: .milliseconds(500),
+            pollInterval: .milliseconds(10)
+        )
+        #expect(appOutcome == .terminated(pid: 41001))
+        #expect(appState.withLock { $0.terminatedPIDs } == [41001])
+        #expect(appState.withLock { $0.alivePIDs } == [99999], "Unrelated PIDs must NEVER be touched")
+
+        // Rejected termination & timeout behavior
+        let stubbornStopper = ManagedAppStopper(
+            requestTerminate: { _ in true },
+            isPIDAlive: { _ in true }
+        )
+        let timedOutApp = try await stubbornStopper.stopGracefully(
+            managedPID: 41003,
+            timeout: .milliseconds(40),
+            pollInterval: .milliseconds(10)
+        )
+        #expect(timedOutApp == .timedOutStillRunning(pid: 41003))
+
+        let rejectedStopper = ManagedAppStopper(
+            requestTerminate: { _ in false },
+            isPIDAlive: { _ in true }
+        )
+        let rejectedApp = try await rejectedStopper.stopGracefully(managedPID: 41004)
+        #expect(rejectedApp == .requestRejected(pid: 41004))
+
+        // 2. AgyCLISessionStopper: exact-PID SIGTERM + ephemeral PID file cleanup
+        let pidFileURL = try AgyCLILauncher.makeEphemeralPIDFileURL(in: dir)
+        try AtomicFileStore.writeAtomically(Data("42001\n".utf8), to: pidFileURL, permissions: 0o600)
+        #expect(AgyCLILauncher.readTrackedPID(at: pidFileURL) == 42001)
+
+        let cliState = OSAllocatedUnfairLock<(alivePIDs: Set<Int32>, signals: [(Int32, Int32)])>(
+            initialState: (alivePIDs: [42001, 88888], signals: [])
+        )
+        let cliStopper = AgyCLISessionStopper(
+            signalSender: { pid, sig in
+                cliState.withLock { st in
+                    st.signals.append((pid, sig))
+                    if sig == SIGTERM {
+                        st.alivePIDs.remove(pid)
+                    }
+                }
+                return 0
+            },
+            isPIDAlive: { pid in
+                cliState.withLock { $0.alivePIDs.contains(pid) }
+            }
+        )
+
+        let cliOutcome = try await cliStopper.stopSession(
+            pid: 42001,
+            pidFileURL: pidFileURL,
+            timeout: .milliseconds(500),
+            pollInterval: .milliseconds(10)
+        )
+        #expect(cliOutcome == .terminated(pid: 42001))
+        let sentSignals = cliState.withLock { $0.signals }
+        #expect(sentSignals.count == 1)
+        #expect(sentSignals[0].0 == 42001)
+        #expect(sentSignals[0].1 == SIGTERM, "Must send graceful SIGTERM only, never SIGKILL")
+        #expect(cliState.withLock { $0.alivePIDs } == [88888], "Unrelated PIDs must NEVER be signaled")
+        #expect(!FileManager.default.fileExists(atPath: pidFileURL.path), "PID file must be removed cleanly after termination")
+
+        // 3. P0 PID-reuse safety: mismatched PID file, missing PID file, and failed processIdentityVerifier MUST reject with zero signals
+        let mismatchPIDFile = try AgyCLILauncher.makeEphemeralPIDFileURL(in: dir)
+        try AtomicFileStore.writeAtomically(Data("77777\n".utf8), to: mismatchPIDFile, permissions: 0o600)
+        let guardSignals = OSAllocatedUnfairLock<[(Int32, Int32)]>(initialState: [])
+        let guardedStopper = AgyCLISessionStopper(
+            signalSender: { pid, sig in
+                guardSignals.withLock { $0.append((pid, sig)) }
+                return 0
+            },
+            isPIDAlive: { _ in true },
+            processIdentityVerifier: { _ in true }
+        )
+        let mismatchOutcome = try await guardedStopper.stopSession(pid: 42009, pidFileURL: mismatchPIDFile)
+        #expect(mismatchOutcome == .requestRejected(pid: 42009))
+        #expect(guardSignals.withLock { $0 }.isEmpty, "Mismatched PID file must NEVER send SIGTERM")
+        #expect(FileManager.default.fileExists(atPath: mismatchPIDFile.path), "Mismatched PID file must NOT be removed")
+
+        let missingPIDFile = dir.appendingPathComponent("missing-session.pid", isDirectory: false)
+        let missingOutcome = try await guardedStopper.stopSession(pid: 42009, pidFileURL: missingPIDFile)
+        #expect(missingOutcome == .requestRejected(pid: 42009))
+        #expect(guardSignals.withLock { $0 }.isEmpty, "Missing PID file must NEVER send SIGTERM")
+
+        let matchingPIDFile = try AgyCLILauncher.makeEphemeralPIDFileURL(in: dir)
+        try AtomicFileStore.writeAtomically(Data("42010\n".utf8), to: matchingPIDFile, permissions: 0o600)
+        let identityRejectedStopper = AgyCLISessionStopper(
+            signalSender: { pid, sig in
+                guardSignals.withLock { $0.append((pid, sig)) }
+                return 0
+            },
+            isPIDAlive: { _ in true },
+            processIdentityVerifier: { _ in false }
+        )
+        let identityRejected = try await identityRejectedStopper.stopSession(pid: 42010, pidFileURL: matchingPIDFile)
+        #expect(identityRejected == .requestRejected(pid: 42010))
+        #expect(guardSignals.withLock { $0 }.isEmpty, "Failed processIdentityVerifier must block SIGTERM against reused PID")
+        #expect(FileManager.default.fileExists(atPath: matchingPIDFile.path))
+
+        // Pure process identity matcher accepts CLI shells/runtimes and rejects unrelated GUI apps
+        #expect(AgyCLISessionStopper.matchesExpectedCLIProcess(executablePath: "/opt/homebrew/bin/agy", processName: "agy"))
+        #expect(AgyCLISessionStopper.matchesExpectedCLIProcess(executablePath: "/bin/zsh", processName: "zsh"))
+        #expect(!AgyCLISessionStopper.matchesExpectedCLIProcess(executablePath: "/Applications/Safari.app/Contents/MacOS/Safari", processName: "Safari"))
+
+        // 4. P2 `.systemDefault` vs `.terminal` resolution
+        let fakeITermURL = dir.appendingPathComponent("FakeITerm.app", isDirectory: true)
+        let fakeTerminalURL = dir.appendingPathComponent("FakeTerminal.app", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeITermURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeTerminalURL, withIntermediateDirectories: true)
+
+        let systemDefaultResolved = AgyCLILauncher.resolveTerminalAppURL(
+            for: .systemDefault,
+            bundleURLProvider: { bundleID in
+                bundleID == "com.apple.Terminal" ? fakeTerminalURL : nil
+            },
+            defaultCommandHandlerProvider: { fakeITermURL },
+            fileExists: { path in
+                FileManager.default.fileExists(atPath: path)
+            }
+        )
+        #expect(systemDefaultResolved == fakeITermURL.standardizedFileURL, ".systemDefault must prefer LaunchServices .command default handler")
+
+        let pinnedTerminalResolved = AgyCLILauncher.resolveTerminalAppURL(
+            for: .terminal,
+            bundleURLProvider: { bundleID in
+                bundleID == "com.apple.Terminal" ? fakeTerminalURL : nil
+            },
+            defaultCommandHandlerProvider: { fakeITermURL },
+            fileExists: { path in
+                FileManager.default.fileExists(atPath: path)
+            }
+        )
+        #expect(pinnedTerminalResolved == fakeTerminalURL.standardizedFileURL, ".terminal must stay pinned to com.apple.Terminal")
     }
 }

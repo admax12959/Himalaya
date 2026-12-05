@@ -2,7 +2,7 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 (*
-  Formal specification of Himalaya v2's 7 explicit finite state machines:
+  Formal specification of Himalaya's explicit finite state machines:
     1. LaunchGateMachine (v2 single-instance + diagnostics-delegated gate)
     2. SidebarMachine
     3. AppPresentationPolicyMachine
@@ -10,6 +10,7 @@ EXTENDS Naturals, Sequences, FiniteSets
     5. PricingCatalogMachine
     6. AppUpdateMachine
     7. NetworkDiagnosticsMachine (5-probe pure network diagnostics FSM)
+    8. AntigravityTargetLifecycleMachine (dual-target App/CLI independent lifecycle FSM)
 
   Plus the Combined joint specification coupling LaunchGateMachine and
   NetworkDiagnosticsMachine to prove launch-readiness verdict consistency.
@@ -38,6 +39,7 @@ BlockReasons == {
     "internetFailed",
     "policyViolation",
     "originalAppRunning",
+    "targetUnavailable",
     "cancelled"
 }
 DiagRunIDs == {1, 2}
@@ -1387,7 +1389,8 @@ DiagFailOutcomes == {
     "fail_egressBlocked",
     "fail_internetFailed",
     "fail_policyViolation",
-    "fail_originalAppRunning"
+    "fail_originalAppRunning",
+    "fail_targetUnavailable"
 }
 DiagFinishedOutcomes == {"pass", "warn", "skipped"} \cup DiagFailOutcomes
 DiagRowPhases == {"idle", "queued", "running"} \cup DiagFinishedOutcomes
@@ -1408,6 +1411,7 @@ DiagFailPhaseForReason(br) ==
       [] br = "egressBlocked"      -> "fail_egressBlocked"
       [] br = "policyViolation"    -> "fail_policyViolation"
       [] br = "originalAppRunning" -> "fail_originalAppRunning"
+      [] br = "targetUnavailable"  -> "fail_targetUnavailable"
       [] OTHER                     -> "fail_internetFailed"
 
 DiagCanonicalRowsForVerdict(v, br) ==
@@ -1444,6 +1448,7 @@ DiagFirstFailReason(rows) ==
              [] phase = "fail_internetFailed"     -> "internetFailed"
              [] phase = "fail_policyViolation"    -> "policyViolation"
              [] phase = "fail_originalAppRunning" -> "originalAppRunning"
+             [] phase = "fail_targetUnavailable"  -> "targetUnavailable"
              [] OTHER                             -> "internetFailed"
 
 VARIABLES
@@ -1964,6 +1969,431 @@ CombinedSafetyInvariant ==
     /\ DiagSafetyInvariant
     /\ CombinedCouplingInvariant
 
+(***************************************************************************)
+(* 8. AntigravityTargetLifecycleMachine (Per-Target App / CLI FSM)         *)
+(***************************************************************************)
+TargetStates == {
+    "idle",
+    "gating",
+    "launching",
+    "running",
+    "stopping",
+    "blocked",
+    "failed"
+}
+TargetGenerations == {1, 2}
+TargetValidPIDs == {100, 200}
+TargetCandidatePIDs == {0, 100, 200}
+TargetEffects == {
+    "none",
+    "beginDiagnosticsGate",
+    "cancelDiagnosticsGate",
+    "launchTarget",
+    "cancelLaunch",
+    "terminateManagedProcess"
+}
+TargetToggleGen(g) == IF g = 1 THEN 2 ELSE 1
+
+VARIABLES
+    targetState,
+    targetActiveGen,
+    targetNextGen,
+    targetPID,
+    targetBlockReason,
+    targetLastEffect,
+    targetPrevState,
+    targetPrevActiveGen,
+    targetPrevPID,
+    targetLastEvent,
+    targetLastEventGen,
+    targetLastEventPID,
+    targetLastCoyoteActive
+
+TargetVars == <<
+    targetState,
+    targetActiveGen,
+    targetNextGen,
+    targetPID,
+    targetBlockReason,
+    targetLastEffect,
+    targetPrevState,
+    targetPrevActiveGen,
+    targetPrevPID,
+    targetLastEvent,
+    targetLastEventGen,
+    targetLastEventPID,
+    targetLastCoyoteActive
+>>
+
+TargetInit ==
+    /\ targetState = "idle"
+    /\ targetActiveGen = 0
+    /\ targetNextGen = 1
+    /\ targetPID = 0
+    /\ targetBlockReason = "none"
+    /\ targetLastEffect = "none"
+    /\ targetPrevState = "idle"
+    /\ targetPrevActiveGen = 0
+    /\ targetPrevPID = 0
+    /\ targetLastEvent = "init"
+    /\ targetLastEventGen = 0
+    /\ targetLastEventPID = 0
+    /\ targetLastCoyoteActive = FALSE
+
+RecordTargetPrev ==
+    /\ targetPrevState' = targetState
+    /\ targetPrevActiveGen' = targetActiveGen
+    /\ targetPrevPID' = targetPID
+
+TargetNoOp(ev, evGen, evPID, coyote) ==
+    /\ RecordTargetPrev
+    /\ UNCHANGED <<targetState, targetActiveGen, targetNextGen, targetPID, targetBlockReason>>
+    /\ targetLastEffect' = "none"
+    /\ targetLastEvent' = ev
+    /\ targetLastEventGen' = evGen
+    /\ targetLastEventPID' = evPID
+    /\ targetLastCoyoteActive' = coyote
+
+TargetReset ==
+    IF targetState \in {"running", "stopping"} THEN
+        TargetNoOp("reset", 0, 0, FALSE)
+    ELSE
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "reset"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+
+TargetRequestLaunch ==
+    IF targetState \in {"idle", "blocked", "failed"} THEN
+        LET allocated == targetNextGen IN
+        /\ RecordTargetPrev
+        /\ targetState' = "gating"
+        /\ targetActiveGen' = allocated
+        /\ targetNextGen' = TargetToggleGen(allocated)
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "beginDiagnosticsGate"
+        /\ targetLastEvent' = "requestLaunch"
+        /\ targetLastEventGen' = allocated
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("requestLaunch", 0, 0, FALSE)
+
+TargetGatePassed(gen) ==
+    IF targetState = "gating" /\ gen = targetActiveGen THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "launching"
+        /\ targetActiveGen' = targetActiveGen
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "launchTarget"
+        /\ targetLastEvent' = "gatePassed"
+        /\ targetLastEventGen' = gen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("gatePassed", gen, 0, FALSE)
+
+TargetGateBlocked(gen, reason) ==
+    IF targetState = "gating" /\ gen = targetActiveGen THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "blocked"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = reason
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "gateBlocked"
+        /\ targetLastEventGen' = gen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("gateBlocked", gen, 0, FALSE)
+
+TargetGateTimedOut(gen) ==
+    IF targetState = "gating" /\ gen = targetActiveGen THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "blocked"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "internetFailed"
+        /\ targetLastEffect' = "cancelDiagnosticsGate"
+        /\ targetLastEvent' = "gateTimedOut"
+        /\ targetLastEventGen' = gen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("gateTimedOut", gen, 0, FALSE)
+
+TargetLaunchSucceeded(gen, pid) ==
+    IF targetState = "launching" /\ gen = targetActiveGen THEN
+        IF pid \in TargetValidPIDs THEN
+            /\ RecordTargetPrev
+            /\ targetState' = "running"
+            /\ targetActiveGen' = 0
+            /\ targetNextGen' = targetNextGen
+            /\ targetPID' = pid
+            /\ targetBlockReason' = "none"
+            /\ targetLastEffect' = "none"
+            /\ targetLastEvent' = "launchSucceeded"
+            /\ targetLastEventGen' = gen
+            /\ targetLastEventPID' = pid
+            /\ targetLastCoyoteActive' = FALSE
+        ELSE
+            \* Fail-closed anti-vacuous PID guard (pid <= 0 -> failed, never running)
+            /\ RecordTargetPrev
+            /\ targetState' = "failed"
+            /\ targetActiveGen' = 0
+            /\ targetNextGen' = targetNextGen
+            /\ targetPID' = 0
+            /\ targetBlockReason' = "none"
+            /\ targetLastEffect' = "none"
+            /\ targetLastEvent' = "launchSucceeded"
+            /\ targetLastEventGen' = gen
+            /\ targetLastEventPID' = pid
+            /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("launchSucceeded", gen, pid, FALSE)
+
+TargetLaunchFailed(gen) ==
+    IF targetState = "launching" /\ gen = targetActiveGen THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "failed"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "launchFailed"
+        /\ targetLastEventGen' = gen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("launchFailed", gen, 0, FALSE)
+
+TargetLaunchTimedOut(gen) ==
+    IF targetState = "launching" /\ gen = targetActiveGen THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "failed"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "cancelLaunch"
+        /\ targetLastEvent' = "launchTimedOut"
+        /\ targetLastEventGen' = gen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("launchTimedOut", gen, 0, FALSE)
+
+TargetRequestStop(coyoteActive) ==
+    IF targetState = "running" /\ ~coyoteActive /\ targetPID \in TargetValidPIDs THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "stopping"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = targetPID
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "terminateManagedProcess"
+        /\ targetLastEvent' = "requestStop"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = targetPID
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("requestStop", 0, 0, coyoteActive)
+
+TargetStopCompleted(pid) ==
+    IF targetState = "stopping" /\ pid = targetPID THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "stopCompleted"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = pid
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("stopCompleted", 0, pid, FALSE)
+
+TargetStopFailed(pid) ==
+    IF targetState = "stopping" /\ pid = targetPID THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "running"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = targetPID
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "stopFailed"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = pid
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("stopFailed", 0, pid, FALSE)
+
+TargetStopTimedOut(pid) ==
+    IF targetState = "stopping" /\ pid = targetPID THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "running"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = targetPID
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "stopTimedOut"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = pid
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("stopTimedOut", 0, pid, FALSE)
+
+TargetProcessExited(pid) ==
+    IF targetState \in {"running", "stopping"} /\ pid = targetPID THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "processExited"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = pid
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("processExited", 0, pid, FALSE)
+
+TargetCancel ==
+    IF targetState = "gating" THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "cancelDiagnosticsGate"
+        /\ targetLastEvent' = "cancel"
+        /\ targetLastEventGen' = targetActiveGen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE IF targetState = "launching" THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "cancelLaunch"
+        /\ targetLastEvent' = "cancel"
+        /\ targetLastEventGen' = targetActiveGen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("cancel", 0, 0, FALSE)
+
+TargetInvalidate ==
+    IF targetState = "gating" THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "cancelDiagnosticsGate"
+        /\ targetLastEvent' = "invalidate"
+        /\ targetLastEventGen' = targetActiveGen
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE IF targetState = "blocked" THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "invalidate"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("invalidate", 0, 0, FALSE)
+
+TargetNext ==
+    \/ TargetReset
+    \/ TargetRequestLaunch
+    \/ \E g \in TargetGenerations : TargetGatePassed(g)
+    \/ \E g \in TargetGenerations, r \in BlockReasons : TargetGateBlocked(g, r)
+    \/ \E g \in TargetGenerations : TargetGateTimedOut(g)
+    \/ \E g \in TargetGenerations, p \in TargetCandidatePIDs : TargetLaunchSucceeded(g, p)
+    \/ \E g \in TargetGenerations : TargetLaunchFailed(g)
+    \/ \E g \in TargetGenerations : TargetLaunchTimedOut(g)
+    \/ \E c \in BOOLEAN : TargetRequestStop(c)
+    \/ \E p \in TargetCandidatePIDs : TargetStopCompleted(p)
+    \/ \E p \in TargetCandidatePIDs : TargetStopFailed(p)
+    \/ \E p \in TargetCandidatePIDs : TargetStopTimedOut(p)
+    \/ \E p \in TargetCandidatePIDs : TargetProcessExited(p)
+    \/ TargetCancel
+    \/ TargetInvalidate
+
+TargetSpec == TargetInit /\ [][TargetNext]_TargetVars
+
+TargetSafetyInvariant ==
+    /\ targetState \in TargetStates
+    /\ targetActiveGen \in ({0} \cup TargetGenerations)
+    /\ targetNextGen \in TargetGenerations
+    /\ targetPID \in ({0} \cup TargetValidPIDs)
+    /\ targetBlockReason \in (BlockReasons \cup {"none"})
+    /\ targetLastEffect \in TargetEffects
+    (* 1. Structural generation / PID / blockReason invariants *)
+    /\ ((targetState \in {"gating", "launching"}) <=> (targetActiveGen \in TargetGenerations))
+    /\ ((targetState \in {"running", "stopping"}) <=> (targetPID \in TargetValidPIDs))
+    /\ ((targetState = "blocked") <=> (targetBlockReason \in BlockReasons))
+    (* 2. Mandatory pre-launch gate (anti-bypass) & live-PID continuity *)
+    /\ ((targetState = "launching" /\ targetPrevState /= "launching")
+        => (targetPrevState = "gating" /\ targetLastEvent = "gatePassed" /\ targetLastEffect = "launchTarget"))
+    /\ ((targetState = "running" /\ targetPrevState /= "running")
+        => (   (targetPrevState = "launching" /\ targetLastEvent = "launchSucceeded" /\ targetPID \in TargetValidPIDs)
+            \/ (targetPrevState = "stopping" /\ targetLastEvent \in {"stopFailed", "stopTimedOut"} /\ targetPID = targetPrevPID /\ targetPID \in TargetValidPIDs)))
+    /\ ((targetPrevState = "launching" /\ targetLastEvent = "launchSucceeded" /\ targetLastEventGen = targetPrevActiveGen /\ targetLastEventPID = 0)
+        => (targetState = "failed" /\ targetPID = 0))
+    (* 3. 800ms Coyote Time guard & managed-PID-only graceful termination *)
+    /\ ((targetPrevState = "running" /\ targetLastEvent = "requestStop" /\ targetLastCoyoteActive)
+        => (targetState = "running" /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    /\ (targetLastEffect = "terminateManagedProcess"
+        => (targetPrevState = "running" /\ targetState = "stopping" /\ ~targetLastCoyoteActive /\ targetPID = targetPrevPID /\ targetPID \in TargetValidPIDs))
+    (* 4. Single-flight exclusion & stale generation / stale PID isolation *)
+    /\ ((targetPrevState \in {"gating", "launching", "running", "stopping"} /\ targetLastEvent = "requestLaunch")
+        => (targetState = targetPrevState /\ targetActiveGen = targetPrevActiveGen /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    /\ ((targetLastEvent \in {"gatePassed", "gateBlocked", "gateTimedOut", "launchSucceeded", "launchFailed", "launchTimedOut"}
+            /\ targetLastEventGen /= targetPrevActiveGen)
+        => (targetState = targetPrevState /\ targetActiveGen = targetPrevActiveGen /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    /\ ((targetLastEvent \in {"stopCompleted", "stopFailed", "stopTimedOut", "processExited"}
+            /\ targetLastEventPID /= targetPrevPID)
+        => (targetState = targetPrevState /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    (* 5. Config invalidation safety: never drops launching/running/stopping *)
+    /\ ((targetPrevState \in {"launching", "running", "stopping"} /\ targetLastEvent = "invalidate")
+        => (targetState = targetPrevState /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    (* 6. Live-PID preservation: reset and stop failure/timeout never drop a live managed PID *)
+    /\ ((targetPrevState \in {"running", "stopping"} /\ targetLastEvent = "reset")
+        => (targetState = targetPrevState /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    /\ ((targetPrevState = "stopping" /\ targetLastEvent \in {"stopFailed", "stopTimedOut"} /\ targetLastEventPID = targetPrevPID)
+        => (targetState = "running" /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+
 AllMachinesSafetyInvariant ==
     /\ GateSafetyInvariant
     /\ SidebarSafetyInvariant
@@ -1973,5 +2403,6 @@ AllMachinesSafetyInvariant ==
     /\ AppUpdateSafetyInvariant
     /\ DiagSafetyInvariant
     /\ CombinedCouplingInvariant
+    /\ TargetSafetyInvariant
 
 =============================================================================

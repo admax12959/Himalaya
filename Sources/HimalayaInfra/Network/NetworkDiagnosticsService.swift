@@ -5,20 +5,32 @@ import os
 /// Immutable input context for a 5-probe Antigravity network environment diagnostic run.
 public struct NetworkDiagnosticsContext: Sendable, Equatable, Hashable {
     public let config: ProxyConfig
+    public let target: AntigravityLaunchTarget
     public let sourceAppURL: URL?
     public let sourceBundleIdentifier: String?
     public let managedPID: Int32?
+    public let requireAppBundlePresence: Bool
+    public let discoveredAgyCLIPath: String?
+    public let cliManagedPID: Int32?
 
     public init(
         config: ProxyConfig,
+        target: AntigravityLaunchTarget = .app,
         sourceAppURL: URL? = nil,
         sourceBundleIdentifier: String? = nil,
-        managedPID: Int32? = nil
+        managedPID: Int32? = nil,
+        requireAppBundlePresence: Bool = false,
+        discoveredAgyCLIPath: String? = nil,
+        cliManagedPID: Int32? = nil
     ) {
         self.config = config
+        self.target = target
         self.sourceAppURL = sourceAppURL
         self.sourceBundleIdentifier = sourceBundleIdentifier
         self.managedPID = managedPID
+        self.requireAppBundlePresence = requireAppBundlePresence
+        self.discoveredAgyCLIPath = discoveredAgyCLIPath
+        self.cliManagedPID = cliManagedPID
     }
 }
 
@@ -106,7 +118,14 @@ public final class DirectBaselineCache: Sendable {
     }
 }
 
-/// Pure public-network & local read-only 5-probe diagnostic service for Antigravity direct launch.
+/// Pure public-network & local read-only 5-probe diagnostic service for Antigravity App & CLI launches.
+///
+/// Structured concurrency pipeline:
+/// - **Stage 1 (parallel)**: `P1 (local proxy handshake)` || `P4 (NO_PROXY & env policy)` || `P5 (target readiness: App bundle/conflict + CLI binary/terminal)`
+/// - **Stage 2 (parallel, gated on P1 success)**: `P2 (egress IP/region)` || `P3 (P3a gstatic || P3b googleapis)`
+///   If P1 fails (`.unreachable`, `.authRequired`, `.httpOnly`), P2 and P3 fail-closed as `.skipped` with
+///   zero upstream HTTP traffic and zero vacuous green.
+/// - Output rows are ALWAYS assembled deterministically in `DiagnosticProbeID.rawValue` order (0...4).
 ///
 /// Compliance & privacy guarantees:
 /// - Zero Antigravity private APIs, zero OAuth tokens, zero cookies, zero account credentials.
@@ -129,6 +148,8 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     ) async throws -> HTTPByteResponse
     public typealias DirectBaselineProvider = @Sendable () async throws -> DirectEgressBaseline?
     public typealias SystemProxyProvider = @Sendable () -> SystemProxySnapshot?
+    public typealias AppBundleValidator = @Sendable (URL) -> Bool
+    public typealias CLIReadinessProvider = @Sendable (NetworkDiagnosticsContext) -> AgyCLIReadinessReport
 
     public static let localProxyTimeoutMs: Int = 1500
     public static let highLatencyWarningThresholdMs: Int = 200
@@ -159,12 +180,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     public static let restrictedRegionCodes: Set<String> = [
         "CN", "HK", "MO", "RU", "BY", "CU", "IR", "KP", "SY"
     ]
-    public static let protectedNoProxyHosts: [String] = [
-        "googleapis.com",
-        "gstatic.com",
-        "google.com",
-        "antigravity.google"
-    ]
+    public static let protectedNoProxyHosts: [String] = AntigravityLaunchOverrides.protectedNoProxyHosts
 
     public static let sharedDirectBaselineCache = DirectBaselineCache(ttl: directBaselineCacheTTL)
 
@@ -196,6 +212,34 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         try await fetchDirectBaseline(
             cache: sharedDirectBaselineCache,
             httpTransport: defaultHTTPTransport
+        )
+    }
+
+    public static let defaultAppBundleValidator: AppBundleValidator = { bundleURL in
+        let fm = FileManager.default
+        var isDir: ObjCBool = false
+        guard fm.fileExists(atPath: bundleURL.path, isDirectory: &isDir),
+              isDir.boolValue,
+              let execURL = Bundle(url: bundleURL)?.executableURL
+        else {
+            return false
+        }
+        return fm.isExecutableFile(atPath: execURL.path)
+    }
+
+    /// Deterministic CLI readiness provider for injected/unit-test contexts (never scans host PATH unless passed explicitly).
+    public static let defaultCLIReadinessProvider: CLIReadinessProvider = { context in
+        AgyCLILauncher.checkReadiness(
+            config: context.config,
+            discoveredAgyCLIPath: context.discoveredAgyCLIPath
+        )
+    }
+
+    /// Production CLI readiness provider that falls back to read-only `AgyCLIDiscovery.discover()` when no path was pre-supplied.
+    public static let liveCLIReadinessProvider: CLIReadinessProvider = { context in
+        AgyCLILauncher.checkReadiness(
+            config: context.config,
+            discoveredAgyCLIPath: context.discoveredAgyCLIPath ?? AgyCLIDiscovery.discover()?.path
         )
     }
 
@@ -244,6 +288,8 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
     private let httpTransport: HTTPTransport
     private let directBaselineProvider: DirectBaselineProvider?
     private let systemProxyProvider: SystemProxyProvider
+    private let appBundleValidator: AppBundleValidator
+    private let cliReadinessProvider: CLIReadinessProvider
     private let logCenter: AppLogCenter
 
     public init(
@@ -252,6 +298,8 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         httpTransport: @escaping HTTPTransport = NetworkDiagnosticsService.defaultHTTPTransport,
         directBaselineProvider: DirectBaselineProvider? = nil,
         systemProxyProvider: @escaping SystemProxyProvider = { SystemProxyReader.readCurrent() },
+        appBundleValidator: @escaping AppBundleValidator = NetworkDiagnosticsService.defaultAppBundleValidator,
+        cliReadinessProvider: @escaping CLIReadinessProvider = NetworkDiagnosticsService.defaultCLIReadinessProvider,
         logCenter: AppLogCenter = .shared
     ) {
         self.conflictDetector = conflictDetector
@@ -259,11 +307,13 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         self.httpTransport = httpTransport
         self.directBaselineProvider = directBaselineProvider
         self.systemProxyProvider = systemProxyProvider
+        self.appBundleValidator = appBundleValidator
+        self.cliReadinessProvider = cliReadinessProvider
         self.logCenter = logCenter
     }
 
     /// Production configuration backed by live local proxy probing, raw SOCKS5h HTTPS transport,
-    /// macOS system proxy reader, and read-only host conflict inspection.
+    /// macOS system proxy reader, read-only host conflict inspection, and read-only CLI readiness probing.
     ///
     /// Privacy & topology hard rule: NEVER issues an unrequested direct (non-proxied) baseline probe
     /// by default — doing so both leaks local DNS / real ISP egress IP and falsely blocks bypass-router
@@ -275,11 +325,19 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
             httpTransport: defaultHTTPTransport,
             directBaselineProvider: nil,
             systemProxyProvider: { SystemProxyReader.readCurrent() },
+            appBundleValidator: defaultAppBundleValidator,
+            cliReadinessProvider: liveCLIReadinessProvider,
             logCenter: logCenter
         )
     }
 
-    // MARK: - Execution Pipeline
+    // MARK: - Execution Pipeline (2-Stage Structured Concurrency)
+
+    private enum Stage1Output: Sendable {
+        case probe1(DiagnosticProbeResult, LocalProxyOutcome)
+        case probe4(DiagnosticProbeResult)
+        case probe5(DiagnosticProbeResult)
+    }
 
     public func runDiagnostics(
         context: NetworkDiagnosticsContext,
@@ -293,106 +351,155 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         logCenter.info(
             category: .diagnostics,
             source: Self.logSource,
-            "Starting 5-probe network diagnostics for \(endpointSummary)"
+            "Starting parallel 5-probe network diagnostics for \(endpointSummary) (target=\(context.target.rawValue))"
         )
 
-        var results: [DiagnosticProbeResult] = []
-        results.reserveCapacity(NetworkDiagnosticsMachine.probeCount)
+        var orderedResults = [DiagnosticProbeResult?](repeating: nil, count: NetworkDiagnosticsMachine.probeCount)
+        var localProxyOutcome: LocalProxyOutcome = .unreachable(reason: "probe1 did not complete")
 
-        // Probe 1: Local proxy SOCKS5 / HTTP handshake & latency
-        try Task.checkCancellation()
-        await onProbeStarted(.localProxyHandshake)
-        let (probe1Result, localProxyOutcome) = try await runProbe1LocalProxyHandshake(config: context.config)
-        try Task.checkCancellation()
-        results.append(probe1Result)
-        await onProbeCompleted(probe1Result)
-
-        // Probes 2, 3, 4: Explicitly skipped in order if local proxy cannot route traffic, otherwise executed
-        switch localProxyOutcome {
-        case .unreachable(let reason):
-            let skipDetail = "Skipped because local proxy handshake failed (\(reason))"
-            for probe in [DiagnosticProbeID.egressGeo, .upstreamTLS, .dnsAndProtocolPolicy] {
+        // Stage 1 (parallel): P1 (local proxy handshake) || P4 (NO_PROXY & env policy) || P5 (target readiness)
+        let stage1Outputs = try await withThrowingTaskGroup(of: Stage1Output.self, returning: [Stage1Output].self) { group in
+            group.addTask {
                 try Task.checkCancellation()
-                await onProbeStarted(probe)
-                let skipped = DiagnosticProbeResult.skipped(
-                    probe: probe,
-                    summary: "依赖本地代理握手",
-                    detailLines: [skipDetail]
-                )
-                results.append(skipped)
-                await onProbeCompleted(skipped)
+                await onProbeStarted(.localProxyHandshake)
+                let (result, outcome) = try await self.runProbe1LocalProxyHandshake(config: context.config)
+                try Task.checkCancellation()
+                await onProbeCompleted(result)
+                return .probe1(result, outcome)
             }
 
-        case .authRequired:
-            let skipDetail = "Skipped because local SOCKS5 proxy requires authentication"
-            for probe in [DiagnosticProbeID.egressGeo, .upstreamTLS, .dnsAndProtocolPolicy] {
+            group.addTask {
                 try Task.checkCancellation()
-                await onProbeStarted(probe)
-                let skipped = DiagnosticProbeResult.skipped(
-                    probe: probe,
-                    summary: "依赖本地代理握手",
-                    detailLines: [skipDetail]
-                )
-                results.append(skipped)
-                await onProbeCompleted(skipped)
+                await onProbeStarted(.dnsAndProtocolPolicy)
+                let result = self.runProbe4DNSAndProtocolPolicy(context: context)
+                try Task.checkCancellation()
+                await onProbeCompleted(result)
+                return .probe4(result)
             }
 
-        case .directTransparent, .socksAvailable, .httpOnly:
-            let route: HTTPProxyRoute = {
-                switch localProxyOutcome {
-                case .directTransparent:
-                    return .systemProxy
-                case .httpOnly:
-                    return .appProxy(context.config, transport: .httpConnect)
-                case .socksAvailable, .authRequired, .unreachable:
-                    return .appProxy(context.config, transport: .socks5)
-                }
-            }()
+            group.addTask {
+                try Task.checkCancellation()
+                await onProbeStarted(.singleInstance)
+                let result = self.runProbe5TargetReadiness(context: context)
+                try Task.checkCancellation()
+                await onProbeCompleted(result)
+                return .probe5(result)
+            }
 
-            // Probe 2: Public egress IP & regional availability
-            try Task.checkCancellation()
-            await onProbeStarted(.egressGeo)
-            let probe2Result = try await runProbe2EgressGeo(
-                route: route,
-                isDirectTransparent: {
-                    if case .directTransparent = localProxyOutcome { return true }
-                    return false
-                }()
-            )
-            try Task.checkCancellation()
-            results.append(probe2Result)
-            await onProbeCompleted(probe2Result)
-
-            // Probe 3: Public HTTPS/TLS reachability
-            try Task.checkCancellation()
-            await onProbeStarted(.upstreamTLS)
-            let probe3Result = try await runProbe3UpstreamTLS(route: route)
-            try Task.checkCancellation()
-            results.append(probe3Result)
-            await onProbeCompleted(probe3Result)
-
-            // Probe 4: Local deterministic DNS & protocol leak policy check
-            try Task.checkCancellation()
-            await onProbeStarted(.dnsAndProtocolPolicy)
-            let probe4Result = runProbe4DNSAndProtocolPolicy(
-                context: context,
-                localProxyOutcome: localProxyOutcome
-            )
-            try Task.checkCancellation()
-            results.append(probe4Result)
-            await onProbeCompleted(probe4Result)
+            var collected: [Stage1Output] = []
+            collected.reserveCapacity(3)
+            for try await item in group {
+                collected.append(item)
+            }
+            return collected
         }
 
-        // Probe 5: Original Antigravity single-instance conflict inspection (ALWAYS runs)
+        for output in stage1Outputs {
+            switch output {
+            case .probe1(let result, let outcome):
+                orderedResults[DiagnosticProbeID.localProxyHandshake.rawValue] = result
+                localProxyOutcome = outcome
+            case .probe4(let result):
+                orderedResults[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue] = result
+            case .probe5(let result):
+                orderedResults[DiagnosticProbeID.singleInstance.rawValue] = result
+            }
+        }
+
         try Task.checkCancellation()
-        await onProbeStarted(.singleInstance)
-        let probe5Result = runProbe5SingleInstance(context: context)
+
+        // Stage 2 (parallel): P2 (egress IP/region) || P3 (P3a gstatic || P3b googleapis)
+        // Executed ONLY when P1 succeeded; otherwise P2 & P3 fail-closed as `.skipped` with zero upstream HTTP traffic.
+        switch localProxyOutcome {
+        case .unreachable(let reason):
+            try await emitFailClosedStage2Skipped(
+                detail: "Skipped because local proxy handshake failed (\(reason))",
+                orderedResults: &orderedResults,
+                onProbeStarted: onProbeStarted,
+                onProbeCompleted: onProbeCompleted
+            )
+
+        case .authRequired:
+            try await emitFailClosedStage2Skipped(
+                detail: "Skipped because local SOCKS5 proxy requires authentication",
+                orderedResults: &orderedResults,
+                onProbeStarted: onProbeStarted,
+                onProbeCompleted: onProbeCompleted
+            )
+
+        case .httpOnly:
+            try await emitFailClosedStage2Skipped(
+                detail: "Skipped because local proxy port is HTTP-only (SOCKS5 or mixed port required)",
+                orderedResults: &orderedResults,
+                onProbeStarted: onProbeStarted,
+                onProbeCompleted: onProbeCompleted
+            )
+
+        case .directTransparent, .socksAvailable:
+            let isDirectTransparent: Bool
+            let route: HTTPProxyRoute
+            switch localProxyOutcome {
+            case .directTransparent:
+                isDirectTransparent = true
+                route = .systemProxy
+            case .socksAvailable:
+                isDirectTransparent = false
+                route = .appProxy(context.config, transport: .socks5)
+            case .httpOnly, .authRequired, .unreachable:
+                isDirectTransparent = false
+                route = .appProxy(context.config, transport: .socks5)
+            }
+
+            let stage2Results = try await withThrowingTaskGroup(of: DiagnosticProbeResult.self, returning: [DiagnosticProbeResult].self) { group in
+                group.addTask {
+                    try Task.checkCancellation()
+                    await onProbeStarted(.egressGeo)
+                    let result = try await self.runProbe2EgressGeo(
+                        route: route,
+                        isDirectTransparent: isDirectTransparent
+                    )
+                    try Task.checkCancellation()
+                    await onProbeCompleted(result)
+                    return result
+                }
+
+                group.addTask {
+                    try Task.checkCancellation()
+                    await onProbeStarted(.upstreamTLS)
+                    let result = try await self.runProbe3UpstreamTLS(route: route)
+                    try Task.checkCancellation()
+                    await onProbeCompleted(result)
+                    return result
+                }
+
+                var collected: [DiagnosticProbeResult] = []
+                collected.reserveCapacity(2)
+                for try await result in group {
+                    collected.append(result)
+                }
+                return collected
+            }
+
+            for result in stage2Results {
+                orderedResults[result.probe.rawValue] = result
+            }
+        }
+
         try Task.checkCancellation()
-        results.append(probe5Result)
-        await onProbeCompleted(probe5Result)
+
+        // Deterministic 5-row output ordered strictly by `DiagnosticProbeID.rawValue` (0...4) with fail-closed fallback.
+        let results: [DiagnosticProbeResult] = DiagnosticProbeID.allCases.map { probe in
+            orderedResults[probe.rawValue] ?? DiagnosticProbeResult(
+                probe: probe,
+                severity: .fail,
+                summary: "检测项未完成",
+                detailLines: ["Fail-closed guard: missing probe result for \(probe)"],
+                blockReason: .internetFailed
+            )
+        }
 
         let elapsedMs = Self.elapsedMilliseconds(since: startClock)
-        let verdict = NetworkDiagnosticsMachine.reduceVerdict(from: results)
+        let verdict = NetworkDiagnosticsMachine.reduceVerdict(from: results, for: context.target)
 
         // Privacy hard rule: NEVER log plaintext egress IP; log region code & latencies only.
         let regionLog = results[DiagnosticProbeID.egressGeo.rawValue].egressCountryCode ?? "n/a"
@@ -400,7 +507,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         let p3LatencyLog = results[DiagnosticProbeID.upstreamTLS.rawValue].latencyMs.map { "\($0)ms" } ?? "n/a"
         let verdictLog = Self.verdictLogDescription(verdict)
         let summaryMessage =
-            "Diagnostics completed (\(verdictLog)) in \(elapsedMs)ms [endpoint=\(endpointSummary), proxy=\(p1LatencyLog), region=\(regionLog), tls=\(p3LatencyLog)]"
+            "Diagnostics completed (\(verdictLog)) in \(elapsedMs)ms [target=\(context.target.rawValue), endpoint=\(endpointSummary), proxy=\(p1LatencyLog), region=\(regionLog), tls=\(p3LatencyLog)]"
 
         switch verdict {
         case .ready:
@@ -416,6 +523,25 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
             endpointSummary: endpointSummary,
             elapsedMs: elapsedMs
         )
+    }
+
+    private func emitFailClosedStage2Skipped(
+        detail: String,
+        orderedResults: inout [DiagnosticProbeResult?],
+        onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+        onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+    ) async throws {
+        for probe in [DiagnosticProbeID.egressGeo, .upstreamTLS] {
+            try Task.checkCancellation()
+            await onProbeStarted(probe)
+            let skipped = DiagnosticProbeResult.skipped(
+                probe: probe,
+                summary: "依赖本地代理握手",
+                detailLines: [detail]
+            )
+            orderedResults[probe.rawValue] = skipped
+            await onProbeCompleted(skipped)
+        }
     }
 
     // MARK: - Probe 1: Local Proxy Handshake
@@ -786,16 +912,92 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         )
     }
 
-    // MARK: - Probe 3: Public HTTPS / TLS Reachability
+    // MARK: - Probe 3: Public HTTPS / TLS Reachability (Parallel P3a || P3b)
+
+    private enum UpstreamEndpointOutcome: Sendable {
+        case success(latencyMs: Int, detailLine: String)
+        case unexpectedStatus(statusCode: Int, detailLines: [String])
+        case networkError(detailLine: String)
+    }
 
     private func runProbe3UpstreamTLS(
         route: HTTPProxyRoute
     ) async throws -> DiagnosticProbeResult {
         let transportLabel = Self.describeRouteTransport(route)
-        var details: [String] = ["Transport: \(transportLabel)"]
 
-        // Step 1: GET https://connectivitycheck.gstatic.com/generate_204 (assert HTTP 204 + measure latency)
-        let gstaticLatencyMs: Int
+        // Run P3a (gstatic) and P3b (googleapis) concurrently with structured cancellation.
+        async let gstaticTask = probeGstaticGenerate204(route: route)
+        async let googleAPIsTask = probeGoogleAPIsGenerate204(route: route)
+
+        let (gstaticOutcome, googleAPIsOutcome) = try await (gstaticTask, googleAPIsTask)
+        try Task.checkCancellation()
+
+        var details: [String] = ["Transport: \(transportLabel)"]
+        switch gstaticOutcome {
+        case .success(_, let line):
+            details.append(line)
+        case .unexpectedStatus(_, let lines):
+            details.append(contentsOf: lines)
+        case .networkError(let line):
+            details.append(line)
+        }
+        switch googleAPIsOutcome {
+        case .success(_, let line):
+            details.append(line)
+        case .unexpectedStatus(_, let lines):
+            details.append(contentsOf: lines)
+        case .networkError(let line):
+            details.append(line)
+        }
+
+        switch gstaticOutcome {
+        case .unexpectedStatus(let statusCode, _):
+            return DiagnosticProbeResult(
+                probe: .upstreamTLS,
+                severity: .fail,
+                summary: "公共 HTTPS 连通性异常（HTTP \(statusCode)）",
+                detailLines: details,
+                blockReason: .internetFailed
+            )
+        case .networkError:
+            return DiagnosticProbeResult(
+                probe: .upstreamTLS,
+                severity: .fail,
+                summary: "公共 HTTPS / TLS 连通性检测失败",
+                detailLines: details,
+                blockReason: .internetFailed
+            )
+        case .success(let gstaticLatencyMs, _):
+            switch googleAPIsOutcome {
+            case .unexpectedStatus(let statusCode, _):
+                return DiagnosticProbeResult(
+                    probe: .upstreamTLS,
+                    severity: .fail,
+                    summary: "HTTPS / TLS 响应异常（HTTP \(statusCode)）",
+                    detailLines: details,
+                    blockReason: .internetFailed
+                )
+            case .networkError:
+                return DiagnosticProbeResult(
+                    probe: .upstreamTLS,
+                    severity: .fail,
+                    summary: "TLS 握手或上游 HTTPS 不可达",
+                    detailLines: details,
+                    blockReason: .internetFailed
+                )
+            case .success:
+                return DiagnosticProbeResult(
+                    probe: .upstreamTLS,
+                    severity: .pass,
+                    summary: "HTTPS / TLS 连通 · \(gstaticLatencyMs) ms",
+                    detailLines: details,
+                    latencyMs: gstaticLatencyMs
+                )
+            }
+        }
+    }
+
+    private func probeGstaticGenerate204(route: HTTPProxyRoute) async throws -> UpstreamEndpointOutcome {
         do {
             let start = ContinuousClock.now
             let response = try await httpTransport(
@@ -806,34 +1008,22 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 Self.httpRequestTimeout
             )
             let elapsed = Self.elapsedMilliseconds(since: start)
-            details.append("connectivitycheck.gstatic.com/generate_204: HTTP \(response.statusCode) (\(elapsed) ms)")
+            let line = "connectivitycheck.gstatic.com/generate_204: HTTP \(response.statusCode) (\(elapsed) ms)"
             guard response.statusCode == 204 else {
-                details.append("Expected HTTP 204 from connectivitycheck.gstatic.com/generate_204")
-                return DiagnosticProbeResult(
-                    probe: .upstreamTLS,
-                    severity: .fail,
-                    summary: "公共 HTTPS 连通性异常（HTTP \(response.statusCode)）",
-                    detailLines: details,
-                    blockReason: .internetFailed
+                return .unexpectedStatus(
+                    statusCode: response.statusCode,
+                    detailLines: [line, "Expected HTTP 204 from connectivitycheck.gstatic.com/generate_204"]
                 )
             }
-            gstaticLatencyMs = elapsed
+            return .success(latencyMs: elapsed, detailLine: line)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            details.append("connectivitycheck.gstatic.com/generate_204 error: \(Self.describeNetworkError(error))")
-            return DiagnosticProbeResult(
-                probe: .upstreamTLS,
-                severity: .fail,
-                summary: "公共 HTTPS / TLS 连通性检测失败",
-                detailLines: details,
-                blockReason: .internetFailed
-            )
+            return .networkError(detailLine: "connectivitycheck.gstatic.com/generate_204 error: \(Self.describeNetworkError(error))")
         }
+    }
 
-        try Task.checkCancellation()
-
-        // Step 2: GET https://www.googleapis.com/generate_204 (verify standard HTTPS/TLS handshake & reachability)
+    private func probeGoogleAPIsGenerate204(route: HTTPProxyRoute) async throws -> UpstreamEndpointOutcome {
         do {
             let start = ContinuousClock.now
             let response = try await httpTransport(
@@ -844,82 +1034,162 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 Self.httpRequestTimeout
             )
             let elapsed = Self.elapsedMilliseconds(since: start)
-            details.append("www.googleapis.com/generate_204: HTTP \(response.statusCode) (\(elapsed) ms)")
-
+            let line = "www.googleapis.com/generate_204: HTTP \(response.statusCode) (\(elapsed) ms)"
             guard (100...599).contains(response.statusCode) else {
-                details.append("Unexpected HTTP status code \(response.statusCode) from www.googleapis.com")
-                return DiagnosticProbeResult(
-                    probe: .upstreamTLS,
-                    severity: .fail,
-                    summary: "HTTPS / TLS 响应异常（HTTP \(response.statusCode)）",
-                    detailLines: details,
-                    blockReason: .internetFailed
+                return .unexpectedStatus(
+                    statusCode: response.statusCode,
+                    detailLines: [line, "Unexpected HTTP status code \(response.statusCode) from www.googleapis.com"]
                 )
             }
-
-            return DiagnosticProbeResult(
-                probe: .upstreamTLS,
-                severity: .pass,
-                summary: "HTTPS / TLS 连通 · \(gstaticLatencyMs) ms",
-                detailLines: details,
-                latencyMs: gstaticLatencyMs
-            )
+            return .success(latencyMs: elapsed, detailLine: line)
         } catch is CancellationError {
             throw CancellationError()
         } catch {
-            details.append("www.googleapis.com/generate_204 error: \(Self.describeNetworkError(error))")
-            return DiagnosticProbeResult(
-                probe: .upstreamTLS,
-                severity: .fail,
-                summary: "TLS 握手或上游 HTTPS 不可达",
-                detailLines: details,
-                blockReason: .internetFailed
-            )
+            return .networkError(detailLine: "www.googleapis.com/generate_204 error: \(Self.describeNetworkError(error))")
         }
     }
 
-    // MARK: - Probe 4: Local Deterministic DNS & Protocol Policy
+    // MARK: - Probe 4: Local Deterministic NO_PROXY, Launch Overrides & Protocol Policy
 
     private func runProbe4DNSAndProtocolPolicy(
-        context: NetworkDiagnosticsContext,
-        localProxyOutcome: LocalProxyOutcome
+        context: NetworkDiagnosticsContext
     ) -> DiagnosticProbeResult {
         let config = context.config
+        let systemProxy = systemProxyProvider()
+        let systemProxySummary: String
+        if let systemProxy {
+            let socksStr = systemProxy.socksPort.map(String.init) ?? "off"
+            let httpStr = systemProxy.httpPort.map(String.init) ?? "off"
+            let httpsStr = systemProxy.httpsPort.map(String.init) ?? "off"
+            systemProxySummary =
+                "host=\(systemProxy.host), mode=\(systemProxy.portMode.rawValue), socks=\(socksStr), http=\(httpStr), https=\(httpsStr)"
+        } else {
+            systemProxySummary = "none configured (not required)"
+        }
+
+        // Validate proxy endpoint fields first
+        do {
+            try config.validate()
+        } catch {
+            return DiagnosticProbeResult(
+                probe: .dnsAndProtocolPolicy,
+                severity: .fail,
+                summary: "无法生成直启代理参数",
+                detailLines: [
+                    "ProxyConfig validation failed: \(error)",
+                    "macOS system proxy snapshot: \(systemProxySummary)"
+                ],
+                blockReason: .unreachable
+            )
+        }
+
+        // Evaluate custom overrides & NO_PROXY policy deterministically (fail-closed on protected flag/env/NO_PROXY conflicts)
+        let matcher = NoProxyMatcher(raw: config.noProxy)
+        let offendingNoProxyMatches = config.routingMode == .externalProxy
+            ? Self.findOffendingNoProxyRules(matcher: matcher)
+            : []
+        let overrideIssues = Self.targetRelevantOverrideIssues(for: context)
+
+        if !offendingNoProxyMatches.isEmpty || !overrideIssues.isEmpty {
+            var details: [String] = [
+                "Routing mode: \(config.routingMode.rawValue)",
+                "Target: \(context.target.rawValue)",
+                "NO_PROXY rules: \(matcher.rules.count)",
+                "macOS system proxy snapshot: \(systemProxySummary)"
+            ]
+            for conflict in offendingNoProxyMatches {
+                details.append("NO_PROXY conflict: \(conflict)")
+            }
+            for issue in overrideIssues {
+                details.append("Launch override violation: \(DirectOriginalEngineError.describeOverrideError(issue))")
+            }
+
+            var failedItems: [String] = []
+            if !offendingNoProxyMatches.isEmpty {
+                failedItems.append("NO_PROXY 误覆盖关键域名")
+            }
+            if !overrideIssues.isEmpty {
+                failedItems.append("自定义启动参数与受保护代理策略冲突")
+            }
+            return DiagnosticProbeResult(
+                probe: .dnsAndProtocolPolicy,
+                severity: .fail,
+                summary: failedItems.joined(separator: "、"),
+                detailLines: details,
+                blockReason: .policyViolation
+            )
+        }
+
         let engine = DirectOriginalEngine()
         let launchArguments: [String]
         let launchEnvironment: [String: String]
         let planSource: String
 
-        if let sourceAppURL = context.sourceAppURL,
-           let plan = try? engine.prepareLaunchPlan(sourceAppURL: sourceAppURL, config: config)
-        {
-            launchArguments = plan.arguments
-            launchEnvironment = plan.environment
-            planSource = "DirectOriginalEngine.prepareLaunchPlan"
-        } else if let params = try? DirectOriginalEngine.buildLaunchParameters(config: config) {
-            launchArguments = params.arguments
-            launchEnvironment = params.environment
-            planSource = "DirectOriginalEngine.buildLaunchParameters"
-        } else {
+        do {
+            if context.target == .cli {
+                let env = try DirectOriginalEngine.buildProxyEnvironment(config: config)
+                launchArguments = []
+                launchEnvironment = env
+                planSource = "DirectOriginalEngine.buildProxyEnvironment"
+            } else if let sourceAppURL = context.sourceAppURL,
+                      let plan = try? engine.prepareLaunchPlan(sourceAppURL: sourceAppURL, config: config)
+            {
+                launchArguments = plan.arguments
+                launchEnvironment = plan.environment
+                planSource = "DirectOriginalEngine.prepareLaunchPlan"
+            } else {
+                let params = try DirectOriginalEngine.buildLaunchParameters(config: config)
+                launchArguments = params.arguments
+                launchEnvironment = params.environment
+                planSource = "DirectOriginalEngine.buildLaunchParameters"
+            }
+        } catch let engineError as DirectOriginalEngineError {
+            let blockReason: LaunchBlockReason = {
+                switch engineError {
+                case .invalidProxyConfiguration, .missingBundleExecutable:
+                    return .unreachable
+                case .invalidLaunchOverrides:
+                    return .policyViolation
+                }
+            }()
+            return DiagnosticProbeResult(
+                probe: .dnsAndProtocolPolicy,
+                severity: .fail,
+                summary: engineError.localizedDescription,
+                detailLines: [
+                    "DirectOriginalEngine rejected launch parameters: \(engineError.localizedDescription)",
+                    "macOS system proxy snapshot: \(systemProxySummary)"
+                ],
+                blockReason: blockReason
+            )
+        } catch {
             return DiagnosticProbeResult(
                 probe: .dnsAndProtocolPolicy,
                 severity: .fail,
                 summary: "无法生成直启代理参数",
-                detailLines: ["DirectOriginalEngine failed validating proxy config"],
+                detailLines: [
+                    "DirectOriginalEngine failed: \(error.localizedDescription)",
+                    "macOS system proxy snapshot: \(systemProxySummary)"
+                ],
                 blockReason: .unreachable
             )
         }
 
-        if case .directTransparent = localProxyOutcome {
+        if config.routingMode == .direct {
+            let hasManagedProxyEnv = launchEnvironment.keys.contains {
+                AntigravityLaunchOverrides.isProtectedEnvironmentKey($0)
+            }
+            let hasProxyServerArg = launchArguments.contains { $0.hasPrefix("--proxy-server=") }
+            let noLocalProxyInjected = !hasManagedProxyEnv && !hasProxyServerArg
             let hasDisableQUIC = launchArguments.contains("--disable-quic")
             let hasWebRTCDisable = launchArguments.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-            let noLocalProxyInjected = launchEnvironment.isEmpty && !launchArguments.contains(where: { $0.hasPrefix("--proxy-server=") })
-            let udpOK = !config.blockUDP || (hasDisableQUIC && hasWebRTCDisable)
+            let udpOK = (context.target == .cli) || !config.blockUDP || (hasDisableQUIC && hasWebRTCDisable)
             let details: [String] = [
                 "Plan source: \(planSource)",
                 "Routing mode: direct / transparent gateway (zero local proxy flags injected)",
                 "[1/2] Clean direct launch plan: \(noLocalProxyInjected ? "PASS" : "FAIL")",
-                "[2/2] UDP/QUIC policy: \(udpOK ? "PASS" : "FAIL") (blockUDP=\(config.blockUDP), --disable-quic=\(hasDisableQUIC), WebRTC policy=\(hasWebRTCDisable))"
+                "[2/2] UDP/QUIC policy: \(udpOK ? "PASS" : "FAIL") (blockUDP=\(config.blockUDP), --disable-quic=\(hasDisableQUIC), WebRTC policy=\(hasWebRTCDisable))",
+                "macOS system proxy snapshot: \(systemProxySummary)"
             ]
             if !noLocalProxyInjected {
                 return DiagnosticProbeResult(
@@ -930,7 +1200,7 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                     blockReason: .policyViolation
                 )
             }
-            if !config.blockUDP {
+            if !config.blockUDP && context.target == .app {
                 return DiagnosticProbeResult(
                     probe: .dnsAndProtocolPolicy,
                     severity: .warn,
@@ -946,36 +1216,20 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
             )
         }
 
-        let probe1SocksConfirmed: Bool
-        let probe1HTTPOnly: Bool
-        switch localProxyOutcome {
-        case .socksAvailable:
-            probe1SocksConfirmed = true
-            probe1HTTPOnly = false
-        case .httpOnly:
-            probe1SocksConfirmed = false
-            probe1HTTPOnly = true
-        case .directTransparent, .authRequired, .unreachable:
-            probe1SocksConfirmed = false
-            probe1HTTPOnly = false
-        }
-
-        // Sub-check 1: ALL_PROXY / all_proxy use socks5h://, Chromium --host-resolver-rules blocks local DNS, & Probe 1 confirmed SOCKS5
+        // Sub-check 1: ALL_PROXY / all_proxy use socks5h://, and Chromium --host-resolver-rules blocks local DNS (for App)
         let allProxyUpper = launchEnvironment["ALL_PROXY"] ?? ""
         let allProxyLower = launchEnvironment["all_proxy"] ?? ""
         let hasSocks5hEnv = allProxyUpper.hasPrefix("socks5h://") && allProxyLower.hasPrefix("socks5h://")
         let expectedResolverRule = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE \(config.normalizedHost)"
-        let hasHostResolverRule = launchArguments.contains(expectedResolverRule)
-        let subcheck1OK = hasSocks5hEnv && hasHostResolverRule && probe1SocksConfirmed
+        let hasHostResolverRule = (context.target == .cli) || launchArguments.contains(expectedResolverRule)
+        let subcheck1OK = hasSocks5hEnv && hasHostResolverRule
 
-        // Sub-check 2: blockUDP enabled & Chromium QUIC/WebRTC UDP leak-prevention flags present
+        // Sub-check 2: blockUDP enabled & Chromium QUIC/WebRTC UDP leak-prevention flags present (App only; CLI is HTTP/SOCKS env)
         let hasDisableQUIC = launchArguments.contains("--disable-quic")
         let hasWebRTCDisable = launchArguments.contains("--force-webrtc-ip-handling-policy=disable_non_proxied_udp")
-        let subcheck2OK = config.blockUDP && hasDisableQUIC && hasWebRTCDisable
+        let subcheck2OK = (context.target == .cli) || (config.blockUDP && hasDisableQUIC && hasWebRTCDisable)
 
         // Sub-check 3: NoProxyMatcher must not accidentally match critical Google domains, wildcard "*", or catch-all CIDRs
-        let matcher = NoProxyMatcher(raw: config.noProxy)
-        let offendingNoProxyMatches = Self.findOffendingNoProxyRules(matcher: matcher)
         let subcheck3OK = offendingNoProxyMatches.isEmpty
 
         // Sub-check 4: Protocol-appropriate Node/HTTP proxy env vars
@@ -988,39 +1242,16 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
                 && launchEnvironment["HTTP_PROXY"] == nil
                 && launchEnvironment["HTTPS_PROXY"] == nil
         }
-        let systemProxy = systemProxyProvider()
-        let systemProxySummary: String
-        if let systemProxy {
-            let socksStr = systemProxy.socksPort.map(String.init) ?? "off"
-            let httpStr = systemProxy.httpPort.map(String.init) ?? "off"
-            let httpsStr = systemProxy.httpsPort.map(String.init) ?? "off"
-            systemProxySummary =
-                "host=\(systemProxy.host), mode=\(systemProxy.portMode.rawValue), socks=\(socksStr), http=\(httpStr), https=\(httpsStr)"
-        } else {
-            systemProxySummary = "none configured (not required)"
-        }
 
-        var details: [String] = [
+        let details: [String] = [
             "Plan source: \(planSource)",
-            "[1/4] Remote DNS (socks5h + host-resolver-rules): \(subcheck1OK ? "PASS" : "FAIL") (ALL_PROXY=\(allProxyUpper), hostResolverRule=\(hasHostResolverRule), probe1Socks=\(probe1SocksConfirmed))",
+            "[1/4] Remote DNS (socks5h + host-resolver-rules): \(subcheck1OK ? "PASS" : "FAIL") (ALL_PROXY=\(allProxyUpper), hostResolverRule=\(hasHostResolverRule))",
             "[2/4] UDP/QUIC block: \(subcheck2OK ? "PASS" : "FAIL") (blockUDP=\(config.blockUDP), --disable-quic=\(hasDisableQUIC), WebRTC policy=\(hasWebRTCDisable))",
             "[3/4] NO_PROXY scope: \(subcheck3OK ? "PASS" : "FAIL") (rules=\(matcher.rules.count))",
             "[4/4] Node/HTTP env policy: \(hasNodeEnvProxy ? "PASS" : "FAIL") (mode=\(config.portMode.rawValue), NODE_USE_ENV_PROXY=\(launchEnvironment["NODE_USE_ENV_PROXY"] ?? "unset"))",
             "macOS system proxy snapshot: \(systemProxySummary)"
         ]
-        for conflict in offendingNoProxyMatches {
-            details.append("NO_PROXY conflict: \(conflict)")
-        }
 
-        if probe1HTTPOnly {
-            return DiagnosticProbeResult(
-                probe: .dnsAndProtocolPolicy,
-                severity: .fail,
-                summary: "仅检测到 HTTP 代理端口（Antigravity 直启需要 SOCKS5 或混合端口）",
-                detailLines: details,
-                blockReason: .httpOnlyPort
-            )
-        }
         if !subcheck1OK {
             return DiagnosticProbeResult(
                 probe: .dnsAndProtocolPolicy,
@@ -1060,11 +1291,102 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         )
     }
 
-    // MARK: - Probe 5: Single-Instance Conflict Check
+    private static func targetRelevantOverrideIssues(
+        for context: NetworkDiagnosticsContext
+    ) -> [AntigravityLaunchOverrideValidationError] {
+        let overrides = context.config.launchOverrides
+        var issues: [AntigravityLaunchOverrideValidationError] = []
 
-    private func runProbe5SingleInstance(
+        do throws(AntigravityLaunchOverrideValidationError) {
+            _ = try overrides.validatedEnvironment()
+        } catch {
+            issues.append(error)
+        }
+
+        switch context.target {
+        case .app:
+            do throws(AntigravityLaunchOverrideValidationError) {
+                _ = try overrides.validatedAppArguments()
+            } catch {
+                issues.append(error)
+            }
+        case .cli:
+            do throws(AntigravityLaunchOverrideValidationError) {
+                _ = try overrides.normalizedCustomAgyPath()
+            } catch {
+                issues.append(error)
+            }
+            do throws(AntigravityLaunchOverrideValidationError) {
+                _ = try overrides.validatedAgyArguments()
+            } catch {
+                issues.append(error)
+            }
+        }
+        return issues
+    }
+
+    // MARK: - Probe 5: Dual-Target Readiness Check (App Bundle/Conflict + CLI Executable/Terminal)
+
+    private struct TargetEvaluation: Sendable {
+        let status: DiagnosticTargetProbeStatus
+        let severity: DiagnosticProbeSeverity
+        let summary: String
+        let detailLines: [String]
+        let blockReason: LaunchBlockReason?
+    }
+
+    private func runProbe5TargetReadiness(
         context: NetworkDiagnosticsContext
     ) -> DiagnosticProbeResult {
+        let appEval = evaluateAppTargetReadiness(context: context)
+        let cliEval = evaluateCLITargetReadiness(context: context)
+        let readiness = DiagnosticTargetReadiness(app: appEval.status, cli: cliEval.status)
+
+        switch context.target {
+        case .app:
+            return DiagnosticProbeResult(
+                probe: .singleInstance,
+                severity: appEval.severity,
+                summary: appEval.summary,
+                detailLines: appEval.detailLines + cliEval.detailLines,
+                blockReason: appEval.blockReason,
+                targetReadiness: readiness
+            )
+        case .cli:
+            return DiagnosticProbeResult(
+                probe: .singleInstance,
+                severity: cliEval.severity,
+                summary: cliEval.summary,
+                detailLines: cliEval.detailLines + appEval.detailLines,
+                blockReason: cliEval.blockReason,
+                targetReadiness: readiness
+            )
+        }
+    }
+
+    private func evaluateAppTargetReadiness(
+        context: NetworkDiagnosticsContext
+    ) -> TargetEvaluation {
+        if let sourceAppURL = context.sourceAppURL {
+            if !appBundleValidator(sourceAppURL) {
+                return TargetEvaluation(
+                    status: .fail(.targetUnavailable),
+                    severity: .fail,
+                    summary: "未找到有效的 Antigravity.app 可执行文件",
+                    detailLines: ["[App] Invalid or missing executable bundle at \(sourceAppURL.path)"],
+                    blockReason: .targetUnavailable
+                )
+            }
+        } else if context.requireAppBundlePresence {
+            return TargetEvaluation(
+                status: .fail(.targetUnavailable),
+                severity: .fail,
+                summary: "未检测到已安装的 Antigravity.app",
+                detailLines: ["[App] No installed Antigravity.app bundle selected"],
+                blockReason: .targetUnavailable
+            )
+        }
+
         let conflictResult = conflictDetector.detect(
             sourceAppURL: context.sourceAppURL,
             bundleIdentifier: context.sourceBundleIdentifier,
@@ -1073,33 +1395,77 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
 
         switch conflictResult.status {
         case .clear:
-            return DiagnosticProbeResult(
-                probe: .singleInstance,
+            return TargetEvaluation(
+                status: .pass,
                 severity: .pass,
                 summary: "可启动",
-                detailLines: ["No conflicting Antigravity instance detected"]
+                detailLines: ["[App] No conflicting Antigravity instance detected"],
+                blockReason: nil
             )
 
         case .managedInstanceRunning(let pid):
-            return DiagnosticProbeResult(
-                probe: .singleInstance,
+            return TargetEvaluation(
+                status: .pass,
                 severity: .pass,
                 summary: "运行中 · PID \(pid) · 已携带代理参数",
-                detailLines: ["Tracked direct-launch Antigravity instance active (PID \(pid)); zero external conflict"]
+                detailLines: ["[App] Tracked direct-launch Antigravity instance active (PID \(pid)); zero external conflict"],
+                blockReason: nil
             )
 
         case .externalConflict(let detail):
-            return DiagnosticProbeResult(
-                probe: .singleInstance,
+            return TargetEvaluation(
+                status: .fail(.originalAppRunning),
                 severity: .fail,
                 summary: "检测到原版 Antigravity 正在运行（PID \(detail.pid)）",
                 detailLines: [
-                    "Conflict source: \(detail.summary)",
+                    "[App] Conflict source: \(detail.summary)",
                     "Please quit Antigravity (⌘Q) and re-run diagnostics before launching"
                 ],
                 blockReason: .originalAppRunning
             )
         }
+    }
+
+    private func evaluateCLITargetReadiness(
+        context: NetworkDiagnosticsContext
+    ) -> TargetEvaluation {
+        // App single-instance conflict MUST NEVER block CLI readiness.
+        let cliReport = cliReadinessProvider(context)
+        let activeCLIPID: Int32? = context.cliManagedPID.flatMap { pid in
+            conflictDetector.isPIDRunning(pid) ? pid : nil
+        }
+
+        if cliReport.isReady {
+            let terminalName = cliReport.resolvedTerminalURL?.lastPathComponent ?? cliReport.terminalPreference.rawValue
+            let execLabel = cliReport.executablePath ?? "agy"
+            if let activeCLIPID {
+                return TargetEvaluation(
+                    status: .pass,
+                    severity: .pass,
+                    summary: "CLI 运行中 · PID \(activeCLIPID)",
+                    detailLines: ["[CLI] Tracked agy CLI session active (PID \(activeCLIPID)); executable=\(execLabel), terminal=\(terminalName)"],
+                    blockReason: nil
+                )
+            }
+            return TargetEvaluation(
+                status: .pass,
+                severity: .pass,
+                summary: "CLI 可启动",
+                detailLines: ["[CLI] agy executable ready (\(execLabel)); terminal=\(terminalName)"],
+                blockReason: nil
+            )
+        }
+
+        let failureSummary = cliReport.failureSummary ?? "CLI 启动目标不可用"
+        let execDesc = cliReport.executablePath ?? "none"
+        let terminalDesc = cliReport.resolvedTerminalURL?.lastPathComponent ?? "missing(\(cliReport.terminalPreference.rawValue))"
+        return TargetEvaluation(
+            status: .fail(.targetUnavailable),
+            severity: .fail,
+            summary: failureSummary,
+            detailLines: ["[CLI] Unavailable: \(failureSummary) (executable=\(execDesc), terminal=\(terminalDesc))"],
+            blockReason: .targetUnavailable
+        )
     }
 
     // MARK: - Pure Parsing, Formatting & Privacy Masking Helpers

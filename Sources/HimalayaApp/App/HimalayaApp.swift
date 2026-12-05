@@ -16,6 +16,7 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     private var policyMachine = AppPresentationPolicyMachine(initialState: .dockAndMenuBar)
     private var statusBarController: StatusBarController?
+    private weak var proxySentinelViewModel: ProxySentinelViewModel?
     private weak var antigravityViewModel: AntigravityViewModel?
     private weak var appUpdateViewModel: AppUpdateViewModel?
     private var onReopenMainWindow: (() -> Void)?
@@ -62,7 +63,8 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         let isPoweringOff = (terminationPowerState == .poweringOff)
-        // Only cancels pending Himalaya diagnostics/installer tasks; NEVER terminates user's original Antigravity.app.
+        // Only cancels pending Himalaya diagnostics/installer/sentinel tasks; NEVER terminates user's original Antigravity.app.
+        proxySentinelViewModel?.shutdown()
         antigravityViewModel?.handleApplicationWillTerminate()
         appUpdateViewModel?.handleApplicationWillTerminate(isSystemPoweringOff: isPoweringOff)
         AppLogCenter.shared.info(
@@ -96,11 +98,14 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
     func configure(
         preferencesController: AppPreferencesController,
         proxyHubViewModel: ProxyHubViewModel,
+        proxySentinelViewModel: ProxySentinelViewModel,
         antigravityViewModel: AntigravityViewModel,
         appUpdateViewModel: AppUpdateViewModel,
-        onReopenMainWindow: @escaping () -> Void
+        onReopenMainWindow: @escaping () -> Void,
+        onOpenProxyConfig: @escaping () -> Void
     ) {
         self.onReopenMainWindow = onReopenMainWindow
+        self.proxySentinelViewModel = proxySentinelViewModel
         self.antigravityViewModel = antigravityViewModel
         self.appUpdateViewModel = appUpdateViewModel
         guard !isConfigured else { return }
@@ -110,14 +115,23 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             menuBarEnabled: preferencesController.menuBarEnabled,
             mainWindowVisible: hasVisibleMainWindow()
         )
-        statusBarController = StatusBarController(
+        let controller = StatusBarController(
             preferencesController: preferencesController,
             proxyHubViewModel: proxyHubViewModel,
+            proxySentinelViewModel: proxySentinelViewModel,
             antigravityViewModel: antigravityViewModel,
             onOpenMainWindow: { [weak self] in
                 self?.requestReopenMainWindow()
+            },
+            onOpenProxyConfig: { [weak self] in
+                self?.requestReopenMainWindow()
+                onOpenProxyConfig()
             }
         )
+        statusBarController = controller
+        proxySentinelViewModel.onAlertSnapshotChanged = { [weak controller] snapshot in
+            controller?.updateAlertAppearance(snapshot)
+        }
         preferencesController.onMenuBarEnabledChanged = { [weak self] enabled in
             self?.handleMenuBarPreferenceChanged(enabled)
         }
@@ -230,6 +244,7 @@ public struct HimalayaDesktopApp: App {
 
     @State private var preferencesController: AppPreferencesController
     @State private var proxyHubViewModel: ProxyHubViewModel
+    @State private var proxySentinelViewModel: ProxySentinelViewModel
     @State private var antigravityViewModel: AntigravityViewModel
     @State private var usageViewModel: UsageViewModel
     @State private var logsViewModel: LogsViewModel
@@ -244,6 +259,14 @@ public struct HimalayaDesktopApp: App {
         let prefs = AppPreferencesController(paths: paths)
         let l10nProvider: @MainActor () -> L10n = { prefs.l10n }
         let proxyVM = ProxyHubViewModel(paths: paths, l10nProvider: l10nProvider)
+        let sentinelVM = ProxySentinelViewModel(
+            proxyHub: proxyVM,
+            preferencesController: prefs,
+            paths: paths,
+            probeService: ProxySentinelProbeService.live(),
+            enableIO: true,
+            autoStartTasks: true
+        )
         let diagnosticsService = NetworkDiagnosticsService(
             conflictDetector: .live(),
             proxyProbe: { config, timeoutMs in
@@ -275,8 +298,9 @@ public struct HimalayaDesktopApp: App {
         proxyVM.onProbeCompleted = { [weak updateVM] report in
             updateVM?.handleProxyHealthUpdated(report)
         }
-        proxyVM.onConfigChanged = { [weak agVM] in
+        proxyVM.onConfigChanged = { [weak agVM, weak sentinelVM] in
             agVM?.handleProxyConfigChanged()
+            sentinelVM?.handleProxyConfigChanged()
         }
         prefs.onUpdatePreferencesChanged = { [weak updateVM] in
             updateVM?.handleUpdatePreferencesChanged()
@@ -284,11 +308,18 @@ public struct HimalayaDesktopApp: App {
         prefs.onUsageRefreshIntervalChanged = { [weak usageVM] interval in
             usageVM?.handleExternalRefreshIntervalChanged(interval)
         }
+        prefs.onProxyMonitorIntervalChanged = { [weak sentinelVM] interval in
+            sentinelVM?.handleMonitorIntervalChanged(interval)
+        }
+        prefs.onMuteTimezoneMismatchAlertChanged = { [weak sentinelVM] muted in
+            sentinelVM?.handleTimezoneMuteChanged(muted)
+        }
         prefs.onLogLevelChanged = { [weak logsVM] level in
             logsVM?.handleExternalLogLevelChanged(level)
         }
         _preferencesController = State(initialValue: prefs)
         _proxyHubViewModel = State(initialValue: proxyVM)
+        _proxySentinelViewModel = State(initialValue: sentinelVM)
         _antigravityViewModel = State(initialValue: agVM)
         _usageViewModel = State(initialValue: usageVM)
         _logsViewModel = State(initialValue: logsVM)
@@ -300,6 +331,7 @@ public struct HimalayaDesktopApp: App {
             MainWorkspaceRootView(
                 preferencesController: preferencesController,
                 proxyHubViewModel: proxyHubViewModel,
+                proxySentinelViewModel: proxySentinelViewModel,
                 antigravityViewModel: antigravityViewModel,
                 usageViewModel: usageViewModel,
                 logsViewModel: logsViewModel,
@@ -310,17 +342,24 @@ public struct HimalayaDesktopApp: App {
                 appDelegate.configure(
                     preferencesController: preferencesController,
                     proxyHubViewModel: proxyHubViewModel,
+                    proxySentinelViewModel: proxySentinelViewModel,
                     antigravityViewModel: antigravityViewModel,
-                    appUpdateViewModel: appUpdateViewModel
-                ) {
-                    openWindow(id: "main")
-                }
+                    appUpdateViewModel: appUpdateViewModel,
+                    onReopenMainWindow: {
+                        openWindow(id: "main")
+                    },
+                    onOpenProxyConfig: {
+                        navigationState.select(.proxy)
+                        proxySentinelViewModel.openConfigSheet()
+                    }
+                )
                 appDelegate.handleMainWindowShown()
                 preferencesController.applyAppearanceIfNeeded()
                 guard !hasBootstrapped else { return }
                 hasBootstrapped = true
                 Task {
                     await proxyHubViewModel.bootstrap()
+                    await proxySentinelViewModel.bootstrap()
                     await antigravityViewModel.bootstrap()
                     appUpdateViewModel.handleAppBootstrapFinished()
                 }
