@@ -58,6 +58,38 @@ public enum DiagnosticVerdict: Sendable, Equatable, Hashable {
     }
 }
 
+/// Per-target fail-closed readiness outcome for Probe 5 (`.singleInstance`).
+/// Only `.pass` permits launch; `.fail(reason)` and `.skipped` both fail closed.
+public enum DiagnosticTargetProbeStatus: Sendable, Equatable, Hashable {
+    case pass
+    case fail(LaunchBlockReason)
+    case skipped
+}
+
+/// Independent dual-target Probe 5 readiness breakdown so an external `App` single-instance
+/// conflict never blocks `CLI`, and missing `agy`/terminal never blocks `App`.
+public struct DiagnosticTargetReadiness: Sendable, Equatable, Hashable {
+    public let app: DiagnosticTargetProbeStatus
+    public let cli: DiagnosticTargetProbeStatus
+
+    public init(
+        app: DiagnosticTargetProbeStatus,
+        cli: DiagnosticTargetProbeStatus
+    ) {
+        self.app = app
+        self.cli = cli
+    }
+
+    public subscript(target: AntigravityLaunchTarget) -> DiagnosticTargetProbeStatus {
+        switch target {
+        case .app:
+            return app
+        case .cli:
+            return cli
+        }
+    }
+}
+
 /// Immutable result payload for one completed (or explicitly skipped) diagnostic probe.
 public struct DiagnosticProbeResult: Sendable, Equatable, Hashable {
     public let probe: DiagnosticProbeID
@@ -68,6 +100,8 @@ public struct DiagnosticProbeResult: Sendable, Equatable, Hashable {
     public let egressIP: String?
     public let egressCountryCode: String?
     public let blockReason: LaunchBlockReason?
+    /// Optional target-scoped readiness breakdown (primarily populated on Probe 5 `.singleInstance`).
+    public let targetReadiness: DiagnosticTargetReadiness?
 
     public init(
         probe: DiagnosticProbeID,
@@ -77,7 +111,8 @@ public struct DiagnosticProbeResult: Sendable, Equatable, Hashable {
         latencyMs: Int? = nil,
         egressIP: String? = nil,
         egressCountryCode: String? = nil,
-        blockReason: LaunchBlockReason? = nil
+        blockReason: LaunchBlockReason? = nil,
+        targetReadiness: DiagnosticTargetReadiness? = nil
     ) {
         self.probe = probe
         self.severity = severity
@@ -87,6 +122,7 @@ public struct DiagnosticProbeResult: Sendable, Equatable, Hashable {
         self.egressIP = egressIP
         self.egressCountryCode = egressCountryCode
         self.blockReason = blockReason
+        self.targetReadiness = targetReadiness
     }
 
     /// Convenience factory for explicitly skipped probes (e.g. probes 2/3/4 when probe 1 is unreachable).
@@ -131,6 +167,10 @@ public struct DiagnosticSessionResult: Sendable, Equatable, Hashable {
     public let runID: UInt64
     public let trigger: DiagnosticRunTrigger
     public let verdict: DiagnosticVerdict
+    /// Target-scoped fail-closed verdict for `Antigravity.app`.
+    public let appVerdict: DiagnosticVerdict
+    /// Target-scoped fail-closed verdict for `agy` CLI (unaffected by external `App` single-instance conflict).
+    public let cliVerdict: DiagnosticVerdict
     /// Always 5 elements ordered strictly by `DiagnosticProbeID.rawValue` (0...4).
     public let rows: [DiagnosticProbeResult]
     public let endpointSummary: String
@@ -142,14 +182,27 @@ public struct DiagnosticSessionResult: Sendable, Equatable, Hashable {
         verdict: DiagnosticVerdict,
         rows: [DiagnosticProbeResult],
         endpointSummary: String,
-        elapsedMs: Int
+        elapsedMs: Int,
+        appVerdict: DiagnosticVerdict? = nil,
+        cliVerdict: DiagnosticVerdict? = nil
     ) {
         self.runID = runID
         self.trigger = trigger
         self.verdict = verdict
+        self.appVerdict = appVerdict ?? NetworkDiagnosticsMachine.reduceVerdict(from: rows, for: .app)
+        self.cliVerdict = cliVerdict ?? NetworkDiagnosticsMachine.reduceVerdict(from: rows, for: .cli)
         self.rows = rows
         self.endpointSummary = endpointSummary
         self.elapsedMs = max(0, elapsedMs)
+    }
+
+    public func verdict(for target: AntigravityLaunchTarget) -> DiagnosticVerdict {
+        switch target {
+        case .app:
+            return appVerdict
+        case .cli:
+            return cliVerdict
+        }
     }
 }
 
@@ -247,6 +300,11 @@ public struct NetworkDiagnosticsMachine: Sendable, Equatable, Hashable {
             freshResult?.verdict
         }
 
+        /// Fresh target-scoped verdict (`nil` unless in `.completed`).
+        public func verdict(for target: AntigravityLaunchTarget) -> DiagnosticVerdict? {
+            freshResult?.verdict(for: target)
+        }
+
         /// Always returns 5 row phases ordered by `DiagnosticProbeID` for zero-displacement rendering.
         public var displayRows: [DiagnosticRowPhase] {
             switch self {
@@ -329,6 +387,7 @@ public struct NetworkDiagnosticsMachine: Sendable, Equatable, Hashable {
     public var freshResult: DiagnosticSessionResult? { state.freshResult }
     public var latestResult: DiagnosticSessionResult? { state.latestResult }
     public var verdict: DiagnosticVerdict? { state.verdict }
+    public func verdict(for target: AntigravityLaunchTarget) -> DiagnosticVerdict? { state.verdict(for: target) }
     public var displayRows: [DiagnosticRowPhase] { state.displayRows }
     public var completedProbeCount: Int { state.completedProbeCount }
     public var allProbesFinished: Bool { state.allProbesFinished }
@@ -353,6 +412,59 @@ public struct NetworkDiagnosticsMachine: Sendable, Equatable, Hashable {
             return .blocked(.internetFailed)
         }
         if rows.contains(where: { $0.severity == .warn }) {
+            return .restricted
+        }
+        return .ready
+    }
+
+    /// Deterministic fail-closed target-scoped verdict reduction for dual-target (`App` vs `CLI`) launches:
+    /// - Shared network/policy probes (Probes 1–4) must be present and non-vacuous; any `.fail` blocks both targets.
+    /// - Probe 5 (`.singleInstance`) evaluates `targetReadiness[target]` when provided, so an `App` single-instance
+    ///   conflict (`.originalAppRunning`) never blocks `CLI`, and missing `agy`/terminal (`.targetUnavailable`)
+    ///   never blocks `App`.
+    /// - Missing rows, duplicate probes, all-skipped network rows, or `.skipped` target readiness always fail closed.
+    public static func reduceVerdict(
+        from rows: [DiagnosticProbeResult],
+        for target: AntigravityLaunchTarget
+    ) -> DiagnosticVerdict {
+        guard rows.count == Self.probeCount,
+              Set(rows.map(\.probe)).count == Self.probeCount,
+              let probe5 = rows.first(where: { $0.probe == .singleInstance })
+        else {
+            return .blocked(.internetFailed)
+        }
+
+        let networkRows = rows.filter { $0.probe != .singleInstance }
+        let failedNetworkRows = networkRows.filter { $0.severity == .fail }
+        if !failedNetworkRows.isEmpty {
+            let reason = failedNetworkRows.compactMap(\.blockReason).first ?? .internetFailed
+            return .blocked(reason)
+        }
+
+        // Anti-vacuously-true guard: at least one network/policy probe must have produced a real pass/warn verdict.
+        guard networkRows.contains(where: { $0.severity == .pass || $0.severity == .warn }) else {
+            return .blocked(.internetFailed)
+        }
+
+        if let readiness = probe5.targetReadiness {
+            switch readiness[target] {
+            case .pass:
+                break
+            case .fail(let reason):
+                return .blocked(reason)
+            case .skipped:
+                return .blocked(.internetFailed)
+            }
+        } else {
+            if probe5.severity == .fail {
+                return .blocked(probe5.blockReason ?? .internetFailed)
+            }
+            guard probe5.severity == .pass else {
+                return .blocked(.internetFailed)
+            }
+        }
+
+        if networkRows.contains(where: { $0.severity == .warn }) {
             return .restricted
         }
         return .ready

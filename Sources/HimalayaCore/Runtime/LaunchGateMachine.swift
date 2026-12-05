@@ -1,4 +1,4 @@
-/// Exhaustive set of fail-closed block reasons for launching Antigravity.
+/// Exhaustive set of fail-closed block reasons for launching Antigravity (App or CLI).
 public enum LaunchBlockReason: String, Sendable, Equatable, Hashable, CaseIterable {
     case unreachable
     case httpOnlyPort
@@ -7,6 +7,7 @@ public enum LaunchBlockReason: String, Sendable, Equatable, Hashable, CaseIterab
     case internetFailed
     case policyViolation
     case originalAppRunning
+    case targetUnavailable
     case cancelled
 }
 
@@ -47,7 +48,7 @@ public enum DirectLaunchProcessState: Sendable, Equatable, Hashable {
 ///    does not match the active `.runningDiagnostics(runID:)` are ignored as no-ops (`[.none]`).
 /// 4. Effect soundness & 100% reachability: `.execTarget` is emitted exclusively upon entering
 ///    `.readyToExec(viaDiagnosticsGate:)`, `.reportBlocked(reason)` is emitted exclusively upon
-///    entering `.blocked(reason:)`, and all 8 `LaunchBlockReason.allCases` are reachable with zero deadlock.
+///    entering `.blocked(reason:)`, and all 9 `LaunchBlockReason.allCases` are reachable with zero deadlock.
 public struct LaunchGateMachine: Sendable, Equatable, Hashable {
     public enum State: Sendable, Equatable, Hashable {
         case idle

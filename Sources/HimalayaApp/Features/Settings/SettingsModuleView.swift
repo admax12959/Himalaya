@@ -305,6 +305,43 @@ private struct UsageRefreshIntervalMenuItemButton: View {
     }
 }
 
+private struct ProxyMonitorIntervalOption: Identifiable, Sendable, Equatable {
+    let id: ProxyMonitorInterval
+    let title: String
+    let isSelected: Bool
+
+    nonisolated init(id: ProxyMonitorInterval, title: String, isSelected: Bool) {
+        self.id = id
+        self.title = title
+        self.isSelected = isSelected
+    }
+}
+
+private struct ProxyMonitorIntervalMenuItemButton: View {
+    let option: ProxyMonitorIntervalOption
+    let onSelect: @MainActor @Sendable (ProxyMonitorInterval) -> Void
+
+    nonisolated init(
+        option: ProxyMonitorIntervalOption,
+        onSelect: @escaping @MainActor @Sendable (ProxyMonitorInterval) -> Void
+    ) {
+        self.option = option
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        Button {
+            onSelect(option.id)
+        } label: {
+            if option.isSelected {
+                Label(option.title, systemImage: "checkmark")
+            } else {
+                Text(option.title)
+            }
+        }
+    }
+}
+
 private struct SettingsDataAndLogsCardView: View {
     @Bindable var preferencesController: AppPreferencesController
     let l10n: L10n
@@ -322,6 +359,18 @@ private struct SettingsDataAndLogsCardView: View {
             guard preferencesController.usageRefreshInterval != interval else { return }
             preferencesController.usageRefreshInterval = interval
         }
+        let currentProxyInterval = preferencesController.proxyMonitorInterval
+        let proxyIntervalOptions = ProxyMonitorInterval.allCases.map { interval in
+            ProxyMonitorIntervalOption(
+                id: interval,
+                title: l10n.sentinelMonitorIntervalTitle(interval),
+                isSelected: interval == currentProxyInterval
+            )
+        }
+        let onSelectProxyInterval: @MainActor @Sendable (ProxyMonitorInterval) -> Void = { interval in
+            guard preferencesController.proxyMonitorInterval != interval else { return }
+            preferencesController.proxyMonitorInterval = interval
+        }
         let logLevelOptions: [HimalayaSegmentedOption<AppLogLevel>] = [
             HimalayaSegmentedOption(.debug, title: AppLogLevel.debug.displayName),
             HimalayaSegmentedOption(.info, title: AppLogLevel.info.displayName),
@@ -336,6 +385,17 @@ private struct SettingsDataAndLogsCardView: View {
                     HimalayaMenuButton(l10n.usageRefreshIntervalOptionLabel(currentInterval)) {
                         ForEach(refreshOptions) { @Sendable option in
                             UsageRefreshIntervalMenuItemButton(option: option, onSelect: onSelectRefreshInterval)
+                        }
+                    }
+                    .frame(minWidth: 140, maxWidth: 204)
+                }
+
+                HimalayaRowDivider()
+
+                LabeledRow(l10n.sentinelMonitorIntervalLabel, helpText: l10n.sentinelMonitorIntervalHelp) {
+                    HimalayaMenuButton(l10n.sentinelMonitorIntervalTitle(currentProxyInterval)) {
+                        ForEach(proxyIntervalOptions) { @Sendable option in
+                            ProxyMonitorIntervalMenuItemButton(option: option, onSelect: onSelectProxyInterval)
                         }
                     }
                     .frame(minWidth: 140, maxWidth: 204)

@@ -16,11 +16,15 @@ extension ProxyHubViewModel {
     }
 
     public func setRoutingMode(_ mode: ProxyRoutingMode) {
-        guard config.routingMode != mode else { return }
+        if config.routingMode == mode {
+            confirmCurrentConfig()
+            return
+        }
         clearFeedbackBannerIfIdle()
         var updated = config
         updated.routingMode = mode
         config = updated
+        confirmCurrentConfig()
         logApp(.info, category: .proxy, "Changed routing mode to \(mode.rawValue)")
         if mode == .direct {
             cancelScheduledProbe()
@@ -371,5 +375,241 @@ extension ProxyHubViewModel {
         flashConfirmation(.autoScan(port: candidate.socksPort))
         markProbeStale()
         probe(reason: .configCommitted, l10n: activeL10n())
+    }
+
+    public func refreshDiscoveredChannels() {
+        guard enableIO else {
+            isScanningChannels = false
+            return
+        }
+        channelScanTask?.cancel()
+        channelScanGeneration &+= 1
+        if channelScanGeneration == 0 {
+            channelScanGeneration = 1
+        }
+        let generation = channelScanGeneration
+        isScanningChannels = true
+
+        channelScanTask = Task { [weak self] in
+            async let scannedCandidates = ProxyAutoDetector.scan()
+            async let systemProxySnapshot = Task.detached(priority: .userInitiated) {
+                SystemProxyReader.readCurrent()
+            }.value
+            async let localInterfaces = Task.detached(priority: .userInitiated) {
+                ProxySentinelProbeService.inspectLocalInterfaces()
+            }.value
+
+            let candidates = await scannedCandidates
+            let systemProxy = await systemProxySnapshot
+            let interfaces = await localInterfaces
+
+            guard !Task.isCancelled, let self, self.channelScanGeneration == generation else {
+                return
+            }
+
+            let l10n = self.activeL10n()
+            var channels: [DiscoveredProxyChannel] = []
+            channels.reserveCapacity(candidates.count + 1 + interfaces.activeTunnelInterfaces.count + interfaces.physicalInterfaces.count)
+            var seenEndpoints: Set<String> = []
+
+            for candidate in candidates {
+                seenEndpoints.insert("\(candidate.host):\(candidate.socksPort)")
+                let protoSummary: String = switch candidate.portMode {
+                case .mixed:
+                    "Mixed · \(candidate.latencyMs) ms"
+                case .split:
+                    "SOCKS5 :\(candidate.socksPort) / HTTP :\(candidate.httpPort) · \(candidate.latencyMs) ms"
+                case .socks5Only:
+                    "SOCKS5 · \(candidate.latencyMs) ms"
+                }
+                channels.append(
+                    DiscoveredProxyChannel(
+                        id: "external.\(candidate.preset.rawValue).\(candidate.host).\(candidate.socksPort)",
+                        title: candidate.preset.displayName,
+                        detail: "\(candidate.host):\(candidate.socksPort)",
+                        protocolSummary: protoSummary,
+                        kind: .externalProxy(
+                            host: candidate.host,
+                            port: candidate.socksPort,
+                            portMode: candidate.portMode,
+                            preset: candidate.preset,
+                            httpPort: candidate.httpPort,
+                            httpsPort: candidate.httpsPort,
+                            latencyMs: candidate.latencyMs
+                        )
+                    )
+                )
+            }
+
+            if let snapshot = systemProxy,
+               let primaryPort = snapshot.socksPort ?? snapshot.httpPort ?? snapshot.httpsPort
+            {
+                let key = "\(snapshot.host):\(primaryPort)"
+                if !seenEndpoints.contains(key) {
+                    seenEndpoints.insert(key)
+                    let portMode: ProxyPortMode = snapshot.socksPort != nil ? snapshot.portMode : .mixed
+                    let httpPort = snapshot.httpPort ?? primaryPort
+                    let httpsPort = snapshot.httpsPort ?? httpPort
+                    let preset = ProxyPreset.detectPreset(
+                        portMode: portMode,
+                        socksPort: primaryPort,
+                        httpPort: httpPort
+                    )
+                    let protoSummary: String = switch portMode {
+                    case .mixed:
+                        "Mixed"
+                    case .split:
+                        "SOCKS5 :\(primaryPort) / HTTP :\(httpPort)"
+                    case .socks5Only:
+                        "SOCKS5"
+                    }
+                    channels.append(
+                        DiscoveredProxyChannel(
+                            id: "system.\(snapshot.host).\(primaryPort)",
+                            title: l10n.proxyChannelSystemProxyTitle,
+                            detail: "\(snapshot.host):\(primaryPort)",
+                            protocolSummary: protoSummary,
+                            kind: .externalProxy(
+                                host: snapshot.host,
+                                port: primaryPort,
+                                portMode: portMode,
+                                preset: preset,
+                                httpPort: httpPort,
+                                httpsPort: httpsPort,
+                                latencyMs: 0
+                            )
+                        )
+                    )
+                }
+            }
+
+            for tun in interfaces.activeTunnelInterfaces where tun.hasPrefix("utun") {
+                channels.append(
+                    DiscoveredProxyChannel(
+                        id: "tun.\(tun)",
+                        title: l10n.proxyChannelTUNTitle,
+                        detail: tun,
+                        protocolSummary: "TUN",
+                        kind: .transparentTUN(interface: tun)
+                    )
+                )
+            }
+
+            for nic in interfaces.physicalInterfaces {
+                channels.append(
+                    DiscoveredProxyChannel(
+                        id: "gateway.\(nic)",
+                        title: l10n.proxyChannelGatewayTitle,
+                        detail: "\(l10n.proxyChannelInterfacePrefix) \(nic)",
+                        protocolSummary: l10n.proxyChannelGatewayTag,
+                        kind: .transparentGateway(interface: nic)
+                    )
+                )
+            }
+
+            self.discoveredChannels = channels
+            self.isScanningChannels = false
+            self.channelScanTask = nil
+        }
+    }
+
+    public func applyDiscoveredChannel(_ channel: DiscoveredProxyChannel) {
+        clearFeedbackBannerIfIdle()
+        switch channel.kind {
+        case .externalProxy(
+            let host,
+            let port,
+            let portMode,
+            let preset,
+            let httpPort,
+            let httpsPort,
+            let latencyMs
+        ):
+            var updated = config
+            updated.routingMode = .externalProxy
+            updated.preset = preset
+            updated.host = host
+            updated.portMode = portMode
+            updated.mixedPort = port
+            updated.socksPort = port
+            updated.httpPort = httpPort
+            updated.httpsPort = httpsPort
+            config = updated
+            confirmCurrentConfig()
+            syncTextFieldsFromConfig()
+            logApp(
+                .info,
+                category: .proxy,
+                "Applied discovered proxy channel \(preset.displayName) at \(host):\(port) (latency=\(latencyMs)ms)"
+            )
+            flashConfirmation(.autoScan(port: port))
+            markProbeStale()
+            if enableIO {
+                probe(reason: .configCommitted, l10n: activeL10n())
+            }
+
+        case .transparentTUN(let iface), .transparentGateway(let iface):
+            setRoutingMode(.direct)
+            logApp(.info, category: .proxy, "Applied transparent channel on \(iface)")
+        }
+    }
+
+    @discardableResult
+    public func commitSmartEndpoint(_ raw: String) -> Bool {
+        guard let parsed = ProxyURLParser.parse(raw),
+              Self.isValidHostText(parsed.host),
+              (1...65535).contains(parsed.port)
+        else {
+            markProbeStale()
+            return false
+        }
+
+        let targetPortMode: ProxyPortMode = {
+            if parsed.scheme == .socks5
+                || parsed.scheme == .socks5h
+                || parsed.port == 1080
+                || parsed.port == 10808
+            {
+                return .socks5Only
+            }
+            return .mixed
+        }()
+
+        var updated = config
+        updated.routingMode = .externalProxy
+        updated.host = parsed.host
+        updated.portMode = targetPortMode
+        updated.mixedPort = parsed.port
+        updated.socksPort = parsed.port
+        if targetPortMode == .mixed {
+            updated.httpPort = parsed.port
+            updated.httpsPort = parsed.port
+        }
+        updated.preset = ProxyPreset.detectPreset(
+            portMode: updated.portMode,
+            socksPort: updated.effectiveSocksPort,
+            httpPort: updated.effectiveHttpPort
+        )
+
+        if updated == config {
+            confirmCurrentConfig()
+            syncTextFieldsFromConfig()
+            if probeState.isStale || probeState == .unprobed {
+                handleExternalConfigCommitted()
+            }
+            return true
+        }
+
+        clearFeedbackBannerIfIdle()
+        config = updated
+        confirmCurrentConfig()
+        syncTextFieldsFromConfig()
+        logApp(
+            .info,
+            category: .proxy,
+            "Committed smart proxy endpoint \(parsed.host):\(parsed.port) (mode=\(targetPortMode.rawValue))"
+        )
+        handleExternalConfigCommitted()
+        return true
     }
 }

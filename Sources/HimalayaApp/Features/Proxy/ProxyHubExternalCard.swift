@@ -1,29 +1,105 @@
-import SwiftUI
 import HimalayaCore
 import HimalayaDesign
 import HimalayaInfra
+import SwiftUI
 
 public struct ProxyHubExternalCard: View {
     @Bindable public var viewModel: ProxyHubViewModel
     public let l10n: L10n
+    private let validationPulse: Int
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var isAdvancedExpanded = false
+    @State private var isSmartEndpointInvalid = false
+    @State private var smartEndpointCommitTask: Task<Void, Never>? = nil
+    @State private var useTwoColumns = true
 
     public init(viewModel: ProxyHubViewModel, l10n: L10n) {
         self.viewModel = viewModel
         self.l10n = l10n
+        self.validationPulse = 0
+    }
+
+    internal init(viewModel: ProxyHubViewModel, l10n: L10n, validationPulse: Int) {
+        self.viewModel = viewModel
+        self.l10n = l10n
+        self.validationPulse = validationPulse
     }
 
     public var body: some View {
+        let isDark = colorScheme == .dark
+        let accentColor = theme.accent
         let isAnyJobActive = viewModel.activeJob != nil
+        let channels = viewModel.discoveredChannels
+        let activeConfig = viewModel.config
+        let effectiveTwoColumns = useTwoColumns && channels.count >= 2
+        let onSelectChannel: @MainActor @Sendable (DiscoveredProxyChannel) -> Void = { channel in
+            smartEndpointCommitTask?.cancel()
+            smartEndpointCommitTask = nil
+            isSmartEndpointInvalid = false
+            viewModel.applyDiscoveredChannel(channel)
+        }
 
-        VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(l10n.sectionExternalProxy)
+        VStack(alignment: .leading, spacing: 14) {
+            // 1. Auto-Discovered Channels (adaptive 1/2-column grid + Scan)
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    Text(l10n.proxyDiscoveredSection)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                        .padding(.leading, 4)
 
+                    Spacer(minLength: 8)
+
+                    ChannelScanActionButton(
+                        title: l10n.proxyScanShort,
+                        helpText: l10n.proxyScanHelp,
+                        isScanning: viewModel.isScanningChannels
+                    ) {
+                        viewModel.refreshDiscoveredChannels()
+                    }
+                }
+
+                if channels.isEmpty {
+                    let emptyShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+                    Text(viewModel.isScanningChannels ? l10n.statusProbing : l10n.proxyNoChannelsFound)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 10)
+                        .background(HimalayaColor.segmentedTrack(isDark), in: emptyShape)
+                        .overlay(emptyShape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1))
+                } else {
+                    let columns = effectiveTwoColumns
+                        ? [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)]
+                        : [GridItem(.flexible(), spacing: 8)]
+                    LazyVGrid(columns: columns, spacing: 8) {
+                        ForEach(channels) { @Sendable channel in
+                            DiscoveredChannelCardButton(
+                                channel: channel,
+                                isSelected: Self.isChannelActive(channel, config: activeConfig),
+                                isDark: isDark,
+                                accent: accentColor,
+                                l10n: l10n,
+                                onSelect: onSelectChannel
+                            )
+                        }
+                    }
+                }
+            }
+
+            // 2. Mode + Smart Endpoint + Full-Row Clickable Advanced Drawer
             ConcentricCard {
-                LabeledRow(l10n.routingModeLabel, helpText: l10n.routingModeDirectHint) {
+                LabeledRow(l10n.proxyModeLabel) {
                     HimalayaSegmentedControl(
                         options: [
-                            HimalayaSegmentedOption(.externalProxy, title: l10n.routingModeExternal),
-                            HimalayaSegmentedOption(.direct, title: l10n.routingModeDirect)
+                            HimalayaSegmentedOption(.externalProxy, title: l10n.proxyModePort),
+                            HimalayaSegmentedOption(.direct, title: l10n.proxyModeTransparent)
                         ],
                         selection: $viewModel.routingMode
                     )
@@ -32,28 +108,48 @@ public struct ProxyHubExternalCard: View {
 
                 if viewModel.routingMode == .externalProxy {
                     HimalayaRowDivider()
+                    smartEndpointSection(isDisabled: isAnyJobActive, isDark: isDark)
+                }
 
-                    ExternalQuickFillRowView(viewModel: viewModel, l10n: l10n)
+                HimalayaRowDivider()
 
-                    HimalayaRowDivider()
+                AdvancedSectionToggleRow(
+                    title: l10n.proxyAdvancedSection,
+                    isExpanded: isAdvancedExpanded,
+                    isDark: isDark
+                ) {
+                    withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+                        isAdvancedExpanded.toggle()
+                    }
+                }
 
-                    ExternalPresetRowView(viewModel: viewModel, l10n: l10n)
+                if isAdvancedExpanded {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if viewModel.routingMode == .externalProxy {
+                            HimalayaRowDivider()
 
-                    HimalayaRowDivider()
+                            ExternalPortModeRowView(
+                                viewModel: viewModel,
+                                l10n: l10n,
+                                isDisabled: isAnyJobActive
+                            )
 
-                    ExternalPortModeRowView(viewModel: viewModel, l10n: l10n, isDisabled: isAnyJobActive)
+                            HimalayaRowDivider()
 
-                    HimalayaRowDivider()
+                            ExternalPortSectionView(viewModel: viewModel, l10n: l10n)
 
-                    ExternalHostRowView(viewModel: viewModel, l10n: l10n)
+                            HimalayaRowDivider()
 
-                    HimalayaRowDivider()
+                            ExternalNoProxyRowView(viewModel: viewModel, l10n: l10n)
+                        }
 
-                    ExternalPortSectionView(viewModel: viewModel, l10n: l10n)
+                        HimalayaRowDivider()
 
-                    HimalayaRowDivider()
-
-                    ExternalNoProxyRowView(viewModel: viewModel, l10n: l10n)
+                        HimalayaToggleRow(
+                            l10n.proxyBlockUDPLabel,
+                            isOn: $viewModel.blockUDP
+                        )
+                    }
                 }
             }
 
@@ -69,262 +165,394 @@ public struct ProxyHubExternalCard: View {
                         viewModel.testProxy(l10n: l10n)
                     }
                 )
-                .padding(.top, 12)
             }
         }
+        .onGeometryChange(for: CGFloat.self) { proxy in
+            proxy.size.width
+        } action: { width in
+            guard width > 0 else { return }
+            if useTwoColumns && width < 433 {
+                useTwoColumns = false
+            } else if !useTwoColumns && width >= 447 {
+                useTwoColumns = true
+            }
+        }
+        .onChange(of: validationPulse) { _, _ in
+            guard viewModel.routingMode == .externalProxy else { return }
+            let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText)
+            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+                isSmartEndpointInvalid = !ok
+            }
+        }
+        .onDisappear {
+            smartEndpointCommitTask?.cancel()
+            smartEndpointCommitTask = nil
+        }
     }
-}
 
-// MARK: - Quick Fill Row (Mutually Exclusive L2 Jobs, 0.48 Disabled Opacity)
+    // MARK: - Smart Single-Line Endpoint Row (350ms Coyote Debounce + 1-Line Echo)
 
-private struct ExternalQuickFillRowView: View {
-    @Bindable var viewModel: ProxyHubViewModel
-    let l10n: L10n
+    @ViewBuilder
+    private func smartEndpointSection(isDisabled: Bool, isDark: Bool) -> some View {
+        let report = viewModel.probeState.displayReport
+        let isProtocolWarning = !isSmartEndpointInvalid && (report.map { !$0.isHealthy } ?? false)
+        let echo = resolvedEndpointStatusEcho(isDark: isDark)
 
-    var body: some View {
-        let activeJob = viewModel.activeJob
-
-        LabeledRow(l10n.proxyQuickFillLabel) {
-            HStack(spacing: 8) {
-                QuickFillPillButton(
-                    l10n.systemProxy,
-                    confirmedLabel: viewModel.confirmedSystemProxyBadgeText,
-                    systemImage: "network",
-                    isLoading: activeJob == .readingSystemProxy,
-                    isConfirmed: viewModel.isSystemProxyConfirmed,
-                    isDisabled: activeJob != nil && activeJob != .readingSystemProxy
-                ) {
-                    viewModel.importFromSystemProxy(l10n: l10n)
-                }
-
-                QuickFillPillButton(
-                    l10n.autoScan,
-                    confirmedLabel: viewModel.confirmedAutoScanBadgeText,
-                    systemImage: "dot.radiowaves.left.and.right",
-                    isLoading: activeJob == .scanningExternal,
-                    isConfirmed: viewModel.isAutoScanConfirmed,
-                    isDisabled: activeJob != nil && activeJob != .scanningExternal
-                ) {
-                    viewModel.runAutoScan(l10n: l10n)
-                }
-                .popover(isPresented: $viewModel.candidatePickerState.isPresented, arrowEdge: .bottom) {
-                    DetectedCandidatesPopoverView(
-                        title: l10n.chooseDetectedProxy,
-                        candidates: viewModel.candidatePickerState.candidates,
-                        l10n: l10n
-                    ) { candidate in
-                        viewModel.applyDetectedCandidate(candidate)
+        VStack(alignment: .leading, spacing: 4) {
+            LabeledRow(l10n.proxyEndpointLabel) {
+                TextField("127.0.0.1:7897", text: $viewModel.smartEndpointText)
+                    .accessibilityLabel(l10n.proxyEndpointLabel)
+                    .autocorrectionDisabled(true)
+                    .font(.system(size: 13, design: .monospaced))
+                    .monospacedDigit()
+                    .himalayaInputChrome(isError: isSmartEndpointInvalid, isWarning: isProtocolWarning)
+                    .frame(minWidth: HimalayaFieldWidth.host, maxWidth: .infinity)
+                    .disabled(isDisabled)
+                    .onChange(of: viewModel.smartEndpointText) { _, newValue in
+                        scheduleSmartEndpointCommit(newValue)
                     }
-                }
+                    .onSubmit {
+                        commitSmartEndpointNow(runTest: true)
+                    }
             }
-            .frame(maxWidth: 320, alignment: .trailing)
+
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(echo.dotColor)
+                    .frame(width: 6.5, height: 6.5)
+                Text(verbatim: echo.text)
+                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(echo.textColor)
+                    .lineLimit(1)
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 4)
+            .padding(.bottom, 8)
+        }
+    }
+
+    private func scheduleSmartEndpointCommit(_ raw: String) {
+        smartEndpointCommitTask?.cancel()
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let committedEndpoint = "\(viewModel.config.normalizedHost):\(viewModel.config.effectiveSocksPort)"
+        if trimmed == committedEndpoint && !isSmartEndpointInvalid {
+            return
+        }
+        smartEndpointCommitTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(350))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            let ok = viewModel.commitSmartEndpoint(raw)
+            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+                isSmartEndpointInvalid = !ok
+            }
+        }
+    }
+
+    private func commitSmartEndpointNow(runTest: Bool) {
+        smartEndpointCommitTask?.cancel()
+        smartEndpointCommitTask = nil
+        let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText)
+        withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+            isSmartEndpointInvalid = !ok
+        }
+        if ok && runTest {
+            viewModel.testProxy(l10n: l10n)
+        }
+    }
+
+    private func resolvedEndpointStatusEcho(isDark: Bool) -> (dotColor: Color, textColor: Color, text: String) {
+        if isSmartEndpointInvalid {
+            let red = HimalayaColor.statusRed(isDark)
+            return (red, red, l10n.proxyHostInvalidShort)
+        }
+        let modeText: String = switch viewModel.portMode {
+        case .mixed: l10n.proxyEndpointStatusMixed
+        case .socks5Only: l10n.proxyEndpointStatusSocks5Only
+        case .split: l10n.proxyEndpointStatusSplit
+        }
+        if let report = viewModel.probeState.displayReport {
+            if report.isHealthy {
+                let green = HimalayaColor.statusGreen(isDark)
+                let latencyStr = report.latencyMs.map { HimalayaLatencyCapsule.formatLatencyMs($0) } ?? "<1 ms"
+                return (green, HimalayaColor.textSecondary(isDark), "\(modeText) · \(latencyStr)")
+            }
+            if report.httpOnlyDetected {
+                let amber = HimalayaColor.statusAmber(isDark)
+                return (amber, amber, "\(modeText) · \(l10n.statusHTTPOnly)")
+            }
+            let red = HimalayaColor.statusRed(isDark)
+            return (red, red, "\(modeText) · \(l10n.statusOffline)")
+        }
+        if viewModel.isProbing {
+            return (HimalayaColor.statusAmber(isDark), HimalayaColor.textSecondary(isDark), "\(modeText) · \(l10n.statusProbing)")
+        }
+        return (HimalayaColor.textTertiary(isDark), HimalayaColor.textTertiary(isDark), "\(modeText) · \(l10n.statusPendingProbe)")
+    }
+
+    private nonisolated static func isChannelActive(_ channel: DiscoveredProxyChannel, config: ProxyConfig) -> Bool {
+        switch channel.kind {
+        case .externalProxy(let host, let port, _, _, _, _, _):
+            return config.routingMode == .externalProxy
+                && config.normalizedHost == host
+                && config.effectiveSocksPort == port
+        case .transparentTUN, .transparentGateway:
+            return config.routingMode == .direct
         }
     }
 }
 
-private struct DetectedCandidatesPopoverView: View {
+// MARK: - Full-Row Clickable Advanced Drawer Toggle (Replaces Non-Clickable macOS DisclosureGroup Label)
+
+private struct AdvancedSectionToggleRow: View {
     let title: String
-    let candidates: [DetectedProxyCandidate]
-    let l10n: L10n
-    let onSelect: @MainActor @Sendable (DetectedProxyCandidate) -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-
-    var body: some View {
-        let isDark = colorScheme == .dark
-        let selectHandler = onSelect
-        let popoverL10n = l10n
-
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                .padding(.horizontal, 8)
-                .padding(.top, 4)
-                .padding(.bottom, 2)
-
-            ForEach(candidates) { @Sendable candidate in
-                DetectedCandidateRowButton(
-                    candidate: candidate,
-                    title: PresetMenuOption.title(for: candidate.preset, l10n: popoverL10n),
-                    isDark: isDark,
-                    onSelect: selectHandler
-                )
-            }
-        }
-        .padding(8)
-        .frame(minWidth: 240)
-    }
-}
-
-private struct DetectedCandidateRowButton: View {
-    let candidate: DetectedProxyCandidate
-    let title: String
+    let isExpanded: Bool
     let isDark: Bool
-    let onSelect: @MainActor @Sendable (DetectedProxyCandidate) -> Void
+    let onToggle: () -> Void
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     @State private var isKeyboardFocused = false
     @FocusState private var isFocused: Bool
 
-    nonisolated init(
-        candidate: DetectedProxyCandidate,
-        title: String,
-        isDark: Bool,
-        onSelect: @escaping @MainActor @Sendable (DetectedProxyCandidate) -> Void
-    ) {
-        self.candidate = candidate
-        self.title = title
-        self.isDark = isDark
-        self.onSelect = onSelect
-    }
-
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
 
-        Button(action: triggerSelection) {
-            HStack(spacing: 10) {
+        Button {
+            HimalayaHaptics.tap()
+            onToggle()
+        } label: {
+            HStack(spacing: 8) {
                 Text(title)
                     .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .foregroundStyle(
+                        (isHovered || isExpanded)
+                            ? HimalayaColor.textPrimary(isDark)
+                            : HimalayaColor.textSecondary(isDark)
+                    )
                     .lineLimit(1)
+
                 Spacer(minLength: 8)
-                Text(verbatim: ":\(candidate.socksPort) · \(candidate.latencyMs) ms")
-                    .font(.system(size: 12, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+
+                Image(systemName: "chevron.right")
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .rotationEffect(.degrees(isExpanded ? 90 : 0))
+                    .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isExpanded)
             }
-            .padding(.horizontal, 10)
-            .frame(height: HimalayaControlHeight.standard)
+            .padding(.horizontal, 8)
+            .frame(maxWidth: .infinity, minHeight: 36, alignment: .leading)
             .background(
-                isHovered ? HimalayaColor.controlSurfaceHover(isDark) : Color.clear,
+                isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear,
                 in: shape
             )
             .overlay(
-                ZStack {
-                    shape.strokeBorder(
-                        isHovered ? HimalayaColor.borderControl(isDark) : Color.clear,
-                        lineWidth: 1
-                    )
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
+                HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
             )
-            .frame(minHeight: HimalayaHitTarget.minimum)
+            .frame(minHeight: HimalayaControlHeight.rowMin)
             .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
         .focused($isFocused)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(.isButton)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
         .onChange(of: isFocused) { _, focused in
             isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
-
-    private func triggerSelection() {
-        HimalayaHaptics.tap()
-        onSelect(candidate)
-    }
 }
 
-// MARK: - Client Preset Menu Row
+// MARK: - Discovered Channel Cards & Compact Scan Button
 
-private struct PresetMenuOption: Identifiable, Sendable, Equatable {
-    let id: ProxyPreset
+internal struct ChannelScanActionButton: View {
     let title: String
+    let helpText: String
+    let isScanning: Bool
+    let action: () -> Void
 
-    nonisolated static func title(for preset: ProxyPreset, l10n: L10n) -> String {
-        switch preset {
-        case .singBox:
-            return l10n.presetSingBoxExternal
-        case .custom:
-            return l10n.presetCustom
-        case .clashVerge, .mihomo, .surge, .v2ray:
-            return preset.displayName
-        }
-    }
-
-    nonisolated static func allOptions(l10n: L10n) -> [PresetMenuOption] {
-        var result: [PresetMenuOption] = []
-        result.reserveCapacity(ProxyPreset.allCases.count)
-        for preset in ProxyPreset.allCases {
-            result.append(PresetMenuOption(id: preset, title: title(for: preset, l10n: l10n)))
-        }
-        return result
-    }
-}
-
-private struct ExternalPresetRowView: View {
-    let viewModel: ProxyHubViewModel
-    let l10n: L10n
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
-        let currentTitle = PresetMenuOption.title(for: viewModel.config.preset, l10n: l10n)
-        let options = PresetMenuOption.allOptions(l10n: l10n)
-        let isBusy = viewModel.activeJob != nil
-        let onSelect: @MainActor @Sendable (ProxyPreset) -> Void = { preset in
-            viewModel.selectExternalPreset(preset)
-        }
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let effectiveHovered = isHovered && !isScanning
 
-        LabeledRow(l10n.presetLabel) {
-            HimalayaMenuButton(currentTitle, isDisabled: isBusy) {
-                ForEach(options) { @Sendable option in
-                    PresetMenuItemButton(option: option, onSelect: onSelect)
-                }
+        Button {
+            HimalayaHaptics.tap()
+            action()
+        } label: {
+            HStack(spacing: 4) {
+                LeadingIndicatorSlot(
+                    idleContent: .symbol(
+                        name: "dot.radiowaves.left.and.right",
+                        size: 11,
+                        color: HimalayaColor.textSecondary(isDark)
+                    ),
+                    isLoading: isScanning,
+                    isConfirmed: false,
+                    checkmarkColor: HimalayaColor.statusGreen(isDark),
+                    trailingSpacing: 2
+                )
+                Text(title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            .frame(minWidth: 184, maxWidth: 224)
+            .padding(.horizontal, 9)
+            .frame(height: 26)
+            .background(
+                effectiveHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .frame(minHeight: 34)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .disabled(isScanning)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
 
-private struct PresetMenuItemButton: View {
-    let option: PresetMenuOption
-    let onSelect: @MainActor @Sendable (ProxyPreset) -> Void
+internal struct DiscoveredChannelCardButton: View {
+    let channel: DiscoveredProxyChannel
+    let isSelected: Bool
+    let isDark: Bool
+    let accent: Color
+    let l10n: L10n
+    let onSelect: @MainActor @Sendable (DiscoveredProxyChannel) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
-        option: PresetMenuOption,
-        onSelect: @escaping @MainActor @Sendable (ProxyPreset) -> Void
+        channel: DiscoveredProxyChannel,
+        isSelected: Bool,
+        isDark: Bool,
+        accent: Color,
+        l10n: L10n,
+        onSelect: @escaping @MainActor @Sendable (DiscoveredProxyChannel) -> Void
     ) {
-        self.option = option
+        self.channel = channel
+        self.isSelected = isSelected
+        self.isDark = isDark
+        self.accent = accent
+        self.l10n = l10n
         self.onSelect = onSelect
     }
 
+    private var resolvedDisplay: (title: String, detail: String, tag: String) {
+        switch channel.kind {
+        case .externalProxy:
+            return (channel.title, channel.detail, channel.protocolSummary)
+        case .transparentTUN(let iface):
+            return (l10n.proxyChannelTUNTitle, iface, "TUN")
+        case .transparentGateway(let iface):
+            return (l10n.proxyChannelGatewayTitle, "\(l10n.proxyChannelInterfacePrefix) \(iface)", l10n.proxyChannelGatewayTag)
+        }
+    }
+
     var body: some View {
-        Button(option.title) {
-            onSelect(option.id)
+        let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let dotColor: Color = isSelected ? HimalayaColor.statusGreen(isDark) : HimalayaColor.textTertiary(isDark)
+        let display = resolvedDisplay
+
+        Button {
+            HimalayaHaptics.snap()
+            onSelect(channel)
+        } label: {
+            VStack(alignment: .leading, spacing: 3) {
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 6.5, height: 6.5)
+                    Text(verbatim: display.title)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(verbatim: display.tag)
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(isSelected ? accent : HimalayaColor.textTertiary(isDark))
+                        .lineLimit(1)
+                }
+
+                Text(verbatim: display.detail)
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .padding(.leading, 12)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                isSelected
+                    ? accent.opacity(isDark ? 0.14 : 0.08)
+                    : (isHovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark)),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        isSelected ? accent.opacity(0.45) : HimalayaColor.borderControl(isDark),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isSelected)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
 
-// MARK: - Strict Single-Line 48pt Host, Port & NO_PROXY Rows (Zero Subtitle, Zero Shift Validation)
-
-private struct ExternalHostRowView: View {
-    @Bindable var viewModel: ProxyHubViewModel
-    let l10n: L10n
-
-    var body: some View {
-        let isInvalid = !viewModel.isHostValid
-        let isDisabled = viewModel.activeJob != nil
-        let feedbackText: String? = isInvalid ? l10n.proxyHostInvalidShort : nil
-
-        LabeledRow(l10n.hostLabel, helpText: l10n.proxyHostHint) {
-            TextField("127.0.0.1", text: $viewModel.hostText)
-                .autocorrectionDisabled(true)
-                .himalayaInputChrome(isError: isInvalid, isWarning: false)
-                .frame(width: HimalayaFieldWidth.host)
-                .disabled(isDisabled)
-                .optionalHelp(feedbackText)
-                .accessibilityLabel(l10n.hostLabel)
-                .accessibilityValue(feedbackText ?? viewModel.hostText)
-                .onChange(of: viewModel.hostText) { oldVal, newVal in
-                    viewModel.handleHostFieldChange(oldValue: oldVal, newValue: newVal, l10n: l10n)
-                }
-                .onSubmit {
-                    viewModel.testProxy(l10n: l10n)
-                }
-        }
-    }
-}
+// MARK: - Advanced Port Section (Mixed / Split / SOCKS5-Only + NO_PROXY)
 
 private struct ExternalPortSectionView: View {
     @Bindable var viewModel: ProxyHubViewModel
@@ -337,28 +565,14 @@ private struct ExternalPortSectionView: View {
         if viewModel.portMode == .mixed {
             let isPortInvalid = !viewModel.isMixedPortValid
             let isProtocolWarning = !isPortInvalid && (report.map { !$0.isHealthy } ?? false)
-            let warningHelp: String? = if isProtocolWarning {
-                if report?.httpOnlyDetected == true {
-                    l10n.httpOnlyWarning
-                } else if report?.authRequired == true {
-                    l10n.probeAuthRequired
-                } else {
-                    l10n.probeFailedUnreachable
-                }
-            } else {
-                nil
-            }
-            let feedbackText: String? = isPortInvalid ? l10n.proxyPortInvalidShort : warningHelp
 
-            LabeledRow(l10n.portLabel, helpText: l10n.proxyMixedPortHint) {
+            LabeledRow(l10n.portLabel) {
                 TextField("7897", text: $viewModel.mixedPortText)
                     .monospacedDigit()
                     .himalayaInputChrome(isError: isPortInvalid, isWarning: isProtocolWarning)
                     .frame(width: HimalayaFieldWidth.port)
                     .disabled(isDisabled)
-                    .optionalHelp(feedbackText)
                     .accessibilityLabel(l10n.portLabel)
-                    .accessibilityValue(feedbackText ?? viewModel.mixedPortText)
                     .onChange(of: viewModel.mixedPortText) { _, newVal in
                         viewModel.commitMixedPort(newVal)
                     }
@@ -369,23 +583,9 @@ private struct ExternalPortSectionView: View {
         } else if viewModel.portMode == .socks5Only {
             let socksWarning = viewModel.isSocksPortValid
                 && (report.map { $0.httpOnlyDetected || $0.authRequired || !$0.socksReachable } ?? false)
-            let socksWarningHelp: String? = if socksWarning {
-                if report?.httpOnlyDetected == true {
-                    l10n.httpOnlyWarning
-                } else if report?.authRequired == true {
-                    l10n.probeAuthRequired
-                } else {
-                    l10n.probeFailedUnreachable
-                }
-            } else {
-                nil
-            }
 
             SplitPortRowView(
                 label: "SOCKS5",
-                hint: l10n.proxySocksOnlyPortHint,
-                invalidHint: l10n.proxyPortInvalidShort,
-                warningHint: socksWarningHelp,
                 placeholder: "1080",
                 text: $viewModel.socksPortText,
                 isPortInvalid: !viewModel.isSocksPortValid,
@@ -401,23 +601,9 @@ private struct ExternalPortSectionView: View {
         } else {
             let socksWarning = viewModel.isSocksPortValid
                 && (report.map { $0.httpOnlyDetected || $0.authRequired || !$0.socksReachable } ?? false)
-            let socksWarningHelp: String? = if socksWarning {
-                if report?.httpOnlyDetected == true {
-                    l10n.httpOnlyWarning
-                } else if report?.authRequired == true {
-                    l10n.probeAuthRequired
-                } else {
-                    l10n.probeFailedUnreachable
-                }
-            } else {
-                nil
-            }
 
             SplitPortRowView(
                 label: "SOCKS5",
-                hint: l10n.proxySocksPortHint,
-                invalidHint: l10n.proxyPortInvalidShort,
-                warningHint: socksWarningHelp,
                 placeholder: "7897",
                 text: $viewModel.socksPortText,
                 isPortInvalid: !viewModel.isSocksPortValid,
@@ -436,9 +622,6 @@ private struct ExternalPortSectionView: View {
             let httpWarning = viewModel.isHttpPortValid && (report.map { !$0.httpReachable } ?? false)
             SplitPortRowView(
                 label: "HTTP",
-                hint: l10n.proxyHttpPortHint,
-                invalidHint: l10n.proxyPortInvalidShort,
-                warningHint: httpWarning ? l10n.probeFailedUnreachable : nil,
                 placeholder: "7897",
                 text: $viewModel.httpPortText,
                 isPortInvalid: !viewModel.isHttpPortValid,
@@ -457,9 +640,6 @@ private struct ExternalPortSectionView: View {
             let httpsWarning = viewModel.isHttpsPortValid && (report.map { !$0.httpsReachable } ?? false)
             SplitPortRowView(
                 label: "HTTPS",
-                hint: l10n.proxyHttpsPortHint,
-                invalidHint: l10n.proxyPortInvalidShort,
-                warningHint: httpsWarning ? l10n.probeFailedUnreachable : nil,
                 placeholder: "7897",
                 text: $viewModel.httpsPortText,
                 isPortInvalid: !viewModel.isHttpsPortValid,
@@ -478,9 +658,6 @@ private struct ExternalPortSectionView: View {
 
 private struct SplitPortRowView: View {
     let label: String
-    let hint: String
-    let invalidHint: String
-    let warningHint: String?
     let placeholder: String
     @Binding var text: String
     let isPortInvalid: Bool
@@ -490,17 +667,13 @@ private struct SplitPortRowView: View {
     let onSubmit: () -> Void
 
     var body: some View {
-        let feedbackText: String? = isPortInvalid ? invalidHint : warningHint
-
-        LabeledRow(label, helpText: hint) {
+        LabeledRow(label) {
             TextField(placeholder, text: $text)
                 .monospacedDigit()
                 .himalayaInputChrome(isError: isPortInvalid, isWarning: isProtocolWarning)
                 .frame(width: HimalayaFieldWidth.port)
                 .disabled(isDisabled)
-                .optionalHelp(feedbackText)
                 .accessibilityLabel(label)
-                .accessibilityValue(feedbackText ?? text)
                 .onChange(of: text) { _, newVal in
                     onCommit(newVal)
                 }
@@ -542,17 +715,6 @@ private struct ExternalNoProxyRowView: View {
         }
         .padding(.horizontal, 4)
         .frame(minHeight: HimalayaControlHeight.rowMin)
-    }
-}
-
-private extension View {
-    @ViewBuilder
-    func optionalHelp(_ text: String?) -> some View {
-        if let text, !text.isEmpty {
-            help(text)
-        } else {
-            self
-        }
     }
 }
 

@@ -97,12 +97,30 @@ public final class AppPreferencesController {
         }
     }
 
+    public var proxyMonitorInterval: ProxyMonitorInterval {
+        didSet {
+            guard proxyMonitorInterval != oldValue else { return }
+            persist()
+            onProxyMonitorIntervalChanged?(proxyMonitorInterval)
+        }
+    }
+
+    public var muteTimezoneMismatchAlert: Bool {
+        didSet {
+            guard muteTimezoneMismatchAlert != oldValue else { return }
+            persist()
+            onMuteTimezoneMismatchAlertChanged?(muteTimezoneMismatchAlert)
+        }
+    }
+
     public var launchAtLoginError: String? = nil
 
     @ObservationIgnored public let paths: AppSupportPaths
     @ObservationIgnored public var onMenuBarEnabledChanged: ((Bool) -> Void)?
     @ObservationIgnored public var onUpdatePreferencesChanged: (() -> Void)?
     @ObservationIgnored public var onUsageRefreshIntervalChanged: ((UsageRefreshInterval) -> Void)?
+    @ObservationIgnored public var onProxyMonitorIntervalChanged: ((ProxyMonitorInterval) -> Void)?
+    @ObservationIgnored public var onMuteTimezoneMismatchAlertChanged: ((Bool) -> Void)?
     @ObservationIgnored public var onLogLevelChanged: ((AppLogLevel) -> Void)?
 
     public var isIOEnabled: Bool { enableDiskPersistence }
@@ -156,6 +174,8 @@ public final class AppPreferencesController {
         self.autoDownloadUpdates = initial.autoDownloadUpdates
         self.updateProxyPolicy = initial.updateProxyPolicy
         self.usageRefreshInterval = initial.usageRefreshInterval
+        self.proxyMonitorInterval = initial.proxyMonitorInterval
+        self.muteTimezoneMismatchAlert = initial.muteTimezoneMismatchAlert
         self.lastCommittedLaunchAtLogin = initial.launchAtLogin
 
         if enableDiskPersistence {
@@ -208,7 +228,9 @@ public final class AppPreferencesController {
             autoCheckForUpdates: autoCheckForUpdates,
             autoDownloadUpdates: autoDownloadUpdates,
             updateProxyPolicy: updateProxyPolicy,
-            usageRefreshInterval: usageRefreshInterval
+            usageRefreshInterval: usageRefreshInterval,
+            proxyMonitorInterval: proxyMonitorInterval,
+            muteTimezoneMismatchAlert: muteTimezoneMismatchAlert
         )
     }
 

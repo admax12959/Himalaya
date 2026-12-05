@@ -22,7 +22,7 @@ public enum Socks5hHTTPSClient {
         attributes: .concurrent
     )
 
-    /// Performs a bounded HTTPS GET/HEAD request strictly through `proxyConfig`'s SOCKS5 port using
+    /// Performs a bounded HTTPS GET request strictly through `proxyConfig`'s SOCKS5 port using
     /// raw SOCKS5h (`ATYP=0x03` domain connect) + TLS (SNI) + HTTP/1.1.
     public static func fetchBytesLimited(
         request: URLRequest,
@@ -30,6 +30,43 @@ public enum Socks5hHTTPSClient {
         allowedHosts: Set<String>? = nil,
         maxBytes: Int64 = ProxyAwareHTTPClient.defaultMaxResponseBytes,
         requestTimeout: TimeInterval = 8.0
+    ) async throws -> HTTPByteResponse {
+        try await executeRequest(
+            request: request,
+            proxyConfig: proxyConfig,
+            allowedHosts: allowedHosts,
+            maxBytes: maxBytes,
+            requestTimeout: requestTimeout,
+            stopAfterHeaders: false
+        )
+    }
+
+    /// Performs a pure TTFB header-only HTTPS probe over raw SOCKS5h (`ATYP=0x03` remote DNS).
+    /// Completes immediately upon receiving the final HTTP/1.x status line and headers (`\r\n\r\n`),
+    /// discarding any response body so large HTML/JSON pages NEVER fail with `responseTooLarge`.
+    public static func probeHeadersOnly(
+        request: URLRequest,
+        proxyConfig: ProxyConfig,
+        allowedHosts: Set<String>? = nil,
+        requestTimeout: TimeInterval = 5.0
+    ) async throws -> HTTPByteResponse {
+        try await executeRequest(
+            request: request,
+            proxyConfig: proxyConfig,
+            allowedHosts: allowedHosts,
+            maxBytes: 0,
+            requestTimeout: requestTimeout,
+            stopAfterHeaders: true
+        )
+    }
+
+    private static func executeRequest(
+        request: URLRequest,
+        proxyConfig: ProxyConfig,
+        allowedHosts: Set<String>?,
+        maxBytes: Int64,
+        requestTimeout: TimeInterval,
+        stopAfterHeaders: Bool
     ) async throws -> HTTPByteResponse {
         try Task.checkCancellation()
 
@@ -64,7 +101,8 @@ public enum Socks5hHTTPSClient {
             targetPort: validatedTarget.port,
             requestData: wireRequest,
             maxBytes: effectiveMaxBytes,
-            timeout: effectiveTimeout
+            timeout: effectiveTimeout,
+            stopAfterHeaders: stopAfterHeaders
         )
 
         return try await withTaskCancellationHandler {
@@ -423,6 +461,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
     private let requestData: Data
     private let maxBytes: Int64
     private let timeout: TimeInterval
+    private let stopAfterHeaders: Bool
     private let lock = NSLock()
     private var shared = SharedState()
 
@@ -433,7 +472,8 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
         targetPort: UInt16,
         requestData: Data,
         maxBytes: Int64,
-        timeout: TimeInterval
+        timeout: TimeInterval,
+        stopAfterHeaders: Bool = false
     ) {
         self.proxyHost = proxyHost
         self.proxyPort = proxyPort
@@ -442,6 +482,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
         self.requestData = requestData
         self.maxBytes = maxBytes
         self.timeout = timeout
+        self.stopAfterHeaders = stopAfterHeaders
     }
 
     func start(
@@ -819,7 +860,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
         }
 
         // Responses with no message body (204 / 304) complete immediately upon receiving final headers.
-        if head.statusCode == 204 || head.statusCode == 304 {
+        if stopAfterHeaders || head.statusCode == 204 || head.statusCode == 304 {
             return .success(
                 HTTPByteResponse(
                     statusCode: head.statusCode,
@@ -916,7 +957,7 @@ private final class Socks5hRequestOperation: @unchecked Sendable {
             }
         }
 
-        if head.statusCode == 204 || head.statusCode == 304 {
+        if stopAfterHeaders || head.statusCode == 204 || head.statusCode == 304 {
             return .success(
                 HTTPByteResponse(
                     statusCode: head.statusCode,

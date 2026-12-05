@@ -817,4 +817,43 @@ struct ViewModelBehaviorTests {
         #expect(splitVM.config.socksPort == 1080)
         #expect(splitVM.probeState.isStale)
     }
+
+    @MainActor
+    @Test("Fresh ProxyHubViewModel without config.json starts unconfigured, skips blind default probe, and persists upon explicit confirmation")
+    func verifyFirstTimeProxySetupLifecycle() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-first-setup-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempRoot, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let paths = AppSupportPaths(rootURL: tempRoot)
+        #expect(!FileManager.default.fileExists(atPath: paths.configURL.path))
+
+        let vm = ProxyHubViewModel(paths: paths, enableIO: true, autoStartTasks: true)
+        #expect(!vm.hasExplicitConfig, "Fresh install without config.json must expose unconfigured onboarding state")
+
+        // bootstrap() must not blindly probe unconfigured default port
+        await vm.bootstrap()
+        #expect(vm.probeState == .unprobed, "Unconfigured bootstrap must not fabricate offline errors for hardcoded default port")
+
+        // Selecting a discovered transparent gateway channel marks configured and writes config.json
+        let gatewayChannel = DiscoveredProxyChannel(
+            id: "test-gateway-en0",
+            title: "Bypass / Gateway",
+            detail: "Interface en0",
+            protocolSummary: "Transparent",
+            kind: .transparentGateway(interface: "en0")
+        )
+        vm.applyDiscoveredChannel(gatewayChannel)
+        await vm.flushPersistence()
+
+        #expect(vm.hasExplicitConfig)
+        #expect(vm.config.routingMode == .direct)
+        #expect(FileManager.default.fileExists(atPath: paths.configURL.path))
+
+        // Re-opening from the same paths must start configured immediately
+        let reloaded = ProxyHubViewModel(paths: paths, enableIO: true, autoStartTasks: false)
+        #expect(reloaded.hasExplicitConfig)
+        #expect(reloaded.config.routingMode == .direct)
+    }
 }

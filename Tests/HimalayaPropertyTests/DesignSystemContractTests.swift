@@ -829,31 +829,46 @@ struct DesignSystemContractTests {
         #expect(ov < ht, "SidebarNavItem: 44pt hit target MUST follow .overlay")
     }
 
-    @Test("Proxy Hub Plan A enforces pure header, external-only 2-card flow, shared ProbingRevealPhase, and zero duplicate status")
+    @Test("Proxy Hub Sentinel enforces 3-section separated workspace, categorized target catalog, route path, sheet config, and zero legacy telemetry card")
     func verifyProxyHubPlanAContract() throws {
         let proxyDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy")
         let moduleSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubModuleView.swift"), encoding: .utf8)
-        let telemetrySource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyTelemetryCardView.swift"), encoding: .utf8)
+        let aiCardSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyAIServicesCardView.swift"), encoding: .utf8)
+        let routeSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyRoutePathView.swift"), encoding: .utf8)
+        let leakCardSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyLeakSentinelCardView.swift"), encoding: .utf8)
+        let chartSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyLatencyTrendChartView.swift"), encoding: .utf8)
+        let catalogSheetSource = try String(contentsOf: proxyDir.appendingPathComponent("ProbeTargetCatalogSheet.swift"), encoding: .utf8)
+        let configSheetSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyConfigSheet.swift"), encoding: .utf8)
         let externalSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubExternalCard.swift"), encoding: .utf8)
         let leadingSlotSource = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/LeadingIndicatorSlot.swift"),
             encoding: .utf8
         )
 
-        // Legacy managed sing-box UI file must remain deleted
+        // Legacy managed sing-box & legacy 2-row telemetry card must remain deleted
         let legacySingBoxCards = proxyDir.appendingPathComponent("ProxyHubSingBoxCards.swift")
         #expect(!FileManager.default.fileExists(atPath: legacySingBoxCards.path), "Legacy ProxyHubSingBoxCards.swift must remain deleted")
+        let legacyTelemetryCard = proxyDir.appendingPathComponent("ProxyTelemetryCardView.swift")
+        #expect(!FileManager.default.fileExists(atPath: legacyTelemetryCard.path), "Legacy ProxyTelemetryCardView.swift must remain deleted")
 
-        // 1. Pure header & 2-card external architecture (Telemetry + External)
+        // 1. Separated 3-section Sentinel workspace (Connectivity / Route Path / Leak Security) + progressive-disclosure sheets
         #expect(moduleSource.contains("HimalayaPageScaffold("), "ProxyHubModuleView must adopt HimalayaPageScaffold")
-        #expect(!moduleSource.contains("StatusPill("), "ProxyHubModuleView must not render StatusPill (Plan A pure header)")
-        #expect(!moduleSource.contains("HimalayaSegmentedControl("), "ProxyHubModuleView must not render top-right segmented mode switcher")
+        #expect(moduleSource.contains("pinnedSubheader:"), "ProxyHubModuleView must separate Connectivity / Route Path / Leak Security via pinnedSubheader")
+        #expect(!moduleSource.contains("StatusPill("), "ProxyHubModuleView must not render StatusPill")
         #expect(!moduleSource.contains("ProxySourceDeckView("), "ProxyHubModuleView must not retain legacy ProxySourceDeckView")
         #expect(!moduleSource.contains("singBoxStatus"), "ProxyHubModuleView must not reference removed singBoxStatus")
-        #expect(moduleSource.contains("ProxyTelemetryCardView("), "ProxyHubModuleView must render unified ProxyTelemetryCardView")
-        #expect(moduleSource.contains("ProxyHubExternalCard("), "ProxyHubModuleView must render ProxyHubExternalCard")
+        #expect(moduleSource.contains("ProxyAIServicesCardView("), "ProxyHubModuleView must render ProxyAIServicesCardView")
+        #expect(moduleSource.contains("ProxyRoutePathView("), "ProxyHubModuleView must render ProxyRoutePathView")
+        #expect(moduleSource.contains("ProxyLeakSentinelCardView("), "ProxyHubModuleView must render ProxyLeakSentinelCardView")
+        #expect(moduleSource.contains("ProxyConfigSheet("), "ProxyHubModuleView must present ProxyConfigSheet")
+        #expect(!moduleSource.contains("ProxyCadenceMenuButton"), "ProxyHubModuleView must move auto-probe cadence out of the Proxy page header into Settings")
+        #expect(moduleSource.contains("ProbeTargetCatalogSheet("), "ProxyHubModuleView must present ProbeTargetCatalogSheet")
+        #expect(configSheetSource.contains("HimalayaSheetChrome("), "ProxyConfigSheet must adopt HimalayaSheetChrome")
+        #expect(configSheetSource.contains("ProxyHubExternalCard("), "ProxyConfigSheet must reuse ProxyHubExternalCard")
+        #expect(!externalSource.contains("DisclosureGroup("), "ProxyHubExternalCard must use full-row clickable toggle instead of macOS DisclosureGroup")
+        #expect(catalogSheetSource.contains("HimalayaSheetChrome("), "ProbeTargetCatalogSheet must adopt HimalayaSheetChrome")
 
-        // 2. Shared ProbingRevealPhase (taskID-keyed 150ms anti-flicker gate) exported by HimalayaDesign and consumed by telemetry
+        // 2. Shared ProbingRevealPhase (taskID-keyed 150ms anti-flicker gate) exported by HimalayaDesign and consumed by ProxyHubModuleView
         #expect(leadingSlotSource.contains("public enum ProbingRevealPhase"), "LeadingIndicatorSlot.swift must export ProbingRevealPhase")
         #expect(leadingSlotSource.contains("case waiting(taskID: UInt64)"), "ProbingRevealPhase must key waiting state by taskID")
         #expect(leadingSlotSource.contains("case revealed(taskID: UInt64)"), "ProbingRevealPhase must key revealed state by taskID")
@@ -862,19 +877,16 @@ struct DesignSystemContractTests {
         #expect(!ProbingRevealPhase.waiting(taskID: 7).isRevealed(for: 7))
         #expect(!ProbingRevealPhase.hidden.isRevealed(for: 1))
 
-        #expect(!telemetrySource.contains("enum ProbingRevealPhase"), "ProxyTelemetryCardView must consume HimalayaDesign.ProbingRevealPhase instead of duplicating it")
-        #expect(telemetrySource.contains("ProbingRevealPhase"), "ProxyTelemetryCardView must consume ProbingRevealPhase")
-        #expect(telemetrySource.contains("enum ProbeProtocolIndicatorState"))
-        #expect(!telemetrySource.contains("enum ProxyTelemetryVisualState"), "ProxyTelemetryCardView must not retain unused ProxyTelemetryVisualState dead code")
-        #expect(telemetrySource.contains("l10n.sectionProxyStatus"), "Card 01 title must use l10n.sectionProxyStatus")
-        #expect(!telemetrySource.contains("sectionProxyTelemetry"), "Card 01 must not use deprecated sectionProxyTelemetry title")
-        #expect(!telemetrySource.contains("proxyCurrentEndpoint"), "Card 01 must not duplicate the endpoint address row shown in Card 02")
-        #expect(telemetrySource.contains("HimalayaLatencyCapsule("), "Card 01 must render latency via fixed-width HimalayaLatencyCapsule")
-        #expect(telemetrySource.contains("isDimmed: showCancelLabel"), "Card 01 latency capsule dimming must obey 150ms ProbingRevealPhase gate")
-        #expect(telemetrySource.contains("l10n.proxyLastCheckedHelp"), "Card 01 timestamp must expose last-checked tooltip")
-        #expect(telemetrySource.contains("LeadingIndicatorSlot("), "TelemetryProbeActionButton must host spinner inside fixed 14x14pt LeadingIndicatorSlot")
-        #expect(telemetrySource.contains(".milliseconds(150)"))
-        #expect(!telemetrySource.contains("Binding("), "ProxyTelemetryCardView must not construct inline Binding(get:set:)")
+        #expect(!moduleSource.contains("enum ProbingRevealPhase"), "ProxyHubModuleView must consume HimalayaDesign.ProbingRevealPhase instead of duplicating it")
+        #expect(moduleSource.contains("ProbingRevealPhase"), "ProxyHubModuleView must consume ProbingRevealPhase")
+        #expect(moduleSource.contains("LeadingIndicatorSlot("), "SentinelSweepActionButton must host spinner inside fixed 14x14pt LeadingIndicatorSlot")
+        #expect(moduleSource.contains(".milliseconds(150)"))
+        #expect(!moduleSource.contains("Binding("), "ProxyHubModuleView must not construct inline Binding(get:set:)")
+        #expect(!aiCardSource.contains("Canvas {") && !aiCardSource.contains("Canvas("), "ProxyAIServicesCardView must not use Canvas")
+        #expect(!routeSource.contains("Canvas {") && !routeSource.contains("Canvas("), "ProxyRoutePathView must not use Canvas")
+        #expect(!leakCardSource.contains("Canvas {") && !leakCardSource.contains("Canvas("), "ProxyLeakSentinelCardView must not use Canvas")
+        #expect(!chartSource.contains("Canvas {") && !chartSource.contains("Canvas("), "ProxyLatencyTrendChartView must not use Canvas")
+        #expect(chartSource.contains("nonisolated func path(in"), "ProxyLatencyTrendChartView Shapes must be nonisolated")
 
         // Gate single-flight fallback & stale-debounce recovery invariants
         let vmSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubViewModel.swift"), encoding: .utf8)
@@ -884,16 +896,16 @@ struct DesignSystemContractTests {
         let staleResumeCount = vmExtSource.components(separatedBy: "resumeCommittedProbeIfStale()").count - 1
         #expect(staleResumeCount == 4, "handleHostFieldChange, commitMixedPort, commitSocksOnlyPort, and commitSplitPort must all invoke resumeCommittedProbeIfStale() before equality early-return")
 
-        let probeButtonBlock = try #require(structBlock(named: "private struct TelemetryProbeActionButton", in: telemetrySource))
+        let probeButtonBlock = try #require(structBlock(named: "private struct SentinelSweepActionButton", in: moduleSource))
         #expect(probeButtonBlock.contains("HimalayaPressButtonStyle()"))
         #expect(probeButtonBlock.contains(".focusEffectDisabled()"))
         let fh = try #require(probeButtonBlock.range(of: ".frame(height:")?.lowerBound)
         let bg = try #require(probeButtonBlock.range(of: ".background(")?.lowerBound)
         let ov = try #require(probeButtonBlock.range(of: ".overlay(")?.lowerBound)
         let ht = try #require(probeButtonBlock.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
-        #expect(fh < bg, "TelemetryProbeActionButton: visual height MUST precede .background")
-        #expect(bg < ov, "TelemetryProbeActionButton: .background MUST precede .overlay")
-        #expect(ov < ht, "TelemetryProbeActionButton: 44pt hit target MUST follow .overlay")
+        #expect(fh < bg, "SentinelSweepActionButton: visual height MUST precede .background")
+        #expect(bg < ov, "SentinelSweepActionButton: .background MUST precede .overlay")
+        #expect(ov < ht, "SentinelSweepActionButton: 44pt hit target MUST follow .overlay")
 
         // 3. External card: zero duplicate status footer / protocol badges, zero probeMode row, zero split-port green dots
         #expect(!externalSource.contains("ExternalProbeFooterView"), "ProxyHubExternalCard must not render duplicate bottom probe status footer")
@@ -1023,6 +1035,7 @@ struct DesignSystemContractTests {
         let settingsSource = try String(contentsOf: settingsFile, encoding: .utf8)
         let dataAndLogsCardBlock = try #require(structBlock(named: "private struct SettingsDataAndLogsCardView", in: settingsSource))
         #expect(dataAndLogsCardBlock.contains("preferencesController.usageRefreshInterval"), "Settings Card 03 must own Usage auto-refresh interval")
+        #expect(dataAndLogsCardBlock.contains("preferencesController.proxyMonitorInterval"), "Settings Card 03 must own Proxy auto-probe cadence")
         #expect(dataAndLogsCardBlock.contains("HimalayaMenuButton("), "Settings Card 03 must use bounded HimalayaMenuButton for Usage auto-refresh to prevent 640pt narrow-window collision")
         #expect(dataAndLogsCardBlock.contains("$preferencesController.logLevel"), "Settings Card 03 must own global log output level")
 
@@ -1643,5 +1656,125 @@ struct DesignSystemContractTests {
         // Verify the 1.0s hover-linger countdown actually fires and clears the remaining non-loading toast
         try await Task.sleep(for: .milliseconds(1_250))
         #expect(center.visibleItems.isEmpty, "Remaining non-loading toast must auto-dismiss after 1.0s hover-linger")
+    }
+
+    // MARK: - Proxy Sentinel A3 Visual, Zero-Emoji, Zero-Canvas & Workbench Layout Contracts
+
+    private func isForbiddenEmojiScalar(_ scalar: Unicode.Scalar) -> Bool {
+        if scalar.properties.isEmojiPresentation {
+            return true
+        }
+        let v = scalar.value
+        if (0x1F1E6...0x1F1FF).contains(v) || v == 0xFE0F || v == 0x200D {
+            return true
+        }
+        return false
+    }
+
+    @Test("Proxy A3 contract: zero Emoji across all Proxy sources and L10n Proxy section (anti-false-green)")
+    func verifyProxyA3ZeroEmojiContract() throws {
+        let proxyCoreDir = repoRoot.appendingPathComponent("Sources/HimalayaCore/Proxy", isDirectory: true)
+        let proxyViewsDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy", isDirectory: true)
+        let infraNetworkDir = repoRoot.appendingPathComponent("Sources/HimalayaInfra/Network", isDirectory: true)
+        let runtimeDir = repoRoot.appendingPathComponent("Sources/HimalayaCore/Runtime", isDirectory: true)
+
+        var targetFiles: [URL] = []
+        targetFiles.append(contentsOf: try swiftFilesRecursively(in: proxyCoreDir))
+        targetFiles.append(contentsOf: try swiftFilesRecursively(in: proxyViewsDir))
+
+        let infraMatches = try swiftFilesRecursively(in: infraNetworkDir).filter { url in
+            let name = url.lastPathComponent
+            return name.contains("Proxy") || name.contains("Sentinel") || name.contains("Traceroute") || name.contains("GeoIP")
+        }
+        #expect(!infraMatches.isEmpty, "Anti-false-green: expected Proxy/Sentinel/Traceroute files in HimalayaInfra/Network")
+        targetFiles.append(contentsOf: infraMatches)
+
+        let runtimeMatches = try swiftFilesRecursively(in: runtimeDir).filter { url in
+            let name = url.lastPathComponent
+            return name.contains("ProxySentinel") || name.contains("RouteTrace") || name.contains("LeakAudit")
+        }
+        #expect(runtimeMatches.count >= 3, "Anti-false-green: expected 3 Proxy Sentinel state machines in HimalayaCore/Runtime")
+        targetFiles.append(contentsOf: runtimeMatches)
+
+        #expect(targetFiles.count >= 10, "Anti-false-green: expected >= 10 Proxy-related Swift files to scan, got \(targetFiles.count)")
+
+        var violations: [String] = []
+        for fileURL in targetFiles {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            for (index, line) in source.components(separatedBy: .newlines).enumerated() {
+                for scalar in line.unicodeScalars where isForbiddenEmojiScalar(scalar) {
+                    violations.append("\(fileURL.lastPathComponent):\(index + 1) U+\(String(scalar.value, radix: 16, uppercase: true))")
+                }
+            }
+        }
+
+        // Also scan L10n.swift Proxy Sentinel section (from MARK: - Proxy Sentinel Monitor & Leak Guard to EOF)
+        let l10nURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Localization/L10n.swift")
+        let l10nSource = try String(contentsOf: l10nURL, encoding: .utf8)
+        let marker = "// MARK: - Proxy Sentinel Monitor & Leak Guard"
+        let markerRange = try #require(l10nSource.range(of: marker), "Anti-false-green: L10n.swift must contain Proxy Sentinel section marker")
+        let proxyL10nSlice = String(l10nSource[markerRange.lowerBound...])
+        #expect(proxyL10nSlice.count > 1_000, "Anti-false-green: L10n Proxy section must be non-empty")
+
+        for (index, line) in proxyL10nSlice.components(separatedBy: .newlines).enumerated() {
+            for scalar in line.unicodeScalars where isForbiddenEmojiScalar(scalar) {
+                violations.append("L10n.swift(proxy+\(index + 1)) U+\(String(scalar.value, radix: 16, uppercase: true))")
+            }
+        }
+
+        #expect(violations.isEmpty, "Proxy A3 zero-Emoji contract violated: \(violations.prefix(10).joined(separator: ", "))")
+    }
+
+    @Test("Proxy A3 contract: zero repeatForever/pulse animations, zero Canvas, and zero .brightness( in Proxy views")
+    func verifyProxyViewsZeroFlickerZeroCanvasContract() throws {
+        let proxyViewsDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy", isDirectory: true)
+        let files = try swiftFilesRecursively(in: proxyViewsDir)
+        #expect(files.count >= 6, "Anti-false-green: expected >= 6 files in Features/Proxy, got \(files.count)")
+
+        let canvasRegex = try Regex(#"\bCanvas\s*[\(\{]"#)
+        let pulseRegex = try Regex(#"\b(pulseAnimation|isPulsing|pulseOpacity|pulseScale)\b"#)
+
+        var violations: [String] = []
+        for fileURL in files {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            for (lineNo, line) in nonCommentLines(in: source) {
+                if line.contains(".repeatForever") {
+                    violations.append("\(fileURL.lastPathComponent):\(lineNo) uses forbidden .repeatForever")
+                }
+                if line.contains(".brightness(") {
+                    violations.append("\(fileURL.lastPathComponent):\(lineNo) uses forbidden .brightness(")
+                }
+                if line.firstMatch(of: canvasRegex) != nil {
+                    violations.append("\(fileURL.lastPathComponent):\(lineNo) uses forbidden Canvas")
+                }
+                if line.firstMatch(of: pulseRegex) != nil {
+                    violations.append("\(fileURL.lastPathComponent):\(lineNo) uses forbidden pulse animation state")
+                }
+            }
+        }
+
+        #expect(violations.isEmpty, "Proxy A3 animation/Canvas contract violated: \(violations.joined(separator: "; "))")
+    }
+
+    @Test("Proxy A3 contract: ProxyHubModuleView uses widthPolicy: .workbench and has no global primarySlot CTA")
+    func verifyProxyHubWorkbenchAndNoGlobalPrimarySlotContract() throws {
+        let hubURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy/ProxyHubModuleView.swift")
+        let source = try String(contentsOf: hubURL, encoding: .utf8)
+        #expect(!source.isEmpty, "Anti-false-green: ProxyHubModuleView.swift must be non-empty")
+
+        let activeCode = nonCommentLines(in: source).map(\.text).joined(separator: "\n")
+        #expect(
+            activeCode.contains("widthPolicy: .workbench"),
+            "ProxyHubModuleView must use widthPolicy: .workbench to align right rails across Header/Subheader/Body"
+        )
+
+        // Ensure no global primarySlot with non-empty CTA is passed to HimalayaPageScaffold
+        if let primaryRange = activeCode.range(of: "primarySlot:") {
+            let tail = String(activeCode[primaryRange.lowerBound...].prefix(120))
+            #expect(
+                tail.contains("EmptyView()"),
+                "ProxyHubModuleView must not declare a global primarySlot CTA (found: \(tail))"
+            )
+        }
     }
 }
