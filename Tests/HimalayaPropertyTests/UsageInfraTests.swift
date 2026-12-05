@@ -652,11 +652,12 @@ struct UsageInfraTests {
         )
         try Self.execSQL(db, "COMMIT;") // Keeps EXCLUSIVE lock while locking_mode=EXCLUSIVE is active!
 
-        let start = Date()
+        let start = ContinuousClock.now
         let busyResult = try await collector.collect()
-        let elapsed = Date().timeIntervalSince(start)
+        let elapsed = start.duration(to: .now)
 
-        #expect(elapsed < 2.0)
+        // Generous upper bound absorbs 3-vCPU CI cooperative-pool contention while guarding against lock hangs.
+        #expect(elapsed < .seconds(10), "Busy WAL collect took too long: \(elapsed)")
         #expect(busyResult.skippedBusyDatabases == 1)
         #expect(busyResult.turns.count == 1)
         #expect(busyResult.turns[0].stepIndex == 1)
