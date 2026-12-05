@@ -937,11 +937,14 @@ struct HimalayaE2ETests {
         )
         let httpOnlyOutput = try await socksService.runDiagnostics(context: NetworkDiagnosticsContext(config: httpOnlyCfg))
         let httpOnlyProbe1 = httpOnlyOutput.rows[DiagnosticProbeID.localProxyHandshake.rawValue]
+        let httpOnlyProbe2 = httpOnlyOutput.rows[DiagnosticProbeID.egressGeo.rawValue]
+        let httpOnlyProbe3 = httpOnlyOutput.rows[DiagnosticProbeID.upstreamTLS.rawValue]
         let httpOnlyProbe4 = httpOnlyOutput.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue]
         #expect(httpOnlyProbe1.severity == .fail)
         #expect(httpOnlyProbe1.blockReason == .httpOnlyPort)
-        #expect(httpOnlyProbe4.severity == .fail)
-        #expect(httpOnlyProbe4.blockReason == .httpOnlyPort)
+        #expect(httpOnlyProbe2.severity == .skipped)
+        #expect(httpOnlyProbe3.severity == .skipped)
+        #expect(httpOnlyProbe4.severity == .pass)
         #expect(NetworkDiagnosticsMachine.reduceVerdict(from: httpOnlyOutput.rows) == .blocked(.httpOnlyPort))
 
         // 3. Stalling local NWListener + Task.cancel() -> cancels immediately & tears down live socket

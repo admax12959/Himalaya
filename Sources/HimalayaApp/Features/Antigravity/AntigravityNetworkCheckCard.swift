@@ -17,19 +17,12 @@ private enum DiagnosticsRowActionKind: Equatable, Sendable {
     case recheck
 }
 
-public struct AntigravityNetworkCheckCard: View {
+/// Dedicated in-place Launch Check Details subpage navigated from the Antigravity cockpit's
+/// bottom progressive-disclosure diagnostics capsule.
+public struct AntigravityDiagnosticsDetailView: View {
     @Bindable public var viewModel: AntigravityViewModel
     public let l10n: L10n
     public let onNavigateToProxy: (() -> Void)?
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
-
-    @State private var copyConfirmation: DiagnosticsCopyConfirmation = .none
-    @State private var copyResetTask: Task<Void, Never>?
-    @State private var revealPhase: ProbingRevealPhase = .hidden
 
     public init(
         viewModel: AntigravityViewModel,
@@ -39,6 +32,73 @@ public struct AntigravityNetworkCheckCard: View {
         self.viewModel = viewModel
         self.l10n = l10n
         self.onNavigateToProxy = onNavigateToProxy
+    }
+
+    public var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            AntigravityNetworkCheckCard(
+                viewModel: viewModel,
+                l10n: l10n,
+                onNavigateToProxy: onNavigateToProxy,
+                showSectionHeader: false
+            )
+
+            if let errorSummary = activeErrorSummary {
+                HimalayaErrorCardView(
+                    summary: errorSummary,
+                    details: viewModel.hasTechnicalDetails ? viewModel.formattedTechnicalDetails() : nil,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError,
+                    retryTitle: l10n.diagRecheck,
+                    isRetrying: viewModel.diagnosticsMachine.isBusy,
+                    onRetry: {
+                        viewModel.runNetworkDiagnostics(l10n: l10n)
+                    }
+                )
+            }
+        }
+    }
+
+    private var activeErrorSummary: String? {
+        if let selectedErr = viewModel.errorMessage(for: viewModel.selectedTarget), !selectedErr.isEmpty {
+            return selectedErr
+        }
+        if case .blocked(let reason) = viewModel.diagnosticsMachine.verdict {
+            return l10n.gateBlockedReason(
+                reason,
+                host: viewModel.proxyHub.config.formattedHostForURL,
+                port: viewModel.proxyHub.config.effectiveSocksPort
+            )
+        }
+        return nil
+    }
+}
+
+public struct AntigravityNetworkCheckCard: View {
+    @Bindable public var viewModel: AntigravityViewModel
+    public let l10n: L10n
+    public let onNavigateToProxy: (() -> Void)?
+    public let showSectionHeader: Bool
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var copyConfirmation: DiagnosticsCopyConfirmation = .none
+    @State private var copyResetTask: Task<Void, Never>?
+    @State private var revealPhase: ProbingRevealPhase = .hidden
+
+    public init(
+        viewModel: AntigravityViewModel,
+        l10n: L10n,
+        onNavigateToProxy: (() -> Void)? = nil,
+        showSectionHeader: Bool = true
+    ) {
+        self.viewModel = viewModel
+        self.l10n = l10n
+        self.onNavigateToProxy = onNavigateToProxy
+        self.showSectionHeader = showSectionHeader
     }
 
     public var body: some View {
@@ -63,7 +123,9 @@ public struct AntigravityNetworkCheckCard: View {
         }
 
         VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(l10n.sectionNetworkDiagnostics)
+            if showSectionHeader {
+                HimalayaSectionHeader(l10n.sectionNetworkDiagnostics)
+            }
 
             ConcentricCard {
                 verdictSummaryRow(isDark: isDark, isRunningRevealed: isRunningRevealed)
@@ -144,7 +206,7 @@ public struct AntigravityNetworkCheckCard: View {
             )
 
             DiagnosticsRunButton(
-                runLabel: l10n.diagRunCheck,
+                runLabel: l10n.diagRecheck,
                 cancelLabel: l10n.cancel,
                 cancelingLabel: l10n.diagCanceling,
                 state: diagState,
@@ -153,8 +215,7 @@ public struct AntigravityNetworkCheckCard: View {
             ) {
                 viewModel.toggleNetworkDiagnostics(l10n: l10n)
             }
-            .accessibilityIdentifier("antigravity.diagnostics.runButton")
-            .smokeLayoutReport(.antigravityDiagnosticsButton, using: smokeLayoutProbe)
+            .accessibilityIdentifier("antigravity.diagnostics.detailRecheckButton")
         }
         .padding(.horizontal, 4)
         .frame(height: HimalayaControlHeight.rowMin)
@@ -169,6 +230,14 @@ public struct AntigravityNetworkCheckCard: View {
         let isExpanded = viewModel.detailsDisclosure == .expanded
 
         HStack(spacing: 8) {
+            Text(l10n.agDetailsParallelFooter)
+                .font(.system(size: 11.5))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+                .truncationMode(.tail)
+
+            Spacer(minLength: 8)
+
             HimalayaSecondaryButton(
                 l10n.diagCopySummary,
                 systemImage: "doc.on.doc",
@@ -179,10 +248,8 @@ public struct AntigravityNetworkCheckCard: View {
                 copyText(text, target: .summary)
             }
 
-            Spacer(minLength: 8)
-
             HimalayaSecondaryButton(
-                isExpanded ? l10n.hideDetails : l10n.showDetails,
+                isExpanded ? l10n.agDetailsRawHide : l10n.agDetailsRawShow,
                 systemImage: isExpanded ? "chevron.up" : "chevron.down",
                 isDisabled: !hasDetails || viewModel.diagnosticsMachine.isBusy
             ) {

@@ -526,6 +526,14 @@ public struct L10n: Sendable, Equatable {
             )
         case .originalAppRunning:
             return originalAppRunningConflict
+        case .targetUnavailable:
+            return t(
+                en: "Pre-launch gate blocked: target application, agy CLI binary, or selected terminal app is unavailable.",
+                zhHans: "启动前门禁已拦截：目标应用、agy 可执行文件或所选终端不可用。",
+                zhHant: "啟動前門禁已攔截：目標應用、agy 可執行檔或所選終端機無法使用。",
+                ja: "起動前ゲートが遮断しました：対象アプリ、agy 実行ファイル、または選択したターミナルが見つかりません。",
+                de: "Start-Gate blockiert: Ziel-App, agy-CLI-Binärdatei oder gewähltes Terminal nicht verfügbar."
+            )
         case .cancelled:
             return t(
                 en: "Launch cancelled during pre-launch gate check.",
@@ -533,6 +541,343 @@ public struct L10n: Sendable, Equatable {
                 zhHant: "啟動前門禁驗證已取消。",
                 ja: "起動前ゲートの確認がキャンセルされました。",
                 de: "Start während der Gate-Prüfung abgebrochen."
+            )
+        }
+    }
+
+    // MARK: - Antigravity v4 Cockpit, Diagnostics Details & Editable Parameters
+    public var agTabApp: String { "App" }
+    public var agTabCLI: String { "CLI" }
+    public var agTargetSwitcherA11y: String { t(en: "Target Switcher", zhHans: "启动目标切换", zhHant: "啟動目標切換", ja: "起動ターゲット切替", de: "Zielauswahl") }
+    public var agOneClickLaunchApp: String { t(en: "Launch App", zhHans: "一键启动 App", zhHant: "一鍵啟動 App", ja: "App を起動", de: "App starten") }
+    public var agOneClickLaunchCLI: String { t(en: "Launch CLI", zhHans: "一键启动 CLI", zhHant: "一鍵啟動 CLI", ja: "CLI を起動", de: "CLI starten") }
+    public var agStopApp: String { t(en: "Stop App", zhHans: "关闭 App", zhHant: "關閉 App", ja: "App を終了", de: "App beenden") }
+    public var agStopCLI: String { t(en: "Stop CLI", zhHans: "关闭 CLI", zhHant: "關閉 CLI", ja: "CLI を終了", de: "CLI beenden") }
+    public var agCancelCheck: String { t(en: "Cancel Check", zhHans: "取消检测", zhHant: "取消檢測", ja: "診断をキャンセル", de: "Prüfung abbrechen") }
+    public var agStopping: String { t(en: "Stopping…", zhHans: "正在关闭…", zhHant: "正在關閉…", ja: "終了中…", de: "Wird beendet…") }
+    public var agTargetReadyHitstop: String { t(en: "Ready", zhHans: "已就绪", zhHant: "已就緒", ja: "準備完了", de: "Bereit") }
+    public var agTargetBlockedTapHint: String { t(en: "Inspect details below", zhHans: "点击底部查看检测细节", zhHant: "點擊底部檢視檢測細節", ja: "下部から診断詳細を確認", de: "Details unten prüfen") }
+    public var agTargetFailedTitle: String { t(en: "Action Failed", zhHans: "操作失败", zhHant: "操作失敗", ja: "操作に失敗", de: "Aktion fehlgeschlagen") }
+
+    public func agTargetLabel(_ target: AntigravityLaunchTarget) -> String {
+        switch target {
+        case .app: return agTabApp
+        case .cli: return agTabCLI
+        }
+    }
+
+    public func agOneClickLaunch(_ target: AntigravityLaunchTarget) -> String {
+        switch target {
+        case .app: return agOneClickLaunchApp
+        case .cli: return agOneClickLaunchCLI
+        }
+    }
+
+    public func agStopTarget(_ target: AntigravityLaunchTarget) -> String {
+        switch target {
+        case .app: return agStopApp
+        case .cli: return agStopCLI
+        }
+    }
+
+    public func agTargetCheckingTitle(completed: Int, total: Int) -> String {
+        t(
+            en: "Checking · \(completed)/\(total)",
+            zhHans: "检测中 · \(completed)/\(total)",
+            zhHant: "檢測中 · \(completed)/\(total)",
+            ja: "診断中 · \(completed)/\(total)",
+            de: "Prüfe · \(completed)/\(total)"
+        )
+    }
+
+    public func agTargetLaunchingTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "Launching \(name)…",
+            zhHans: "正在启动 \(name)…",
+            zhHant: "正在啟動 \(name)…",
+            ja: "\(name) を起動中…",
+            de: "\(name) wird gestartet…"
+        )
+    }
+
+    public func agTargetLaunchedTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "\(name) Launched",
+            zhHans: "\(name) 已启动",
+            zhHant: "\(name) 已啟動",
+            ja: "\(name) を起動しました",
+            de: "\(name) gestartet"
+        )
+    }
+
+    public func agTargetRunningTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "\(name) Running",
+            zhHans: "\(name) 运行中",
+            zhHant: "\(name) 執行中",
+            ja: "\(name) 実行中",
+            de: "\(name) aktiv"
+        )
+    }
+
+    public func agTargetStoppingTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "Stopping \(name)…",
+            zhHans: "正在关闭 \(name)…",
+            zhHant: "正在關閉 \(name)…",
+            ja: "\(name) を終了中…",
+            de: "\(name) wird beendet…"
+        )
+    }
+
+    public func agTargetStoppedTitle(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "\(name) Stopped Safely",
+            zhHans: "\(name) 已安全关闭",
+            zhHant: "\(name) 已安全關閉",
+            ja: "\(name) を安全に終了しました",
+            de: "\(name) sicher beendet"
+        )
+    }
+
+    public func agStoppedToast(_ target: AntigravityLaunchTarget) -> String {
+        let name = agTargetLabel(target)
+        return t(
+            en: "Stopped \(name) safely",
+            zhHans: "已安全关闭 \(name)",
+            zhHant: "已安全關閉 \(name)",
+            ja: "\(name) を安全に終了しました",
+            de: "\(name) sicher beendet"
+        )
+    }
+
+    public func agCLILaunchedRestrictedToast() -> String {
+        t(
+            en: "Launched CLI · egress region may be restricted, consider switching node",
+            zhHans: "已启动 CLI · 出口地域可能受限，建议切换节点",
+            zhHant: "已啟動 CLI · 出口地域可能受限，建議切換節點",
+            ja: "CLI を起動しました（出口地域が制限される可能性あり）",
+            de: "CLI gestartet · Ausgangsregion evtl. eingeschränkt"
+        )
+    }
+
+    public func agBlockedReasonShort(_ reason: LaunchBlockReason) -> String {
+        switch reason {
+        case .unreachable:
+            return t(en: "Proxy Unreachable", zhHans: "代理不可达", zhHant: "代理無法連線", ja: "プロキシ到達不可", de: "Proxy unerreichbar")
+        case .httpOnlyPort:
+            return t(en: "HTTP-Only Port", zhHans: "仅 HTTP 端口", zhHant: "僅 HTTP 連接埠", ja: "HTTP 専用ポート", de: "Nur-HTTP-Port")
+        case .authRequired:
+            return t(en: "Auth Required", zhHans: "需要代理鉴权", zhHant: "需要代理驗證", ja: "認証が必要", de: "Authentifizierung nötig")
+        case .egressBlocked:
+            return t(en: "CN Egress Blocked", zhHans: "CN 出口受限", zhHant: "CN 出口受限", ja: "CN 出口制限", de: "CN-Ausgang blockiert")
+        case .internetFailed:
+            return t(en: "Network Check Failed", zhHans: "网络探测失败", zhHant: "網路探測失敗", ja: "ネットワーク診断失敗", de: "Netzwerkprüfung fehlgeschlagen")
+        case .policyViolation:
+            return t(en: "Policy Conflict", zhHans: "防泄漏策略冲突", zhHant: "防洩漏策略衝突", ja: "ポリシー競合", de: "Richtlinienkonflikt")
+        case .originalAppRunning:
+            return t(en: "External App Running", zhHans: "外部 App 已运行", zhHant: "外部 App 已執行", ja: "外部 App 実行中", de: "Externe App aktiv")
+        case .targetUnavailable:
+            return t(en: "Target Unavailable", zhHans: "启动目标不可用", zhHant: "啟動目標不可用", ja: "対象が利用不可", de: "Ziel nicht verfügbar")
+        case .cancelled:
+            return t(en: "Cancelled", zhHans: "已取消", zhHant: "已取消", ja: "キャンセル済み", de: "Abgebrochen")
+        }
+    }
+
+    public func agBlockedStageTitle(_ reason: LaunchBlockReason) -> String {
+        t(
+            en: "Blocked · \(agBlockedReasonShort(reason))",
+            zhHans: "已拦截 · \(agBlockedReasonShort(reason))",
+            zhHant: "已攔截 · \(agBlockedReasonShort(reason))",
+            ja: "ブロック · \(agBlockedReasonShort(reason))",
+            de: "Blockiert · \(agBlockedReasonShort(reason))"
+        )
+    }
+
+    // Bottom Diagnostics Capsule & Subpage
+    public var agCheckCapsuleUntested: String { t(en: "Pre-launch Check · Untested", zhHans: "启动前检测 · 未检测", zhHant: "啟動前檢測 · 未檢測", ja: "起動前診断 · 未実施", de: "Vorabprüfung · Ungeprüft") }
+    public var agCheckCapsuleStale: String { t(en: "Pre-launch Check · Config Changed", zhHans: "启动前检测 · 参数已变更", zhHant: "啟動前檢測 · 參數已變更", ja: "起動前診断 · 設定変更あり", de: "Vorabprüfung · Geändert") }
+    public var agCheckCapsuleInspect: String { t(en: "Details", zhHans: "查看细节", zhHant: "檢視細節", ja: "詳細", de: "Details") }
+    public var agCheckCapsuleHelp: String { t(en: "Open full 5-probe launch diagnostics", zhHans: "查看完整 5 项启动检测细节", zhHant: "檢視完整 5 項啟動檢測細節", ja: "5 項目起動診断の詳細を開く", de: "Vollständige 5-Punkte-Startdiagnose öffnen") }
+    public var agDetailsBackTitle: String { t(en: "Back", zhHans: "返回", zhHant: "返回", ja: "戻る", de: "Zurück") }
+    public var agDetailsHeaderTitle: String { t(en: "Launch Check Details", zhHans: "启动检测细节", zhHant: "啟動檢測細節", ja: "起動診断の詳細", de: "Startprüfung-Details") }
+    public var agDetailsParallelFooter: String { t(en: "Parallel live probes · Independent App & CLI readiness", zhHans: "并发真实探测 · App 与 CLI 独立就绪", zhHant: "並行真實探測 · App 與 CLI 獨立就緒", ja: "並列ライブ診断 · App / CLI 独立判定", de: "Parallele Live-Prüfungen · App & CLI unabhängig") }
+    public var agDetailsRawShow: String { t(en: "Raw Details", zhHans: "原始报文", zhHant: "原始報文", ja: "生データ", de: "Rohdaten") }
+    public var agDetailsRawHide: String { t(en: "Hide Raw", zhHans: "收起报文", zhHant: "收合報文", ja: "閉じる", de: "Ausblenden") }
+
+    public func agCheckCapsuleChecking(completed: Int, total: Int) -> String {
+        t(
+            en: "Pre-launch Check · \(completed)/\(total)",
+            zhHans: "启动前检测 · \(completed)/\(total)",
+            zhHant: "啟動前檢測 · \(completed)/\(total)",
+            ja: "起動前診断 · \(completed)/\(total)",
+            de: "Vorabprüfung · \(completed)/\(total)"
+        )
+    }
+
+    public func agCheckCapsuleReady(country: String?, duration: String) -> String {
+        let geo = country.map { " · \($0)" } ?? ""
+        return t(
+            en: "Pre-launch Check · Passed\(geo) · \(duration)",
+            zhHans: "启动前检测 · 通过\(geo) · \(duration)",
+            zhHant: "啟動前檢測 · 通過\(geo) · \(duration)",
+            ja: "起動前診断 · 合格\(geo) · \(duration)",
+            de: "Vorabprüfung · OK\(geo) · \(duration)"
+        )
+    }
+
+    public func agCheckCapsulePartial(duration: String) -> String {
+        t(
+            en: "Pre-launch Check · Attention · \(duration)",
+            zhHans: "启动前检测 · 需注意 · \(duration)",
+            zhHant: "啟動前檢測 · 需注意 · \(duration)",
+            ja: "起動前診断 · 注意あり · \(duration)",
+            de: "Vorabprüfung · Hinweis · \(duration)"
+        )
+    }
+
+    public func agCheckCapsuleRestricted(country: String?, duration: String) -> String {
+        let geo = country.map { " · \($0)" } ?? ""
+        return t(
+            en: "Pre-launch Check · Restricted\(geo) · \(duration)",
+            zhHans: "启动前检测 · 需注意\(geo) · \(duration)",
+            zhHant: "啟動前檢測 · 需注意\(geo) · \(duration)",
+            ja: "起動前診断 · 制限注意\(geo) · \(duration)",
+            de: "Vorabprüfung · Eingeschränkt\(geo) · \(duration)"
+        )
+    }
+
+    public func agCheckCapsuleBlocked(reason: LaunchBlockReason) -> String {
+        t(
+            en: "Pre-launch Check · \(agBlockedReasonShort(reason))",
+            zhHans: "启动前检测 · \(agBlockedReasonShort(reason))",
+            zhHant: "啟動前檢測 · \(agBlockedReasonShort(reason))",
+            ja: "起動前診断 · \(agBlockedReasonShort(reason))",
+            de: "Vorabprüfung · \(agBlockedReasonShort(reason))"
+        )
+    }
+
+    // Editable Launch Parameters Sheet
+    public var agParamsButton: String { t(en: "Params", zhHans: "参数", zhHant: "參數", ja: "パラメータ", de: "Parameter") }
+    public var agParamsButtonHelp: String { t(en: "Edit Antigravity App & CLI launch parameters", zhHans: "编辑 Antigravity App 与 CLI 启动参数", zhHant: "編輯 Antigravity App 與 CLI 啟動參數", ja: "Antigravity App・CLI の起動パラメータを編集", de: "Startparameter für Antigravity App & CLI bearbeiten") }
+    public var agParamsSheetTitle: String { t(en: "Launch Parameters", zhHans: "启动参数", zhHant: "啟動參數", ja: "起動パラメータ", de: "Startparameter") }
+    public var agParamsTabBasic: String { t(en: "Basic", zhHans: "基础", zhHant: "基礎", ja: "基本", de: "Basis") }
+    public var agParamsTabFlags: String { t(en: "Flags & Env", zhHans: "标志与环境", zhHant: "旗標與環境", ja: "引数と環境", de: "Flags & Env") }
+    public var agParamsTabPreview: String { t(en: "Effective Command", zhHans: "生效命令", zhHant: "生效指令", ja: "実行コマンド", de: "Befehlsvorschau") }
+    public var agParamsModifiedBadge: String { t(en: "Modified", zhHans: "已修改", zhHant: "已修改", ja: "変更あり", de: "Geändert") }
+    public var agParamsResetDefaults: String { t(en: "Reset Defaults", zhHans: "恢复默认", zhHant: "恢復預設", ja: "初期値に戻す", de: "Zurücksetzen") }
+    public var agParamsResetToast: String { t(en: "Antigravity launch parameters reset to defaults", zhHans: "已恢复 Antigravity 默认启动参数", zhHant: "已恢復 Antigravity 預設啟動參數", ja: "起動パラメータを初期値に戻しました", de: "Startparameter auf Standard zurückgesetzt") }
+    public var agParamsSavedToast: String { t(en: "Launch parameters saved", zhHans: "启动参数已保存", zhHant: "啟動參數已儲存", ja: "起動パラメータを保存しました", de: "Startparameter gespeichert") }
+    public var agParamsAppPathLabel: String { t(en: "App Path", zhHans: "App 路径", zhHant: "App 路徑", ja: "App パス", de: "App-Pfad") }
+    public var agParamsAutoDetect: String { t(en: "Auto Detect", zhHans: "自动检测", zhHant: "自動偵測", ja: "自動検出", de: "Automatisch") }
+    public var agParamsCliPathLabel: String { t(en: "CLI Binary Path", zhHans: "CLI 路径", zhHant: "CLI 路徑", ja: "CLI パス", de: "CLI-Pfad") }
+    public var agParamsCliPathPlaceholder: String { t(en: "Auto (~/.local/bin/agy)", zhHans: "留空自动检测（如 ~/.local/bin/agy）", zhHant: "留空自動偵測（如 ~/.local/bin/agy）", ja: "空欄で自動検出（例: ~/.local/bin/agy）", de: "Leer = automatisch (~/.local/bin/agy)") }
+    public var agParamsCliTerminalLabel: String { t(en: "CLI Terminal", zhHans: "CLI 终端", zhHant: "CLI 終端機", ja: "CLI ターミナル", de: "CLI-Terminal") }
+    public var agParamsNoProxyLabel: String { "NO_PROXY" }
+    public var agParamsCustomAppArgsLabel: String { t(en: "Custom App Flags", zhHans: "App 附加标志", zhHant: "App 附加旗標", ja: "App 追加フラグ", de: "Eigene App-Flags") }
+    public var agParamsCustomAppArgsPlaceholder: String { t(en: "e.g. --verbose", zhHans: "自定义标志，如 --verbose", zhHant: "自訂旗標，如 --verbose", ja: "例: --verbose", de: "z. B. --verbose") }
+    public var agParamsCustomCliArgsLabel: String { t(en: "Custom CLI Arguments", zhHans: "CLI 附加参数", zhHant: "CLI 附加參數", ja: "CLI 追加引数", de: "Eigene CLI-Argumente") }
+    public var agParamsCustomCliArgsPlaceholder: String { t(en: "e.g. --model gemini-3-pro", zhHans: "例如 --model gemini-3-pro", zhHant: "例如 --model gemini-3-pro", ja: "例: --model gemini-3-pro", de: "z. B. --model gemini-3-pro") }
+    public var agParamsCustomEnvLabel: String { t(en: "Custom Environment (App & CLI)", zhHans: "附加环境变量（App 与 CLI 共享）", zhHant: "附加環境變數（App 與 CLI 共享）", ja: "追加環境変数（App・CLI 共通）", de: "Eigene Umgebungsvariablen (App & CLI)") }
+    public var agParamsEnvKeyPlaceholder: String { "KEY" }
+    public var agParamsEnvValuePlaceholder: String { "VALUE" }
+    public var agParamsAddButton: String { t(en: "Add", zhHans: "添加", zhHant: "新增", ja: "追加", de: "Hinzufügen") }
+    public var agParamsRemoveItemHelp: String { t(en: "Remove", zhHans: "移除", zhHant: "移除", ja: "削除", de: "Entfernen") }
+    public var agParamsNoCustomFlags: String { t(en: "No custom App flags", zhHans: "无自定义 App 标志", zhHant: "無自訂 App 旗標", ja: "カスタム App フラグなし", de: "Keine eigenen App-Flags") }
+    public var agParamsNoCustomEnv: String { t(en: "No custom environment variables", zhHans: "无自定义环境变量", zhHant: "無自訂環境變數", ja: "カスタム環境変数なし", de: "Keine eigenen Umgebungsvariablen") }
+    public var agParamsEffectiveAppCmd: String { t(en: "Effective App Command", zhHans: "App 生效命令", zhHant: "App 生效指令", ja: "App 実行コマンド", de: "Effektiver App-Befehl") }
+    public var agParamsEffectiveCliCmd: String { t(en: "Effective CLI Command", zhHans: "CLI 生效命令", zhHant: "CLI 生效指令", ja: "CLI 実行コマンド", de: "Effektiver CLI-Befehl") }
+    public var agParamsCopyAppCmdHelp: String { t(en: "Copy App launch command", zhHans: "复制 App 启动命令", zhHant: "複製 App 啟動指令", ja: "App 起動コマンドをコピー", de: "App-Startbefehl kopieren") }
+
+    public func agParamsTerminalName(_ preference: AgyTerminalPreference) -> String {
+        switch preference {
+        case .systemDefault:
+            return t(en: "System Default (Terminal)", zhHans: "系统默认（Terminal）", zhHant: "系統預設（Terminal）", ja: "システム標準（Terminal）", de: "Systemstandard (Terminal)")
+        case .terminal:
+            return "Terminal.app"
+        case .iTerm2:
+            return "iTerm2"
+        case .ghostty:
+            return "Ghostty"
+        case .warp:
+            return "Warp"
+        case .kitty:
+            return "Kitty"
+        case .alacritty:
+            return "Alacritty"
+        }
+    }
+
+    public func agParamsOverrideValidationMessage(_ error: AntigravityLaunchOverrideValidationError) -> String {
+        switch error {
+        case .protectedAppFlag(let flag):
+            return t(
+                en: "Protected proxy flag cannot be overridden: \(flag)",
+                zhHans: "核心代理标志受保护不可覆写：\(flag)",
+                zhHant: "核心代理旗標受保護不可覆寫：\(flag)",
+                ja: "保護されたプロキシフラグは上書きできません：\(flag)",
+                de: "Geschütztes Proxy-Flag darf nicht überschrieben werden: \(flag)"
+            )
+        case .invalidAppArgument(let arg):
+            return t(
+                en: "Invalid App argument: \(arg)",
+                zhHans: "App 附加参数格式无效：\(arg)",
+                zhHant: "App 附加參數格式無效：\(arg)",
+                ja: "無効な App 引数：\(arg)",
+                de: "Ungültiges App-Argument: \(arg)"
+            )
+        case .protectedEnvironmentKey(let key):
+            return t(
+                en: "Protected proxy environment variable cannot be overridden: \(key)",
+                zhHans: "核心代理环境变量受保护不可覆写：\(key)",
+                zhHant: "核心代理環境變數受保護不可覆寫：\(key)",
+                ja: "保護されたプロキシ環境変数は上書きできません：\(key)",
+                de: "Geschützte Proxy-Umgebungsvariable darf nicht überschrieben werden: \(key)"
+            )
+        case .invalidEnvironmentKey(let key):
+            return t(
+                en: "Invalid environment key (use [A-Za-z_][A-Za-z0-9_]*): \(key)",
+                zhHans: "环境变量名无效（仅允许字母、数字与下划线）：\(key)",
+                zhHant: "環境變數名無效（僅允許字母、數字與底線）：\(key)",
+                ja: "無効な環境変数キー：\(key)",
+                de: "Ungültiger Umgebungsvariablen-Name: \(key)"
+            )
+        case .invalidEnvironmentValue(let key):
+            return t(
+                en: "Invalid control character in environment value for \(key)",
+                zhHans: "环境变量 \(key) 包含非法换行或控制字符",
+                zhHant: "環境變數 \(key) 包含非法換行或控制字元",
+                ja: "環境変数 \(key) の値に無効な制御文字が含まれています",
+                de: "Ungültiges Steuerzeichen im Wert von \(key)"
+            )
+        case .invalidCustomAgyPath:
+            return t(
+                en: "Invalid custom CLI path",
+                zhHans: "自定义 CLI 路径包含非法字符",
+                zhHant: "自訂 CLI 路徑包含非法字元",
+                ja: "カスタム CLI パスが無効です",
+                de: "Ungültiger benutzerdefinierter CLI-Pfad"
+            )
+        case .invalidAgyArgument(let arg):
+            return t(
+                en: "Invalid CLI argument: \(arg)",
+                zhHans: "CLI 附加参数格式无效：\(arg)",
+                zhHant: "CLI 附加參數格式無效：\(arg)",
+                ja: "無効な CLI 引数：\(arg)",
+                de: "Ungültiges CLI-Argument: \(arg)"
+            )
+        case .protectedNoProxyHost(let host):
+            return t(
+                en: "NO_PROXY must not bypass protected host: \(host)",
+                zhHans: "NO_PROXY 禁止旁路受保护域名：\(host)",
+                zhHant: "NO_PROXY 禁止旁路受保護網域：\(host)",
+                ja: "NO_PROXY で保護対象ホストをバイパスできません：\(host)",
+                de: "NO_PROXY darf geschützten Host nicht umgehen: \(host)"
             )
         }
     }

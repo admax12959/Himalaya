@@ -128,13 +128,18 @@ public struct AntigravityLaunchOverrides: Codable, Sendable, Equatable, Hashable
         return protectedEnvironmentKeys.contains(normalized)
     }
 
-    /// Validates POSIX shell environment identifier syntax (`[A-Za-z_][A-Za-z0-9_]*`).
+    /// Validates strict POSIX shell environment identifier syntax (`[A-Za-z_][A-Za-z0-9_]*`).
+    /// Rejects leading/trailing whitespace so `"FOO"` and `" FOO "` can never silently collide.
     public static func isValidEnvironmentKey(_ key: String) -> Bool {
-        let trimmed = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let first = trimmed.unicodeScalars.first else { return false }
+        guard !key.isEmpty,
+              key == key.trimmingCharacters(in: .whitespacesAndNewlines),
+              let first = key.unicodeScalars.first
+        else {
+            return false
+        }
         let firstOK = (first >= "A" && first <= "Z") || (first >= "a" && first <= "z") || first == "_"
         guard firstOK else { return false }
-        return trimmed.unicodeScalars.allSatisfy { scalar in
+        return key.unicodeScalars.allSatisfy { scalar in
             (scalar >= "A" && scalar <= "Z")
                 || (scalar >= "a" && scalar <= "z")
                 || (scalar >= "0" && scalar <= "9")
@@ -160,19 +165,17 @@ public struct AntigravityLaunchOverrides: Codable, Sendable, Equatable, Hashable
         }
 
         for key in customEnvironment.keys.sorted() {
-            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
             let value = customEnvironment[key] ?? ""
             if !Self.isValidEnvironmentKey(key) || Self.containsForbiddenControlScalars(key) {
                 issues.append(.invalidEnvironmentKey(key))
-            } else if Self.isProtectedEnvironmentKey(trimmedKey) {
-                issues.append(.protectedEnvironmentKey(trimmedKey))
+            } else if Self.isProtectedEnvironmentKey(key) {
+                issues.append(.protectedEnvironmentKey(key))
             } else if Self.containsForbiddenControlScalars(value) {
-                issues.append(.invalidEnvironmentValue(key: trimmedKey))
+                issues.append(.invalidEnvironmentValue(key: key))
             }
         }
 
-        let trimmedAgyPath = customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        if !trimmedAgyPath.isEmpty && Self.containsForbiddenControlScalars(customAgyPath) {
+        if Self.containsForbiddenControlScalars(customAgyPath) {
             issues.append(.invalidCustomAgyPath(customAgyPath))
         }
 
@@ -228,29 +231,29 @@ public struct AntigravityLaunchOverrides: Codable, Sendable, Equatable, Hashable
         var result: [String: String] = [:]
         result.reserveCapacity(customEnvironment.count)
         for key in customEnvironment.keys.sorted() {
-            let trimmedKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
             let value = customEnvironment[key] ?? ""
             guard Self.isValidEnvironmentKey(key), !Self.containsForbiddenControlScalars(key) else {
                 throw .invalidEnvironmentKey(key)
             }
-            guard !Self.isProtectedEnvironmentKey(trimmedKey) else {
-                throw .protectedEnvironmentKey(trimmedKey)
+            guard !Self.isProtectedEnvironmentKey(key) else {
+                throw .protectedEnvironmentKey(key)
             }
             guard !Self.containsForbiddenControlScalars(value) else {
-                throw .invalidEnvironmentValue(key: trimmedKey)
+                throw .invalidEnvironmentValue(key: key)
             }
-            result[trimmedKey] = value
+            result[key] = value
         }
         return result
     }
 
     /// Returns a trimmed custom `agy` path if configured, or `nil` when using automatic discovery.
+    /// Rejects forbidden control characters (`\0`, `\r`, `\n`) before treating whitespace-only strings as unset.
     public func normalizedCustomAgyPath() throws(AntigravityLaunchOverrideValidationError) -> String? {
-        let trimmed = customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return nil }
         guard !Self.containsForbiddenControlScalars(customAgyPath) else {
             throw .invalidCustomAgyPath(customAgyPath)
         }
+        let trimmed = customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
         return trimmed
     }
 
@@ -437,12 +440,31 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
             || !preLaunchGateEnabled
     }
 
-    /// Validates `noProxy` against protected Google/Antigravity hosts and validates all `launchOverrides`.
+    /// Validates `noProxy` against protected Google/Antigravity hosts, wildcards, and catch-all
+    /// CIDRs (`0.0.0.0/0`, `::/0`, `[::]/0`), and validates all `launchOverrides`.
     public func antigravityLaunchValidationIssues() -> [AntigravityLaunchOverrideValidationError] {
         var issues: [AntigravityLaunchOverrideValidationError] = []
         let matcher = NoProxyMatcher(raw: noProxy)
+        var reportedRules = Set<String>()
+        for rule in matcher.rules {
+            let lower = rule.lowercased()
+            if rule == "*"
+                || lower == "0.0.0.0/0"
+                || lower == "::/0"
+                || lower == "[::]/0"
+                || lower == "*.google"
+                || lower == ".google"
+                || lower == "google"
+            {
+                if reportedRules.insert(rule).inserted {
+                    issues.append(.protectedNoProxyHost(rule))
+                }
+            }
+        }
         for protectedHost in AntigravityLaunchOverrides.protectedNoProxyHosts where matcher.matches(host: protectedHost) {
-            issues.append(.protectedNoProxyHost(protectedHost))
+            if reportedRules.insert(protectedHost).inserted {
+                issues.append(.protectedNoProxyHost(protectedHost))
+            }
         }
         issues.append(contentsOf: launchOverrides.validationIssues())
         return issues

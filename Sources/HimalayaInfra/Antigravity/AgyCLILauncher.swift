@@ -2,6 +2,7 @@ import AppKit
 import Darwin
 public import Foundation
 public import HimalayaCore
+import UniformTypeIdentifiers
 
 /// Discovered local Antigravity CLI (`agy`) binary metadata.
 public struct DiscoveredAgyCLI: Codable, Sendable, Equatable, Hashable {
@@ -202,35 +203,113 @@ public struct AgyCLILaunchPlan: Sendable, Equatable {
 ///
 /// Hard Host Safety guarantees (`AGENTS.md`):
 /// - Signals ONLY the exact tracked PID read from Himalaya's ephemeral `0700` PID file via `SIGTERM`.
-/// - Uses injectable `signalSender` and `isPIDAlive` closures so tests never signal real host processes.
+/// - Before signaling, verifies both PID-file ownership (when `pidFileURL` is supplied) and process
+///   identity via `processIdentityVerifier` (in `.live()`, checks `Darwin.proc_pidinfo` + `proc_pidpath`
+///   to prevent signaling an unrelated reused PID).
+/// - Uses injectable `signalSender`, `isPIDAlive`, and `processIdentityVerifier` closures so tests never
+///   signal or inspect real host processes.
 /// - NEVER invokes `pkill` / `killall` and NEVER escalates automatically to `SIGKILL`.
 public struct AgyCLISessionStopper: Sendable {
     public typealias SignalSender = @Sendable (Int32, Int32) -> Int32
     public typealias PIDAliveChecker = @Sendable (Int32) -> Bool
+    public typealias ProcessIdentityVerifier = @Sendable (Int32) -> Bool
 
     public static let defaultTimeout: Duration = .seconds(5)
     public static let defaultPollInterval: Duration = .milliseconds(100)
 
     private let signalSender: SignalSender
     private let isPIDAlive: PIDAliveChecker
+    private let processIdentityVerifier: ProcessIdentityVerifier?
 
     public init(
         signalSender: @escaping SignalSender,
-        isPIDAlive: @escaping PIDAliveChecker
+        isPIDAlive: @escaping PIDAliveChecker,
+        processIdentityVerifier: ProcessIdentityVerifier? = nil
     ) {
         self.signalSender = signalSender
         self.isPIDAlive = isPIDAlive
+        self.processIdentityVerifier = processIdentityVerifier
     }
 
     public static func live() -> AgyCLISessionStopper {
         AgyCLISessionStopper(
             signalSender: { pid, signal in Darwin.kill(pid, signal) },
-            isPIDAlive: OriginalAppConflictDetector.liveIsPIDAlive
+            isPIDAlive: OriginalAppConflictDetector.liveIsPIDAlive,
+            processIdentityVerifier: Self.liveVerifyCLIProcessIdentity
         )
     }
 
-    /// Sends exact-PID `SIGTERM` to a Himalaya-tracked CLI PID, polls until exit or bounded timeout,
-    /// and cleans up `pidFileURL` once the process has exited.
+    /// Pure executable/process-name classifier guarding against PID reuse by unrelated host processes.
+    public static func matchesExpectedCLIProcess(
+        executablePath: String,
+        processName: String = ""
+    ) -> Bool {
+        let lowerPath = executablePath.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let basename = lowerPath.isEmpty ? "" : URL(fileURLWithPath: lowerPath).lastPathComponent
+        let lowerName = processName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !basename.isEmpty || !lowerName.isEmpty else {
+            return false
+        }
+
+        if basename == "agy"
+            || basename.hasPrefix("agy-")
+            || basename.contains("antigravity")
+            || lowerName == "agy"
+            || lowerName.contains("antigravity")
+            || lowerPath.contains("/agy")
+        {
+            return true
+        }
+
+        // Reject unrelated .app bundles (e.g. Safari/Finder/Mail) if a PID was reused.
+        if lowerPath.contains(".app/") {
+            return false
+        }
+
+        let allowedRuntimeInterpreters: Set<String> = ["node", "bun", "deno", "zsh", "sh", "bash", "env"]
+        if !basename.isEmpty {
+            return allowedRuntimeInterpreters.contains(basename)
+        }
+        return allowedRuntimeInterpreters.contains(lowerName)
+    }
+
+    /// Verifies via `Darwin` (`proc_pidinfo` + `proc_pidpath`) that `pid` is a live, non-zombie
+    /// process owned by the current user matching an `agy` CLI session rather than a reused PID.
+    public static func liveVerifyCLIProcessIdentity(_ pid: Int32) -> Bool {
+        guard pid > 0 else { return false }
+
+        var bsdInfo = proc_bsdinfo()
+        let bsdInfoSize = Int32(MemoryLayout<proc_bsdinfo>.size)
+        let infoBytes = Darwin.proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bsdInfo, bsdInfoSize)
+        guard infoBytes == bsdInfoSize else {
+            return false
+        }
+        guard bsdInfo.pbi_uid == Darwin.getuid() else {
+            return false
+        }
+        guard bsdInfo.pbi_status != UInt32(SZOMB) else {
+            return false
+        }
+
+        let processName: String = withUnsafeBytes(of: bsdInfo.pbi_comm) { raw -> String in
+            let bytes = raw.prefix { $0 != 0 }
+            return String(decoding: bytes, as: UTF8.self)
+        }
+
+        var pathBuffer = [CChar](repeating: 0, count: Int(MAXPATHLEN) * 4)
+        let pathLen = Darwin.proc_pidpath(pid, &pathBuffer, UInt32(pathBuffer.count))
+        guard pathLen > 0 else {
+            return matchesExpectedCLIProcess(executablePath: "", processName: processName)
+        }
+        let executablePath = String(
+            decoding: pathBuffer.prefix(Int(pathLen)).map { UInt8(bitPattern: $0) },
+            as: UTF8.self
+        )
+        return matchesExpectedCLIProcess(executablePath: executablePath, processName: processName)
+    }
+
+    /// Sends exact-PID `SIGTERM` to a Himalaya-tracked CLI PID after verifying PID-file match and
+    /// process identity, polls until exit or bounded timeout, and cleans up `pidFileURL` once exited.
     public func stopSession(
         pid: Int32,
         pidFileURL: URL? = nil,
@@ -242,17 +321,29 @@ public struct AgyCLISessionStopper: Sendable {
             return .invalidPID(pid)
         }
         guard isPIDAlive(pid) else {
-            if let pidFileURL {
+            if let pidFileURL, AgyCLILauncher.readTrackedPID(at: pidFileURL) == pid {
                 AgyCLILauncher.removePIDFile(at: pidFileURL)
             }
             return .alreadyExited(pid: pid)
+        }
+
+        // P0 PID-reuse guard: require PID file ownership match when a PID file is tracked.
+        if let pidFileURL {
+            guard AgyCLILauncher.readTrackedPID(at: pidFileURL) == pid else {
+                return .requestRejected(pid: pid)
+            }
+        }
+
+        // P0 PID-reuse guard: verify process identity before delivering SIGTERM.
+        if let processIdentityVerifier, !processIdentityVerifier(pid) {
+            return .requestRejected(pid: pid)
         }
 
         let rc = signalSender(pid, SIGTERM)
         try Task.checkCancellation()
         if rc != 0 {
             if !isPIDAlive(pid) {
-                if let pidFileURL {
+                if let pidFileURL, AgyCLILauncher.readTrackedPID(at: pidFileURL) == pid {
                     AgyCLILauncher.removePIDFile(at: pidFileURL)
                 }
                 return .alreadyExited(pid: pid)
@@ -271,7 +362,7 @@ public struct AgyCLISessionStopper: Sendable {
             try await Task.sleep(for: effectivePoll)
         }
 
-        if let pidFileURL {
+        if let pidFileURL, AgyCLILauncher.readTrackedPID(at: pidFileURL) == pid {
             AgyCLILauncher.removePIDFile(at: pidFileURL)
         }
         return .terminated(pid: pid)
@@ -302,15 +393,36 @@ public enum AgyCLILauncher {
     }
 
     /// Resolves the macOS `.app` bundle URL for `preference` strictly read-only.
+    /// For `.systemDefault`, resolves the LaunchServices default handler for `.command` scripts first,
+    /// falling back to `Terminal.app`; `.terminal` stays pinned strictly to `com.apple.Terminal`.
     public static func resolveTerminalAppURL(
         for preference: AgyTerminalPreference,
-        bundleURLProvider: @Sendable (String) -> URL? = { bundleID in
-            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
-        },
+        bundleURLProvider: (@Sendable (String) -> URL?)? = nil,
+        defaultCommandHandlerProvider: (@Sendable () -> URL?)? = nil,
         fileExists: @Sendable (String) -> Bool = { path in
             FileManager.default.fileExists(atPath: path)
         }
     ) -> URL? {
+        let resolveBundleURL: @Sendable (String) -> URL? = bundleURLProvider ?? { bundleID in
+            NSWorkspace.shared.urlForApplication(withBundleIdentifier: bundleID)
+        }
+
+        if preference == .systemDefault {
+            let resolveDefaultCommandHandler: @Sendable () -> URL? = defaultCommandHandlerProvider ?? {
+                if let contentType = UTType(filenameExtension: "command"),
+                   let handlerURL = NSWorkspace.shared.urlForApplication(toOpen: contentType)
+                {
+                    return handlerURL
+                }
+                let probeURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("himalaya-launch-probe.command", isDirectory: false)
+                return NSWorkspace.shared.urlForApplication(toOpen: probeURL)
+            }
+            if let defaultURL = resolveDefaultCommandHandler(), fileExists(defaultURL.path) {
+                return defaultURL.standardizedFileURL
+            }
+        }
+
         let candidates: (bundleIDs: [String], fallbackPaths: [String])
         switch preference {
         case .systemDefault, .terminal:
@@ -346,7 +458,7 @@ public enum AgyCLILauncher {
         }
 
         for bundleID in candidates.bundleIDs {
-            if let url = bundleURLProvider(bundleID), fileExists(url.path) {
+            if let url = resolveBundleURL(bundleID), fileExists(url.path) {
                 return url.standardizedFileURL
             }
         }

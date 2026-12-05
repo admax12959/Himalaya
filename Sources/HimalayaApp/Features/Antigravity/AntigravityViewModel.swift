@@ -5,6 +5,17 @@ import HimalayaDesign
 import HimalayaInfra
 import os
 
+public enum AntigravityCockpitRoute: Equatable, Sendable {
+    case cockpit
+    case diagnosticsDetails
+}
+
+public enum AntigravityTargetSettleFeedback: Equatable, Sendable {
+    case none
+    case justIgnited(pid: Int32)
+    case justStopped
+}
+
 public enum AntigravityHomebrewState: Equatable, Sendable {
     case idle
     case installing
@@ -42,7 +53,16 @@ public enum EgressIPMaskState: Equatable, Sendable {
 public final class AntigravityViewModel {
     private nonisolated static let logger = Logger(subsystem: "dev.himalaya.app", category: "AntigravityViewModel")
 
-    // Explicit finite state machines & value states (zero loose boolean combinations)
+    // MARK: - Explicit Finite State Machines & Value States (Zero Loose Booleans)
+
+    public var selectedTarget: AntigravityLaunchTarget = .app
+    public var activeRoute: AntigravityCockpitRoute = .cockpit
+
+    public private(set) var appLifecycle: AntigravityTargetLifecycleMachine = AntigravityTargetLifecycleMachine(target: .app)
+    public private(set) var cliLifecycle: AntigravityTargetLifecycleMachine = AntigravityTargetLifecycleMachine(target: .cli)
+    public private(set) var appSettleFeedback: AntigravityTargetSettleFeedback = .none
+    public private(set) var cliSettleFeedback: AntigravityTargetSettleFeedback = .none
+
     public private(set) var diagnosticsMachine: NetworkDiagnosticsMachine = NetworkDiagnosticsMachine()
     public private(set) var launchGateMachine: LaunchGateMachine = LaunchGateMachine()
     public private(set) var processState: DirectLaunchProcessState = .notRunning
@@ -62,19 +82,36 @@ public final class AntigravityViewModel {
     public let proxyHub: ProxyHubViewModel
     public let paths: AppSupportPaths
 
+    // MARK: - Dependencies & Test Seams
+
     private let conflictDetector: OriginalAppConflictDetector
     private let diagnosticsService: any NetworkDiagnosticsProbing
     private let systemBridge: SystemBridge
     private let agyTerminalOpener: (@MainActor (URL) async throws -> Void)?
     private let homebrewInstaller: @Sendable (ProxyConfig) async throws -> Void
+    private let appStopper: ManagedAppStopper
+    private let cliStopper: AgyCLISessionStopper
+    private let appLauncher: (@MainActor (LaunchPlan, ProxyConfig) async throws -> Int32)?
+    private let cliPIDReader: (@Sendable (URL) async throws -> Int32?)?
+    private let cliProcessAliveChecker: (@Sendable (Int32) -> Bool)?
+    private let nowProvider: @Sendable () -> Date
     private let enableIO: Bool
     private let autoStartTasks: Bool
     private let l10nProvider: (@MainActor () -> L10n)?
 
+    private struct TargetGateSubscription {
+        let runID: UInt64
+        let generation: UInt64
+        let sourceApp: DiscoveredApp?
+        let l10n: L10n
+    }
+
     private enum ManagedTaskSlot: Hashable, Sendable {
         case diagnostics
-        case launch
-        case agyLaunch
+        case launch(AntigravityLaunchTarget)
+        case stop(AntigravityLaunchTarget)
+        case settle(AntigravityLaunchTarget)
+        case cliMonitor
         case agyFeedbackReset
         case homebrew
         case rescanReset
@@ -82,15 +119,18 @@ public final class AntigravityViewModel {
 
     @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
     @ObservationIgnored private var diagnosticsTask: Task<Void, Never>?
-    @ObservationIgnored private var launchTask: Task<Void, Never>?
-    @ObservationIgnored private var agyLaunchTask: Task<Void, Never>?
+    @ObservationIgnored private var targetLaunchTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
+    @ObservationIgnored private var targetStopTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
+    @ObservationIgnored private var targetSettleTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
+    @ObservationIgnored private var cliMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var agyFeedbackResetTask: Task<Void, Never>?
     @ObservationIgnored private var homebrewTask: Task<Void, Never>?
     @ObservationIgnored private var rescanResetTask: Task<Void, Never>?
-    @ObservationIgnored private var launchEpoch: UInt64 = 0
+
+    @ObservationIgnored private var gateSubscriptions: [AntigravityLaunchTarget: TargetGateSubscription] = [:]
+    @ObservationIgnored private var probeGeneration: UInt64 = 0
     @ObservationIgnored private var homebrewGeneration: UInt64 = 0
-    @ObservationIgnored private var agyLaunchGeneration: UInt64 = 0
-    @ObservationIgnored private var pendingLaunchSourceApp: DiscoveredApp?
+    @ObservationIgnored private var cliActivePIDFileURL: URL?
 
     public init(
         proxyHub: ProxyHubViewModel,
@@ -104,7 +144,13 @@ public final class AntigravityViewModel {
         agyTerminalOpener: (@MainActor (URL) async throws -> Void)? = nil,
         autoStartTasks: Bool = true,
         l10nProvider: (@MainActor () -> L10n)? = nil,
-        homebrewInstaller: (@Sendable (ProxyConfig) async throws -> Void)? = nil
+        homebrewInstaller: (@Sendable (ProxyConfig) async throws -> Void)? = nil,
+        appStopper: ManagedAppStopper = .live(),
+        cliStopper: AgyCLISessionStopper = .live(),
+        appLauncher: (@MainActor (LaunchPlan, ProxyConfig) async throws -> Int32)? = nil,
+        cliPIDReader: (@Sendable (URL) async throws -> Int32?)? = nil,
+        cliProcessAliveChecker: (@Sendable (Int32) -> Bool)? = nil,
+        nowProvider: @escaping @Sendable () -> Date = { Date() }
     ) {
         self.proxyHub = proxyHub
         self.paths = paths
@@ -112,9 +158,23 @@ public final class AntigravityViewModel {
         self.diagnosticsService = diagnosticsService
         self.systemBridge = SystemBridge()
         self.agyTerminalOpener = agyTerminalOpener
-        self.homebrewInstaller = homebrewInstaller ?? { config in
+        self.homebrewInstaller = homebrewInstaller ?? { @Sendable config in
             try await AntigravityInstaller.installViaHomebrew(proxyConfig: config)
         }
+        self.appStopper = appStopper
+        self.cliStopper = cliStopper
+        self.appLauncher = appLauncher
+        self.cliPIDReader = cliPIDReader
+        if let cliProcessAliveChecker {
+            self.cliProcessAliveChecker = cliProcessAliveChecker
+        } else if enableIO {
+            self.cliProcessAliveChecker = { @Sendable pid in
+                conflictDetector.isPIDRunning(pid)
+            }
+        } else {
+            self.cliProcessAliveChecker = nil
+        }
+        self.nowProvider = nowProvider
         self.enableIO = enableIO
         self.autoStartTasks = autoStartTasks
         self.l10nProvider = l10nProvider
@@ -168,6 +228,124 @@ public final class AntigravityViewModel {
         AppLogCenter.shared.log(level, category: category, source: "AntigravityViewModel", message)
     }
 
+    // MARK: - Target FSM Helpers
+
+    public func lifecycle(for target: AntigravityLaunchTarget) -> AntigravityTargetLifecycleMachine {
+        switch target {
+        case .app: return appLifecycle
+        case .cli: return cliLifecycle
+        }
+    }
+
+    public func settleFeedback(for target: AntigravityLaunchTarget) -> AntigravityTargetSettleFeedback {
+        switch target {
+        case .app: return appSettleFeedback
+        case .cli: return cliSettleFeedback
+        }
+    }
+
+    public func errorMessage(for target: AntigravityLaunchTarget) -> String? {
+        switch target {
+        case .app: return lastLaunchErrorMessage ?? appLifecycle.failureMessage
+        case .cli: return lastAgyCLIErrorMessage ?? cliLifecycle.failureMessage
+        }
+    }
+
+    public func canStopTarget(_ target: AntigravityLaunchTarget) -> Bool {
+        lifecycle(for: target).canStop(now: nowProvider())
+    }
+
+    public func isCoyoteGuardActive(for target: AntigravityLaunchTarget) -> Bool {
+        lifecycle(for: target).coyoteGuardActive(now: nowProvider())
+    }
+
+    private func mutateLifecycle(
+        for target: AntigravityLaunchTarget,
+        event: AntigravityTargetLifecycleMachine.Event
+    ) -> [AntigravityTargetLifecycleMachine.Effect] {
+        let effects: [AntigravityTargetLifecycleMachine.Effect]
+        switch target {
+        case .app:
+            effects = appLifecycle.transition(event)
+            syncAppProcessStateProjection()
+        case .cli:
+            effects = cliLifecycle.transition(event)
+        }
+        return effects
+    }
+
+    private func setSettleFeedback(_ feedback: AntigravityTargetSettleFeedback, for target: AntigravityLaunchTarget) {
+        switch target {
+        case .app:
+            appSettleFeedback = feedback
+        case .cli:
+            cliSettleFeedback = feedback
+        }
+    }
+
+    private func setErrorMessage(_ message: String?, for target: AntigravityLaunchTarget) {
+        switch target {
+        case .app:
+            lastLaunchErrorMessage = message
+        case .cli:
+            lastAgyCLIErrorMessage = message
+        }
+    }
+
+    private func syncAppProcessStateProjection() {
+        switch appLifecycle.state {
+        case .launching:
+            processState = .launching
+        case .running(let pid, _):
+            processState = .running(pid: pid)
+        case .stopping(let pid):
+            processState = .running(pid: pid)
+        case .idle, .gating, .blocked, .failed:
+            processState = .notRunning
+        }
+    }
+
+    private func syncLegacyLaunchGateForApp(enteringDiagnostics runID: UInt64) {
+        if launchGateMachine.state != .idle {
+            _ = launchGateMachine.transition(event: .reset)
+        }
+        _ = launchGateMachine.transition(event: .startLaunch(requireDiagnostics: true))
+        _ = launchGateMachine.transition(event: .conflictCleared(requireDiagnostics: true, diagnosticsRunID: runID))
+    }
+
+    private func resetLegacyLaunchGateIfNeeded() {
+        if launchGateMachine.isBusy {
+            _ = launchGateMachine.transition(event: .cancel)
+        }
+        if launchGateMachine.state != .idle {
+            _ = launchGateMachine.transition(event: .reset)
+        }
+    }
+
+    private func flashTargetSettle(
+        _ feedback: AntigravityTargetSettleFeedback,
+        for target: AntigravityLaunchTarget,
+        durationMs: Int
+    ) {
+        targetSettleTasks[target]?.cancel()
+        setSettleFeedback(feedback, for: target)
+        let task = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(durationMs))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.targetSettleTasks[target] = nil
+            self.setManagedTask(nil, for: .settle(target))
+            if self.settleFeedback(for: target) == feedback {
+                self.setSettleFeedback(.none, for: target)
+            }
+        }
+        targetSettleTasks[target] = task
+        setManagedTask(task, for: .settle(target))
+    }
+
     // MARK: - Bootstrap & App Lifecycle
 
     public func bootstrap() async {
@@ -175,19 +353,28 @@ public final class AntigravityViewModel {
         refreshInstalledAppsSilently()
     }
 
-    /// App termination hook (`HimalayaApp.swift`): cancels only pending diagnostics, gate, and Homebrew tasks.
-    /// Hard Host Safety Red Line (`AGENTS.md`): NEVER terminates any launched original Antigravity.app process.
+    /// App termination hook (`HimalayaApp.swift`): cancels only pending Swift async tasks.
+    /// Hard Host Safety Red Line (`AGENTS.md`): NEVER terminates any launched Antigravity App or CLI process.
     public func handleApplicationWillTerminate() {
-        launchEpoch &+= 1
+        probeGeneration &+= 1
         homebrewGeneration &+= 1
-        agyLaunchGeneration &+= 1
-        pendingLaunchSourceApp = nil
+        gateSubscriptions.removeAll()
         diagnosticsTask?.cancel()
         diagnosticsTask = nil
-        launchTask?.cancel()
-        launchTask = nil
-        agyLaunchTask?.cancel()
-        agyLaunchTask = nil
+        for (_, task) in targetLaunchTasks {
+            task.cancel()
+        }
+        targetLaunchTasks.removeAll()
+        for (_, task) in targetStopTasks {
+            task.cancel()
+        }
+        targetStopTasks.removeAll()
+        for (_, task) in targetSettleTasks {
+            task.cancel()
+        }
+        targetSettleTasks.removeAll()
+        cliMonitorTask?.cancel()
+        cliMonitorTask = nil
         agyFeedbackResetTask?.cancel()
         agyFeedbackResetTask = nil
         homebrewTask?.cancel()
@@ -204,7 +391,7 @@ public final class AntigravityViewModel {
         }
     }
 
-    // MARK: - Policy & Target App Bindings
+    // MARK: - Policy, Target Selection & Single-Source-of-Truth ProxyConfig Mutations
 
     public var selectedSourceApp: DiscoveredApp? {
         get {
@@ -243,6 +430,65 @@ public final class AntigravityViewModel {
         }
     }
 
+    public var effectiveAgyCLIPath: String? {
+        if let resolved = try? AgyCLILauncher.resolveEffectiveExecutablePath(
+            discoveredPath: discoveredAgyCLI?.path,
+            config: proxyHub.config
+        ) {
+            return resolved
+        }
+        return discoveredAgyCLI?.path
+    }
+
+    /// Commits editable launch settings into the single-source-of-truth `ProxyConfig`
+    /// (`FIFOPersistenceQueue` + `AtomicFileStore`) and immediately marks diagnostics `.stale`.
+    public func applyAntigravityLaunchSettings(
+        selectedSourceAppPath: String?,
+        blockUDP: Bool,
+        noProxy: String,
+        launchOverrides: AntigravityLaunchOverrides,
+        l10n: L10n? = nil
+    ) {
+        let activeL10n = resolveL10n(l10n)
+        let trimmedAppPath = selectedSourceAppPath?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedAppPath = (trimmedAppPath?.isEmpty == false) ? trimmedAppPath : nil
+        let trimmedNoProxy = noProxy.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        var updated = proxyHub.config
+        updated.selectedSourceAppPath = resolvedAppPath
+        updated.blockUDP = blockUDP
+        updated.noProxy = trimmedNoProxy.isEmpty ? ProxyConfig.defaultNoProxy : trimmedNoProxy
+        updated.launchOverrides = launchOverrides
+
+        guard updated != proxyHub.config else { return }
+        proxyHub.config = updated
+        proxyHub.noProxyText = updated.noProxy
+        invalidateDiagnostics(reason: .launchPolicyChanged)
+        logApp(.info, "Updated Antigravity launch settings (custom=\(updated.hasCustomAntigravityLaunchSettings))")
+        HimalayaToastCenter.shared.show(
+            activeL10n.agParamsSavedToast,
+            tone: .success,
+            deduplicationKey: "antigravity.params.saved"
+        )
+    }
+
+    /// Resets Antigravity launch overrides and policy fields to defaults inside `ProxyConfig`
+    /// while preserving global proxy endpoint settings, and immediately marks diagnostics `.stale`.
+    public func resetAntigravityLaunchDefaults(l10n: L10n? = nil) {
+        let activeL10n = resolveL10n(l10n)
+        var updated = proxyHub.config
+        updated.resetAntigravityLaunchDefaults()
+        proxyHub.config = updated
+        proxyHub.noProxyText = updated.noProxy
+        invalidateDiagnostics(reason: .launchPolicyChanged)
+        logApp(.info, "Reset Antigravity launch settings to defaults")
+        HimalayaToastCenter.shared.show(
+            activeL10n.agParamsResetToast,
+            tone: .info,
+            deduplicationKey: "antigravity.params.reset"
+        )
+    }
+
     // MARK: - Read-Only Projections
 
     public var architectureLabel: String {
@@ -254,7 +500,7 @@ public final class AntigravityViewModel {
     }
 
     public var isLaunchingOrGateActive: Bool {
-        launchGateMachine.isBusy || processState.isLaunching
+        appLifecycle.isGating || appLifecycle.isLaunching || launchGateMachine.isBusy || processState.isLaunching
     }
 
     public var isInstallingHomebrew: Bool {
@@ -262,7 +508,7 @@ public final class AntigravityViewModel {
     }
 
     public var isBusy: Bool {
-        isRunningDiagnostics || isLaunchingOrGateActive || isInstallingHomebrew
+        isRunningDiagnostics || appLifecycle.isBusy || cliLifecycle.isBusy || isInstallingHomebrew
     }
 
     public var isRescanConfirmed: Bool {
@@ -287,8 +533,17 @@ public final class AntigravityViewModel {
     }
 
     public var sidebarBadgeTone: StatusDotTone? {
-        if diagnosticsMachine.isBusy || launchGateMachine.isBusy || homebrewState == .installing {
+        if diagnosticsMachine.isBusy || appLifecycle.isBusy || cliLifecycle.isBusy || homebrewState == .installing {
             return .amber
+        }
+        if appLifecycle.isRunning || cliLifecycle.isRunning {
+            return .green
+        }
+        if let blockReason = appLifecycle.blockReason, blockReason != .cancelled {
+            return .red
+        }
+        if let blockReason = cliLifecycle.blockReason, blockReason != .cancelled {
+            return .red
         }
         if let blockReason = launchGateMachine.blockReason, blockReason != .cancelled {
             return .red
@@ -301,7 +556,7 @@ public final class AntigravityViewModel {
         case .ready:
             return .green
         case .none:
-            return processState.isRunning ? .green : nil
+            return nil
         }
     }
 
@@ -312,36 +567,31 @@ public final class AntigravityViewModel {
     }
 
     private func invalidateDiagnostics(reason: DiagnosticInvalidationReason) {
-        launchEpoch &+= 1
+        probeGeneration &+= 1
         let effects = diagnosticsMachine.transition(.invalidate(reason))
         for effect in effects {
             if case .cancelExecution(let runID) = effect {
                 cancelDiagnosticsTask(for: runID)
             }
         }
+
+        // Invalidate gating/blocked targets cleanly WITHOUT disrupting running/stopping processes.
+        for target in AntigravityLaunchTarget.allCases {
+            if lifecycle(for: target).isGating || lifecycle(for: target).isBlocked {
+                gateSubscriptions.removeValue(forKey: target)
+                _ = mutateLifecycle(for: target, event: .invalidate)
+                setErrorMessage(nil, for: target)
+            }
+        }
+
         switch launchGateMachine.state {
-        case .checkingConflict:
-            launchTask?.cancel()
-            launchTask = nil
-            pendingLaunchSourceApp = nil
+        case .checkingConflict, .runningDiagnostics:
             _ = launchGateMachine.transition(event: .cancel)
             _ = launchGateMachine.transition(event: .reset)
-            lastLaunchErrorMessage = nil
-            logApp(.info, "Reset active conflict-check gate after invalidation (\(reason.rawValue))")
-        case .runningDiagnostics:
-            launchTask?.cancel()
-            launchTask = nil
-            pendingLaunchSourceApp = nil
-            _ = launchGateMachine.transition(event: .cancel)
-            _ = launchGateMachine.transition(event: .reset)
-            lastLaunchErrorMessage = nil
-            logApp(.info, "Reset active diagnostics gate after invalidation (\(reason.rawValue))")
         case .blocked:
-            pendingLaunchSourceApp = nil
             _ = launchGateMachine.transition(event: .reset)
-            lastLaunchErrorMessage = nil
         case .idle, .readyToExec:
-            pendingLaunchSourceApp = nil
+            break
         }
         detailsDisclosure = .collapsed
     }
@@ -354,7 +604,7 @@ public final class AntigravityViewModel {
             return
         }
         refreshInstalledAppsSilently()
-        logApp(.info, "Rescanned installed Antigravity apps (count=\(discoveredApps.count))")
+        logApp(.info, "Rescanned installed Antigravity apps (count=\(discoveredApps.count), agyCLI=\(discoveredAgyCLI != nil))")
         flashRescanConfirmed()
     }
 
@@ -366,150 +616,6 @@ public final class AntigravityViewModel {
            !found.contains(where: { $0.path == saved }) {
             proxyHub.config.selectedSourceAppPath = found.first?.path
         }
-    }
-
-    // MARK: - Antigravity CLI (`agy`) Terminal Login & Launch
-
-    public func agyCLILaunchPlan() throws -> AgyCLILaunchPlan {
-        let executablePath = discoveredAgyCLI?.path ?? "agy"
-        return try AgyCLILauncher.buildLaunchPlan(
-            executablePath: executablePath,
-            config: proxyHub.config
-        )
-    }
-
-    public func launchAgyCLIInTerminal(l10n: L10n? = nil) {
-        let activeL10n = resolveL10n(l10n)
-        lastAgyCLIErrorMessage = nil
-
-        guard let discoveredAgyCLI else {
-            lastAgyCLIErrorMessage = activeL10n.agAgyNotDetected
-            return
-        }
-
-        let plan: AgyCLILaunchPlan
-        do {
-            plan = try AgyCLILauncher.buildLaunchPlan(
-                executablePath: discoveredAgyCLI.path,
-                config: proxyHub.config
-            )
-        } catch {
-            let message = error.localizedDescription
-            lastAgyCLIErrorMessage = message
-            logApp(.error, "Failed preparing agy terminal launch plan: \(message)")
-            return
-        }
-
-        guard enableIO || agyTerminalOpener != nil else {
-            flashAgyCLIFeedback(.launched)
-            return
-        }
-
-        agyCLIFeedback = .launching
-        agyLaunchTask?.cancel()
-        agyLaunchGeneration &+= 1
-        let expectedGeneration = agyLaunchGeneration
-        let opener = agyTerminalOpener
-        let task = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.agyLaunchGeneration == expectedGeneration {
-                    self.agyLaunchTask = nil
-                    self.setManagedTask(nil, for: .agyLaunch)
-                }
-            }
-            do {
-                _ = try await AgyCLILauncher.openInTerminal(
-                    plan: plan,
-                    terminalOpener: opener
-                )
-                guard self.agyLaunchGeneration == expectedGeneration else { return }
-                guard !Task.isCancelled else {
-                    self.agyCLIFeedback = .idle
-                    return
-                }
-                self.lastAgyCLIErrorMessage = nil
-                self.flashAgyCLIFeedback(.launched)
-                HimalayaHaptics.success()
-                self.logApp(.info, "Opened Terminal for agy CLI login/launch (\(plan.routeSummary))")
-                HimalayaToastCenter.shared.show(
-                    activeL10n.agAgyTerminalLaunchedToast,
-                    tone: .success,
-                    deduplicationKey: "antigravity.agy.launch"
-                )
-            } catch is CancellationError {
-                guard self.agyLaunchGeneration == expectedGeneration else { return }
-                self.agyCLIFeedback = .idle
-            } catch {
-                guard self.agyLaunchGeneration == expectedGeneration else { return }
-                self.agyCLIFeedback = .idle
-                if Task.isCancelled {
-                    return
-                }
-                let message = error.localizedDescription
-                self.lastAgyCLIErrorMessage = message
-                self.logApp(.error, "Failed opening Terminal for agy CLI: \(message)")
-            }
-        }
-        agyLaunchTask = task
-        setManagedTask(task, for: .agyLaunch)
-    }
-
-    public func copyAgyCLICommand(l10n: L10n? = nil) {
-        let activeL10n = resolveL10n(l10n)
-        lastAgyCLIErrorMessage = nil
-        do {
-            let plan = try agyCLILaunchPlan()
-            let pasteboard = NSPasteboard.general
-            pasteboard.clearContents()
-            pasteboard.setString(plan.shellCommand, forType: .string)
-            flashAgyCLIFeedback(.copied)
-            HimalayaToastCenter.shared.show(
-                activeL10n.copiedToast,
-                tone: .success,
-                deduplicationKey: "antigravity.agy.copied"
-            )
-        } catch {
-            lastAgyCLIErrorMessage = error.localizedDescription
-        }
-    }
-
-    private func flashAgyCLIFeedback(_ state: AgyCLILaunchFeedback) {
-        agyFeedbackResetTask?.cancel()
-        agyCLIFeedback = state
-        let task = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(1200))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.agyFeedbackResetTask = nil
-            self.setManagedTask(nil, for: .agyFeedbackReset)
-            if self.agyCLIFeedback == state {
-                self.agyCLIFeedback = .idle
-            }
-        }
-        agyFeedbackResetTask = task
-        setManagedTask(task, for: .agyFeedbackReset)
-    }
-
-    private func flashRescanConfirmed() {
-        rescanResetTask?.cancel()
-        rescanFeedback = .confirmed
-        let task = Task { [weak self] in
-            do {
-                try await Task.sleep(for: .milliseconds(1200))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, let self else { return }
-            self.rescanResetTask = nil
-            self.setManagedTask(nil, for: .rescanReset)
-            self.rescanFeedback = .idle
-        }
-        rescanResetTask = task
-        setManagedTask(task, for: .rescanReset)
     }
 
     public func openOfficialDownload() {
@@ -577,15 +683,207 @@ public final class AntigravityViewModel {
         logApp(.info, "Cancelled Homebrew installation")
     }
 
-    // MARK: - Network Diagnostics (Explicit NetworkDiagnosticsMachine)
+    private func flashRescanConfirmed() {
+        rescanResetTask?.cancel()
+        rescanFeedback = .confirmed
+        let task = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1200))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.rescanResetTask = nil
+            self.setManagedTask(nil, for: .rescanReset)
+            self.rescanFeedback = .idle
+        }
+        rescanResetTask = task
+        setManagedTask(task, for: .rescanReset)
+    }
+
+    // MARK: - Dual-Target Primary Dispatch (Co-Existent App & CLI FSMs)
+
+    public func primaryAction(for target: AntigravityLaunchTarget? = nil, l10n: L10n? = nil) {
+        let resolved = target ?? selectedTarget
+        switch lifecycle(for: resolved).state {
+        case .gating, .launching:
+            cancelTarget(resolved)
+        case .running:
+            requestStop(target: resolved, l10n: l10n)
+        case .stopping:
+            break
+        case .idle, .blocked, .failed:
+            requestLaunch(target: resolved, l10n: l10n)
+        }
+    }
+
+    /// Starts a gated launch for `target` (`.app` or `.cli`).
+    /// Both `App` and `CLI` MUST pass real pre-launch diagnostics before launching.
+    /// Launching one target never interrupts or overwrites the other target's running state.
+    public func requestLaunch(target: AntigravityLaunchTarget, l10n: L10n? = nil) {
+        let activeL10n = resolveL10n(l10n)
+        guard !isInstallingHomebrew else { return }
+        guard !diagnosticsMachine.isCanceling else { return }
+
+        if target == .app && selectedSourceApp == nil {
+            setErrorMessage(activeL10n.agNotInstalledTitle, for: .app)
+            return
+        }
+
+        setErrorMessage(nil, for: target)
+        setSettleFeedback(.none, for: target)
+        let effects = mutateLifecycle(for: target, event: .requestLaunch)
+        for effect in effects {
+            if case .beginDiagnosticsGate(let effectTarget, let generation) = effect {
+                attachOrStartDiagnosticsGate(
+                    for: effectTarget,
+                    generation: generation,
+                    l10n: activeL10n
+                )
+            }
+        }
+    }
+
+    /// Cancels an in-flight `.gating` or `.launching` transition for `target` ONLY.
+    /// If the other target is still subscribed to the shared diagnostics run, diagnostics continues for it.
+    public func cancelTarget(_ target: AntigravityLaunchTarget) {
+        let effects = mutateLifecycle(for: target, event: .cancel)
+        for effect in effects {
+            switch effect {
+            case .cancelDiagnosticsGate(let effectTarget, _):
+                gateSubscriptions.removeValue(forKey: effectTarget)
+                if effectTarget == .app {
+                    resetLegacyLaunchGateIfNeeded()
+                }
+                if gateSubscriptions.isEmpty && diagnosticsMachine.isRunning {
+                    cancelNetworkDiagnostics()
+                }
+            case .cancelLaunch(let effectTarget, _):
+                targetLaunchTasks[effectTarget]?.cancel()
+                targetLaunchTasks[effectTarget] = nil
+                setManagedTask(nil, for: .launch(effectTarget))
+                if effectTarget == .app {
+                    resetLegacyLaunchGateIfNeeded()
+                } else {
+                    agyCLIFeedback = .idle
+                    if let pidFile = cliActivePIDFileURL {
+                        AgyCLILauncher.removePIDFile(at: pidFile)
+                        cliActivePIDFileURL = nil
+                    }
+                }
+            case .none, .beginDiagnosticsGate, .launchTarget, .terminateManagedProcess:
+                break
+            }
+        }
+    }
+
+    /// Explicitly stops Himalaya's tracked process for `target` upon user click.
+    /// Enforces the 800ms post-ignition Coyote Time guard via `AntigravityTargetLifecycleMachine`.
+    public func requestStop(target: AntigravityLaunchTarget, l10n: L10n? = nil) {
+        let activeL10n = resolveL10n(l10n)
+        let effects = mutateLifecycle(for: target, event: .requestStop(now: nowProvider()))
+        for effect in effects {
+            if case .terminateManagedProcess(let effectTarget, let pid) = effect {
+                executeGracefulStop(target: effectTarget, pid: pid, l10n: activeL10n)
+            }
+        }
+    }
+
+    /// External notification hook (for process watchers & tests) when a tracked PID exits on its own.
+    public func notifyProcessExited(target: AntigravityLaunchTarget, pid: Int32) {
+        _ = mutateLifecycle(for: target, event: .processExited(pid: pid))
+        if target == .cli, cliLifecycle.managedPID == nil {
+            stopCLIMonitor()
+            if let pidFile = cliActivePIDFileURL {
+                AgyCLILauncher.removePIDFile(at: pidFile)
+                cliActivePIDFileURL = nil
+            }
+        }
+    }
+
+    // MARK: - Legacy Public Launch Entry Points (StatusBarController / GUISmoke / Tests)
+
+    public func launchAntigravity(l10n: L10n? = nil) {
+        requestLaunch(target: .app, l10n: l10n)
+    }
+
+    public func cancelLaunch() {
+        cancelTarget(.app)
+    }
+
+    public func toggleLaunch(l10n: L10n? = nil) {
+        if appLifecycle.isGating || appLifecycle.isLaunching || launchGateMachine.isBusy {
+            cancelTarget(.app)
+        } else if appLifecycle.isRunning {
+            requestStop(target: .app, l10n: l10n)
+        } else {
+            requestLaunch(target: .app, l10n: l10n)
+        }
+    }
+
+    public func agyCLILaunchPlan() throws -> AgyCLILaunchPlan {
+        let resolvedPath = try AgyCLILauncher.resolveEffectiveExecutablePath(
+            discoveredPath: discoveredAgyCLI?.path,
+            config: proxyHub.config
+        ) ?? "agy"
+        return try AgyCLILauncher.buildLaunchPlan(
+            executablePath: resolvedPath,
+            config: proxyHub.config
+        )
+    }
+
+    public func launchAgyCLIInTerminal(l10n: L10n? = nil) {
+        requestLaunch(target: .cli, l10n: l10n)
+    }
+
+    public func copyAgyCLICommand(l10n: L10n? = nil) {
+        let activeL10n = resolveL10n(l10n)
+        lastAgyCLIErrorMessage = nil
+        do {
+            let plan = try agyCLILaunchPlan()
+            let pasteboard = NSPasteboard.general
+            pasteboard.clearContents()
+            pasteboard.setString(plan.shellCommand, forType: .string)
+            flashAgyCLIFeedback(.copied)
+            HimalayaToastCenter.shared.show(
+                activeL10n.copiedToast,
+                tone: .success,
+                deduplicationKey: "antigravity.agy.copied"
+            )
+        } catch {
+            lastAgyCLIErrorMessage = error.localizedDescription
+        }
+    }
+
+    private func flashAgyCLIFeedback(_ state: AgyCLILaunchFeedback) {
+        agyFeedbackResetTask?.cancel()
+        agyCLIFeedback = state
+        let task = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(1200))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.agyFeedbackResetTask = nil
+            self.setManagedTask(nil, for: .agyFeedbackReset)
+            if self.agyCLIFeedback == state {
+                self.agyCLIFeedback = .idle
+            }
+        }
+        agyFeedbackResetTask = task
+        setManagedTask(task, for: .agyFeedbackReset)
+    }
+
+    // MARK: - Shared Single-Flight Parallel Diagnostics (Explicit NetworkDiagnosticsMachine)
 
     public func runNetworkDiagnostics(l10n: L10n? = nil) {
-        guard !launchGateMachine.isBusy else { return }
+        guard !launchGateMachine.isBusy, !appLifecycle.isGating, !cliLifecycle.isGating else { return }
         if case .blocked = launchGateMachine.state {
-            launchGateMachine.transition(event: .reset)
+            _ = launchGateMachine.transition(event: .reset)
             lastLaunchErrorMessage = nil
         }
-        _ = startDiagnostics(trigger: .manual, l10n: l10n)
+        _ = startDiagnostics(trigger: .manual, target: selectedTarget, l10n: l10n)
     }
 
     public func cancelNetworkDiagnostics() {
@@ -600,8 +898,10 @@ public final class AntigravityViewModel {
 
     public func toggleNetworkDiagnostics(l10n: L10n? = nil) {
         if diagnosticsMachine.isRunning {
-            if launchGateMachine.activeDiagnosticsRunID != nil {
-                cancelLaunch()
+            if !gateSubscriptions.isEmpty {
+                for target in Array(gateSubscriptions.keys) {
+                    cancelTarget(target)
+                }
             } else {
                 cancelNetworkDiagnostics()
             }
@@ -610,9 +910,51 @@ public final class AntigravityViewModel {
         }
     }
 
+    private func attachOrStartDiagnosticsGate(
+        for target: AntigravityLaunchTarget,
+        generation: UInt64,
+        l10n: L10n
+    ) {
+        let sourceApp = (target == .app) ? selectedSourceApp : nil
+        if diagnosticsMachine.isRunning {
+            let activeRunID = diagnosticsMachine.activeRunID
+            gateSubscriptions[target] = TargetGateSubscription(
+                runID: activeRunID,
+                generation: generation,
+                sourceApp: sourceApp,
+                l10n: l10n
+            )
+            if target == .app {
+                syncLegacyLaunchGateForApp(enteringDiagnostics: activeRunID)
+            }
+            return
+        }
+
+        guard let runID = startDiagnostics(
+            trigger: .preLaunchGate,
+            target: target,
+            targetApp: sourceApp,
+            l10n: l10n
+        ) else {
+            _ = mutateLifecycle(for: target, event: .cancel)
+            return
+        }
+
+        gateSubscriptions[target] = TargetGateSubscription(
+            runID: runID,
+            generation: generation,
+            sourceApp: sourceApp,
+            l10n: l10n
+        )
+        if target == .app {
+            syncLegacyLaunchGateForApp(enteringDiagnostics: runID)
+        }
+    }
+
     @discardableResult
     private func startDiagnostics(
         trigger: DiagnosticRunTrigger,
+        target: AntigravityLaunchTarget,
         targetApp: DiscoveredApp? = nil,
         l10n: L10n?
     ) -> UInt64? {
@@ -628,13 +970,20 @@ public final class AntigravityViewModel {
         }
         guard let runID = startedRunID else { return nil }
 
+        probeGeneration &+= 1
+        let expectedProbeGen = probeGeneration
         detailsDisclosure = .collapsed
+
         let selectedApp = targetApp ?? selectedSourceApp
         let context = NetworkDiagnosticsContext(
             config: proxyHub.config,
+            target: target,
             sourceAppURL: selectedApp?.url,
             sourceBundleIdentifier: selectedApp?.bundleIdentifier,
-            managedPID: processState.pid
+            managedPID: appLifecycle.managedPID,
+            requireAppBundlePresence: enableIO,
+            discoveredAgyCLIPath: discoveredAgyCLI?.path,
+            cliManagedPID: cliLifecycle.managedPID
         )
         let service = diagnosticsService
 
@@ -652,24 +1001,24 @@ public final class AntigravityViewModel {
                     context: context,
                     onProbeStarted: { @Sendable probe in
                         await MainActor.run { [weak self] in
-                            _ = self?.diagnosticsMachine.transition(.probeStarted(runID: runID, probe: probe))
+                            guard let self, self.probeGeneration == expectedProbeGen else { return }
+                            _ = self.diagnosticsMachine.transition(.probeStarted(runID: runID, probe: probe))
                         }
                     },
                     onProbeCompleted: { @Sendable result in
                         await MainActor.run { [weak self] in
-                            _ = self?.diagnosticsMachine.transition(.probeCompleted(runID: runID, result: result))
+                            guard let self, self.probeGeneration == expectedProbeGen else { return }
+                            _ = self.diagnosticsMachine.transition(.probeCompleted(runID: runID, result: result))
                         }
                     }
                 )
 
+                guard self.probeGeneration == expectedProbeGen else { return }
                 if Task.isCancelled {
                     self.settleCancelledDiagnostics(runID: runID)
                     return
                 }
 
-                // Strictly enforce the 5-probe callback protocol (zero silent row backfill):
-                // `finishRun` rejects incomplete runs and keeps `.running`, which we detect and
-                // recover cleanly to prevent any permanent `.running` deadlock.
                 let finishEffects = self.diagnosticsMachine.transition(
                     .finishRun(
                         runID: runID,
@@ -678,6 +1027,7 @@ public final class AntigravityViewModel {
                     )
                 )
 
+                // Fail-closed protocol guard if fewer than 5 probes completed
                 if self.diagnosticsMachine.isRunning && self.diagnosticsMachine.activeRunID == runID {
                     let completedCount = self.diagnosticsMachine.state.completedProbeCount
                     let violationMessage =
@@ -685,43 +1035,24 @@ public final class AntigravityViewModel {
                     self.logApp(.error, category: .diagnostics, violationMessage)
                     Self.logger.error("\(violationMessage, privacy: .public)")
 
-                    let wasGateWaiting = self.launchGateMachine.activeDiagnosticsRunID == runID
-                    if wasGateWaiting {
-                        self.pendingLaunchSourceApp = nil
-                        let blockedEffects = self.launchGateMachine.transition(
-                            event: .diagnosticsBlocked(runID: runID, reason: .internetFailed)
-                        )
-                        self.processLaunchGateEffects(
-                            blockedEffects,
-                            sourceApp: nil,
-                            restrictedWarning: false,
-                            l10n: activeL10n
-                        )
-                    }
-
+                    self.blockSubscribers(for: runID, reason: .internetFailed, l10n: activeL10n)
                     _ = self.diagnosticsMachine.transition(.requestCancel)
                     self.settleCancelledDiagnostics(runID: runID)
-
-                    if self.lastLaunchErrorMessage == nil {
-                        self.lastLaunchErrorMessage = activeL10n.gateBlockedReason(
-                            .internetFailed,
-                            host: self.proxyHub.config.formattedHostForURL,
-                            port: self.proxyHub.config.effectiveSocksPort
-                        )
-                    }
                     return
                 }
 
                 self.handleDiagnosticsEffects(finishEffects, l10n: activeL10n)
             } catch is CancellationError {
+                guard self.probeGeneration == expectedProbeGen else { return }
                 self.settleCancelledDiagnostics(runID: runID)
             } catch {
+                guard self.probeGeneration == expectedProbeGen else { return }
                 self.logApp(.error, category: .diagnostics, "Unexpected diagnostics execution error: \(error.localizedDescription)")
                 if self.diagnosticsMachine.isRunning && self.diagnosticsMachine.activeRunID == runID {
                     _ = self.diagnosticsMachine.transition(.requestCancel)
                 }
+                self.blockSubscribers(for: runID, reason: .internetFailed, l10n: activeL10n)
                 self.settleCancelledDiagnostics(runID: runID)
-                self.lastLaunchErrorMessage = error.localizedDescription
             }
         }
         diagnosticsTask = task
@@ -743,12 +1074,44 @@ public final class AntigravityViewModel {
         for effect in effects {
             if case .notifyCancelled(let cancelledRunID) = effect {
                 logApp(.info, category: .diagnostics, "Diagnostics session #\(cancelledRunID) cancelled")
-                if launchGateMachine.activeDiagnosticsRunID == cancelledRunID {
-                    pendingLaunchSourceApp = nil
-                    _ = launchGateMachine.transition(event: .cancel)
-                    _ = launchGateMachine.transition(event: .reset)
-                }
+                clearSubscriptions(forCancelledRunID: cancelledRunID)
             }
+        }
+    }
+
+    private func clearSubscriptions(forCancelledRunID runID: UInt64) {
+        for (target, sub) in gateSubscriptions where sub.runID == runID {
+            gateSubscriptions.removeValue(forKey: target)
+            if lifecycle(for: target).isGating && lifecycle(for: target).activeGeneration == sub.generation {
+                _ = mutateLifecycle(for: target, event: .cancel)
+            }
+            if target == .app {
+                resetLegacyLaunchGateIfNeeded()
+            }
+        }
+    }
+
+    private func blockSubscribers(for runID: UInt64, reason: LaunchBlockReason, l10n: L10n) {
+        let matching = gateSubscriptions.filter { $0.value.runID == runID }
+        for (target, sub) in matching {
+            gateSubscriptions.removeValue(forKey: target)
+            _ = mutateLifecycle(for: target, event: .gateBlocked(generation: sub.generation, reason: reason))
+            let reasonMessage = sub.l10n.gateBlockedReason(
+                reason,
+                host: proxyHub.config.formattedHostForURL,
+                port: proxyHub.config.effectiveSocksPort
+            )
+            setErrorMessage(reasonMessage, for: target)
+            if target == .app {
+                _ = launchGateMachine.transition(event: .diagnosticsBlocked(runID: runID, reason: reason))
+            }
+        }
+        if matching.isEmpty && lastLaunchErrorMessage == nil {
+            lastLaunchErrorMessage = l10n.gateBlockedReason(
+                reason,
+                host: proxyHub.config.formattedHostForURL,
+                port: proxyHub.config.effectiveSocksPort
+            )
         }
     }
 
@@ -756,14 +1119,10 @@ public final class AntigravityViewModel {
         for effect in effects {
             switch effect {
             case .notifyVerdict(let runID, let result):
-                lastDiagnosticsCompletedAt = Date()
+                lastDiagnosticsCompletedAt = nowProvider()
                 handleCompletedDiagnosticsVerdict(runID: runID, result: result, l10n: l10n)
             case .notifyCancelled(let runID):
-                if launchGateMachine.activeDiagnosticsRunID == runID {
-                    pendingLaunchSourceApp = nil
-                    _ = launchGateMachine.transition(event: .cancel)
-                    _ = launchGateMachine.transition(event: .reset)
-                }
+                clearSubscriptions(forCancelledRunID: runID)
             case .none, .beginExecution, .cancelExecution:
                 break
             }
@@ -775,201 +1134,172 @@ public final class AntigravityViewModel {
         result: DiagnosticSessionResult,
         l10n: L10n
     ) {
-        guard launchGateMachine.activeDiagnosticsRunID == runID else {
-            return
-        }
+        let subscribers = gateSubscriptions.filter { $0.value.runID == runID }
+        guard !subscribers.isEmpty else { return }
 
-        let verifiedSourceApp = pendingLaunchSourceApp
-        pendingLaunchSourceApp = nil
+        for target in AntigravityLaunchTarget.allCases {
+            guard let sub = subscribers[target] else { continue }
+            gateSubscriptions.removeValue(forKey: target)
 
-        switch result.verdict {
-        case .ready:
-            let gateEffects = launchGateMachine.transition(event: .diagnosticsPassed(runID: runID))
-            processLaunchGateEffects(gateEffects, sourceApp: verifiedSourceApp, restrictedWarning: false, l10n: l10n)
-
-        case .restricted:
-            let gateEffects = launchGateMachine.transition(event: .diagnosticsPassed(runID: runID))
-            processLaunchGateEffects(gateEffects, sourceApp: verifiedSourceApp, restrictedWarning: true, l10n: l10n)
-
-        case .blocked(let reason):
-            let gateEffects = launchGateMachine.transition(
-                event: .diagnosticsBlocked(runID: runID, reason: reason)
-            )
-            processLaunchGateEffects(gateEffects, sourceApp: nil, restrictedWarning: false, l10n: l10n)
-        }
-    }
-
-    // MARK: - Compliant Direct Launch (Explicit LaunchGateMachine + DirectLaunchProcessState)
-
-    public func launchAntigravity(l10n: L10n? = nil) {
-        let activeL10n = resolveL10n(l10n)
-        guard let sourceApp = selectedSourceApp else { return }
-        guard !isBusy, !processState.isRunning else { return }
-
-        lastLaunchErrorMessage = nil
-        let requireDiagnostics = preLaunchGateEnabled
-        let effects = launchGateMachine.transition(event: .startLaunch(requireDiagnostics: requireDiagnostics))
-        guard effects.contains(.checkSingleInstanceConflict) else { return }
-
-        launchEpoch &+= 1
-        let expectedEpoch = launchEpoch
-        pendingLaunchSourceApp = sourceApp
-
-        let detector = conflictDetector
-        let trackedPID = processState.pid
-
-        launchTask?.cancel()
-        let task = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.launchEpoch == expectedEpoch {
-                    self.launchTask = nil
-                    self.setManagedTask(nil, for: .launch)
+            let targetVerdict = result.verdict(for: target)
+            switch targetVerdict {
+            case .ready:
+                let effects = mutateLifecycle(for: target, event: .gatePassed(generation: sub.generation))
+                if target == .app {
+                    _ = launchGateMachine.transition(event: .diagnosticsPassed(runID: runID))
                 }
-            }
-
-            let conflictResult = detector.detect(source: sourceApp, managedPID: trackedPID)
-            guard !Task.isCancelled,
-                  self.launchEpoch == expectedEpoch,
-                  self.launchGateMachine.state == .checkingConflict else {
-                return
-            }
-
-            switch conflictResult.status {
-            case .externalConflict(let detail):
-                self.pendingLaunchSourceApp = nil
-                self.logApp(.warning, "Blocked launch: external original Antigravity running (\(detail.summary))")
-                let blockedEffects = self.launchGateMachine.transition(event: .conflictDetected)
-                self.processLaunchGateEffects(blockedEffects, sourceApp: nil, restrictedWarning: false, l10n: activeL10n)
-
-            case .managedInstanceRunning(let pid):
-                self.pendingLaunchSourceApp = nil
-                self.processState = .running(pid: pid)
-                _ = self.launchGateMachine.transition(event: .reset)
-                self.logApp(.info, "Managed Antigravity instance already running (PID \(pid))")
-
-            case .clear:
-                if requireDiagnostics {
-                    guard let diagRunID = self.startDiagnostics(
-                        trigger: .preLaunchGate,
-                        targetApp: sourceApp,
-                        l10n: activeL10n
-                    ) else {
-                        self.pendingLaunchSourceApp = nil
-                        _ = self.launchGateMachine.transition(event: .cancel)
-                        _ = self.launchGateMachine.transition(event: .reset)
-                        return
+                for effect in effects {
+                    if case .launchTarget(let launchTarget, let gen) = effect {
+                        executeTargetLaunch(
+                            target: launchTarget,
+                            generation: gen,
+                            sourceApp: sub.sourceApp,
+                            restrictedWarning: false,
+                            l10n: sub.l10n
+                        )
                     }
-                    let gateEffects = self.launchGateMachine.transition(
-                        event: .conflictCleared(requireDiagnostics: true, diagnosticsRunID: diagRunID)
-                    )
-                    self.processLaunchGateEffects(gateEffects, sourceApp: sourceApp, restrictedWarning: false, l10n: activeL10n)
-                } else {
-                    self.pendingLaunchSourceApp = nil
-                    let gateEffects = self.launchGateMachine.transition(
-                        event: .conflictCleared(requireDiagnostics: false, diagnosticsRunID: 0)
-                    )
-                    self.processLaunchGateEffects(gateEffects, sourceApp: sourceApp, restrictedWarning: false, l10n: activeL10n)
+                }
+
+            case .restricted:
+                let effects = mutateLifecycle(for: target, event: .gatePassed(generation: sub.generation))
+                if target == .app {
+                    _ = launchGateMachine.transition(event: .diagnosticsPassed(runID: runID))
+                }
+                for effect in effects {
+                    if case .launchTarget(let launchTarget, let gen) = effect {
+                        executeTargetLaunch(
+                            target: launchTarget,
+                            generation: gen,
+                            sourceApp: sub.sourceApp,
+                            restrictedWarning: true,
+                            l10n: sub.l10n
+                        )
+                    }
+                }
+
+            case .blocked(let reason):
+                _ = mutateLifecycle(for: target, event: .gateBlocked(generation: sub.generation, reason: reason))
+                let message = sub.l10n.gateBlockedReason(
+                    reason,
+                    host: proxyHub.config.formattedHostForURL,
+                    port: proxyHub.config.effectiveSocksPort
+                )
+                setErrorMessage(message, for: target)
+                if target == .app {
+                    _ = launchGateMachine.transition(event: .diagnosticsBlocked(runID: runID, reason: reason))
                 }
             }
         }
-        launchTask = task
-        setManagedTask(task, for: .launch)
     }
 
-    public func cancelLaunch() {
-        switch launchGateMachine.state {
-        case .checkingConflict:
-            launchEpoch &+= 1
-            pendingLaunchSourceApp = nil
-            launchTask?.cancel()
-            launchTask = nil
-            _ = launchGateMachine.transition(event: .cancel)
-            _ = launchGateMachine.transition(event: .reset)
-            logApp(.info, "Cancelled launch during single-instance conflict check")
+    // MARK: - Target Execution (App & CLI)
 
-        case .runningDiagnostics:
-            launchEpoch &+= 1
-            pendingLaunchSourceApp = nil
-            let effects = launchGateMachine.transition(event: .cancel)
-            for effect in effects {
-                if case .cancelDiagnostics = effect {
-                    cancelNetworkDiagnostics()
-                }
-            }
-            _ = launchGateMachine.transition(event: .reset)
-            logApp(.info, "Cancelled launch during pre-launch diagnostics")
-
-        case .idle, .readyToExec, .blocked:
-            break
-        }
-    }
-
-    public func toggleLaunch(l10n: L10n? = nil) {
-        if launchGateMachine.isBusy {
-            cancelLaunch()
-        } else {
-            launchAntigravity(l10n: l10n)
-        }
-    }
-
-    private func processLaunchGateEffects(
-        _ effects: [LaunchGateMachine.Effect],
+    private func executeTargetLaunch(
+        target: AntigravityLaunchTarget,
+        generation: UInt64,
         sourceApp: DiscoveredApp?,
         restrictedWarning: Bool,
         l10n: L10n
     ) {
-        for effect in effects {
-            switch effect {
-            case .execTarget:
-                guard let sourceApp else {
-                    logApp(.warning, "Aborted direct launch: conflict-verified target app snapshot was invalidated")
-                    _ = launchGateMachine.transition(event: .reset)
-                    return
-                }
-                executeDirectLaunch(sourceApp: sourceApp, restrictedWarning: restrictedWarning, l10n: l10n)
-
-            case .reportBlocked(let reason):
-                if reason == .cancelled {
-                    lastLaunchErrorMessage = nil
-                } else {
-                    let host = proxyHub.config.formattedHostForURL
-                    let port = proxyHub.config.effectiveSocksPort
-                    lastLaunchErrorMessage = l10n.gateBlockedReason(reason, host: host, port: port)
-                }
-
-            case .cancelDiagnostics:
-                cancelNetworkDiagnostics()
-
-            case .none, .checkSingleInstanceConflict, .triggerDiagnostics:
-                break
-            }
+        switch target {
+        case .app:
+            executeAppLaunch(
+                generation: generation,
+                sourceApp: sourceApp ?? selectedSourceApp,
+                restrictedWarning: restrictedWarning,
+                l10n: l10n
+            )
+        case .cli:
+            executeCLILaunch(
+                generation: generation,
+                restrictedWarning: restrictedWarning,
+                l10n: l10n
+            )
         }
     }
 
-    private func executeDirectLaunch(
-        sourceApp: DiscoveredApp,
+    private func executeAppLaunch(
+        generation: UInt64,
+        sourceApp: DiscoveredApp?,
         restrictedWarning: Bool,
         l10n: L10n
     ) {
-        processState = .launching
-        let engine = DirectOriginalEngine()
+        guard let sourceApp else {
+            let msg = l10n.agNotInstalledTitle
+            _ = mutateLifecycle(for: .app, event: .launchFailed(generation: generation, message: msg))
+            resetLegacyLaunchGateIfNeeded()
+            setErrorMessage(msg, for: .app)
+            return
+        }
 
+        let configSnapshot = proxyHub.config
         let plan: LaunchPlan
         do {
-            plan = try engine.prepareLaunchPlan(sourceAppURL: sourceApp.url, config: proxyHub.config)
+            if appLauncher != nil {
+                let params = try DirectOriginalEngine.buildLaunchParameters(config: configSnapshot)
+                let execURL = Bundle(url: sourceApp.url)?.executableURL
+                    ?? sourceApp.url.appendingPathComponent("Contents/MacOS/Antigravity")
+                plan = LaunchPlan(
+                    executableURL: execURL.standardizedFileURL,
+                    arguments: params.arguments,
+                    environment: params.environment
+                )
+            } else {
+                let engine = DirectOriginalEngine()
+                plan = try engine.prepareLaunchPlan(sourceAppURL: sourceApp.url, config: configSnapshot)
+            }
         } catch {
-            processState = .notRunning
-            _ = launchGateMachine.transition(event: .reset)
             let message = error.localizedDescription
-            lastLaunchErrorMessage = message
-            logApp(.error, "Failed preparing direct launch plan: \(message)")
+            _ = mutateLifecycle(for: .app, event: .launchFailed(generation: generation, message: message))
+            resetLegacyLaunchGateIfNeeded()
+            setErrorMessage(message, for: .app)
+            logApp(.error, "Failed preparing direct App launch plan: \(message)")
+            return
+        }
+
+        if let customLauncher = appLauncher {
+            targetLaunchTasks[.app]?.cancel()
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.appLifecycle.activeGeneration == generation || !self.appLifecycle.isLaunching {
+                        self.targetLaunchTasks[.app] = nil
+                        self.setManagedTask(nil, for: .launch(.app))
+                    }
+                }
+                do {
+                    let pid = try await customLauncher(plan, configSnapshot)
+                    guard !Task.isCancelled, self.appLifecycle.activeGeneration == generation else { return }
+                    let ignitedAt = self.nowProvider()
+                    _ = self.mutateLifecycle(
+                        for: .app,
+                        event: .launchSucceeded(generation: generation, pid: pid, ignitedAt: ignitedAt)
+                    )
+                    self.resetLegacyLaunchGateIfNeeded()
+                    self.setErrorMessage(nil, for: .app)
+                    self.flashTargetSettle(.justIgnited(pid: pid), for: .app, durationMs: 680)
+                    HimalayaHaptics.success()
+                    self.showLaunchToast(target: .app, restrictedWarning: restrictedWarning, l10n: l10n)
+                } catch is CancellationError {
+                    guard self.appLifecycle.activeGeneration == generation else { return }
+                    _ = self.mutateLifecycle(for: .app, event: .cancel)
+                    self.resetLegacyLaunchGateIfNeeded()
+                } catch {
+                    guard self.appLifecycle.activeGeneration == generation else { return }
+                    let msg = error.localizedDescription
+                    _ = self.mutateLifecycle(for: .app, event: .launchFailed(generation: generation, message: msg))
+                    self.resetLegacyLaunchGateIfNeeded()
+                    self.setErrorMessage(msg, for: .app)
+                }
+            }
+            targetLaunchTasks[.app] = task
+            setManagedTask(task, for: .launch(.app))
             return
         }
 
         guard enableIO else {
-            processState = .notRunning
-            _ = launchGateMachine.transition(event: .reset)
+            _ = mutateLifecycle(for: .app, event: .reset)
+            resetLegacyLaunchGateIfNeeded()
             return
         }
 
@@ -978,7 +1308,7 @@ public final class AntigravityViewModel {
         process.arguments = plan.arguments
         process.environment = DirectOriginalEngine.applyEnvironment(
             plan.environment,
-            for: proxyHub.config,
+            for: configSnapshot,
             to: ProcessInfo.processInfo.environment
         )
 
@@ -987,9 +1317,7 @@ public final class AntigravityViewModel {
             let exitCode = terminated.terminationStatus
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                if self.processState == .running(pid: exitedPID) {
-                    self.processState = .notRunning
-                }
+                _ = self.mutateLifecycle(for: .app, event: .processExited(pid: exitedPID))
                 self.logApp(.info, "Direct-launched Antigravity process exited (PID \(exitedPID), status \(exitCode))")
             }
         }
@@ -997,35 +1325,315 @@ public final class AntigravityViewModel {
         do {
             try process.run()
             let pid = process.processIdentifier
-            processState = .running(pid: pid)
-            _ = launchGateMachine.transition(event: .reset)
-            lastLaunchErrorMessage = nil
+            let ignitedAt = nowProvider()
+            _ = mutateLifecycle(
+                for: .app,
+                event: .launchSucceeded(generation: generation, pid: pid, ignitedAt: ignitedAt)
+            )
+            resetLegacyLaunchGateIfNeeded()
+            setErrorMessage(nil, for: .app)
+            flashTargetSettle(.justIgnited(pid: pid), for: .app, durationMs: 680)
             HimalayaHaptics.success()
 
             logApp(
                 .info,
                 "Launched original Antigravity directly (PID \(pid), endpoint=\(proxyHub.endpointDisplayString()), restricted=\(restrictedWarning))"
             )
+            showLaunchToast(target: .app, restrictedWarning: restrictedWarning, l10n: l10n)
+        } catch {
+            let message = error.localizedDescription
+            _ = mutateLifecycle(for: .app, event: .launchFailed(generation: generation, message: message))
+            resetLegacyLaunchGateIfNeeded()
+            setErrorMessage(message, for: .app)
+            logApp(.error, "Failed spawning original Antigravity binary: \(message)")
+        }
+    }
 
+    private func executeCLILaunch(
+        generation: UInt64,
+        restrictedWarning: Bool,
+        l10n: L10n
+    ) {
+        let configSnapshot = proxyHub.config
+        let resolvedPath: String
+        do {
+            guard let effective = try AgyCLILauncher.resolveEffectiveExecutablePath(
+                discoveredPath: discoveredAgyCLI?.path,
+                config: configSnapshot
+            ) else {
+                let message = l10n.agAgyNotDetected
+                _ = mutateLifecycle(for: .cli, event: .launchFailed(generation: generation, message: message))
+                setErrorMessage(message, for: .cli)
+                return
+            }
+            resolvedPath = effective
+        } catch {
+            let message = error.localizedDescription
+            _ = mutateLifecycle(for: .cli, event: .launchFailed(generation: generation, message: message))
+            setErrorMessage(message, for: .cli)
+            return
+        }
+
+        guard enableIO || agyTerminalOpener != nil || cliPIDReader != nil else {
+            _ = mutateLifecycle(for: .cli, event: .reset)
+            return
+        }
+
+        let pidFileURL: URL
+        let plan: AgyCLILaunchPlan
+        do {
+            pidFileURL = try AgyCLILauncher.makeEphemeralPIDFileURL()
+            plan = try AgyCLILauncher.buildLaunchPlan(
+                executablePath: resolvedPath,
+                config: configSnapshot,
+                pidFileURL: pidFileURL
+            )
+        } catch {
+            let message = error.localizedDescription
+            _ = mutateLifecycle(for: .cli, event: .launchFailed(generation: generation, message: message))
+            setErrorMessage(message, for: .cli)
+            logApp(.error, "Failed preparing agy CLI launch plan: \(message)")
+            return
+        }
+
+        if let stalePIDFile = cliActivePIDFileURL {
+            AgyCLILauncher.removePIDFile(at: stalePIDFile)
+        }
+        cliActivePIDFileURL = pidFileURL
+        agyCLIFeedback = .launching
+
+        let opener = agyTerminalOpener
+        let pidReader = cliPIDReader
+
+        targetLaunchTasks[.cli]?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.cliLifecycle.activeGeneration == generation || !self.cliLifecycle.isLaunching {
+                    self.targetLaunchTasks[.cli] = nil
+                    self.setManagedTask(nil, for: .launch(.cli))
+                }
+            }
+            do {
+                if opener != nil || self.enableIO {
+                    _ = try await AgyCLILauncher.openInTerminal(
+                        plan: plan,
+                        terminalOpener: opener
+                    )
+                }
+
+                guard !Task.isCancelled, self.cliLifecycle.activeGeneration == generation else {
+                    AgyCLILauncher.removePIDFile(at: pidFileURL)
+                    return
+                }
+
+                let trackedPID: Int32?
+                if let pidReader {
+                    trackedPID = try await pidReader(pidFileURL)
+                } else {
+                    trackedPID = try await AgyCLILauncher.waitForTrackedPID(
+                        at: pidFileURL,
+                        timeout: .seconds(6),
+                        pollInterval: .milliseconds(50)
+                    )
+                }
+
+                guard !Task.isCancelled, self.cliLifecycle.activeGeneration == generation else {
+                    AgyCLILauncher.removePIDFile(at: pidFileURL)
+                    return
+                }
+
+                guard let pid = trackedPID, pid > 0 else {
+                    AgyCLILauncher.removePIDFile(at: pidFileURL)
+                    if self.cliActivePIDFileURL == pidFileURL {
+                        self.cliActivePIDFileURL = nil
+                    }
+                    self.agyCLIFeedback = .idle
+                    _ = self.mutateLifecycle(for: .cli, event: .launchTimedOut(generation: generation))
+                    self.setErrorMessage(self.cliLifecycle.failureMessage, for: .cli)
+                    self.logApp(.warning, "Timed out waiting for agy CLI session PID")
+                    return
+                }
+
+                let ignitedAt = self.nowProvider()
+                _ = self.mutateLifecycle(
+                    for: .cli,
+                    event: .launchSucceeded(generation: generation, pid: pid, ignitedAt: ignitedAt)
+                )
+                self.setErrorMessage(nil, for: .cli)
+                self.flashAgyCLIFeedback(.launched)
+                self.flashTargetSettle(.justIgnited(pid: pid), for: .cli, durationMs: 680)
+                HimalayaHaptics.success()
+                self.startCLIMonitor(for: pid)
+                self.logApp(.info, "Launched agy CLI in terminal (PID \(pid), route=\(plan.routeSummary))")
+                self.showLaunchToast(target: .cli, restrictedWarning: restrictedWarning, l10n: l10n)
+            } catch is CancellationError {
+                AgyCLILauncher.removePIDFile(at: pidFileURL)
+                if self.cliActivePIDFileURL == pidFileURL {
+                    self.cliActivePIDFileURL = nil
+                }
+                guard self.cliLifecycle.activeGeneration == generation else { return }
+                self.agyCLIFeedback = .idle
+                _ = self.mutateLifecycle(for: .cli, event: .cancel)
+            } catch {
+                AgyCLILauncher.removePIDFile(at: pidFileURL)
+                if self.cliActivePIDFileURL == pidFileURL {
+                    self.cliActivePIDFileURL = nil
+                }
+                guard self.cliLifecycle.activeGeneration == generation else { return }
+                self.agyCLIFeedback = .idle
+                let message = error.localizedDescription
+                _ = self.mutateLifecycle(for: .cli, event: .launchFailed(generation: generation, message: message))
+                self.setErrorMessage(message, for: .cli)
+                self.logApp(.error, "Failed launching agy CLI: \(message)")
+            }
+        }
+        targetLaunchTasks[.cli] = task
+        setManagedTask(task, for: .launch(.cli))
+    }
+
+    private func startCLIMonitor(for pid: Int32) {
+        stopCLIMonitor()
+        guard let isAlive = cliProcessAliveChecker else { return }
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .milliseconds(1500))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.cliLifecycle.managedPID == pid else { return }
+                let running = await Task.detached(priority: .utility) {
+                    isAlive(pid)
+                }.value
+                guard !Task.isCancelled else { return }
+                if !running {
+                    self.notifyProcessExited(target: .cli, pid: pid)
+                    return
+                }
+            }
+        }
+        cliMonitorTask = task
+        setManagedTask(task, for: .cliMonitor)
+    }
+
+    private func stopCLIMonitor() {
+        cliMonitorTask?.cancel()
+        cliMonitorTask = nil
+        setManagedTask(nil, for: .cliMonitor)
+    }
+
+    private func executeGracefulStop(
+        target: AntigravityLaunchTarget,
+        pid: Int32,
+        l10n: L10n
+    ) {
+        if target == .cli {
+            stopCLIMonitor()
+        }
+
+        let appStop = appStopper
+        let cliStop = cliStopper
+        let pidFileURL = (target == .cli) ? cliActivePIDFileURL : nil
+
+        targetStopTasks[target]?.cancel()
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.lifecycle(for: target).managedPID == pid || !self.lifecycle(for: target).isStopping {
+                    self.targetStopTasks[target] = nil
+                    self.setManagedTask(nil, for: .stop(target))
+                }
+            }
+            do {
+                let outcome: GracefulStopOutcome
+                switch target {
+                case .app:
+                    outcome = try await DirectOriginalEngine.stopManagedAppGracefully(
+                        managedPID: pid,
+                        stopper: appStop
+                    )
+                case .cli:
+                    outcome = try await cliStop.stopSession(
+                        pid: pid,
+                        pidFileURL: pidFileURL
+                    )
+                }
+
+                guard !Task.isCancelled, self.lifecycle(for: target).managedPID == pid else { return }
+
+                switch outcome {
+                case .terminated, .alreadyExited:
+                    if target == .cli {
+                        self.cliActivePIDFileURL = nil
+                    }
+                    _ = self.mutateLifecycle(for: target, event: .stopCompleted(pid: pid))
+                    self.setErrorMessage(nil, for: target)
+                    self.flashTargetSettle(.justStopped, for: target, durationMs: 900)
+                    HimalayaHaptics.tap()
+                    self.logApp(.info, "Gracefully stopped managed \(target.rawValue) process (PID \(pid))")
+                    HimalayaToastCenter.shared.show(
+                        l10n.agStoppedToast(target),
+                        tone: .info,
+                        deduplicationKey: "antigravity.stop.\(target.rawValue)"
+                    )
+
+                case .timedOutStillRunning:
+                    _ = self.mutateLifecycle(for: target, event: .stopTimedOut(pid: pid))
+                    self.setErrorMessage(self.lifecycle(for: target).failureMessage, for: target)
+                    self.logApp(.warning, "Graceful stop timed out for \(target.rawValue) (PID \(pid))")
+
+                case .requestRejected, .invalidPID:
+                    let msg = "Unable to stop \(target.rawValue) (PID \(pid))"
+                    _ = self.mutateLifecycle(for: target, event: .stopFailed(pid: pid, message: msg))
+                    self.setErrorMessage(msg, for: target)
+                    self.logApp(.warning, msg)
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                guard self.lifecycle(for: target).managedPID == pid else { return }
+                let msg = error.localizedDescription
+                _ = self.mutateLifecycle(for: target, event: .stopFailed(pid: pid, message: msg))
+                self.setErrorMessage(msg, for: target)
+                self.logApp(.error, "Failed stopping \(target.rawValue) (PID \(pid)): \(msg)")
+            }
+        }
+        targetStopTasks[target] = task
+        setManagedTask(task, for: .stop(target))
+    }
+
+    private func showLaunchToast(target: AntigravityLaunchTarget, restrictedWarning: Bool, l10n: L10n) {
+        switch target {
+        case .app:
             if restrictedWarning {
                 HimalayaToastCenter.shared.show(
                     l10n.agLaunchedRestrictedToast,
                     tone: .warning,
-                    deduplicationKey: "antigravity.launch.result"
+                    deduplicationKey: "antigravity.launch.app"
                 )
             } else {
                 HimalayaToastCenter.shared.show(
                     l10n.agLaunchedToast,
                     tone: .success,
-                    deduplicationKey: "antigravity.launch.result"
+                    deduplicationKey: "antigravity.launch.app"
                 )
             }
-        } catch {
-            processState = .notRunning
-            _ = launchGateMachine.transition(event: .reset)
-            let message = error.localizedDescription
-            lastLaunchErrorMessage = message
-            logApp(.error, "Failed spawning original Antigravity binary: \(message)")
+        case .cli:
+            if restrictedWarning {
+                HimalayaToastCenter.shared.show(
+                    l10n.agCLILaunchedRestrictedToast(),
+                    tone: .warning,
+                    deduplicationKey: "antigravity.launch.cli"
+                )
+            } else {
+                HimalayaToastCenter.shared.show(
+                    l10n.agAgyTerminalLaunchedToast,
+                    tone: .success,
+                    deduplicationKey: "antigravity.launch.cli"
+                )
+            }
         }
     }
 
@@ -1107,5 +1715,14 @@ public final class AntigravityViewModel {
             return String(format: "%.1f s", locale: Locale(identifier: "en_US_POSIX"), Double(ms) / 1000.0)
         }
         return "\(ms) ms"
+    }
+
+    public nonisolated static func formatUptime(since ignitedAt: Date, now: Date) -> String {
+        let elapsed = max(0, Int(now.timeIntervalSince(ignitedAt)))
+        let minutes = elapsed / 60
+        let seconds = elapsed % 60
+        let minText = minutes < 10 ? "0\(minutes)" : "\(minutes)"
+        let secText = seconds < 10 ? "0\(seconds)" : "\(seconds)"
+        return "\(minText):\(secText)"
     }
 }

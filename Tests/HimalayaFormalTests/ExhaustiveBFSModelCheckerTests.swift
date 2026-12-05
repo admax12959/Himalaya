@@ -2999,6 +2999,9 @@ struct ExhaustiveBFSModelCheckerTests {
             var verifiedBackwardSkewAllowedStop = false
             var verifiedInvalidPIDRejected = false
             var verifiedInvalidatePreservedRunning = false
+            var verifiedResetPreservedLivePID = false
+            var verifiedStopFailurePreservedPID = false
+            var verifiedStopTimeoutPreservedPID = false
             var verifiedStaleGenRejected = false
             var verifiedStalePIDRejected = false
 
@@ -3089,8 +3092,46 @@ struct ExhaustiveBFSModelCheckerTests {
                         }
                     }
                     if after.isRunning && !current.isRunning {
-                        if !current.isLaunching {
+                        let validFromLaunching = current.isLaunching
+                        let validFromStopping: Bool = {
+                            if case .stopping(let prevPID) = current.state,
+                               case .running(let nextPID, _) = after,
+                               prevPID == nextPID
+                            {
+                                return true
+                            }
+                            return false
+                        }()
+                        if !validFromLaunching && !validFromStopping {
                             violations += 1
+                        }
+                    }
+
+                    // T6: Live-PID preservation on reset, stopFailed, and stopTimedOut
+                    if case .reset = event {
+                        if current.isRunning || current.isStopping {
+                            verifiedResetPreservedLivePID = true
+                            if after != current.state || effects != [.none] || after.managedPID != current.managedPID {
+                                violations += 1
+                            }
+                        } else if after != .idle || effects != [.none] {
+                            violations += 1
+                        }
+                    }
+                    if case .stopping(let prevPID) = current.state {
+                        switch event {
+                        case .stopFailed(let p, let msg) where p == prevPID:
+                            verifiedStopFailurePreservedPID = true
+                            if !after.isRunning || after.managedPID != prevPID || m.failureMessage != msg || effects != [.none] {
+                                violations += 1
+                            }
+                        case .stopTimedOut(let p) where p == prevPID:
+                            verifiedStopTimeoutPreservedPID = true
+                            if !after.isRunning || after.managedPID != prevPID || m.failureMessage != "Stop timed out" || effects != [.none] {
+                                violations += 1
+                            }
+                        default:
+                            break
                         }
                     }
 
@@ -3216,8 +3257,36 @@ struct ExhaustiveBFSModelCheckerTests {
             #expect(verifiedBackwardSkewAllowedStop)
             #expect(verifiedInvalidPIDRejected)
             #expect(verifiedInvalidatePreservedRunning)
+            #expect(verifiedResetPreservedLivePID)
+            #expect(verifiedStopFailurePreservedPID)
+            #expect(verifiedStopTimeoutPreservedPID)
             #expect(verifiedStaleGenRejected)
             #expect(verifiedStalePIDRejected)
+
+            // Direct continuity check: stopTimedOut / stopFailed preserve exact original ignitedAt
+            // and allow immediate retry of Stop without re-arming Coyote Time.
+            var live = AntigravityTargetLifecycleMachine(target: target)
+            _ = live.transition(.requestLaunch)
+            _ = live.transition(.gatePassed(generation: 1))
+            _ = live.transition(.launchSucceeded(generation: 1, pid: 7777, ignitedAt: baseTime))
+            #expect(live.transition(.reset) == [.none])
+            #expect(live.state == .running(pid: 7777, ignitedAt: baseTime))
+            #expect(live.transition(.requestStop(now: afterCoyote)) == [.terminateManagedProcess(target: target, pid: 7777)])
+            #expect(live.transition(.reset) == [.none])
+            #expect(live.state == .stopping(pid: 7777))
+            #expect(live.transition(.stopTimedOut(pid: 7777)) == [.none])
+            #expect(live.state == .running(pid: 7777, ignitedAt: baseTime))
+            #expect(live.failureMessage == "Stop timed out")
+            #expect(live.transition(.requestLaunch) == [.none])
+            #expect(live.transition(.requestStop(now: afterCoyote)) == [.terminateManagedProcess(target: target, pid: 7777)])
+            #expect(live.failureMessage == nil)
+            #expect(live.transition(.stopFailed(pid: 7777, message: "EPERM")) == [.none])
+            #expect(live.state == .running(pid: 7777, ignitedAt: baseTime))
+            #expect(live.failureMessage == "EPERM")
+            #expect(live.transition(.requestStop(now: afterCoyote)) == [.terminateManagedProcess(target: target, pid: 7777)])
+            #expect(live.transition(.stopCompleted(pid: 7777)) == [.none])
+            #expect(live.state == .idle)
+            #expect(live.failureMessage == nil)
         }
     }
 

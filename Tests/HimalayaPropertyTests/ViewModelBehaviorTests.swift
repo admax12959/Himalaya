@@ -856,4 +856,443 @@ struct ViewModelBehaviorTests {
         #expect(reloaded.hasExplicitConfig)
         #expect(reloaded.config.routingMode == .direct)
     }
+
+    // MARK: - 7. Antigravity v4 Dual-Target Simultaneous Coexistence, Coyote Time, Cancel Isolation & Stale Reset
+
+    @Test("AntigravityViewModel supports simultaneous App & CLI running, enforces 800ms Coyote Time guard, stops independently, and never terminates on app quit")
+    @MainActor
+    func antigravityDualTargetSimultaneousLifecycleAndCoyoteGuard() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-ag-v4-dual")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mockAppURL = tempDir.appendingPathComponent("MockTarget.app", isDirectory: true)
+        let mockMacOSDir = mockAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockMacOSDir, withIntermediateDirectories: true)
+        let mockExecURL = mockMacOSDir.appendingPathComponent("MockTarget")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockExecURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockExecURL.path)
+        let mockInfoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>MockTarget</string>
+            <key>CFBundleIdentifier</key><string>dev.himalaya.mock</string>
+            <key>CFBundleName</key><string>MockTarget</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+        </dict></plist>
+        """
+        try Data(mockInfoPlist.utf8).write(to: mockAppURL.appendingPathComponent("Contents/Info.plist"))
+
+        let mockAppPath = mockAppURL.path
+        let mockAgyPath = tempDir.appendingPathComponent("mock-agy").path
+        var cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+        cfg.selectedSourceAppPath = mockAppPath
+
+        let proxyHub = ProxyHubViewModel(enableIO: false, overrideConfig: cfg, autoStartTasks: false)
+        let clockLock = OSAllocatedUnfairLock<Date>(initialState: Date(timeIntervalSince1970: 1_700_000_000))
+        let appStoppedPIDs = OSAllocatedUnfairLock<[Int32]>(initialState: [])
+        let cliStoppedSignals = OSAllocatedUnfairLock<[(Int32, Int32)]>(initialState: [])
+        let aliveAppPIDs = OSAllocatedUnfairLock<Set<Int32>>(initialState: [])
+        let aliveCLIPIDs = OSAllocatedUnfairLock<Set<Int32>>(initialState: [])
+
+        struct InstantReadyDiagnostics: NetworkDiagnosticsProbing, Sendable {
+            func runDiagnostics(
+                context: NetworkDiagnosticsContext,
+                onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+                onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+            ) async throws -> NetworkDiagnosticsRunOutput {
+                var rows: [DiagnosticProbeResult] = []
+                for probe in DiagnosticProbeID.allCases {
+                    await onProbeStarted(probe)
+                    let row = DiagnosticProbeResult(
+                        probe: probe,
+                        severity: .pass,
+                        summary: "ok",
+                        targetReadiness: probe == .singleInstance
+                            ? DiagnosticTargetReadiness(app: .pass, cli: .pass)
+                            : nil
+                    )
+                    rows.append(row)
+                    await onProbeCompleted(row)
+                }
+                return NetworkDiagnosticsRunOutput(rows: rows, endpointSummary: "127.0.0.1:7897", elapsedMs: 12)
+            }
+        }
+
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: AppSupportPaths(rootURL: tempDir),
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: tempDir.appendingPathComponent("SingletonLock"),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            diagnosticsService: InstantReadyDiagnostics(),
+            enableIO: false,
+            overrideDiscoveredApps: [
+                DiscoveredApp(name: "MockTarget", path: mockAppPath, bundleIdentifier: "dev.himalaya.mock", version: "1.0")
+            ],
+            overrideDiscoveredAgyCLI: .some(DiscoveredAgyCLI(path: mockAgyPath)),
+            overrideHomebrewAvailable: false,
+            agyTerminalOpener: { _ in },
+            autoStartTasks: false,
+            appStopper: ManagedAppStopper(
+                requestTerminate: { pid in
+                    appStoppedPIDs.withLock { $0.append(pid) }
+                    aliveAppPIDs.withLock { _ = $0.remove(pid) }
+                    return true
+                },
+                isPIDAlive: { pid in
+                    aliveAppPIDs.withLock { $0.contains(pid) }
+                }
+            ),
+            cliStopper: AgyCLISessionStopper(
+                signalSender: { pid, sig in
+                    cliStoppedSignals.withLock { $0.append((pid, sig)) }
+                    aliveCLIPIDs.withLock { _ = $0.remove(pid) }
+                    return 0
+                },
+                isPIDAlive: { pid in
+                    aliveCLIPIDs.withLock { $0.contains(pid) }
+                }
+            ),
+            appLauncher: { _, _ in
+                aliveAppPIDs.withLock { _ = $0.insert(41001) }
+                return 41001
+            },
+            cliPIDReader: { pidFileURL in
+                try AtomicFileStore.writeAtomically(Data("42002\n".utf8), to: pidFileURL, permissions: 0o600)
+                aliveCLIPIDs.withLock { _ = $0.insert(42002) }
+                return 42002
+            },
+            cliProcessAliveChecker: { pid in
+                aliveCLIPIDs.withLock { $0.contains(pid) }
+            },
+            nowProvider: { clockLock.withLock { $0 } }
+        )
+
+        // 1. Launch App -> reaches .running(pid: 41001)
+        agVM.requestLaunch(target: .app, l10n: L10n(.en))
+        let appRunning = await waitUntil(timeoutMs: 2_000) {
+            agVM.appLifecycle.isRunning && agVM.appLifecycle.managedPID == 41001
+        }
+        #expect(appRunning, "App should pass diagnostics and reach .running(41001)")
+        #expect(agVM.cliLifecycle.isIdle)
+
+        // 2. Concurrently launch CLI while App is running -> BOTH run simultaneously!
+        agVM.requestLaunch(target: .cli, l10n: L10n(.en))
+        let bothRunning = await waitUntil(timeoutMs: 2_000) {
+            agVM.appLifecycle.isRunning && agVM.appLifecycle.managedPID == 41001
+                && agVM.cliLifecycle.isRunning && agVM.cliLifecycle.managedPID == 42002
+        }
+        #expect(bothRunning, "App and CLI must coexist simultaneously in .running state")
+
+        // 3. 800ms Coyote Time post-ignition guard blocks accidental immediate Stop on App
+        clockLock.withLock { $0 = $0.addingTimeInterval(0.3) }
+        #expect(agVM.isCoyoteGuardActive(for: .app))
+        #expect(!agVM.canStopTarget(.app))
+        agVM.requestStop(target: .app, l10n: L10n(.en))
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(agVM.appLifecycle.isRunning, "Immediate stop within 800ms Coyote Time must be ignored")
+        #expect(appStoppedPIDs.withLock { $0 }.isEmpty)
+
+        // 4. Advance clock past 800ms -> Stop App while CLI stays running untouched!
+        clockLock.withLock { $0 = $0.addingTimeInterval(0.7) }
+        #expect(!agVM.isCoyoteGuardActive(for: .app))
+        #expect(agVM.canStopTarget(.app))
+        agVM.requestStop(target: .app, l10n: L10n(.en))
+        let appStopped = await waitUntil(timeoutMs: 2_000) {
+            agVM.appLifecycle.isIdle
+        }
+        #expect(appStopped, "App must settle to .idle after graceful stop")
+        #expect(appStoppedPIDs.withLock { $0 } == [41001])
+        #expect(agVM.cliLifecycle.isRunning && agVM.cliLifecycle.managedPID == 42002, "Stopping App must NOT disrupt running CLI")
+        #expect(cliStoppedSignals.withLock { $0 }.isEmpty)
+
+        // 5. handleApplicationWillTerminate() MUST NEVER terminate still-running CLI process
+        agVM.handleApplicationWillTerminate()
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(cliStoppedSignals.withLock { $0 }.isEmpty, "Host Safety Red Line: quitting Himalaya must NEVER kill running CLI")
+        #expect(agVM.cliLifecycle.isRunning)
+
+        // 6. Explicit user Stop on CLI -> exact-PID SIGTERM & settles to .idle
+        agVM.requestStop(target: .cli, l10n: L10n(.en))
+        let cliStopped = await waitUntil(timeoutMs: 2_000) {
+            agVM.cliLifecycle.isIdle
+        }
+        #expect(cliStopped)
+        let signals = cliStoppedSignals.withLock { $0 }
+        #expect(signals.count == 1 && signals[0].0 == 42002 && signals[0].1 == SIGTERM)
+    }
+
+    @Test("AntigravityViewModel cancels one target's diagnostics gate without cancelling the other subscribed target")
+    @MainActor
+    func antigravityCancelOneTargetPreservesOtherTargetGate() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-ag-v4-cancel")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mockAppURL = tempDir.appendingPathComponent("MockTarget.app", isDirectory: true)
+        let mockMacOSDir = mockAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockMacOSDir, withIntermediateDirectories: true)
+        let mockExecURL = mockMacOSDir.appendingPathComponent("MockTarget")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockExecURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockExecURL.path)
+        let mockInfoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>MockTarget</string>
+            <key>CFBundleIdentifier</key><string>dev.himalaya.mock</string>
+            <key>CFBundleName</key><string>MockTarget</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+        </dict></plist>
+        """
+        try Data(mockInfoPlist.utf8).write(to: mockAppURL.appendingPathComponent("Contents/Info.plist"))
+
+        let mockAppPath = mockAppURL.path
+        let mockAgyPath = tempDir.appendingPathComponent("mock-agy").path
+        var cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+        cfg.selectedSourceAppPath = mockAppPath
+        let proxyHub = ProxyHubViewModel(enableIO: false, overrideConfig: cfg, autoStartTasks: false)
+
+        let diagStarted = AtomicCounter()
+        let releaseGateLock = OSAllocatedUnfairLock<CheckedContinuation<Void, any Error>?>(initialState: nil)
+
+        struct ControlledDiagnostics: NetworkDiagnosticsProbing, Sendable {
+            let started: AtomicCounter
+            let gateLock: OSAllocatedUnfairLock<CheckedContinuation<Void, any Error>?>
+
+            func runDiagnostics(
+                context: NetworkDiagnosticsContext,
+                onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+                onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+            ) async throws -> NetworkDiagnosticsRunOutput {
+                started.increment()
+                await onProbeStarted(.localProxyHandshake)
+                try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                    gateLock.withLock { $0 = cont }
+                }
+                var rows: [DiagnosticProbeResult] = []
+                for probe in DiagnosticProbeID.allCases {
+                    let row = DiagnosticProbeResult(
+                        probe: probe,
+                        severity: .pass,
+                        summary: "ok",
+                        targetReadiness: probe == .singleInstance
+                            ? DiagnosticTargetReadiness(app: .pass, cli: .pass)
+                            : nil
+                    )
+                    rows.append(row)
+                    await onProbeCompleted(row)
+                }
+                return NetworkDiagnosticsRunOutput(rows: rows, endpointSummary: "127.0.0.1:7897", elapsedMs: 25)
+            }
+        }
+
+        let appLaunchedCounter = AtomicCounter()
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: AppSupportPaths(rootURL: tempDir),
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: tempDir.appendingPathComponent("SingletonLock"),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            diagnosticsService: ControlledDiagnostics(started: diagStarted, gateLock: releaseGateLock),
+            enableIO: false,
+            overrideDiscoveredApps: [
+                DiscoveredApp(name: "MockTarget", path: mockAppPath, bundleIdentifier: "dev.himalaya.mock", version: "1.0")
+            ],
+            overrideDiscoveredAgyCLI: .some(DiscoveredAgyCLI(path: mockAgyPath)),
+            overrideHomebrewAvailable: false,
+            agyTerminalOpener: { _ in },
+            autoStartTasks: false,
+            appLauncher: { _, _ in
+                appLaunchedCounter.increment()
+                return 43001
+            },
+            cliPIDReader: { _ in 43002 },
+            cliProcessAliveChecker: { _ in true }
+        )
+
+        // Start App launch, then subscribe CLI to the same single-flight diagnostics run
+        agVM.requestLaunch(target: .app, l10n: L10n(.en))
+        let entered = await waitUntil(timeoutMs: 2_000) {
+            agVM.appLifecycle.isGating && releaseGateLock.withLock { $0 != nil }
+        }
+        #expect(entered)
+        agVM.requestLaunch(target: .cli, l10n: L10n(.en))
+        #expect(agVM.cliLifecycle.isGating)
+        #expect(diagStarted.value == 1, "App and CLI must share a single-flight diagnostics execution")
+
+        // Cancel App ONLY -> diagnostics MUST continue running for CLI
+        agVM.cancelTarget(.app)
+        #expect(agVM.appLifecycle.isIdle)
+        #expect(agVM.cliLifecycle.isGating)
+        #expect(agVM.diagnosticsMachine.isRunning)
+
+        // Release diagnostics -> CLI launches to .running while App stays .idle!
+        let cont = releaseGateLock.withLock { slot -> CheckedContinuation<Void, any Error>? in
+            let c = slot
+            slot = nil
+            return c
+        }
+        cont?.resume()
+
+        let cliLaunched = await waitUntil(timeoutMs: 2_000) {
+            agVM.cliLifecycle.isRunning && agVM.cliLifecycle.managedPID == 43002
+        }
+        #expect(cliLaunched, "CLI must finish launching after App was cancelled")
+        #expect(agVM.appLifecycle.isIdle)
+        #expect(appLaunchedCounter.value == 0, "Cancelled App must never spawn")
+    }
+
+    @Test("AntigravityViewModel isolates App external conflict from CLI and invalidates diagnostics to .stale on settings edit/reset")
+    @MainActor
+    func antigravityConflictIsolationAndResetInvalidatesDiagnosticsStale() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-ag-v4-stale")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mockAppURL = tempDir.appendingPathComponent("MockTarget.app", isDirectory: true)
+        let mockMacOSDir = mockAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockMacOSDir, withIntermediateDirectories: true)
+        let mockExecURL = mockMacOSDir.appendingPathComponent("MockTarget")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockExecURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockExecURL.path)
+        let mockInfoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>MockTarget</string>
+            <key>CFBundleIdentifier</key><string>dev.himalaya.mock</string>
+            <key>CFBundleName</key><string>MockTarget</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+        </dict></plist>
+        """
+        try Data(mockInfoPlist.utf8).write(to: mockAppURL.appendingPathComponent("Contents/Info.plist"))
+
+        let mockAppPath = mockAppURL.path
+        let mockAgyPath = tempDir.appendingPathComponent("mock-agy").path
+        let mockTerminalURL = tempDir.appendingPathComponent("MockTerminal.app", isDirectory: true)
+        var cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+        cfg.selectedSourceAppPath = mockAppPath
+        let proxyHub = ProxyHubViewModel(enableIO: false, overrideConfig: cfg, autoStartTasks: false)
+
+        let conflictDetector = OriginalAppConflictDetector(
+            singletonLockURL: tempDir.appendingPathComponent("SingletonLock"),
+            runningAppsProvider: {
+                [
+                    RunningAppSnapshot(
+                        pid: 55125,
+                        bundleIdentifier: "dev.himalaya.mock",
+                        bundleURL: URL(fileURLWithPath: mockAppPath, isDirectory: true)
+                    )
+                ]
+            },
+            isPIDAlive: { _ in false }
+        )
+        let diagService = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 8, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.77\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            cliReadinessProvider: { _ in
+                AgyCLIReadinessReport(
+                    executablePath: mockAgyPath,
+                    executableFound: true,
+                    isExecutable: true,
+                    terminalPreference: .systemDefault,
+                    resolvedTerminalURL: mockTerminalURL
+                )
+            },
+            logCenter: AppLogCenter(
+                paths: AppSupportPaths(rootURL: tempDir),
+                enableDiskPersistence: false
+            )
+        )
+
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: AppSupportPaths(rootURL: tempDir),
+            conflictDetector: conflictDetector,
+            diagnosticsService: diagService,
+            enableIO: false,
+            overrideDiscoveredApps: [
+                DiscoveredApp(name: "MockTarget", path: mockAppPath, bundleIdentifier: "dev.himalaya.mock", version: "1.0")
+            ],
+            overrideDiscoveredAgyCLI: .some(DiscoveredAgyCLI(path: mockAgyPath)),
+            overrideHomebrewAvailable: false,
+            agyTerminalOpener: { _ in },
+            autoStartTasks: false,
+            cliPIDReader: { _ in 44002 },
+            cliProcessAliveChecker: { _ in true }
+        )
+
+        // 1. App launch is blocked by external conflict
+        agVM.requestLaunch(target: .app, l10n: L10n(.en))
+        let appBlocked = await waitUntil(timeoutMs: 2_000) {
+            agVM.appLifecycle.blockReason == .originalAppRunning
+        }
+        #expect(appBlocked, "External App conflict must block App launch")
+        #expect(agVM.diagnosticsMachine.latestResult != nil)
+
+        // 2. CLI launch succeeds despite external App conflict!
+        agVM.requestLaunch(target: .cli, l10n: L10n(.en))
+        let cliRunning = await waitUntil(timeoutMs: 2_000) {
+            agVM.cliLifecycle.isRunning && agVM.cliLifecycle.managedPID == 44002
+        }
+        #expect(cliRunning, "External App conflict must NOT block CLI launch")
+        #expect(agVM.diagnosticsMachine.state.verdict(for: .cli) == .ready)
+        #expect(agVM.diagnosticsMachine.state.verdict(for: .app) == .blocked(.originalAppRunning))
+
+        // 3. Editing Antigravity launch settings mutates ProxyConfig and immediately invalidates diagnostics to .stale
+        agVM.applyAntigravityLaunchSettings(
+            selectedSourceAppPath: mockAppPath,
+            blockUDP: false,
+            noProxy: "localhost,127.0.0.1,.corp.local",
+            launchOverrides: AntigravityLaunchOverrides(
+                customAppArguments: ["--new-window"],
+                customEnvironment: ["CUSTOM_TEST": "1"],
+                customAgyPath: mockAgyPath,
+                agyTerminalApp: .ghostty,
+                customAgyArguments: ["--verbose"]
+            ),
+            l10n: L10n(.en)
+        )
+        #expect(proxyHub.config.blockUDP == false)
+        #expect(proxyHub.config.launchOverrides.agyTerminalApp == .ghostty)
+        if case .stale(_, let reason) = agVM.diagnosticsMachine.state {
+            #expect(reason == .launchPolicyChanged)
+        } else {
+            Issue.record("Editing launch settings must immediately invalidate diagnostics to .stale (got \(agVM.diagnosticsMachine.state))")
+        }
+        #expect(agVM.cliLifecycle.isRunning, "Editing settings must NOT disrupt already-running CLI process")
+
+        // 4. Re-run diagnostics to .completed, then resetAntigravityLaunchDefaults() -> resets overrides & marks .stale!
+        agVM.runNetworkDiagnostics(l10n: L10n(.en))
+        let diagCompleted = await waitUntil(timeoutMs: 2_000) {
+            if case .completed = agVM.diagnosticsMachine.state { return true }
+            return false
+        }
+        #expect(diagCompleted)
+
+        agVM.resetAntigravityLaunchDefaults(l10n: L10n(.en))
+        #expect(proxyHub.config.host == "127.0.0.1")
+        #expect(proxyHub.config.mixedPort == 7897)
+        #expect(proxyHub.config.blockUDP == true)
+        #expect(proxyHub.config.noProxy == ProxyConfig.defaultNoProxy)
+        #expect(proxyHub.config.launchOverrides == .default)
+        if case .stale(_, let reason) = agVM.diagnosticsMachine.state {
+            #expect(reason == .launchPolicyChanged)
+        } else {
+            Issue.record("resetAntigravityLaunchDefaults() must immediately mark diagnostics .stale (got \(agVM.diagnosticsMachine.state))")
+        }
+    }
 }

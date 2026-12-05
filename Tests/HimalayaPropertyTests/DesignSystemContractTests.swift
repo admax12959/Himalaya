@@ -213,8 +213,22 @@ struct DesignSystemContractTests {
         let a1 = AntigravityModuleMark(size: 16, isSelected: true)
         let a2 = AntigravityModuleMark(size: 16, isSelected: true)
         let a3 = AntigravityModuleMark(size: 16, isSelected: false)
+        let a4 = AntigravityModuleMark(size: 48, isSelected: true, useBrandGradient: true)
         #expect(a1 == a2)
         #expect(a1 != a3)
+        #expect(a1 != a4)
+        let _: any Sendable = a4
+        #expect(AntigravityArchShape() == AntigravityArchShape())
+        let _: any Sendable = AntigravityArchShape()
+
+        let cli1 = AntigravityCLIMark(size: 44, useBrandGradient: true)
+        let cli2 = AntigravityCLIMark(size: 44, useBrandGradient: true)
+        let cli3 = AntigravityCLIMark(size: 44, useBrandGradient: false)
+        #expect(cli1 == cli2)
+        #expect(cli1 != cli3)
+        let _: any Sendable = cli1
+        #expect(AntigravityTerminalShape() == AntigravityTerminalShape())
+        let _: any Sendable = AntigravityTerminalShape()
 
         let l1 = LogsModuleMark(size: 16, isSelected: true)
         let l2 = LogsModuleMark(size: 16, isSelected: true)
@@ -1327,13 +1341,21 @@ struct DesignSystemContractTests {
         #expect(!proxyExternalSource.contains("ExternalFieldRow"), "ProxyHubExternalCard must reuse strict single-line LabeledRow")
         #expect(!proxyExternalSource.contains("probeMode"), "ProxyHubExternalCard must contain zero probeMode references")
 
-        // 4. AntigravityModuleView.swift Card 02: single-line Effective Launch Arguments row without truncated 2nd line
+        // 4. Antigravity v4 single-focal cockpit & editable LaunchArgumentsSheet: zero subtitle rows, single focal orb, and SheetChrome
         let agModuleFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift")
         let agModuleSource = try String(contentsOf: agModuleFile, encoding: .utf8)
-        let launchPolicyBlock = try #require(structBlock(named: "private struct AntigravityLaunchPolicyCard", in: agModuleSource))
-        #expect(launchPolicyBlock.contains("LabeledRow(l10n.agEffectiveArgumentsLabel"), "Card 02 effective arguments row must use single-line LabeledRow")
-        #expect(!launchPolicyBlock.contains("argsSummary"), "Card 02 effective arguments row must not render truncated two-line preview")
-        #expect(!launchPolicyBlock.contains("launchParametersSummary"), "Card 02 must not call launchParametersSummary")
+        let cockpitStageBlock = try #require(structBlock(named: "private struct AntigravityCockpitStageView", in: agModuleSource))
+        #expect(cockpitStageBlock.contains("AntigravityTargetPillSwitcher("), "v4 cockpit must render top App | CLI floating pill switcher")
+        #expect(cockpitStageBlock.contains("AntigravityKineticOrbStage("), "v4 cockpit must render single centered kinetic orb")
+        #expect(cockpitStageBlock.contains("AntigravityDiagnosticsCapsuleButton("), "v4 cockpit must render bottom progressive-disclosure diagnostics capsule")
+        #expect(!agModuleSource.contains("subtitle:"), "AntigravityModuleView must not pass subtitle: to setting rows")
+
+        let launchSheetFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/LaunchArgumentsSheet.swift")
+        let launchSheetSource = try String(contentsOf: launchSheetFile, encoding: .utf8)
+        #expect(launchSheetSource.contains("HimalayaSheetChrome("), "LaunchArgumentsSheet must adopt HimalayaSheetChrome")
+        #expect(launchSheetSource.contains("LabeledRow("), "LaunchArgumentsSheet must reuse strict single-line LabeledRow")
+        #expect(launchSheetSource.contains("HimalayaToggleRow("), "LaunchArgumentsSheet must reuse strict single-line HimalayaToggleRow")
+        #expect(!launchSheetSource.contains("subtitle:"), "LaunchArgumentsSheet must not pass subtitle: to setting rows")
 
         // 5. AntigravityNetworkCheckCard.swift Card 01: 5 checklist rows strictly single-line 48pt key-value
         let agCheckFile = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityNetworkCheckCard.swift")

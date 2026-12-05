@@ -186,6 +186,8 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
     public let target: AntigravityLaunchTarget
     public private(set) var state: State
     public private(set) var nextGeneration: UInt64
+    private var lastIgnitedAt: Date?
+    public private(set) var lastStopFailureMessage: String?
 
     public init(
         target: AntigravityLaunchTarget,
@@ -195,6 +197,12 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
         self.target = target
         self.state = initialState
         self.nextGeneration = nextGeneration == 0 ? 1 : nextGeneration
+        if case .running(_, let ignitedAt) = initialState {
+            self.lastIgnitedAt = ignitedAt
+        } else {
+            self.lastIgnitedAt = nil
+        }
+        self.lastStopFailureMessage = nil
     }
 
     public var isIdle: Bool { state.isIdle }
@@ -209,7 +217,7 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
     public var managedPID: Int32? { state.managedPID }
     public var ignitedAt: Date? { state.ignitedAt }
     public var blockReason: LaunchBlockReason? { state.blockReason }
-    public var failureMessage: String? { state.failureMessage }
+    public var failureMessage: String? { state.failureMessage ?? lastStopFailureMessage }
 
     public func coyoteGuardActive(now: Date) -> Bool {
         state.coyoteGuardActive(now: now)
@@ -227,13 +235,24 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
     public mutating func transition(_ event: Event) -> [Effect] {
         switch event {
         case .reset:
-            state = .idle
-            return [.none]
+            switch state {
+            case .running, .stopping:
+                // Never silently discard a live Himalaya-managed PID; only process exit or
+                // explicit user Stop -> stopCompleted clears a tracked process.
+                return [.none]
+            case .idle, .gating, .launching, .blocked, .failed:
+                state = .idle
+                lastIgnitedAt = nil
+                lastStopFailureMessage = nil
+                return [.none]
+            }
 
         case .requestLaunch:
             switch state {
             case .idle, .blocked, .failed:
                 let generation = allocateGeneration()
+                lastIgnitedAt = nil
+                lastStopFailureMessage = nil
                 state = .gating(generation: generation)
                 return [.beginDiagnosticsGate(target: target, generation: generation)]
             case .gating, .launching, .running, .stopping:
@@ -266,9 +285,13 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
                 return [.none]
             }
             guard pid > 0 else {
+                lastIgnitedAt = nil
+                lastStopFailureMessage = nil
                 state = .failed(message: "Invalid process identifier")
                 return [.none]
             }
+            lastIgnitedAt = ignitedAt
+            lastStopFailureMessage = nil
             state = .running(pid: pid, ignitedAt: ignitedAt)
             return [.none]
 
@@ -276,6 +299,8 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
             guard case .launching(let activeGen) = state, generation == activeGen else {
                 return [.none]
             }
+            lastIgnitedAt = nil
+            lastStopFailureMessage = nil
             state = .failed(message: message)
             return [.none]
 
@@ -283,20 +308,26 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
             guard case .launching(let activeGen) = state, generation == activeGen else {
                 return [.none]
             }
+            lastIgnitedAt = nil
+            lastStopFailureMessage = nil
             state = .failed(message: "Launch timed out")
             return [.cancelLaunch(target: target, generation: activeGen)]
 
         case .requestStop(let now):
-            guard case .running(let pid, _) = state else {
+            guard case .running(let pid, let ignitedAt) = state else {
                 return [.none]
             }
             guard !state.coyoteGuardActive(now: now) else {
                 return [.none]
             }
             guard pid > 0 else {
+                lastIgnitedAt = nil
+                lastStopFailureMessage = nil
                 state = .idle
                 return [.none]
             }
+            lastIgnitedAt = ignitedAt
+            lastStopFailureMessage = nil
             state = .stopping(pid: pid)
             return [.terminateManagedProcess(target: target, pid: pid)]
 
@@ -304,6 +335,8 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
             guard case .stopping(let activePID) = state, pid == activePID else {
                 return [.none]
             }
+            lastIgnitedAt = nil
+            lastStopFailureMessage = nil
             state = .idle
             return [.none]
 
@@ -311,22 +344,32 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
             guard case .stopping(let activePID) = state, pid == activePID else {
                 return [.none]
             }
-            state = .failed(message: message)
+            // Process may still be alive: retain managed PID in `.running` so a duplicate
+            // instance cannot be launched and the user can retry Stop immediately.
+            lastStopFailureMessage = message
+            state = .running(pid: activePID, ignitedAt: lastIgnitedAt ?? .distantPast)
             return [.none]
 
         case .stopTimedOut(let pid):
             guard case .stopping(let activePID) = state, pid == activePID else {
                 return [.none]
             }
-            state = .failed(message: "Stop timed out")
+            // Process did not exit within grace timeout: retain managed PID in `.running`
+            // so a duplicate instance cannot be launched and Stop remains retryable.
+            lastStopFailureMessage = "Stop timed out"
+            state = .running(pid: activePID, ignitedAt: lastIgnitedAt ?? .distantPast)
             return [.none]
 
         case .processExited(let pid):
             switch state {
             case .running(let activePID, _) where pid == activePID:
+                lastIgnitedAt = nil
+                lastStopFailureMessage = nil
                 state = .idle
                 return [.none]
             case .stopping(let activePID) where pid == activePID:
+                lastIgnitedAt = nil
+                lastStopFailureMessage = nil
                 state = .idle
                 return [.none]
             default:

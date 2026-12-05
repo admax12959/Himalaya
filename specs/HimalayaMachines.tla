@@ -2055,17 +2055,20 @@ TargetNoOp(ev, evGen, evPID, coyote) ==
     /\ targetLastCoyoteActive' = coyote
 
 TargetReset ==
-    /\ RecordTargetPrev
-    /\ targetState' = "idle"
-    /\ targetActiveGen' = 0
-    /\ targetNextGen' = targetNextGen
-    /\ targetPID' = 0
-    /\ targetBlockReason' = "none"
-    /\ targetLastEffect' = "none"
-    /\ targetLastEvent' = "reset"
-    /\ targetLastEventGen' = 0
-    /\ targetLastEventPID' = 0
-    /\ targetLastCoyoteActive' = FALSE
+    IF targetState \in {"running", "stopping"} THEN
+        TargetNoOp("reset", 0, 0, FALSE)
+    ELSE
+        /\ RecordTargetPrev
+        /\ targetState' = "idle"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = 0
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "reset"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = 0
+        /\ targetLastCoyoteActive' = FALSE
 
 TargetRequestLaunch ==
     IF targetState \in {"idle", "blocked", "failed"} THEN
@@ -2229,10 +2232,10 @@ TargetStopCompleted(pid) ==
 TargetStopFailed(pid) ==
     IF targetState = "stopping" /\ pid = targetPID THEN
         /\ RecordTargetPrev
-        /\ targetState' = "failed"
+        /\ targetState' = "running"
         /\ targetActiveGen' = 0
         /\ targetNextGen' = targetNextGen
-        /\ targetPID' = 0
+        /\ targetPID' = targetPID
         /\ targetBlockReason' = "none"
         /\ targetLastEffect' = "none"
         /\ targetLastEvent' = "stopFailed"
@@ -2245,10 +2248,10 @@ TargetStopFailed(pid) ==
 TargetStopTimedOut(pid) ==
     IF targetState = "stopping" /\ pid = targetPID THEN
         /\ RecordTargetPrev
-        /\ targetState' = "failed"
+        /\ targetState' = "running"
         /\ targetActiveGen' = 0
         /\ targetNextGen' = targetNextGen
-        /\ targetPID' = 0
+        /\ targetPID' = targetPID
         /\ targetBlockReason' = "none"
         /\ targetLastEffect' = "none"
         /\ targetLastEvent' = "stopTimedOut"
@@ -2360,11 +2363,12 @@ TargetSafetyInvariant ==
     /\ ((targetState \in {"gating", "launching"}) <=> (targetActiveGen \in TargetGenerations))
     /\ ((targetState \in {"running", "stopping"}) <=> (targetPID \in TargetValidPIDs))
     /\ ((targetState = "blocked") <=> (targetBlockReason \in BlockReasons))
-    (* 2. Mandatory pre-launch gate (anti-bypass) & positive PID enforcement *)
+    (* 2. Mandatory pre-launch gate (anti-bypass) & live-PID continuity *)
     /\ ((targetState = "launching" /\ targetPrevState /= "launching")
         => (targetPrevState = "gating" /\ targetLastEvent = "gatePassed" /\ targetLastEffect = "launchTarget"))
     /\ ((targetState = "running" /\ targetPrevState /= "running")
-        => (targetPrevState = "launching" /\ targetLastEvent = "launchSucceeded" /\ targetPID \in TargetValidPIDs))
+        => (   (targetPrevState = "launching" /\ targetLastEvent = "launchSucceeded" /\ targetPID \in TargetValidPIDs)
+            \/ (targetPrevState = "stopping" /\ targetLastEvent \in {"stopFailed", "stopTimedOut"} /\ targetPID = targetPrevPID /\ targetPID \in TargetValidPIDs)))
     /\ ((targetPrevState = "launching" /\ targetLastEvent = "launchSucceeded" /\ targetLastEventGen = targetPrevActiveGen /\ targetLastEventPID = 0)
         => (targetState = "failed" /\ targetPID = 0))
     (* 3. 800ms Coyote Time guard & managed-PID-only graceful termination *)
@@ -2384,6 +2388,11 @@ TargetSafetyInvariant ==
     (* 5. Config invalidation safety: never drops launching/running/stopping *)
     /\ ((targetPrevState \in {"launching", "running", "stopping"} /\ targetLastEvent = "invalidate")
         => (targetState = targetPrevState /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    (* 6. Live-PID preservation: reset and stop failure/timeout never drop a live managed PID *)
+    /\ ((targetPrevState \in {"running", "stopping"} /\ targetLastEvent = "reset")
+        => (targetState = targetPrevState /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
+    /\ ((targetPrevState = "stopping" /\ targetLastEvent \in {"stopFailed", "stopTimedOut"} /\ targetLastEventPID = targetPrevPID)
+        => (targetState = "running" /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
 
 AllMachinesSafetyInvariant ==
     /\ GateSafetyInvariant

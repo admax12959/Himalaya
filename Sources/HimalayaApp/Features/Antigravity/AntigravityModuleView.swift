@@ -13,54 +13,34 @@ private enum LaunchArgumentsSheetPresentation: Equatable, Sendable {
     }
 }
 
-private enum ActivityPopoverPresentation: Equatable, Sendable {
-    case hidden
-    case presented
-
-    var isPresented: Bool {
-        get { self == .presented }
-        set { self = newValue ? .presented : .hidden }
-    }
+private enum CockpitHoverPhase: Equatable, Sendable {
+    case idle
+    case hovering
 }
 
-private enum GateBoxLayoutOrientation: Equatable, Sendable {
-    case horizontal
-    case stacked
-
-    static let breakpoint: CGFloat = 420
-    static let hysteresisHalfBand: CGFloat = 7
-
-    static func classify(width: CGFloat) -> GateBoxLayoutOrientation {
-        width < breakpoint ? .stacked : .horizontal
-    }
-
-    static func classify(width: CGFloat, current: GateBoxLayoutOrientation) -> GateBoxLayoutOrientation {
-        switch current {
-        case .horizontal:
-            return width < (breakpoint - hysteresisHalfBand) ? .stacked : .horizontal
-        case .stacked:
-            return width >= (breakpoint + hysteresisHalfBand) ? .horizontal : .stacked
-        }
-    }
+private enum KineticShockwavePhase: Equatable, Sendable {
+    case resting
+    case liftoffBurst
+    case touchdownImplode
 }
 
-private enum NarrowRowOrientation: Equatable, Sendable {
-    case inline
-    case stacked
+private enum CockpitStageWidthTier: Equatable, Sendable {
+    case regular
+    case compact
 
-    static let breakpoint: CGFloat = 440
+    static let breakpoint: CGFloat = 460
     static let hysteresisHalfBand: CGFloat = 7
 
-    static func classify(width: CGFloat) -> NarrowRowOrientation {
-        width < breakpoint ? .stacked : .inline
+    static func classify(width: CGFloat) -> CockpitStageWidthTier {
+        width < breakpoint ? .compact : .regular
     }
 
-    static func classify(width: CGFloat, current: NarrowRowOrientation) -> NarrowRowOrientation {
+    static func classify(width: CGFloat, current: CockpitStageWidthTier) -> CockpitStageWidthTier {
         switch current {
-        case .inline:
-            return width < (breakpoint - hysteresisHalfBand) ? .stacked : .inline
-        case .stacked:
-            return width >= (breakpoint + hysteresisHalfBand) ? .inline : .stacked
+        case .regular:
+            return width < (breakpoint - hysteresisHalfBand) ? .compact : .regular
+        case .compact:
+            return width >= (breakpoint + hysteresisHalfBand) ? .regular : .compact
         }
     }
 }
@@ -71,8 +51,8 @@ public struct AntigravityModuleView: View {
     public let l10n: L10n
     public let onNavigateToProxy: (() -> Void)?
 
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var argumentsSheet: LaunchArgumentsSheetPresentation = .hidden
-    @State private var activityPopover: ActivityPopoverPresentation = .hidden
 
     public init(
         viewModel: AntigravityViewModel,
@@ -98,142 +78,120 @@ public struct AntigravityModuleView: View {
     }
 
     public var body: some View {
+        let isDetailsRoute = viewModel.activeRoute == .diagnosticsDetails
+
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.antigravity.rawValue,
-            title: l10n.moduleAntigravity
+            title: isDetailsRoute ? l10n.agDetailsHeaderTitle : l10n.moduleAntigravity
         ) {
             WorkspaceModuleIconView(moduleID: .antigravity, size: 20)
         } content: {
-            if viewModel.discoveredApps.isEmpty {
-                AntigravityNotInstalledCardView(viewModel: viewModel, l10n: l10n)
-            } else {
-                AntigravityHeroDirectLaunchCard(
+            if isDetailsRoute {
+                AntigravityDiagnosticsDetailView(
                     viewModel: viewModel,
                     l10n: l10n,
                     onNavigateToProxy: onNavigateToProxy
                 )
+                .transition(.opacity)
+            } else {
+                AntigravityCockpitStageView(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    onOpenDiagnosticsDetails: {
+                        withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
+                            viewModel.activeRoute = .diagnosticsDetails
+                        }
+                    }
+                )
+                .transition(.opacity)
             }
-
-            AntigravityNetworkCheckCard(
-                viewModel: viewModel,
-                l10n: l10n,
-                onNavigateToProxy: onNavigateToProxy
-            )
-
-            AntigravityLaunchPolicyCard(
-                viewModel: viewModel,
-                l10n: l10n,
-                onOpenArgumentsSheet: {
-                    argumentsSheet = .presented
+        }
+        .headerUtilities {
+            if isDetailsRoute {
+                HimalayaSecondaryButton(l10n.agDetailsBackTitle, systemImage: "chevron.left") {
+                    withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
+                        viewModel.activeRoute = .cockpit
+                    }
                 }
-            )
+            } else {
+                HStack(spacing: 6) {
+                    if viewModel.selectedTarget == .cli {
+                        HimalayaIconButton(
+                            systemImage: "doc.on.doc",
+                            helpText: l10n.agAgyCopyCommandHelp,
+                            isConfirmed: viewModel.agyCLIFeedback == .copied
+                        ) {
+                            viewModel.copyAgyCLICommand(l10n: l10n)
+                        }
+                    }
 
-            AntigravityCLILaunchCard(
-                viewModel: viewModel,
-                l10n: l10n
-            )
+                    AntigravityParamsHeaderButton(
+                        title: l10n.agParamsButton,
+                        helpText: l10n.agParamsButtonHelp,
+                        hasCustomSettings: proxyHub.config.hasCustomAntigravityLaunchSettings
+                    ) {
+                        argumentsSheet = .presented
+                    }
+                }
+            }
         }
-        .headerStatus {
-            AntigravityHeaderActivitySlot(
-                viewModel: viewModel,
-                l10n: l10n,
-                popoverState: $activityPopover
-            )
-        }
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: viewModel.activeRoute)
         .sheet(isPresented: $argumentsSheet.isPresented) {
             LaunchArgumentsSheet(
-                config: proxyHub.config,
-                sourceAppPath: viewModel.selectedSourceApp?.path ?? "/Applications/Antigravity.app",
-                agyCLIPath: viewModel.discoveredAgyCLI?.path,
+                viewModel: viewModel,
                 l10n: l10n
             ) {
                 argumentsSheet = .hidden
             }
         }
-        .onChange(of: viewModel.isActivityPillVisible) { _, visible in
-            if !visible {
-                activityPopover = .hidden
-            }
-        }
     }
 }
 
-// MARK: - Header Status Activity Pill (34pt, Zero Canvas Displacement, Popover Details & Cancel)
+// MARK: - Top-Right Compact Parameters Button
 
-private struct AntigravityHeaderActivitySlot: View {
-    @Bindable var viewModel: AntigravityViewModel
-    let l10n: L10n
-    @Binding var popoverState: ActivityPopoverPresentation
-
-    var body: some View {
-        if viewModel.isActivityPillVisible {
-            AntigravityActivityPillButton(
-                viewModel: viewModel,
-                l10n: l10n,
-                isPopoverOpen: popoverState.isPresented
-            ) {
-                popoverState = popoverState.isPresented ? .hidden : .presented
-            }
-            .popover(isPresented: $popoverState.isPresented, arrowEdge: .bottom) {
-                AntigravityActivityPopoverContent(viewModel: viewModel, l10n: l10n)
-            }
-        }
-    }
-}
-
-private struct AntigravityActivityPillButton: View {
+private struct AntigravityParamsHeaderButton: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    let viewModel: AntigravityViewModel
-    let l10n: L10n
-    let isPopoverOpen: Bool
+    let title: String
+    let helpText: String
+    let hasCustomSettings: Bool
     let action: () -> Void
 
-    @State private var isHovered = false
+    @State private var hoverPhase: CockpitHoverPhase = .idle
     @State private var isKeyboardFocused = false
     @FocusState private var isFocused: Bool
 
     var body: some View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
-        let shape = Capsule(style: .circular)
-        let isCanceling = viewModel.diagnosticsMachine.isCanceling
-        let progress = resolvedProgressFraction
-        let ringTint = isCanceling ? HimalayaColor.statusRed(isDark) : theme.accent
-        let labelText = resolvedLabelText
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let isHovered = hoverPhase == .hovering
 
         Button(action: triggerAction) {
-            HStack(spacing: 8) {
-                ZStack {
-                    Circle()
-                        .stroke(
-                            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                            lineWidth: 2
-                        )
-                    Circle()
-                        .trim(from: 0, to: max(0.08, progress))
-                        .stroke(ringTint, style: StrokeStyle(lineWidth: 2, lineCap: .round))
-                        .rotationEffect(.degrees(-90))
-                        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: progress)
-                }
-                .frame(width: 15, height: 15)
-                .accessibilityHidden(true)
+            HStack(spacing: 6) {
+                HimalayaIcon("slider.horizontal.3", size: 12)
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .accessibilityHidden(true)
 
-                Text(verbatim: labelText)
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
+                Text(title)
+                    .font(.system(size: 13, weight: .medium))
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                if hasCustomSettings {
+                    Circle()
+                        .fill(theme.accent)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
             }
             .padding(.horizontal, 12)
-            .frame(minWidth: 152, maxWidth: 196, alignment: .leading)
             .frame(height: HimalayaControlHeight.standard)
             .background(
-                (isHovered || isPopoverOpen)
+                isHovered
                     ? HimalayaColor.controlSurfaceHover(isDark)
                     : HimalayaColor.controlSurface(isDark),
                 in: shape
@@ -253,36 +211,12 @@ private struct AntigravityActivityPillButton: View {
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
         .focused($isFocused)
-        .accessibilityLabel(labelText)
-        .help(l10n.diagActivityPillHelp)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered || isPopoverOpen)
-        .onHover { isHovered = $0 }
+        .accessibilityLabel(helpText)
+        .help(helpText)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: hoverPhase)
+        .onHover { hoverPhase = $0 ? .hovering : .idle }
         .onChange(of: isFocused) { _, focused in
             isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
-    }
-
-    private var resolvedProgressFraction: Double {
-        if viewModel.isInstallingHomebrew {
-            return 0.45
-        }
-        let completed = viewModel.diagnosticsMachine.completedProbeCount
-        return Double(completed) / Double(NetworkDiagnosticsMachine.probeCount)
-    }
-
-    private var resolvedLabelText: String {
-        if viewModel.isInstallingHomebrew {
-            return l10n.agInstallingHomebrew
-        }
-        switch viewModel.diagnosticsMachine.state {
-        case .canceling:
-            return l10n.diagCanceling
-        case .running(_, _, let activeProbe, _, _):
-            let completed = viewModel.diagnosticsMachine.completedProbeCount
-            let shortName = l10n.diagProbeShortTitle(activeProbe)
-            return "\(shortName) · \(completed)/\(NetworkDiagnosticsMachine.probeCount)"
-        case .untested, .completed, .stale:
-            return l10n.diagVerdictRunning
         }
     }
 
@@ -292,690 +226,1044 @@ private struct AntigravityActivityPillButton: View {
     }
 }
 
-private struct AntigravityActivityPopoverContent: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.himalayaTheme) private var theme
+// MARK: - Single-Focal Serene Cockpit Stage
 
-    let viewModel: AntigravityViewModel
-    let l10n: L10n
-
-    var body: some View {
-        let isDark = colorScheme == .dark
-        let displayRows = viewModel.diagnosticsMachine.displayRows
-        let isCanceling = viewModel.diagnosticsMachine.isCanceling
-
-        VStack(alignment: .leading, spacing: 10) {
-            if viewModel.isInstallingHomebrew {
-                Text(l10n.agInstallingHomebrew)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-
-                HStack(spacing: 8) {
-                    Spacer(minLength: 8)
-                    HimalayaSecondaryButton(l10n.cancel) {
-                        viewModel.cancelHomebrewInstall()
-                    }
-                }
-            } else {
-                Text(l10n.sectionNetworkDiagnostics)
-                    .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-
-                let popoverL10n = l10n
-                let accent = theme.accent
-                VStack(alignment: .leading, spacing: 6) {
-                    ForEach(DiagnosticProbeID.allCases) { @Sendable probe in
-                        ActivityStepPopoverRow(
-                            title: popoverL10n.diagProbeTitle(probe),
-                            phase: displayRows[probe.rawValue],
-                            accentColor: accent,
-                            isDark: isDark
-                        )
-                    }
-                }
-
-                HimalayaRowDivider()
-
-                HStack(spacing: 10) {
-                    Text(isCanceling ? l10n.diagActivityCancelingHint : l10n.diagActivityCancelHint)
-                        .font(.system(size: 11.5))
-                        .foregroundStyle(
-                            isCanceling
-                                ? HimalayaColor.statusRed(isDark)
-                                : HimalayaColor.textTertiary(isDark)
-                        )
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-
-                    HimalayaSecondaryButton(
-                        isCanceling ? l10n.diagCanceling : l10n.cancel,
-                        isDisabled: !viewModel.diagnosticsMachine.isRunning
-                    ) {
-                        viewModel.toggleNetworkDiagnostics(l10n: l10n)
-                    }
-                }
-            }
-        }
-        .padding(14)
-        .frame(width: 286)
-    }
-}
-
-private struct ActivityStepPopoverRow: View {
-    let title: String
-    let phase: DiagnosticRowPhase
-    let accentColor: Color
-    let isDark: Bool
-
-    nonisolated init(
-        title: String,
-        phase: DiagnosticRowPhase,
-        accentColor: Color,
-        isDark: Bool
-    ) {
-        self.title = title
-        self.phase = phase
-        self.accentColor = accentColor
-        self.isDark = isDark
-    }
-
-    var body: some View {
-        let textColor: Color = switch phase {
-        case .idle, .queued:
-            HimalayaColor.textTertiary(isDark)
-        case .running, .finished:
-            HimalayaColor.textPrimary(isDark)
-        }
-
-        HStack(spacing: 8) {
-            LeadingIndicatorSlot(
-                idleContent: indicatorContent,
-                isLoading: phase == .running,
-                isConfirmed: false,
-                checkmarkSize: 11,
-                checkmarkColor: HimalayaColor.statusGreen(isDark),
-                spinnerTint: accentColor,
-                trailingSpacing: 0
-            )
-
-            Text(title)
-                .font(.system(size: 12, weight: phase == .running ? .medium : .regular))
-                .foregroundStyle(textColor)
-                .lineLimit(1)
-                .truncationMode(.tail)
-        }
-        .frame(height: 24)
-    }
-
-    private var indicatorContent: LeadingIndicatorIdleContent {
-        switch phase {
-        case .idle, .queued:
-            return .symbol(name: "circle", size: 10.5, color: HimalayaColor.textTertiary(isDark).opacity(0.65))
-        case .running:
-            return .symbol(name: "circle", size: 10.5, color: accentColor)
-        case .finished(let result):
-            switch result.severity {
-            case .pass:
-                return .symbol(name: "checkmark.circle.fill", size: 12, color: HimalayaColor.statusGreen(isDark))
-            case .warn:
-                return .symbol(name: "exclamationmark.triangle.fill", size: 12, color: HimalayaColor.statusAmber(isDark))
-            case .fail:
-                return .symbol(name: "xmark.circle.fill", size: 12, color: HimalayaColor.statusRed(isDark))
-            case .skipped:
-                return .symbol(name: "minus.circle", size: 12, color: HimalayaColor.textTertiary(isDark))
-            }
-        }
-    }
-}
-
-// MARK: - Not Installed State Card
-
-private struct AntigravityNotInstalledCardView: View {
-    let viewModel: AntigravityViewModel
-    let l10n: L10n
-
-    @State private var actionsLayout: NarrowRowOrientation = .inline
-    @State private var hasMeasuredActionsWidth = false
-
-    var body: some View {
-        ConcentricCard {
-            VStack(spacing: 12) {
-                HimalayaEmptyStateView(
-                    kind: .initial,
-                    title: l10n.agNotInstalledTitle,
-                    message: l10n.agNotInstalledSubtitle
-                ) {
-                    AntigravityModuleMark(size: 22, isSelected: true)
-                }
-
-                ZStack {
-                    if actionsLayout == .stacked {
-                        VStack(spacing: 8) {
-                            HimalayaPrimaryButton(
-                                l10n.downloadAntigravity,
-                                systemImage: "arrow.down.circle",
-                                fullWidth: true
-                            ) {
-                                viewModel.openOfficialDownload()
-                            }
-
-                            HStack(spacing: 8) {
-                                if viewModel.homebrewAvailable {
-                                    HimalayaSecondaryButton(
-                                        l10n.installViaHomebrew,
-                                        systemImage: "terminal",
-                                        isLoading: viewModel.isInstallingHomebrew,
-                                        isDisabled: viewModel.isBusy && !viewModel.isInstallingHomebrew
-                                    ) {
-                                        viewModel.installWithHomebrew()
-                                    }
-                                }
-
-                                HimalayaSecondaryButton(
-                                    l10n.rescan,
-                                    systemImage: "arrow.clockwise",
-                                    isConfirmed: viewModel.isRescanConfirmed,
-                                    isDisabled: viewModel.isBusy
-                                ) {
-                                    viewModel.rescanInstalledApps()
-                                }
-                            }
-                        }
-                    } else {
-                        HStack(spacing: 8) {
-                            HimalayaPrimaryButton(
-                                l10n.downloadAntigravity,
-                                systemImage: "arrow.down.circle"
-                            ) {
-                                viewModel.openOfficialDownload()
-                            }
-
-                            if viewModel.homebrewAvailable {
-                                HimalayaSecondaryButton(
-                                    l10n.installViaHomebrew,
-                                    systemImage: "terminal",
-                                    isLoading: viewModel.isInstallingHomebrew,
-                                    isDisabled: viewModel.isBusy && !viewModel.isInstallingHomebrew
-                                ) {
-                                    viewModel.installWithHomebrew()
-                                }
-                            }
-
-                            HimalayaSecondaryButton(
-                                l10n.rescan,
-                                systemImage: "arrow.clockwise",
-                                isConfirmed: viewModel.isRescanConfirmed,
-                                isDisabled: viewModel.isBusy
-                            ) {
-                                viewModel.rescanInstalledApps()
-                            }
-                        }
-                    }
-                }
-                .frame(maxWidth: .infinity)
-                .padding(.bottom, 8)
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.width
-                } action: { width in
-                    guard width > 0 else { return }
-                    let next: NarrowRowOrientation
-                    if hasMeasuredActionsWidth {
-                        next = NarrowRowOrientation.classify(width: width, current: actionsLayout)
-                    } else {
-                        hasMeasuredActionsWidth = true
-                        next = NarrowRowOrientation.classify(width: width)
-                    }
-                    if actionsLayout != next {
-                        actionsLayout = next
-                    }
-                }
-
-                if case .failed(let message) = viewModel.homebrewState {
-                    HimalayaErrorCardView(
-                        summary: message,
-                        showDetailsLabel: l10n.showDetails,
-                        hideDetailsLabel: l10n.hideDetails,
-                        copyHelpText: l10n.copyAction,
-                        retryTitle: l10n.retryAction,
-                        onRetry: {
-                            viewModel.installWithHomebrew()
-                        }
-                    )
-                    .padding(.horizontal, 8)
-                    .padding(.bottom, 6)
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Hero Card · Compliant Direct Launch (Zero-Displacement Gate Slot)
-
-private struct AntigravityHeroDirectLaunchCard: View {
+private struct AntigravityCockpitStageView: View {
     @Bindable var viewModel: AntigravityViewModel
     let l10n: L10n
-    let onNavigateToProxy: (() -> Void)?
+    let onOpenDiagnosticsDetails: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
 
-    @State private var gateOrientation: GateBoxLayoutOrientation = .horizontal
-    @State private var hasMeasuredGateWidth = false
+    @State private var widthTier: CockpitStageWidthTier = .regular
+    @State private var hasMeasuredWidth = false
+    @State private var orbHoverPhase: CockpitHoverPhase = .idle
+    @State private var revealPhase: ProbingRevealPhase = .hidden
+    @State private var shockwavePhase: KineticShockwavePhase = .resting
+    @State private var shockwaveTask: Task<Void, Never>?
+    @State private var uptimeTick: Date = Date()
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let apps = viewModel.discoveredApps
-        let selectedApp = viewModel.selectedSourceApp
-        let versionBadgeText = formattedVersionBadge(for: selectedApp)
-        let onSelectApp: @MainActor @Sendable (DiscoveredApp) -> Void = { app in
-            viewModel.selectedSourceApp = app
-        }
+        let increasedContrast = colorSchemeContrast == .increased
+        let stageShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let target = viewModel.selectedTarget
+        let lifecycle = viewModel.lifecycle(for: target)
+        let settleFeedback = viewModel.settleFeedback(for: target)
+        let activeRunID = viewModel.diagnosticsMachine.activeRunID
+        let isDiagRevealed = revealPhase.isRevealed(for: activeRunID)
+        let isAppMissing = (target == .app && viewModel.discoveredApps.isEmpty)
+        let canStop = viewModel.canStopTarget(target)
+        let isStopPreview = (orbHoverPhase == .hovering && lifecycle.isRunning && canStop)
+        let auraColor = resolvedStageAuraColor(
+            lifecycle: lifecycle,
+            settleFeedback: settleFeedback,
+            isStopPreview: isStopPreview,
+            isHovered: orbHoverPhase == .hovering,
+            isDark: isDark
+        )
+        let stagePaddingH: CGFloat = widthTier == .compact ? 16 : 28
 
-        ConcentricCard {
-            VStack(alignment: .leading, spacing: 6) {
-                // Card Header
+        VStack(spacing: 0) {
+            // 1. Floating App | CLI Pill Switcher (Each segment carries its own live semantic status dot)
+            AntigravityTargetPillSwitcher(
+                selectedTarget: $viewModel.selectedTarget,
+                appDotTone: targetSegmentDotTone(for: .app),
+                cliDotTone: targetSegmentDotTone(for: .cli),
+                l10n: l10n
+            )
+            .padding(.top, 20)
+
+            Spacer(minLength: 16)
+
+            // 2. Single Grand 112pt Kinetic Orb + 3-Beat Anti-Gravity Motion Choreography
+            AntigravityKineticOrbStage(
+                target: target,
+                lifecycle: lifecycle,
+                settleFeedback: settleFeedback,
+                isDiagRevealed: isDiagRevealed,
+                completedProbes: viewModel.diagnosticsMachine.completedProbeCount,
+                totalProbes: NetworkDiagnosticsMachine.probeCount,
+                isAppMissing: isAppMissing,
+                isStopPreview: isStopPreview,
+                hoverPhase: $orbHoverPhase,
+                shockwavePhase: shockwavePhase,
+                accessibilityLabel: resolvedOrbAccessibilityLabel(
+                    target: target,
+                    lifecycle: lifecycle,
+                    isAppMissing: isAppMissing
+                ),
+                helpText: resolvedOrbHelpText(
+                    target: target,
+                    lifecycle: lifecycle,
+                    isAppMissing: isAppMissing
+                )
+            ) {
+                handlePrimaryStageAction(target: target, isAppMissing: isAppMissing)
+            }
+
+            // 3. Locked 2-Line Status Block (Constant 44pt Height -> Zero Vertical Displacement)
+            VStack(spacing: 4) {
+                Text(verbatim: resolvedStageTitle(
+                    target: target,
+                    lifecycle: lifecycle,
+                    settleFeedback: settleFeedback,
+                    isDiagRevealed: isDiagRevealed,
+                    isAppMissing: isAppMissing,
+                    isStopPreview: isStopPreview
+                ))
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .frame(height: 22)
+
+                Text(verbatim: resolvedStageSubtitle(
+                    target: target,
+                    lifecycle: lifecycle,
+                    settleFeedback: settleFeedback,
+                    isAppMissing: isAppMissing
+                ))
+                .font(.system(size: 12, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(
+                    (lifecycle.isBlocked || lifecycle.isFailed)
+                        ? HimalayaColor.statusRed(isDark)
+                        : HimalayaColor.textSecondary(isDark)
+                )
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .frame(height: 18)
+            }
+            .padding(.top, 16)
+            .frame(maxWidth: .infinity)
+
+            // 4. Crisp Unified Primary Pill CTA (Anchored for --gui-smoke Zero-Displacement Gate)
+            AntigravityStageCTAButton(
+                presentation: resolvedCTAPresentation(
+                    target: target,
+                    lifecycle: lifecycle,
+                    settleFeedback: settleFeedback,
+                    isDiagRevealed: isDiagRevealed,
+                    isAppMissing: isAppMissing,
+                    isStopPreview: isStopPreview,
+                    isDark: isDark
+                ),
+                hoverPhase: $orbHoverPhase
+            ) {
+                handlePrimaryStageAction(target: target, isAppMissing: isAppMissing)
+            }
+            .accessibilityIdentifier("antigravity.hero.launchButton")
+            .smokeLayoutReport(.antigravityHeroButton, using: smokeLayoutProbe)
+            .padding(.top, 12)
+
+            if isAppMissing {
                 HStack(spacing: 8) {
-                    Text(l10n.agDirectLaunchHeroTitle)
-                        .font(.system(size: 15, weight: .semibold))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-
-                    Spacer(minLength: 6)
-
-                    HimalayaBadge(
-                        l10n.agZeroModifyBadge,
-                        tone: .green,
-                        leading: .symbol("checkmark.shield")
-                    )
-
-                    FeatureDemoTrigger(
-                        kind: .directOriginalLaunch,
-                        title: l10n.agDirectLaunchHeroTitle,
-                        subtitle: l10n.agDirectLaunchDemo
-                    )
-                }
-                .padding(.horizontal, 4)
-                .frame(minHeight: 36)
-
-                HimalayaRowDivider()
-
-                // Target App Selector + Version/Arch Badge + Rescan
-                HStack(spacing: 8) {
-                    HimalayaMenuButton(
-                        selectedApp?.path ?? "/Applications/Antigravity.app",
-                        truncationMode: .middle,
-                        isDisabled: viewModel.isBusy
-                    ) {
-                        ForEach(apps) { @Sendable app in
-                            SourceAppMenuButton(app: app, onSelect: onSelectApp)
+                    if viewModel.homebrewAvailable {
+                        HimalayaSecondaryButton(
+                            l10n.installViaHomebrew,
+                            systemImage: "terminal",
+                            isLoading: viewModel.isInstallingHomebrew,
+                            isDisabled: viewModel.isBusy && !viewModel.isInstallingHomebrew
+                        ) {
+                            viewModel.installWithHomebrew()
                         }
                     }
-                    .frame(maxWidth: .infinity)
 
-                    HimalayaBadge(versionBadgeText, tone: .neutral, monospaced: true)
-
-                    HimalayaIconButton(
+                    HimalayaSecondaryButton(
+                        l10n.rescan,
                         systemImage: "arrow.clockwise",
-                        helpText: l10n.rescan,
                         isConfirmed: viewModel.isRescanConfirmed,
                         isDisabled: viewModel.isBusy
                     ) {
                         viewModel.rescanInstalledApps()
                     }
                 }
-                .padding(.horizontal, 4)
-                .frame(minHeight: HimalayaControlHeight.rowMin)
-
-                // Gate Status + 40pt Hero Launch CTA (Deterministic Orientation, Fixed 18+2+16pt Text Height)
-                gateActionContainer(isDark: isDark)
+                .padding(.top, 10)
             }
+
+            Spacer(minLength: 16)
+
+            // 5. Bottom Progressive Disclosure Diagnostics Capsule
+            AntigravityDiagnosticsCapsuleButton(
+                dotTone: resolvedCapsuleDotTone(isDiagRevealed: isDiagRevealed),
+                summaryText: resolvedCapsuleSummaryText(isDiagRevealed: isDiagRevealed),
+                inspectLabel: l10n.agCheckCapsuleInspect,
+                helpText: l10n.agCheckCapsuleHelp,
+                isCompact: widthTier == .compact,
+                action: onOpenDiagnosticsDetails
+            )
+            .accessibilityIdentifier("antigravity.diagnostics.runButton")
+            .smokeLayoutReport(.antigravityDiagnosticsButton, using: smokeLayoutProbe)
+            .padding(.bottom, 20)
         }
-    }
-
-    @ViewBuilder
-    private func gateActionContainer(isDark: Bool) -> some View {
-        let innerShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
-
-        ZStack {
-            if gateOrientation == .stacked {
-                VStack(alignment: .leading, spacing: 10) {
-                    gateStatusTextBlock(isDark: isDark)
-                    heroLaunchButton(fullWidth: true)
-                }
-            } else {
-                HStack(alignment: .center, spacing: 12) {
-                    gateStatusTextBlock(isDark: isDark)
-                    heroLaunchButton(fullWidth: false)
-                }
+        .padding(.horizontal, stagePaddingH)
+        .frame(maxWidth: .infinity, minHeight: 416)
+        .background(
+            ZStack {
+                stageShape.fill(HimalayaColor.cardSurface(isDark))
+                stageShape.fill(
+                    RadialGradient(
+                        colors: [auraColor, Color.clear],
+                        center: UnitPoint(x: 0.5, y: 0.44),
+                        startRadius: 12,
+                        endRadius: 210
+                    )
+                )
             }
-        }
-        .padding(12)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HimalayaColor.segmentedTrack(isDark), in: innerShape)
+        )
+        .overlay(
+            stageShape.strokeBorder(
+                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                lineWidth: 1
+            )
+        )
+        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: auraColor)
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
             guard width > 0 else { return }
-            let next: GateBoxLayoutOrientation
-            if hasMeasuredGateWidth {
-                next = GateBoxLayoutOrientation.classify(width: width, current: gateOrientation)
+            let next: CockpitStageWidthTier
+            if hasMeasuredWidth {
+                next = CockpitStageWidthTier.classify(width: width, current: widthTier)
             } else {
-                hasMeasuredGateWidth = true
-                next = GateBoxLayoutOrientation.classify(width: width)
+                hasMeasuredWidth = true
+                next = CockpitStageWidthTier.classify(width: width)
             }
-            if gateOrientation != next {
-                gateOrientation = next
+            if widthTier != next {
+                widthTier = next
             }
         }
-    }
-
-    @ViewBuilder
-    private func gateStatusTextBlock(isDark: Bool) -> some View {
-        let gateMeta = resolvedGateDisplay(isDark: isDark)
-
-        // Strictly locked 2-line height (18pt + 2pt + 16pt = 36pt) guarantees ΔminY == 0pt across all states.
-        VStack(alignment: .leading, spacing: 2) {
-            HStack(spacing: 6) {
-                HimalayaIcon(gateMeta.line1Icon, size: 12.5)
-                    .foregroundStyle(gateMeta.line1IconColor)
-                    .frame(width: LeadingIndicatorSlot.slotSize, height: LeadingIndicatorSlot.slotSize)
-                    .accessibilityHidden(true)
-
-                Text(verbatim: gateMeta.line1Text)
-                    .font(
-                        gateMeta.line1Monospaced
-                            ? .system(size: 13, weight: .medium, design: .monospaced)
-                            : .system(size: 13, weight: .medium)
-                    )
-                    .monospacedDigit()
-                    .foregroundStyle(gateMeta.line1Color)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .frame(height: 18, alignment: .leading)
-
-            HStack(spacing: 8) {
-                Text(verbatim: gateMeta.line2Text)
-                    .font(.system(size: 12))
-                    .monospacedDigit()
-                    .foregroundStyle(gateMeta.line2Color)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-
-                if gateMeta.showProxyLink, let onNavigateToProxy {
-                    InlineGateLinkButton(title: l10n.agGoToProxyHub, action: onNavigateToProxy)
+        .task(id: activeRunID) {
+            await updateRevealPhase(for: activeRunID)
+        }
+        .task(id: lifecycle.managedPID) {
+            guard lifecycle.isRunning else { return }
+            uptimeTick = Date()
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: .seconds(1))
+                } catch {
+                    return
                 }
-
-                if gateMeta.showDetailsLink && viewModel.hasTechnicalDetails {
-                    InlineGateLinkButton(title: l10n.showDetails) {
-                        viewModel.openTechnicalDetails()
-                    }
-                }
+                guard !Task.isCancelled else { return }
+                uptimeTick = Date()
             }
-            .frame(height: 16, alignment: .leading)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .onChange(of: viewModel.selectedTarget) { _, _ in
+            orbHoverPhase = .idle
+            shockwavePhase = .resting
+        }
+        .onChange(of: settleFeedback) { _, nextFeedback in
+            triggerShockwave(for: nextFeedback)
+        }
+        .onDisappear {
+            shockwaveTask?.cancel()
+            shockwaveTask = nil
+            revealPhase = .hidden
+            orbHoverPhase = .idle
+        }
     }
 
-    @ViewBuilder
-    private func heroLaunchButton(fullWidth: Bool) -> some View {
-        let isGateActive = viewModel.launchGateMachine.isBusy
-        let isLaunching = viewModel.processState.isLaunching
-        let isRunning = viewModel.processState.isRunning
-        let isDisabled = isLaunching
-            || isRunning
-            || viewModel.isInstallingHomebrew
-            || (viewModel.isRunningDiagnostics && !isGateActive)
+    // MARK: - Actions & Choreography Drivers
 
-        HeroDirectLaunchButton(
-            launchLabel: l10n.launchAntigravity,
-            cancelLabel: l10n.agCancelLaunch,
-            launchingLabel: l10n.agLaunching,
-            runningLabel: l10n.agRunning,
-            isGateActive: isGateActive,
-            isLaunching: isLaunching,
-            isRunning: isRunning,
-            isDisabled: isDisabled,
-            fullWidth: fullWidth
-        ) {
-            viewModel.toggleLaunch(l10n: l10n)
+    private func handlePrimaryStageAction(target: AntigravityLaunchTarget, isAppMissing: Bool) {
+        if isAppMissing {
+            viewModel.openOfficialDownload()
+            return
         }
-        .accessibilityIdentifier("antigravity.hero.launchButton")
-        .smokeLayoutReport(.antigravityHeroButton, using: smokeLayoutProbe)
+        viewModel.primaryAction(for: target, l10n: l10n)
     }
 
-    private struct GateDisplayMeta {
-        let line1Icon: String
-        let line1IconColor: Color
-        let line1Text: String
-        let line1Color: Color
-        let line1Monospaced: Bool
-        let line2Text: String
-        let line2Color: Color
-        let showProxyLink: Bool
-        let showDetailsLink: Bool
-    }
-
-    private func resolvedGateDisplay(isDark: Bool) -> GateDisplayMeta {
-        let cfg = viewModel.proxyHub.config
-        let endpointText: String = switch cfg.routingMode {
-        case .direct:
-            l10n.routingModeDirectShort
-        case .externalProxy:
-            cfg.portMode == .socks5Only
-                ? "\(l10n.portModeSocks5Only) · \(viewModel.proxyHub.endpointDisplayString())"
-                : "SOCKS5 · \(viewModel.proxyHub.endpointDisplayString())"
+    private func triggerShockwave(for feedback: AntigravityTargetSettleFeedback) {
+        shockwaveTask?.cancel()
+        shockwaveTask = nil
+        guard !reduceMotion else {
+            shockwavePhase = .resting
+            return
         }
-        let defaultLine1Color = HimalayaColor.textPrimary(isDark)
-        let secondaryColor = HimalayaColor.textSecondary(isDark)
-        let tertiaryColor = HimalayaColor.textTertiary(isDark)
-        let green = HimalayaColor.statusGreen(isDark)
-        let amber = HimalayaColor.statusAmber(isDark)
-        let red = HimalayaColor.statusRed(isDark)
-
-        if case .blocked(let reason) = viewModel.launchGateMachine.state, reason != .cancelled {
-            let showProxy = (reason == .unreachable || reason == .httpOnlyPort || reason == .authRequired)
-            let detailLine = viewModel.lastLaunchErrorMessage ?? l10n.gateBlockedReason(
-                reason,
-                host: viewModel.proxyHub.config.formattedHostForURL,
-                port: viewModel.proxyHub.config.effectiveSocksPort
-            )
-            return GateDisplayMeta(
-                line1Icon: "exclamationmark.triangle.fill",
-                line1IconColor: red,
-                line1Text: "\(l10n.agGateBlockedPrefix) · \(reason.rawValue)",
-                line1Color: red,
-                line1Monospaced: false,
-                line2Text: detailLine,
-                line2Color: secondaryColor,
-                showProxyLink: showProxy,
-                showDetailsLink: true
-            )
-        }
-
-        if case .checkingConflict = viewModel.launchGateMachine.state {
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: tertiaryColor,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGateCheckingConflict,
-                line2Color: secondaryColor,
-                showProxyLink: false,
-                showDetailsLink: false
-            )
-        }
-
-        if case .runningDiagnostics = viewModel.launchGateMachine.state {
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: tertiaryColor,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGateRunning,
-                line2Color: secondaryColor,
-                showProxyLink: false,
-                showDetailsLink: false
-            )
-        }
-
-        switch viewModel.processState {
-        case .launching:
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: tertiaryColor,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGateLaunching,
-                line2Color: secondaryColor,
-                showProxyLink: false,
-                showDetailsLink: false
-            )
-        case .running(let pid):
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: green,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agRunningWithPID(pid),
-                line2Color: green,
-                showProxyLink: false,
-                showDetailsLink: false
-            )
-        case .notRunning:
-            break
-        }
-
-        if !viewModel.preLaunchGateEnabled {
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: tertiaryColor,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGateDisabledHint,
-                line2Color: amber,
-                showProxyLink: false,
-                showDetailsLink: false
-            )
-        }
-
-        switch viewModel.diagnosticsMachine.verdict {
-        case .ready:
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: green,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGatePassedHint,
-                line2Color: secondaryColor,
-                showProxyLink: false,
-                showDetailsLink: false
-            )
-        case .restricted:
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: amber,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGateRestrictedHint,
-                line2Color: amber,
-                showProxyLink: false,
-                showDetailsLink: false
-            )
-        case .blocked(let reason):
-            let showProxy = (reason == .unreachable || reason == .httpOnlyPort || reason == .authRequired)
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: red,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGateStaleBlockedHint,
-                line2Color: red,
-                showProxyLink: showProxy,
-                showDetailsLink: true
-            )
+        switch feedback {
+        case .justIgnited:
+            shockwavePhase = .resting
+            shockwaveTask = Task { @MainActor in
+                withAnimation(.easeOut(duration: 0.22)) {
+                    shockwavePhase = .liftoffBurst
+                }
+                do {
+                    try await Task.sleep(for: .milliseconds(260))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                shockwavePhase = .resting
+            }
+        case .justStopped:
+            shockwavePhase = .resting
+            shockwaveTask = Task { @MainActor in
+                withAnimation(.easeOut(duration: 0.20)) {
+                    shockwavePhase = .touchdownImplode
+                }
+                do {
+                    try await Task.sleep(for: .milliseconds(240))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled else { return }
+                shockwavePhase = .resting
+            }
         case .none:
-            return GateDisplayMeta(
-                line1Icon: "network",
-                line1IconColor: tertiaryColor,
-                line1Text: endpointText,
-                line1Color: defaultLine1Color,
-                line1Monospaced: true,
-                line2Text: l10n.agGateDefaultHint,
-                line2Color: secondaryColor,
-                showProxyLink: false,
-                showDetailsLink: false
+            shockwavePhase = .resting
+        }
+    }
+
+    private func updateRevealPhase(for runID: UInt64) async {
+        guard runID != 0 else {
+            revealPhase = .hidden
+            return
+        }
+        revealPhase = .waiting(taskID: runID)
+        do {
+            try await Task.sleep(for: .milliseconds(150))
+        } catch {
+            return
+        }
+        if !Task.isCancelled && viewModel.diagnosticsMachine.activeRunID == runID {
+            revealPhase = .revealed(taskID: runID)
+        }
+    }
+
+    // MARK: - Pure Presentation Projections
+
+    private func targetSegmentDotTone(for target: AntigravityLaunchTarget) -> TargetSegmentDotTone {
+        let machine = viewModel.lifecycle(for: target)
+        let settle = viewModel.settleFeedback(for: target)
+        if case .justIgnited = settle {
+            return .green
+        }
+        switch machine.state {
+        case .running:
+            return .green
+        case .gating, .launching, .stopping:
+            return .accent
+        case .blocked, .failed:
+            return .red
+        case .idle:
+            return .hidden
+        }
+    }
+
+    private func resolvedStageAuraColor(
+        lifecycle: AntigravityTargetLifecycleMachine,
+        settleFeedback: AntigravityTargetSettleFeedback,
+        isStopPreview: Bool,
+        isHovered: Bool,
+        isDark: Bool
+    ) -> Color {
+        let strength: Double = isDark ? 0.16 : 0.11
+        if case .justIgnited = settleFeedback {
+            return HimalayaColor.statusGreen(isDark).opacity(strength)
+        }
+        switch lifecycle.state {
+        case .running:
+            return isStopPreview
+                ? HimalayaColor.statusRed(isDark).opacity(strength)
+                : HimalayaColor.statusGreen(isDark).opacity(strength)
+        case .gating, .launching:
+            return theme.accent.opacity(strength)
+        case .stopping:
+            return HimalayaColor.statusAmber(isDark).opacity(strength)
+        case .blocked, .failed:
+            return HimalayaColor.statusRed(isDark).opacity(strength * 0.85)
+        case .idle:
+            return isHovered ? theme.accent.opacity(strength * 0.75) : Color.clear
+        }
+    }
+
+    private func resolvedStageTitle(
+        target: AntigravityLaunchTarget,
+        lifecycle: AntigravityTargetLifecycleMachine,
+        settleFeedback: AntigravityTargetSettleFeedback,
+        isDiagRevealed: Bool,
+        isAppMissing: Bool,
+        isStopPreview: Bool
+    ) -> String {
+        if isAppMissing {
+            return l10n.agNotInstalledTitle
+        }
+        if case .justIgnited = settleFeedback {
+            return l10n.agTargetLaunchedTitle(target)
+        }
+        switch lifecycle.state {
+        case .gating:
+            if isDiagRevealed {
+                return l10n.agTargetCheckingTitle(
+                    completed: viewModel.diagnosticsMachine.completedProbeCount,
+                    total: NetworkDiagnosticsMachine.probeCount
+                )
+            }
+            return l10n.agOneClickLaunch(target)
+        case .launching:
+            return l10n.agTargetLaunchingTitle(target)
+        case .running:
+            return isStopPreview ? l10n.agStopTarget(target) : l10n.agTargetRunningTitle(target)
+        case .stopping:
+            return l10n.agTargetStoppingTitle(target)
+        case .blocked(let reason):
+            return l10n.agBlockedStageTitle(reason)
+        case .failed:
+            return l10n.agTargetFailedTitle
+        case .idle:
+            if settleFeedback == .justStopped {
+                return l10n.agTargetStoppedTitle(target)
+            }
+            return l10n.agOneClickLaunch(target)
+        }
+    }
+
+    private func resolvedStageSubtitle(
+        target: AntigravityLaunchTarget,
+        lifecycle: AntigravityTargetLifecycleMachine,
+        settleFeedback: AntigravityTargetSettleFeedback,
+        isAppMissing: Bool
+    ) -> String {
+        if isAppMissing {
+            return l10n.agNotInstalledSubtitle
+        }
+        let endpoint = viewModel.proxyHub.endpointDisplayString()
+        let baseMeta: String = switch target {
+        case .app:
+            endpoint
+        case .cli:
+            "\(l10n.agParamsTerminalName(viewModel.proxyHub.config.launchOverrides.agyTerminalApp)) · \(endpoint)"
+        }
+
+        if case .justIgnited(let pid) = settleFeedback {
+            return "PID \(pid)"
+        }
+        switch lifecycle.state {
+        case .running(let pid, let ignitedAt):
+            let uptime = AntigravityViewModel.formatUptime(since: ignitedAt, now: uptimeTick)
+            return "PID \(pid) · \(uptime)"
+        case .stopping(let pid):
+            return "PID \(pid)"
+        case .blocked:
+            return l10n.agTargetBlockedTapHint
+        case .failed(let message):
+            return message
+        case .idle, .gating, .launching:
+            return baseMeta
+        }
+    }
+
+    private func resolvedOrbAccessibilityLabel(
+        target: AntigravityLaunchTarget,
+        lifecycle: AntigravityTargetLifecycleMachine,
+        isAppMissing: Bool
+    ) -> String {
+        if isAppMissing { return l10n.downloadAntigravity }
+        switch lifecycle.state {
+        case .gating, .launching: return l10n.agCancelCheck
+        case .running: return l10n.agStopTarget(target)
+        case .stopping: return l10n.agStopping
+        case .blocked, .failed: return l10n.retry
+        case .idle: return l10n.agOneClickLaunch(target)
+        }
+    }
+
+    private func resolvedOrbHelpText(
+        target: AntigravityLaunchTarget,
+        lifecycle: AntigravityTargetLifecycleMachine,
+        isAppMissing: Bool
+    ) -> String {
+        resolvedOrbAccessibilityLabel(target: target, lifecycle: lifecycle, isAppMissing: isAppMissing)
+    }
+
+    private func resolvedCTAPresentation(
+        target: AntigravityLaunchTarget,
+        lifecycle: AntigravityTargetLifecycleMachine,
+        settleFeedback: AntigravityTargetSettleFeedback,
+        isDiagRevealed: Bool,
+        isAppMissing: Bool,
+        isStopPreview: Bool,
+        isDark: Bool
+    ) -> StageCTAPresentation {
+        if isAppMissing {
+            return StageCTAPresentation(
+                title: l10n.downloadAntigravity,
+                symbol: "arrow.down.circle",
+                tone: .accent,
+                isLoading: false,
+                isConfirmed: false,
+                isDisabled: false
+            )
+        }
+        if case .justIgnited = settleFeedback {
+            return StageCTAPresentation(
+                title: l10n.agTargetReadyHitstop,
+                symbol: "checkmark",
+                tone: .green,
+                isLoading: false,
+                isConfirmed: true,
+                isDisabled: true
+            )
+        }
+        switch lifecycle.state {
+        case .gating:
+            return StageCTAPresentation(
+                title: isDiagRevealed ? l10n.agCancelCheck : l10n.agOneClickLaunch(target),
+                symbol: isDiagRevealed ? "xmark" : "play.fill",
+                tone: isDiagRevealed ? .neutral : .accent,
+                isLoading: true,
+                isConfirmed: false,
+                isDisabled: false
+            )
+        case .launching:
+            return StageCTAPresentation(
+                title: l10n.agLaunching,
+                symbol: "play.fill",
+                tone: .accent,
+                isLoading: true,
+                isConfirmed: false,
+                isDisabled: false
+            )
+        case .running:
+            return StageCTAPresentation(
+                title: l10n.agStopTarget(target),
+                symbol: "stop.fill",
+                tone: isStopPreview ? .destructiveFilled : .destructiveOutline,
+                isLoading: false,
+                isConfirmed: false,
+                isDisabled: false
+            )
+        case .stopping:
+            return StageCTAPresentation(
+                title: l10n.agStopping,
+                symbol: "stop.fill",
+                tone: .warningOutline,
+                isLoading: true,
+                isConfirmed: false,
+                isDisabled: true
+            )
+        case .blocked, .failed:
+            return StageCTAPresentation(
+                title: l10n.retry,
+                symbol: "arrow.clockwise",
+                tone: .accent,
+                isLoading: false,
+                isConfirmed: false,
+                isDisabled: false
+            )
+        case .idle:
+            return StageCTAPresentation(
+                title: l10n.agOneClickLaunch(target),
+                symbol: "play.fill",
+                tone: .accent,
+                isLoading: false,
+                isConfirmed: false,
+                isDisabled: viewModel.isInstallingHomebrew
             )
         }
     }
 
-    private func formattedVersionBadge(for app: DiscoveredApp?) -> String {
-        if let version = app?.version, !version.isEmpty {
-            return "\(version) · \(viewModel.architectureLabel)"
+    private func resolvedCapsuleDotTone(isDiagRevealed: Bool) -> TargetSegmentDotTone {
+        switch viewModel.diagnosticsMachine.state {
+        case .running(_, _, _, _, let previous):
+            if isDiagRevealed {
+                return .accent
+            }
+            return previous.map(dotTone(for:)) ?? .neutral
+        case .canceling:
+            return .accent
+        case .untested:
+            return .neutral
+        case .stale:
+            return .amber
+        case .completed(let result):
+            return dotTone(for: result)
         }
-        return viewModel.architectureLabel
+    }
+
+    private func dotTone(for result: DiagnosticSessionResult) -> TargetSegmentDotTone {
+        let appV = result.appVerdict
+        let cliV = result.cliVerdict
+        if case .blocked = appV, case .blocked = cliV {
+            return .red
+        }
+        if case .blocked = appV {
+            return .amber
+        }
+        if case .blocked = cliV {
+            return .amber
+        }
+        if case .restricted = appV {
+            return .amber
+        }
+        if case .restricted = cliV {
+            return .amber
+        }
+        return .green
+    }
+
+    private func resolvedCapsuleSummaryText(isDiagRevealed: Bool) -> String {
+        switch viewModel.diagnosticsMachine.state {
+        case .untested:
+            return l10n.agCheckCapsuleUntested
+        case .running(_, _, _, _, let previous):
+            if isDiagRevealed {
+                return l10n.agCheckCapsuleChecking(
+                    completed: viewModel.diagnosticsMachine.completedProbeCount,
+                    total: NetworkDiagnosticsMachine.probeCount
+                )
+            }
+            if let previous {
+                return summaryText(for: previous)
+            }
+            return l10n.agCheckCapsuleUntested
+        case .canceling:
+            return l10n.diagCanceling
+        case .stale:
+            return l10n.agCheckCapsuleStale
+        case .completed(let result):
+            return summaryText(for: result)
+        }
+    }
+
+    private func summaryText(for result: DiagnosticSessionResult) -> String {
+        let duration = AntigravityViewModel.formatDuration(result.elapsedMs)
+        let country = result.rows.first(where: { $0.probe == .egressGeo })?.egressCountryCode
+        let appV = result.appVerdict
+        let cliV = result.cliVerdict
+
+        if case .blocked(let reason) = appV, case .blocked = cliV {
+            return l10n.agCheckCapsuleBlocked(reason: reason)
+        }
+        if case .blocked = appV {
+            return l10n.agCheckCapsulePartial(duration: duration)
+        }
+        if case .blocked = cliV {
+            return l10n.agCheckCapsulePartial(duration: duration)
+        }
+        if case .restricted = appV {
+            return l10n.agCheckCapsuleRestricted(country: country, duration: duration)
+        }
+        if case .restricted = cliV {
+            return l10n.agCheckCapsuleRestricted(country: country, duration: duration)
+        }
+        return l10n.agCheckCapsuleReady(country: country, duration: duration)
     }
 }
 
-private struct SourceAppMenuButton: View {
-    let app: DiscoveredApp
-    let onSelect: @MainActor @Sendable (DiscoveredApp) -> Void
+// MARK: - Floating App | CLI Pill Switcher with Live Independent Status Dots
+
+private enum TargetSegmentDotTone: Equatable, Sendable {
+    case hidden
+    case neutral
+    case accent
+    case green
+    case amber
+    case red
+}
+
+private struct AntigravityTargetPillSwitcher: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @Binding var selectedTarget: AntigravityLaunchTarget
+    let appDotTone: TargetSegmentDotTone
+    let cliDotTone: TargetSegmentDotTone
+    let l10n: L10n
+
+    @Namespace private var pillNamespace
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let trackShape = Capsule(style: .circular)
+        let selected = selectedTarget
+        let dotApp = appDotTone
+        let dotCLI = cliDotTone
+        let appTitle = l10n.agTabApp
+        let cliTitle = l10n.agTabCLI
+        let ns = pillNamespace
+        let binding = $selectedTarget
+        let reduce = reduceMotion
+        let onSelect: @MainActor @Sendable (AntigravityLaunchTarget) -> Void = { next in
+            guard binding.wrappedValue != next else { return }
+            HimalayaHaptics.snap()
+            withAnimation(HimalayaMotion.standard(reduceMotion: reduce)) {
+                binding.wrappedValue = next
+            }
+        }
+
+        HStack(spacing: 2) {
+            ForEach(AntigravityLaunchTarget.allCases) { @Sendable target in
+                TargetPillSegmentButton(
+                    target: target,
+                    title: target == .app ? appTitle : cliTitle,
+                    dotTone: target == .app ? dotApp : dotCLI,
+                    isSelected: selected == target,
+                    isDark: isDark,
+                    namespace: ns,
+                    onSelect: onSelect
+                )
+            }
+        }
+        .padding(.horizontal, 3)
+        .background {
+            trackShape
+                .fill(HimalayaColor.segmentedTrack(isDark))
+                .frame(height: 36)
+                .overlay(
+                    trackShape.strokeBorder(
+                        HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                )
+                .allowsHitTesting(false)
+        }
+        .accessibilityElement(children: .contain)
+        .accessibilityLabel(l10n.agTargetSwitcherA11y)
+    }
+}
+
+private struct TargetPillSegmentButton: View {
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let target: AntigravityLaunchTarget
+    let title: String
+    let dotTone: TargetSegmentDotTone
+    let isSelected: Bool
+    let isDark: Bool
+    let namespace: Namespace.ID
+    let onSelect: @MainActor @Sendable (AntigravityLaunchTarget) -> Void
+
+    @State private var hoverPhase: CockpitHoverPhase = .idle
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     nonisolated init(
-        app: DiscoveredApp,
-        onSelect: @escaping @MainActor @Sendable (DiscoveredApp) -> Void
+        target: AntigravityLaunchTarget,
+        title: String,
+        dotTone: TargetSegmentDotTone,
+        isSelected: Bool,
+        isDark: Bool,
+        namespace: Namespace.ID,
+        onSelect: @escaping @MainActor @Sendable (AntigravityLaunchTarget) -> Void
     ) {
-        self.app = app
+        self.target = target
+        self.title = title
+        self.dotTone = dotTone
+        self.isSelected = isSelected
+        self.isDark = isDark
+        self.namespace = namespace
         self.onSelect = onSelect
     }
 
     var body: some View {
-        Button(app.path) {
-            onSelect(app)
-        }
-    }
-}
+        let thumbShape = Capsule(style: .circular)
+        let increasedContrast = colorSchemeContrast == .increased
+        let isHovered = (hoverPhase == .hovering && !isSelected)
 
-private struct InlineGateLinkButton: View {
-    @Environment(\.himalayaTheme) private var theme
+        Button {
+            onSelect(target)
+        } label: {
+            HStack(spacing: 6) {
+                Text(verbatim: title)
+                    .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
+                    .foregroundStyle(
+                        (isSelected || isHovered)
+                            ? HimalayaColor.textPrimary(isDark)
+                            : HimalayaColor.textSecondary(isDark)
+                    )
+                    .fixedSize(horizontal: true, vertical: false)
 
-    let title: String
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 4, style: .continuous)
-
-        Button(action: triggerAction) {
-            Text(title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(theme.accent)
-                .underline(isHovered)
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 4)
-                .frame(height: 16)
-                .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
-                .contentShape(Rectangle().inset(by: -4))
+                if dotTone != .hidden {
+                    Circle()
+                        .fill(resolvedDotColor)
+                        .frame(width: 6, height: 6)
+                        .accessibilityHidden(true)
+                }
+            }
+            .padding(.horizontal, 16)
+            .frame(height: 28)
+            .background {
+                ZStack {
+                    if isHovered {
+                        thumbShape.fill(HimalayaColor.hoverNeutral(isDark))
+                    }
+                    if isSelected {
+                        thumbShape
+                            .fill(HimalayaColor.cardSurface(isDark))
+                            .overlay(
+                                thumbShape.strokeBorder(
+                                    HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                                    lineWidth: 1
+                                )
+                            )
+                            .shadow(
+                                color: Color.black.opacity(isDark ? 0.28 : 0.08),
+                                radius: 2,
+                                x: 0,
+                                y: 1
+                            )
+                            .matchedGeometryEffect(id: "agTargetPillThumb", in: namespace)
+                    }
+                }
+            }
+            .overlay(HimalayaFocusRing(shape: thumbShape, isVisible: isKeyboardFocused))
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
         .focusEffectDisabled()
         .focused($isFocused)
-        .onHover { isHovered = $0 }
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: hoverPhase)
+        .onHover { hoverPhase = ($0 && !isSelected) ? .hovering : .idle }
         .onChange(of: isFocused) { _, focused in
             isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+
+    private var resolvedDotColor: Color {
+        switch dotTone {
+        case .hidden: return Color.clear
+        case .neutral: return HimalayaColor.textTertiary(isDark)
+        case .accent: return theme.accent
+        case .green: return HimalayaColor.statusGreen(isDark)
+        case .amber: return HimalayaColor.statusAmber(isDark)
+        case .red: return HimalayaColor.statusRed(isDark)
+        }
+    }
+}
+
+// MARK: - 112pt Kinetic Anti-Gravity Orb + 3-Beat Choreography (Pure SwiftUI, Zero Canvas)
+
+private struct AntigravityKineticOrbStage: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let target: AntigravityLaunchTarget
+    let lifecycle: AntigravityTargetLifecycleMachine
+    let settleFeedback: AntigravityTargetSettleFeedback
+    let isDiagRevealed: Bool
+    let completedProbes: Int
+    let totalProbes: Int
+    let isAppMissing: Bool
+    let isStopPreview: Bool
+    @Binding var hoverPhase: CockpitHoverPhase
+    let shockwavePhase: KineticShockwavePhase
+    let accessibilityLabel: String
+    let helpText: String
+    let action: () -> Void
+
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let orbShape = Circle()
+        let isHitstop: Bool = {
+            if case .justIgnited = settleFeedback { return true }
+            return false
+        }()
+        let isRunning = lifecycle.isRunning
+        let isGating = lifecycle.isGating
+        let isLaunching = lifecycle.isLaunching
+        let isStopping = lifecycle.isStopping
+        let isBlockedOrFailed = lifecycle.isBlocked || lifecycle.isFailed
+        let isInteractive = !isStopping && !isHitstop
+        let isHovered = hoverPhase == .hovering && isInteractive
+
+        let orbBorderColor: Color = if isHitstop {
+            HimalayaColor.statusGreen(isDark)
+        } else if isRunning {
+            isStopPreview ? HimalayaColor.statusRed(isDark) : HimalayaColor.statusGreen(isDark)
+        } else if isGating || isLaunching {
+            theme.accent
+        } else if isStopping {
+            HimalayaColor.statusAmber(isDark)
+        } else if isBlockedOrFailed {
+            HimalayaColor.statusRed(isDark)
+        } else if isHovered {
+            theme.accent
+        } else {
+            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+        }
+
+        let progressFraction: CGFloat = max(
+            0.14,
+            CGFloat(completedProbes) / CGFloat(max(1, totalProbes))
+        )
+
+        let orbScale: CGFloat = if reduceMotion {
+            1.0
+        } else if shockwavePhase == .liftoffBurst {
+            1.06
+        } else if shockwavePhase == .touchdownImplode {
+            0.94
+        } else if isHovered {
+            1.03
+        } else {
+            1.0
+        }
+
+        // Strict integer vertical offset for zero-G levitation (never subpixel)
+        let glyphVerticalOffset: CGFloat = (!reduceMotion && isRunning && !isStopPreview) ? -2 : 0
+
+        ZStack {
+            // Beat 2: Double Expanding Liftoff Shockwaves / Touchdown Implosion Ring (Zero Canvas)
+            if !reduceMotion {
+                Circle()
+                    .stroke(
+                        shockwavePhase == .touchdownImplode
+                            ? HimalayaColor.statusAmber(isDark)
+                            : HimalayaColor.statusGreen(isDark),
+                        lineWidth: 2
+                    )
+                    .frame(width: 112, height: 112)
+                    .scaleEffect(
+                        shockwavePhase == .liftoffBurst
+                            ? 1.56
+                            : (shockwavePhase == .touchdownImplode ? 0.78 : 0.94)
+                    )
+                    .opacity(shockwavePhase == .resting ? 0 : 0.45)
+                    .allowsHitTesting(false)
+
+                Circle()
+                    .stroke(theme.accent, lineWidth: 1.5)
+                    .frame(width: 112, height: 112)
+                    .scaleEffect(shockwavePhase == .liftoffBurst ? 1.82 : 0.94)
+                    .opacity(shockwavePhase == .liftoffBurst ? 0.25 : 0)
+                    .allowsHitTesting(false)
+            }
+
+            // Living Running Halo Ring
+            if isRunning && !isHitstop {
+                Circle()
+                    .stroke(
+                        (isStopPreview ? HimalayaColor.statusRed(isDark) : HimalayaColor.statusGreen(isDark)).opacity(0.42),
+                        lineWidth: 2
+                    )
+                    .frame(width: 126, height: 126)
+                    .allowsHitTesting(false)
+            }
+
+            // 150ms-Gated Radial Gate Progress Arc
+            if isGating && isDiagRevealed {
+                ZStack {
+                    Circle()
+                        .stroke(
+                            HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                            lineWidth: 2.5
+                        )
+                    Circle()
+                        .trim(from: 0, to: progressFraction)
+                        .stroke(theme.accent, style: StrokeStyle(lineWidth: 2.5, lineCap: .round))
+                        .rotationEffect(.degrees(-90))
+                        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: progressFraction)
+                }
+                .frame(width: 132, height: 132)
+                .allowsHitTesting(false)
+            }
+
+            // 112pt Clickable Kinetic Orb
+            Button(action: triggerAction) {
+                ZStack {
+                    orbShape
+                        .fill(HimalayaColor.canvas(isDark))
+                        .shadow(
+                            color: Color.black.opacity(isDark ? 0.30 : 0.08),
+                            radius: isHovered ? 12 : 6,
+                            x: 0,
+                            y: isHovered ? 4 : 2
+                        )
+
+                    orbCenterGlyph(
+                        isDark: isDark,
+                        isHitstop: isHitstop,
+                        isRunning: isRunning,
+                        isStopping: isStopping,
+                        isBlockedOrFailed: isBlockedOrFailed
+                    )
+                    .offset(y: glyphVerticalOffset)
+                    .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: glyphVerticalOffset)
+                }
+                .frame(width: 112, height: 112)
+                .overlay(
+                    ZStack {
+                        orbShape.strokeBorder(orbBorderColor, lineWidth: isRunning || isHitstop ? 2 : 1.5)
+                        HimalayaFocusRing(shape: orbShape, isVisible: isKeyboardFocused)
+                    }
+                )
+                .scaleEffect(orbScale)
+                .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: orbScale)
+                .contentShape(orbShape)
+            }
+            .buttonStyle(HimalayaPressButtonStyle())
+            .focusEffectDisabled()
+            .focused($isFocused)
+            .disabled(!isInteractive)
+            .accessibilityLabel(accessibilityLabel)
+            .help(helpText)
+            .onHover { hovering in
+                hoverPhase = (hovering && isInteractive) ? .hovering : .idle
+            }
+            .onChange(of: isFocused) { _, focused in
+                isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+            }
+        }
+        .frame(width: 144, height: 144)
+    }
+
+    @ViewBuilder
+    private func orbCenterGlyph(
+        isDark: Bool,
+        isHitstop: Bool,
+        isRunning: Bool,
+        isStopping: Bool,
+        isBlockedOrFailed: Bool
+    ) -> some View {
+        if isHitstop {
+            HimalayaIcon("checkmark", size: 34)
+                .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                .accessibilityHidden(true)
+        } else if isRunning && isStopPreview {
+            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                .fill(HimalayaColor.statusRed(isDark))
+                .frame(width: 26, height: 26)
+                .accessibilityHidden(true)
+        } else if isBlockedOrFailed {
+            HimalayaIcon("xmark", size: 30)
+                .foregroundStyle(HimalayaColor.statusRed(isDark))
+                .accessibilityHidden(true)
+        } else if target == .app {
+            AntigravityModuleMark(
+                size: 48,
+                isSelected: true,
+                useBrandGradient: !isStopping && !isAppMissing,
+                overrideColor: isStopping
+                    ? HimalayaColor.statusAmber(isDark)
+                    : (isAppMissing ? HimalayaColor.textTertiary(isDark) : nil)
+            )
+        } else {
+            AntigravityCLIMark(
+                size: 44,
+                useBrandGradient: !isRunning && !isStopping,
+                accentColor: isRunning
+                    ? HimalayaColor.statusGreen(isDark)
+                    : (isStopping ? HimalayaColor.statusAmber(isDark) : nil)
+            )
         }
     }
 
@@ -985,96 +1273,75 @@ private struct InlineGateLinkButton: View {
     }
 }
 
-// MARK: - Width-Locked 40pt Hero CTA (Strict 5-Step Modifier Order + Focus Ring)
+// MARK: - Unified Primary Pill CTA
 
-private struct HeroDirectLaunchButton: View {
+private enum StageCTATone: Equatable, Sendable {
+    case accent
+    case green
+    case neutral
+    case destructiveOutline
+    case destructiveFilled
+    case warningOutline
+}
+
+private struct StageCTAPresentation: Equatable, Sendable {
+    let title: String
+    let symbol: String
+    let tone: StageCTATone
+    let isLoading: Bool
+    let isConfirmed: Bool
+    let isDisabled: Bool
+}
+
+private struct AntigravityStageCTAButton: View {
     @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    let launchLabel: String
-    let cancelLabel: String
-    let launchingLabel: String
-    let runningLabel: String
-    let isGateActive: Bool
-    let isLaunching: Bool
-    let isRunning: Bool
-    let isDisabled: Bool
-    let fullWidth: Bool
+    let presentation: StageCTAPresentation
+    @Binding var hoverPhase: CockpitHoverPhase
     let action: () -> Void
 
-    @State private var isHovered = false
     @State private var isKeyboardFocused = false
     @FocusState private var isFocused: Bool
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control + 1, style: .continuous)
-        let fillColor = isRunning ? HimalayaColor.statusGreen(isDark) : theme.accent
-        let fgColor = isRunning ? Color.white : theme.accentForeground
-        let effectiveHovered = isHovered && !isDisabled
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = Capsule(style: .circular)
+        let isHovered = hoverPhase == .hovering && !presentation.isDisabled
 
-        let activeLabel: String = if isRunning {
-            runningLabel
-        } else if isLaunching {
-            launchingLabel
-        } else if isGateActive {
-            cancelLabel
-        } else {
-            launchLabel
-        }
-
-        let idleSymbol: String = if isRunning {
-            "checkmark"
-        } else if isGateActive {
-            "xmark"
-        } else {
-            "play.fill"
-        }
+        let colors = resolvedColors(isDark: isDark, increasedContrast: increasedContrast, isHovered: isHovered)
 
         Button(action: triggerAction) {
             HStack(spacing: 0) {
                 LeadingIndicatorSlot(
-                    idleContent: .symbol(name: idleSymbol, size: 13.5),
-                    isLoading: isGateActive || isLaunching,
-                    isConfirmed: false,
-                    checkmarkSize: 13.5,
-                    checkmarkColor: Color.white,
-                    spinnerTint: fgColor,
+                    idleContent: .symbol(name: presentation.symbol, size: 12, color: colors.foreground),
+                    isLoading: presentation.isLoading,
+                    isConfirmed: presentation.isConfirmed,
+                    checkmarkSize: 12,
+                    checkmarkColor: colors.foreground,
+                    spinnerTint: colors.foreground,
                     trailingSpacing: 6
                 )
 
-                ZStack {
-                    Text(launchLabel)
-                        .font(.system(size: 14, weight: .semibold))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(cancelLabel)
-                        .font(.system(size: 14, weight: .semibold))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(launchingLabel)
-                        .font(.system(size: 14, weight: .semibold))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(runningLabel)
-                        .font(.system(size: 14, weight: .semibold))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(activeLabel)
-                        .font(.system(size: 14, weight: .semibold))
-                        .fixedSize(horizontal: true, vertical: false)
-                }
+                Text(verbatim: presentation.title)
+                    .font(.system(size: 13, weight: .semibold))
+                    .foregroundStyle(colors.foreground)
+                    .fixedSize(horizontal: true, vertical: false)
             }
-            .foregroundStyle(fgColor)
             .padding(.horizontal, 18)
-            .frame(maxWidth: fullWidth ? .infinity : nil)
-            .frame(height: HimalayaControlHeight.hero)
-            .background(fillColor.opacity(effectiveHovered ? 0.92 : 1.0), in: shape)
+            .frame(minWidth: 136, minHeight: 36, maxHeight: 36)
+            .background(colors.background, in: shape)
             .overlay(
                 ZStack {
-                    shape.strokeBorder(Color.white.opacity(isDark ? 0.14 : 0.22), lineWidth: 1)
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused, isSolidSurface: true)
+                    shape.strokeBorder(colors.border, lineWidth: 1)
+                    HimalayaFocusRing(
+                        shape: shape,
+                        isVisible: isKeyboardFocused,
+                        isSolidSurface: colors.isSolid
+                    )
                 }
             )
             .frame(minHeight: HimalayaHitTarget.minimum)
@@ -1083,18 +1350,69 @@ private struct HeroDirectLaunchButton: View {
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
         .focused($isFocused)
-        .disabled(isDisabled)
-        .opacity(isDisabled ? HimalayaOpacity.disabled : 1.0)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .disabled(presentation.isDisabled)
+        .opacity(presentation.isDisabled && !presentation.isConfirmed ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .onHover { hovering in
-            guard !isDisabled else {
-                isHovered = false
-                return
-            }
-            isHovered = hovering
+            hoverPhase = (hovering && !presentation.isDisabled) ? .hovering : .idle
         }
         .onChange(of: isFocused) { _, focused in
             isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+
+    private func resolvedColors(
+        isDark: Bool,
+        increasedContrast: Bool,
+        isHovered: Bool
+    ) -> (background: Color, foreground: Color, border: Color, isSolid: Bool) {
+        let green = HimalayaColor.statusGreen(isDark)
+        let red = HimalayaColor.statusRed(isDark)
+        let amber = HimalayaColor.statusAmber(isDark)
+
+        switch presentation.tone {
+        case .accent:
+            return (
+                background: theme.accent.opacity(isHovered ? 0.90 : 1.0),
+                foreground: theme.accentForeground,
+                border: Color.white.opacity(isDark ? 0.14 : 0.22),
+                isSolid: true
+            )
+        case .green:
+            return (
+                background: green,
+                foreground: Color.white,
+                border: Color.white.opacity(isDark ? 0.14 : 0.22),
+                isSolid: true
+            )
+        case .neutral:
+            return (
+                background: isHovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark),
+                foreground: HimalayaColor.textPrimary(isDark),
+                border: HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                isSolid: false
+            )
+        case .destructiveOutline:
+            return (
+                background: isHovered ? red.opacity(isDark ? 0.18 : 0.10) : HimalayaColor.canvas(isDark),
+                foreground: red,
+                border: red.opacity(isDark ? 0.45 : 0.38),
+                isSolid: false
+            )
+        case .destructiveFilled:
+            return (
+                background: red.opacity(isDark ? 0.24 : 0.14),
+                foreground: red,
+                border: red.opacity(isDark ? 0.58 : 0.48),
+                isSolid: false
+            )
+        case .warningOutline:
+            return (
+                background: HimalayaColor.canvas(isDark),
+                foreground: amber,
+                border: amber.opacity(0.45),
+                isSolid: false
+            )
         }
     }
 
@@ -1104,185 +1422,100 @@ private struct HeroDirectLaunchButton: View {
     }
 }
 
-// MARK: - Card 02 · Launch Policy (3 Homogeneous 48pt Single-Line Setting Rows)
+// MARK: - Bottom Progressive Disclosure Diagnostics Capsule
 
-private struct AntigravityLaunchPolicyCard: View {
-    @Bindable var viewModel: AntigravityViewModel
-    let l10n: L10n
-    let onOpenArgumentsSheet: () -> Void
-
-    var body: some View {
-        let isBusy = viewModel.isBusy
-
-        VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(l10n.sectionLaunchPolicy)
-
-            ConcentricCard {
-                HimalayaToggleRow(l10n.preLaunchGate, isOn: $viewModel.preLaunchGateEnabled) {
-                    FeatureDemoTrigger(
-                        kind: .preLaunchGate,
-                        title: l10n.preLaunchGate,
-                        subtitle: l10n.preLaunchGateDemo
-                    )
-                }
-                .disabled(isBusy)
-
-                HimalayaRowDivider()
-
-                HimalayaToggleRow(l10n.blockUDP, isOn: $viewModel.blockUDP) {
-                    FeatureDemoTrigger(
-                        kind: .blockUDP,
-                        title: l10n.blockUDP,
-                        subtitle: l10n.blockUDPDemo
-                    )
-                }
-                .disabled(isBusy)
-
-                HimalayaRowDivider()
-
-                LabeledRow(l10n.agEffectiveArgumentsLabel, helpText: l10n.agEffectiveArgumentsHelp) {
-                    HimalayaSecondaryButton(
-                        l10n.agViewArgumentsButton,
-                        systemImage: "terminal",
-                        action: onOpenArgumentsSheet
-                    )
-                }
-            }
-        }
-    }
-}
-
-// MARK: - Card 03 · Antigravity CLI (`agy`) Terminal Login & Launch
-
-private struct AntigravityCLILaunchCard: View {
-    @Bindable var viewModel: AntigravityViewModel
-    let l10n: L10n
-
+private struct AntigravityDiagnosticsCapsuleButton: View {
     @Environment(\.colorScheme) private var colorScheme
-    @State private var rowLayout: NarrowRowOrientation = .inline
-    @State private var hasMeasuredRowWidth = false
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    let dotTone: TargetSegmentDotTone
+    let summaryText: String
+    let inspectLabel: String
+    let helpText: String
+    let isCompact: Bool
+    let action: () -> Void
+
+    @State private var hoverPhase: CockpitHoverPhase = .idle
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let cli = viewModel.discoveredAgyCLI
-        let isLaunching = viewModel.agyCLIFeedback == .launching
-        let isLaunched = viewModel.agyCLIFeedback == .launched
-        let isCopied = viewModel.agyCLIFeedback == .copied
-        let badgeText = cli.map { Self.displayPath($0.path) } ?? l10n.agAgyNotDetected
-        let badgeTone: HimalayaBadgeTone = (cli != nil) ? .green : .neutral
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = Capsule(style: .circular)
+        let isHovered = hoverPhase == .hovering
 
-        VStack(alignment: .leading, spacing: 0) {
-            HimalayaSectionHeader(l10n.sectionAgyCLI)
+        Button(action: triggerAction) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(resolvedDotColor(isDark: isDark))
+                    .frame(width: 7, height: 7)
+                    .accessibilityHidden(true)
 
-            ConcentricCard {
-                ZStack(alignment: .leading) {
-                    if rowLayout == .stacked {
-                        VStack(alignment: .leading, spacing: 8) {
-                            HStack(spacing: 8) {
-                                Text(l10n.agAgyTerminalLaunchLabel)
-                                    .font(.system(size: 13, weight: .medium))
-                                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                                    .lineLimit(1)
-                                    .truncationMode(.tail)
-                                    .help(l10n.agAgyTerminalLaunchHelp)
+                Text(verbatim: summaryText)
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(isHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-                                Spacer(minLength: 6)
-
-                                HimalayaBadge(badgeText, tone: badgeTone, monospaced: cli != nil)
-                                    .truncationMode(.middle)
-                                    .frame(maxWidth: 196, alignment: .trailing)
-                                    .help(badgeText)
-                            }
-
-                            HStack(spacing: 8) {
-                                Spacer(minLength: 0)
-
-                                HimalayaSecondaryButton(
-                                    l10n.agAgyLaunchTerminalButton,
-                                    systemImage: "terminal",
-                                    isLoading: isLaunching,
-                                    isConfirmed: isLaunched,
-                                    isDisabled: cli == nil || isLaunching
-                                ) {
-                                    viewModel.launchAgyCLIInTerminal(l10n: l10n)
-                                }
-
-                                HimalayaIconButton(
-                                    systemImage: "doc.on.doc",
-                                    helpText: l10n.agAgyCopyCommandHelp,
-                                    isConfirmed: isCopied
-                                ) {
-                                    viewModel.copyAgyCLICommand(l10n: l10n)
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 6)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                    } else {
-                        LabeledRow(l10n.agAgyTerminalLaunchLabel, helpText: l10n.agAgyTerminalLaunchHelp) {
-                            HStack(spacing: 8) {
-                                HimalayaBadge(badgeText, tone: badgeTone, monospaced: cli != nil)
-                                    .truncationMode(.middle)
-                                    .frame(maxWidth: 180, alignment: .trailing)
-                                    .help(badgeText)
-
-                                HimalayaSecondaryButton(
-                                    l10n.agAgyLaunchTerminalButton,
-                                    systemImage: "terminal",
-                                    isLoading: isLaunching,
-                                    isConfirmed: isLaunched,
-                                    isDisabled: cli == nil || isLaunching
-                                ) {
-                                    viewModel.launchAgyCLIInTerminal(l10n: l10n)
-                                }
-
-                                HimalayaIconButton(
-                                    systemImage: "doc.on.doc",
-                                    helpText: l10n.agAgyCopyCommandHelp,
-                                    isConfirmed: isCopied
-                                ) {
-                                    viewModel.copyAgyCLICommand(l10n: l10n)
-                                }
-                            }
-                        }
-                    }
+                if !isCompact {
+                    Text(verbatim: inspectLabel)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .fixedSize(horizontal: true, vertical: false)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.width
-                } action: { width in
-                    guard width > 0 else { return }
-                    let next: NarrowRowOrientation
-                    if hasMeasuredRowWidth {
-                        next = NarrowRowOrientation.classify(width: width, current: rowLayout)
-                    } else {
-                        hasMeasuredRowWidth = true
-                        next = NarrowRowOrientation.classify(width: width)
-                    }
-                    if rowLayout != next {
-                        rowLayout = next
-                    }
-                }
-            }
 
-            if let errorMessage = viewModel.lastAgyCLIErrorMessage {
-                HimalayaErrorCardView(
-                    summary: errorMessage,
-                    showDetailsLabel: l10n.showDetails,
-                    hideDetailsLabel: l10n.hideDetails,
-                    copyHelpText: l10n.copyAction
-                )
-                .padding(.top, 12)
+                HimalayaIcon("chevron.right", size: 10.5)
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .accessibilityHidden(true)
             }
+            .padding(.horizontal, 14)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.canvas(isDark),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .accessibilityLabel("\(summaryText) · \(inspectLabel)")
+        .help(helpText)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: hoverPhase)
+        .onHover { hoverPhase = $0 ? .hovering : .idle }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 
-    private static func displayPath(_ rawPath: String) -> String {
-        let home = FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
-        if rawPath.hasPrefix(home + "/") {
-            return "~" + rawPath.dropFirst(home.count)
+    private func resolvedDotColor(isDark: Bool) -> Color {
+        switch dotTone {
+        case .hidden, .neutral: return HimalayaColor.textTertiary(isDark)
+        case .accent: return theme.accent
+        case .green: return HimalayaColor.statusGreen(isDark)
+        case .amber: return HimalayaColor.statusAmber(isDark)
+        case .red: return HimalayaColor.statusRed(isDark)
         }
-        return rawPath
+    }
+
+    private func triggerAction() {
+        HimalayaHaptics.tap()
+        action()
     }
 }

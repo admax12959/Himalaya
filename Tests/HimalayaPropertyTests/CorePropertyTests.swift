@@ -1065,4 +1065,240 @@ struct CorePropertyTests {
         }
         #expect(NetworkDiagnosticsMachine.reduceVerdict(from: validReady) == .ready)
     }
+
+    // MARK: - Antigravity v4 Launch Overrides, Reset Defaults & Target Lifecycle Contracts
+
+    @Test("ProxyConfig.launchOverrides decodes legacy JSON safely, rejects protected proxy flags/env/NO_PROXY, and resets cleanly while preserving endpoint")
+    func antigravityLaunchOverridesValidationAndReset() throws {
+        let encoder = JSONEncoder()
+        let decoder = JSONDecoder()
+
+        // 1. Legacy JSON without `launchOverrides` decodes cleanly to `.default`
+        let legacyWithoutOverrides = """
+        {
+          "routingMode": "externalProxy",
+          "preset": "clash-verge",
+          "portMode": "mixed",
+          "host": "127.0.0.1",
+          "mixedPort": 7897,
+          "socksPort": 7897,
+          "httpPort": 7897,
+          "httpsPort": 7897,
+          "noProxy": "\(ProxyConfig.defaultNoProxy)",
+          "preLaunchGateEnabled": true,
+          "blockUDP": true
+        }
+        """
+        let decodedLegacy = try decoder.decode(ProxyConfig.self, from: Data(legacyWithoutOverrides.utf8))
+        #expect(decodedLegacy.launchOverrides == .default)
+        #expect(!decodedLegacy.hasCustomAntigravityLaunchSettings)
+        try decodedLegacy.validateAntigravityLaunchSettings()
+
+        var legacyCustomNoProxy = decodedLegacy
+        legacyCustomNoProxy.noProxy = "localhost,127.0.0.1"
+        #expect(legacyCustomNoProxy.hasCustomAntigravityLaunchSettings)
+
+        // 2. Full custom overrides round-trip through Codable cleanly
+        var customConfig = ProxyConfig(
+            routingMode: .externalProxy,
+            preset: .custom,
+            portMode: .split,
+            host: "127.0.0.1",
+            mixedPort: 7897,
+            socksPort: 10808,
+            httpPort: 10809,
+            httpsPort: 10810,
+            noProxy: "localhost,127.0.0.1,.corp.local",
+            selectedSourceAppPath: "/tmp/MockTarget.app",
+            preLaunchGateEnabled: false,
+            blockUDP: false,
+            launchOverrides: AntigravityLaunchOverrides(
+                customAppArguments: ["--new-window", "--disable-gpu"],
+                customEnvironment: ["ELECTRON_ENABLE_LOGGING": "1", "MY_CUSTOM_FLAG": "on"],
+                customAgyPath: "/opt/homebrew/bin/agy",
+                agyTerminalApp: .ghostty,
+                customAgyArguments: ["--profile", "work"]
+            )
+        )
+        #expect(customConfig.hasCustomAntigravityLaunchSettings)
+        try customConfig.validateAntigravityLaunchSettings()
+
+        let encoded = try encoder.encode(customConfig)
+        let roundTripped = try decoder.decode(ProxyConfig.self, from: encoded)
+        #expect(roundTripped == customConfig)
+
+        // 3. Protected Chromium proxy flags MUST be rejected (exact, =value, and case-insensitive)
+        let forbiddenFlags = [
+            "--proxy-server",
+            "--proxy-server=direct://",
+            "--PROXY-SERVER=http://127.0.0.1:1",
+            "--proxy-bypass-list=*",
+            "--host-resolver-rules=MAP * 127.0.0.1",
+            "--disable-quic",
+            "--force-webrtc-ip-handling-policy=default"
+        ]
+        for flag in forbiddenFlags {
+            let bad = AntigravityLaunchOverrides(customAppArguments: [flag])
+            #expect(throws: AntigravityLaunchOverrideValidationError.protectedAppFlag(flag)) {
+                try bad.validate()
+            }
+        }
+
+        // 4. Protected proxy environment variables MUST be rejected (case-insensitive)
+        let forbiddenEnvKeys = [
+            "HTTP_PROXY", "http_proxy", "HTTPS_PROXY", "https_proxy",
+            "ALL_PROXY", "all_proxy", "NO_PROXY", "no_proxy", "NODE_USE_ENV_PROXY"
+        ]
+        for key in forbiddenEnvKeys {
+            let bad = AntigravityLaunchOverrides(customEnvironment: [key: "http://127.0.0.1:9999"])
+            #expect(throws: AntigravityLaunchOverrideValidationError.protectedEnvironmentKey(key)) {
+                try bad.validate()
+            }
+        }
+
+        // 5. Malformed env keys (including leading/trailing whitespace), newline/NUL values, and unsafe agy path/args are rejected
+        #expect(throws: AntigravityLaunchOverrideValidationError.invalidEnvironmentKey("1INVALID")) {
+            try AntigravityLaunchOverrides(customEnvironment: ["1INVALID": "1"]).validate()
+        }
+        for whitespaceKey in [" FOO", "FOO ", " FOO ", "\tFOO"] {
+            #expect(!AntigravityLaunchOverrides.isValidEnvironmentKey(whitespaceKey))
+            #expect(throws: AntigravityLaunchOverrideValidationError.invalidEnvironmentKey(whitespaceKey)) {
+                try AntigravityLaunchOverrides(customEnvironment: [whitespaceKey: "1"]).validate()
+            }
+        }
+        #expect(throws: AntigravityLaunchOverrideValidationError.invalidEnvironmentValue(key: "GOOD_KEY")) {
+            try AntigravityLaunchOverrides(customEnvironment: ["GOOD_KEY": "line1\nline2"]).validate()
+        }
+        for controlOnlyPath in ["/tmp/agy\nrm", "\n", "   \n   ", "\r", "\0"] {
+            let badPathOverrides = AntigravityLaunchOverrides(customAgyPath: controlOnlyPath)
+            #expect(throws: AntigravityLaunchOverrideValidationError.invalidCustomAgyPath(controlOnlyPath)) {
+                try badPathOverrides.validate()
+            }
+            #expect(throws: AntigravityLaunchOverrideValidationError.invalidCustomAgyPath(controlOnlyPath)) {
+                _ = try badPathOverrides.normalizedCustomAgyPath()
+            }
+        }
+        #expect(throws: AntigravityLaunchOverrideValidationError.invalidAgyArgument("--bad\0arg")) {
+            try AntigravityLaunchOverrides(customAgyArguments: ["--bad\0arg"]).validate()
+        }
+
+        // 6. Protected NO_PROXY host & catch-all rules (`*`, `0.0.0.0/0`, `::/0`, `[::]/0`, `.google`) are caught by validateAntigravityLaunchSettings()
+        for badNoProxy in [
+            "localhost,127.0.0.1,.googleapis.com",
+            "localhost,*",
+            "localhost,0.0.0.0/0",
+            "localhost,::/0",
+            "localhost,[::]/0",
+            "localhost,.google"
+        ] {
+            var leakyNoProxy = ProxyConfig()
+            leakyNoProxy.noProxy = badNoProxy
+            #expect(!leakyNoProxy.antigravityLaunchValidationIssues().isEmpty, "Expected validation issue for noProxy=\(badNoProxy)")
+            #expect(throws: AntigravityLaunchOverrideValidationError.self) {
+                try leakyNoProxy.validateAntigravityLaunchSettings()
+            }
+        }
+
+        // 7. resetAntigravityLaunchDefaults() resets launch policy & overrides while preserving proxy host/ports/preset
+        customConfig.resetAntigravityLaunchDefaults()
+        #expect(customConfig.routingMode == .externalProxy)
+        #expect(customConfig.preset == .custom)
+        #expect(customConfig.portMode == .split)
+        #expect(customConfig.host == "127.0.0.1")
+        #expect(customConfig.socksPort == 10808)
+        #expect(customConfig.httpPort == 10809)
+        #expect(customConfig.httpsPort == 10810)
+        #expect(customConfig.noProxy == ProxyConfig.defaultNoProxy)
+        #expect(customConfig.selectedSourceAppPath == nil)
+        #expect(customConfig.preLaunchGateEnabled == true)
+        #expect(customConfig.blockUDP == true)
+        #expect(customConfig.launchOverrides == .default)
+        #expect(!customConfig.hasCustomAntigravityLaunchSettings)
+    }
+
+    @Test("AntigravityTargetLifecycleMachine enforces 800ms post-ignition Coyote Time guard, monotonic generation filtering, and target-scoped verdict isolation")
+    func antigravityTargetLifecycleCoyoteGuardAndTargetVerdictIsolation() {
+        var machine = AntigravityTargetLifecycleMachine(target: .app)
+        let t0 = Date(timeIntervalSince1970: 1_700_000_000)
+
+        let gateEffects = machine.transition(.requestLaunch)
+        #expect(gateEffects == [.beginDiagnosticsGate(target: .app, generation: 1)])
+        #expect(machine.state == .gating(generation: 1))
+
+        // Stale generation completions MUST be dropped
+        #expect(machine.transition(.gatePassed(generation: 99)) == [.none])
+        #expect(machine.state == .gating(generation: 1))
+
+        let launchEffects = machine.transition(.gatePassed(generation: 1))
+        #expect(launchEffects == [.launchTarget(target: .app, generation: 1)])
+        #expect(machine.state == .launching(generation: 1))
+
+        _ = machine.transition(.launchSucceeded(generation: 1, pid: 44100, ignitedAt: t0))
+        #expect(machine.isRunning)
+        #expect(machine.managedPID == 44100)
+
+        // Within 800ms Coyote Time guard -> requestStop is safely ignored
+        let tEarly = t0.addingTimeInterval(0.35)
+        #expect(machine.coyoteGuardActive(now: tEarly))
+        #expect(!machine.canStop(now: tEarly))
+        #expect(machine.transition(.requestStop(now: tEarly)) == [.none])
+        #expect(machine.isRunning)
+
+        // `.reset` while `.running` MUST NOT silently drop the live managed PID
+        #expect(machine.transition(.reset) == [.none])
+        #expect(machine.state == .running(pid: 44100, ignitedAt: t0))
+
+        // At >= 800ms -> requestStop transitions to .stopping and emits .terminateManagedProcess
+        let tReady = t0.addingTimeInterval(0.85)
+        #expect(!machine.coyoteGuardActive(now: tReady))
+        #expect(machine.canStop(now: tReady))
+        let stopEffects = machine.transition(.requestStop(now: tReady))
+        #expect(stopEffects == [.terminateManagedProcess(target: .app, pid: 44100)])
+        #expect(machine.state == .stopping(pid: 44100))
+
+        // `.reset` while `.stopping` MUST also preserve the live PID
+        #expect(machine.transition(.reset) == [.none])
+        #expect(machine.state == .stopping(pid: 44100))
+
+        // `.stopFailed` returns to `.running(pid: 44100, ignitedAt: t0)` preserving original ignitedAt & preventing duplicate launch
+        #expect(machine.transition(.stopFailed(pid: 44100, message: "EPERM")) == [.none])
+        #expect(machine.state == .running(pid: 44100, ignitedAt: t0))
+        #expect(machine.failureMessage == "EPERM")
+        #expect(machine.transition(.requestLaunch) == [.none], "Must not allow duplicate launch while PID 44100 is still running")
+        #expect(machine.canStop(now: tReady), "Original ignitedAt preserved so Stop retry is immediately allowed without re-arming Coyote Time")
+
+        // Retry stop -> `.stopTimedOut` also keeps tracking PID 44100 in `.running`
+        #expect(machine.transition(.requestStop(now: tReady)) == [.terminateManagedProcess(target: .app, pid: 44100)])
+        #expect(machine.failureMessage == nil)
+        #expect(machine.transition(.stopTimedOut(pid: 44100)) == [.none])
+        #expect(machine.state == .running(pid: 44100, ignitedAt: t0))
+        #expect(machine.failureMessage != nil)
+
+        // Final stop -> mismatched PID stopCompleted is ignored; matching PID settles cleanly to .idle
+        #expect(machine.transition(.requestStop(now: tReady)) == [.terminateManagedProcess(target: .app, pid: 44100)])
+        #expect(machine.transition(.stopCompleted(pid: 99999)) == [.none])
+        #expect(machine.state == .stopping(pid: 44100))
+        _ = machine.transition(.stopCompleted(pid: 44100))
+        #expect(machine.state == .idle)
+        #expect(machine.failureMessage == nil)
+
+        // Target-scoped verdict isolation: Probe 5 App conflict blocks .app ONLY, never .cli
+        let rowsAppConflictOnly: [DiagnosticProbeResult] = DiagnosticProbeID.allCases.map { probe in
+            if probe == .singleInstance {
+                return DiagnosticProbeResult(
+                    probe: .singleInstance,
+                    severity: .fail,
+                    summary: "App conflict",
+                    blockReason: .originalAppRunning,
+                    targetReadiness: DiagnosticTargetReadiness(
+                        app: .fail(.originalAppRunning),
+                        cli: .pass
+                    )
+                )
+            }
+            return DiagnosticProbeResult(probe: probe, severity: .pass, summary: "ok")
+        }
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: rowsAppConflictOnly, for: .app) == .blocked(.originalAppRunning))
+        #expect(NetworkDiagnosticsMachine.reduceVerdict(from: rowsAppConflictOnly, for: .cli) == .ready)
+    }
 }
