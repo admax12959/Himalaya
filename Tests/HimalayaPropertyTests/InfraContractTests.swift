@@ -1761,15 +1761,19 @@ struct InfraContractTests {
         #expect(cancelledResult.exitCode != 0)
 
         // 3. Synchronous runSync also converges in bounded time under grandchild pipe inheritance
-        let t2 = ContinuousClock.now
-        let syncResult = await Task.detached(priority: .userInitiated) {
-            AsyncProcessRunner.runSync(
-                executable: shURL,
-                arguments: ["-c", "sleep 30 & echo sync-started"],
-                timeout: .milliseconds(250)
-            )
-        }.value
-        let syncElapsed = t2.duration(to: .now)
+        //    (dispatched onto a non-cooperative GCD queue so it never blocks Swift's cooperative pool)
+        let (syncResult, syncElapsed): (SubprocessOutput, Duration) = await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                let start = ContinuousClock.now
+                let output = AsyncProcessRunner.runSync(
+                    executable: shURL,
+                    arguments: ["-c", "sleep 30 & echo sync-started"],
+                    timeout: .milliseconds(250)
+                )
+                let elapsed = start.duration(to: .now)
+                continuation.resume(returning: (output, elapsed))
+            }
+        }
         #expect(syncElapsed < .seconds(3), "Expected bounded runSync teardown (< 3s), got \(syncElapsed)")
         #expect(syncResult.timedOut)
         #expect(syncResult.exitCode == -1)

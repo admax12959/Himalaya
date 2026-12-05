@@ -155,7 +155,7 @@ private func makeSampleRelease(tag: String = "v9.9.9", version: AppSemanticVersi
     )
 }
 
-@Suite("ViewModel & Controller Real Behavioral Tests")
+@Suite("ViewModel & Controller Real Behavioral Tests", .serialized)
 struct ViewModelBehaviorTests {
 
     // MARK: - 1. AppPreferencesController Launch-at-Login Rollback

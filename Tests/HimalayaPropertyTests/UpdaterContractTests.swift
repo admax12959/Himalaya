@@ -6,8 +6,68 @@ import Testing
 import HimalayaCore
 import HimalayaInfra
 
-@Suite("UpdaterContractTests")
+@Suite("UpdaterContractTests", .serialized)
 struct UpdaterContractTests {
+
+    private static func runOffCooperativePool<T: Sendable>(
+        _ work: @escaping @Sendable () throws -> T
+    ) async throws -> T {
+        try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                do {
+                    continuation.resume(returning: try work())
+                } catch {
+                    continuation.resume(throwing: error)
+                }
+            }
+        }
+    }
+
+    private static func runOffCooperativePool<T: Sendable>(
+        _ work: @escaping @Sendable () -> T
+    ) async -> T {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.global(qos: .userInitiated).async {
+                continuation.resume(returning: work())
+            }
+        }
+    }
+
+    private final class BlockingBackgroundJob<T: Sendable>: @unchecked Sendable {
+        private let lock = OSAllocatedUnfairLock<(result: T?, continuation: CheckedContinuation<T, Never>?)>(
+            initialState: (nil, nil)
+        )
+
+        init(_ work: @escaping @Sendable () -> T) {
+            DispatchQueue.global(qos: .userInitiated).async { [self] in
+                let output = work()
+                let pending = lock.withLock { state -> CheckedContinuation<T, Never>? in
+                    state.result = output
+                    let cont = state.continuation
+                    state.continuation = nil
+                    return cont
+                }
+                pending?.resume(returning: output)
+            }
+        }
+
+        var value: T {
+            get async {
+                await withCheckedContinuation { continuation in
+                    let ready = lock.withLock { state -> T? in
+                        if let result = state.result {
+                            return result
+                        }
+                        state.continuation = continuation
+                        return nil
+                    }
+                    if let ready {
+                        continuation.resume(returning: ready)
+                    }
+                }
+            }
+        }
+    }
 
     // MARK: - AppSemanticVersion
 
@@ -1158,7 +1218,7 @@ struct UpdaterContractTests {
     // MARK: - Anti-TOCTOU Integrity Manifest & Sync-On-Quit Atomic Swap
 
     @Test("Bundle integrity manifest detects 1-byte tampering, injected dylibs, and symlinks; sync-on-quit validates real signatures, enforces monotonicity, and swaps atomically")
-    func bundleIntegrityManifestAndSyncSwapOnQuit() throws {
+    func bundleIntegrityManifestAndSyncSwapOnQuit() async throws {
         let fm = FileManager.default
         let tempDir = fm.temporaryDirectory.appendingPathComponent("himalaya-manifest-test-\(UUID().uuidString)", isDirectory: true)
         try fm.createDirectory(at: tempDir, withIntermediateDirectories: true)
@@ -1240,13 +1300,16 @@ struct UpdaterContractTests {
             dmgSHA256: String(repeating: "a", count: 64),
             criticalFileHashes: manifestHashes
         )
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: unsignedManifest,
-            stagedAppURL: unsignedStagedApp,
-            stagingRootURL: unsignedStagingDir,
-            currentBundleURL: unsignedLiveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let unsignedSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: unsignedManifest,
+                stagedAppURL: unsignedStagedApp,
+                stagingRootURL: unsignedStagingDir,
+                currentBundleURL: unsignedLiveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(!unsignedSwapped)
         #expect(try Data(contentsOf: unsignedLiveApp.appendingPathComponent("Contents/MacOS/Himalaya")) == Data("old-bin".utf8))
         #expect(fm.fileExists(atPath: unsignedStagingDir.path))
 
@@ -1256,13 +1319,13 @@ struct UpdaterContractTests {
         let stagedApp = stagingDir.appendingPathComponent("bundles/v0.5.2-test/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: stagedApp.deletingLastPathComponent(), withIntermediateDirectories: true)
 
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: liveApp,
             version: "0.5.1",
             bundleIdentifier: "dev.himalaya.macos",
             tempWorkDir: tempDir
         )
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: stagedApp,
             version: "0.5.2",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1278,20 +1341,26 @@ struct UpdaterContractTests {
         )
 
         // 3a. Same version (0.5.2 vs v0.5.2) and downgrade (0.5.3 vs v0.5.2) MUST be rejected fail-closed
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: signedManifest,
-            stagedAppURL: stagedApp,
-            stagingRootURL: stagingDir,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.2"
-        ))
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: signedManifest,
-            stagedAppURL: stagedApp,
-            stagingRootURL: stagingDir,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.3"
-        ))
+        let sameVersionSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: signedManifest,
+                stagedAppURL: stagedApp,
+                stagingRootURL: stagingDir,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.2"
+            )
+        }
+        #expect(!sameVersionSwapped)
+        let downgradeSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: signedManifest,
+                stagedAppURL: stagedApp,
+                stagingRootURL: stagingDir,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.3"
+            )
+        }
+        #expect(!downgradeSwapped)
         let untouchedPlist = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
         #expect(untouchedPlist.contains("<string>0.5.1</string>"))
         #expect(fm.fileExists(atPath: stagedApp.path))
@@ -1303,13 +1372,15 @@ struct UpdaterContractTests {
             try fm.attributesOfItem(atPath: liveApp.path)[.modificationDate] as? Date
         )
 
-        let swapped = GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: signedManifest,
-            stagedAppURL: stagedApp,
-            stagingRootURL: stagingDir,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        )
+        let swapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: signedManifest,
+                stagedAppURL: stagedApp,
+                stagingRootURL: stagingDir,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
         #expect(swapped)
         #expect(!fm.fileExists(atPath: stagingDir.path))
         let replacedPlist = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
@@ -1321,7 +1392,7 @@ struct UpdaterContractTests {
     }
 
     @Test("Sync-on-quit signature verification enforces <= 3.0s timeout budget, accepts valid same-origin ad-hoc bundles, and fails closed on tampered binary/resources or identity mismatch")
-    func syncOnQuitSignatureBudgetAndFailClosedContracts() throws {
+    func syncOnQuitSignatureBudgetAndFailClosedContracts() async throws {
         // 1. Explicit timeout budget guard: prevents regression back to 5s + 3s + 3s = 11s serial blocking
         #expect(GitHubReleaseUpdater.syncCodeSignatureVerificationTimeoutSeconds > 0)
         #expect(GitHubReleaseUpdater.syncCodeSignatureVerificationTimeoutSeconds <= 3.0)
@@ -1332,7 +1403,7 @@ struct UpdaterContractTests {
         defer { try? fm.removeItem(at: tempDir) }
 
         let liveApp = tempDir.appendingPathComponent("Himalaya.app", isDirectory: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: liveApp,
             version: "0.5.1",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1344,7 +1415,7 @@ struct UpdaterContractTests {
         let binTamperRoot = tempDir.appendingPathComponent("staged-bin-tamper", isDirectory: true)
         let binTamperApp = binTamperRoot.appendingPathComponent("bundles/v0.5.2-bin/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: binTamperApp.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: binTamperApp,
             version: "0.5.2",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1356,8 +1427,10 @@ struct UpdaterContractTests {
         binaryBytes[4096] ^= 0x55
         try binaryBytes.write(to: tamperedBinaryURL)
 
-        #expect {
-            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: binTamperApp, currentBundleURL: liveApp)
+        await #expect {
+            try await Self.runOffCooperativePool {
+                try GitHubReleaseUpdater.verifyCodeSignatureSync(of: binTamperApp, currentBundleURL: liveApp)
+            }
         } throws: { error in
             if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
             return false
@@ -1368,13 +1441,16 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.2-bin/Himalaya.app",
             criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: binTamperApp)
         )
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: binTamperManifest,
-            stagedAppURL: binTamperApp,
-            stagingRootURL: binTamperRoot,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let binTamperSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: binTamperManifest,
+                stagedAppURL: binTamperApp,
+                stagingRootURL: binTamperRoot,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(!binTamperSwapped)
         #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
         #expect(fm.fileExists(atPath: binTamperRoot.path))
 
@@ -1382,7 +1458,7 @@ struct UpdaterContractTests {
         let resTamperRoot = tempDir.appendingPathComponent("staged-res-tamper", isDirectory: true)
         let resTamperApp = resTamperRoot.appendingPathComponent("bundles/v0.5.2-res/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: resTamperApp.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: resTamperApp,
             version: "0.5.2",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1392,8 +1468,10 @@ struct UpdaterContractTests {
         let originalPayload = try Data(contentsOf: payloadURL)
         try Data("tampered-resource-payload".utf8).write(to: payloadURL)
 
-        #expect {
-            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: resTamperApp, currentBundleURL: liveApp)
+        await #expect {
+            try await Self.runOffCooperativePool {
+                try GitHubReleaseUpdater.verifyCodeSignatureSync(of: resTamperApp, currentBundleURL: liveApp)
+            }
         } throws: { error in
             if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
             return false
@@ -1404,21 +1482,26 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.2-res/Himalaya.app",
             criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: resTamperApp)
         )
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: resTamperManifest,
-            stagedAppURL: resTamperApp,
-            stagingRootURL: resTamperRoot,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let resTamperSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: resTamperManifest,
+                stagedAppURL: resTamperApp,
+                stagingRootURL: resTamperRoot,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(!resTamperSwapped)
         #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
 
         // Restore payload and inject an unsealed extra resource file
         try originalPayload.write(to: payloadURL)
         let unsealedExtra = resTamperApp.appendingPathComponent("Contents/Resources/injected.txt")
         try Data("unsealed".utf8).write(to: unsealedExtra)
-        #expect {
-            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: resTamperApp, currentBundleURL: liveApp)
+        await #expect {
+            try await Self.runOffCooperativePool {
+                try GitHubReleaseUpdater.verifyCodeSignatureSync(of: resTamperApp, currentBundleURL: liveApp)
+            }
         } throws: { error in
             if case GitHubReleaseUpdaterError.codeSignatureVerificationFailed = error { return true }
             return false
@@ -1429,29 +1512,34 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.2-res/Himalaya.app",
             criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: resTamperApp)
         )
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: unsealedManifest,
-            stagedAppURL: resTamperApp,
-            stagingRootURL: resTamperRoot,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let unsealedSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: unsealedManifest,
+                stagedAppURL: resTamperApp,
+                stagingRootURL: resTamperRoot,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(!unsealedSwapped)
         #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
 
         // 4. Signing origin / BundleID mismatch (validly signed bundle with foreign BundleID)
         let foreignRoot = tempDir.appendingPathComponent("staged-foreign", isDirectory: true)
         let foreignApp = foreignRoot.appendingPathComponent("bundles/v0.5.2-foreign/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: foreignApp.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: foreignApp,
             version: "0.5.2",
             bundleIdentifier: "com.attacker.himalaya",
             tempWorkDir: tempDir
         )
-        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+        await #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
             "Bundle identifier mismatch: expected dev.himalaya.macos, got com.attacker.himalaya"
         )) {
-            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: foreignApp, currentBundleURL: liveApp)
+            try await Self.runOffCooperativePool {
+                try GitHubReleaseUpdater.verifyCodeSignatureSync(of: foreignApp, currentBundleURL: liveApp)
+            }
         }
         let foreignManifest = StagedUpdateManifest(
             release: makeSampleRelease(tag: "v0.5.2"),
@@ -1459,48 +1547,55 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.2-foreign/Himalaya.app",
             criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: foreignApp)
         )
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: foreignManifest,
-            stagedAppURL: foreignApp,
-            stagingRootURL: foreignRoot,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let foreignSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: foreignManifest,
+                stagedAppURL: foreignApp,
+                stagingRootURL: foreignRoot,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(!foreignSwapped)
         #expect(try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: liveApp) == originalLiveHashes)
 
         // 5. Sealed Identifier vs Info.plist CFBundleIdentifier mismatch must fail closed
         let mismatchedSealApp = tempDir.appendingPathComponent("MismatchedSeal.app", isDirectory: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: mismatchedSealApp,
             version: "0.5.2",
             bundleIdentifier: "dev.himalaya.macos",
             tempWorkDir: tempDir
         )
-        let resignResult = AsyncProcessRunner.runSync(
+        let resignResult = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: "/usr/bin/codesign"),
             arguments: ["--force", "--sign", "-", "--identifier", "com.evil.sealed", mismatchedSealApp.path],
             timeout: .seconds(20)
         )
         #expect(resignResult.exitCode == 0, "codesign re-sign failed: \(resignResult.stderr)")
-        #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
+        await #expect(throws: GitHubReleaseUpdaterError.codeSignatureVerificationFailed(
             "Sealed codesign Identifier (com.evil.sealed) does not match Info.plist CFBundleIdentifier (dev.himalaya.macos)"
         )) {
-            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: mismatchedSealApp, currentBundleURL: liveApp)
+            try await Self.runOffCooperativePool {
+                try GitHubReleaseUpdater.verifyCodeSignatureSync(of: mismatchedSealApp, currentBundleURL: liveApp)
+            }
         }
 
         // 6. Valid same-origin ad-hoc bundle passes in-process verification quickly and swaps atomically
         let validRoot = tempDir.appendingPathComponent("staged-valid", isDirectory: true)
         let validApp = validRoot.appendingPathComponent("bundles/v0.5.2-valid/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: validApp.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: validApp,
             version: "0.5.2",
             bundleIdentifier: "dev.himalaya.macos",
             tempWorkDir: tempDir
         )
-        let clock = ContinuousClock()
-        let elapsed = try clock.measure {
-            try GitHubReleaseUpdater.verifyCodeSignatureSync(of: validApp, currentBundleURL: liveApp)
+        let elapsed = try await Self.runOffCooperativePool {
+            let clock = ContinuousClock()
+            return try clock.measure {
+                try GitHubReleaseUpdater.verifyCodeSignatureSync(of: validApp, currentBundleURL: liveApp)
+            }
         }
         #expect(
             elapsed < .seconds(GitHubReleaseUpdater.syncCodeSignatureVerificationTimeoutSeconds),
@@ -1513,13 +1608,16 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.2-valid/Himalaya.app",
             criticalFileHashes: try GitHubReleaseUpdater.computeBundleIntegrityManifest(at: validApp)
         )
-        #expect(GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: validManifest,
-            stagedAppURL: validApp,
-            stagingRootURL: validRoot,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let validSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: validManifest,
+                stagedAppURL: validApp,
+                stagingRootURL: validRoot,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(validSwapped)
         let swappedPlist = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
         #expect(swappedPlist.contains("<string>0.5.2</string>"))
         #expect(!fm.fileExists(atPath: validRoot.path))
@@ -1534,7 +1632,7 @@ struct UpdaterContractTests {
 
         // 1. Sequential duplicate swap + lock release on failed verification + cross-path relaunch block
         let liveApp = tempDir.appendingPathComponent("Himalaya.app", isDirectory: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: liveApp,
             version: "0.5.1",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1544,7 +1642,7 @@ struct UpdaterContractTests {
         let stagingDir1 = tempDir.appendingPathComponent("staged-1", isDirectory: true)
         let stagedApp1 = stagingDir1.appendingPathComponent("bundles/v0.5.2/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: stagedApp1.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: stagedApp1,
             version: "0.5.2",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1561,13 +1659,16 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.2/Himalaya.app",
             criticalFileHashes: brokenHashes
         )
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: brokenManifest,
-            stagedAppURL: stagedApp1,
-            stagingRootURL: stagingDir1,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let brokenSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: brokenManifest,
+                stagedAppURL: stagedApp1,
+                stagingRootURL: stagingDir1,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(!brokenSwapped)
 
         // 1b. First valid swap succeeds and permanently claims `liveApp.path` for this process
         let validManifest1 = StagedUpdateManifest(
@@ -1576,13 +1677,16 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.2/Himalaya.app",
             criticalFileHashes: hashes1
         )
-        #expect(GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: validManifest1,
-            stagedAppURL: stagedApp1,
-            stagingRootURL: stagingDir1,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.1"
-        ))
+        let firstSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: validManifest1,
+                stagedAppURL: stagedApp1,
+                stagingRootURL: stagingDir1,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.1"
+            )
+        }
+        #expect(firstSwapped)
         let swappedPlist1 = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
         #expect(swappedPlist1.contains("<string>0.5.2</string>"))
 
@@ -1590,7 +1694,7 @@ struct UpdaterContractTests {
         let stagingDir2 = tempDir.appendingPathComponent("staged-2", isDirectory: true)
         let stagedApp2 = stagingDir2.appendingPathComponent("bundles/v0.5.3/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: stagedApp2.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: stagedApp2,
             version: "0.5.3",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1603,13 +1707,16 @@ struct UpdaterContractTests {
             stagedAppRelativePath: "bundles/v0.5.3/Himalaya.app",
             criticalFileHashes: hashes2
         )
-        #expect(!GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
-            manifest: validManifest2,
-            stagedAppURL: stagedApp2,
-            stagingRootURL: stagingDir2,
-            currentBundleURL: liveApp,
-            currentVersionString: "0.5.2"
-        ))
+        let secondSwapped = await Self.runOffCooperativePool {
+            GitHubReleaseUpdater.applyStagedUpdateSyncOnQuit(
+                manifest: validManifest2,
+                stagedAppURL: stagedApp2,
+                stagingRootURL: stagingDir2,
+                currentBundleURL: liveApp,
+                currentVersionString: "0.5.2"
+            )
+        }
+        #expect(!secondSwapped)
         let stillV052 = try String(contentsOf: liveApp.appendingPathComponent("Contents/Info.plist"), encoding: .utf8)
         #expect(stillV052.contains("<string>0.5.2</string>"))
         #expect(fm.fileExists(atPath: stagedApp2.path))
@@ -1632,7 +1739,7 @@ struct UpdaterContractTests {
 
         // 2. Concurrent sync-on-quit swaps targeting a separate isolated `targetAppURL` must allow strictly 1 swap
         let concurrentLiveApp = tempDir.appendingPathComponent("ConcurrentHimalaya.app", isDirectory: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: concurrentLiveApp,
             version: "0.5.1",
             bundleIdentifier: "dev.himalaya.macos",
@@ -1642,7 +1749,7 @@ struct UpdaterContractTests {
         let raceDirA = tempDir.appendingPathComponent("race-a", isDirectory: true)
         let raceAppA = raceDirA.appendingPathComponent("bundles/v0.5.2/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: raceAppA.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(at: raceAppA, version: "0.5.2", bundleIdentifier: "dev.himalaya.macos", tempWorkDir: tempDir)
+        try await makeSignedMinimalApp(at: raceAppA, version: "0.5.2", bundleIdentifier: "dev.himalaya.macos", tempWorkDir: tempDir)
         let raceManifestA = StagedUpdateManifest(
             release: makeSampleRelease(tag: "v0.5.2"),
             dmgSHA256: String(repeating: "d", count: 64),
@@ -1653,7 +1760,7 @@ struct UpdaterContractTests {
         let raceDirB = tempDir.appendingPathComponent("race-b", isDirectory: true)
         let raceAppB = raceDirB.appendingPathComponent("bundles/v0.5.3/Himalaya.app", isDirectory: true)
         try fm.createDirectory(at: raceAppB.deletingLastPathComponent(), withIntermediateDirectories: true)
-        try makeSignedMinimalApp(at: raceAppB, version: "0.5.3", bundleIdentifier: "dev.himalaya.macos", tempWorkDir: tempDir)
+        try await makeSignedMinimalApp(at: raceAppB, version: "0.5.3", bundleIdentifier: "dev.himalaya.macos", tempWorkDir: tempDir)
         let raceManifestB = StagedUpdateManifest(
             release: makeSampleRelease(tag: "v0.5.3"),
             dmgSHA256: String(repeating: "e", count: 64),
@@ -1826,7 +1933,7 @@ struct UpdaterContractTests {
 
         // 4. verifyCodeSignature / extractSigningMetadata fail-closed when currentBundleURL is missing or unsigned
         let signedCandidate = tempDir.appendingPathComponent("SignedCandidate.app", isDirectory: true)
-        try makeSignedMinimalApp(
+        try await makeSignedMinimalApp(
             at: signedCandidate,
             version: "0.5.2",
             bundleIdentifier: "dev.himalaya.macos",
@@ -2544,7 +2651,7 @@ struct UpdaterContractTests {
         let (socksFD, socksPort) = try makeLoopbackListener()
         defer { _ = Darwin.close(socksFD) }
 
-        let socksServerTask = Task.detached(priority: .userInitiated) { () -> (greeting: [UInt8], connectRequest: [UInt8], tlsHeader: [UInt8]) in
+        let socksServerTask = BlockingBackgroundJob { () -> (greeting: [UInt8], connectRequest: [UInt8], tlsHeader: [UInt8]) in
             let client = Self.acceptWithTimeout(fd: socksFD, timeoutMs: 3000)
             guard client >= 0 else { return ([], [], []) }
             defer { _ = Darwin.close(client) }
@@ -2625,7 +2732,7 @@ struct UpdaterContractTests {
         let (httpFD, httpPort) = try makeLoopbackListener()
         defer { _ = Darwin.close(httpFD) }
 
-        let httpServerTask = Task.detached(priority: .userInitiated) { () -> (connectLine: String, tlsHeader: [UInt8]) in
+        let httpServerTask = BlockingBackgroundJob { () -> (connectLine: String, tlsHeader: [UInt8]) in
             let client = Self.acceptWithTimeout(fd: httpFD, timeoutMs: 3000)
             guard client >= 0 else { return ("", []) }
             defer { _ = Darwin.close(client) }
@@ -2676,7 +2783,7 @@ struct UpdaterContractTests {
         // 3. downloadFileLimited(route: .appProxy) also routes through loopback SOCKS5 and cleans up partial file on fail-closed error
         let (dlFD, dlPort) = try makeLoopbackListener()
         defer { _ = Darwin.close(dlFD) }
-        let dlServerTask = Task.detached(priority: .userInitiated) { () -> [UInt8] in
+        let dlServerTask = BlockingBackgroundJob { () -> [UInt8] in
             let client = Self.acceptWithTimeout(fd: dlFD, timeoutMs: 3000)
             guard client >= 0 else { return [] }
             defer { _ = Darwin.close(client) }
@@ -2723,7 +2830,7 @@ struct UpdaterContractTests {
         // 4. IPv6 loopback proxy host ([::1]) routes strictly through ::1 SOCKS5 listener
         let (v6FD, v6Port) = try makeIPv6LoopbackListener()
         defer { _ = Darwin.close(v6FD) }
-        let v6ServerTask = Task.detached(priority: .userInitiated) { () -> [UInt8] in
+        let v6ServerTask = BlockingBackgroundJob { () -> [UInt8] in
             let client = Self.acceptWithTimeout(fd: v6FD, timeoutMs: 3000)
             guard client >= 0 else { return [] }
             defer { _ = Darwin.close(client) }
@@ -2822,14 +2929,15 @@ struct UpdaterContractTests {
         )
         #expect(proxyOnlyDeadOutcome == .blockedFailClosed)
 
-        // Start a real loopback SOCKS5 responder -> next resolve probes live and immediately routes via SOCKS5
+        // Start a real loopback SOCKS5 responder off the cooperative pool -> next resolve probes live and immediately routes via SOCKS5
         let (liveFD, livePort) = try makeLoopbackListener()
-        var acceptTimeout = timeval(tv_sec: 1, tv_usec: 0)
-        _ = setsockopt(liveFD, SOL_SOCKET, SO_RCVTIMEO, &acceptTimeout, socklen_t(MemoryLayout<timeval>.size))
-        let liveAcceptTask = Task.detached(priority: .userInitiated) {
-            for _ in 0..<2 {
-                let client = Darwin.accept(liveFD, nil, nil)
-                guard client >= 0 else { break }
+        let stopAccepting = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let liveAcceptTask = BlockingBackgroundJob {
+            var handled = 0
+            while handled < 2, !stopAccepting.withLock({ $0 }) {
+                let client = Self.acceptWithTimeout(fd: liveFD, timeoutMs: 150)
+                guard client >= 0 else { continue }
+                handled += 1
                 var tv = timeval(tv_sec: 1, tv_usec: 0)
                 _ = setsockopt(client, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
                 var buf = [UInt8](repeating: 0, count: 16)
@@ -2857,6 +2965,7 @@ struct UpdaterContractTests {
         #expect(autoLiveOutcome == .route(.appProxy(liveConfig, transport: .socks5), fallbackNote: nil))
 
         // Stop the loopback proxy -> next resolve must NOT trust stale healthy state and must fail closed under .appProxyOnly
+        stopAccepting.withLock { $0 = true }
         _ = Darwin.close(liveFD)
         await liveAcceptTask.value
         let afterStopFailClosed = await AppUpdateRouteCoordinator.resolve(
@@ -3257,7 +3366,7 @@ struct UpdaterContractTests {
         version: String,
         bundleIdentifier: String,
         tempWorkDir: URL
-    ) throws {
+    ) async throws {
         let fm = FileManager.default
         let contentsDir = appURL.appendingPathComponent("Contents", isDirectory: true)
         let macOSDir = contentsDir.appendingPathComponent("MacOS", isDirectory: true)
@@ -3293,7 +3402,7 @@ struct UpdaterContractTests {
         try Data("int main(void) { return 0; }\n".utf8).write(to: srcFile)
 
         let binaryURL = macOSDir.appendingPathComponent("Himalaya")
-        let compileResult = AsyncProcessRunner.runSync(
+        let compileResult = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: "/usr/bin/clang"),
             arguments: ["-O0", srcFile.path, "-o", binaryURL.path],
             timeout: .seconds(20)
@@ -3301,7 +3410,7 @@ struct UpdaterContractTests {
         #expect(compileResult.exitCode == 0, "clang failed: \(compileResult.stderr)")
         try fm.setAttributes([.posixPermissions: 0o755], ofItemAtPath: binaryURL.path)
 
-        let signResult = AsyncProcessRunner.runSync(
+        let signResult = await AsyncProcessRunner.run(
             executable: URL(fileURLWithPath: "/usr/bin/codesign"),
             arguments: ["--force", "--sign", "-", "--identifier", bundleIdentifier, appURL.path],
             timeout: .seconds(20)
