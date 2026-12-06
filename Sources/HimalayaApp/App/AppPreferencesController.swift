@@ -18,6 +18,7 @@ public final class AppPreferencesController {
             guard appearance != oldValue else { return }
             persist()
             applyAppearanceIfNeeded()
+            onStatusBarPresentationChanged?()
         }
     }
 
@@ -32,6 +33,7 @@ public final class AppPreferencesController {
         didSet {
             guard language != oldValue else { return }
             persist()
+            onStatusBarPresentationChanged?()
         }
     }
 
@@ -117,6 +119,7 @@ public final class AppPreferencesController {
 
     @ObservationIgnored public let paths: AppSupportPaths
     @ObservationIgnored public var onMenuBarEnabledChanged: ((Bool) -> Void)?
+    @ObservationIgnored public var onStatusBarPresentationChanged: (() -> Void)?
     @ObservationIgnored public var onUpdatePreferencesChanged: (() -> Void)?
     @ObservationIgnored public var onUsageRefreshIntervalChanged: ((UsageRefreshInterval) -> Void)?
     @ObservationIgnored public var onProxyMonitorIntervalChanged: ((ProxyMonitorInterval) -> Void)?

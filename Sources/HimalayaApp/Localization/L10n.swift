@@ -105,6 +105,8 @@ public struct L10n: Sendable, Equatable {
     public var menuBarAntigravityNotInstalled: String { t(en: "Not installed", zhHans: "未检测到安装", zhHant: "未偵測到安裝", ja: "未インストール", de: "Nicht installiert") }
     public var menuBarTestProxy: String { t(en: "Test", zhHans: "测速", zhHant: "測速", ja: "テスト", de: "Testen") }
     public var menuBarTestingProxy: String { t(en: "Testing…", zhHans: "测速中…", zhHant: "測速中…", ja: "確認中…", de: "Prüfe…") }
+    public var menuBarTimezoneShortTitle: String { t(en: "Timezone", zhHans: "时区", zhHant: "時區", ja: "時差", de: "Zeitzone") }
+    public var menuBarTimezoneAlignedShort: String { t(en: "Aligned", zhHans: "一致", zhHant: "一致", ja: "一致", de: "Gleich") }
 
     public func menuBarAntigravityRunning(pid: Int32) -> String {
         t(

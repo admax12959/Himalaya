@@ -135,6 +135,9 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         preferencesController.onMenuBarEnabledChanged = { [weak self] enabled in
             self?.handleMenuBarPreferenceChanged(enabled)
         }
+        preferencesController.onStatusBarPresentationChanged = { [weak controller] in
+            controller?.handlePreferencesPresentationChanged()
+        }
 
         syncPresentationImmediately()
     }
