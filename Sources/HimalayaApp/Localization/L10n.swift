@@ -2933,16 +2933,18 @@ public struct L10n: Sendable, Equatable {
     public var sentinelTargetEnableExistingPreset: String { t(en: "Enable Preset", zhHans: "一键启用预置", zhHant: "一鍵啟用預設", ja: "プリセットを有効化", de: "Vorlage aktivieren") }
     public var sentinelTargetEditHelp: String { t(en: "Edit custom target", zhHans: "编辑自定义探测点", zhHant: "編輯自訂探測點", ja: "カスタム計測先を編集", de: "Eigenes Ziel bearbeiten") }
 
-    // MARK: - V2 3D Route Globe & Minimalist Proxy Config
+    // MARK: - 2D Vector Route Map & Minimalist Proxy Config
 
     public var globeReplayAction: String { t(en: "Replay", zhHans: "重放", zhHant: "重放", ja: "再生", de: "Abspielen") }
-    public var globeReplayHelp: String { t(en: "Replay route arc animation", zhHans: "重放链路轨迹动画", zhHant: "重放鏈路軌跡動畫", ja: "経路軌跡アニメーションを再生", de: "Routenverlauf erneut abspielen") }
-    public var globeIdealArcAction: String { t(en: "Ideal", zhHans: "理想弧", zhHant: "理想弧", ja: "最短弧", de: "Ideal") }
-    public var globeIdealArcHelp: String { t(en: "Toggle shortest great-circle reference arc", zhHans: "切换起点到终点最短球面弧对比", zhHant: "切換起點到終點最短球面弧對比", ja: "最短大圏コースの比較表示を切替", de: "Kürzesten Großkreis zum Vergleich umschalten") }
+    public var globeReplayHelp: String { t(en: "Replay route path animation", zhHans: "重放链路轨迹动画", zhHant: "重放鏈路軌跡動畫", ja: "経路軌跡アニメーションを再生", de: "Routenverlauf erneut abspielen") }
+    public var globeIdealArcAction: String { t(en: "Ideal", zhHans: "理想路径", zhHant: "理想路徑", ja: "最短経路", de: "Ideal") }
+    public var globeIdealArcHelp: String { t(en: "Toggle shortest great-circle reference path", zhHans: "切换起点到终点最短大圆路径对比", zhHant: "切換起點到終點最短大圓路徑對比", ja: "最短大圏ルートの比較表示を切替", de: "Kürzeste Großkreis-Referenzroute umschalten") }
     public var globeCenterAction: String { t(en: "Center", zhHans: "居中", zhHant: "置中", ja: "中央", de: "Zentrieren") }
-    public var globeCenterHelp: String { t(en: "Reset view to route center", zhHans: "居中回到当前链路视角", zhHant: "置中回到目前鏈路視角", ja: "経路の中心に視点を戻す", de: "Ansicht auf Routenmitte zentrieren") }
-    public var routeZoomInHelp: String { t(en: "Zoom in globe", zhHans: "放大地球视图", zhHant: "放大地球檢視", ja: "地球を拡大", de: "Globus vergrößern") }
-    public var routeZoomOutHelp: String { t(en: "Zoom out globe", zhHans: "缩小地球视图", zhHant: "縮小地球檢視", ja: "地球を縮小", de: "Globus verkleinern") }
+    public var globeCenterHelp: String { t(en: "Reset map view to fit route", zhHans: "居中回到当前链路地图视角", zhHant: "置中回到目前鏈路地圖視角", ja: "経路全体が収まる地図視点に戻す", de: "Kartenansicht auf Route zentrieren") }
+    public var routeZoomInHelp: String { t(en: "Zoom in map", zhHans: "放大地图视图", zhHant: "放大地圖檢視", ja: "地図を拡大", de: "Karte vergrößern") }
+    public var routeZoomOutHelp: String { t(en: "Zoom out map", zhHans: "缩小地图视图", zhHant: "縮小地圖檢視", ja: "地図を縮小", de: "Karte verkleinern") }
+    public var routeScrollZoomHint: String { t(en: "Hold ⌘ and scroll to zoom", zhHans: "按住 ⌘ 滚动以缩放", zhHant: "按住 ⌘ 捲動以縮放", ja: "⌘ を押しながらスクロールで拡大・縮小", de: "⌘ gedrückt halten zum Zoomen") }
+    public var routeMapAccessibilityTitle: String { t(en: "Route Map", zhHans: "链路地图", zhHant: "鏈路地圖", ja: "ルートマップ", de: "Routenkarte") }
 
     public var routeTableColIPShort: String { "IP" }
     public var routeTableColLocation: String { t(en: "Location / ASN", zhHans: "地点 / ASN", zhHant: "地點 / ASN", ja: "場所 / ASN", de: "Ort / ASN") }

@@ -1,6 +1,8 @@
+import AppKit
 import Darwin
 import Foundation
 import os
+import SwiftUI
 import Testing
 import HimalayaCore
 import HimalayaDesign
@@ -1689,5 +1691,592 @@ struct ViewModelBehaviorTests {
             let bypassIssues = bypassCfg.antigravityLaunchValidationIssues()
             #expect(!bypassIssues.isEmpty, "Expected wildcard bypass \(wildcardBypass) to be rejected")
         }
+    }
+
+    // MARK: - 9. RouteMapView Scheme C Offscreen Render & Adversarial Contracts
+
+    @Test("RouteMapView Scheme C offscreen renders Light & Dark across trans-Pacific, extreme 5-hop, regional, and detour topologies with ConcentricCard context")
+    @MainActor
+    func routeMapViewOffscreenRenderContract() throws {
+        _ = NSApplication.shared
+        let l10n = L10n(.zhHans)
+
+        let sha = GlobeCoordinate(lon: 121.4737, lat: 31.2304)
+        let hkg = GlobeCoordinate(lon: 114.1694, lat: 22.3193)
+        let sin = GlobeCoordinate(lon: 103.8198, lat: 1.3521)
+        let nrt = GlobeCoordinate(lon: 139.6503, lat: 35.6762)
+        let sjc = GlobeCoordinate(lon: -121.8863, lat: 37.3382)
+        let lax = GlobeCoordinate(lon: -118.2437, lat: 34.0522)
+        let phx = GlobeCoordinate(lon: -112.0740, lat: 33.4484)
+        let fra = GlobeCoordinate(lon: 8.6821, lat: 50.1109)
+
+        let transPacificNodes: [RouteMapNode] = [
+            RouteMapNode(
+                id: "hop-1",
+                hopNumber: 1,
+                coordinate: sha,
+                label: "上海",
+                airportCode: "PVG",
+                countryCode: "CN",
+                carrierTag: "CN2 GIA",
+                rttMs: 12,
+                isOrigin: true
+            ),
+            RouteMapNode(
+                id: "hop-2",
+                hopNumber: 2,
+                coordinate: nrt,
+                label: "东京",
+                airportCode: "NRT",
+                countryCode: "JP",
+                carrierTag: "CN2 GIA",
+                deltaRttMs: 28,
+                rttMs: 40,
+                distanceFromPrevKm: 1764
+            ),
+            RouteMapNode(
+                id: "hop-3",
+                hopNumber: 3,
+                coordinate: lax,
+                label: "洛杉矶",
+                airportCode: "LAX",
+                countryCode: "US",
+                carrierTag: "CN2 GIA",
+                deltaRttMs: 92,
+                rttMs: 132,
+                distanceFromPrevKm: 8815,
+                isDestination: true
+            )
+        ]
+
+        let extreme5HopNodes: [RouteMapNode] = [
+            RouteMapNode(
+                id: "s5-1",
+                hopNumber: 1,
+                coordinate: sha,
+                label: "上海",
+                airportCode: "PVG",
+                countryCode: "CN",
+                carrierTag: "CMIN2",
+                rttMs: 10,
+                isOrigin: true
+            ),
+            RouteMapNode(
+                id: "s5-2",
+                hopNumber: 2,
+                coordinate: hkg,
+                label: "香港",
+                airportCode: "HKG",
+                countryCode: "HK",
+                carrierTag: "CMIN2",
+                deltaRttMs: 22,
+                rttMs: 32,
+                distanceFromPrevKm: 1218
+            ),
+            RouteMapNode(
+                id: "s5-3",
+                hopNumber: 3,
+                coordinate: sin,
+                label: "新加坡",
+                airportCode: "SIN",
+                countryCode: "SG",
+                carrierTag: "NTT Global IP Network",
+                deltaRttMs: 35,
+                rttMs: 67,
+                distanceFromPrevKm: 2585
+            ),
+            RouteMapNode(
+                id: "s5-4",
+                hopNumber: 4,
+                coordinate: sjc,
+                label: "圣何塞",
+                airportCode: "SJC",
+                countryCode: "US",
+                carrierTag: "Telia / Arelion",
+                deltaRttMs: 129,
+                rttMs: 196,
+                distanceFromPrevKm: 13420,
+                isBottleneck: true
+            ),
+            RouteMapNode(
+                id: "s5-5",
+                hopNumber: 5,
+                coordinate: phx,
+                label: "菲尼克斯",
+                airportCode: "PHX",
+                countryCode: "US",
+                carrierTag: "Cloudflare",
+                deltaRttMs: 22,
+                rttMs: 218,
+                distanceFromPrevKm: 982,
+                isDestination: true
+            )
+        ]
+
+        let regionalNodes: [RouteMapNode] = [
+            RouteMapNode(
+                id: "reg-1",
+                hopNumber: 1,
+                coordinate: lax,
+                label: "洛杉矶",
+                airportCode: "LAX",
+                countryCode: "US",
+                rttMs: 8,
+                isOrigin: true
+            ),
+            RouteMapNode(
+                id: "reg-2",
+                hopNumber: 2,
+                coordinate: phx,
+                label: "菲尼克斯",
+                airportCode: "PHX",
+                countryCode: "US",
+                deltaRttMs: 14,
+                rttMs: 22,
+                distanceFromPrevKm: 574,
+                isDestination: true
+            )
+        ]
+
+        let detourNodes: [RouteMapNode] = [
+            RouteMapNode(
+                id: "det-1",
+                hopNumber: 1,
+                coordinate: sha,
+                label: "上海",
+                airportCode: "PVG",
+                countryCode: "CN",
+                rttMs: 14,
+                isOrigin: true
+            ),
+            RouteMapNode(
+                id: "det-2",
+                hopNumber: 2,
+                coordinate: fra,
+                label: "法兰克福",
+                airportCode: "FRA",
+                countryCode: "DE",
+                carrierTag: "163",
+                deltaRttMs: 158,
+                rttMs: 172,
+                distanceFromPrevKm: 8854,
+                isDetour: true,
+                isBottleneck: true
+            ),
+            RouteMapNode(
+                id: "det-3",
+                hopNumber: 3,
+                coordinate: lax,
+                label: "洛杉矶",
+                airportCode: "LAX",
+                countryCode: "US",
+                deltaRttMs: 144,
+                rttMs: 316,
+                distanceFromPrevKm: 9326,
+                isDestination: true,
+                isDetour: true
+            )
+        ]
+
+        let scenarios: [(name: String, nodes: [RouteMapNode], headline: String, metrics: String?, tone: RouteMapTone, palette: AccentPalette, isDark: Bool)] = [
+            ("transpacific-light.png", transPacificNodes, "直连优线", "132 ms · 10,579 km", .healthy, .alpenglow, false),
+            ("transpacific-dark.png", transPacificNodes, "直连优线", "132 ms · 10,579 km", .healthy, .alpenglow, true),
+            ("extreme-5hop-light.png", extreme5HopNodes, "中转拥塞", "218 ms · 18,205 km", .warning, .glacier, false),
+            ("extreme-5hop-dark.png", extreme5HopNodes, "中转拥塞", "218 ms · 18,205 km", .warning, .glacier, true),
+            ("regional-light.png", regionalNodes, "直连标准", "22 ms · 574 km", .healthy, .alpenglow, false),
+            ("detour-dark.png", detourNodes, "检测到绕路 · 1.7×", "316 ms · 18,180 km", .detour, .pine, true)
+        ]
+
+        let previewDirPath = ProcessInfo.processInfo.environment["HIMALAYA_MAP_PREVIEW_DIR"]
+        if let previewDirPath, !previewDirPath.isEmpty {
+            try FileManager.default.createDirectory(
+                at: URL(fileURLWithPath: previewDirPath, isDirectory: true),
+                withIntermediateDirectories: true
+            )
+        }
+
+        let size = CGSize(width: 860, height: 472)
+        for scenario in scenarios {
+            let colorScheme: ColorScheme = scenario.isDark ? .dark : .light
+            let theme = HimalayaTheme(palette: scenario.palette, colorScheme: colorScheme)
+            let root = VStack(alignment: .leading, spacing: 12) {
+                RouteMapView(
+                    nodes: scenario.nodes,
+                    verdictHeadline: scenario.headline,
+                    metricSummary: scenario.metrics,
+                    tone: scenario.tone,
+                    focusedHopNumber: nil,
+                    hoveredHopNumber: nil,
+                    isNarrow: false,
+                    isTracing: false,
+                    l10n: l10n,
+                    onSelectNode: { _ in }
+                )
+
+                // Contextual Himalaya ConcentricCard directly beneath to verify tonal harmony with app chrome
+                ConcentricCard {
+                    HStack(spacing: 12) {
+                        Text(verbatim: "#1")
+                            .font(.system(size: 11.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(HimalayaColor.textSecondary(scenario.isDark))
+                        Text(verbatim: scenario.nodes.first?.pinDisplayLabel ?? "")
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(HimalayaColor.textPrimary(scenario.isDark))
+                        Spacer(minLength: 8)
+                        HimalayaBadge(
+                            scenario.nodes.first?.carrierTag ?? "Direct",
+                            tone: scenario.tone == .detour ? .red : (scenario.tone == .warning ? .amber : .green),
+                            monospaced: true
+                        )
+                        Text(verbatim: scenario.metrics ?? "")
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(HimalayaColor.textSecondary(scenario.isDark))
+                    }
+                    .padding(.horizontal, 6)
+                    .frame(height: 36)
+                }
+            }
+            .padding(14)
+            .background(HimalayaColor.canvas(scenario.isDark))
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.himalayaTheme, theme)
+
+            let hosting = NSHostingView(rootView: root)
+            hosting.frame = CGRect(origin: .zero, size: size)
+            hosting.appearance = NSAppearance(named: scenario.isDark ? .darkAqua : .aqua)
+
+            let window = NSWindow(
+                contentRect: CGRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = hosting.appearance
+            window.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            // Pump one layout pass so onGeometryChange settles autoFitCamera before capture
+            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            hosting.layoutSubtreeIfNeeded()
+
+            let scale = 2
+            let rep = try #require(
+                NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: Int(size.width) * scale,
+                    pixelsHigh: Int(size.height) * scale,
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                )
+            )
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                ctx.imageInterpolation = .high
+                hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            window.contentView = nil
+            window.orderOut(nil)
+
+            // Anti-false-green: verify rendered bitmap has distinct colors across ocean, land tint, dot matrix, arc & HUD
+            var distinctSamples = Set<UInt32>()
+            for gx in stride(from: 60, to: rep.pixelsWide - 60, by: 90) {
+                for gy in stride(from: 60, to: rep.pixelsHigh - 60, by: 60) {
+                    if let c = rep.colorAt(x: gx, y: gy)?.usingColorSpace(.deviceRGB) {
+                        let key = (UInt32(c.redComponent * 31) << 10)
+                            | (UInt32(c.greenComponent * 31) << 5)
+                            | UInt32(c.blueComponent * 31)
+                        distinctSamples.insert(key)
+                    }
+                }
+            }
+            #expect(distinctSamples.count >= 4, "Scenario \(scenario.name) rendered too few distinct colors: \(distinctSamples.count)")
+
+            if let previewDirPath, !previewDirPath.isEmpty,
+               let png = rep.representation(using: .png, properties: [:])
+            {
+                let dest = URL(fileURLWithPath: previewDirPath, isDirectory: true)
+                    .appendingPathComponent(scenario.name)
+                try png.write(to: dest, options: .atomic)
+            }
+        }
+    }
+
+    @Test("RouteMapView dot-matrix snapshot (Spec §3.4 #7): Light & Dark across 1x/2.8x/5x zooms render visible land dots with non-zero contrast")
+    @MainActor
+    func routeMapDotMatrixSnapshotContract() throws {
+        _ = NSApplication.shared
+        let l10n = L10n(.zhHans)
+
+        // Three topologies that auto-fit onto dense Eurasian/North-American landmass at zoom ~1.0x, ~2.8x, and ~5.0x
+        let zoom1xNodes: [RouteMapNode] = [] // default global view centered on East Asia / Pacific (zoom 1.0)
+        let zoom2_8xNodes: [RouteMapNode] = [
+            RouteMapNode(id: "z2-1", hopNumber: 1, coordinate: GlobeCoordinate(lon: 116.4, lat: 39.9), label: "北京", airportCode: "PEK", rttMs: 8, isOrigin: true),
+            RouteMapNode(id: "z2-2", hopNumber: 2, coordinate: GlobeCoordinate(lon: 104.06, lat: 30.67), label: "成都", airportCode: "CTU", rttMs: 24, isDestination: true)
+        ]
+        let zoom5xNodes: [RouteMapNode] = [
+            RouteMapNode(id: "z5-1", hopNumber: 1, coordinate: GlobeCoordinate(lon: -118.24, lat: 34.05), label: "洛杉矶", airportCode: "LAX", rttMs: 8, isOrigin: true),
+            RouteMapNode(id: "z5-2", hopNumber: 2, coordinate: GlobeCoordinate(lon: -115.14, lat: 36.17), label: "拉斯维加斯", airportCode: "LAS", rttMs: 14, isDestination: true)
+        ]
+
+        let size = CGSize(width: 820, height: 368)
+        for isDark in [false, true] {
+            let expectedDotR: Double = isDark ? (0x3A / 255.0) : (0xCD / 255.0)
+            let expectedDotG: Double = isDark ? (0x3F / 255.0) : (0xD3 / 255.0)
+            let expectedDotB: Double = isDark ? (0x47 / 255.0) : (0xDB / 255.0)
+            let landTintR: Double = isDark ? (0x20 / 255.0) : (0xEE / 255.0)
+            let landTintG: Double = isDark ? (0x23 / 255.0) : (0xF1 / 255.0)
+            let landTintB: Double = isDark ? (0x29 / 255.0) : (0xF4 / 255.0)
+
+            for (tierName, nodes) in [("1x", zoom1xNodes), ("2.8x", zoom2_8xNodes), ("5x", zoom5xNodes)] {
+                let colorScheme: ColorScheme = isDark ? .dark : .light
+                let root = RouteMapView(
+                    nodes: nodes,
+                    verdictHeadline: "直连优线",
+                    metricSummary: nil,
+                    tone: .healthy,
+                    focusedHopNumber: nil,
+                    hoveredHopNumber: nil,
+                    isNarrow: false,
+                    isTracing: false,
+                    l10n: l10n,
+                    onSelectNode: { _ in }
+                )
+                .environment(\.colorScheme, colorScheme)
+                .environment(\.himalayaTheme, HimalayaTheme(palette: .alpenglow, colorScheme: colorScheme))
+
+                let hosting = NSHostingView(rootView: root)
+                hosting.frame = CGRect(origin: .zero, size: size)
+                hosting.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+                let window = NSWindow(
+                    contentRect: CGRect(origin: .zero, size: size),
+                    styleMask: [.borderless],
+                    backing: .buffered,
+                    defer: false
+                )
+                window.appearance = hosting.appearance
+                window.contentView = hosting
+                hosting.layoutSubtreeIfNeeded()
+                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                hosting.layoutSubtreeIfNeeded()
+
+                let scale = 2
+                let rep = try #require(
+                    NSBitmapImageRep(
+                        bitmapDataPlanes: nil,
+                        pixelsWide: Int(size.width) * scale,
+                        pixelsHigh: Int(size.height) * scale,
+                        bitsPerSample: 8,
+                        samplesPerPixel: 4,
+                        hasAlpha: true,
+                        isPlanar: false,
+                        colorSpaceName: .deviceRGB,
+                        bytesPerRow: 0,
+                        bitsPerPixel: 0
+                    )
+                )
+                rep.size = size
+                NSGraphicsContext.saveGraphicsState()
+                if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                    NSGraphicsContext.current = ctx
+                    hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+                }
+                NSGraphicsContext.restoreGraphicsState()
+                window.contentView = nil
+                window.orderOut(nil)
+
+                // Scan central map region at 2px resolution to confirm BOTH land tint pixels AND dot pixels rendered (anti-drop proof)
+                var landTintHits = 0
+                var dotContrastHits = 0
+                for px in stride(from: 120, to: rep.pixelsWide - 120, by: 2) {
+                    for py in stride(from: 140, to: rep.pixelsHigh - 100, by: 2) {
+                        guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB) else { continue }
+                        let r = Double(c.redComponent)
+                        let g = Double(c.greenComponent)
+                        let b = Double(c.blueComponent)
+                        let dTint = abs(r - landTintR) + abs(g - landTintG) + abs(b - landTintB)
+                        let dDot = abs(r - expectedDotR) + abs(g - expectedDotG) + abs(b - expectedDotB)
+                        if dTint < 0.08 {
+                            landTintHits += 1
+                        }
+                        if dDot < 0.14 {
+                            dotContrastHits += 1
+                        }
+                    }
+                }
+                #expect(landTintHits > 50, "Expected visible land tint pixels for \(isDark ? "dark" : "light") \(tierName), got \(landTintHits)")
+                #expect(dotContrastHits > 20, "Dot-matrix near-zero segments dropped for \(isDark ? "dark" : "light") \(tierName): got \(dotContrastHits) dot hits")
+            }
+        }
+    }
+
+    @Test("RouteMapView boundary topologies offscreen stability: 0/1/ultra-close/7-hop/antimeridian/NaN/narrow-640pt/4-accents")
+    @MainActor
+    func routeMapBoundaryTopologiesOffscreenStability() throws {
+        _ = NSApplication.shared
+        let l10n = L10n(.en)
+
+        let zeroNodes: [RouteMapNode] = []
+        let oneNode: [RouteMapNode] = [
+            RouteMapNode(id: "one", hopNumber: 1, coordinate: GlobeCoordinate(lon: 121.47, lat: 31.23), label: "Shanghai", airportCode: "PVG", isOrigin: true)
+        ]
+        let ultraCloseNodes: [RouteMapNode] = [
+            RouteMapNode(id: "uc1", hopNumber: 1, coordinate: GlobeCoordinate(lon: 121.47, lat: 31.23), label: "Pudong", airportCode: "PVG", rttMs: 4, isOrigin: true),
+            RouteMapNode(id: "uc2", hopNumber: 2, coordinate: GlobeCoordinate(lon: 121.52, lat: 31.24), label: "Hongqiao", airportCode: "SHA", deltaRttMs: 0.4, rttMs: 4.4, isDestination: true)
+        ]
+        let antimeridianNodes: [RouteMapNode] = [
+            RouteMapNode(id: "am1", hopNumber: 1, coordinate: GlobeCoordinate(lon: 179.0, lat: 18.0), label: "Fiji", airportCode: "NAN", rttMs: 12, isOrigin: true),
+            RouteMapNode(id: "am2", hopNumber: 2, coordinate: GlobeCoordinate(lon: -179.0, lat: 19.0), label: "Samoa", airportCode: "APW", deltaRttMs: 18, rttMs: 30, isDestination: true)
+        ]
+        let nanNodes: [RouteMapNode] = [
+            RouteMapNode(id: "nan1", hopNumber: 1, coordinate: GlobeCoordinate(lon: .nan, lat: .infinity), label: "Invalid", isOrigin: true),
+            RouteMapNode(id: "nan2", hopNumber: 2, coordinate: GlobeCoordinate(lon: -.infinity, lat: .nan), label: "Invalid2", isDestination: true)
+        ]
+        let sevenHopGlobal: [RouteMapNode] = [
+            RouteMapNode(id: "g1", hopNumber: 1, coordinate: GlobeCoordinate(lon: 121.47, lat: 31.23), label: "Shanghai", airportCode: "PVG", rttMs: 10, isOrigin: true),
+            RouteMapNode(id: "g2", hopNumber: 2, coordinate: GlobeCoordinate(lon: 114.17, lat: 22.32), label: "Hong Kong", airportCode: "HKG", deltaRttMs: 22, rttMs: 32),
+            RouteMapNode(id: "g3", hopNumber: 3, coordinate: GlobeCoordinate(lon: 103.82, lat: 1.35), label: "Singapore", airportCode: "SIN", deltaRttMs: 34, rttMs: 66),
+            RouteMapNode(id: "g4", hopNumber: 4, coordinate: GlobeCoordinate(lon: 55.27, lat: 25.20), label: "Dubai", airportCode: "DXB", deltaRttMs: 88, rttMs: 154, isBottleneck: true),
+            RouteMapNode(id: "g5", hopNumber: 5, coordinate: GlobeCoordinate(lon: 8.68, lat: 50.11), label: "Frankfurt", airportCode: "FRA", deltaRttMs: 112, rttMs: 266, isDetour: true),
+            RouteMapNode(id: "g6", hopNumber: 6, coordinate: GlobeCoordinate(lon: -73.78, lat: 40.64), label: "New York", airportCode: "JFK", deltaRttMs: 94, rttMs: 360, isDetour: true),
+            RouteMapNode(id: "g7", hopNumber: 7, coordinate: GlobeCoordinate(lon: -121.89, lat: 37.33), label: "San Jose", airportCode: "SJC", deltaRttMs: 68, rttMs: 428, isDestination: true)
+        ]
+
+        let cases: [(name: String, nodes: [RouteMapNode], tone: RouteMapTone, palette: AccentPalette, narrow: Bool, isDark: Bool)] = [
+            ("zero", zeroNodes, .neutral, .alpenglow, false, false),
+            ("one", oneNode, .healthy, .glacier, false, true),
+            ("ultraClose", ultraCloseNodes, .healthy, .pine, false, false),
+            ("antimeridian", antimeridianNodes, .healthy, .graphite, false, true),
+            ("nan", nanNodes, .warning, .alpenglow, false, false),
+            ("sevenHopNarrow", sevenHopGlobal, .detour, .glacier, true, true)
+        ]
+
+        for c in cases {
+            let size = CGSize(width: c.narrow ? 600 : 820, height: c.narrow ? 276 : 368)
+            let scheme: ColorScheme = c.isDark ? .dark : .light
+            let root = RouteMapView(
+                nodes: c.nodes,
+                verdictHeadline: "Boundary \(c.name)",
+                metricSummary: "428 ms",
+                tone: c.tone,
+                focusedHopNumber: nil,
+                hoveredHopNumber: nil,
+                isNarrow: c.narrow,
+                isTracing: false,
+                l10n: l10n,
+                onSelectNode: { _ in }
+            )
+            .environment(\.colorScheme, scheme)
+            .environment(\.himalayaTheme, HimalayaTheme(palette: c.palette, colorScheme: scheme))
+
+            let hosting = NSHostingView(rootView: root)
+            hosting.frame = CGRect(origin: .zero, size: size)
+            hosting.appearance = NSAppearance(named: c.isDark ? .darkAqua : .aqua)
+            let window = NSWindow(
+                contentRect: CGRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = hosting.appearance
+            window.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            hosting.layoutSubtreeIfNeeded()
+
+            let rep = try #require(
+                NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: Int(size.width),
+                    pixelsHigh: Int(size.height),
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
+                )
+            )
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            window.contentView = nil
+            window.orderOut(nil)
+            #expect(rep.pixelsWide == Int(size.width) && rep.pixelsHigh == Int(size.height), "Boundary \(c.name) failed render")
+        }
+    }
+
+    @Test("RouteMapView Scheme C static hot-path & design contract audit")
+    func routeMapSchemeCStaticContractAudit() throws {
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let viewURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy/RouteMapView.swift")
+        let projURL = repoRoot.appendingPathComponent("Sources/HimalayaCore/Proxy/RouteMapProjection.swift")
+        let pathViewURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy/ProxyRoutePathView.swift")
+
+        let viewSrc = try String(contentsOf: viewURL, encoding: .utf8)
+        let projSrc = try String(contentsOf: projURL, encoding: .utf8)
+        let pathViewSrc = try String(contentsOf: pathViewURL, encoding: .utf8)
+
+        let viewCodeOnly = viewSrc.components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+        let projCodeOnly = projSrc.components(separatedBy: .newlines)
+            .filter { !$0.trimmingCharacters(in: .whitespaces).hasPrefix("//") }
+            .joined(separator: "\n")
+
+        // 1. Legacy bottom strip, chevrons, leader lines, topSpecular & forbidden modifiers strictly absent
+        let forbiddenInMapView = [
+            "MapPathStripItem",
+            "MapPathStripItemView",
+            "buildAdaptiveStripItems",
+            "makeStripItems",
+            "estimateStripWidth",
+            "StripDensityTier",
+            "hasPathStrip",
+            "MapRouteChevronShape",
+            "MapPinLeaderLinesShape",
+            "topSpecular",
+            "Canvas(",
+            "ScrollView(",
+            "ViewThatFits",
+            ".repeatForever",
+            ".brightness("
+        ]
+        for token in forbiddenInMapView {
+            #expect(!viewCodeOnly.contains(token), "Forbidden legacy/banned token '\(token)' found in RouteMapView.swift")
+        }
+        #expect(!projCodeOnly.contains("hasPathStrip"), "Legacy hasPathStrip parameter must be deleted from RouteMapProjection.swift")
+
+        // 2. Hot-path stage/basemap/route/annotation layers must NEVER call SLERP or CoreText measurement
+        let stageStart = try #require(viewCodeOnly.range(of: "private struct RouteMapStage:"))
+        let hudStart = try #require(viewCodeOnly.range(of: "private struct RouteMapHUDOverlay:"))
+        let hotPathCode = String(viewCodeOnly[stageStart.lowerBound..<hudStart.lowerBound])
+        #expect(!hotPathCode.contains("slerpGreatCircle"), "Hot path must never invoke SLERP")
+        #expect(!hotPathCode.contains("greatCircleMercatorSamples"), "Hot path must never rebuild great-circle samples")
+        #expect(!hotPathCode.contains("CTLineCreateWithAttributedString"), "Hot path must never measure text via CoreText")
+        #expect(!hotPathCode.contains("estimatedTextWidth"), "Hot path must never run heuristic string width estimation")
+        #expect(!hotPathCode.contains("RouteMapAnnotationSolver.solve"), "Hot path must never re-solve annotations during pan/zoom")
+
+        // 3. Required Scheme C architecture components present
+        #expect(viewCodeOnly.contains("RouteMapPointerRouter"))
+        #expect(viewCodeOnly.contains("RouteMapScrollPolicy.classify"))
+        #expect(viewCodeOnly.contains("RouteMapDotMatrix.levelOpacities"))
+        #expect(viewCodeOnly.contains("struct RouteMapStage: View, Animatable"))
+        #expect(pathViewSrc.contains("hoveredHopNumber: hoveredPublicHopNumber"))
+        #expect(!pathViewSrc.contains("hoverFocusTask"), "Table row hover must NOT schedule focusCamera")
     }
 }
