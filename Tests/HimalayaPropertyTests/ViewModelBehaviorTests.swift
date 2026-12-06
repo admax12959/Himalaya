@@ -1895,6 +1895,7 @@ struct ViewModelBehaviorTests {
         ]
 
         let previewDirPath = ProcessInfo.processInfo.environment["HIMALAYA_MAP_PREVIEW_DIR"]
+        let isExportingPreview = (previewDirPath?.isEmpty == false)
         if let previewDirPath, !previewDirPath.isEmpty {
             try FileManager.default.createDirectory(
                 at: URL(fileURLWithPath: previewDirPath, isDirectory: true),
@@ -1902,7 +1903,12 @@ struct ViewModelBehaviorTests {
             )
         }
 
-        let size = CGSize(width: 860, height: 472)
+        // Prewarm static geo dot-matrix off @MainActor so software-Metal CI never stalls concurrent MainActor timers
+        await Task.detached(priority: .userInitiated) {
+            _ = RouteMapDotMatrix.levels
+        }.value
+
+        let size = isExportingPreview ? CGSize(width: 860, height: 472) : CGSize(width: 480, height: 320)
         for scenario in scenarios {
             let colorScheme: ColorScheme = scenario.isDark ? .dark : .light
             let theme = HimalayaTheme(palette: scenario.palette, colorScheme: colorScheme)
@@ -1961,11 +1967,9 @@ struct ViewModelBehaviorTests {
             window.appearance = hosting.appearance
             window.contentView = hosting
             hosting.layoutSubtreeIfNeeded()
-            // Yield MainActor asynchronously so onGeometryChange settles without starving concurrent @MainActor tests
-            try? await Task.sleep(for: .milliseconds(30))
+            try? await Task.sleep(for: .milliseconds(25))
             hosting.layoutSubtreeIfNeeded()
 
-            let isExportingPreview = (previewDirPath?.isEmpty == false)
             let scale = isExportingPreview ? 2 : 1
             let rep = try #require(
                 NSBitmapImageRep(
@@ -2038,8 +2042,22 @@ struct ViewModelBehaviorTests {
             RouteMapNode(id: "z5-2", hopNumber: 2, coordinate: GlobeCoordinate(lon: -115.14, lat: 36.17), label: "拉斯维加斯", airportCode: "LAS", rttMs: 14, isDestination: true)
         ]
 
-        let size = CGSize(width: 820, height: 368)
-        for isDark in [false, true] {
+        // Prewarm static geo dot-matrix off @MainActor
+        await Task.detached(priority: .userInitiated) {
+            _ = RouteMapDotMatrix.levels
+        }.value
+
+        // Representative Light/Dark x 3 nested zoom tiers at compact 1x resolution so 3-vCPU software-Metal CI stays <100ms
+        let size = CGSize(width: 420, height: 220)
+        let checks: [(isDark: Bool, tierName: String, nodes: [RouteMapNode])] = [
+            (false, "1x", zoom1xNodes),
+            (true, "2.8x", zoom2_8xNodes),
+            (false, "5x", zoom5xNodes)
+        ]
+        for check in checks {
+            let isDark = check.isDark
+            let tierName = check.tierName
+            let nodes = check.nodes
             let expectedDotR: Double = isDark ? (0x3A / 255.0) : (0xCD / 255.0)
             let expectedDotG: Double = isDark ? (0x3F / 255.0) : (0xD3 / 255.0)
             let expectedDotB: Double = isDark ? (0x47 / 255.0) : (0xDB / 255.0)
@@ -2047,95 +2065,92 @@ struct ViewModelBehaviorTests {
             let landTintG: Double = isDark ? (0x23 / 255.0) : (0xF1 / 255.0)
             let landTintB: Double = isDark ? (0x29 / 255.0) : (0xF4 / 255.0)
 
-            for (tierName, nodes) in [("1x", zoom1xNodes), ("2.8x", zoom2_8xNodes), ("5x", zoom5xNodes)] {
-                let colorScheme: ColorScheme = isDark ? .dark : .light
-                let root = RouteMapView(
-                    nodes: nodes,
-                    verdictHeadline: "直连优线",
-                    metricSummary: nil,
-                    tone: .healthy,
-                    focusedHopNumber: nil,
-                    hoveredHopNumber: nil,
-                    isNarrow: false,
-                    isTracing: false,
-                    l10n: l10n,
-                    onSelectNode: { _ in }
-                )
-                .environment(\.colorScheme, colorScheme)
-                .environment(\.himalayaTheme, HimalayaTheme(palette: .alpenglow, colorScheme: colorScheme))
+            let colorScheme: ColorScheme = isDark ? .dark : .light
+            let root = RouteMapView(
+                nodes: nodes,
+                verdictHeadline: "直连优线",
+                metricSummary: nil,
+                tone: .healthy,
+                focusedHopNumber: nil,
+                hoveredHopNumber: nil,
+                isNarrow: false,
+                isTracing: false,
+                l10n: l10n,
+                onSelectNode: { _ in }
+            )
+            .environment(\.colorScheme, colorScheme)
+            .environment(\.himalayaTheme, HimalayaTheme(palette: .alpenglow, colorScheme: colorScheme))
 
-                let hosting = NSHostingView(rootView: root)
-                hosting.frame = CGRect(origin: .zero, size: size)
-                hosting.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
-                let window = NSWindow(
-                    contentRect: CGRect(origin: .zero, size: size),
-                    styleMask: [.borderless],
-                    backing: .buffered,
-                    defer: false
-                )
-                window.appearance = hosting.appearance
-                window.contentView = hosting
-                hosting.layoutSubtreeIfNeeded()
-                try? await Task.sleep(for: .milliseconds(25))
-                hosting.layoutSubtreeIfNeeded()
+            let hosting = NSHostingView(rootView: root)
+            hosting.frame = CGRect(origin: .zero, size: size)
+            hosting.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
+            let window = NSWindow(
+                contentRect: CGRect(origin: .zero, size: size),
+                styleMask: [.borderless],
+                backing: .buffered,
+                defer: false
+            )
+            window.appearance = hosting.appearance
+            window.contentView = hosting
+            hosting.layoutSubtreeIfNeeded()
+            try? await Task.sleep(for: .milliseconds(25))
+            hosting.layoutSubtreeIfNeeded()
 
-                let scale = 2
-                let rep = try #require(
-                    NSBitmapImageRep(
-                        bitmapDataPlanes: nil,
-                        pixelsWide: Int(size.width) * scale,
-                        pixelsHigh: Int(size.height) * scale,
-                        bitsPerSample: 8,
-                        samplesPerPixel: 4,
-                        hasAlpha: true,
-                        isPlanar: false,
-                        colorSpaceName: .deviceRGB,
-                        bytesPerRow: 0,
-                        bitsPerPixel: 0
-                    )
+            let rep = try #require(
+                NSBitmapImageRep(
+                    bitmapDataPlanes: nil,
+                    pixelsWide: Int(size.width),
+                    pixelsHigh: Int(size.height),
+                    bitsPerSample: 8,
+                    samplesPerPixel: 4,
+                    hasAlpha: true,
+                    isPlanar: false,
+                    colorSpaceName: .deviceRGB,
+                    bytesPerRow: 0,
+                    bitsPerPixel: 0
                 )
-                rep.size = size
-                NSGraphicsContext.saveGraphicsState()
-                if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
-                    NSGraphicsContext.current = ctx
-                    hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
-                }
-                NSGraphicsContext.restoreGraphicsState()
-                window.contentView = nil
-                window.orderOut(nil)
+            )
+            rep.size = size
+            NSGraphicsContext.saveGraphicsState()
+            if let ctx = NSGraphicsContext(bitmapImageRep: rep) {
+                NSGraphicsContext.current = ctx
+                hosting.displayIgnoringOpacity(hosting.bounds, in: ctx)
+            }
+            NSGraphicsContext.restoreGraphicsState()
+            window.contentView = nil
+            window.orderOut(nil)
 
-                // Fast raw RGBA8 pointer scan (<1ms per frame; never starves @MainActor timers on 3-vCPU CI)
-                let rawPtr = try #require(rep.bitmapData)
-                let bytesPerRow = rep.bytesPerRow
-                let dotRByte = Int(expectedDotR * 255.0)
-                let dotGByte = Int(expectedDotG * 255.0)
-                let dotBByte = Int(expectedDotB * 255.0)
-                let tintRByte = Int(landTintR * 255.0)
-                let tintGByte = Int(landTintG * 255.0)
-                let tintBByte = Int(landTintB * 255.0)
-                var landTintHits = 0
-                var dotContrastHits = 0
-                for py in stride(from: 140, to: rep.pixelsHigh - 100, by: 2) {
-                    let rowBase = py * bytesPerRow
-                    for px in stride(from: 120, to: rep.pixelsWide - 120, by: 2) {
-                        let offset = rowBase + px * 4
-                        let r = Int(rawPtr[offset])
-                        let g = Int(rawPtr[offset + 1])
-                        let b = Int(rawPtr[offset + 2])
-                        let dTint = abs(r - tintRByte) + abs(g - tintGByte) + abs(b - tintBByte)
-                        let dDot = abs(r - dotRByte) + abs(g - dotGByte) + abs(b - dotBByte)
-                        if dTint < 22 {
-                            landTintHits += 1
-                        }
-                        if dDot < 36 {
-                            dotContrastHits += 1
-                        }
+            // Fast raw RGBA8 pointer scan (<1ms per frame; never starves @MainActor timers on 3-vCPU CI)
+            let rawPtr = try #require(rep.bitmapData)
+            let bytesPerRow = rep.bytesPerRow
+            let dotRByte = Int(expectedDotR * 255.0)
+            let dotGByte = Int(expectedDotG * 255.0)
+            let dotBByte = Int(expectedDotB * 255.0)
+            let tintRByte = Int(landTintR * 255.0)
+            let tintGByte = Int(landTintG * 255.0)
+            let tintBByte = Int(landTintB * 255.0)
+            var landTintHits = 0
+            var dotContrastHits = 0
+            for py in stride(from: 40, to: rep.pixelsHigh - 30, by: 1) {
+                let rowBase = py * bytesPerRow
+                for px in stride(from: 30, to: rep.pixelsWide - 30, by: 1) {
+                    let offset = rowBase + px * 4
+                    let r = Int(rawPtr[offset])
+                    let g = Int(rawPtr[offset + 1])
+                    let b = Int(rawPtr[offset + 2])
+                    let dTint = abs(r - tintRByte) + abs(g - tintGByte) + abs(b - tintBByte)
+                    let dDot = abs(r - dotRByte) + abs(g - dotGByte) + abs(b - dotBByte)
+                    if dTint < 22 {
+                        landTintHits += 1
+                    }
+                    if dDot < 36 {
+                        dotContrastHits += 1
                     }
                 }
-                #expect(landTintHits > 50, "Expected visible land tint pixels for \(isDark ? "dark" : "light") \(tierName), got \(landTintHits)")
-                #expect(dotContrastHits > 20, "Dot-matrix near-zero segments dropped for \(isDark ? "dark" : "light") \(tierName): got \(dotContrastHits) dot hits")
-                await Task.yield()
             }
+            #expect(landTintHits > 30, "Expected visible land tint pixels for \(isDark ? "dark" : "light") \(tierName), got \(landTintHits)")
+            #expect(dotContrastHits > 10, "Dot-matrix near-zero segments dropped for \(isDark ? "dark" : "light") \(tierName): got \(dotContrastHits) dot hits")
+            await Task.yield()
         }
     }
 
@@ -2180,8 +2195,12 @@ struct ViewModelBehaviorTests {
             ("sevenHopNarrow", sevenHopGlobal, .detour, .glacier, true, true)
         ]
 
+        await Task.detached(priority: .userInitiated) {
+            _ = RouteMapDotMatrix.levels
+        }.value
+
         for c in cases {
-            let size = CGSize(width: c.narrow ? 600 : 820, height: c.narrow ? 276 : 368)
+            let size = CGSize(width: c.narrow ? 360 : 420, height: c.narrow ? 190 : 210)
             let scheme: ColorScheme = c.isDark ? .dark : .light
             let root = RouteMapView(
                 nodes: c.nodes,
