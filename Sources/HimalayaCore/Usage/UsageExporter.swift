@@ -130,173 +130,188 @@ public enum UsageExporter {
         // Single-entry UTC day prefix cache (`YYYY-MM-DD`) so `civilDateFromUnixDays` runs once per day.
         var dayCache = ISO8601DayCache()
 
-        for record in requests {
-            let convID = record.turnKey.conversationID
-            let convBytes: [UInt8]
-            if hasLastConv && convID == lastConvID {
-                convBytes = lastConvBytes
-            } else if let cached = convIDCache[convID] {
-                convBytes = cached
-                lastConvID = convID
-                lastConvBytes = cached
-                hasLastConv = true
-            } else {
-                let encoded = encodeCSVFieldBytes(convID, neutralizeFormula: true)
-                if convIDCache.count < 4_096 {
-                    convIDCache[convID] = encoded
-                }
-                convBytes = encoded
-                lastConvID = convID
-                lastConvBytes = encoded
-                hasLastConv = true
-            }
+        // Iterate via UnsafeBufferPointer + `.pointee.<field>` to avoid copying ARC-heavy UsageRequestRecord
+        // structs (~400k String retain/release ops eliminated on 20k rows in Debug -Onone).
+        requests.withUnsafeBufferPointer { reqBuf in
+            guard let reqBase = reqBuf.baseAddress else { return }
+            let reqCount = reqBuf.count
+            var rowIndex = 0
+            while rowIndex < reqCount {
+                let recPtr = reqBase.advanced(by: rowIndex)
+                rowIndex += 1
 
-            let modelBytes: [UInt8]
-            if lastModelIndex >= 0
-                && modelEntries[lastModelIndex].rawModelID == record.rawModelID
-                && modelEntries[lastModelIndex].displayModelID == record.displayModelID
-                && modelEntries[lastModelIndex].displayName == record.displayName
-                && modelEntries[lastModelIndex].canonicalFamilyID == record.canonicalFamilyID {
-                modelBytes = modelEntries[lastModelIndex].bytes
-            } else {
-                var foundIdx = -1
-                var mIdx = 0
-                while mIdx < modelEntries.count {
-                    let e = modelEntries[mIdx]
-                    if e.rawModelID == record.rawModelID
-                        && e.displayModelID == record.displayModelID
-                        && e.displayName == record.displayName
-                        && e.canonicalFamilyID == record.canonicalFamilyID {
-                        foundIdx = mIdx
-                        break
-                    }
-                    mIdx += 1
-                }
-                if foundIdx >= 0 {
-                    lastModelIndex = foundIdx
-                    modelBytes = modelEntries[foundIdx].bytes
+                let convID = recPtr.pointee.turnKey.conversationID
+                let convBytes: [UInt8]
+                if hasLastConv && convID == lastConvID {
+                    convBytes = lastConvBytes
+                } else if let cached = convIDCache[convID] {
+                    convBytes = cached
+                    lastConvID = convID
+                    lastConvBytes = cached
+                    hasLastConv = true
                 } else {
-                    let effectiveDisplayID = record.effectiveDisplayModelID
-                    let effortRaw = ModelIDNormalizer.extractEffortTier(
-                        rawModelID: record.rawModelID,
-                        displayLabel: record.displayModelID ?? record.displayName
-                    ).rawValue
-                    let colBuf = FastByteBuffer(initialCapacity: 128)
-                    appendCSVField(record.canonicalFamilyID, neutralizeFormula: true, to: colBuf)
-                    colBuf.appendByte(commaByte)
-                    appendCSVField(record.displayName, neutralizeFormula: true, to: colBuf)
-                    colBuf.appendByte(commaByte)
-                    appendCSVField(effectiveDisplayID, neutralizeFormula: true, to: colBuf)
-                    colBuf.appendByte(commaByte)
-                    appendCSVField(record.rawModelID, neutralizeFormula: true, to: colBuf)
-                    colBuf.appendByte(commaByte)
-                    colBuf.appendASCII(effortRaw)
-                    let slice = colBuf.copyBytes()
-                    lastModelIndex = modelEntries.count
-                    modelEntries.append(
-                        ModelColsEntry(
-                            rawModelID: record.rawModelID,
-                            displayName: record.displayName,
-                            displayModelID: record.displayModelID,
-                            canonicalFamilyID: record.canonicalFamilyID,
-                            bytes: slice
-                        )
-                    )
-                    modelBytes = slice
+                    let encoded = encodeCSVFieldBytes(convID, neutralizeFormula: true)
+                    if convIDCache.count < 4_096 {
+                        convIDCache[convID] = encoded
+                    }
+                    convBytes = encoded
+                    lastConvID = convID
+                    lastConvBytes = encoded
+                    hasLastConv = true
                 }
+
+                let rawModelID = recPtr.pointee.rawModelID
+                let displayModelID = recPtr.pointee.displayModelID
+                let displayName = recPtr.pointee.displayName
+                let canonicalFamilyID = recPtr.pointee.canonicalFamilyID
+
+                let modelBytes: [UInt8]
+                if lastModelIndex >= 0
+                    && modelEntries[lastModelIndex].rawModelID == rawModelID
+                    && modelEntries[lastModelIndex].displayModelID == displayModelID
+                    && modelEntries[lastModelIndex].displayName == displayName
+                    && modelEntries[lastModelIndex].canonicalFamilyID == canonicalFamilyID {
+                    modelBytes = modelEntries[lastModelIndex].bytes
+                } else {
+                    var foundIdx = -1
+                    var mIdx = 0
+                    while mIdx < modelEntries.count {
+                        let e = modelEntries[mIdx]
+                        if e.rawModelID == rawModelID
+                            && e.displayModelID == displayModelID
+                            && e.displayName == displayName
+                            && e.canonicalFamilyID == canonicalFamilyID {
+                            foundIdx = mIdx
+                            break
+                        }
+                        mIdx += 1
+                    }
+                    if foundIdx >= 0 {
+                        lastModelIndex = foundIdx
+                        modelBytes = modelEntries[foundIdx].bytes
+                    } else {
+                        let effectiveDisplayID = recPtr.pointee.effectiveDisplayModelID
+                        let effortRaw = ModelIDNormalizer.extractEffortTier(
+                            rawModelID: rawModelID,
+                            displayLabel: displayModelID ?? displayName
+                        ).rawValue
+                        let colBuf = FastByteBuffer(initialCapacity: 128)
+                        appendCSVField(canonicalFamilyID, neutralizeFormula: true, to: colBuf)
+                        colBuf.appendByte(commaByte)
+                        appendCSVField(displayName, neutralizeFormula: true, to: colBuf)
+                        colBuf.appendByte(commaByte)
+                        appendCSVField(effectiveDisplayID, neutralizeFormula: true, to: colBuf)
+                        colBuf.appendByte(commaByte)
+                        appendCSVField(rawModelID, neutralizeFormula: true, to: colBuf)
+                        colBuf.appendByte(commaByte)
+                        colBuf.appendASCII(effortRaw)
+                        let slice = colBuf.copyBytes()
+                        lastModelIndex = modelEntries.count
+                        modelEntries.append(
+                            ModelColsEntry(
+                                rawModelID: rawModelID,
+                                displayName: displayName,
+                                displayModelID: displayModelID,
+                                canonicalFamilyID: canonicalFamilyID,
+                                bytes: slice
+                            )
+                        )
+                        modelBytes = slice
+                    }
+                }
+
+                let responseID = recPtr.pointee.responseID
+                let respExtra = responseID.map { $0.utf8.count * 2 + 4 } ?? 0
+                // Reserve once per row so all fixed/numeric fields write directly into raw memory.
+                buf.ensureCapacity(convBytes.count + modelBytes.count + respExtra + 512)
+                let out = buf.base
+                var pos = buf.count
+
+                writeArray(convBytes, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                writeInt64(Int64(recPtr.pointee.turnKey.stepIndex), to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                if let ts = recPtr.pointee.timestamp {
+                    writeISO8601UTC(ts, dayCache: &dayCache, to: out, pos: &pos)
+                }
+                out[pos] = commaByte; pos += 1
+                writeArray(modelBytes, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+
+                switch recPtr.pointee.clientSurface ?? .unknown {
+                case .antigravity: writeArray(bytesAntigravity, to: out, pos: &pos)
+                case .antigravityCLI: writeArray(bytesAntigravityCLI, to: out, pos: &pos)
+                case .antigravityIDE: writeArray(bytesAntigravityIDE, to: out, pos: &pos)
+                case .antigravityACP: writeArray(bytesAntigravityACP, to: out, pos: &pos)
+                case .unknown: writeArray(bytesUnknownSurface, to: out, pos: &pos)
+                }
+                out[pos] = commaByte; pos += 1
+
+                writeInt64(recPtr.pointee.inputTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                writeInt64(recPtr.pointee.outputTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                if let thinking = recPtr.pointee.thinkingTokens {
+                    writeInt64(thinking, to: out, pos: &pos)
+                }
+                out[pos] = commaByte; pos += 1
+                writeInt64(recPtr.pointee.cacheReadTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                writeInt64(recPtr.pointee.cacheWrite5mTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                writeInt64(recPtr.pointee.cacheWrite1hTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                writeInt64(recPtr.pointee.totalPromptTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                writeInt64(recPtr.pointee.totalTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                if let hitRate = recPtr.pointee.cacheHitRate {
+                    writeRate(hitRate, to: out, pos: &pos)
+                }
+                out[pos] = commaByte; pos += 1
+                writeArray(recPtr.pointee.costBreakdown.usedAboveThresholdRates ? bytesTrue : bytesFalse, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+                writeArray(recPtr.pointee.isPriced ? bytesTrue : bytesFalse, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1
+
+                if let v = recPtr.pointee.costBreakdown.totalUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.costBreakdown.inputUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.costBreakdown.outputUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.costBreakdown.cacheReadUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.costBreakdown.cacheWrite5mUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.costBreakdown.cacheWrite1hUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+
+                if let v = recPtr.pointee.ttftMs { writeInt64(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.streamingMs { writeInt64(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.totalDurationMs { writeInt64(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.decodeTokensPerSecond { writeRate(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+
+                switch recPtr.pointee.source {
+                case .sqliteProtobuf: writeArray(bytesSqliteSource, to: out, pos: &pos)
+                case .transcriptJSONL: writeArray(bytesJsonlSource, to: out, pos: &pos)
+                }
+                out[pos] = commaByte; pos += 1
+
+                buf.count = pos
+                if let respID = responseID, !respID.isEmpty {
+                    appendCSVField(respID, neutralizeFormula: true, to: buf)
+                    pos = buf.count
+                }
+                buf.ensureCapacity(2)
+                buf.base[pos] = crByte
+                buf.base[pos + 1] = lfByte
+                buf.count = pos + 2
             }
-
-            let respExtra = record.responseID.map { $0.utf8.count * 2 + 4 } ?? 0
-            // Reserve once per row so all fixed/numeric fields write directly into raw memory with zero per-field bounds/capacity calls.
-            buf.ensureCapacity(convBytes.count + modelBytes.count + respExtra + 512)
-            let out = buf.base
-            var pos = buf.count
-
-            writeArray(convBytes, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            writeInt64(Int64(record.turnKey.stepIndex), to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            if let ts = record.timestamp {
-                writeISO8601UTC(ts, dayCache: &dayCache, to: out, pos: &pos)
-            }
-            out[pos] = commaByte; pos += 1
-            writeArray(modelBytes, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-
-            switch record.clientSurface ?? .unknown {
-            case .antigravity: writeArray(bytesAntigravity, to: out, pos: &pos)
-            case .antigravityCLI: writeArray(bytesAntigravityCLI, to: out, pos: &pos)
-            case .antigravityIDE: writeArray(bytesAntigravityIDE, to: out, pos: &pos)
-            case .antigravityACP: writeArray(bytesAntigravityACP, to: out, pos: &pos)
-            case .unknown: writeArray(bytesUnknownSurface, to: out, pos: &pos)
-            }
-            out[pos] = commaByte; pos += 1
-
-            writeInt64(record.inputTokens, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            writeInt64(record.outputTokens, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            if let thinking = record.thinkingTokens {
-                writeInt64(thinking, to: out, pos: &pos)
-            }
-            out[pos] = commaByte; pos += 1
-            writeInt64(record.cacheReadTokens, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            writeInt64(record.cacheWrite5mTokens, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            writeInt64(record.cacheWrite1hTokens, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            writeInt64(record.totalPromptTokens, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            writeInt64(record.totalTokens, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            if let hitRate = record.cacheHitRate {
-                writeRate(hitRate, to: out, pos: &pos)
-            }
-            out[pos] = commaByte; pos += 1
-            writeArray(record.costBreakdown.usedAboveThresholdRates ? bytesTrue : bytesFalse, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-            writeArray(record.isPriced ? bytesTrue : bytesFalse, to: out, pos: &pos)
-            out[pos] = commaByte; pos += 1
-
-            let cb = record.costBreakdown
-            if let v = cb.totalUSD { writeExactDecimal(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = cb.inputUSD { writeExactDecimal(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = cb.outputUSD { writeExactDecimal(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = cb.cacheReadUSD { writeExactDecimal(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = cb.cacheWrite5mUSD { writeExactDecimal(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = cb.cacheWrite1hUSD { writeExactDecimal(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-
-            if let v = record.ttftMs { writeInt64(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = record.streamingMs { writeInt64(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = record.totalDurationMs { writeInt64(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-            if let v = record.decodeTokensPerSecond { writeRate(v, to: out, pos: &pos) }
-            out[pos] = commaByte; pos += 1
-
-            switch record.source {
-            case .sqliteProtobuf: writeArray(bytesSqliteSource, to: out, pos: &pos)
-            case .transcriptJSONL: writeArray(bytesJsonlSource, to: out, pos: &pos)
-            }
-            out[pos] = commaByte; pos += 1
-
-            buf.count = pos
-            if let respID = record.responseID, !respID.isEmpty {
-                appendCSVField(respID, neutralizeFormula: true, to: buf)
-                pos = buf.count
-            }
-            buf.ensureCapacity(2)
-            buf.base[pos] = crByte
-            buf.base[pos + 1] = lfByte
-            buf.count = pos + 2
         }
 
         return UsageExportDocument(
