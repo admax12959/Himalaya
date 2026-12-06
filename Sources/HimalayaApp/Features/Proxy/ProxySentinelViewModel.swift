@@ -50,10 +50,27 @@ public enum RouteProbePhase: Equatable, Sendable {
 public enum ActiveLeakAuditPhase: Equatable, Sendable {
     case idle
     case running(runID: UInt64)
+    case canceling(runID: UInt64)
 
     public var isRunning: Bool {
         if case .running = self { return true }
         return false
+    }
+
+    public var isCanceling: Bool {
+        if case .canceling = self { return true }
+        return false
+    }
+
+    public var isBusy: Bool {
+        self != .idle
+    }
+
+    public var activeRunID: UInt64 {
+        switch self {
+        case .idle: return 0
+        case .running(let id), .canceling(let id): return id
+        }
     }
 }
 
@@ -164,6 +181,8 @@ public final class ProxySentinelViewModel {
     // Leak truth state & egress
     public private(set) var leakTruthState: LeakAuditSnapshot
     public private(set) var leakAuditPhase: ActiveLeakAuditPhase = .idle
+    public private(set) var leakAuditRevealPhase: ProbingRevealPhase = .hidden
+    public private(set) var lastLeakAuditAt: Date? = nil
     public private(set) var lastEgress: ProxyEgressIdentity?
     public private(set) var lastDriftSummary: String?
     public private(set) var timezoneReport: TimezoneAlignmentReport
@@ -171,6 +190,11 @@ public final class ProxySentinelViewModel {
     public private(set) var events: [ProxySentinelEvent]
     public private(set) var alertSnapshot: ProxySentinelAlertSnapshot = .initial
     public private(set) var lastErrorMessage: String? = nil
+
+    /// Single fine-grained `Equatable` snapshot for the Leak Security tab.
+    /// Updated with equality guard ONLY when leak/egress/timezone/event/gate/hitstop state changes,
+    /// isolating `ProxyLeakSentinelCardView` from unrelated Connectivity and Route Path telemetry.
+    public private(set) var leakSecuritySnapshot: LeakSecurityViewSnapshot
 
     // Sheet, preflight & masking states
     public private(set) var preflightState: CustomTargetPreflightState = .idle
@@ -184,6 +208,9 @@ public final class ProxySentinelViewModel {
     public private(set) var alertMachine: ProxySentinelAlertMachine = ProxySentinelAlertMachine()
     @ObservationIgnored public private(set) var routeTraceMachine: RouteTraceMachine = RouteTraceMachine()
     @ObservationIgnored public private(set) var leakTruthMachine: LeakAuditTruthMachine
+    @ObservationIgnored public private(set) var clearHistoryGate: LeakClearHistoryGate = LeakClearHistoryGate()
+    @ObservationIgnored public private(set) var timezoneAlertMachine: LeakTimezoneAlertOptimisticMachine
+    @ObservationIgnored public private(set) var leakHitstopMachine: LeakHitstopSlotMachine = LeakHitstopSlotMachine()
 
     /// `@ObservationIgnored` backing store so internal mutations never cause broad SwiftUI invalidation.
     @ObservationIgnored private var persistedState: ProxySentinelPersistedState
@@ -195,11 +222,20 @@ public final class ProxySentinelViewModel {
     @ObservationIgnored private let metricsEngine: SentinelMetricsEngine
     @ObservationIgnored private let enableIO: Bool
     @ObservationIgnored private let autoStartTasks: Bool
+    @ObservationIgnored private let timezoneAlertPersister: (@Sendable (Bool) async throws -> Void)?
+    @ObservationIgnored private let clearHistoryPersister: (@Sendable () async throws -> Void)?
+    @ObservationIgnored private let leakAuditRevealDelayMs: Int
+    @ObservationIgnored private let hitstopDurationMs: Int
+    @ObservationIgnored private let clearHistoryArmTimeoutMs: Int
+    @ObservationIgnored private let leakAuditCancelWatchdogMs: Int
     @ObservationIgnored private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.proxy.sentinel.fifo")
 
     @ObservationIgnored private var isMetricsEngineHydrated: Bool = false
+    @ObservationIgnored private var isSyncingTimezonePreference: Bool = false
+    @ObservationIgnored private var auditSettledSequence: UInt64 = 0
+    @ObservationIgnored private var leakSnapshotBatchDepth: Int = 0
+    @ObservationIgnored private var leakSnapshotNeedsSync: Bool = false
     @ObservationIgnored private var sweepGeneration: UInt64 = 0
-    @ObservationIgnored private var leakAuditGeneration: UInt64 = 0
     @ObservationIgnored private var preflightGeneration: UInt64 = 0
     @ObservationIgnored private var rangeRecomputeGeneration: UInt64 = 0
     @ObservationIgnored private var targetGenerations: [String: UInt64] = [:]
@@ -207,6 +243,12 @@ public final class ProxySentinelViewModel {
     @ObservationIgnored private var activeSweepTask: Task<Void, Never>?
     @ObservationIgnored private var activeRouteTask: Task<Void, Never>?
     @ObservationIgnored private var activeLeakTask: Task<Void, Never>?
+    @ObservationIgnored private var leakAuditRevealTask: Task<Void, Never>?
+    @ObservationIgnored private var leakAuditCancelWatchdogTask: Task<Void, Never>?
+    @ObservationIgnored private var leakHitstopTask: Task<Void, Never>?
+    @ObservationIgnored private var clearHistoryDisarmTask: Task<Void, Never>?
+    @ObservationIgnored private var clearHistoryCommitTask: Task<Void, Never>?
+    @ObservationIgnored private var timezonePersistTasks: [UInt64: Task<Void, Never>] = [:]
     @ObservationIgnored private var activePreflightTask: Task<Void, Never>?
     @ObservationIgnored private var rangeRecomputeTask: Task<Void, Never>?
     @ObservationIgnored private var schedulerTask: Task<Void, Never>?
@@ -239,7 +281,13 @@ public final class ProxySentinelViewModel {
         enableIO: Bool = true,
         autoStartTasks: Bool = true,
         overridePersisted: ProxySentinelPersistedState? = nil,
-        overrideRouteReport: RouteTraceReport? = nil
+        overrideRouteReport: RouteTraceReport? = nil,
+        timezoneAlertPersister: (@Sendable (Bool) async throws -> Void)? = nil,
+        clearHistoryPersister: (@Sendable () async throws -> Void)? = nil,
+        leakAuditRevealDelayMs: Int = 150,
+        hitstopDurationMs: Int = 900,
+        clearHistoryArmTimeoutMs: Int = 3_500,
+        leakAuditCancelWatchdogMs: Int = 300
     ) {
         self.proxyHub = proxyHub
         self.preferencesController = preferencesController
@@ -248,6 +296,12 @@ public final class ProxySentinelViewModel {
         self.metricsEngine = metricsEngine
         self.enableIO = enableIO
         self.autoStartTasks = autoStartTasks
+        self.timezoneAlertPersister = timezoneAlertPersister
+        self.clearHistoryPersister = clearHistoryPersister
+        self.leakAuditRevealDelayMs = max(0, leakAuditRevealDelayMs)
+        self.hitstopDurationMs = max(1, hitstopDurationMs)
+        self.clearHistoryArmTimeoutMs = max(1, clearHistoryArmTimeoutMs)
+        self.leakAuditCancelWatchdogMs = max(1, leakAuditCancelWatchdogMs)
 
         let loadedState: ProxySentinelPersistedState
         if let overridePersisted {
@@ -277,6 +331,10 @@ public final class ProxySentinelViewModel {
         self.lastSweepDurationMs = loadedState.lastSweepDurationMs
         self.events = loadedState.events
 
+        let initialTzAlert = loadedState.alertOnTimezoneMismatch
+        self.alertOnTimezoneMismatch = initialTzAlert
+        self.timezoneAlertMachine = LeakTimezoneAlertOptimisticMachine(initialEnabled: initialTzAlert)
+
         var latestByID: [String: ProbeTargetSample] = [:]
         var initialMetrics: [String: ProxyTargetMetricsSnapshot] = [:]
         for target in loadedState.targets {
@@ -299,19 +357,48 @@ public final class ProxySentinelViewModel {
             policy: loadedState.lastPolicy,
             directMaskedIP: loadedState.lastDirectMaskedIP
         )
-        self.leakTruthMachine = LeakAuditTruthMachine(snapshot: initialLeakSnapshot)
+        let initialTruthMachine = LeakAuditTruthMachine(snapshot: initialLeakSnapshot)
+        self.leakTruthMachine = initialTruthMachine
         self.leakTruthState = initialLeakSnapshot
 
-        self.timezoneReport = TimezoneAlignmentReport.evaluate(
+        let initialTimezoneReport = TimezoneAlignmentReport.evaluate(
             localTimeZone: .current,
             egressTimezoneID: loadedState.lastEgress?.timezoneID,
             hasVerifiedEgress: loadedState.lastEgress != nil
         )
+        self.timezoneReport = initialTimezoneReport
         self.selectedTargetID = loadedState.enabledTargets.first?.id
         if let overrideRouteReport {
             self.routeReport = overrideRouteReport
             self.routeTraceState = .completed(overrideRouteReport)
         }
+
+        let initialOffline = proxyHub.hasExplicitConfig
+            && proxyHub.config.routingMode == .externalProxy
+            && (proxyHub.probeState.displayReport?.isHealthy == false)
+        self.leakSecuritySnapshot = LeakSecurityViewSnapshot(
+            auditPhase: initialTruthMachine.phase,
+            displayGeneration: initialTruthMachine.displayGeneration,
+            auditSettledSequence: 0,
+            isAuditRevealed: false,
+            showAuditSpinner: false,
+            leakSnapshot: initialLeakSnapshot,
+            verdict: LeakPostureVerdict.evaluate(snapshot: initialLeakSnapshot, proxyOffline: initialOffline),
+            policyGates: LeakPolicyGateItem.build(from: initialLeakSnapshot.policy),
+            lastEgress: loadedState.lastEgress,
+            displayEgressIPText: loadedState.lastEgress?.maskedIP ?? "—",
+            isEgressIPRevealed: false,
+            canRevealEgressIP: false,
+            lastDriftSummary: loadedState.lastDriftSummary,
+            lastCheckedAt: loadedState.lastEgress?.checkedAt,
+            timezoneReport: initialTimezoneReport,
+            alertOnTimezoneMismatch: initialTzAlert,
+            timezoneSyncStatus: .idle,
+            events: loadedState.events,
+            clearHistoryPhase: .idle,
+            clearHistoryFailure: nil,
+            activeHitstop: nil
+        )
 
         recomputeAlertFromCurrentState(trigger: .scheduled, notifyCallback: false)
     }
@@ -336,6 +423,14 @@ public final class ProxySentinelViewModel {
 
     public var isRunningLeakAudit: Bool {
         leakAuditPhase.isRunning
+    }
+
+    public var isCancelingLeakAudit: Bool {
+        leakAuditPhase.isCanceling
+    }
+
+    public var isLeakAuditRevealed: Bool {
+        leakTruthMachine.isAuditing && leakAuditRevealPhase.isRevealed(for: leakTruthMachine.activeGeneration)
     }
 
     public var inFlightTargetIDs: Set<String> {
@@ -418,34 +513,52 @@ public final class ProxySentinelViewModel {
     }
 
     public func shutdown() {
-        cancelSweep()
-        cancelRouteTrace()
-        cancelActiveLeakAudit()
-        activePreflightTask?.cancel()
-        activePreflightTask = nil
-        rangeRecomputeTask?.cancel()
-        rangeRecomputeTask = nil
-        schedulerTask?.cancel()
-        schedulerTask = nil
-        networkDebounceTask?.cancel()
-        networkDebounceTask = nil
-        wakeGraceTask?.cancel()
-        wakeGraceTask = nil
-        confirmResetTask?.cancel()
-        confirmResetTask = nil
-        sampleCoalesceTask?.cancel()
-        sampleCoalesceTask = nil
-        persistDebounceTask?.cancel()
-        persistDebounceTask = nil
-        pathMonitor?.cancel()
-        pathMonitor = nil
-        if let sleepObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
-            self.sleepObserver = nil
-        }
-        if let wakeObserver {
-            NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
-            self.wakeObserver = nil
+        withBatchedLeakSnapshot {
+            cancelSweep()
+            cancelRouteTrace()
+            forceSettleLeakAuditShutdown()
+            leakAuditRevealTask?.cancel()
+            leakAuditRevealTask = nil
+            leakAuditRevealPhase = .hidden
+            leakAuditCancelWatchdogTask?.cancel()
+            leakAuditCancelWatchdogTask = nil
+            leakHitstopTask?.cancel()
+            leakHitstopTask = nil
+            _ = leakHitstopMachine.transition(.clear)
+            clearHistoryDisarmTask?.cancel()
+            clearHistoryDisarmTask = nil
+            clearHistoryCommitTask?.cancel()
+            clearHistoryCommitTask = nil
+            _ = clearHistoryGate.transition(.reset)
+            for (_, task) in timezonePersistTasks { task.cancel() }
+            timezonePersistTasks.removeAll()
+            activePreflightTask?.cancel()
+            activePreflightTask = nil
+            rangeRecomputeTask?.cancel()
+            rangeRecomputeTask = nil
+            schedulerTask?.cancel()
+            schedulerTask = nil
+            networkDebounceTask?.cancel()
+            networkDebounceTask = nil
+            wakeGraceTask?.cancel()
+            wakeGraceTask = nil
+            confirmResetTask?.cancel()
+            confirmResetTask = nil
+            sampleCoalesceTask?.cancel()
+            sampleCoalesceTask = nil
+            persistDebounceTask?.cancel()
+            persistDebounceTask = nil
+            pathMonitor?.cancel()
+            pathMonitor = nil
+            if let sleepObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(sleepObserver)
+                self.sleepObserver = nil
+            }
+            if let wakeObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver)
+                self.wakeObserver = nil
+            }
+            syncLeakSecuritySnapshot()
         }
     }
 
@@ -704,9 +817,11 @@ public final class ProxySentinelViewModel {
     public func toggleEgressIPMask() {
         guard canRevealEgressIP else {
             egressMaskPhase = .masked
+            syncLeakSecuritySnapshot()
             return
         }
         egressMaskPhase = egressMaskPhase.isRevealed ? .masked : .revealed
+        syncLeakSecuritySnapshot()
     }
 
     public func copyEgressIP(l10n: L10n) {
@@ -715,7 +830,7 @@ public final class ProxySentinelViewModel {
         let pb = NSPasteboard.general
         pb.clearContents()
         pb.setString(text, forType: .string)
-        flashConfirm(.copiedIP)
+        triggerLeakHitstop(.copyIP)
         if enableIO {
             HimalayaToastCenter.shared.show(
                 l10n.copiedToast,
@@ -725,13 +840,43 @@ public final class ProxySentinelViewModel {
         }
     }
 
-    /// Toggles or sets whether timezone mismatch elevates alert severity (informational / muted by default).
+    public func copySentinelEventDetail(_ event: ProxySentinelEvent, text: String, l10n: L10n) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(trimmed, forType: .string)
+        triggerLeakHitstop(.copyEvent(event.id))
+        if enableIO {
+            HimalayaToastCenter.shared.show(
+                l10n.copiedToast,
+                tone: .success,
+                deduplicationKey: "proxy.sentinel.copy.event.\(event.id.uuidString)"
+            )
+        }
+    }
+
+    public func retryOfflineProxyRecovery() {
+        runConcurrentSweep(trigger: .manual)
+    }
+
+    /// Bounded optimistic toggle for timezone mismatch alert severity (informational / muted by default).
+    /// Immediately updates UI via `LeakTimezoneAlertOptimisticMachine` and persists asynchronously
+    /// through `FIFOPersistenceQueue` + `AtomicFileStore`, rolling back ONLY if the failing revision
+    /// is still the current revision (never clobbering a newer rapid toggle).
     public func toggleTimezoneAlert(_ enabled: Bool? = nil) {
-        let next = enabled ?? !alertOnTimezoneMismatch
-        alertOnTimezoneMismatch = next
-        _ = alertMachine.transition(.timezoneAlertSettingChanged(enabled: next))
-        alertSnapshot = alertMachine.snapshot
-        onAlertSnapshotChanged?(alertSnapshot)
+        let next = enabled ?? !timezoneAlertMachine.displayedEnabled
+        let effects = timezoneAlertMachine.transition(.setEnabled(next))
+        applyTimezoneAlertStateFromMachine()
+
+        for effect in effects {
+            switch effect {
+            case .none:
+                break
+            case .persist(let revision, let targetEnabled):
+                dispatchTimezoneAlertPersistence(revision: revision, enabled: targetEnabled)
+            }
+        }
     }
 
     public func toggleTimezoneAlertMute() {
@@ -744,64 +889,99 @@ public final class ProxySentinelViewModel {
     }
 
     public func handleTimezoneMuteChanged(_ muted: Bool) {
-        toggleTimezoneAlert(!muted)
+        guard !isSyncingTimezonePreference else { return }
+        _ = timezoneAlertMachine.transition(.externalSync(enabled: !muted))
+        applyTimezoneAlertStateFromMachine()
+        scheduleCoalescedPersist(immediate: false)
     }
 
-    /// C6: Atomically resets stale egress, route, IPv6, dual-path, policy, drift summary, and generations
-    /// whenever proxy endpoint/routing configuration changes.
+    /// C6: Atomically resets stale egress, route, IPv6, dual-path, policy, drift summary,
+    /// revealed plaintext IP, hitstop badge, clear-history arming, and generations whenever proxy config changes.
     public func handleProxyConfigChanged() {
-        cancelSweep()
-        invalidateRouteTraceForConfigChange()
-        invalidateLeakAuditForConfigChange()
+        withBatchedLeakSnapshot {
+            cancelSweep()
+            invalidateRouteTraceForConfigChange()
+            invalidateLeakAuditForConfigChange()
 
-        inMemoryRawEgressIP = nil
-        egressMaskPhase = .masked
-        lastErrorMessage = nil
+            inMemoryRawEgressIP = nil
+            egressMaskPhase = .masked
+            lastErrorMessage = nil
+            lastLeakAuditAt = nil
+            clearLeakHitstop()
+            cancelClearHistory()
 
-        persistedState.lastEgress = nil
-        persistedState.lastRoutePath = nil
-        persistedState.lastPolicy = nil
-        persistedState.lastIPv6Status = .untested
-        persistedState.lastDualPathStatus = .untested
-        persistedState.lastDirectMaskedIP = nil
-        persistedState.lastDriftSummary = nil
+            persistedState.lastEgress = nil
+            persistedState.lastRoutePath = nil
+            persistedState.lastPolicy = nil
+            persistedState.lastIPv6Status = .untested
+            persistedState.lastDualPathStatus = .untested
+            persistedState.lastDirectMaskedIP = nil
+            persistedState.lastDriftSummary = nil
 
-        lastEgress = nil
-        lastRoutePath = nil
-        routeReport = nil
-        lastDriftSummary = nil
-        timezoneReport = TimezoneAlignmentReport.evaluate(
-            localTimeZone: .current,
-            egressTimezoneID: nil,
-            hasVerifiedEgress: false
-        )
+            lastEgress = nil
+            lastRoutePath = nil
+            routeReport = nil
+            lastDriftSummary = nil
+            timezoneReport = TimezoneAlignmentReport.evaluate(
+                localTimeZone: .current,
+                egressTimezoneID: nil,
+                hasVerifiedEgress: false
+            )
+            auditSettledSequence &+= 1
 
-        recomputeAlertFromCurrentState(trigger: .networkChange, notifyCallback: true)
+            recomputeAlertFromCurrentState(trigger: .networkChange, notifyCallback: true)
+            syncLeakSecuritySnapshot()
+        }
         scheduleCoalescedPersist(immediate: true)
         guard enableIO, autoStartTasks else { return }
         runConcurrentSweep(trigger: .networkChange)
     }
 
+    // MARK: - Pessimistic 2-Step Clear History (LeakClearHistoryGate)
+
+    public func armClearHistory() {
+        let effects = clearHistoryGate.transition(.arm(hasEvents: !events.isEmpty))
+        applyClearHistoryEffects(effects)
+        syncLeakSecuritySnapshot()
+    }
+
+    public func cancelClearHistory() {
+        let effects = clearHistoryGate.transition(.cancelArm)
+        applyClearHistoryEffects(effects)
+        syncLeakSecuritySnapshot()
+    }
+
+    public func confirmClearHistory() {
+        let effects = clearHistoryGate.transition(.confirm(hasEvents: !events.isEmpty))
+        applyClearHistoryEffects(effects)
+        syncLeakSecuritySnapshot()
+    }
+
     public func clearHistory() {
-        persistedState = ProxySentinelPersistedState(
-            targets: persistedState.targets,
-            lastEgress: persistedState.lastEgress,
-            lastRoutePath: persistedState.lastRoutePath,
-            lastPolicy: persistedState.lastPolicy,
-            lastIPv6Status: persistedState.lastIPv6Status,
-            lastDualPathStatus: persistedState.lastDualPathStatus,
-            lastDirectMaskedIP: persistedState.lastDirectMaskedIP
-        )
-        events = []
-        lastDriftSummary = nil
-        latestSampleByTargetID.removeAll()
-        pendingSampleCommits.removeAll()
-        Task { [metricsEngine] in
-            await metricsEngine.clearHistory()
+        withBatchedLeakSnapshot {
+            clearHistoryDisarmTask?.cancel()
+            clearHistoryDisarmTask = nil
+            clearHistoryCommitTask?.cancel()
+            clearHistoryCommitTask = nil
+            persistDebounceTask?.cancel()
+            persistDebounceTask = nil
+            _ = clearHistoryGate.transition(.reset)
+
+            persistedState.events = []
+            persistedState.samplesByTargetID.removeAll()
+            persistedState.lastDriftSummary = nil
+            events = []
+            lastDriftSummary = nil
+            latestSampleByTargetID.removeAll()
+            pendingSampleCommits.removeAll()
+            Task { [metricsEngine] in
+                await metricsEngine.clearHistory()
+            }
+            recomputeMetricsSynchronouslyFromPersisted()
+            scheduleCoalescedPersist(immediate: true)
+            recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
+            syncLeakSecuritySnapshot()
         }
-        recomputeMetricsSynchronouslyFromPersisted()
-        scheduleCoalescedPersist(immediate: true)
-        recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
     }
 
     public func toggleSweep(l10n: L10n) {
@@ -846,6 +1026,7 @@ public final class ProxySentinelViewModel {
                             guard let self, self.sweepGeneration == generation else { return }
                             self.proxyHub.ingestSentinelHealthReport(report, forConfig: configSnapshot)
                             self.recomputeAlertFromCurrentState(trigger: trigger, notifyCallback: true)
+                            self.syncLeakSecuritySnapshot()
                         }
                     },
                     onTargetCompleted: { [weak self] sample in
@@ -948,8 +1129,9 @@ public final class ProxySentinelViewModel {
                 }
                 // C8: Explicit structured error logging & alert recompute (never drop silently to .idle)
                 let summary = Self.conciseErrorDescription(error)
+                let fullDetail = Self.fullErrorDescription(error)
                 self.lastErrorMessage = summary
-                self.appendEvent(ProxySentinelEvent(kind: .sweepFailed(reason: summary)))
+                self.appendEvent(ProxySentinelEvent(kind: .sweepFailed(reason: fullDetail)))
                 self.recomputeAlertFromCurrentState(trigger: trigger, notifyCallback: true)
                 self.scheduleCoalescedPersist(immediate: false)
                 Self.logger.error("Concurrent sentinel sweep failed: \(error.localizedDescription, privacy: .private)")
@@ -1015,8 +1197,9 @@ public final class ProxySentinelViewModel {
                 self.targetTasks.removeValue(forKey: targetID)
                 self.probingTargetIDs.remove(targetID)
                 let summary = Self.conciseErrorDescription(error)
+                let fullDetail = Self.fullErrorDescription(error)
                 self.lastErrorMessage = summary
-                self.appendEvent(ProxySentinelEvent(kind: .sweepFailed(reason: summary)))
+                self.appendEvent(ProxySentinelEvent(kind: .sweepFailed(reason: fullDetail)))
                 self.scheduleCoalescedPersist(immediate: false)
             }
         }
@@ -1254,6 +1437,7 @@ public final class ProxySentinelViewModel {
                 guard self.routeTraceMachine.activeGeneration == generation else { return }
                 self.activeRouteTask = nil
                 let summary = Self.conciseErrorDescription(error)
+                let fullDetail = Self.fullErrorDescription(error)
                 if case .resolvingTarget = self.routeTraceMachine.state {
                     _ = self.routeTraceMachine.transition(
                         .targetResolutionFailed(generation: generation, kind: .dnsResolutionFailed)
@@ -1265,7 +1449,7 @@ public final class ProxySentinelViewModel {
                 }
                 self.routeTraceState = self.routeTraceMachine.state
                 self.lastErrorMessage = summary
-                self.appendEvent(ProxySentinelEvent(kind: .routeTraceFailed(reason: summary)))
+                self.appendEvent(ProxySentinelEvent(kind: .routeTraceFailed(reason: fullDetail)))
                 self.scheduleCoalescedPersist(immediate: false)
                 Self.logger.error("Route trace failed: \(error.localizedDescription, privacy: .private)")
             }
@@ -1287,22 +1471,30 @@ public final class ProxySentinelViewModel {
     // MARK: - Explicit User-Triggered Active Dual-Path & IPv6 Leak Audit (LeakAuditTruthMachine)
 
     public func runActiveLeakAudit() {
-        guard !leakAuditPhase.isRunning else {
+        if leakTruthMachine.isAuditing {
             cancelActiveLeakAudit()
             return
         }
+        guard !leakTruthMachine.isCanceling else {
+            return
+        }
         let configSnapshot = proxyHub.config
-        let generation = nextLeakAuditGeneration()
         let fsmEffects = leakTruthMachine.transition(.startAudit(routingMode: configSnapshot.routingMode))
-        let fsmGen: UInt64 = {
+        let generation: UInt64 = {
             for effect in fsmEffects {
                 if case .beginAudit(let g, _) = effect { return g }
             }
             return leakTruthMachine.activeGeneration
         }()
+        guard generation > 0 else { return }
 
-        leakAuditPhase = .running(runID: generation)
-        lastErrorMessage = nil
+        withBatchedLeakSnapshot {
+            clearLeakHitstop()
+            leakAuditPhase = .running(runID: generation)
+            lastErrorMessage = nil
+            startLeakAuditRevealGate(generation: generation)
+            syncLeakSecuritySnapshot()
+        }
 
         let knownEgress: ProxyEgressProbeOutput? = {
             guard let id = lastEgress, let raw = inMemoryRawEgressIP, !raw.isEmpty else {
@@ -1319,108 +1511,551 @@ public final class ProxySentinelViewModel {
                     config: configSnapshot,
                     knownProxyEgress: knownEgress
                 )
-                guard !Task.isCancelled, self.leakAuditGeneration == generation else { return }
-                self.activeLeakTask = nil
-                self.leakAuditPhase = .idle
-                if let refreshed = audit.refreshedEgress {
-                    self.applyEgressUpdate(refreshed)
+                guard self.leakTruthMachine.activeGeneration == generation else { return }
+                if self.leakTruthMachine.isCanceling {
+                    self.settleLeakAuditCancelIfNeeded(generation: generation)
+                    return
                 }
+                guard !Task.isCancelled, self.leakTruthMachine.isAuditing else { return }
 
-                if let truthInput = audit.truthInput, self.leakTruthMachine.activeGeneration == fsmGen {
-                    _ = self.leakTruthMachine.transition(.auditCompleted(generation: fsmGen, input: truthInput))
-                    self.syncLeakTruthFromMachine()
-                } else {
-                    self.persistedState.lastDualPathStatus = audit.dualPathStatus
-                    self.persistedState.lastIPv6Status = audit.ipv6Status
-                    self.persistedState.lastDirectMaskedIP = audit.directMaskedIP
-                    self.leakTruthState = LeakAuditSnapshot(
-                        dualPath: audit.dualPathStatus,
-                        ipv6: audit.ipv6Status,
-                        policy: self.persistedState.lastPolicy,
-                        directMaskedIP: audit.directMaskedIP
-                    )
-                }
+                self.withBatchedLeakSnapshot {
+                    self.cancelLeakAuditRevealGate()
+                    self.activeLeakTask = nil
+                    self.leakAuditPhase = .idle
+                    self.lastLeakAuditAt = Date()
 
-                let effectiveDualPath = self.leakTruthState.dualPath
-                let effectiveIPv6 = self.leakTruthState.ipv6
-
-                if case .leaked(let maskedV6) = effectiveIPv6 {
-                    self.appendEvent(ProxySentinelEvent(kind: .ipv6LeakDetected(maskedIPv6: maskedV6)))
-                }
-                if case .leaked(let shared) = effectiveDualPath {
-                    self.appendEvent(ProxySentinelEvent(kind: .dualPathLeakDetected(sharedMaskedIP: shared)))
-                }
-                if case .gatewayManaged = effectiveDualPath {
-                    self.appendEvent(ProxySentinelEvent(kind: .transparentModeDetected))
-                } else if case .inconclusive(let reason) = effectiveDualPath {
-                    self.appendEvent(ProxySentinelEvent(kind: .activeLeakAuditInconclusive(reason: reason)))
-                } else if case .inconclusive(let reason) = effectiveIPv6 {
-                    self.appendEvent(ProxySentinelEvent(kind: .activeLeakAuditInconclusive(reason: reason)))
-                } else if effectiveDualPath.isVerifiedIsolated && effectiveIPv6.isVerifiedClean {
-                    self.appendEvent(ProxySentinelEvent(kind: .activeLeakAuditPassed))
-                }
-
-                self.recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
-                self.scheduleCoalescedPersist(immediate: false)
-                self.flashConfirm(.leakAudit)
-            } catch is CancellationError {
-                guard self.leakAuditGeneration == generation else { return }
-                self.activeLeakTask = nil
-                self.leakAuditPhase = .idle
-                if self.leakTruthMachine.activeGeneration == fsmGen {
-                    if !self.leakTruthMachine.isCanceling {
-                        _ = self.leakTruthMachine.transition(.requestCancel)
+                    if let refreshed = audit.refreshedEgress {
+                        self.applyEgressUpdate(refreshed)
                     }
-                    _ = self.leakTruthMachine.transition(.cancelSettled(generation: fsmGen))
-                    self.syncLeakTruthFromMachine()
-                }
-            } catch {
-                guard self.leakAuditGeneration == generation else { return }
-                self.activeLeakTask = nil
-                self.leakAuditPhase = .idle
-                let summary = Self.conciseErrorDescription(error)
-                let hasGlobalV6 = (self.leakTruthState.ipv6 == .localInterfaceExposed)
-                if self.leakTruthMachine.activeGeneration == fsmGen {
+
+                    let resolvedTruthInput = audit.truthInput
+                        ?? Self.synthesizeTruthInput(from: audit, config: configSnapshot)
+
+                    // P0-3: If local proxy previously reported unhealthy, an active audit that proved
+                    // local proxy reachability + proxy egress resolution must heal displayReport (C5-guarded).
+                    if configSnapshot.routingMode == .externalProxy,
+                       resolvedTruthInput.localProxyReachable,
+                       resolvedTruthInput.proxyEgressResolved,
+                       self.proxyHub.probeState.displayReport?.isHealthy == false
+                    {
+                        let latency = audit.refreshedEgress?.identity.latencyMs ?? max(1, audit.elapsedMs)
+                        let recoveredReport = ProxyHealthReport(
+                            isHealthy: true,
+                            latencyMs: latency,
+                            socksReachable: true,
+                            httpReachable: true,
+                            httpsReachable: true
+                        )
+                        self.proxyHub.ingestSentinelHealthReport(recoveredReport, forConfig: configSnapshot)
+                    }
+
                     _ = self.leakTruthMachine.transition(
-                        .auditFailed(generation: fsmGen, reason: summary, hasLocalGlobalIPv6: hasGlobalV6)
+                        .auditCompleted(generation: generation, input: resolvedTruthInput)
                     )
                     self.syncLeakTruthFromMachine()
+
+                    let effectiveDualPath = self.leakTruthState.dualPath
+                    let effectiveIPv6 = self.leakTruthState.ipv6
+
+                    if case .leaked(let maskedV6) = effectiveIPv6 {
+                        self.appendEvent(ProxySentinelEvent(kind: .ipv6LeakDetected(maskedIPv6: maskedV6)))
+                    }
+                    if case .leaked(let shared) = effectiveDualPath {
+                        self.appendEvent(ProxySentinelEvent(kind: .dualPathLeakDetected(sharedMaskedIP: shared)))
+                    }
+                    if case .gatewayManaged = effectiveDualPath {
+                        self.appendEvent(ProxySentinelEvent(kind: .transparentModeDetected))
+                    } else if case .inconclusive(let reason) = effectiveDualPath {
+                        self.appendEvent(ProxySentinelEvent(kind: .activeLeakAuditInconclusive(reason: reason)))
+                    } else if case .inconclusive(let reason) = effectiveIPv6 {
+                        self.appendEvent(ProxySentinelEvent(kind: .activeLeakAuditInconclusive(reason: reason)))
+                    } else if effectiveDualPath.isVerifiedIsolated && effectiveIPv6.isVerifiedClean {
+                        self.appendEvent(ProxySentinelEvent(kind: .activeLeakAuditPassed))
+                    }
+
+                    self.auditSettledSequence &+= 1
+                    self.recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
+                    self.scheduleCoalescedPersist(immediate: false)
+                    self.triggerLeakHitstop(.auditCompleted)
+                    self.syncLeakSecuritySnapshot()
                 }
-                self.lastErrorMessage = summary
-                self.appendEvent(ProxySentinelEvent(kind: .leakAuditFailed(reason: summary)))
-                self.recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
-                self.scheduleCoalescedPersist(immediate: false)
+            } catch is CancellationError {
+                guard self.leakTruthMachine.activeGeneration == generation else { return }
+                if self.leakTruthMachine.isAuditing {
+                    _ = self.leakTruthMachine.transition(.requestCancel)
+                }
+                self.settleLeakAuditCancelIfNeeded(generation: generation)
+            } catch {
+                guard self.leakTruthMachine.activeGeneration == generation else { return }
+                if self.leakTruthMachine.isCanceling {
+                    self.settleLeakAuditCancelIfNeeded(generation: generation)
+                    return
+                }
+                self.withBatchedLeakSnapshot {
+                    self.cancelLeakAuditRevealGate()
+                    self.activeLeakTask = nil
+                    self.leakAuditPhase = .idle
+                    self.lastLeakAuditAt = Date()
+
+                    let fullDetail = Self.fullErrorDescription(error)
+                    let shortSummary = Self.conciseErrorDescription(error)
+                    let hasGlobalV6 = (self.leakTruthState.ipv6 == .localInterfaceExposed)
+                    _ = self.leakTruthMachine.transition(
+                        .auditFailed(generation: generation, reason: fullDetail, hasLocalGlobalIPv6: hasGlobalV6)
+                    )
+                    self.syncLeakTruthFromMachine()
+                    self.lastErrorMessage = shortSummary
+                    self.appendEvent(ProxySentinelEvent(kind: .leakAuditFailed(reason: fullDetail)))
+                    self.auditSettledSequence &+= 1
+                    self.recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
+                    self.scheduleCoalescedPersist(immediate: false)
+                    self.syncLeakSecuritySnapshot()
+                }
                 Self.logger.error("Active leak audit failed: \(error.localizedDescription, privacy: .private)")
             }
         }
     }
 
     public func cancelActiveLeakAudit() {
-        _ = nextLeakAuditGeneration()
-        let activeFSMGen = leakTruthMachine.activeGeneration
-        if leakTruthMachine.isAuditing {
-            _ = leakTruthMachine.transition(.requestCancel)
-        }
-        activeLeakTask?.cancel()
-        activeLeakTask = nil
-        leakAuditPhase = .idle
         if leakTruthMachine.isCanceling {
-            _ = leakTruthMachine.transition(.cancelSettled(generation: activeFSMGen))
-            syncLeakTruthFromMachine()
+            if activeLeakTask == nil {
+                settleLeakAuditCancelIfNeeded(generation: leakTruthMachine.activeGeneration)
+            }
+            return
+        }
+        guard leakTruthMachine.isAuditing else {
+            leakAuditPhase = .idle
+            cancelLeakAuditRevealGate()
+            syncLeakSecuritySnapshot()
+            return
+        }
+        let activeFSMGen = leakTruthMachine.activeGeneration
+        cancelLeakAuditRevealGate()
+        _ = leakTruthMachine.transition(.requestCancel)
+        leakAuditPhase = .canceling(runID: activeFSMGen)
+        syncLeakSecuritySnapshot()
+
+        if let task = activeLeakTask {
+            task.cancel()
+            scheduleLeakAuditCancelWatchdog(generation: activeFSMGen)
+        } else {
+            settleLeakAuditCancelIfNeeded(generation: activeFSMGen)
         }
     }
 
     private func invalidateLeakAuditForConfigChange() {
-        _ = nextLeakAuditGeneration()
         let activeFSMGen = leakTruthMachine.activeGeneration
+        cancelLeakAuditRevealGate()
+        leakAuditCancelWatchdogTask?.cancel()
+        leakAuditCancelWatchdogTask = nil
         activeLeakTask?.cancel()
         activeLeakTask = nil
-        leakAuditPhase = .idle
         _ = leakTruthMachine.transition(.proxyConfigChanged)
         if leakTruthMachine.isCanceling {
             _ = leakTruthMachine.transition(.cancelSettled(generation: activeFSMGen))
         }
+        leakAuditPhase = .idle
         syncLeakTruthFromMachine()
+    }
+
+    private func forceSettleLeakAuditShutdown() {
+        let activeFSMGen = leakTruthMachine.activeGeneration
+        cancelLeakAuditRevealGate()
+        leakAuditCancelWatchdogTask?.cancel()
+        leakAuditCancelWatchdogTask = nil
+        activeLeakTask?.cancel()
+        activeLeakTask = nil
+        if leakTruthMachine.isAuditing {
+            _ = leakTruthMachine.transition(.requestCancel)
+        }
+        if leakTruthMachine.isCanceling {
+            _ = leakTruthMachine.transition(.cancelSettled(generation: activeFSMGen))
+        }
+        leakAuditPhase = .idle
+        syncLeakTruthFromMachine()
+    }
+
+    private func scheduleLeakAuditCancelWatchdog(generation: UInt64) {
+        leakAuditCancelWatchdogTask?.cancel()
+        let timeoutMs = leakAuditCancelWatchdogMs
+        leakAuditCancelWatchdogTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(timeoutMs))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            self.settleLeakAuditCancelIfNeeded(generation: generation)
+        }
+    }
+
+    private func settleLeakAuditCancelIfNeeded(generation: UInt64) {
+        guard leakTruthMachine.isCanceling, leakTruthMachine.activeGeneration == generation else {
+            return
+        }
+        leakAuditCancelWatchdogTask?.cancel()
+        leakAuditCancelWatchdogTask = nil
+        cancelLeakAuditRevealGate()
+        activeLeakTask = nil
+        _ = leakTruthMachine.transition(.cancelSettled(generation: generation))
+        leakAuditPhase = .idle
+        syncLeakTruthFromMachine()
+        syncLeakSecuritySnapshot()
+    }
+
+    private func startLeakAuditRevealGate(generation: UInt64) {
+        leakAuditRevealTask?.cancel()
+        leakAuditRevealTask = nil
+        let delayMs = leakAuditRevealDelayMs
+        if delayMs == 0 {
+            leakAuditRevealPhase = .revealed(taskID: generation)
+            return
+        }
+        leakAuditRevealPhase = .waiting(taskID: generation)
+        leakAuditRevealTask = Task { [weak self] in
+            do {
+                try await Task.sleep(for: .milliseconds(delayMs))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            guard self.leakTruthMachine.isAuditing,
+                  self.leakTruthMachine.activeGeneration == generation
+            else {
+                return
+            }
+            self.leakAuditRevealTask = nil
+            self.leakAuditRevealPhase = .revealed(taskID: generation)
+            self.syncLeakSecuritySnapshot()
+        }
+    }
+
+    private func cancelLeakAuditRevealGate() {
+        leakAuditRevealTask?.cancel()
+        leakAuditRevealTask = nil
+        leakAuditRevealPhase = .hidden
+    }
+
+    private func triggerLeakHitstop(_ kind: LeakHitstopSlotMachine.SlotKind) {
+        let effects = leakHitstopMachine.transition(.trigger(kind))
+        for effect in effects {
+            switch effect {
+            case .none:
+                break
+            case .cancelExpiry:
+                leakHitstopTask?.cancel()
+                leakHitstopTask = nil
+            case .scheduleExpiry(let token):
+                let durationMs = hitstopDurationMs
+                leakHitstopTask?.cancel()
+                leakHitstopTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: .milliseconds(durationMs))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    self.leakHitstopTask = nil
+                    _ = self.leakHitstopMachine.transition(.expire(token: token))
+                    self.syncLeakSecuritySnapshot()
+                }
+            }
+        }
+        syncLeakSecuritySnapshot()
+    }
+
+    private func clearLeakHitstop() {
+        let effects = leakHitstopMachine.transition(.clear)
+        if effects.contains(.cancelExpiry) {
+            leakHitstopTask?.cancel()
+            leakHitstopTask = nil
+        }
+    }
+
+    private func applyClearHistoryEffects(_ effects: [LeakClearHistoryGate.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .none:
+                break
+            case .cancelDisarmTimer:
+                clearHistoryDisarmTask?.cancel()
+                clearHistoryDisarmTask = nil
+            case .scheduleDisarmTimer(let generation):
+                let timeoutMs = clearHistoryArmTimeoutMs
+                clearHistoryDisarmTask?.cancel()
+                clearHistoryDisarmTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: .milliseconds(timeoutMs))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    self.clearHistoryDisarmTask = nil
+                    _ = self.clearHistoryGate.transition(.disarmTimerFired(generation: generation))
+                    self.syncLeakSecuritySnapshot()
+                }
+            case .commitClear(let generation):
+                performCommittedHistoryClear(generation: generation)
+            }
+        }
+    }
+
+    private func performCommittedHistoryClear(generation: UInt64) {
+        clearHistoryCommitTask?.cancel()
+        // P0-1: Cancel pending debounced persist before writing so pre-clear events can never be resurrected on disk.
+        persistDebounceTask?.cancel()
+        persistDebounceTask = nil
+        let hadDirtyBeforeClear = hasDirtyPersistence
+        hasDirtyPersistence = false
+
+        let diskClearSnapshot = ProxySentinelPersistedState(
+            targets: persistedState.targets,
+            lastEgress: persistedState.lastEgress,
+            lastRoutePath: persistedState.lastRoutePath,
+            lastPolicy: persistedState.lastPolicy,
+            lastIPv6Status: persistedState.lastIPv6Status,
+            lastDualPathStatus: persistedState.lastDualPathStatus,
+            lastDirectMaskedIP: persistedState.lastDirectMaskedIP,
+            alertOnTimezoneMismatch: persistedState.alertOnTimezoneMismatch
+        )
+        let customPersister = clearHistoryPersister
+        let shouldWriteDisk = enableIO
+        let url = paths.proxySentinelHistoryURL
+        let queue = persistenceQueue
+        let engine = metricsEngine
+
+        clearHistoryCommitTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                if let customPersister {
+                    try await customPersister()
+                } else if shouldWriteDisk {
+                    try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                        queue.enqueue {
+                            do {
+                                try AtomicFileStore.writeJSON(diskClearSnapshot, to: url, permissions: 0o600)
+                                continuation.resume()
+                            } catch {
+                                continuation.resume(throwing: error)
+                            }
+                        }
+                    }
+                }
+                await engine.clearHistory()
+                guard !Task.isCancelled,
+                      self.clearHistoryGate.isClearing,
+                      self.clearHistoryGate.activeGeneration == generation
+                else {
+                    return
+                }
+                self.withBatchedLeakSnapshot {
+                    self.clearHistoryCommitTask = nil
+                    // P0-1: Mutate history fields in-place so concurrent target/egress/leak/timezone updates survive.
+                    self.persistedState.events = []
+                    self.persistedState.samplesByTargetID.removeAll()
+                    self.persistedState.lastDriftSummary = nil
+                    self.events = []
+                    self.lastDriftSummary = nil
+                    self.latestSampleByTargetID.removeAll()
+                    self.pendingSampleCommits.removeAll()
+                    self.recomputeMetricsSynchronouslyFromPersisted()
+                    self.recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
+                    _ = self.clearHistoryGate.transition(.clearCompleted(generation: generation))
+                    self.syncLeakSecuritySnapshot()
+                }
+
+                let mergedNeedsPersist = self.hasDirtyPersistence
+                    || self.persistedState.targets != diskClearSnapshot.targets
+                    || self.persistedState.alertOnTimezoneMismatch != diskClearSnapshot.alertOnTimezoneMismatch
+                    || self.persistedState.lastEgress != diskClearSnapshot.lastEgress
+                    || self.persistedState.lastDualPathStatus != diskClearSnapshot.lastDualPathStatus
+                    || self.persistedState.lastIPv6Status != diskClearSnapshot.lastIPv6Status
+                    || self.persistedState.lastPolicy != diskClearSnapshot.lastPolicy
+                if mergedNeedsPersist {
+                    self.scheduleCoalescedPersist(immediate: true)
+                }
+            } catch is CancellationError {
+                guard self.clearHistoryGate.isClearing,
+                      self.clearHistoryGate.activeGeneration == generation
+                else {
+                    return
+                }
+                self.clearHistoryCommitTask = nil
+                if hadDirtyBeforeClear {
+                    self.hasDirtyPersistence = true
+                }
+                _ = self.clearHistoryGate.transition(.reset)
+                self.syncLeakSecuritySnapshot()
+            } catch {
+                guard self.clearHistoryGate.isClearing,
+                      self.clearHistoryGate.activeGeneration == generation
+                else {
+                    return
+                }
+                self.clearHistoryCommitTask = nil
+                if hadDirtyBeforeClear {
+                    self.hasDirtyPersistence = true
+                }
+                let reason = Self.conciseErrorDescription(error)
+                _ = self.clearHistoryGate.transition(.clearFailed(generation: generation, reason: reason))
+                self.syncLeakSecuritySnapshot()
+                Self.logger.error("Pessimistic history clear failed: \(error.localizedDescription, privacy: .private)")
+            }
+        }
+    }
+
+    private func applyTimezoneAlertStateFromMachine(syncCommittedToPreferences: Bool = false) {
+        let displayed = timezoneAlertMachine.displayedEnabled
+        let committed = timezoneAlertMachine.lastCommittedEnabled
+
+        if alertOnTimezoneMismatch != displayed {
+            alertOnTimezoneMismatch = displayed
+        }
+        // P0-2: Only committed disk truth is written to persistedState & preferencesController;
+        // speculative optimistic toggles never leak to disk before persistence succeeds.
+        if persistedState.alertOnTimezoneMismatch != committed {
+            persistedState.alertOnTimezoneMismatch = committed
+        }
+        if syncCommittedToPreferences, preferencesController.muteTimezoneMismatchAlert != !committed {
+            isSyncingTimezonePreference = true
+            preferencesController.muteTimezoneMismatchAlert = !committed
+            isSyncingTimezonePreference = false
+        }
+        _ = alertMachine.transition(.timezoneAlertSettingChanged(enabled: displayed))
+        alertSnapshot = alertMachine.snapshot
+        onAlertSnapshotChanged?(alertSnapshot)
+        syncLeakSecuritySnapshot()
+    }
+
+    private func dispatchTimezoneAlertPersistence(revision: UInt64, enabled: Bool) {
+        let customPersister = timezoneAlertPersister
+        let shouldWriteDisk = enableIO
+
+        if let customPersister {
+            timezonePersistTasks[revision] = Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await customPersister(enabled)
+                    guard !Task.isCancelled else { return }
+                    self.timezonePersistTasks.removeValue(forKey: revision)
+                    self.handleTimezonePersistResult(revision: revision, enabled: enabled, error: nil)
+                } catch is CancellationError {
+                    self.timezonePersistTasks.removeValue(forKey: revision)
+                } catch {
+                    self.timezonePersistTasks.removeValue(forKey: revision)
+                    self.handleTimezonePersistResult(revision: revision, enabled: enabled, error: error)
+                }
+            }
+            return
+        }
+
+        guard shouldWriteDisk else {
+            handleTimezonePersistResult(revision: revision, enabled: enabled, error: nil)
+            return
+        }
+
+        var mutableSnapshot = persistedState
+        mutableSnapshot.alertOnTimezoneMismatch = enabled
+        let snapshotToWrite = mutableSnapshot
+        let url = paths.proxySentinelHistoryURL
+        let queue = persistenceQueue
+
+        timezonePersistTasks[revision] = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, any Error>) in
+                    queue.enqueue {
+                        do {
+                            try AtomicFileStore.writeJSON(snapshotToWrite, to: url, permissions: 0o600)
+                            continuation.resume()
+                        } catch {
+                            continuation.resume(throwing: error)
+                        }
+                    }
+                }
+                guard !Task.isCancelled else { return }
+                self.timezonePersistTasks.removeValue(forKey: revision)
+                self.handleTimezonePersistResult(revision: revision, enabled: enabled, error: nil)
+            } catch is CancellationError {
+                self.timezonePersistTasks.removeValue(forKey: revision)
+            } catch {
+                self.timezonePersistTasks.removeValue(forKey: revision)
+                self.handleTimezonePersistResult(revision: revision, enabled: enabled, error: error)
+            }
+        }
+    }
+
+    private func handleTimezonePersistResult(revision: UInt64, enabled: Bool, error: (any Error)?) {
+        if let error {
+            let reason = Self.conciseErrorDescription(error)
+            _ = timezoneAlertMachine.transition(.persistFailed(revision: revision, reason: reason))
+            Self.logger.error("Timezone alert toggle persist failed (rev \(revision)): \(error.localizedDescription, privacy: .private)")
+            applyTimezoneAlertStateFromMachine(syncCommittedToPreferences: false)
+        } else {
+            _ = timezoneAlertMachine.transition(.persistSucceeded(revision: revision, persistedEnabled: enabled))
+            applyTimezoneAlertStateFromMachine(syncCommittedToPreferences: true)
+        }
+    }
+
+    private static func synthesizeTruthInput(
+        from audit: ActiveLeakAuditOutput,
+        config: ProxyConfig
+    ) -> ActiveLeakAuditTruthInput {
+        let localProxyReachable = (audit.ipv6Status != .unavailable)
+        let proxyCountry: String?
+        let directBaseline: DirectBaselineProbeOutcome
+        let proxyResolved: Bool
+
+        switch audit.dualPathStatus {
+        case .isolated(let pCC, let dCC):
+            proxyCountry = pCC ?? audit.refreshedEgress?.identity.countryCode
+            proxyResolved = true
+            directBaseline = .resolved(
+                maskedIP: audit.directMaskedIP ?? "—",
+                countryCode: dCC,
+                matchesProxyIP: false
+            )
+        case .leaked(let shared):
+            proxyCountry = audit.refreshedEgress?.identity.countryCode
+            proxyResolved = true
+            directBaseline = .resolved(
+                maskedIP: shared,
+                countryCode: nil,
+                matchesProxyIP: true
+            )
+        case .inconclusive(let reason):
+            proxyCountry = audit.refreshedEgress?.identity.countryCode
+            proxyResolved = true
+            directBaseline = .unavailable(reason: reason)
+        case .untested, .gatewayManaged:
+            proxyCountry = audit.refreshedEgress?.identity.countryCode
+            proxyResolved = false
+            directBaseline = .unavailable(reason: "Untested")
+        }
+
+        let hasLocalV6 = (audit.ipv6Status == .localInterfaceExposed)
+        let directV6: DirectIPv6ProbeOutcome = switch audit.ipv6Status {
+        case .verifiedClean:
+            .confirmedBlocked
+        case .leaked(let maskedV6):
+            .escaped(maskedIPv6: maskedV6)
+        case .inconclusive(let reason):
+            .failedOrTimedOut(reason: reason)
+        case .localInterfaceExposed:
+            .failedOrTimedOut(reason: "Local global IPv6 interface active")
+        case .untested, .passiveNoLocalIPv6, .unavailable:
+            .failedOrTimedOut(reason: "Active IPv6 verification unavailable")
+        }
+
+        return ActiveLeakAuditTruthInput(
+            routingMode: config.routingMode,
+            localProxyReachable: localProxyReachable,
+            proxyEgressCountryCode: proxyCountry,
+            proxyEgressResolved: proxyResolved,
+            hasLocalGlobalIPv6: hasLocalV6,
+            directBaseline: directBaseline,
+            directIPv6: directV6
+        )
     }
 
     private func syncLeakTruthFromMachine() {
@@ -1430,6 +2065,61 @@ public final class ProxySentinelViewModel {
         persistedState.lastIPv6Status = snap.ipv6
         persistedState.lastPolicy = snap.policy
         persistedState.lastDirectMaskedIP = snap.directMaskedIP
+        syncLeakSecuritySnapshot()
+    }
+
+    private func withBatchedLeakSnapshot<T>(_ body: () -> T) -> T {
+        leakSnapshotBatchDepth += 1
+        defer {
+            leakSnapshotBatchDepth -= 1
+            if leakSnapshotBatchDepth == 0 && leakSnapshotNeedsSync {
+                leakSnapshotNeedsSync = false
+                syncLeakSecuritySnapshot()
+            }
+        }
+        return body()
+    }
+
+    public func syncLeakSecuritySnapshot() {
+        if leakSnapshotBatchDepth > 0 {
+            leakSnapshotNeedsSync = true
+            return
+        }
+        let proxyOffline = proxyHub.hasExplicitConfig
+            && proxyHub.config.routingMode == .externalProxy
+            && (proxyHub.probeState.displayReport?.isHealthy == false)
+        let revealed = isLeakAuditRevealed
+        let canceling = leakTruthMachine.isCanceling
+        let verdict = LeakPostureVerdict.evaluate(
+            snapshot: leakTruthState,
+            proxyOffline: proxyOffline
+        )
+        let next = LeakSecurityViewSnapshot(
+            auditPhase: leakTruthMachine.phase,
+            displayGeneration: leakTruthMachine.displayGeneration,
+            auditSettledSequence: auditSettledSequence,
+            isAuditRevealed: revealed,
+            showAuditSpinner: canceling || revealed,
+            leakSnapshot: leakTruthState,
+            verdict: verdict,
+            policyGates: LeakPolicyGateItem.build(from: leakTruthState.policy),
+            lastEgress: lastEgress,
+            displayEgressIPText: displayEgressIPText,
+            isEgressIPRevealed: egressMaskPhase.isRevealed && canRevealEgressIP,
+            canRevealEgressIP: canRevealEgressIP,
+            lastDriftSummary: lastDriftSummary,
+            lastCheckedAt: lastLeakAuditAt ?? lastEgress?.checkedAt,
+            timezoneReport: timezoneReport,
+            alertOnTimezoneMismatch: alertOnTimezoneMismatch,
+            timezoneSyncStatus: timezoneAlertMachine.syncStatus,
+            events: events,
+            clearHistoryPhase: clearHistoryGate.phase,
+            clearHistoryFailure: clearHistoryGate.lastFailureMessage,
+            activeHitstop: leakHitstopMachine.activeKind
+        )
+        if leakSecuritySnapshot != next {
+            leakSecuritySnapshot = next
+        }
     }
 
     // MARK: - 40ms Coalesced Sample Ingestion & Off-Main Metrics Hydration
@@ -1566,6 +2256,7 @@ public final class ProxySentinelViewModel {
         guard let output else {
             inMemoryRawEgressIP = nil
             egressMaskPhase = .masked
+            syncLeakSecuritySnapshot()
             return
         }
         let previous = persistedState.lastEgress
@@ -1594,6 +2285,7 @@ public final class ProxySentinelViewModel {
             egressTimezoneID: output.identity.timezoneID,
             hasVerifiedEgress: true
         )
+        syncLeakSecuritySnapshot()
     }
 
     private func recordStateTransitionEventsIfNeeded(
@@ -1638,6 +2330,9 @@ public final class ProxySentinelViewModel {
     private func appendEvent(_ event: ProxySentinelEvent) {
         persistedState.appendEvent(event)
         events = persistedState.events
+        let gateEffects = clearHistoryGate.transition(.eventsCountChanged(count: events.count))
+        applyClearHistoryEffects(gateEffects)
+        syncLeakSecuritySnapshot()
     }
 
     private func recomputeAlertFromCurrentState(
@@ -1807,12 +2502,6 @@ public final class ProxySentinelViewModel {
         return sweepGeneration
     }
 
-    private func nextLeakAuditGeneration() -> UInt64 {
-        leakAuditGeneration &+= 1
-        if leakAuditGeneration == 0 { leakAuditGeneration = 1 }
-        return leakAuditGeneration
-    }
-
     private func nextPreflightGeneration() -> UInt64 {
         preflightGeneration &+= 1
         if preflightGeneration == 0 { preflightGeneration = 1 }
@@ -1889,5 +2578,11 @@ public final class ProxySentinelViewModel {
         let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
         if raw.isEmpty { return "Operation failed" }
         return String(raw.prefix(96))
+    }
+
+    private static func fullErrorDescription(_ error: any Error) -> String {
+        let raw = error.localizedDescription.trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return "Operation failed" }
+        return String(raw.prefix(2_048))
     }
 }

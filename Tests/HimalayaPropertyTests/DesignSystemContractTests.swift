@@ -1799,4 +1799,105 @@ struct DesignSystemContractTests {
             )
         }
     }
+
+    @Test("Leak Security Open Sanctuary contract: zero 62/38 bento, zero Canvas/brightness/subpixel offset, Equatable boundaries, LeadingIndicatorSlot, Coyote popover, HimalayaSheetChrome, a11y, reduceMotion, and single CTA")
+    func verifyLeakSecurityOpenSanctuaryContract() throws {
+        let proxyDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy", isDirectory: true)
+        let leakURL = proxyDir.appendingPathComponent("ProxyLeakSentinelCardView.swift")
+        let hubURL = proxyDir.appendingPathComponent("ProxyHubModuleView.swift")
+        let explainerURL = repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/FeatureExplainerPopover.swift")
+        let uiMachineURL = repoRoot.appendingPathComponent("Sources/HimalayaCore/Runtime/LeakSecurityUIMachine.swift")
+
+        let leakSource = try String(contentsOf: leakURL, encoding: .utf8)
+        let hubSource = try String(contentsOf: hubURL, encoding: .utf8)
+        let explainerSource = try String(contentsOf: explainerURL, encoding: .utf8)
+        let uiMachineSource = try String(contentsOf: uiMachineURL, encoding: .utf8)
+
+        #expect(leakSource.count > 2_000, "Anti-false-green: ProxyLeakSentinelCardView.swift must be non-empty")
+        #expect(uiMachineSource.count > 1_000, "Anti-false-green: LeakSecurityUIMachine.swift must be non-empty")
+
+        let leakCode = nonCommentLines(in: leakSource).map(\.text).joined(separator: "\n")
+
+        // 1. Zero legacy 62/38 bento split & zero duplicate inline test button
+        #expect(!leakCode.contains("split6238"), "Open Sanctuary must not retain legacy 62/38 split bento")
+        #expect(!leakCode.contains("LeakWorkbenchLayoutTier"), "Open Sanctuary must use core LeakSecurityLayoutTier instead of legacy split tier")
+        #expect(!leakCode.contains("rightInspectorColumn"), "Open Sanctuary must remove legacy 38% right inspector column")
+        #expect(!leakCode.contains("InlineTestNowButton"), "Open Sanctuary must not duplicate inline run-now CTA on ledger rows")
+        #expect(!leakCode.contains("sentinelLeakRunNowInline"), "Open Sanctuary must not render duplicate inline run-now CTA")
+        #expect(!leakCode.contains("ConcentricCard"), "Open Sanctuary Tier 1/2 must not re-box the Sanctuary in legacy ConcentricCard")
+        #expect(!leakCode.contains("HimalayaBadge("), "Open Sanctuary ledger must avoid pill-badge soup")
+
+        // 2. Single deduplicated primary CTA in ProxyHubModuleView (.leakAudit subheader returns EmptyView)
+        let subheaderBlock = try #require(
+            structBlock(named: "private struct ProxyWorkspaceSubheaderBar", in: hubSource),
+            "Anti-false-green: ProxyWorkspaceSubheaderBar must exist in ProxyHubModuleView.swift"
+        )
+        let leakCaseRange = try #require(
+            subheaderBlock.range(of: "case .leakAudit:"),
+            "Anti-false-green: ProxyWorkspaceSubheaderBar must handle case .leakAudit:"
+        )
+        let leakCaseSlice = String(subheaderBlock[leakCaseRange.lowerBound...].prefix(220))
+        #expect(
+            leakCaseSlice.contains("EmptyView()") && !leakCaseSlice.contains("SentinelSweepActionButton("),
+            "ProxyHubModuleView .leakAudit subheader must deduplicate CTA via EmptyView() (found: \(leakCaseSlice))"
+        )
+
+        // 3. Zero Canvas, zero .brightness(, zero non-integer subpixel .offset, zero ViewThatFits, zero Binding(
+        #expect(!leakCode.contains("Canvas {") && !leakCode.contains("Canvas("), "ProxyLeakSentinelCardView must not use Canvas")
+        #expect(!leakCode.contains(".brightness("), "ProxyLeakSentinelCardView must not use .brightness(")
+        #expect(!leakCode.contains("ViewThatFits"), "ProxyLeakSentinelCardView must use deterministic .onGeometryChange, never ViewThatFits")
+        #expect(!leakCode.contains("Binding("), "ProxyLeakSentinelCardView must not construct inline Binding(get:set:)")
+
+        let subpixelOffsetRegex = try NSRegularExpression(pattern: #"\.offset\([^)]*(?:x|y):\s*-?\d+\.\d+"#)
+        var subpixelViolations: [String] = []
+        for (lineNo, line) in nonCommentLines(in: leakSource) {
+            let range = NSRange(line.startIndex..<line.endIndex, in: line)
+            if subpixelOffsetRegex.firstMatch(in: line, range: range) != nil {
+                subpixelViolations.append("ProxyLeakSentinelCardView.swift:\(lineNo): \(line.trimmingCharacters(in: .whitespaces))")
+            }
+        }
+        #expect(subpixelViolations.isEmpty, "ProxyLeakSentinelCardView must not use subpixel .offset: \(subpixelViolations.joined(separator: "; "))")
+
+        // 4. Equatable view boundaries + narrow snapshot isolation
+        let rootBlock = try #require(
+            structBlock(named: "internal struct ProxyLeakSentinelCardView", in: leakSource),
+            "Anti-false-green: ProxyLeakSentinelCardView struct must exist"
+        )
+        #expect(rootBlock.contains("sentinel.leakSecuritySnapshot"), "Root view must project exclusively from sentinel.leakSecuritySnapshot")
+        #expect(!rootBlock.contains("metricsByTargetID"), "Root view must not observe unrelated Connectivity metricsByTargetID")
+        #expect(!rootBlock.contains("routeReport"), "Root view must not observe unrelated Route Path routeReport")
+        #expect(rootBlock.contains(".equatable()"), "Root view must apply .equatable() boundaries to subviews")
+        #expect(leakCode.contains("private struct LeakSanctuaryHeaderView: View, Equatable"))
+        #expect(leakCode.contains("private struct LeakQuietLedgerCardView: View, Equatable"))
+        #expect(leakCode.contains("private struct LeakWhisperFooterView: View, Equatable"))
+        #expect(leakCode.contains("private struct LeakDiagnosticsSheetView: View, Equatable"))
+        #expect(leakCode.contains("private struct LeakDiagnosticsEventRowView: View, Equatable"))
+        #expect(leakCode.contains("LeakSecurityLayoutTier.classify("), "Must use LeakSecurityLayoutTier ±7pt hysteresis")
+        #expect(hubSource.contains("sentinel.syncLeakSecuritySnapshot()"), "ProxyHubModuleView must refresh leakSecuritySnapshot on probeState/config updates")
+
+        // 5. LeadingIndicatorSlot, Coyote-time Help Popover (PopoverHoverPhase), HimalayaSheetChrome, Reduce Motion
+        #expect(leakCode.contains("LeadingIndicatorSlot("), "Open Sanctuary must use LeadingIndicatorSlot for fixed-slot confirmation/spinner")
+        #expect(leakCode.contains("HimalayaHelpPopoverTrigger("), "Open Sanctuary must use HimalayaHelpPopoverTrigger")
+        #expect(explainerSource.contains("PopoverHoverPhase"), "HimalayaHelpPopoverTrigger must be backed by PopoverHoverPhase coyote time")
+        #expect(leakCode.contains("HimalayaSheetChrome("), "Diagnostics sheet must adopt HimalayaSheetChrome")
+        #expect(leakCode.contains("accessibilityReduceMotion"), "Open Sanctuary must honor accessibilityReduceMotion")
+        #expect(leakCode.contains("HimalayaHaptics"), "Open Sanctuary interactions must trigger HimalayaHaptics")
+
+        // 6. Icon-only buttons must expose BOTH .help and .accessibilityLabel
+        let iconBtnBlock = try #require(
+            structBlock(named: "private struct SanctuaryGhostIconButton", in: leakSource),
+            "Anti-false-green: SanctuaryGhostIconButton must exist"
+        )
+        #expect(iconBtnBlock.contains(".help("), "SanctuaryGhostIconButton must set .help(...)")
+        #expect(iconBtnBlock.contains(".accessibilityLabel("), "SanctuaryGhostIconButton must set .accessibilityLabel(...)")
+
+        // 7. Zero emoji scalars in LeakSecurityUIMachine.swift as well
+        var emojiViolations: [String] = []
+        for (index, line) in uiMachineSource.components(separatedBy: .newlines).enumerated() {
+            for scalar in line.unicodeScalars where isForbiddenEmojiScalar(scalar) {
+                emojiViolations.append("LeakSecurityUIMachine.swift:\(index + 1) U+\(String(scalar.value, radix: 16, uppercase: true))")
+            }
+        }
+        #expect(emojiViolations.isEmpty, "LeakSecurityUIMachine.swift must contain zero emoji: \(emojiViolations.joined(separator: ", "))")
+    }
 }

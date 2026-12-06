@@ -1185,6 +1185,7 @@ public struct ProxySentinelPersistedState: Codable, Sendable, Equatable {
     public var lastDriftSummary: String?
     public var lastSweepDurationMs: Int?
     public var lastSweepAt: Date?
+    public var alertOnTimezoneMismatch: Bool
     public var events: [ProxySentinelEvent]
 
     public init(
@@ -1199,6 +1200,7 @@ public struct ProxySentinelPersistedState: Codable, Sendable, Equatable {
         lastDriftSummary: String? = nil,
         lastSweepDurationMs: Int? = nil,
         lastSweepAt: Date? = nil,
+        alertOnTimezoneMismatch: Bool = false,
         events: [ProxySentinelEvent] = []
     ) {
         self.targets = ProbeTargetPresets.reconciled(targets)
@@ -1212,6 +1214,7 @@ public struct ProxySentinelPersistedState: Codable, Sendable, Equatable {
         self.lastDriftSummary = lastDriftSummary
         self.lastSweepDurationMs = lastSweepDurationMs
         self.lastSweepAt = lastSweepAt
+        self.alertOnTimezoneMismatch = alertOnTimezoneMismatch
         self.events = events
     }
 
@@ -1227,6 +1230,7 @@ public struct ProxySentinelPersistedState: Codable, Sendable, Equatable {
         case lastDriftSummary
         case lastSweepDurationMs
         case lastSweepAt
+        case alertOnTimezoneMismatch
         case events
     }
 
@@ -1244,6 +1248,7 @@ public struct ProxySentinelPersistedState: Codable, Sendable, Equatable {
         self.lastDriftSummary = try c.decodeIfPresent(String.self, forKey: .lastDriftSummary)
         self.lastSweepDurationMs = try c.decodeIfPresent(Int.self, forKey: .lastSweepDurationMs)
         self.lastSweepAt = try c.decodeIfPresent(Date.self, forKey: .lastSweepAt)
+        self.alertOnTimezoneMismatch = try c.decodeIfPresent(Bool.self, forKey: .alertOnTimezoneMismatch) ?? false
         self.events = try c.decodeIfPresent([ProxySentinelEvent].self, forKey: .events) ?? []
     }
 

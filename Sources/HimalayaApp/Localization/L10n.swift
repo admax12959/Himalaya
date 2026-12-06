@@ -2412,6 +2412,483 @@ public struct L10n: Sendable, Equatable {
         }
     }
 
+    // MARK: - Leak Security Open Sanctuary, Quiet Ledger & Diagnostics Sheet
+
+    public var sentinelSanctuaryKicker: String {
+        t(en: "Egress Security Posture", zhHans: "出口安全态势", zhHant: "出口安全態勢", ja: "出口セキュリティ態勢", de: "Exit-Sicherheitsstatus")
+    }
+
+    public func sentinelSanctuaryVerdictTitle(_ kind: LeakPostureKind) -> String {
+        switch kind {
+        case .dualPathLeaked:
+            return t(en: "Dual-Path IP Leak Detected", zhHans: "检测到双路同源泄漏", zhHant: "偵測到雙路同源洩漏", ja: "二経路同一 IP リークを検出", de: "Dual-Path-IP-Leak erkannt")
+        case .ipv6Leaked:
+            return t(en: "IPv6 Bypass Escape Detected", zhHans: "检测到 IPv6 绕过逃逸", zhHant: "偵測到 IPv6 繞過逃逸", ja: "IPv6 バイパス逸脱を検出", de: "IPv6-Bypass-Leak erkannt")
+        case .proxyOffline:
+            return t(en: "Local Proxy Unreachable", zhHans: "本地代理暂不可达", zhHant: "本機代理暫不可達", ja: "ローカルプロキシ未接続", de: "Lokaler Proxy nicht erreichbar")
+        case .allGreen:
+            return t(en: "Full Leak Protection Verified", zhHans: "全链路防漏已验证", zhHant: "全鏈路防漏已驗證", ja: "全経路のリーク防御を確認済み", de: "Vollständiger Leak-Schutz geprüft")
+        case .inconclusive:
+            return t(en: "Audit Inconclusive", zhHans: "本次体检未能得出确定结论", zhHant: "本次體檢未能得出確定結論", ja: "今回の診断は判定保留です", de: "Prüfung ohne eindeutiges Ergebnis")
+        case .policyIssues(let failedCount):
+            return t(
+                en: "\(failedCount) Leak Policy Gate(s) Failed",
+                zhHans: "防漏策略存在 \(failedCount) 项未通过",
+                zhHant: "防漏策略存在 \(failedCount) 項未通過",
+                ja: "防漏ポリシーに \(failedCount) 件の未通過項目",
+                de: "\(failedCount) Schutzrichtlinie(n) nicht erfüllt"
+            )
+        case .ipv6LocalExposed:
+            return t(en: "Global IPv6 Interface Exposed", zhHans: "本机存在公网 IPv6 暴露面", zhHant: "本機存在公網 IPv6 暴露面", ja: "グローバル IPv6 インターフェースを検出", de: "Globale IPv6-Schnittstelle aktiv")
+        case .awaitingFirstAudit:
+            return t(en: "Awaiting Active Leak Audit", zhHans: "等待首次防漏体检", zhHant: "等待首次防漏體檢", ja: "初回の能動リーク診断待ち", de: "Warte auf aktive Leak-Prüfung")
+        case .basicIsolationReady:
+            return t(en: "Baseline Isolation Ready", zhHans: "基础隔离已就绪", zhHant: "基礎隔離已就緒", ja: "基本隔離は準備完了", de: "Basisisolation bereit")
+        }
+    }
+
+    public func sentinelSanctuaryVerdictSubtitle(_ kind: LeakPostureKind) -> String {
+        switch kind {
+        case .dualPathLeaked, .ipv6Leaked:
+            return t(
+                en: "Affected rows are expanded below with remediation steps. Re-run the audit after fixing.",
+                zhHans: "已自动展开下方异常项并附带修复建议，请处理后重新实测。",
+                zhHant: "已自動展開下方異常項並附帶修復建議，請處理後重新實測。",
+                ja: "該当項目と対処手順を下に展開しました。修正後に再診断してください。",
+                de: "Betroffene Zeilen sind unten mit Abhilfehinweisen geöffnet. Nach Behebung erneut prüfen."
+            )
+        case .proxyOffline:
+            return t(
+                en: "Last-known-good egress snapshot is retained. Re-run once proxy connectivity recovers.",
+                zhHans: "已保留最近一次有效出口快照，连接恢复后即可重新实测。",
+                zhHant: "已保留最近一次有效出口快照，連線恢復後即可重新實測。",
+                ja: "直前の有効な出口スナップショットを保持しています。復旧後に再診断できます。",
+                de: "Letzter gültiger Exit-Snapshot bleibt erhalten. Nach Wiederherstellung erneut prüfen."
+            )
+        case .allGreen:
+            return t(
+                en: "Dual-path isolation, active IPv6 blocking, and local protocol policies all passed real verification.",
+                zhHans: "双路隔离、主动 IPv6 阻断与本地协议策略均已通过真实验证。",
+                zhHant: "雙路隔離、主動 IPv6 阻斷與本機協定策略均已通過真實驗證。",
+                ja: "二経路隔離・能動 IPv6 遮断・ローカルポリシーの全項目が実測で合格しました。",
+                de: "Dual-Path-Isolation, aktive IPv6-Sperre und lokale Richtlinien wurden verifiziert."
+            )
+        case .inconclusive:
+            return t(
+                en: "Some probes timed out or failed; fail-closed rules refuse to mark this posture green.",
+                zhHans: "部分探测超时或不可达，系统按 Fail-Closed 原则拒绝标绿。",
+                zhHant: "部分探測逾時或不可達，系統按 Fail-Closed 原則拒絕標綠。",
+                ja: "一部プローブが失敗またはタイムアウトしたため、Fail-Closed 原則により緑判定しません。",
+                de: "Einige Prüfungen schlugen fehl; Fail-Closed verweigert eine grüne Freigabe."
+            )
+        case .policyIssues:
+            return t(
+                en: "Review the expanded protocol policy gates below and re-verify after adjustment.",
+                zhHans: "建议按展开项修复协议策略后再次核验。",
+                zhHant: "建議按展開項修復協定策略後再次核驗。",
+                ja: "展開されたポリシー項目を修正したうえで再検証してください。",
+                de: "Prüfen Sie die geöffneten Richtlinien und verifizieren Sie danach erneut."
+            )
+        case .ipv6LocalExposed:
+            return t(
+                en: "A global IPv6 address is active locally. Run an active audit to confirm proxy containment.",
+                zhHans: "本机网卡存在公网 IPv6 地址，请发起主动实测确认未绕过代理。",
+                zhHant: "本機網卡存在公網 IPv6 位址，請發起主動實測確認未繞過代理。",
+                ja: "ローカル NIC にグローバル IPv6 があります。能動診断で迂回の有無を確認してください。",
+                de: "Lokales globales IPv6 erkannt. Aktive Prüfung zur Bestätigung der Abschirmung starten."
+            )
+        case .awaitingFirstAudit:
+            return t(
+                en: "Prior verdicts were cleared or untested; run an active dual-path audit to verify.",
+                zhHans: "当前尚未完成主动实测（或代理配置已变更清空旧结论），请发起主动实测。",
+                zhHant: "目前尚未完成主動實測（或代理設定已變更清空舊結論），請發起主動實測。",
+                ja: "能動実測が未実施、または設定変更によりリセット済みです。下のボタンで開始してください。",
+                de: "Noch keine aktive Prüfung vorhanden oder nach Konfigurationswechsel zurückgesetzt."
+            )
+        case .basicIsolationReady:
+            return t(
+                en: "IPv6 has not been actively probed yet; held neutral under strict fail-closed rules.",
+                zhHans: "IPv6 尚未主动实测，遵循防空洞原则暂不标绿。",
+                zhHant: "IPv6 尚未主動實測，遵循防空洞原則暫不標綠。",
+                ja: "IPv6 はまだ能動実測されていないため、Fail-Closed 原則により中立表示を維持します。",
+                de: "IPv6 wurde noch nicht aktiv geprüft; bleibt nach Fail-Closed-Regel neutral."
+            )
+        }
+    }
+
+    public var sentinelSanctuaryHelpTitle: String {
+        t(en: "Strict Fail-Closed Verification", zhHans: "严格防空洞判定 (Fail-Closed)", zhHant: "嚴格防空洞判定 (Fail-Closed)", ja: "厳格な Fail-Closed 判定", de: "Strikte Fail-Closed-Prüfung")
+    }
+
+    public var sentinelSanctuaryHelpBody: String {
+        t(
+            en: "Green status is granted only when Dual-Path IP Isolation, active IPv6 blocking, and local protocol policies all pass real verification. Passive absence of IPv6 or probe timeouts never fabricate a pass.",
+            zhHans: "只有当「双路 IP 隔离」「主动 IPv6 阻断实测」与「本地防漏策略」三项均通过真实验证时，系统才允许标绿。被动无 IPv6 或请求超时永不伪造通过。",
+            zhHant: "只有當「雙路 IP 隔離」「主動 IPv6 阻斷實測」與「本機防漏策略」三項均通過真實驗證時，系統才允許標綠。被動無 IPv6 或請求逾時永不偽造通過。",
+            ja: "「二経路 IP 隔離」「能動 IPv6 遮断実測」「ローカルポリシー」の 3 項目すべてが実測通過した場合のみ緑表示となります。受動観測やタイムアウトで合格を偽装しません。",
+            de: "Grün wird nur vergeben, wenn Dual-Path-Isolation, aktive IPv6-Sperre und lokale Richtlinien real verifiziert sind. Passive Beobachtungen oder Timeouts erzeugen niemals ein falsches Grün."
+        )
+    }
+
+    public var sentinelSanctuaryHelpAccessibilityLabel: String {
+        t(en: "Learn about fail-closed verification rules", zhHans: "了解防空洞判定原则", zhHant: "了解防空洞判定原則", ja: "Fail-Closed 判定原則を表示", de: "Infos zur Fail-Closed-Regel")
+    }
+
+    public var sentinelOfflineChipLabel: String {
+        t(en: "Proxy offline · Snapshot retained", zhHans: "代理离线 · 保留快照", zhHant: "代理離線 · 保留快照", ja: "プロキシ未接続 · スナップショット保持", de: "Proxy offline · Snapshot erhalten")
+    }
+
+    public var sentinelOfflineChipRetry: String {
+        t(en: "Recover", zhHans: "恢复", zhHant: "恢復", ja: "復旧", de: "Prüfen")
+    }
+
+    public var sentinelAuditCancelAction: String {
+        t(en: "Cancel Audit", zhHans: "取消体检", zhHant: "取消體檢", ja: "診断をキャンセル", de: "Prüfung abbrechen")
+    }
+
+    public var sentinelAuditCancelingAction: String {
+        t(en: "Canceling…", zhHans: "正在取消…", zhHant: "正在取消…", ja: "キャンセル中…", de: "Breche ab…")
+    }
+
+    public func sentinelAuditFreshness(timeText: String, generation: UInt64) -> String {
+        if generation > 0 {
+            return t(
+                en: "Last verified \(timeText) · gen #\(generation)",
+                zhHans: "上次核验 \(timeText) · gen #\(generation)",
+                zhHant: "上次核驗 \(timeText) · gen #\(generation)",
+                ja: "最終確認 \(timeText) · gen #\(generation)",
+                de: "Zuletzt geprüft \(timeText) · gen #\(generation)"
+            )
+        }
+        return t(
+            en: "Last verified \(timeText)",
+            zhHans: "上次核验 \(timeText)",
+            zhHant: "上次核驗 \(timeText)",
+            ja: "最終確認 \(timeText)",
+            de: "Zuletzt geprüft \(timeText)"
+        )
+    }
+
+    public func sentinelAuditProbingGen(generation: UInt64) -> String {
+        t(
+            en: "gen #\(generation) probing…",
+            zhHans: "gen #\(generation) 探测中…",
+            zhHant: "gen #\(generation) 探測中…",
+            ja: "gen #\(generation) 実測中…",
+            de: "gen #\(generation) prüft…"
+        )
+    }
+
+    public var sentinelAuditNeverChecked: String {
+        t(en: "Not yet verified", zhHans: "尚未核验", zhHant: "尚未核驗", ja: "未確認", de: "Noch nicht geprüft")
+    }
+
+    // 4 Quiet Ledger Rows & Evidence Copy
+
+    public var sentinelLeakRowDualPathTitle: String {
+        t(en: "Dual-Path IP Isolation", zhHans: "双路 IP 隔离", zhHant: "雙路 IP 隔離", ja: "二経路 IP 隔離", de: "Dual-Path-IP-Isolation")
+    }
+
+    public var sentinelLeakRowIPv6Title: String {
+        t(en: "IPv6 Bypass Guard", zhHans: "IPv6 绕过防护", zhHant: "IPv6 繞過防護", ja: "IPv6 バイパス防御", de: "IPv6-Bypass-Schutz")
+    }
+
+    public var sentinelLeakRowPolicyTitle: String {
+        t(en: "DNS / QUIC / WebRTC Policy", zhHans: "DNS / QUIC / WebRTC 策略", zhHant: "DNS / QUIC / WebRTC 策略", ja: "DNS / QUIC / WebRTC ポリシー", de: "DNS-/QUIC-/WebRTC-Richtlinie")
+    }
+
+    public var sentinelLeakRowTimezoneTitle: String {
+        t(en: "Timezone Fingerprint", zhHans: "时区指纹一致性", zhHant: "時區指紋一致性", ja: "タイムゾーン指紋整合性", de: "Zeitzonen-Fingerabdruck")
+    }
+
+    public var sentinelLeakRowProbing: String {
+        t(en: "Probing…", zhHans: "实测中…", zhHant: "實測中…", ja: "実測中…", de: "Prüfe…")
+    }
+
+    public func sentinelLeakDualPathReadout(_ status: DualPathLeakStatus) -> String {
+        switch status {
+        case .untested, .gatewayManaged:
+            return t(en: "Untested", zhHans: "未实测", zhHant: "未實測", ja: "未実測", de: "Ungeprüft")
+        case .isolated(let proxyCountry, let directCountry):
+            let p = proxyCountry ?? "—"
+            let d = directCountry ?? "—"
+            return "\(p) ↔ \(d)"
+        case .leaked(let sharedMaskedIP):
+            return t(
+                en: "Shared IP · \(sharedMaskedIP)",
+                zhHans: "同源泄漏 · \(sharedMaskedIP)",
+                zhHant: "同源洩漏 · \(sharedMaskedIP)",
+                ja: "同一出口リーク · \(sharedMaskedIP)",
+                de: "Gleiche IP · \(sharedMaskedIP)"
+            )
+        case .inconclusive:
+            return t(en: "Inconclusive", zhHans: "未定论", zhHant: "未定論", ja: "判定保留", de: "Unbestimmt")
+        }
+    }
+
+    public func sentinelLeakIPv6Readout(_ status: IPv6LeakStatus) -> String {
+        switch status {
+        case .untested:
+            return t(en: "Untested", zhHans: "未实测", zhHant: "未實測", ja: "未実測", de: "Ungeprüft")
+        case .passiveNoLocalIPv6:
+            return t(en: "Passive only", zhHans: "仅被动观测", zhHant: "僅被動觀測", ja: "受動観測のみ", de: "Nur passiv")
+        case .verifiedClean:
+            return t(en: "Blocked", zhHans: "已阻断", zhHant: "已阻斷", ja: "遮断確認済み", de: "Blockiert")
+        case .localInterfaceExposed:
+            return t(en: "Global IPv6 active", zhHans: "本机含公网 IPv6", zhHant: "本機含公網 IPv6", ja: "グローバル IPv6 あり", de: "Globales IPv6 aktiv")
+        case .leaked(let maskedIPv6):
+            return t(
+                en: "Escaped · \(maskedIPv6)",
+                zhHans: "逃逸 · \(maskedIPv6)",
+                zhHant: "逃逸 · \(maskedIPv6)",
+                ja: "逸脱 · \(maskedIPv6)",
+                de: "Umgehung · \(maskedIPv6)"
+            )
+        case .inconclusive:
+            return t(en: "Inconclusive", zhHans: "探测未定论", zhHant: "探測未定論", ja: "判定保留", de: "Unbestimmt")
+        case .unavailable:
+            return t(en: "Unavailable", zhHans: "暂不可用", zhHant: "暫不可用", ja: "一時利用不可", de: "Nicht verfügbar")
+        }
+    }
+
+    public func sentinelLeakPolicyReadout(_ policy: ProxyPolicyCheckSnapshot?) -> String {
+        guard let policy, policy.totalCount > 0 else {
+            return t(en: "Pending", zhHans: "待检测", zhHant: "待檢測", ja: "計測待ち", de: "Ausstehend")
+        }
+        return t(
+            en: "\(policy.passedCount)/\(policy.totalCount) blocked",
+            zhHans: "\(policy.passedCount)/\(policy.totalCount) 拦截",
+            zhHant: "\(policy.passedCount)/\(policy.totalCount) 攔截",
+            ja: "\(policy.passedCount)/\(policy.totalCount) 遮断",
+            de: "\(policy.passedCount)/\(policy.totalCount) aktiv"
+        )
+    }
+
+    public func sentinelLeakTimezoneReadout(status: TimezoneAlignmentStatus, egressClock: String) -> String {
+        switch status {
+        case .untested:
+            return sentinelTimezoneUntested
+        case .unavailable:
+            return sentinelTimezoneUnavailable
+        case .aligned:
+            return t(
+                en: "\(egressClock) · Aligned",
+                zhHans: "\(egressClock) · 一致",
+                zhHant: "\(egressClock) · 一致",
+                ja: "\(egressClock) · 一致",
+                de: "\(egressClock) · Gleich"
+            )
+        case .mismatched(let deltaHours):
+            return sentinelTimezoneDeltaBadge(hours: deltaHours)
+        }
+    }
+
+    public var sentinelLeakDualPathEvidenceNotAcquired: String {
+        t(en: "Not yet acquired", zhHans: "尚未获取", zhHant: "尚未取得", ja: "未取得", de: "Noch nicht ermittelt")
+    }
+
+    public var sentinelLeakDualPathEvidenceSameAsProxy: String {
+        t(en: "Same as proxy", zhHans: "与代理相同", zhHant: "與代理相同", ja: "プロキシと同一", de: "Identisch mit Proxy")
+    }
+
+    public var sentinelLeakIPv6PassiveEvidence: String {
+        t(
+            en: "No global IPv6 address was found on local network interfaces. Under fail-closed rules, passive inspection is not treated as verified clean; run the active Dual-Path Leak Audit above to confirm transport-layer blocking.",
+            zhHans: "本机网卡当前未检测到公网 IPv6 地址。遵循 Fail-Closed 原则，被动结果不视作已验证安全，需点击上方「主动双路泄漏体检」实测传输层阻断。",
+            zhHant: "本機網卡目前未偵測到公網 IPv6 位址。遵循 Fail-Closed 原則，被動結果不視作已驗證安全，需點擊上方「主動雙路洩漏體檢」實測傳輸層阻斷。",
+            ja: "ローカル NIC にグローバル IPv6 は検出されませんでした。Fail-Closed 原則により受動観測のみでは合格扱いとならないため、上のボタンから能動実測を実行してください。",
+            de: "Auf lokalen Schnittstellen wurde kein globales IPv6 gefunden. Nach Fail-Closed gilt passive Prüfung nicht als sicher; starten Sie oben die aktive Prüfung."
+        )
+    }
+
+    public var sentinelLeakIPv6EscapedPrefix: String {
+        t(en: "Escaped egress:", zhHans: "检测到逃逸出口：", zhHant: "偵測到逃逸出口：", ja: "逸脱出口を検出：", de: "Ausgetretener Exit:")
+    }
+
+    public var sentinelLeakPolicyPendingEvidence: String {
+        t(
+            en: "Configuration changed recently; local protocol policy gates will update automatically after the next probe.",
+            zhHans: "配置刚切换，将在下一次探活后自动更新本地策略门禁。",
+            zhHant: "設定剛切換，將在下一次探活後自動更新本機策略門禁。",
+            ja: "設定が変更されました。次回の計測後にローカルポリシー状態が自動更新されます。",
+            de: "Konfiguration wurde geändert; Richtlinien werden nach der nächsten Prüfung aktualisiert."
+        )
+    }
+
+    public var sentinelTimezoneLocalClockLabel: String {
+        t(en: "Local Clock", zhHans: "本机时钟", zhHant: "本機時鐘", ja: "ローカル時刻", de: "Lokale Zeit")
+    }
+
+    public var sentinelTimezoneEgressClockLabel: String {
+        t(en: "Egress Clock", zhHans: "出口时钟", zhHant: "出口時鐘", ja: "出口時刻", de: "Exit-Zeit")
+    }
+
+    public func sentinelTimezoneSyncHint(_ status: LeakTimezoneAlertOptimisticMachine.SyncStatus) -> String {
+        switch status {
+        case .idle:
+            return t(
+                en: "Local notification only · responds immediately",
+                zhHans: "仅影响本地提示 · 立即响应",
+                zhHant: "僅影響本機提示 · 立即回應",
+                ja: "ローカル通知のみ・即時反映",
+                de: "Nur lokaler Hinweis · sofort aktiv"
+            )
+        case .saving:
+            return t(
+                en: "Updated locally · saving preference…",
+                zhHans: "已立即切换 · 正在写入偏好设置…",
+                zhHant: "已立即切換 · 正在寫入偏好設定…",
+                ja: "即時反映済み・設定を保存中…",
+                de: "Lokal aktualisiert · speichere…"
+            )
+        case .saved:
+            return t(
+                en: "Local notification only · saved",
+                zhHans: "仅影响本地提示 · 已保存",
+                zhHant: "僅影響本機提示 · 已儲存",
+                ja: "ローカル通知のみ・保存済み",
+                de: "Nur lokaler Hinweis · gespeichert"
+            )
+        case .rolledBack(let reason):
+            return t(
+                en: "Save failed (\(reason)) · reverted automatically",
+                zhHans: "写入失败（\(reason)）· 已自动回滚",
+                zhHant: "寫入失敗（\(reason)）· 已自動回滾",
+                ja: "保存に失敗（\(reason)）· 自動ロールバック済み",
+                de: "Speichern fehlgeschlagen (\(reason)) · zurückgesetzt"
+            )
+        }
+    }
+
+    // Whisper Footer & Diagnostics Sheet
+
+    public var sentinelWhisperEmpty: String {
+        t(en: "No recent changes or alerts", zhHans: "暂无近期变更与告警", zhHant: "暫無近期變更與告警", ja: "最近の変動やアラートはありません", de: "Keine aktuellen Ereignisse")
+    }
+
+    public func sentinelWhisperViewRecords(count: Int) -> String {
+        guard count > 0 else {
+            return t(en: "Records", zhHans: "记录", zhHant: "記錄", ja: "記録", de: "Verlauf")
+        }
+        if count == 1 {
+            return t(
+                en: "View 1 record",
+                zhHans: "查看 1 条记录",
+                zhHant: "查看 1 條記錄",
+                ja: "1 件の記録を表示",
+                de: "1 Eintrag anzeigen"
+            )
+        }
+        return t(
+            en: "View \(count) records",
+            zhHans: "查看 \(count) 条记录",
+            zhHant: "查看 \(count) 條記錄",
+            ja: "\(count) 件の記録を表示",
+            de: "\(count) Einträge anzeigen"
+        )
+    }
+
+    public var sentinelDiagnosticsSheetTitle: String {
+        t(en: "Changes & Diagnostics", zhHans: "变更与诊断记录", zhHant: "變更與診斷記錄", ja: "変更と診断の記録", de: "Änderungen & Diagnose")
+    }
+
+    public var sentinelDiagnosticsSheetEmpty: String {
+        t(en: "No records yet", zhHans: "暂无记录", zhHant: "暫無記錄", ja: "記録はありません", de: "Keine Einträge")
+    }
+
+    public var sentinelDiagnosticsCloseHelp: String {
+        t(en: "Close diagnostics sheet", zhHans: "关闭记录窗口", zhHant: "關閉記錄視窗", ja: "診断ウィンドウを閉じる", de: "Diagnosefenster schließen")
+    }
+
+    public var sentinelClearHistoryArmAction: String {
+        t(en: "Clear Records", zhHans: "清空记录", zhHant: "清空記錄", ja: "記録を消去", de: "Verlauf leeren")
+    }
+
+    public var sentinelClearHistoryConfirmAction: String {
+        t(en: "Confirm Clear", zhHans: "确认清空", zhHant: "確認清空", ja: "消去を確定", de: "Löschen bestätigen")
+    }
+
+    public var sentinelClearHistoryClearing: String {
+        t(en: "Clearing…", zhHans: "清空中…", zhHant: "清空中…", ja: "消去中…", de: "Leere…")
+    }
+
+    public var sentinelCopyEventDetailAction: String {
+        t(en: "Copy", zhHans: "复制", zhHant: "複製", ja: "コピー", de: "Kopieren")
+    }
+
+    public var sentinelCopiedShort: String {
+        t(en: "Copied", zhHans: "已复制", zhHant: "已複製", ja: "コピー済み", de: "Kopiert")
+    }
+
+    public func sentinelEventTitle(for kind: ProxySentinelEventKind) -> String {
+        switch kind {
+        case .activeLeakAuditInconclusive:
+            return t(
+                en: "Active leak audit was inconclusive",
+                zhHans: "主动防漏体检未能得出确定结论",
+                zhHant: "主動防漏體檢未能得出確定結論",
+                ja: "能動リーク診断は判定保留となりました",
+                de: "Aktive Leak-Prüfung ohne eindeutiges Ergebnis"
+            )
+        case .leakAuditFailed:
+            return t(
+                en: "Active leak audit failed",
+                zhHans: "主动防漏体检执行失败",
+                zhHant: "主動防漏體檢執行失敗",
+                ja: "能動リーク診断に失敗しました",
+                de: "Aktive Leak-Prüfung fehlgeschlagen"
+            )
+        case .sweepFailed:
+            return t(
+                en: "Concurrent sweep failed",
+                zhHans: "并发全检执行失败",
+                zhHant: "並發全檢執行失敗",
+                ja: "一括計測に失敗しました",
+                de: "Prüfung fehlgeschlagen"
+            )
+        case .routeTraceFailed:
+            return t(
+                en: "Route trace failed",
+                zhHans: "路由追踪失败",
+                zhHant: "路由追蹤失敗",
+                ja: "経路追跡に失敗しました",
+                de: "Pfadprüfung fehlgeschlagen"
+            )
+        case .localProxyUnreachable:
+            return t(
+                en: "Local proxy unreachable (fail-closed)",
+                zhHans: "本地代理不可达（已按 fail-closed 降级）",
+                zhHant: "本機代理不可達（已按 fail-closed 降級）",
+                ja: "ローカルプロキシ未接続（fail-closed）",
+                de: "Lokaler Proxy nicht erreichbar (Fail-Closed)"
+            )
+        default:
+            return sentinelEventMessage(for: kind)
+        }
+    }
+
+    public func sentinelEventDetail(for kind: ProxySentinelEventKind) -> String? {
+        switch kind {
+        case .activeLeakAuditInconclusive(let reason),
+             .leakAuditFailed(let reason),
+             .sweepFailed(let reason),
+             .routeTraceFailed(let reason):
+            let trimmed = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .localProxyUnreachable(let endpoint):
+            let trimmed = endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+            return trimmed.isEmpty ? nil : trimmed
+        case .ipv6LeakDetected:
+            return sentinelLeakIPv6Remediation
+        case .dualPathLeakDetected:
+            return sentinelLeakDualPathRemediation
+        case .sweepCompleted, .allTargetsUnreachable, .targetsRestricted,
+             .connectivityRecovered, .egressNodeDrifted, .activeLeakAuditPassed,
+             .transparentModeDetected, .routeDetourDetected, .legacyMessage:
+            return nil
+        }
+    }
+
     // MARK: - Probe Target Dual-Tab Sheet
 
     public var sentinelTargetSheetTabPresets: String { t(en: "Preset Catalog", zhHans: "预置库", zhHant: "預設庫", ja: "プリセット", de: "Vorlagen") }
