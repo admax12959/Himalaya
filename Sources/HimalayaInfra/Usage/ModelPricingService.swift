@@ -16,23 +16,134 @@ public enum PricingNetworkPolicy: Sendable, Equatable {
     case blockedFailClosed
 }
 
+/// Honest per-tier attempt status for the 3-tier pricing chain (`models.dev -> LiteLLM -> bundledSnapshot`).
+///
+/// Uses strictly existing `PricingRefreshFailureKind` values without fabricating fine-grained network labels.
+public enum PricingTierAttemptStatus: Sendable, Equatable, Hashable {
+    case active
+    case standby
+    case failed(PricingRefreshFailureKind)
+
+    public var failureKind: PricingRefreshFailureKind? {
+        if case .failed(let kind) = self {
+            return kind
+        }
+        return nil
+    }
+}
+
+/// Diagnostic snapshot of the 3-tier pricing chain (`models.dev -> LiteLLM -> bundledSnapshot`).
+///
+/// Honors `PricingCatalogMachine`'s non-degradation invariant without modifying its 45-state machine:
+/// - When remote refresh fails AND a verified remote cache already exists, `retainedStaleRemoteCache` is `true`
+///   and `bundledSnapshot` remains `.standby` (cached remote catalog stays active; bundled floor does not take over).
+/// - Only when no remote cache exists does `bundledSnapshot` become `.active` (`retainedStaleRemoteCache == false`).
+public struct PricingTierAttemptReport: Sendable, Equatable, Hashable {
+    public let modelsDev: PricingTierAttemptStatus
+    public let liteLLM: PricingTierAttemptStatus
+    public let bundledSnapshot: PricingTierAttemptStatus
+    public let retainedStaleRemoteCache: Bool
+
+    public init(
+        modelsDev: PricingTierAttemptStatus,
+        liteLLM: PricingTierAttemptStatus,
+        bundledSnapshot: PricingTierAttemptStatus,
+        retainedStaleRemoteCache: Bool = false
+    ) {
+        self.modelsDev = modelsDev
+        self.liteLLM = liteLLM
+        self.bundledSnapshot = bundledSnapshot
+        self.retainedStaleRemoteCache = retainedStaleRemoteCache
+    }
+
+    /// Cold baseline before any remote cache is hydrated or fetched: bundled offline snapshot takes over.
+    public static let bundledOnly = PricingTierAttemptReport(
+        modelsDev: .standby,
+        liteLLM: .standby,
+        bundledSnapshot: .active,
+        retainedStaleRemoteCache: false
+    )
+
+    /// Reconstructs the 3-tier status from hydrated disk cache state (`ModelPricingService.loadCachedState`).
+    public static func forHydratedCache(
+        source: RemotePricingSource?,
+        isStale: Bool
+    ) -> PricingTierAttemptReport {
+        guard let source else {
+            return .bundledOnly
+        }
+        switch source {
+        case .modelsDev:
+            return PricingTierAttemptReport(
+                modelsDev: .active,
+                liteLLM: .standby,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: isStale
+            )
+        case .liteLLM:
+            return PricingTierAttemptReport(
+                modelsDev: .standby,
+                liteLLM: .active,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: isStale
+            )
+        }
+    }
+
+    /// Constructs an honest failure report when an outer wrapper (e.g. task timeout) aborts before
+    /// `ModelPricingService.refreshRemote` returns, preserving the non-degradation invariant.
+    public static func externalFailure(
+        _ kind: PricingRefreshFailureKind,
+        hasRemoteCache: Bool
+    ) -> PricingTierAttemptReport {
+        PricingTierAttemptReport(
+            modelsDev: .failed(kind),
+            liteLLM: .standby,
+            bundledSnapshot: hasRemoteCache ? .standby : .active,
+            retainedStaleRemoteCache: hasRemoteCache
+        )
+    }
+}
+
 /// Successful result of a remote pricing catalog refresh attempt.
 public struct PricingRefreshOutcome: Sendable, Equatable {
     public let catalog: PricingCatalog
     public let source: RemotePricingSource
     public let wasNotModified: Bool
     public let refreshedAt: Date
+    public let tierReport: PricingTierAttemptReport
 
     public init(
         catalog: PricingCatalog,
         source: RemotePricingSource,
         wasNotModified: Bool,
-        refreshedAt: Date
+        refreshedAt: Date,
+        tierReport: PricingTierAttemptReport? = nil
     ) {
         self.catalog = catalog
         self.source = source
         self.wasNotModified = wasNotModified
         self.refreshedAt = refreshedAt
+        self.tierReport = tierReport ?? Self.defaultTierReport(for: source)
+    }
+
+    public static func defaultTierReport(for source: RemotePricingSource) -> PricingTierAttemptReport {
+        switch source {
+        case .modelsDev:
+            return PricingTierAttemptReport(
+                modelsDev: .active,
+                liteLLM: .standby,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        case .liteLLM:
+            return PricingTierAttemptReport(
+                modelsDev: .standby,
+                liteLLM: .active,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        }
     }
 }
 
@@ -59,8 +170,8 @@ public struct PersistedPricingState: Sendable, Equatable, Codable {
     }
 }
 
-/// Typed failure surface for `ModelPricingService`, mapped cleanly to `PricingRefreshFailureKind`.
-public enum PricingRefreshError: LocalizedError, Sendable, Equatable {
+/// Concrete single-tier failure detail mapped cleanly to `PricingRefreshFailureKind`.
+public enum PricingRefreshFailureReason: Sendable, Equatable, Hashable {
     case blockedFailClosed
     case networkError(String)
     case httpError(statusCode: Int, url: String)
@@ -86,7 +197,7 @@ public enum PricingRefreshError: LocalizedError, Sendable, Equatable {
         }
     }
 
-    public var errorDescription: String? {
+    public var message: String {
         switch self {
         case .blockedFailClosed:
             return "Remote pricing refresh blocked by fail-closed proxy policy"
@@ -103,6 +214,153 @@ public enum PricingRefreshError: LocalizedError, Sendable, Equatable {
         case .persistenceFailed(let detail):
             return "Failed persisting pricing catalog cache: \(detail)"
         }
+    }
+}
+
+/// Typed failure surface for `ModelPricingService`, mapped cleanly to `PricingRefreshFailureKind`
+/// while preserving both `primaryReason` (`models.dev`) and `reason` (`LiteLLM` / terminal) plus `tierReport`.
+public struct PricingRefreshError: LocalizedError, Sendable, Equatable {
+    public typealias Reason = PricingRefreshFailureReason
+
+    public let reason: Reason
+    public let primaryReason: Reason?
+    public let tierReport: PricingTierAttemptReport
+
+    public init(
+        reason: Reason,
+        primaryReason: Reason? = nil,
+        tierReport: PricingTierAttemptReport
+    ) {
+        self.reason = reason
+        self.primaryReason = primaryReason
+        self.tierReport = tierReport
+    }
+
+    public var failureKind: PricingRefreshFailureKind {
+        reason.failureKind
+    }
+
+    public var primaryFailureKind: PricingRefreshFailureKind? {
+        primaryReason?.failureKind ?? tierReport.modelsDev.failureKind
+    }
+
+    public var fallbackFailureKind: PricingRefreshFailureKind? {
+        tierReport.liteLLM.failureKind
+    }
+
+    public var errorDescription: String? {
+        if let primaryReason {
+            return "\(reason.message) (primary models.dev error: \(primaryReason.message))"
+        }
+        return reason.message
+    }
+
+    public static let blockedFailClosed = PricingRefreshError.makeBlockedFailClosed(retainedStaleRemoteCache: false)
+
+    public static func makeBlockedFailClosed(retainedStaleRemoteCache: Bool) -> PricingRefreshError {
+        PricingRefreshError(
+            reason: .blockedFailClosed,
+            primaryReason: nil,
+            tierReport: PricingTierAttemptReport(
+                modelsDev: .failed(.proxyBlockedFailClosed),
+                liteLLM: .failed(.proxyBlockedFailClosed),
+                bundledSnapshot: retainedStaleRemoteCache ? .standby : .active,
+                retainedStaleRemoteCache: retainedStaleRemoteCache
+            )
+        )
+    }
+
+    public static func networkError(
+        _ detail: String,
+        primaryReason: Reason? = nil,
+        tierReport: PricingTierAttemptReport? = nil
+    ) -> PricingRefreshError {
+        let resolvedReport = tierReport ?? PricingTierAttemptReport.externalFailure(
+            .networkError,
+            hasRemoteCache: false
+        )
+        return PricingRefreshError(reason: .networkError(detail), primaryReason: primaryReason, tierReport: resolvedReport)
+    }
+
+    public static func httpError(
+        statusCode: Int,
+        url: String,
+        primaryReason: Reason? = nil,
+        tierReport: PricingTierAttemptReport? = nil
+    ) -> PricingRefreshError {
+        let resolvedReport = tierReport ?? PricingTierAttemptReport.externalFailure(
+            .httpError,
+            hasRemoteCache: false
+        )
+        return PricingRefreshError(
+            reason: .httpError(statusCode: statusCode, url: url),
+            primaryReason: primaryReason,
+            tierReport: resolvedReport
+        )
+    }
+
+    public static func responseTooLarge(
+        limit: Int64,
+        primaryReason: Reason? = nil,
+        tierReport: PricingTierAttemptReport? = nil
+    ) -> PricingRefreshError {
+        let resolvedReport = tierReport ?? PricingTierAttemptReport.externalFailure(
+            .responseTooLarge,
+            hasRemoteCache: false
+        )
+        return PricingRefreshError(
+            reason: .responseTooLarge(limit: limit),
+            primaryReason: primaryReason,
+            tierReport: resolvedReport
+        )
+    }
+
+    public static func invalidPayload(
+        _ detail: String,
+        primaryReason: Reason? = nil,
+        tierReport: PricingTierAttemptReport? = nil
+    ) -> PricingRefreshError {
+        let resolvedReport = tierReport ?? PricingTierAttemptReport.externalFailure(
+            .invalidPayload,
+            hasRemoteCache: false
+        )
+        return PricingRefreshError(
+            reason: .invalidPayload(detail),
+            primaryReason: primaryReason,
+            tierReport: resolvedReport
+        )
+    }
+
+    public static func implausibleCatalog(
+        source: RemotePricingSource,
+        primaryReason: Reason? = nil,
+        tierReport: PricingTierAttemptReport? = nil
+    ) -> PricingRefreshError {
+        let resolvedReport = tierReport ?? PricingTierAttemptReport.externalFailure(
+            .implausibleCatalog,
+            hasRemoteCache: false
+        )
+        return PricingRefreshError(
+            reason: .implausibleCatalog(source: source),
+            primaryReason: primaryReason,
+            tierReport: resolvedReport
+        )
+    }
+
+    public static func persistenceFailed(
+        _ detail: String,
+        primaryReason: Reason? = nil,
+        tierReport: PricingTierAttemptReport? = nil
+    ) -> PricingRefreshError {
+        let resolvedReport = tierReport ?? PricingTierAttemptReport.externalFailure(
+            .invalidPayload,
+            hasRemoteCache: false
+        )
+        return PricingRefreshError(
+            reason: .persistenceFailed(detail),
+            primaryReason: primaryReason,
+            tierReport: resolvedReport
+        )
     }
 }
 
@@ -266,8 +524,9 @@ public actor ModelPricingService {
         let route: HTTPProxyRoute
         switch policy {
         case .blockedFailClosed:
+            hydrateFromDiskIfNeeded()
             Self.logger.info("Skipping remote pricing refresh: fail-closed proxy policy active")
-            throw PricingRefreshError.blockedFailClosed
+            throw PricingRefreshError.makeBlockedFailClosed(retainedStaleRemoteCache: inMemoryState != nil)
         case .direct:
             route = .direct
         case .systemProxy:
@@ -282,24 +541,30 @@ public actor ModelPricingService {
         let generation = refreshGeneration
 
         // 1. Primary feed: models.dev
-        let primaryError: PricingRefreshError
+        let primaryReason: PricingRefreshFailureReason
         do {
             return try await fetchAndApplySource(
                 source: .modelsDev,
                 url: primaryURL,
                 route: route,
                 now: now,
-                expectedGeneration: generation
+                expectedGeneration: generation,
+                primaryFailureKind: nil
             )
         } catch is CancellationError {
             throw CancellationError()
-        } catch let error as PricingRefreshError {
-            primaryError = error
+        } catch let failure as SourceFetchFailure {
+            primaryReason = failure.reason
             Self.logger.warning(
-                "Primary pricing feed (models.dev) failed: \(error.localizedDescription, privacy: .private); attempting LiteLLM fallback"
+                "Primary pricing feed (models.dev) failed: \(failure.reason.message, privacy: .private); attempting LiteLLM fallback"
+            )
+        } catch let error as PricingRefreshError {
+            primaryReason = error.reason
+            Self.logger.warning(
+                "Primary pricing feed (models.dev) failed: \(error.reason.message, privacy: .private); attempting LiteLLM fallback"
             )
         } catch {
-            primaryError = .networkError(error.localizedDescription)
+            primaryReason = .networkError(error.localizedDescription)
             Self.logger.warning(
                 "Primary pricing feed (models.dev) failed unexpectedly: \(error.localizedDescription, privacy: .private); attempting LiteLLM fallback"
             )
@@ -307,35 +572,61 @@ public actor ModelPricingService {
 
         try Task.checkCancellation()
         guard refreshGeneration == generation else {
-            throw primaryError
+            let hasRemoteCache = (inMemoryState != nil)
+            throw PricingRefreshError(
+                reason: primaryReason,
+                primaryReason: nil,
+                tierReport: PricingTierAttemptReport(
+                    modelsDev: .failed(primaryReason.failureKind),
+                    liteLLM: .standby,
+                    bundledSnapshot: hasRemoteCache ? .standby : .active,
+                    retainedStaleRemoteCache: hasRemoteCache
+                )
+            )
         }
 
         // 2. Fallback feed: LiteLLM
+        let fallbackReason: PricingRefreshFailureReason
         do {
             return try await fetchAndApplySource(
                 source: .liteLLM,
                 url: fallbackURL,
                 route: route,
                 now: now,
-                expectedGeneration: generation
+                expectedGeneration: generation,
+                primaryFailureKind: primaryReason.failureKind
             )
         } catch is CancellationError {
             throw CancellationError()
+        } catch let failure as SourceFetchFailure {
+            fallbackReason = failure.reason
         } catch let fallbackError as PricingRefreshError {
-            Self.logger.error(
-                "Fallback pricing feed (LiteLLM) also failed: \(fallbackError.localizedDescription, privacy: .private) (primary error: \(primaryError.localizedDescription, privacy: .private))"
-            )
-            throw fallbackError
+            fallbackReason = fallbackError.reason
         } catch {
-            let mapped = PricingRefreshError.networkError(error.localizedDescription)
-            Self.logger.error(
-                "Fallback pricing feed (LiteLLM) failed unexpectedly: \(error.localizedDescription, privacy: .private) (primary error: \(primaryError.localizedDescription, privacy: .private))"
-            )
-            throw mapped
+            fallbackReason = .networkError(error.localizedDescription)
         }
+
+        Self.logger.error(
+            "Fallback pricing feed (LiteLLM) also failed: \(fallbackReason.message, privacy: .private) (primary error: \(primaryReason.message, privacy: .private))"
+        )
+        let hasRemoteCache = (inMemoryState != nil)
+        throw PricingRefreshError(
+            reason: fallbackReason,
+            primaryReason: primaryReason,
+            tierReport: PricingTierAttemptReport(
+                modelsDev: .failed(primaryReason.failureKind),
+                liteLLM: .failed(fallbackReason.failureKind),
+                bundledSnapshot: hasRemoteCache ? .standby : .active,
+                retainedStaleRemoteCache: hasRemoteCache
+            )
+        )
     }
 
     // MARK: - Private Fetch, Validation & Split Persistence
+
+    private struct SourceFetchFailure: Error, Sendable {
+        let reason: PricingRefreshFailureReason
+    }
 
     private struct PricingMetadataRecord: Codable, Equatable, Sendable {
         let schemaVersion: Int
@@ -349,10 +640,27 @@ public actor ModelPricingService {
         url: URL,
         route: HTTPProxyRoute,
         now: Date,
-        expectedGeneration: UInt64
+        expectedGeneration: UInt64,
+        primaryFailureKind: PricingRefreshFailureKind?
     ) async throws -> PricingRefreshOutcome {
         let previousState = inMemoryState
         let urlKey = url.absoluteString
+        let successTierReport: PricingTierAttemptReport = switch source {
+        case .modelsDev:
+            PricingTierAttemptReport(
+                modelsDev: .active,
+                liteLLM: .standby,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        case .liteLLM:
+            PricingTierAttemptReport(
+                modelsDev: primaryFailureKind.map { .failed($0) } ?? .standby,
+                liteLLM: .active,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        }
 
         var request = URLRequest(url: url)
         request.httpMethod = "GET"
@@ -377,11 +685,11 @@ public actor ModelPricingService {
         } catch is CancellationError {
             throw CancellationError()
         } catch let clientError as HTTPClientError {
-            throw mapHTTPClientError(clientError)
+            throw SourceFetchFailure(reason: mapHTTPClientError(clientError))
         } catch let pricingError as PricingRefreshError {
-            throw pricingError
+            throw SourceFetchFailure(reason: pricingError.reason)
         } catch {
-            throw PricingRefreshError.networkError(error.localizedDescription)
+            throw SourceFetchFailure(reason: .networkError(error.localizedDescription))
         }
 
         // Case A: 304 Not Modified — update ONLY metadata timestamp (`pricing-meta.json`),
@@ -389,7 +697,7 @@ public actor ModelPricingService {
         // and NEVER accept `304` when the cached catalog came from a different source.
         if response.statusCode == 304 {
             guard let previousState, previousState.lastSource == source else {
-                throw PricingRefreshError.httpError(statusCode: 304, url: urlKey)
+                throw SourceFetchFailure(reason: .httpError(statusCode: 304, url: urlKey))
             }
 
             var updatedETags = previousState.etagsByURL
@@ -418,12 +726,13 @@ public actor ModelPricingService {
                 catalog: effectiveCatalog,
                 source: source,
                 wasNotModified: true,
-                refreshedAt: now
+                refreshedAt: now,
+                tierReport: successTierReport
             )
         }
 
         guard (200..<300).contains(response.statusCode) else {
-            throw PricingRefreshError.httpError(statusCode: response.statusCode, url: urlKey)
+            throw SourceFetchFailure(reason: .httpError(statusCode: response.statusCode, url: urlKey))
         }
 
         // Case B: 2xx payload — parse, validate plausibility, merge previous catalog, persist atomically.
@@ -436,13 +745,15 @@ public actor ModelPricingService {
                 parsed = try PricingCatalog.parseLiteLLMJSON(response.data, generatedAt: now)
             }
         } catch let parseError as PricingCatalogParseError {
-            throw PricingRefreshError.invalidPayload("Failed parsing \(source.rawValue) JSON: \(parseError)")
+            throw SourceFetchFailure(reason: .invalidPayload("Failed parsing \(source.rawValue) JSON: \(parseError)"))
         } catch {
-            throw PricingRefreshError.invalidPayload("Failed parsing \(source.rawValue) JSON: \(error.localizedDescription)")
+            throw SourceFetchFailure(
+                reason: .invalidPayload("Failed parsing \(source.rawValue) JSON: \(error.localizedDescription)")
+            )
         }
 
         guard parsed.isPlausibleRefresh() else {
-            throw PricingRefreshError.implausibleCatalog(source: source)
+            throw SourceFetchFailure(reason: .implausibleCatalog(source: source))
         }
 
         // Merge with previous verified remote catalog so retired/omitted upstream models survive.
@@ -483,11 +794,12 @@ public actor ModelPricingService {
             catalog: effectiveCatalog,
             source: source,
             wasNotModified: false,
-            refreshedAt: now
+            refreshedAt: now,
+            tierReport: successTierReport
         )
     }
 
-    private func mapHTTPClientError(_ error: HTTPClientError) -> PricingRefreshError {
+    private func mapHTTPClientError(_ error: HTTPClientError) -> PricingRefreshFailureReason {
         switch error {
         case .responseTooLarge(let limit):
             return .responseTooLarge(limit: limit)
@@ -576,7 +888,7 @@ public actor ModelPricingService {
             metaData = try encoder.encode(metaRecord)
         } catch {
             Self.logger.error("Failed encoding pricing state: \(error.localizedDescription, privacy: .private)")
-            throw PricingRefreshError.persistenceFailed(error.localizedDescription)
+            throw SourceFetchFailure(reason: .persistenceFailed(error.localizedDescription))
         }
 
         let catalogURL = Self.catalogFileURL(in: directory)
@@ -586,7 +898,7 @@ public actor ModelPricingService {
             try AtomicFileStore.writeAtomically(metaData, to: metaURL, permissions: 0o600)
         } catch {
             Self.logger.error("Failed atomically writing pricing cache: \(error.localizedDescription, privacy: .private)")
-            throw PricingRefreshError.persistenceFailed(error.localizedDescription)
+            throw SourceFetchFailure(reason: .persistenceFailed(error.localizedDescription))
         }
     }
 
@@ -605,7 +917,7 @@ public actor ModelPricingService {
             metaData = try encoder.encode(metaRecord)
         } catch {
             Self.logger.error("Failed encoding pricing metadata: \(error.localizedDescription, privacy: .private)")
-            throw PricingRefreshError.persistenceFailed(error.localizedDescription)
+            throw SourceFetchFailure(reason: .persistenceFailed(error.localizedDescription))
         }
 
         let metaURL = Self.metadataFileURL(in: directory)
@@ -613,7 +925,7 @@ public actor ModelPricingService {
             try AtomicFileStore.writeAtomically(metaData, to: metaURL, permissions: 0o600)
         } catch {
             Self.logger.error("Failed atomically writing pricing metadata: \(error.localizedDescription, privacy: .private)")
-            throw PricingRefreshError.persistenceFailed(error.localizedDescription)
+            throw SourceFetchFailure(reason: .persistenceFailed(error.localizedDescription))
         }
     }
 

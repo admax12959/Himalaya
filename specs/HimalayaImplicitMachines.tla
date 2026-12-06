@@ -2,8 +2,8 @@
 EXTENDS Naturals, Sequences, FiniteSets
 
 (*
-  Leslie Lamport TLA+ Formal Specification of Himalaya's 6 Newly Extracted
-  Implicit State Machines + Coupled UsagePushNavigationAndExport Temporal Contract:
+  Leslie Lamport TLA+ Formal Specification of Himalaya's Newly Extracted
+  Implicit State Machines + Usage Total Explicit UI State Machines:
 
     1. HTTPTransferPhaseMachine       (Sources/HimalayaInfra/Network/ProxyAwareHTTPClient.swift)
     2. NoProxyEditorMachine           (Sources/HimalayaApp/Features/Antigravity/LaunchArgumentsSheet.swift)
@@ -12,9 +12,14 @@ EXTENDS Naturals, Sequences, FiniteSets
     5. SentinelSweepSleepMachine      (Sources/HimalayaApp/Features/Proxy/ProxySentinelViewModel.swift)
     6. WidthHysteresisState           (AntigravityModuleView / AntigravityNetworkCheckCard / ProxyHubExternalCard)
     7. UsagePushNavigationAndExport   (Coupled UsageNavigationMachine x UsageExportMachine temporal contract)
+    8. UsageNavigationExtended        (Sources/HimalayaCore/Usage/UsageUIMachines.swift)
+    9. UsageExploreGridLayoutMachine  (Sources/HimalayaCore/Usage/UsageUIMachines.swift, 820pt +-7pt)
+   10. UsageCustomDateDraftMachine    (Sources/HimalayaCore/Usage/UsageUIMachines.swift)
+   11. UsageDebouncedSearchMachine    (Sources/HimalayaCore/Usage/UsageUIMachines.swift, 150ms)
+   12. UsageHitstopConfirmationMachine(Sources/HimalayaCore/Usage/UsageUIMachines.swift, 900ms)
 
   Mirrored exhaustively in Swift (forward BFS + reverse-BFS Liveness + anti-vacuity witnesses)
-  by Tests/HimalayaFormalTests/ImplicitStateTLAFormalTests.swift.
+  by Tests/HimalayaFormalTests/ImplicitStateTLAFormalTests.swift and UsageUIFSMFormalTests.swift.
 
   ===========================================================================
   MAPPING TO ALL 12 FIRST-PRINCIPLES PROPERTIES
@@ -1146,5 +1151,500 @@ UsageCoupledSafetyInvariant ==
 UsageCoupledLiveness ==
     /\ (uExportMode = "running") ~> (uExportMode = "idle")
     /\ (uInspection /= "none") ~> (uInspection = "none")
+
+(***************************************************************************)
+(* 8. UsageNavigationExtended (Orthogonal Mutex, C3 Drill & Esc Unwind)    *)
+(***************************************************************************)
+UsageNavWindows == {"preset_days7", "preset_today", "preset_all", "custom_d1"}
+UsageNavFocusBuckets == {"none", "b1"}
+UsageNavHeatmapDrills == {"none", "day1", "wh1"}
+UsageNavReturnTabs == {"none", "overview", "sessions", "requests"}
+UsageNavDiagFilters == {"all", "longContext", "lowCache", "highThinking", "unpriced"}
+UsageNavAttrFilters == {"none", "modelFamily", "effortTier", "clientSurface"}
+UsageNavDetailRoutes == {"root", "session", "request"}
+
+VARIABLES
+    navTab,
+    navWindow,
+    navFocusedBucket,
+    navHeatmapDrill,
+    navHeatmapReturnTab,
+    navDiagFilter,
+    navAttrFilter,
+    navWorkspaceFilter,
+    navDetailRoute,
+    navDetailReturnTab,
+    navLastEvent
+
+UsageNavExtVars == <<
+    navTab,
+    navWindow,
+    navFocusedBucket,
+    navHeatmapDrill,
+    navHeatmapReturnTab,
+    navDiagFilter,
+    navAttrFilter,
+    navWorkspaceFilter,
+    navDetailRoute,
+    navDetailReturnTab,
+    navLastEvent
+>>
+
+UsageNavExtInit ==
+    /\ navTab = "overview"
+    /\ navWindow = "preset_days7"
+    /\ navFocusedBucket = "none"
+    /\ navHeatmapDrill = "none"
+    /\ navHeatmapReturnTab = "none"
+    /\ navDiagFilter = "all"
+    /\ navAttrFilter = "none"
+    /\ navWorkspaceFilter = "all"
+    /\ navDetailRoute = "root"
+    /\ navDetailReturnTab = "overview"
+    /\ navLastEvent = "init"
+
+UNavSelectWindow(w) ==
+    /\ navWindow' = w
+    /\ navFocusedBucket' = "none"
+    /\ navHeatmapDrill' = "none"
+    /\ navHeatmapReturnTab' = "none"
+    /\ UNCHANGED <<navTab, navDiagFilter, navAttrFilter, navWorkspaceFilter, navDetailRoute, navDetailReturnTab>>
+    /\ navLastEvent' = "selectTimeWindow"
+
+UNavToggleFocusBucket(b) ==
+    /\ IF navFocusedBucket = b THEN
+           /\ navFocusedBucket' = "none"
+           /\ UNCHANGED <<navHeatmapDrill, navHeatmapReturnTab>>
+       ELSE
+           /\ navFocusedBucket' = b
+           /\ navHeatmapDrill' = "none"
+           /\ navHeatmapReturnTab' = "none"
+    /\ UNCHANGED <<navTab, navWindow, navDiagFilter, navAttrFilter, navWorkspaceFilter, navDetailRoute, navDetailReturnTab>>
+    /\ navLastEvent' = "toggleFocusedBucket"
+
+UNavDrillHeatmap(d, w) ==
+    /\ navWindow' = w
+    /\ navFocusedBucket' = "none"
+    /\ navHeatmapDrill' = d
+    /\ navHeatmapReturnTab' = IF navDetailRoute = "root" THEN navTab ELSE navDetailReturnTab
+    /\ navTab' = "requests"
+    /\ navDetailRoute' = "root"
+    /\ UNCHANGED <<navDiagFilter, navAttrFilter, navWorkspaceFilter, navDetailReturnTab>>
+    /\ navLastEvent' = "drillIntoHeatmapCell"
+
+UNavReturnFromHeatmapDrill ==
+    /\ IF navHeatmapDrill /= "none" THEN
+           /\ navTab' = navHeatmapReturnTab
+           /\ navHeatmapDrill' = "none"
+           /\ navHeatmapReturnTab' = "none"
+           /\ navDetailRoute' = "root"
+       ELSE
+           /\ UNCHANGED <<navTab, navHeatmapDrill, navHeatmapReturnTab, navDetailRoute>>
+    /\ UNCHANGED <<navWindow, navFocusedBucket, navDiagFilter, navAttrFilter, navWorkspaceFilter, navDetailReturnTab>>
+    /\ navLastEvent' = "returnFromHeatmapDrill"
+
+UNavDrillAttribution(a) ==
+    /\ navAttrFilter' = a
+    /\ navTab' = "requests"
+    /\ navDetailRoute' = "root"
+    /\ UNCHANGED <<navWindow, navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navDiagFilter, navWorkspaceFilter, navDetailReturnTab>>
+    /\ navLastEvent' = "drillIntoAttributionRequests"
+
+UNavResetAllFilters ==
+    /\ navFocusedBucket' = "none"
+    /\ navHeatmapDrill' = "none"
+    /\ navHeatmapReturnTab' = "none"
+    /\ navWorkspaceFilter' = "all"
+    /\ navDiagFilter' = "all"
+    /\ navAttrFilter' = "none"
+    /\ UNCHANGED <<navTab, navWindow, navDetailRoute, navDetailReturnTab>>
+    /\ navLastEvent' = "resetAllFilters"
+
+UNavHandleEscape ==
+    /\ IF navDetailRoute /= "root" THEN
+           /\ navTab' = navDetailReturnTab
+           /\ navDetailRoute' = "root"
+           /\ UNCHANGED <<navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navWorkspaceFilter, navAttrFilter, navDiagFilter>>
+       ELSE IF navFocusedBucket /= "none" THEN
+           /\ navFocusedBucket' = "none"
+           /\ UNCHANGED <<navTab, navHeatmapDrill, navHeatmapReturnTab, navWorkspaceFilter, navAttrFilter, navDiagFilter, navDetailRoute>>
+       ELSE IF navHeatmapDrill /= "none" THEN
+           /\ navHeatmapDrill' = "none"
+           /\ navHeatmapReturnTab' = "none"
+           /\ UNCHANGED <<navTab, navFocusedBucket, navWorkspaceFilter, navAttrFilter, navDiagFilter, navDetailRoute>>
+       ELSE IF navWorkspaceFilter /= "all" THEN
+           /\ navWorkspaceFilter' = "all"
+           /\ UNCHANGED <<navTab, navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navAttrFilter, navDiagFilter, navDetailRoute>>
+       ELSE IF navAttrFilter /= "none" THEN
+           /\ navAttrFilter' = "none"
+           /\ UNCHANGED <<navTab, navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navWorkspaceFilter, navDiagFilter, navDetailRoute>>
+       ELSE IF navDiagFilter /= "all" THEN
+           /\ navDiagFilter' = "all"
+           /\ UNCHANGED <<navTab, navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navWorkspaceFilter, navAttrFilter, navDetailRoute>>
+       ELSE
+           /\ UNCHANGED <<navTab, navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navWorkspaceFilter, navAttrFilter, navDiagFilter, navDetailRoute>>
+    /\ UNCHANGED <<navWindow, navDetailReturnTab>>
+    /\ navLastEvent' = "handleEscape"
+
+UNavHandleTabShortcut(t) ==
+    /\ IF navDetailRoute = "root" THEN
+           /\ navTab' = t
+       ELSE
+           /\ navTab' = navTab
+    /\ UNCHANGED <<navWindow, navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navDiagFilter, navAttrFilter, navWorkspaceFilter, navDetailRoute, navDetailReturnTab>>
+    /\ navLastEvent' = "handleTabShortcut"
+
+UNavPushDetail(kind) ==
+    /\ navDetailReturnTab' = IF navDetailRoute = "root" THEN navTab ELSE navDetailReturnTab
+    /\ navDetailRoute' = kind
+    /\ UNCHANGED <<navTab, navWindow, navFocusedBucket, navHeatmapDrill, navHeatmapReturnTab, navDiagFilter, navAttrFilter, navWorkspaceFilter>>
+    /\ navLastEvent' = "pushDetail"
+
+UNavReconcileEmpty ==
+    /\ navFocusedBucket' = "none"
+    /\ navHeatmapDrill' = "none"
+    /\ navHeatmapReturnTab' = "none"
+    /\ navWorkspaceFilter' = "all"
+    /\ navAttrFilter' = "none"
+    /\ IF navDetailRoute /= "root" THEN
+           /\ navTab' = navDetailReturnTab
+           /\ navDetailRoute' = "root"
+       ELSE
+           /\ UNCHANGED <<navTab, navDetailRoute>>
+    /\ UNCHANGED <<navWindow, navDiagFilter, navDetailReturnTab>>
+    /\ navLastEvent' = "reconcileEmpty"
+
+UsageNavExtNext ==
+    \/ \E w \in UsageNavWindows : UNavSelectWindow(w)
+    \/ UNavToggleFocusBucket("b1")
+    \/ \E d \in {"day1", "wh1"}, w \in UsageNavWindows : UNavDrillHeatmap(d, w)
+    \/ UNavReturnFromHeatmapDrill
+    \/ \E a \in {"modelFamily", "effortTier", "clientSurface"} : UNavDrillAttribution(a)
+    \/ UNavResetAllFilters
+    \/ UNavHandleEscape
+    \/ \E t \in UsageTabs : UNavHandleTabShortcut(t)
+    \/ \E k \in {"session", "request"} : UNavPushDetail(k)
+    \/ UNavReconcileEmpty
+
+UsageNavExtTypeInvariant ==
+    /\ navTab \in UsageTabs
+    /\ navWindow \in UsageNavWindows
+    /\ navFocusedBucket \in UsageNavFocusBuckets
+    /\ navHeatmapDrill \in UsageNavHeatmapDrills
+    /\ navHeatmapReturnTab \in UsageNavReturnTabs
+    /\ navDiagFilter \in UsageNavDiagFilters
+    /\ navAttrFilter \in UsageNavAttrFilters
+    /\ navWorkspaceFilter \in {"all", "ws1"}
+    /\ navDetailRoute \in UsageNavDetailRoutes
+    /\ navDetailReturnTab \in UsageTabs
+
+UsageNavExtSafetyInvariant ==
+    /\ UsageNavExtTypeInvariant
+    (* 1. Orthogonal mutex: focusedBucket and heatmapDrill NEVER coexist *)
+    /\ ~(navFocusedBucket /= "none" /\ navHeatmapDrill /= "none")
+    (* 2. Coupled returnTab consistency for heatmap drill *)
+    /\ ((navHeatmapDrill = "none") <=> (navHeatmapReturnTab = "none"))
+    (* 3. Drill actions always land on root of requests tab *)
+    /\ (navLastEvent \in {"drillIntoHeatmapCell", "drillIntoAttributionRequests"}
+        => (navTab = "requests" /\ navDetailRoute = "root"))
+    (* 4. ResetAllFilters leaves zero active scope filters *)
+    /\ (navLastEvent = "resetAllFilters"
+        => (navFocusedBucket = "none" /\ navHeatmapDrill = "none" /\ navWorkspaceFilter = "all" /\ navDiagFilter = "all" /\ navAttrFilter = "none"))
+    (* 5. Reconcile empty snapshot leaves zero dangling references *)
+    /\ (navLastEvent = "reconcileEmpty"
+        => (navFocusedBucket = "none" /\ navHeatmapDrill = "none" /\ navWorkspaceFilter = "all" /\ navAttrFilter = "none" /\ navDetailRoute = "root"))
+
+UsageNavExtLiveness ==
+    /\ (navDetailRoute /= "root" \/ navFocusedBucket /= "none" \/ navHeatmapDrill /= "none")
+       ~> (navDetailRoute = "root" /\ navFocusedBucket = "none" /\ navHeatmapDrill = "none")
+
+(***************************************************************************)
+(* 9. UsageExploreGridLayoutMachine (820pt +-7pt Hysteresis)               *)
+(***************************************************************************)
+ExploreGridStates == {"unmeasured", "singleColumn", "twoColumn"}
+ExploreGridZones == {"invalid", "below813", "deadbandBelow", "deadbandAtOrAbove", "atOrAbove827"}
+
+VARIABLES egState, egPrevState, egLastZone
+
+ExploreGridVars == <<egState, egPrevState, egLastZone>>
+
+ExploreGridInit ==
+    /\ egState = "unmeasured"
+    /\ egPrevState = "unmeasured"
+    /\ egLastZone = "invalid"
+
+ExploreGridUpdate(z) ==
+    /\ egPrevState' = egState
+    /\ egLastZone' = z
+    /\ egState' =
+        IF z = "invalid" THEN egState
+        ELSE IF egState = "unmeasured" THEN
+            IF z \in {"below813", "deadbandBelow"} THEN "singleColumn" ELSE "twoColumn"
+        ELSE IF egState = "twoColumn" THEN
+            IF z = "below813" THEN "singleColumn" ELSE "twoColumn"
+        ELSE
+            IF z = "atOrAbove827" THEN "twoColumn" ELSE "singleColumn"
+
+ExploreGridNext == \E z \in ExploreGridZones : ExploreGridUpdate(z)
+
+ExploreGridSafetyInvariant ==
+    /\ egState \in ExploreGridStates
+    /\ egPrevState \in ExploreGridStates
+    /\ egLastZone \in ExploreGridZones
+    /\ (egPrevState /= "unmeasured" => egState /= "unmeasured")
+    /\ ((egPrevState /= "unmeasured" /\ egLastZone \in {"deadbandBelow", "deadbandAtOrAbove"}) => egState = egPrevState)
+    /\ (egLastZone = "invalid" => egState = egPrevState)
+
+ExploreGridLiveness ==
+    (egState = "unmeasured") ~> (egState \in {"singleColumn", "twoColumn"})
+
+(***************************************************************************)
+(* 10. UsageCustomDateDraftMachine (Pessimistic Validation & Rollback)     *)
+(***************************************************************************)
+CustomDraftStates == {"closed", "editing"}
+CustomDraftValidations == {"none", "valid", "invalidFormat", "invalidStartAfterEnd", "invalidFutureDate"}
+
+VARIABLES cdState, cdValidation, cdCommitted, cdLastEvent
+
+CustomDraftVars == <<cdState, cdValidation, cdCommitted, cdLastEvent>>
+
+CustomDraftInit ==
+    /\ cdState = "closed"
+    /\ cdValidation = "none"
+    /\ cdCommitted = FALSE
+    /\ cdLastEvent = "init"
+
+CDOpen(v) ==
+    /\ cdState' = "editing"
+    /\ cdValidation' = v
+    /\ cdCommitted' = FALSE
+    /\ cdLastEvent' = "open"
+
+CDUpdate(v) ==
+    /\ IF cdState = "editing" THEN
+           /\ cdState' = "editing"
+           /\ cdValidation' = v
+       ELSE
+           /\ UNCHANGED <<cdState, cdValidation>>
+    /\ cdCommitted' = FALSE
+    /\ cdLastEvent' = "update"
+
+CDCommit(v) ==
+    /\ IF cdState = "editing" THEN
+           IF v = "valid" THEN
+               /\ cdState' = "closed"
+               /\ cdValidation' = "none"
+               /\ cdCommitted' = TRUE
+               /\ cdLastEvent' = "commit_valid"
+           ELSE
+               /\ cdState' = "editing"
+               /\ cdValidation' = v
+               /\ cdCommitted' = FALSE
+               /\ cdLastEvent' = "commit_invalid"
+       ELSE
+           /\ UNCHANGED <<cdState, cdValidation>>
+           /\ cdCommitted' = FALSE
+           /\ cdLastEvent' = "commit_closed"
+
+CDQuickRange(v) ==
+    /\ IF cdState = "editing" THEN
+           IF v = "valid" THEN
+               /\ cdState' = "closed"
+               /\ cdValidation' = "none"
+               /\ cdCommitted' = TRUE
+               /\ cdLastEvent' = "quickRange_valid"
+           ELSE
+               /\ cdState' = "editing"
+               /\ cdValidation' = v
+               /\ cdCommitted' = FALSE
+               /\ cdLastEvent' = "quickRange_invalid"
+       ELSE
+           /\ UNCHANGED <<cdState, cdValidation>>
+           /\ cdCommitted' = FALSE
+           /\ cdLastEvent' = "quickRange_closed"
+
+CDCancel ==
+    /\ cdState' = "closed"
+    /\ cdValidation' = "none"
+    /\ cdCommitted' = FALSE
+    /\ cdLastEvent' = "cancel"
+
+CustomDateDraftNext ==
+    \/ \E v \in {"valid", "invalidFormat", "invalidStartAfterEnd", "invalidFutureDate"} : CDOpen(v)
+    \/ \E v \in {"valid", "invalidFormat", "invalidStartAfterEnd", "invalidFutureDate"} : CDUpdate(v)
+    \/ \E v \in {"valid", "invalidFormat", "invalidStartAfterEnd", "invalidFutureDate"} : CDCommit(v)
+    \/ \E v \in {"valid", "invalidFormat", "invalidStartAfterEnd", "invalidFutureDate"} : CDQuickRange(v)
+    \/ CDCancel
+
+CustomDateDraftSafetyInvariant ==
+    /\ cdState \in CustomDraftStates
+    /\ cdValidation \in CustomDraftValidations
+    /\ cdCommitted \in BOOLEAN
+    /\ ((cdState = "closed") <=> (cdValidation = "none"))
+    /\ (cdCommitted => (cdState = "closed" /\ cdLastEvent \in {"commit_valid", "quickRange_valid"}))
+    /\ (cdLastEvent \in {"commit_invalid", "quickRange_invalid"} => (~cdCommitted /\ cdState = "editing"))
+    /\ (cdLastEvent = "cancel" => (cdState = "closed" /\ ~cdCommitted))
+
+CustomDateDraftLiveness ==
+    (cdState = "editing") ~> (cdState = "closed")
+
+(***************************************************************************)
+(* 11. UsageDebouncedSearchMachine (150ms Linearized Search FSM)           *)
+(***************************************************************************)
+DebouncedSearchPhases == {"idle", "debouncing", "applying", "applied"}
+
+VARIABLES dsPhase, dsActiveGen, dsNextGen, dsLastEffect, dsPrevPhase, dsPrevGen, dsLastEvent
+
+DebouncedSearchVars == <<dsPhase, dsActiveGen, dsNextGen, dsLastEffect, dsPrevPhase, dsPrevGen, dsLastEvent>>
+
+DebouncedSearchInit ==
+    /\ dsPhase = "idle"
+    /\ dsActiveGen = 0
+    /\ dsNextGen = 1
+    /\ dsLastEffect = "none"
+    /\ dsPrevPhase = "idle"
+    /\ dsPrevGen = 0
+    /\ dsLastEvent = "init"
+
+RecordDSPrev ==
+    /\ dsPrevPhase' = dsPhase
+    /\ dsPrevGen' = dsActiveGen
+
+DSQueryEditedNonEmpty ==
+    /\ RecordDSPrev
+    /\ dsPhase' = "debouncing"
+    /\ dsActiveGen' = dsNextGen
+    /\ dsNextGen' = NextGen(dsNextGen)
+    /\ dsLastEffect' = "scheduleDebounce_150ms"
+    /\ dsLastEvent' = "queryEdited"
+
+DSDebounceFired(g) ==
+    /\ RecordDSPrev
+    /\ IF dsPhase = "debouncing" /\ g = dsActiveGen THEN
+           /\ dsPhase' = "applying"
+           /\ dsActiveGen' = dsActiveGen
+           /\ dsNextGen' = dsNextGen
+           /\ dsLastEffect' = "beginApply"
+           /\ dsLastEvent' = "debounceFired_current"
+       ELSE
+           /\ UNCHANGED <<dsPhase, dsActiveGen, dsNextGen>>
+           /\ dsLastEffect' = "none"
+           /\ dsLastEvent' = "debounceFired_stale"
+
+DSApplyCompleted(g) ==
+    /\ RecordDSPrev
+    /\ IF dsPhase = "applying" /\ g = dsActiveGen THEN
+           /\ dsPhase' = "applied"
+           /\ dsActiveGen' = dsActiveGen
+           /\ dsNextGen' = dsNextGen
+           /\ dsLastEffect' = "none"
+           /\ dsLastEvent' = "applyCompleted_current"
+       ELSE
+           /\ UNCHANGED <<dsPhase, dsActiveGen, dsNextGen>>
+           /\ dsLastEffect' = "none"
+           /\ dsLastEvent' = "applyCompleted_stale"
+
+DSClearOrCancel ==
+    /\ RecordDSPrev
+    /\ dsPhase' = "idle"
+    /\ dsActiveGen' = 0
+    /\ dsNextGen' = dsNextGen
+    /\ dsLastEffect' = IF dsPhase = "idle" THEN "none" ELSE "clearAppliedQuery"
+    /\ dsLastEvent' = "clearOrCancel"
+
+DebouncedSearchNext ==
+    \/ DSQueryEditedNonEmpty
+    \/ \E g \in GenDomain : DSDebounceFired(g)
+    \/ \E g \in GenDomain : DSApplyCompleted(g)
+    \/ DSClearOrCancel
+
+DebouncedSearchSafetyInvariant ==
+    /\ dsPhase \in DebouncedSearchPhases
+    /\ dsActiveGen \in ({0} \cup GenDomain)
+    /\ dsNextGen \in GenDomain
+    /\ ((dsPhase = "idle") <=> (dsActiveGen = 0))
+    /\ (dsLastEvent \in {"debounceFired_stale", "applyCompleted_stale"}
+        => (dsPhase = dsPrevPhase /\ dsActiveGen = dsPrevGen /\ dsLastEffect = "none"))
+    /\ (dsLastEffect = "scheduleDebounce_150ms" => dsPhase = "debouncing")
+    /\ (dsLastEffect = "beginApply" => dsPhase = "applying")
+    /\ (dsLastEvent = "clearOrCancel" => dsPhase = "idle")
+
+DebouncedSearchLiveness ==
+    (dsPhase \in {"debouncing", "applying", "applied"}) ~> (dsPhase = "idle")
+
+(***************************************************************************)
+(* 12. UsageHitstopConfirmationMachine (900ms In-Place Confirmation FSM)   *)
+(***************************************************************************)
+HitstopPhases == {"idle", "confirmed"}
+HitstopTargets == {"rescan", "refreshPrices", "copySessionID", "copyStepSummary", "copyRequestJSON"}
+
+VARIABLES hcPhase, hcTarget, hcActiveGen, hcNextGen, hcLastEffect, hcPrevPhase, hcPrevGen, hcLastEvent
+
+HitstopVars == <<hcPhase, hcTarget, hcActiveGen, hcNextGen, hcLastEffect, hcPrevPhase, hcPrevGen, hcLastEvent>>
+
+HitstopInit ==
+    /\ hcPhase = "idle"
+    /\ hcTarget = "none"
+    /\ hcActiveGen = 0
+    /\ hcNextGen = 1
+    /\ hcLastEffect = "none"
+    /\ hcPrevPhase = "idle"
+    /\ hcPrevGen = 0
+    /\ hcLastEvent = "init"
+
+RecordHCPrev ==
+    /\ hcPrevPhase' = hcPhase
+    /\ hcPrevGen' = hcActiveGen
+
+HCTrigger(t) ==
+    /\ RecordHCPrev
+    /\ hcPhase' = "confirmed"
+    /\ hcTarget' = t
+    /\ hcActiveGen' = hcNextGen
+    /\ hcNextGen' = NextGen(hcNextGen)
+    /\ hcLastEffect' = "scheduleTimer_900ms"
+    /\ hcLastEvent' = "trigger"
+
+HCTimerFired(g) ==
+    /\ RecordHCPrev
+    /\ IF hcPhase = "confirmed" /\ g = hcActiveGen THEN
+           /\ hcPhase' = "idle"
+           /\ hcTarget' = "none"
+           /\ hcActiveGen' = 0
+           /\ hcNextGen' = hcNextGen
+           /\ hcLastEffect' = "none"
+           /\ hcLastEvent' = "timerFired_current"
+       ELSE
+           /\ UNCHANGED <<hcPhase, hcTarget, hcActiveGen, hcNextGen>>
+           /\ hcLastEffect' = "none"
+           /\ hcLastEvent' = "timerFired_stale"
+
+HCCancelOrReset ==
+    /\ RecordHCPrev
+    /\ hcPhase' = "idle"
+    /\ hcTarget' = "none"
+    /\ hcActiveGen' = 0
+    /\ hcNextGen' = hcNextGen
+    /\ hcLastEffect' = IF hcPhase = "confirmed" THEN "cancelTimer" ELSE "none"
+    /\ hcLastEvent' = "cancelOrReset"
+
+HitstopConfirmNext ==
+    \/ \E t \in HitstopTargets : HCTrigger(t)
+    \/ \E g \in GenDomain : HCTimerFired(g)
+    \/ HCCancelOrReset
+
+HitstopConfirmSafetyInvariant ==
+    /\ hcPhase \in HitstopPhases
+    /\ hcTarget \in (HitstopTargets \cup {"none"})
+    /\ hcActiveGen \in ({0} \cup GenDomain)
+    /\ hcNextGen \in GenDomain
+    /\ ((hcPhase = "idle") <=> (hcActiveGen = 0 /\ hcTarget = "none"))
+    /\ (hcLastEvent = "timerFired_stale"
+        => (hcPhase = hcPrevPhase /\ hcActiveGen = hcPrevGen /\ hcLastEffect = "none"))
+    /\ (hcLastEvent = "trigger" => (hcPhase = "confirmed" /\ hcActiveGen /= hcPrevGen))
+    /\ (hcLastEvent = "cancelOrReset" => hcPhase = "idle")
+
+HitstopConfirmLiveness ==
+    (hcPhase = "confirmed") ~> (hcPhase = "idle")
 
 =============================================================================

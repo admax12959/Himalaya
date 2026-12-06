@@ -149,6 +149,136 @@ public struct UsagePreparedIndex: Sendable {
         return low
     }
 
+    private func firstIndexOlderThan(_ endExclusive: Date) -> Int {
+        let endRef = endExclusive.timeIntervalSinceReferenceDate
+        var low = 0
+        var high = rows.count
+        while low < high {
+            let mid = low + (high - low) / 2
+            let r = rows[mid]
+            if r.hasTimestamp && r.timestampRef >= endRef {
+                low = mid + 1
+            } else {
+                high = mid
+            }
+        }
+        return low
+    }
+
+    /// Returns the matching index `Range<Int>` in `records` for `timeRange` relative to `now` in O(log N).
+    public func windowRange(for timeRange: UsageTimeRange, now: Date) -> Range<Int> {
+        0..<windowCount(for: timeRange, now: now)
+    }
+
+    /// Returns the matching index `Range<Int>` in `records` for `preset` relative to `now` in O(log N).
+    public func windowRange(
+        for preset: UsageRangePreset,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> Range<Int> {
+        0..<windowCount(for: preset, now: now, calendar: calendar)
+    }
+
+    /// Returns the matching index `Range<Int>` in `records` for any `UsageTimeWindowSelection`
+    /// using two-sided binary search on custom civil date ranges in O(log N) (B1).
+    public func windowRange(
+        for selection: UsageTimeWindowSelection,
+        now: Date,
+        calendar: Calendar = .current
+    ) -> Range<Int> {
+        switch selection {
+        case .preset(let preset):
+            return windowRange(for: preset, now: now, calendar: calendar)
+        case .custom(let customRange):
+            guard let interval = customRange.dateInterval(calendar: calendar) else {
+                return 0..<0
+            }
+            let lower = firstIndexOlderThan(interval.end)
+            let upper = prefixCount(since: interval.start)
+            guard lower < upper else { return 0..<0 }
+            return lower..<upper
+        }
+    }
+
+    /// Returns a zero-copy `ArraySlice` of `records` matching `selection` relative to `now` in O(log N).
+    public func requestsSlice(
+        for selection: UsageTimeWindowSelection,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> ArraySlice<UsageRequestRecord> {
+        records[windowRange(for: selection, now: now, calendar: calendar)]
+    }
+
+    /// Aggregates a single `UsageTimeWindowSelection` (preset or custom civil date range) over its matching `Range<Int>`.
+    public func aggregate(
+        selection: UsageTimeWindowSelection,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> UsageAggregateSnapshot {
+        switch selection {
+        case .preset(let preset):
+            return aggregate(preset: preset, now: now, calendar: calendar)
+        case .custom(let customRange):
+            let range = windowRange(for: selection, now: now, calendar: calendar)
+            let mappedRange = selection.equivalentTimeRange
+            let interval = customRange.dateInterval(calendar: calendar)
+            let (burnRate, burnDetail) = UsageAggregator.computeRolling5hBurnRateWithDetail(
+                now: now,
+                epochHours: catalogs.epochHours
+            )
+            let windowBounds = UsageAggregator.WindowBoundsInfo.from(
+                interval: interval,
+                calendar: catalogs.calendar
+            )
+            let historicalRhythm = UsageAggregator.buildHistoricalRhythm(
+                matrixCells: catalogs.allHistoryMatrixCells,
+                days: catalogs.allHistoryDays,
+                timestampedTurnCount: catalogs.allHistoryTimestampedTurnCount,
+                windowBounds: windowBounds,
+                basePairs: catalogs.baseWeekdayHourPairs,
+                referenceNow: now,
+                calendar: catalogs.calendar
+            )
+            guard !range.isEmpty else {
+                return UsageAggregateSnapshot.empty(
+                    timeRange: mappedRange,
+                    generatedAt: now,
+                    calendar: catalogs.calendar,
+                    rolling5hBurnRate: burnRate,
+                    rolling5hBurnRateDetail: burnDetail,
+                    historicalRhythm: historicalRhythm,
+                    metadataAvailability: catalogs.metadataAvailability
+                )
+            }
+            var state = UsageAggregator.AggregationState(
+                includeHourlyBuckets: customRange.usesHourlyTrend,
+                catalogs: catalogs
+            )
+            for i in range {
+                state.append(recordIndex: i, requestIndex: i - range.lowerBound, row: rows[i])
+            }
+            let windowRequests = (range.lowerBound == 0 && range.upperBound == records.count)
+                ? records
+                : Array(records[range])
+            let paddingWindow = UsageAggregator.TrendPaddingWindow.forCustomRange(
+                customRange,
+                now: now,
+                calendar: catalogs.calendar
+            )
+            return state.finalize(
+                timeRange: mappedRange,
+                cutoffDate: interval?.start,
+                windowEndExclusive: interval?.end,
+                trendPaddingWindow: paddingWindow,
+                now: now,
+                requests: windowRequests,
+                precomputedBurnRate: burnRate,
+                precomputedBurnRateDetail: burnDetail,
+                precomputedHistoricalRhythm: historicalRhythm
+            )
+        }
+    }
+
     /// Aggregates a single CC Switch-aligned `UsageRangePreset` over the matching prefix `0..<windowCount`.
     public func aggregate(
         preset: UsageRangePreset,
@@ -158,12 +288,32 @@ public struct UsagePreparedIndex: Sendable {
         let end = windowCount(for: preset, now: now, calendar: calendar)
         let mappedRange = preset.equivalentTimeRange
         let cutoff = preset.cutoffDate(relativeTo: now, calendar: calendar)
+        let (burnRate, burnDetail) = UsageAggregator.computeRolling5hBurnRateWithDetail(
+            now: now,
+            epochHours: catalogs.epochHours
+        )
+        let windowBounds = UsageAggregator.WindowBoundsInfo.from(
+            cutoffDate: cutoff,
+            now: now,
+            calendar: catalogs.calendar
+        )
+        let historicalRhythm = UsageAggregator.buildHistoricalRhythm(
+            matrixCells: catalogs.allHistoryMatrixCells,
+            days: catalogs.allHistoryDays,
+            timestampedTurnCount: catalogs.allHistoryTimestampedTurnCount,
+            windowBounds: windowBounds,
+            basePairs: catalogs.baseWeekdayHourPairs,
+            referenceNow: now,
+            calendar: catalogs.calendar
+        )
         guard end > 0 else {
             return UsageAggregateSnapshot.empty(
                 timeRange: mappedRange,
                 generatedAt: now,
                 calendar: catalogs.calendar,
-                rolling5hBurnRate: UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours),
+                rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: historicalRhythm,
                 metadataAvailability: catalogs.metadataAvailability
             )
         }
@@ -175,11 +325,21 @@ public struct UsagePreparedIndex: Sendable {
             state.append(recordIndex: i, row: rows[i])
         }
         let windowRequests = (end == records.count) ? records : Array(records[0..<end])
+        let paddingWindow = UsageAggregator.TrendPaddingWindow.forPreset(
+            preset,
+            cutoffDate: cutoff,
+            now: now,
+            calendar: catalogs.calendar
+        )
         return state.finalize(
             timeRange: mappedRange,
             cutoffDate: cutoff,
+            trendPaddingWindow: paddingWindow,
             now: now,
-            requests: windowRequests
+            requests: windowRequests,
+            precomputedBurnRate: burnRate,
+            precomputedBurnRateDetail: burnDetail,
+            precomputedHistoricalRhythm: historicalRhythm
         )
     }
 
@@ -198,12 +358,21 @@ public struct UsagePreparedIndex: Sendable {
         records[0..<windowCount(for: timeRange, now: now)]
     }
 
-    /// O(1) lookup of a request record belonging to the active prefix window (`0..<windowCount`).
-    public func record(for key: TurnKey, inWindowCount windowCount: Int) -> UsageRequestRecord? {
-        guard let idx = recordIndexByKey[key], idx < windowCount, idx < records.count else {
+    /// O(1) lookup of a request record belonging to an arbitrary index `range` (e.g. custom date slice, B1).
+    public func record(for key: TurnKey, inRange range: Range<Int>) -> UsageRequestRecord? {
+        guard let idx = recordIndexByKey[key],
+              range.contains(idx),
+              idx >= 0,
+              idx < records.count else {
             return nil
         }
         return records[idx]
+    }
+
+    /// O(1) lookup of a request record belonging to the active prefix window (`0..<windowCount`).
+    public func record(for key: TurnKey, inWindowCount windowCount: Int) -> UsageRequestRecord? {
+        guard windowCount > 0 else { return nil }
+        return record(for: key, inRange: 0..<min(windowCount, records.count))
     }
 
     /// Aggregates a single `UsageTimeRange` over the matching prefix `0..<windowCount`.
@@ -212,12 +381,33 @@ public struct UsagePreparedIndex: Sendable {
         now: Date = Date()
     ) -> UsageAggregateSnapshot {
         let end = windowCount(for: timeRange, now: now)
+        let cutoff = timeRange.cutoffDate(relativeTo: now)
+        let (burnRate, burnDetail) = UsageAggregator.computeRolling5hBurnRateWithDetail(
+            now: now,
+            epochHours: catalogs.epochHours
+        )
+        let windowBounds = UsageAggregator.WindowBoundsInfo.from(
+            cutoffDate: cutoff,
+            now: now,
+            calendar: catalogs.calendar
+        )
+        let historicalRhythm = UsageAggregator.buildHistoricalRhythm(
+            matrixCells: catalogs.allHistoryMatrixCells,
+            days: catalogs.allHistoryDays,
+            timestampedTurnCount: catalogs.allHistoryTimestampedTurnCount,
+            windowBounds: windowBounds,
+            basePairs: catalogs.baseWeekdayHourPairs,
+            referenceNow: now,
+            calendar: catalogs.calendar
+        )
         guard end > 0 else {
             return UsageAggregateSnapshot.empty(
                 timeRange: timeRange,
                 generatedAt: now,
                 calendar: catalogs.calendar,
-                rolling5hBurnRate: UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours),
+                rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: historicalRhythm,
                 metadataAvailability: catalogs.metadataAvailability
             )
         }
@@ -229,11 +419,20 @@ public struct UsagePreparedIndex: Sendable {
             state.append(recordIndex: i, row: rows[i])
         }
         let windowRequests = (end == records.count) ? records : Array(records[0..<end])
+        let paddingWindow = UsageAggregator.TrendPaddingWindow.forTimeRange(
+            timeRange,
+            cutoffDate: cutoff,
+            now: now
+        )
         return state.finalize(
             timeRange: timeRange,
-            cutoffDate: timeRange.cutoffDate(relativeTo: now),
+            cutoffDate: cutoff,
+            trendPaddingWindow: paddingWindow,
             now: now,
-            requests: windowRequests
+            requests: windowRequests,
+            precomputedBurnRate: burnRate,
+            precomputedBurnRateDetail: burnDetail,
+            precomputedHistoricalRhythm: historicalRhythm
         )
     }
 
@@ -245,7 +444,10 @@ public struct UsagePreparedIndex: Sendable {
         let end7d = windowCount(for: .days7, now: now)
         let end30d = windowCount(for: .days30, now: now)
         let endAll = records.count
-        let burnRate = UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
+        let (burnRate, burnDetail) = UsageAggregator.computeRolling5hBurnRateWithDetail(
+            now: now,
+            epochHours: catalogs.epochHours
+        )
 
         var cachedPrefixEnd = -1
         var cachedPrefixRequests: [UsageRequestRecord] = []
@@ -262,11 +464,30 @@ public struct UsagePreparedIndex: Sendable {
             return slice
         }
 
+        func rhythm(for cutoff: Date?) -> UsageHistoricalRhythmSnapshot {
+            let bounds = UsageAggregator.WindowBoundsInfo.from(
+                cutoffDate: cutoff,
+                now: now,
+                calendar: catalogs.calendar
+            )
+            return UsageAggregator.buildHistoricalRhythm(
+                matrixCells: catalogs.allHistoryMatrixCells,
+                days: catalogs.allHistoryDays,
+                timestampedTurnCount: catalogs.allHistoryTimestampedTurnCount,
+                windowBounds: bounds,
+                basePairs: catalogs.baseWeekdayHourPairs,
+                referenceNow: now,
+                calendar: catalogs.calendar
+            )
+        }
+
         var state = UsageAggregator.AggregationState(
             includeHourlyBuckets: true,
             catalogs: catalogs
         )
 
+        let cutoff24h = UsageTimeRange.day24h.cutoffDate(relativeTo: now)
+        let rhythm24h = rhythm(for: cutoff24h)
         for i in 0..<end24h {
             state.append(recordIndex: i, row: rows[i])
         }
@@ -276,19 +497,26 @@ public struct UsagePreparedIndex: Sendable {
                 generatedAt: now,
                 calendar: catalogs.calendar,
                 rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: rhythm24h,
                 metadataAvailability: catalogs.metadataAvailability
             )
             : state.finalize(
                 timeRange: .day24h,
-                cutoffDate: UsageTimeRange.day24h.cutoffDate(relativeTo: now),
+                cutoffDate: cutoff24h,
+                trendPaddingWindow: UsageAggregator.TrendPaddingWindow.forTimeRange(.day24h, cutoffDate: cutoff24h, now: now),
                 now: now,
                 requests: sharedPrefixRequests(end: end24h),
-                precomputedBurnRate: burnRate
+                precomputedBurnRate: burnRate,
+                precomputedBurnRateDetail: burnDetail,
+                precomputedHistoricalRhythm: rhythm24h
             )
 
         // Multi-day windows plot daily buckets; disable hourly accumulation beyond 24H to stay O(1) per day.
         state.stopCollectingHourlyBuckets()
 
+        let cutoff7d = UsageTimeRange.days7.cutoffDate(relativeTo: now)
+        let rhythm7d = rhythm(for: cutoff7d)
         let snap7d: UsageAggregateSnapshot
         if end7d == 0 {
             snap7d = UsageAggregateSnapshot.empty(
@@ -296,6 +524,8 @@ public struct UsagePreparedIndex: Sendable {
                 generatedAt: now,
                 calendar: catalogs.calendar,
                 rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: rhythm7d,
                 metadataAvailability: catalogs.metadataAvailability
             )
         } else {
@@ -304,13 +534,18 @@ public struct UsagePreparedIndex: Sendable {
             }
             snap7d = state.finalize(
                 timeRange: .days7,
-                cutoffDate: UsageTimeRange.days7.cutoffDate(relativeTo: now),
+                cutoffDate: cutoff7d,
+                trendPaddingWindow: UsageAggregator.TrendPaddingWindow.forTimeRange(.days7, cutoffDate: cutoff7d, now: now),
                 now: now,
                 requests: sharedPrefixRequests(end: end7d),
-                precomputedBurnRate: burnRate
+                precomputedBurnRate: burnRate,
+                precomputedBurnRateDetail: burnDetail,
+                precomputedHistoricalRhythm: rhythm7d
             )
         }
 
+        let cutoff30d = UsageTimeRange.days30.cutoffDate(relativeTo: now)
+        let rhythm30d = rhythm(for: cutoff30d)
         let snap30d: UsageAggregateSnapshot
         if end30d == 0 {
             snap30d = UsageAggregateSnapshot.empty(
@@ -318,6 +553,8 @@ public struct UsagePreparedIndex: Sendable {
                 generatedAt: now,
                 calendar: catalogs.calendar,
                 rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: rhythm30d,
                 metadataAvailability: catalogs.metadataAvailability
             )
         } else {
@@ -326,13 +563,17 @@ public struct UsagePreparedIndex: Sendable {
             }
             snap30d = state.finalize(
                 timeRange: .days30,
-                cutoffDate: UsageTimeRange.days30.cutoffDate(relativeTo: now),
+                cutoffDate: cutoff30d,
+                trendPaddingWindow: UsageAggregator.TrendPaddingWindow.forTimeRange(.days30, cutoffDate: cutoff30d, now: now),
                 now: now,
                 requests: sharedPrefixRequests(end: end30d),
-                precomputedBurnRate: burnRate
+                precomputedBurnRate: burnRate,
+                precomputedBurnRateDetail: burnDetail,
+                precomputedHistoricalRhythm: rhythm30d
             )
         }
 
+        let rhythmAll = rhythm(for: nil)
         let snapAll: UsageAggregateSnapshot
         if endAll == 0 {
             snapAll = UsageAggregateSnapshot.empty(
@@ -340,6 +581,8 @@ public struct UsagePreparedIndex: Sendable {
                 generatedAt: now,
                 calendar: catalogs.calendar,
                 rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: rhythmAll,
                 metadataAvailability: catalogs.metadataAvailability
             )
         } else {
@@ -349,9 +592,12 @@ public struct UsagePreparedIndex: Sendable {
             snapAll = state.finalize(
                 timeRange: .all,
                 cutoffDate: nil,
+                trendPaddingWindow: nil,
                 now: now,
                 requests: records,
-                precomputedBurnRate: burnRate
+                precomputedBurnRate: burnRate,
+                precomputedBurnRateDetail: burnDetail,
+                precomputedHistoricalRhythm: rhythmAll
             )
         }
 
@@ -418,7 +664,10 @@ public struct UsagePreparedIndex: Sendable {
             maxEnd = end24h
         }
 
-        let burnRate = UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
+        let (burnRate, burnDetail) = UsageAggregator.computeRolling5hBurnRateWithDetail(
+            now: now,
+            epochHours: catalogs.epochHours
+        )
         var cachedPrefixEnd = -1
         var cachedPrefixRequests: [UsageRequestRecord] = []
         func sharedPrefixRequests(end: Int) -> [UsageRequestRecord] {
@@ -434,6 +683,15 @@ public struct UsagePreparedIndex: Sendable {
             return slice
         }
 
+        func rhythm(for cutoff: Date?, reusing previousRhythm: UsageHistoricalRhythmSnapshot) -> UsageHistoricalRhythmSnapshot {
+            UsageAggregator.resliceHistoricalRhythm(
+                reusing: previousRhythm,
+                catalogs: catalogs,
+                cutoffDate: cutoff,
+                now: now
+            )
+        }
+
         var state = UsageAggregator.AggregationState(
             includeHourlyBuckets: need24h,
             catalogs: catalogs
@@ -442,6 +700,8 @@ public struct UsagePreparedIndex: Sendable {
 
         let snap24h: UsageAggregateSnapshot
         if need24h {
+            let cutoff24h = UsageTimeRange.day24h.cutoffDate(relativeTo: now)
+            let rhythm24h = rhythm(for: cutoff24h, reusing: previous.day24h.historicalRhythm)
             let target = min(end24h, maxEnd)
             while cursor < target {
                 state.append(recordIndex: cursor, row: rows[cursor])
@@ -453,14 +713,20 @@ public struct UsagePreparedIndex: Sendable {
                     generatedAt: now,
                     calendar: catalogs.calendar,
                     rolling5hBurnRate: burnRate,
+                    rolling5hBurnRateDetail: burnDetail,
+                    historicalRhythm: rhythm24h,
                     metadataAvailability: catalogs.metadataAvailability
                 )
                 : state.finalize(
                     timeRange: .day24h,
-                    cutoffDate: UsageTimeRange.day24h.cutoffDate(relativeTo: now),
+                    cutoffDate: cutoff24h,
+                    trendPaddingWindow: UsageAggregator.TrendPaddingWindow.forTimeRange(.day24h, cutoffDate: cutoff24h, now: now),
                     now: now,
                     requests: sharedPrefixRequests(end: end24h),
-                    precomputedBurnRate: burnRate
+                    precomputedBurnRate: burnRate,
+                    precomputedBurnRateDetail: burnDetail,
+                    precomputedHistoricalRhythm: rhythm24h,
+                    previousCalendarHeatmap: previous.day24h.calendarHeatmap
                 )
         } else {
             snap24h = previous.day24h
@@ -470,12 +736,16 @@ public struct UsagePreparedIndex: Sendable {
 
         let snap7d: UsageAggregateSnapshot
         if need7d {
+            let cutoff7d = UsageTimeRange.days7.cutoffDate(relativeTo: now)
+            let rhythm7d = rhythm(for: cutoff7d, reusing: previous.days7.historicalRhythm)
             if end7d == 0 {
                 snap7d = UsageAggregateSnapshot.empty(
                     timeRange: .days7,
                     generatedAt: now,
                     calendar: catalogs.calendar,
                     rolling5hBurnRate: burnRate,
+                    rolling5hBurnRateDetail: burnDetail,
+                    historicalRhythm: rhythm7d,
                     metadataAvailability: catalogs.metadataAvailability
                 )
             } else {
@@ -486,10 +756,14 @@ public struct UsagePreparedIndex: Sendable {
                 }
                 snap7d = state.finalize(
                     timeRange: .days7,
-                    cutoffDate: UsageTimeRange.days7.cutoffDate(relativeTo: now),
+                    cutoffDate: cutoff7d,
+                    trendPaddingWindow: UsageAggregator.TrendPaddingWindow.forTimeRange(.days7, cutoffDate: cutoff7d, now: now),
                     now: now,
                     requests: sharedPrefixRequests(end: end7d),
-                    precomputedBurnRate: burnRate
+                    precomputedBurnRate: burnRate,
+                    precomputedBurnRateDetail: burnDetail,
+                    precomputedHistoricalRhythm: rhythm7d,
+                    previousCalendarHeatmap: previous.days7.calendarHeatmap
                 )
             }
         } else {
@@ -498,12 +772,16 @@ public struct UsagePreparedIndex: Sendable {
 
         let snap30d: UsageAggregateSnapshot
         if need30d {
+            let cutoff30d = UsageTimeRange.days30.cutoffDate(relativeTo: now)
+            let rhythm30d = rhythm(for: cutoff30d, reusing: previous.days30.historicalRhythm)
             if end30d == 0 {
                 snap30d = UsageAggregateSnapshot.empty(
                     timeRange: .days30,
                     generatedAt: now,
                     calendar: catalogs.calendar,
                     rolling5hBurnRate: burnRate,
+                    rolling5hBurnRateDetail: burnDetail,
+                    historicalRhythm: rhythm30d,
                     metadataAvailability: catalogs.metadataAvailability
                 )
             } else {
@@ -514,10 +792,14 @@ public struct UsagePreparedIndex: Sendable {
                 }
                 snap30d = state.finalize(
                     timeRange: .days30,
-                    cutoffDate: UsageTimeRange.days30.cutoffDate(relativeTo: now),
+                    cutoffDate: cutoff30d,
+                    trendPaddingWindow: UsageAggregator.TrendPaddingWindow.forTimeRange(.days30, cutoffDate: cutoff30d, now: now),
                     now: now,
                     requests: sharedPrefixRequests(end: end30d),
-                    precomputedBurnRate: burnRate
+                    precomputedBurnRate: burnRate,
+                    precomputedBurnRateDetail: burnDetail,
+                    precomputedHistoricalRhythm: rhythm30d,
+                    previousCalendarHeatmap: previous.days30.calendarHeatmap
                 )
             }
         } else {
@@ -526,12 +808,15 @@ public struct UsagePreparedIndex: Sendable {
 
         let snapAll: UsageAggregateSnapshot
         if needAll {
+            let rhythmAll = rhythm(for: nil, reusing: previous.all.historicalRhythm)
             if endAll == 0 {
                 snapAll = UsageAggregateSnapshot.empty(
                     timeRange: .all,
                     generatedAt: now,
                     calendar: catalogs.calendar,
                     rolling5hBurnRate: burnRate,
+                    rolling5hBurnRateDetail: burnDetail,
+                    historicalRhythm: rhythmAll,
                     metadataAvailability: catalogs.metadataAvailability
                 )
             } else {
@@ -542,9 +827,13 @@ public struct UsagePreparedIndex: Sendable {
                 snapAll = state.finalize(
                     timeRange: .all,
                     cutoffDate: nil,
+                    trendPaddingWindow: nil,
                     now: now,
                     requests: records,
-                    precomputedBurnRate: burnRate
+                    precomputedBurnRate: burnRate,
+                    precomputedBurnRateDetail: burnDetail,
+                    precomputedHistoricalRhythm: rhythmAll,
+                    previousCalendarHeatmap: previous.all.calendarHeatmap
                 )
             }
         } else {
@@ -819,7 +1108,10 @@ public enum UsageAggregator {
             calendar: calendar,
             epochHours: prepared.epochHours,
             metadataAvailability: UsageMetadataAvailability.from(summaryCount: conversationMetadata.count),
-            rareDecimalsByRecordIndex: rareDecimalsByRecordIndex
+            rareDecimalsByRecordIndex: rareDecimalsByRecordIndex,
+            allHistoryMatrixCells: prepared.allHistoryMatrixCells,
+            allHistoryDays: prepared.allHistoryDays,
+            allHistoryTimestampedTurnCount: prepared.allHistoryTimestampedTurnCount
         )
 
         let incrementalState: IncrementalIndexState? = prepared.incrementalArtifacts.map { artifacts in
@@ -1345,6 +1637,12 @@ public enum UsageAggregator {
             )
         }
 
+        let (updatedHistoryMatrix, updatedHistoryDays, updatedHistoryTurnCount) = rebuildHistoricalRhythmCatalog(
+            rows: newRows,
+            days: slotBuilder.days,
+            rareDecimalsByRecordIndex: newRareDecimalsByRecordIndex
+        )
+
         var pricingByFamily = previous.preparedPricingByFamilyID
         for entry in deltaEntries {
             if let prepared = entry.resolution.preparedPricing {
@@ -1356,7 +1654,10 @@ public enum UsageAggregator {
             calendar: calendar,
             epochHours: updatedEpochHours,
             metadataAvailability: UsageMetadataAvailability.from(summaryCount: conversationMetadata.count),
-            rareDecimalsByRecordIndex: newRareDecimalsByRecordIndex
+            rareDecimalsByRecordIndex: newRareDecimalsByRecordIndex,
+            allHistoryMatrixCells: updatedHistoryMatrix,
+            allHistoryDays: updatedHistoryDays,
+            allHistoryTimestampedTurnCount: updatedHistoryTurnCount
         )
         let nextIncrementalState = IncrementalIndexState(
             pricingCatalog: pricingCatalog,
@@ -1438,7 +1739,10 @@ public enum UsageAggregator {
             calendar: previous.catalogs.calendar,
             epochHours: previous.catalogs.epochHours,
             metadataAvailability: UsageMetadataAvailability.from(summaryCount: conversationMetadata.count),
-            rareDecimalsByRecordIndex: previous.catalogs.rareDecimalsByRecordIndex
+            rareDecimalsByRecordIndex: previous.catalogs.rareDecimalsByRecordIndex,
+            allHistoryMatrixCells: previous.catalogs.allHistoryMatrixCells,
+            allHistoryDays: previous.catalogs.allHistoryDays,
+            allHistoryTimestampedTurnCount: previous.catalogs.allHistoryTimestampedTurnCount
         )
         let nextState = IncrementalIndexState(
             pricingCatalog: prevState.pricingCatalog,
@@ -1485,11 +1789,14 @@ public enum UsageAggregator {
                 epochHours[low].requestCount += 1
                 epochHours[low].totalTokens = UsageTokenLimits.saturatingAdd(epochHours[low].totalTokens, pair.row.totalTokens)
                 if pair.row.isPriced {
+                    epochHours[low].pricedRequestCount += 1
                     if let rare = pair.rareDecimals {
                         epochHours[low].totalCostUSD.addExact(rare.totalUSD)
                     } else {
                         epochHours[low].totalCostUSD.addPico(pair.row.totalCostPico)
                     }
+                } else {
+                    epochHours[low].unpricedRequestCount += 1
                 }
             } else {
                 var costSum = FastDecimalSum()
@@ -1504,6 +1811,8 @@ public enum UsageAggregator {
                     EpochHourRecord(
                         hourEpochIndex: hourIdx,
                         requestCount: 1,
+                        pricedRequestCount: pair.row.isPriced ? 1 : 0,
+                        unpricedRequestCount: pair.row.isPriced ? 0 : 1,
                         totalTokens: pair.row.totalTokens,
                         totalCostUSD: costSum
                     ),
@@ -1527,11 +1836,14 @@ public enum UsageAggregator {
                 existing.requestCount += 1
                 existing.totalTokens = UsageTokenLimits.saturatingAdd(existing.totalTokens, row.totalTokens)
                 if row.isPriced {
+                    existing.pricedRequestCount += 1
                     if row.hasRareDecimalFallback, let rare = rareDecimalsByRecordIndex[idx] {
                         existing.totalCostUSD.addExact(rare.totalUSD)
                     } else {
                         existing.totalCostUSD.addPico(row.totalCostPico)
                     }
+                } else {
+                    existing.unpricedRequestCount += 1
                 }
                 byHour[hourIdx] = existing
             } else {
@@ -1546,12 +1858,71 @@ public enum UsageAggregator {
                 byHour[hourIdx] = EpochHourRecord(
                     hourEpochIndex: hourIdx,
                     requestCount: 1,
+                    pricedRequestCount: row.isPriced ? 1 : 0,
+                    unpricedRequestCount: row.isPriced ? 0 : 1,
                     totalTokens: row.totalTokens,
                     totalCostUSD: costSum
                 )
             }
         }
         return byHour.values.sorted { $0.hourEpochIndex < $1.hourEpochIndex }
+    }
+
+    private static func rebuildHistoricalRhythmCatalog(
+        rows: [PreparedTurnRow],
+        days: [DaySlotInfo],
+        rareDecimalsByRecordIndex: [Int: RareTurnDecimals]
+    ) -> (matrixCells: [MatrixCellAccumulator], days: [HistoricalDayRecord], timestampedCount: Int) {
+        var matrixCells = [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168)
+        var dayLocalMap = [Int](repeating: -1, count: days.count)
+        var historyDays: [HistoricalDayRecord] = []
+        historyDays.reserveCapacity(min(days.count, 256))
+        var timestampedCount = 0
+
+        for idx in rows.indices {
+            let row = rows[idx]
+            guard row.hasTimestamp else { continue }
+            timestampedCount += 1
+            let rare: RareTurnDecimals? = row.hasRareDecimalFallback ? rareDecimalsByRecordIndex[idx] : nil
+            if row.localWeekdayMon0 < 7 && row.localHour < 24 {
+                matrixCells[Int(row.localWeekdayMon0) * 24 + Int(row.localHour)].appendRow(row, rare: rare)
+            }
+            let dSlot = Int(row.daySlot)
+            if dSlot >= 0 && dSlot < days.count {
+                var localIdx = dayLocalMap[dSlot]
+                if localIdx < 0 {
+                    localIdx = historyDays.count
+                    dayLocalMap[dSlot] = localIdx
+                    let info = days[dSlot]
+                    historyDays.append(
+                        HistoricalDayRecord(
+                            dayKey: info.dayKey,
+                            dayStart: info.dayStart,
+                            civilDayNumber: info.civilDayNumber,
+                            requestCount: 0,
+                            pricedRequestCount: 0,
+                            unpricedRequestCount: 0,
+                            totalTokens: 0,
+                            totalCostUSD: FastDecimalSum()
+                        )
+                    )
+                }
+                historyDays[localIdx].requestCount += 1
+                historyDays[localIdx].totalTokens = UsageTokenLimits.saturatingAdd(historyDays[localIdx].totalTokens, row.totalTokens)
+                if row.isPriced {
+                    historyDays[localIdx].pricedRequestCount += 1
+                    if let rare {
+                        historyDays[localIdx].totalCostUSD.addExact(rare.totalUSD)
+                    } else {
+                        historyDays[localIdx].totalCostUSD.addPico(row.totalCostPico)
+                    }
+                } else {
+                    historyDays[localIdx].unpricedRequestCount += 1
+                }
+            }
+        }
+        historyDays.sort { $0.civilDayNumber < $1.civilDayNumber }
+        return (matrixCells, historyDays, timestampedCount)
     }
 
     /// Aggregates raw usage turns against the active `PricingCatalog` and `UsageTimeRange`.
@@ -1577,7 +1948,16 @@ public enum UsageAggregator {
             captureIncrementalState: false
         )
 
-        let burnRate = computeRolling5hBurnRate(now: now, epochHours: prepared.epochHours)
+        let (burnRate, burnDetail) = computeRolling5hBurnRateWithDetail(now: now, epochHours: prepared.epochHours)
+        let windowBounds = WindowBoundsInfo.from(cutoffDate: cutoff, now: now, calendar: calendar)
+        let historicalRhythm = buildHistoricalRhythm(
+            matrixCells: prepared.allHistoryMatrixCells,
+            days: prepared.allHistoryDays,
+            timestampedTurnCount: prepared.allHistoryTimestampedTurnCount,
+            windowBounds: windowBounds,
+            referenceNow: now,
+            calendar: calendar
+        )
 
         guard !prepared.order.isEmpty else {
             return UsageAggregateSnapshot.empty(
@@ -1585,6 +1965,8 @@ public enum UsageAggregator {
                 generatedAt: now,
                 calendar: calendar,
                 rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: historicalRhythm,
                 metadataAvailability: metadataAvailability
             )
         }
@@ -1604,7 +1986,10 @@ public enum UsageAggregator {
             calendar: calendar,
             epochHours: prepared.epochHours,
             metadataAvailability: metadataAvailability,
-            rareDecimalsByRecordIndex: rareDecimalsByRecordIndex
+            rareDecimalsByRecordIndex: rareDecimalsByRecordIndex,
+            allHistoryMatrixCells: prepared.allHistoryMatrixCells,
+            allHistoryDays: prepared.allHistoryDays,
+            allHistoryTimestampedTurnCount: prepared.allHistoryTimestampedTurnCount
         )
         var state = AggregationState(
             includeHourlyBuckets: timeRange == .day24h,
@@ -1614,12 +1999,124 @@ public enum UsageAggregator {
             state.append(recordIndex: outIdx, row: prepared.pairs[key.index].row)
         }
 
+        let paddingWindow = TrendPaddingWindow.forTimeRange(timeRange, cutoffDate: cutoff, now: now)
         return state.finalize(
             timeRange: timeRange,
             cutoffDate: cutoff,
+            trendPaddingWindow: paddingWindow,
             now: now,
             requests: requestRecords,
-            precomputedBurnRate: burnRate
+            precomputedBurnRate: burnRate,
+            precomputedBurnRateDetail: burnDetail,
+            precomputedHistoricalRhythm: historicalRhythm
+        )
+    }
+
+    /// Aggregates raw usage turns against the active `PricingCatalog` and `UsageTimeWindowSelection` (preset or custom civil range).
+    public static func aggregate(
+        turns: [RawUsageTurn],
+        catalog: PricingCatalog,
+        selection: UsageTimeWindowSelection,
+        now: Date = Date(),
+        calendar: Calendar = .current,
+        conversationMetadata: [String: UsageConversationMetadata] = [:]
+    ) -> UsageAggregateSnapshot {
+        let resolver = ConversationTreeResolver(metadata: conversationMetadata)
+        let metadataAvailability = UsageMetadataAvailability.from(summaryCount: conversationMetadata.count)
+        let mappedRange = selection.equivalentTimeRange
+        let cutoff: Date?
+        let windowEndExclusive: Date?
+        let paddingWindow: TrendPaddingWindow?
+        let windowBounds: WindowBoundsInfo
+        let includeHourly: Bool
+
+        switch selection {
+        case .preset(let preset):
+            cutoff = preset.cutoffDate(relativeTo: now, calendar: calendar)
+            windowEndExclusive = nil
+            includeHourly = preset.isHourlyChart
+            paddingWindow = TrendPaddingWindow.forPreset(preset, cutoffDate: cutoff, now: now, calendar: calendar)
+            windowBounds = WindowBoundsInfo.from(cutoffDate: cutoff, now: now, calendar: calendar)
+        case .custom(let customRange):
+            let interval = customRange.dateInterval(calendar: calendar)
+            cutoff = interval?.start ?? Date.distantFuture
+            windowEndExclusive = interval?.end ?? Date.distantFuture
+            includeHourly = customRange.usesHourlyTrend
+            paddingWindow = TrendPaddingWindow.forCustomRange(customRange, now: now, calendar: calendar)
+            windowBounds = WindowBoundsInfo.from(interval: interval, calendar: calendar)
+        }
+
+        let prepared = buildPreparedPairsAndOrder(
+            turns: turns,
+            catalog: catalog,
+            cutoff: cutoff,
+            windowEndExclusive: windowEndExclusive,
+            calendar: calendar,
+            assumeDeduplicated: false,
+            conversationResolver: resolver,
+            captureIncrementalState: false
+        )
+
+        let (burnRate, burnDetail) = computeRolling5hBurnRateWithDetail(now: now, epochHours: prepared.epochHours)
+        let historicalRhythm = buildHistoricalRhythm(
+            matrixCells: prepared.allHistoryMatrixCells,
+            days: prepared.allHistoryDays,
+            timestampedTurnCount: prepared.allHistoryTimestampedTurnCount,
+            windowBounds: windowBounds,
+            referenceNow: now,
+            calendar: calendar
+        )
+
+        guard !prepared.order.isEmpty else {
+            return UsageAggregateSnapshot.empty(
+                timeRange: mappedRange,
+                generatedAt: now,
+                calendar: calendar,
+                rolling5hBurnRate: burnRate,
+                rolling5hBurnRateDetail: burnDetail,
+                historicalRhythm: historicalRhythm,
+                metadataAvailability: metadataAvailability
+            )
+        }
+
+        var requestRecords: [UsageRequestRecord] = []
+        var rareDecimalsByRecordIndex: [Int: RareTurnDecimals] = [:]
+        requestRecords.reserveCapacity(prepared.order.count)
+        for (outIdx, key) in prepared.order.enumerated() {
+            let item = prepared.pairs[key.index]
+            requestRecords.append(item.record)
+            if let rare = item.rareDecimals {
+                rareDecimalsByRecordIndex[outIdx] = rare
+            }
+        }
+
+        let catalogs = prepared.slotBuilder.finalize(
+            calendar: calendar,
+            epochHours: prepared.epochHours,
+            metadataAvailability: metadataAvailability,
+            rareDecimalsByRecordIndex: rareDecimalsByRecordIndex,
+            allHistoryMatrixCells: prepared.allHistoryMatrixCells,
+            allHistoryDays: prepared.allHistoryDays,
+            allHistoryTimestampedTurnCount: prepared.allHistoryTimestampedTurnCount
+        )
+        var state = AggregationState(
+            includeHourlyBuckets: includeHourly,
+            catalogs: catalogs
+        )
+        for (outIdx, key) in prepared.order.enumerated() {
+            state.append(recordIndex: outIdx, row: prepared.pairs[key.index].row)
+        }
+
+        return state.finalize(
+            timeRange: mappedRange,
+            cutoffDate: cutoff,
+            windowEndExclusive: windowEndExclusive,
+            trendPaddingWindow: paddingWindow,
+            now: now,
+            requests: requestRecords,
+            precomputedBurnRate: burnRate,
+            precomputedBurnRateDetail: burnDetail,
+            precomputedHistoricalRhythm: historicalRhythm
         )
     }
 
@@ -1649,6 +2146,19 @@ public enum UsageAggregator {
     internal struct EpochHourRecord: Sendable {
         let hourEpochIndex: Int64
         var requestCount: Int
+        var pricedRequestCount: Int
+        var unpricedRequestCount: Int
+        var totalTokens: Int64
+        var totalCostUSD: FastDecimalSum
+    }
+
+    internal struct HistoricalDayRecord: Sendable {
+        let dayKey: String
+        let dayStart: Date
+        let civilDayNumber: Int64
+        var requestCount: Int
+        var pricedRequestCount: Int
+        var unpricedRequestCount: Int
         var totalTokens: Int64
         var totalCostUSD: FastDecimalSum
     }
@@ -1680,6 +2190,17 @@ public enum UsageAggregator {
         let sessionSlot: Int32
     }
 
+    internal struct BaseWeekdayHourPairs: Sendable {
+        let cells: [UsageWeekdayHourPairCell]
+        let peakPairID: String?
+        let maxPairTokens: Int64
+        let maxPairCostUSD: Decimal
+
+        static let empty = UsageAggregator.buildBaseWeekdayHourPairs(
+            matrixCells: [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168)
+        )
+    }
+
     /// Immutable dense integer slot catalogs built once per `UsagePreparedIndex`, enabling
     /// O(1) flat-array indexing with zero `String` hashing or `Dictionary` lookups during aggregation.
     internal struct SlotCatalogs: Sendable {
@@ -1695,6 +2216,10 @@ public enum UsageAggregator {
         let epochHours: [EpochHourRecord]
         let metadataAvailability: UsageMetadataAvailability
         let rareDecimalsByRecordIndex: [Int: RareTurnDecimals]
+        let allHistoryMatrixCells: [MatrixCellAccumulator]
+        let allHistoryDays: [HistoricalDayRecord]
+        let allHistoryTimestampedTurnCount: Int
+        let baseWeekdayHourPairs: BaseWeekdayHourPairs
 
         static let empty = SlotCatalogs(
             models: [],
@@ -1708,7 +2233,11 @@ public enum UsageAggregator {
             calendar: .current,
             epochHours: [],
             metadataAvailability: .unavailable,
-            rareDecimalsByRecordIndex: [:]
+            rareDecimalsByRecordIndex: [:],
+            allHistoryMatrixCells: [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168),
+            allHistoryDays: [],
+            allHistoryTimestampedTurnCount: 0,
+            baseWeekdayHourPairs: .empty
         )
     }
 
@@ -2020,7 +2549,10 @@ public enum UsageAggregator {
             calendar: Calendar,
             epochHours: [EpochHourRecord],
             metadataAvailability: UsageMetadataAvailability,
-            rareDecimalsByRecordIndex: [Int: RareTurnDecimals]
+            rareDecimalsByRecordIndex: [Int: RareTurnDecimals],
+            allHistoryMatrixCells: [MatrixCellAccumulator],
+            allHistoryDays: [HistoricalDayRecord],
+            allHistoryTimestampedTurnCount: Int
         ) -> SlotCatalogs {
             SlotCatalogs(
                 models: models,
@@ -2034,7 +2566,11 @@ public enum UsageAggregator {
                 calendar: calendar,
                 epochHours: epochHours,
                 metadataAvailability: metadataAvailability,
-                rareDecimalsByRecordIndex: rareDecimalsByRecordIndex
+                rareDecimalsByRecordIndex: rareDecimalsByRecordIndex,
+                allHistoryMatrixCells: allHistoryMatrixCells,
+                allHistoryDays: allHistoryDays,
+                allHistoryTimestampedTurnCount: allHistoryTimestampedTurnCount,
+                baseWeekdayHourPairs: UsageAggregator.buildBaseWeekdayHourPairs(matrixCells: allHistoryMatrixCells)
             )
         }
     }
@@ -2062,6 +2598,9 @@ public enum UsageAggregator {
         let pricingByFamily: [String: PricingCatalog.PreparedModelPricing]
         let slotBuilder: SlotCatalogBuilder
         let epochHours: [EpochHourRecord]
+        let allHistoryMatrixCells: [MatrixCellAccumulator]
+        let allHistoryDays: [HistoricalDayRecord]
+        let allHistoryTimestampedTurnCount: Int
         let incrementalArtifacts: IncrementalBuildArtifacts?
     }
 
@@ -2369,7 +2908,8 @@ public enum UsageAggregator {
             costBreakdown: record.costBreakdown,
             source: record.source,
             responseID: record.responseID,
-            clientSurface: record.clientSurface
+            clientSurface: record.clientSurface,
+            effortTier: record.effortTier
         )
     }
 
@@ -2377,6 +2917,7 @@ public enum UsageAggregator {
         turns: [RawUsageTurn],
         catalog: PricingCatalog,
         cutoff: Date?,
+        windowEndExclusive: Date? = nil,
         calendar: Calendar,
         assumeDeduplicated: Bool,
         conversationResolver: ConversationTreeResolver,
@@ -2389,6 +2930,9 @@ public enum UsageAggregator {
                 pricingByFamily: [:],
                 slotBuilder: SlotCatalogBuilder(),
                 epochHours: [],
+                allHistoryMatrixCells: [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168),
+                allHistoryDays: [],
+                allHistoryTimestampedTurnCount: 0,
                 incrementalArtifacts: nil
             )
         }
@@ -2397,6 +2941,9 @@ public enum UsageAggregator {
         var dayKeyCache = DayKeyCache(calendar: calendar)
         var slotBuilder = SlotCatalogBuilder()
         var epochHoursByIndex: [Int64: EpochHourRecord] = [:]
+        var allHistoryMatrixCells = [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168)
+        var allHistoryDaysByCivil: [Int64: HistoricalDayRecord] = [:]
+        var allHistoryTimestampedTurnCount = 0
         var pairs: [PreparedRecordPair] = []
         var order: [TimeIndexSortKey] = []
 
@@ -2538,33 +3085,123 @@ public enum UsageAggregator {
         }
 
         @inline(__always)
+        func recordOutOfWindowTimestampedTurn(_ turn: RawUsageTurn, ts: Date) {
+            let resolution = resolveCachedModel(
+                rawModelID: turn.rawModelID,
+                displayLabel: turn.displayLabel,
+                catalog: catalog,
+                modelCache: &modelCache
+            )
+            let input = UsageTokenLimits.clampField(turn.inputTokens)
+            let output = UsageTokenLimits.clampField(turn.outputTokens)
+            let cacheRead = UsageTokenLimits.clampField(turn.cacheReadTokens)
+            let cacheWrite5m = UsageTokenLimits.clampField(turn.cacheWriteTokens)
+            let cacheWrite1h = UsageTokenLimits.clampField(turn.cacheWrite1hTokens)
+            let turnCacheWrite = UsageTokenLimits.saturatingAdd(cacheWrite5m, cacheWrite1h)
+            let turnPromptA = UsageTokenLimits.saturatingAdd(input, cacheRead)
+            let turnPrompt = UsageTokenLimits.saturatingAdd(turnPromptA, turnCacheWrite)
+            let turnTotal = UsageTokenLimits.saturatingAdd(turnPrompt, output)
+
+            let pricingOutcome = resolution.preparedPricing?.resolveOutcome(at: ts)
+            let costTotalUSD: Decimal? = pricingOutcome.flatMap { outcome in
+                computeTurnCost(
+                    input: input,
+                    output: output,
+                    cacheRead: cacheRead,
+                    cacheWrite5m: cacheWrite5m,
+                    cacheWrite1h: cacheWrite1h,
+                    totalPrompt: turnPrompt,
+                    preparedOutcome: outcome
+                ).breakdown.totalUSD
+            }
+            let isPriced = costTotalUSD != nil
+            let totalCostPico: Int64? = costTotalUSD.flatMap(exactPicodollars(from:))
+
+            let hourIdx = UsageAggregator.epochHourIndex(for: ts)
+            if var existing = epochHoursByIndex[hourIdx] {
+                existing.requestCount += 1
+                existing.totalTokens = UsageTokenLimits.saturatingAdd(existing.totalTokens, turnTotal)
+                if isPriced, let costDec = costTotalUSD {
+                    existing.pricedRequestCount += 1
+                    existing.totalCostUSD.add(pico: totalCostPico, exact: costDec)
+                } else {
+                    existing.unpricedRequestCount += 1
+                }
+                epochHoursByIndex[hourIdx] = existing
+            } else {
+                var costSum = FastDecimalSum()
+                if isPriced, let costDec = costTotalUSD {
+                    costSum.add(pico: totalCostPico, exact: costDec)
+                }
+                epochHoursByIndex[hourIdx] = EpochHourRecord(
+                    hourEpochIndex: hourIdx,
+                    requestCount: 1,
+                    pricedRequestCount: isPriced ? 1 : 0,
+                    unpricedRequestCount: isPriced ? 0 : 1,
+                    totalTokens: turnTotal,
+                    totalCostUSD: costSum
+                )
+            }
+
+            let tb = dayKeyCache.dayAndHourInfo(for: ts)
+            allHistoryTimestampedTurnCount += 1
+            if tb.weekdayMon0 < 7 && tb.hourOfDay >= 0 && tb.hourOfDay < 24 {
+                let mIdx = Int(tb.weekdayMon0) * 24 + tb.hourOfDay
+                allHistoryMatrixCells[mIdx].requestCount += 1
+                allHistoryMatrixCells[mIdx].totalTokens = UsageTokenLimits.saturatingAdd(allHistoryMatrixCells[mIdx].totalTokens, turnTotal)
+                if isPriced, let costDec = costTotalUSD {
+                    allHistoryMatrixCells[mIdx].pricedRequestCount += 1
+                    allHistoryMatrixCells[mIdx].totalCostUSD.add(pico: totalCostPico, exact: costDec)
+                } else {
+                    allHistoryMatrixCells[mIdx].unpricedRequestCount += 1
+                }
+            }
+            if var dayRec = allHistoryDaysByCivil[tb.civilDayNumber] {
+                dayRec.requestCount += 1
+                dayRec.totalTokens = UsageTokenLimits.saturatingAdd(dayRec.totalTokens, turnTotal)
+                if isPriced, let costDec = costTotalUSD {
+                    dayRec.pricedRequestCount += 1
+                    dayRec.totalCostUSD.add(pico: totalCostPico, exact: costDec)
+                } else {
+                    dayRec.unpricedRequestCount += 1
+                }
+                allHistoryDaysByCivil[tb.civilDayNumber] = dayRec
+            } else {
+                var costSum = FastDecimalSum()
+                if isPriced, let costDec = costTotalUSD {
+                    costSum.add(pico: totalCostPico, exact: costDec)
+                }
+                allHistoryDaysByCivil[tb.civilDayNumber] = HistoricalDayRecord(
+                    dayKey: tb.dayKey,
+                    dayStart: tb.dayStart,
+                    civilDayNumber: tb.civilDayNumber,
+                    requestCount: 1,
+                    pricedRequestCount: isPriced ? 1 : 0,
+                    unpricedRequestCount: isPriced ? 0 : 1,
+                    totalTokens: turnTotal,
+                    totalCostUSD: costSum
+                )
+            }
+        }
+
+        @inline(__always)
         func recordTurn(_ turn: RawUsageTurn) {
             if turn.isEmptyUsage {
                 return
             }
 
-            // Always accumulate epoch-hour buckets across all deduplicated non-empty timestamped turns
-            // BEFORE applying `cutoff`, ensuring `rolling5hBurnRate` is range-invariant and bit-identical
-            // between `UsagePreparedIndex` and direct `UsageAggregator.aggregate`.
-            if let cutoff {
+            // Always accumulate epoch-hour buckets AND full-history activity rhythm across all
+            // deduplicated non-empty timestamped turns BEFORE applying window bounds, ensuring
+            // `rolling5hBurnRate`, `rolling5hBurnRateDetail`, and `historicalRhythm` are
+            // range-invariant and bit-identical between `UsagePreparedIndex` and direct `aggregate`.
+            if cutoff != nil || windowEndExclusive != nil {
                 guard let ts = turn.timestamp else {
                     return
                 }
-                if ts < cutoff {
-                    let hourIdx = UsageAggregator.epochHourIndex(for: ts)
-                    let clampedTotal = UsageAggregator.clampedTotalTokens(of: turn)
-                    if var existing = epochHoursByIndex[hourIdx] {
-                        existing.requestCount += 1
-                        existing.totalTokens = UsageTokenLimits.saturatingAdd(existing.totalTokens, clampedTotal)
-                        epochHoursByIndex[hourIdx] = existing
-                    } else {
-                        epochHoursByIndex[hourIdx] = EpochHourRecord(
-                            hourEpochIndex: hourIdx,
-                            requestCount: 1,
-                            totalTokens: clampedTotal,
-                            totalCostUSD: FastDecimalSum()
-                        )
-                    }
+                let belowStart = cutoff.map { ts < $0 } ?? false
+                let atOrAboveEnd = windowEndExclusive.map { ts >= $0 } ?? false
+                if belowStart || atOrAboveEnd {
+                    recordOutOfWindowTimestampedTurn(turn, ts: ts)
                     return
                 }
             }
@@ -2605,11 +3242,14 @@ public enum UsageAggregator {
                         existing.requestCount += 1
                         existing.totalTokens = UsageTokenLimits.saturatingAdd(existing.totalTokens, pair.row.totalTokens)
                         if pair.row.isPriced {
+                            existing.pricedRequestCount += 1
                             if let rare = pair.rareDecimals {
                                 existing.totalCostUSD.addExact(rare.totalUSD)
                             } else {
                                 existing.totalCostUSD.addPico(pair.row.totalCostPico)
                             }
+                        } else {
+                            existing.unpricedRequestCount += 1
                         }
                         epochHoursByIndex[hourIdx] = existing
                     } else {
@@ -2624,9 +3264,55 @@ public enum UsageAggregator {
                         epochHoursByIndex[hourIdx] = EpochHourRecord(
                             hourEpochIndex: hourIdx,
                             requestCount: 1,
+                            pricedRequestCount: pair.row.isPriced ? 1 : 0,
+                            unpricedRequestCount: pair.row.isPriced ? 0 : 1,
                             totalTokens: pair.row.totalTokens,
                             totalCostUSD: costSum
                         )
+                    }
+
+                    allHistoryTimestampedTurnCount += 1
+                    if pair.row.localWeekdayMon0 < 7 && pair.row.localHour < 24 {
+                        let mIdx = Int(pair.row.localWeekdayMon0) * 24 + Int(pair.row.localHour)
+                        allHistoryMatrixCells[mIdx].appendRow(pair.row, rare: pair.rareDecimals)
+                    }
+                    let dSlot = Int(pair.row.daySlot)
+                    if dSlot >= 0 && dSlot < slotBuilder.days.count {
+                        let dayInfo = slotBuilder.days[dSlot]
+                        if var dayRec = allHistoryDaysByCivil[dayInfo.civilDayNumber] {
+                            dayRec.requestCount += 1
+                            dayRec.totalTokens = UsageTokenLimits.saturatingAdd(dayRec.totalTokens, pair.row.totalTokens)
+                            if pair.row.isPriced {
+                                dayRec.pricedRequestCount += 1
+                                if let rare = pair.rareDecimals {
+                                    dayRec.totalCostUSD.addExact(rare.totalUSD)
+                                } else {
+                                    dayRec.totalCostUSD.addPico(pair.row.totalCostPico)
+                                }
+                            } else {
+                                dayRec.unpricedRequestCount += 1
+                            }
+                            allHistoryDaysByCivil[dayInfo.civilDayNumber] = dayRec
+                        } else {
+                            var costSum = FastDecimalSum()
+                            if pair.row.isPriced {
+                                if let rare = pair.rareDecimals {
+                                    costSum.addExact(rare.totalUSD)
+                                } else {
+                                    costSum.addPico(pair.row.totalCostPico)
+                                }
+                            }
+                            allHistoryDaysByCivil[dayInfo.civilDayNumber] = HistoricalDayRecord(
+                                dayKey: dayInfo.dayKey,
+                                dayStart: dayInfo.dayStart,
+                                civilDayNumber: dayInfo.civilDayNumber,
+                                requestCount: 1,
+                                pricedRequestCount: pair.row.isPriced ? 1 : 0,
+                                unpricedRequestCount: pair.row.isPriced ? 0 : 1,
+                                totalTokens: pair.row.totalTokens,
+                                totalCostUSD: costSum
+                            )
+                        }
                     }
                 }
                 let idx = pairs.count
@@ -2666,6 +3352,7 @@ public enum UsageAggregator {
         }
 
         let sortedEpochHours = epochHoursByIndex.values.sorted { $0.hourEpochIndex < $1.hourEpochIndex }
+        let sortedHistoryDays = allHistoryDaysByCivil.values.sorted { $0.civilDayNumber < $1.civilDayNumber }
 
         let incrementalArtifacts: IncrementalBuildArtifacts?
         if captureIncrementalState && !order.isEmpty {
@@ -2706,6 +3393,9 @@ public enum UsageAggregator {
             pricingByFamily: pricingByFamily,
             slotBuilder: slotBuilder,
             epochHours: sortedEpochHours,
+            allHistoryMatrixCells: allHistoryMatrixCells,
+            allHistoryDays: sortedHistoryDays,
+            allHistoryTimestampedTurnCount: allHistoryTimestampedTurnCount,
             incrementalArtifacts: incrementalArtifacts
         )
     }
@@ -2895,7 +3585,8 @@ public enum UsageAggregator {
             costBreakdown: costBreakdown,
             source: turn.source,
             responseID: turn.responseID,
-            clientSurface: turn.clientSurface
+            clientSurface: turn.clientSurface,
+            effortTier: resolution.effortTier
         )
 
         let timeBucketInfo = turn.timestamp.map { dayKeyCache.dayAndHourInfo(for: $0) }
@@ -3052,6 +3743,7 @@ public enum UsageAggregator {
         if costBreakdown.usedAboveThresholdRates { flags |= PreparedTurnRow.flagUsedAboveThreshold }
         if hasRareFallback { flags |= PreparedTurnRow.flagHasRareDecimalFallback }
         if turn.timestamp != nil { flags |= PreparedTurnRow.flagHasTimestamp }
+        if turn.thinkingTokens != nil { flags |= PreparedTurnRow.flagHasThinkingTokens }
 
         let row = PreparedTurnRow(
             modelSlot: modelSlot,
@@ -3102,6 +3794,7 @@ public enum UsageAggregator {
         static let flagUsedAboveThreshold: UInt8 = 1 << 3
         static let flagHasRareDecimalFallback: UInt8 = 1 << 4
         static let flagHasTimestamp: UInt8 = 1 << 5
+        static let flagHasThinkingTokens: UInt8 = 1 << 6
 
         let modelSlot: Int32
         let daySlot: Int32
@@ -3149,6 +3842,7 @@ public enum UsageAggregator {
         @inline(__always) var usedAboveThreshold: Bool { (flags & Self.flagUsedAboveThreshold) != 0 }
         @inline(__always) var hasRareDecimalFallback: Bool { (flags & Self.flagHasRareDecimalFallback) != 0 }
         @inline(__always) var hasTimestamp: Bool { (flags & Self.flagHasTimestamp) != 0 }
+        @inline(__always) var hasThinkingTokens: Bool { (flags & Self.flagHasThinkingTokens) != 0 }
 
         func withSpeedTiming(
             qualifiedStreamingMs: Int64,
@@ -3317,6 +4011,14 @@ public enum UsageAggregator {
             }
             return result
         }
+
+        @inline(__always)
+        func toDoubleFast() -> Double {
+            if !hasOverflow {
+                return Double(pico) / 1_000_000_000_000.0
+            }
+            return UsageAggregator.decimalToDouble(toDecimal())
+        }
     }
 
     private static let powersOf10UInt64: [UInt64] = [
@@ -3405,6 +4107,13 @@ public enum UsageAggregator {
         var totalCacheReadTokens: Int64 = 0
         var totalCacheWrite5mTokens: Int64 = 0
         var totalCacheWrite1hTokens: Int64 = 0
+        var pricedInputTokens: Int64 = 0
+        var pricedOutputTokens: Int64 = 0
+        var pricedThinkingTokens: Int64 = 0
+        var pricedCacheReadTokens: Int64 = 0
+        var pricedCacheWrite5mTokens: Int64 = 0
+        var pricedCacheWrite1hTokens: Int64 = 0
+        var thinkingReportedRequestCount: Int = 0
 
         // FinOps accumulators (exact Int64 picodollars with lossless Decimal fallback)
         var freshInputUSD = FastDecimalSum()
@@ -3432,8 +4141,10 @@ public enum UsageAggregator {
         var surfaceBuckets = [SurfaceAccumulator](repeating: SurfaceAccumulator(), count: 5)
         var matrixCells = [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168)
         var timestampedTurnCount: Int = 0
+        var sessionSurfaceMasks: [UInt8] = []
+        var subagentSurfaceMasks: [UInt8] = []
 
-        mutating func append(recordIndex: Int, row: PreparedTurnRow) {
+        mutating func append(recordIndex: Int, requestIndex: Int? = nil, row: PreparedTurnRow) {
             let input = row.inputTokens
             let output = row.outputTokens
             let thinking = row.thinkingTokens
@@ -3452,9 +4163,18 @@ public enum UsageAggregator {
             totalCacheReadTokens = UsageTokenLimits.saturatingAdd(totalCacheReadTokens, cacheRead)
             totalCacheWrite5mTokens = UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, cacheWrite5m)
             totalCacheWrite1hTokens = UsageTokenLimits.saturatingAdd(totalCacheWrite1hTokens, cacheWrite1h)
+            if row.hasThinkingTokens {
+                thinkingReportedRequestCount += 1
+            }
 
             if isPriced {
                 pricedRequests += 1
+                pricedInputTokens = UsageTokenLimits.saturatingAdd(pricedInputTokens, input)
+                pricedOutputTokens = UsageTokenLimits.saturatingAdd(pricedOutputTokens, output)
+                pricedThinkingTokens = UsageTokenLimits.saturatingAdd(pricedThinkingTokens, thinking)
+                pricedCacheReadTokens = UsageTokenLimits.saturatingAdd(pricedCacheReadTokens, cacheRead)
+                pricedCacheWrite5mTokens = UsageTokenLimits.saturatingAdd(pricedCacheWrite5mTokens, cacheWrite5m)
+                pricedCacheWrite1hTokens = UsageTokenLimits.saturatingAdd(pricedCacheWrite1hTokens, cacheWrite1h)
                 if let rare {
                     freshInputUSD.addExact(rare.inputUSD)
                     outputUSD.addExact(rare.outputUSD)
@@ -3537,7 +4257,10 @@ public enum UsageAggregator {
                 sessionLocal = sessions.count
                 sessionSlotToLocal[rawSessionSlot] = Int32(sessionLocal)
                 sessions.append(SessionTreeAccumulator(sessionSlot: row.sessionSlot))
+                sessionSurfaceMasks.append(0)
             }
+            let surfaceBit = UInt8(1) << min(row.surfaceSlot, 4)
+            sessionSurfaceMasks[sessionLocal] |= surfaceBit
 
             let rawSubagentSlot = Int(row.subagentSlot)
             if rawSubagentSlot >= 0 {
@@ -3547,13 +4270,15 @@ public enum UsageAggregator {
                     subLocal = subagents.count
                     subagentSlotToLocal[rawSubagentSlot] = Int32(subLocal)
                     subagents.append(SubagentAccumulator(subagentSlot: row.subagentSlot))
+                    subagentSurfaceMasks.append(0)
                     sessions[sessionLocal].subagentLocalIndices.append(Int32(subLocal))
                 }
+                subagentSurfaceMasks[subLocal] |= surfaceBit
                 subagents[subLocal].appendRow(row, rare: rare, catalogs: catalogs)
             }
 
             sessions[sessionLocal].appendRow(
-                recordIndex: Int32(recordIndex),
+                recordIndex: Int32(requestIndex ?? recordIndex),
                 row: row,
                 isSubagent: rawSubagentSlot >= 0,
                 rare: rare,
@@ -3576,9 +4301,14 @@ public enum UsageAggregator {
         func finalize(
             timeRange: UsageTimeRange,
             cutoffDate: Date? = nil,
+            windowEndExclusive: Date? = nil,
+            trendPaddingWindow: TrendPaddingWindow? = nil,
             now: Date,
             requests: [UsageRequestRecord],
-            precomputedBurnRate: UsageBurnRateState? = nil
+            precomputedBurnRate: UsageBurnRateState? = nil,
+            precomputedBurnRateDetail: UsageBurnRateDetail? = nil,
+            precomputedHistoricalRhythm: UsageHistoricalRhythmSnapshot? = nil,
+            previousCalendarHeatmap: UsageCalendarHeatmapSnapshot? = nil
         ) -> UsageAggregateSnapshot {
             var overallCacheEligibleRead: Int64 = 0
             var overallCacheEligiblePrompt: Int64 = 0
@@ -3664,42 +4394,116 @@ public enum UsageAggregator {
             let totalCostUSD = totalCostSum.toDecimal()
             let sortedModels = UsageAggregator.sortModels(summaries, by: .costDescending)
 
-            let dailyBuckets = days
-                .map { acc -> DailyUsageBucket in
-                    let info = catalogs.days[Int(acc.daySlot)]
-                    return DailyUsageBucket(
-                        dayKey: info.dayKey,
-                        dayStart: info.dayStart,
-                        requestCount: acc.requestCount,
-                        inputTokens: acc.inputTokens,
-                        outputTokens: acc.outputTokens,
-                        cacheReadTokens: acc.cacheReadTokens,
-                        cacheWriteTokens: acc.cacheWriteTokens,
-                        totalTokens: acc.totalTokens,
-                        totalCostUSD: acc.totalCostUSD.toDecimal(),
-                        pricedRequestCount: acc.pricedRequestCount,
-                        unpricedRequestCount: acc.unpricedRequestCount
+            var dailyByKey: [String: DailyUsageBucket] = [:]
+            dailyByKey.reserveCapacity(days.count + 32)
+            for acc in days {
+                let info = catalogs.days[Int(acc.daySlot)]
+                dailyByKey[info.dayKey] = DailyUsageBucket(
+                    dayKey: info.dayKey,
+                    dayStart: info.dayStart,
+                    requestCount: acc.requestCount,
+                    inputTokens: acc.inputTokens,
+                    outputTokens: acc.outputTokens,
+                    cacheReadTokens: acc.cacheReadTokens,
+                    cacheWriteTokens: acc.cacheWriteTokens,
+                    totalTokens: acc.totalTokens,
+                    totalCostUSD: acc.totalCostUSD.toDecimal(),
+                    pricedRequestCount: acc.pricedRequestCount,
+                    unpricedRequestCount: acc.unpricedRequestCount,
+                    longContextRequestCount: acc.longContextRequestCount
+                )
+            }
+            if case .daily(let padStart, let padEndInclusive) = trendPaddingWindow, !days.isEmpty {
+                let startDay = catalogs.calendar.startOfDay(for: padStart)
+                let endDay = catalogs.calendar.startOfDay(for: padEndInclusive)
+                var cursor = startDay
+                var steps = 0
+                let maxPaddedDays = 1_830
+                while cursor <= endDay && steps < maxPaddedDays {
+                    let comps = catalogs.calendar.dateComponents([.year, .month, .day], from: cursor)
+                    let key = UsageAggregator.formatISODate(
+                        year: comps.year ?? 1970,
+                        month: comps.month ?? 1,
+                        day: comps.day ?? 1
                     )
+                    if dailyByKey[key] == nil {
+                        dailyByKey[key] = DailyUsageBucket(
+                            dayKey: key,
+                            dayStart: cursor,
+                            requestCount: 0,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cacheReadTokens: 0,
+                            cacheWriteTokens: 0,
+                            totalTokens: 0,
+                            totalCostUSD: .zero,
+                            pricedRequestCount: 0,
+                            unpricedRequestCount: 0,
+                            longContextRequestCount: 0
+                        )
+                    }
+                    guard let nextDay = catalogs.calendar.date(byAdding: .day, value: 1, to: cursor),
+                          nextDay > cursor else {
+                        break
+                    }
+                    cursor = nextDay
+                    steps += 1
                 }
-                .sorted { $0.dayKey < $1.dayKey }
+            }
+            let dailyBuckets = dailyByKey.values.sorted { $0.dayKey < $1.dayKey }
 
-            let hourlyBuckets = hours
-                .map { acc -> HourlyUsageBucket in
-                    let info = catalogs.hours[Int(acc.hourSlot)]
-                    return HourlyUsageBucket(
-                        hourKey: info.hourKey,
-                        hourStart: info.hourStart,
-                        hourOfDay: info.hourOfDay,
-                        requestCount: acc.requestCount,
-                        inputTokens: acc.inputTokens,
-                        outputTokens: acc.outputTokens,
-                        cacheReadTokens: acc.cacheReadTokens,
-                        cacheWriteTokens: acc.cacheWriteTokens,
-                        totalTokens: acc.totalTokens,
-                        totalCostUSD: acc.totalCostUSD.toDecimal()
-                    )
+            var hourlyByKey: [String: HourlyUsageBucket] = [:]
+            hourlyByKey.reserveCapacity(hours.count + 48)
+            for acc in hours {
+                let info = catalogs.hours[Int(acc.hourSlot)]
+                hourlyByKey[info.hourKey] = HourlyUsageBucket(
+                    hourKey: info.hourKey,
+                    hourStart: info.hourStart,
+                    hourOfDay: info.hourOfDay,
+                    requestCount: acc.requestCount,
+                    inputTokens: acc.inputTokens,
+                    outputTokens: acc.outputTokens,
+                    cacheReadTokens: acc.cacheReadTokens,
+                    cacheWriteTokens: acc.cacheWriteTokens,
+                    totalTokens: acc.totalTokens,
+                    totalCostUSD: acc.totalCostUSD.toDecimal(),
+                    pricedRequestCount: acc.pricedRequestCount,
+                    unpricedRequestCount: acc.unpricedRequestCount,
+                    longContextRequestCount: acc.longContextRequestCount
+                )
+            }
+            if collectHourlyBuckets,
+               case .hourly(let padStart, let padEndInclusive) = trendPaddingWindow,
+               !hours.isEmpty {
+                var dayKeyCache = DayKeyCache(calendar: catalogs.calendar)
+                let startHour = catalogs.calendar.dateInterval(of: .hour, for: padStart)?.start ?? padStart
+                var cursor = startHour
+                var steps = 0
+                let maxPaddedHours = 96
+                while cursor <= padEndInclusive && steps < maxPaddedHours {
+                    let tb = dayKeyCache.dayAndHourInfo(for: cursor)
+                    if hourlyByKey[tb.hourKey] == nil {
+                        hourlyByKey[tb.hourKey] = HourlyUsageBucket(
+                            hourKey: tb.hourKey,
+                            hourStart: tb.hourStart,
+                            hourOfDay: tb.hourOfDay,
+                            requestCount: 0,
+                            inputTokens: 0,
+                            outputTokens: 0,
+                            cacheReadTokens: 0,
+                            cacheWriteTokens: 0,
+                            totalTokens: 0,
+                            totalCostUSD: .zero,
+                            pricedRequestCount: 0,
+                            unpricedRequestCount: 0,
+                            longContextRequestCount: 0
+                        )
+                    }
+                    cursor = cursor.addingTimeInterval(3_600)
+                    steps += 1
                 }
-                .sorted { $0.hourKey < $1.hourKey }
+            }
+            let hourlyBuckets = hourlyByKey.values.sorted { $0.hourKey < $1.hourKey }
 
             let overallCacheHitRate: Double? = overallCacheEligiblePrompt > 0
                 ? Double(overallCacheEligibleRead) / Double(overallCacheEligiblePrompt)
@@ -3724,9 +4528,14 @@ public enum UsageAggregator {
             var workspaceAccumulators: [WorkspaceAccumulator] = []
             workspaceAccumulators.reserveCapacity(min(catalogs.workspaces.count, sessions.count))
             var totalCacheNetSavingsSum = FastDecimalSum()
+            var totalRootCostSum = FastDecimalSum()
+            var totalSubagentCostSum = FastDecimalSum()
+            var totalSubagentCount = 0
 
             for acc in sessions {
                 totalCacheNetSavingsSum.add(acc.cacheNetSavingsUSD)
+                totalRootCostSum.add(acc.rootCostUSD)
+                totalSubagentCostSum.add(acc.subagentCostUSD)
                 let sessionInfo = catalogs.sessions[Int(acc.sessionSlot)]
                 let wsInfo = catalogs.workspaces[Int(sessionInfo.workspaceSlot)]
 
@@ -3862,7 +4671,14 @@ public enum UsageAggregator {
                     cacheWriteCostUSD: acc.cacheWriteCostUSD.toDecimal(),
                     outputTokens: acc.totalOutputTokens,
                     outputCostUSD: acc.outputCostUSD.toDecimal(),
-                    thinkingTokens: acc.totalThinkingTokens
+                    thinkingTokens: acc.totalThinkingTokens,
+                    pricedFreshInputTokens: acc.pricedFreshInputTokens,
+                    pricedCacheReadTokens: acc.pricedCacheReadTokens,
+                    pricedCacheWriteTokens: acc.pricedCacheWriteTokens,
+                    pricedOutputTokens: acc.pricedOutputTokens,
+                    pricedThinkingTokens: acc.pricedThinkingTokens,
+                    pricedRequestCount: acc.pricedRequestCount,
+                    unpricedRequestCount: acc.unpricedRequestCount
                 )
                 let sessionModelBreakdown = acc.orderedModelSlices(
                     totalCost: totalSessionCost,
@@ -3870,6 +4686,7 @@ public enum UsageAggregator {
                     catalogs: catalogs
                 )
 
+                totalSubagentCount += sortedSubagents.count
                 let sessionTree = UsageSessionTreeSummary(
                     rootConversationID: sessionInfo.rootConversationID,
                     title: sessionInfo.title,
@@ -3905,7 +4722,8 @@ public enum UsageAggregator {
                     modelBreakdown: sessionModelBreakdown,
                     cacheWriteTokens: acc.cacheWriteTokens,
                     freshInputTokens: acc.freshInputTokens,
-                    thinkingTokens: acc.totalThinkingTokens
+                    thinkingTokens: acc.totalThinkingTokens,
+                    pricedRequestCount: acc.pricedRequestCount
                 )
                 finalizedSessions.append(sessionTree)
 
@@ -3919,6 +4737,9 @@ public enum UsageAggregator {
                 workspaceAccumulators[wsLocal].appendSession(
                     subagentCount: sortedSubagents.count,
                     requestCount: requestCount,
+                    longContextRequestCount: acc.longContextRequestCount,
+                    pricedRequestCount: acc.pricedRequestCount,
+                    unpricedRequestCount: acc.unpricedRequestCount,
                     totalTokens: acc.totalTokens,
                     rootCost: acc.rootCostUSD,
                     subagentCost: acc.subagentCostUSD,
@@ -3930,13 +4751,13 @@ public enum UsageAggregator {
                 )
             }
 
-            // Finalize FinOps summary with explicit UsagePricingCoverageState
+            // Finalize FinOps summary with explicit UsagePricingCoverageState & C5/C7/B6 metrics
             let pricingCoverage = UsagePricingCoverageState.derive(
                 pricedCount: pricedRequests,
                 unpricedCount: unpricedRequests
             )
             let visibleOutputTokens = max(Int64(0), totalOutputTokens - totalThinkingTokens)
-            let thinkingShareOfOutput: Double? = totalOutputTokens > 0
+            let thinkingShareOfOutput: Double? = (thinkingReportedRequestCount > 0 && totalOutputTokens > 0)
                 ? min(1.0, max(0.0, Double(totalThinkingTokens) / Double(totalOutputTokens)))
                 : nil
             let longContextRequestShare: Double = totalRequests > 0
@@ -3947,32 +4768,7 @@ public enum UsageAggregator {
             let cacheReadDec = cacheReadUSD.toDecimal()
             let cacheWriteDec = cacheWriteUSD.toDecimal()
             let totalCacheWriteTokensAll = UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, totalCacheWrite1hTokens)
-
-            let finOps = UsageFinOpsSummary(
-                cacheNetSavingsUSD: totalCacheNetSavingsSum.toDecimal(),
-                longContextSurchargeUSD: longContextSurchargeUSD.toDecimal(),
-                longContextRequestCount: longContextRequestCount,
-                longContextRequestShare: longContextRequestShare,
-                thinkingTokens: totalThinkingTokens,
-                visibleOutputTokens: visibleOutputTokens,
-                thinkingShareOfOutput: thinkingShareOfOutput,
-                freshInputUSD: freshInputDec,
-                outputUSD: outputDec,
-                cacheReadUSD: cacheReadDec,
-                cacheWriteUSD: cacheWriteDec,
-                pricingCoverage: pricingCoverage
-            )
-            let costAnatomy = UsageCostAnatomy(
-                freshInputTokens: totalInputTokens,
-                freshInputCostUSD: freshInputDec,
-                cacheReadTokens: totalCacheReadTokens,
-                cacheReadCostUSD: cacheReadDec,
-                cacheWriteTokens: totalCacheWriteTokensAll,
-                cacheWriteCostUSD: cacheWriteDec,
-                outputTokens: totalOutputTokens,
-                outputCostUSD: outputDec,
-                thinkingTokens: totalThinkingTokens
-            )
+            let pricedCacheWriteTokensAll = UsageTokenLimits.saturatingAdd(pricedCacheWrite5mTokens, pricedCacheWrite1hTokens)
 
             finalizedSessions.sort { lhs, rhs in
                 if lhs.totalCostUSD != rhs.totalCostUSD {
@@ -3994,6 +4790,63 @@ public enum UsageAggregator {
             }
 
             let overallTotalCostDouble = UsageAggregator.decimalToDouble(totalCostUSD)
+            let overallRootCostDouble = UsageAggregator.decimalToDouble(totalRootCostSum.toDecimal())
+            let overallSubagentCostDouble = UsageAggregator.decimalToDouble(totalSubagentCostSum.toDecimal())
+            let windowSubagentCostShare: Double = overallTotalCostDouble > 0
+                ? min(max(overallSubagentCostDouble / overallTotalCostDouble, 0.0), 1.0)
+                : 0.0
+            let windowSubagentAmpRatio: Double? = overallRootCostDouble > 0
+                ? (overallTotalCostDouble / overallRootCostDouble)
+                : nil
+
+            var maxPromptTokensWindow: Int64 = 0
+            var peakPromptSessionID: String? = nil
+            for sess in finalizedSessions where sess.maxPromptTokens > maxPromptTokensWindow {
+                maxPromptTokensWindow = sess.maxPromptTokens
+                peakPromptSessionID = sess.rootConversationID
+            }
+
+            let finOps = UsageFinOpsSummary(
+                cacheNetSavingsUSD: totalCacheNetSavingsSum.toDecimal(),
+                longContextSurchargeUSD: longContextSurchargeUSD.toDecimal(),
+                longContextRequestCount: longContextRequestCount,
+                longContextRequestShare: longContextRequestShare,
+                thinkingTokens: totalThinkingTokens,
+                visibleOutputTokens: visibleOutputTokens,
+                thinkingShareOfOutput: thinkingShareOfOutput,
+                freshInputUSD: freshInputDec,
+                outputUSD: outputDec,
+                cacheReadUSD: cacheReadDec,
+                cacheWriteUSD: cacheWriteDec,
+                pricingCoverage: pricingCoverage,
+                maxPromptTokens: maxPromptTokensWindow,
+                peakPromptSessionID: peakPromptSessionID,
+                totalSubagentCount: totalSubagentCount,
+                subagentCostShare: windowSubagentCostShare,
+                subagentAmplificationRatio: windowSubagentAmpRatio,
+                thinkingReportedRequestCount: thinkingReportedRequestCount,
+                pricedRequestCount: pricedRequests,
+                unpricedRequestCount: unpricedRequests
+            )
+            let costAnatomy = UsageCostAnatomy(
+                freshInputTokens: totalInputTokens,
+                freshInputCostUSD: freshInputDec,
+                cacheReadTokens: totalCacheReadTokens,
+                cacheReadCostUSD: cacheReadDec,
+                cacheWriteTokens: totalCacheWriteTokensAll,
+                cacheWriteCostUSD: cacheWriteDec,
+                outputTokens: totalOutputTokens,
+                outputCostUSD: outputDec,
+                thinkingTokens: totalThinkingTokens,
+                pricedFreshInputTokens: pricedInputTokens,
+                pricedCacheReadTokens: pricedCacheReadTokens,
+                pricedCacheWriteTokens: pricedCacheWriteTokensAll,
+                pricedOutputTokens: pricedOutputTokens,
+                pricedThinkingTokens: pricedThinkingTokens,
+                pricedRequestCount: pricedRequests,
+                unpricedRequestCount: unpricedRequests
+            )
+
             let finalizedWorkspaces: [UsageWorkspaceSummary] = workspaceAccumulators
                 .map { ws -> UsageWorkspaceSummary in
                     let wsInfo = catalogs.workspaces[Int(ws.workspaceSlot)]
@@ -4019,7 +4872,10 @@ public enum UsageAggregator {
                         cacheHitRate: wsCacheHit,
                         cacheNetSavingsUSD: ws.cacheNetSavingsUSD.toDecimal(),
                         topModelName: topModelName,
-                        costShare: costShare
+                        costShare: costShare,
+                        longContextRequestCount: ws.longContextRequestCount,
+                        pricedRequestCount: ws.pricedRequestCount,
+                        unpricedRequestCount: ws.unpricedRequestCount
                     )
                 }
                 .sorted { lhs, rhs in
@@ -4063,7 +4919,7 @@ public enum UsageAggregator {
                 let tokenShare: Double = totalTokensAll > 0
                     ? min(max(Double(acc.totalTokens) / Double(totalTokensAll), 0.0), 1.0)
                     : 0.0
-                let thinkingShare: Double? = acc.outputTokens > 0
+                let thinkingShare: Double? = (acc.thinkingReportedRequestCount > 0 && acc.outputTokens > 0)
                     ? min(1.0, max(0.0, Double(acc.thinkingTokens) / Double(acc.outputTokens)))
                     : nil
                 effortTiers.append(
@@ -4082,7 +4938,8 @@ public enum UsageAggregator {
                         tokenShare: tokenShare,
                         thinkingShareOfOutput: thinkingShare,
                         longContextRequestCount: acc.longContextRequestCount,
-                        hasPricedTurns: acc.pricedRequestCount > 0
+                        hasPricedTurns: acc.pricedRequestCount > 0,
+                        thinkingReportedRequestCount: acc.thinkingReportedRequestCount
                     )
                 )
             }
@@ -4097,6 +4954,19 @@ public enum UsageAggregator {
             }
 
             // Finalize Priority 2: Client Surfaces (.unknown ALWAYS last)
+            var surfaceSessionCounts = [Int](repeating: 0, count: 5)
+            for mask in sessionSurfaceMasks where mask != 0 {
+                for slot in 0..<5 where (mask & (UInt8(1) << slot)) != 0 {
+                    surfaceSessionCounts[slot] += 1
+                }
+            }
+            var surfaceSubagentCounts = [Int](repeating: 0, count: 5)
+            for mask in subagentSurfaceMasks where mask != 0 {
+                for slot in 0..<5 where (mask & (UInt8(1) << slot)) != 0 {
+                    surfaceSubagentCounts[slot] += 1
+                }
+            }
+
             var clientSurfaces: [UsageClientSurfaceSummary] = []
             clientSurfaces.reserveCapacity(5)
             for slot in 0..<5 {
@@ -4111,7 +4981,7 @@ public enum UsageAggregator {
                 let tokenShare: Double = totalTokensAll > 0
                     ? min(max(Double(acc.totalTokens) / Double(totalTokensAll), 0.0), 1.0)
                     : 0.0
-                let thinkingShare: Double? = acc.outputTokens > 0
+                let thinkingShare: Double? = (acc.thinkingReportedRequestCount > 0 && acc.outputTokens > 0)
                     ? min(1.0, max(0.0, Double(acc.thinkingTokens) / Double(acc.outputTokens)))
                     : nil
                 clientSurfaces.append(
@@ -4130,7 +5000,12 @@ public enum UsageAggregator {
                         tokenShare: tokenShare,
                         thinkingShareOfOutput: thinkingShare,
                         longContextRequestCount: acc.longContextRequestCount,
-                        hasPricedTurns: acc.pricedRequestCount > 0
+                        hasPricedTurns: acc.pricedRequestCount > 0,
+                        sessionCount: surfaceSessionCounts[slot],
+                        subagentCount: surfaceSubagentCounts[slot],
+                        thinkingReportedRequestCount: acc.thinkingReportedRequestCount,
+                        pricedRequestCount: acc.pricedRequestCount,
+                        unpricedRequestCount: acc.unpricedRequestCount
                     )
                 )
             }
@@ -4158,18 +5033,51 @@ public enum UsageAggregator {
                 calendar: catalogs.calendar
             )
 
-            // Finalize Priority 2: 13-Week Calendar Heatmap (always 91 cells, Mon...Sun)
+            // Finalize Priority 2: 24-Week Calendar Heatmap (always 168 cells, Mon...Sun)
             let calendarHeatmap = UsageAggregator.buildCalendarHeatmap(
                 days: days,
                 dayCatalog: catalogs.days,
                 cutoffDate: cutoffDate,
                 referenceNow: now,
-                calendar: catalogs.calendar
+                calendar: catalogs.calendar,
+                previousHeatmap: previousCalendarHeatmap
             )
 
+            let historicalRhythm: UsageHistoricalRhythmSnapshot
+            if let precomputedHistoricalRhythm {
+                historicalRhythm = precomputedHistoricalRhythm
+            } else {
+                let bounds: WindowBoundsInfo
+                if let windowEndExclusive, let cutoffDate {
+                    bounds = WindowBoundsInfo.from(
+                        interval: DateInterval(start: cutoffDate, end: max(cutoffDate.addingTimeInterval(1), windowEndExclusive)),
+                        calendar: catalogs.calendar
+                    )
+                } else {
+                    bounds = WindowBoundsInfo.from(cutoffDate: cutoffDate, now: now, calendar: catalogs.calendar)
+                }
+                historicalRhythm = UsageAggregator.buildHistoricalRhythm(
+                    matrixCells: catalogs.allHistoryMatrixCells,
+                    days: catalogs.allHistoryDays,
+                    timestampedTurnCount: catalogs.allHistoryTimestampedTurnCount,
+                    windowBounds: bounds,
+                    basePairs: catalogs.baseWeekdayHourPairs,
+                    referenceNow: now,
+                    calendar: catalogs.calendar
+                )
+            }
+
             // Finalize Priority 2: Passive Rolling 5h Burn Rate (precomputed O(1) across ranges)
-            let rolling5hBurnRate = precomputedBurnRate
-                ?? UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
+            let rolling5hBurnRate: UsageBurnRateState
+            let rolling5hBurnRateDetail: UsageBurnRateDetail
+            if let precomputedBurnRate, let precomputedBurnRateDetail {
+                rolling5hBurnRate = precomputedBurnRate
+                rolling5hBurnRateDetail = precomputedBurnRateDetail
+            } else {
+                let computed = UsageAggregator.computeRolling5hBurnRateWithDetail(now: now, epochHours: catalogs.epochHours)
+                rolling5hBurnRate = computed.state
+                rolling5hBurnRateDetail = computed.detail
+            }
 
             return UsageAggregateSnapshot(
                 timeRange: timeRange,
@@ -4202,13 +5110,51 @@ public enum UsageAggregator {
                 clientSurfaces: clientSurfaces,
                 activityMatrix: activityMatrix,
                 calendarHeatmap: calendarHeatmap,
+                historicalRhythm: historicalRhythm,
                 rolling5hBurnRate: rolling5hBurnRate,
+                rolling5hBurnRateDetail: rolling5hBurnRateDetail,
                 metadataAvailability: catalogs.metadataAvailability
             )
         }
     }
 
-    /// Filters and deterministically sorts per-request telemetry records.
+    /// Filters session trees to those with at least one step falling inside `focusedBucketInterval` (C6).
+    /// Never fabricates cross-bucket session cost splits.
+    public static func filterSessionTrees(
+        _ sessions: [UsageSessionTreeSummary],
+        focusedBucketInterval interval: DateInterval?
+    ) -> [UsageSessionTreeSummary] {
+        guard let interval else { return sessions }
+        return sessions.filter { session in
+            session.stepTrajectory.contains { step in
+                guard let ts = step.timestamp else { return false }
+                return ts >= interval.start && ts < interval.end
+            }
+        }
+    }
+
+    /// Filters session scatter points to sessions whose `stepTrajectory` overlaps `focusedBucketInterval` (C6).
+    public static func filterSessionScatterPoints(
+        _ points: [UsageScatterPoint],
+        sessions: [UsageSessionTreeSummary],
+        focusedBucketInterval interval: DateInterval?
+    ) -> [UsageScatterPoint] {
+        guard let interval else { return points }
+        var activeSessionIDs: Set<String> = []
+        activeSessionIDs.reserveCapacity(sessions.count)
+        for session in sessions {
+            let overlaps = session.stepTrajectory.contains { step in
+                guard let ts = step.timestamp else { return false }
+                return ts >= interval.start && ts < interval.end
+            }
+            if overlaps {
+                activeSessionIDs.insert(session.rootConversationID)
+            }
+        }
+        return points.filter { activeSessionIDs.contains($0.conversationID) }
+    }
+
+    /// Filters and deterministically sorts per-request telemetry records across multi-dimensional scopes (B8).
     /// When `requests` is already in `.timeDescending` order (as emitted by `aggregate`),
     /// `.timeDescending` queries perform a single O(N) pass with zero re-sorting.
     public static func filterAndSortRequests(
@@ -4216,23 +5162,54 @@ public enum UsageAggregator {
         modelFamilyID: String? = nil,
         timingFilter: UsageRequestTimingFilter = .all,
         sortKey: UsageRequestSortKey = .timeDescending,
-        assumePreSortedByTimeDescending: Bool = true
+        assumePreSortedByTimeDescending: Bool = true,
+        focusedBucketInterval: DateInterval? = nil,
+        heatmapDrillFilter: UsageHeatmapDrillFilter? = nil,
+        diagnosticFilter: UsageRequestDiagnosticFilter = .all,
+        requestAttributionFilter: UsageRequestAttributionFilter? = nil,
+        searchQuery: String? = nil,
+        conversationMetadata: [String: UsageConversationMetadata] = [:],
+        calendar: Calendar = .current
     ) -> [UsageRequestRecord] {
         guard !requests.isEmpty else { return [] }
 
-        let hasFilter = (modelFamilyID != nil) || (timingFilter != .all)
+        let normalizedQuery: String? = {
+            guard let trimmed = searchQuery?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !trimmed.isEmpty else {
+                return nil
+            }
+            return trimmed.lowercased()
+        }()
+
+        let hasFilter = (modelFamilyID != nil)
+            || (timingFilter != .all)
+            || (focusedBucketInterval != nil)
+            || (heatmapDrillFilter != nil)
+            || (diagnosticFilter != .all)
+            || (requestAttributionFilter != nil)
+            || (normalizedQuery != nil)
+
         if sortKey == .timeDescending && assumePreSortedByTimeDescending {
             if !hasFilter {
                 return requests
             }
+            var dayKeyCache = heatmapDrillFilter != nil ? DayKeyCache(calendar: calendar) : nil
             var bucket: [UsageRequestRecord] = []
             // Timed-only without a model filter often matches a large share of records; avoid repeated reallocations.
             bucket.reserveCapacity(modelFamilyID == nil ? requests.count : min(requests.count, 1_024))
             for record in requests {
-                if let modelFamilyID, record.canonicalFamilyID != modelFamilyID {
-                    continue
-                }
-                if timingFilter == .timedOnly && record.primaryTokensPerSecond == nil {
+                if !matchesRequestFilters(
+                    record,
+                    modelFamilyID: modelFamilyID,
+                    timingFilter: timingFilter,
+                    focusedBucketInterval: focusedBucketInterval,
+                    heatmapDrillFilter: heatmapDrillFilter,
+                    diagnosticFilter: diagnosticFilter,
+                    requestAttributionFilter: requestAttributionFilter,
+                    normalizedQuery: normalizedQuery,
+                    conversationMetadata: conversationMetadata,
+                    dayKeyCache: &dayKeyCache
+                ) {
                     continue
                 }
                 bucket.append(record)
@@ -4244,8 +5221,121 @@ public enum UsageAggregator {
             requests,
             modelFamilyID: modelFamilyID,
             timingFilter: timingFilter,
+            focusedBucketInterval: focusedBucketInterval,
+            heatmapDrillFilter: heatmapDrillFilter,
+            diagnosticFilter: diagnosticFilter,
+            requestAttributionFilter: requestAttributionFilter,
+            normalizedQuery: normalizedQuery,
+            conversationMetadata: conversationMetadata,
+            calendar: calendar,
             by: sortKey
         )
+    }
+
+    @inline(__always)
+    private static func matchesRequestFilters(
+        _ record: UsageRequestRecord,
+        modelFamilyID: String?,
+        timingFilter: UsageRequestTimingFilter,
+        focusedBucketInterval: DateInterval?,
+        heatmapDrillFilter: UsageHeatmapDrillFilter?,
+        diagnosticFilter: UsageRequestDiagnosticFilter,
+        requestAttributionFilter: UsageRequestAttributionFilter?,
+        normalizedQuery: String?,
+        conversationMetadata: [String: UsageConversationMetadata],
+        dayKeyCache: inout DayKeyCache?
+    ) -> Bool {
+        if let modelFamilyID, record.canonicalFamilyID != modelFamilyID {
+            return false
+        }
+        if timingFilter == .timedOnly && record.primaryTokensPerSecond == nil {
+            return false
+        }
+        if let focusedBucketInterval {
+            guard let ts = record.timestamp,
+                  ts >= focusedBucketInterval.start,
+                  ts < focusedBucketInterval.end else {
+                return false
+            }
+        }
+        if let heatmapDrillFilter {
+            guard let ts = record.timestamp else { return false }
+            let info = dayKeyCache!.dayAndHourInfo(for: ts)
+            switch heatmapDrillFilter {
+            case .calendarDay(let dayKey):
+                if info.dayKey != dayKey { return false }
+            case .weekdayHourPair(let weekday, let hourPairStart):
+                if Int(info.weekdayMon0) != weekday { return false }
+                if info.hourOfDay < hourPairStart || info.hourOfDay >= hourPairStart + 2 { return false }
+            }
+        }
+        switch diagnosticFilter {
+        case .all:
+            break
+        case .longContext:
+            if !record.costBreakdown.usedAboveThresholdRates
+                && !UsageDiagnosticThresholds.isLongContext(totalPromptTokens: record.totalPromptTokens) {
+                return false
+            }
+        case .lowCache:
+            if !UsageDiagnosticThresholds.isLowCache(cacheHitRate: record.cacheHitRate) {
+                return false
+            }
+        case .highThinking:
+            if !UsageDiagnosticThresholds.isHighThinking(thinkingTokens: record.thinkingTokens, outputTokens: record.outputTokens) {
+                return false
+            }
+        case .unpriced:
+            if record.isPriced {
+                return false
+            }
+        }
+        if let requestAttributionFilter {
+            switch requestAttributionFilter {
+            case .modelFamily(let famID):
+                if record.canonicalFamilyID != famID { return false }
+            case .effortTier(let tier):
+                if record.effortTier != tier { return false }
+            case .clientSurface(let surface):
+                let effective: UsageClientSurface = {
+                    if let s = record.clientSurface, s != .unknown { return s }
+                    return conversationMetadata[record.turnKey.conversationID]?.clientSurface ?? .unknown
+                }()
+                if effective != surface { return false }
+            }
+        }
+        if let normalizedQuery {
+            let convID = record.turnKey.conversationID
+            let meta = conversationMetadata[convID]
+            var hit = record.displayName.lowercased().contains(normalizedQuery)
+                || record.effectiveDisplayModelID.lowercased().contains(normalizedQuery)
+                || record.rawModelID.lowercased().contains(normalizedQuery)
+                || record.canonicalFamilyID.lowercased().contains(normalizedQuery)
+                || convID.lowercased().contains(normalizedQuery)
+                || (meta?.title?.lowercased().contains(normalizedQuery) ?? false)
+                || (meta?.workspaceURI?.lowercased().contains(normalizedQuery) ?? false)
+                || (record.responseID?.lowercased().contains(normalizedQuery) ?? false)
+            if !hit {
+                var visited: Set<String> = [convID]
+                var parentID = meta?.parentConversationID
+                var depth = 0
+                while let currentParentID = parentID,
+                      depth < UsageAggregator.maxParentTraversalDepth,
+                      visited.insert(currentParentID).inserted {
+                    let parentMeta = conversationMetadata[currentParentID]
+                    if currentParentID.lowercased().contains(normalizedQuery)
+                        || (parentMeta?.title?.lowercased().contains(normalizedQuery) ?? false)
+                        || (parentMeta?.workspaceURI?.lowercased().contains(normalizedQuery) ?? false) {
+                        hit = true
+                        break
+                    }
+                    parentID = parentMeta?.parentConversationID
+                    depth += 1
+                }
+            }
+            if !hit { return false }
+        }
+        return true
     }
 
     /// Deterministically sorts per-request telemetry records (`nil` metrics always sort after non-nil).
@@ -4293,21 +5383,35 @@ public enum UsageAggregator {
         _ requests: [UsageRequestRecord],
         modelFamilyID: String?,
         timingFilter: UsageRequestTimingFilter,
+        focusedBucketInterval: DateInterval? = nil,
+        heatmapDrillFilter: UsageHeatmapDrillFilter? = nil,
+        diagnosticFilter: UsageRequestDiagnosticFilter = .all,
+        requestAttributionFilter: UsageRequestAttributionFilter? = nil,
+        normalizedQuery: String? = nil,
+        conversationMetadata: [String: UsageConversationMetadata] = [:],
+        calendar: Calendar = .current,
         by sortKey: UsageRequestSortKey
     ) -> [UsageRequestRecord] {
         let estimatedCapacity = (modelFamilyID == nil && timingFilter == .all)
             ? requests.count
             : (modelFamilyID == nil ? requests.count : min(requests.count, 1_024))
 
+        var dayKeyCache = heatmapDrillFilter != nil ? DayKeyCache(calendar: calendar) : nil
+
         @inline(__always)
         func matches(_ record: UsageRequestRecord) -> Bool {
-            if let modelFamilyID, record.canonicalFamilyID != modelFamilyID {
-                return false
-            }
-            if timingFilter == .timedOnly && record.primaryTokensPerSecond == nil {
-                return false
-            }
-            return true
+            matchesRequestFilters(
+                record,
+                modelFamilyID: modelFamilyID,
+                timingFilter: timingFilter,
+                focusedBucketInterval: focusedBucketInterval,
+                heatmapDrillFilter: heatmapDrillFilter,
+                diagnosticFilter: diagnosticFilter,
+                requestAttributionFilter: requestAttributionFilter,
+                normalizedQuery: normalizedQuery,
+                conversationMetadata: conversationMetadata,
+                dayKeyCache: &dayKeyCache
+            )
         }
 
         switch sortKey {
@@ -4866,11 +5970,15 @@ public enum UsageAggregator {
     }
 
     /// Generates Usage × Cost scatter points at `.session` granularity with deterministic outlier tagging.
+    /// Excludes completely unpriced sessions (`pricedRequestCount == 0`, C8).
     public static func buildSessionScatterPoints(
         from sessions: [UsageSessionTreeSummary]
     ) -> [UsageScatterPoint] {
         guard !sessions.isEmpty else { return [] }
-        let drafts: [ScatterDraft] = sessions.map { session in
+        let drafts: [ScatterDraft] = sessions.compactMap { session in
+            guard session.pricedRequestCount > 0, session.totalTokens > 0 else {
+                return nil
+            }
             let costDouble = decimalToDouble(session.totalCostUSD)
             let blended: Double? = session.totalTokens > 0
                 ? (costDouble / (Double(session.totalTokens) / 1_000_000.0))
@@ -5486,7 +6594,7 @@ public enum UsageAggregator {
                 hourOfDay = clamped
                 hourStart = interval.start.addingTimeInterval(Double(clamped) * 3_600.0)
             }
-            let hourKey = "\(interval.dayKey)T\(UsageAggregator.padded2(hourOfDay))"
+            let hourKey = UsageAggregator.formatISOHourKey(dayKey: interval.dayKey, hourOfDay: hourOfDay)
             return DayAndHourInfo(
                 dayKey: interval.dayKey,
                 dayStart: interval.start,
@@ -5542,7 +6650,7 @@ public enum UsageAggregator {
             let day = comps.day ?? 1
             let civilDay = UsageAggregator.unixDaysFromCivilDate(year: year, month: month, day: day)
             let weekdayMon0 = UInt8(UsageAggregator.weekdayMon0FromUnixDays(civilDay))
-            let key = "\(UsageAggregator.padded4(year))-\(UsageAggregator.padded2(month))-\(UsageAggregator.padded2(day))"
+            let key = UsageAggregator.formatISODate(year: year, month: month, day: day)
             let isStandard = abs(end.timeIntervalSince(start) - 86_400.0) < 0.5
 
             let newInterval = DayInterval(
@@ -5651,6 +6759,45 @@ public enum UsageAggregator {
 
     private static func padded2(_ value: Int) -> String {
         value >= 10 ? "\(value)" : "0\(max(0, value))"
+    }
+
+    @inline(__always)
+    private static func formatISODate(year: Int, month: Int, day: Int) -> String {
+        guard year >= 0 && year <= 9999 && month >= 1 && month <= 12 && day >= 1 && day <= 31 else {
+            return "\(padded4(year))-\(padded2(month))-\(padded2(day))"
+        }
+        return String(unsafeUninitializedCapacity: 10) { buffer in
+            let zero: UInt8 = 48
+            buffer[0] = zero &+ UInt8(year / 1000)
+            buffer[1] = zero &+ UInt8((year / 100) % 10)
+            buffer[2] = zero &+ UInt8((year / 10) % 10)
+            buffer[3] = zero &+ UInt8(year % 10)
+            buffer[4] = 45
+            buffer[5] = zero &+ UInt8(month / 10)
+            buffer[6] = zero &+ UInt8(month % 10)
+            buffer[7] = 45
+            buffer[8] = zero &+ UInt8(day / 10)
+            buffer[9] = zero &+ UInt8(day % 10)
+            return 10
+        }
+    }
+
+    @inline(__always)
+    private static func formatISOHourKey(dayKey: String, hourOfDay: Int) -> String {
+        guard dayKey.utf8.count == 10 && hourOfDay >= 0 && hourOfDay <= 23 else {
+            return "\(dayKey)T\(padded2(hourOfDay))"
+        }
+        return String(unsafeUninitializedCapacity: 13) { buffer in
+            var idx = 0
+            for byte in dayKey.utf8 {
+                buffer[idx] = byte
+                idx += 1
+            }
+            buffer[10] = 84
+            buffer[11] = 48 &+ UInt8(hourOfDay / 10)
+            buffer[12] = 48 &+ UInt8(hourOfDay % 10)
+            return 13
+        }
     }
 
     private static func compareOptionalDescending<T: Comparable>(_ lhs: T?, _ rhs: T?) -> Bool? {
@@ -5800,6 +6947,7 @@ public enum UsageAggregator {
         var totalCostUSD = FastDecimalSum()
         var pricedRequestCount: Int = 0
         var unpricedRequestCount: Int = 0
+        var longContextRequestCount: Int = 0
 
         @inline(__always)
         mutating func appendRow(
@@ -5813,6 +6961,9 @@ public enum UsageAggregator {
             cacheReadTokens = UsageTokenLimits.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
             cacheWriteTokens = UsageTokenLimits.saturatingAdd(cacheWriteTokens, turnCacheWrite)
             totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            if row.usedAboveThreshold || UsageDiagnosticThresholds.isLongContext(totalPromptTokens: row.totalPromptTokens) {
+                longContextRequestCount += 1
+            }
             if row.isPriced {
                 if let rare {
                     totalCostUSD.addExact(rare.totalUSD)
@@ -5837,6 +6988,7 @@ public enum UsageAggregator {
         var totalCostUSD = FastDecimalSum()
         var pricedRequestCount: Int = 0
         var unpricedRequestCount: Int = 0
+        var longContextRequestCount: Int = 0
 
         @inline(__always)
         mutating func appendRow(
@@ -5850,6 +7002,9 @@ public enum UsageAggregator {
             cacheReadTokens = UsageTokenLimits.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
             cacheWriteTokens = UsageTokenLimits.saturatingAdd(cacheWriteTokens, turnCacheWrite)
             totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            if row.usedAboveThreshold || UsageDiagnosticThresholds.isLongContext(totalPromptTokens: row.totalPromptTokens) {
+                longContextRequestCount += 1
+            }
             if row.isPriced {
                 if let rare {
                     totalCostUSD.addExact(rare.totalUSD)
@@ -6026,6 +7181,8 @@ public enum UsageAggregator {
         var lastActivityAtRef: Double = 0.0
         var rootRequestCount: Int = 0
         var subagentRequestCount: Int = 0
+        var pricedRequestCount: Int = 0
+        var unpricedRequestCount: Int = 0
         var totalTokens: Int64 = 0
         var totalPromptTokens: Int64 = 0
         var totalOutputTokens: Int64 = 0
@@ -6033,6 +7190,11 @@ public enum UsageAggregator {
         var freshInputTokens: Int64 = 0
         var cacheReadTokens: Int64 = 0
         var cacheWriteTokens: Int64 = 0
+        var pricedFreshInputTokens: Int64 = 0
+        var pricedCacheReadTokens: Int64 = 0
+        var pricedCacheWriteTokens: Int64 = 0
+        var pricedOutputTokens: Int64 = 0
+        var pricedThinkingTokens: Int64 = 0
         var cacheEligibleReadTokens: Int64 = 0
         var cacheEligiblePromptTokens: Int64 = 0
         var rootCostUSD = FastDecimalSum()
@@ -6102,6 +7264,12 @@ public enum UsageAggregator {
                 maxPromptTokens = row.totalPromptTokens
             }
             if row.isPriced {
+                pricedRequestCount += 1
+                pricedFreshInputTokens = UsageTokenLimits.saturatingAdd(pricedFreshInputTokens, row.inputTokens)
+                pricedCacheReadTokens = UsageTokenLimits.saturatingAdd(pricedCacheReadTokens, row.cacheReadTokens)
+                pricedCacheWriteTokens = UsageTokenLimits.saturatingAdd(pricedCacheWriteTokens, rowCacheWrite)
+                pricedOutputTokens = UsageTokenLimits.saturatingAdd(pricedOutputTokens, row.outputTokens)
+                pricedThinkingTokens = UsageTokenLimits.saturatingAdd(pricedThinkingTokens, row.thinkingTokens)
                 if let rare {
                     freshInputCostUSD.addExact(rare.inputUSD)
                     cacheReadCostUSD.addExact(rare.cacheReadUSD)
@@ -6115,6 +7283,8 @@ public enum UsageAggregator {
                     outputCostUSD.addPico(row.outputCostPico)
                     cacheNetSavingsUSD.addPico(row.cacheNetSavingsPico)
                 }
+            } else {
+                unpricedRequestCount += 1
             }
             if row.usedAboveThreshold {
                 longContextRequestCount += 1
@@ -6393,6 +7563,9 @@ public enum UsageAggregator {
         var sessionCount: Int = 0
         var subagentCount: Int = 0
         var requestCount: Int = 0
+        var longContextRequestCount: Int = 0
+        var pricedRequestCount: Int = 0
+        var unpricedRequestCount: Int = 0
         var totalTokens: Int64 = 0
         var totalCostUSD = FastDecimalSum()
         var cacheNetSavingsUSD = FastDecimalSum()
@@ -6408,6 +7581,9 @@ public enum UsageAggregator {
         mutating func appendSession(
             subagentCount: Int,
             requestCount: Int,
+            longContextRequestCount: Int,
+            pricedRequestCount: Int,
+            unpricedRequestCount: Int,
             totalTokens: Int64,
             rootCost: FastDecimalSum,
             subagentCost: FastDecimalSum,
@@ -6420,6 +7596,9 @@ public enum UsageAggregator {
             self.sessionCount += 1
             self.subagentCount += subagentCount
             self.requestCount += requestCount
+            self.longContextRequestCount += longContextRequestCount
+            self.pricedRequestCount += pricedRequestCount
+            self.unpricedRequestCount += unpricedRequestCount
             self.totalTokens = UsageTokenLimits.saturatingAdd(self.totalTokens, totalTokens)
             self.totalCostUSD.add(rootCost)
             self.totalCostUSD.add(subagentCost)
@@ -6517,6 +7696,8 @@ public enum UsageAggregator {
     internal struct EffortAccumulator {
         var requestCount: Int = 0
         var pricedRequestCount: Int = 0
+        var unpricedRequestCount: Int = 0
+        var thinkingReportedRequestCount: Int = 0
         var totalTokens: Int64 = 0
         var inputTokens: Int64 = 0
         var outputTokens: Int64 = 0
@@ -6534,6 +7715,9 @@ public enum UsageAggregator {
             rare: RareTurnDecimals?
         ) {
             requestCount += 1
+            if row.hasThinkingTokens {
+                thinkingReportedRequestCount += 1
+            }
             totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
             inputTokens = UsageTokenLimits.saturatingAdd(inputTokens, row.inputTokens)
             outputTokens = UsageTokenLimits.saturatingAdd(outputTokens, row.outputTokens)
@@ -6552,14 +7736,18 @@ public enum UsageAggregator {
                     totalCostUSD.addPico(row.totalCostPico)
                     cacheNetSavingsUSD.addPico(row.cacheNetSavingsPico)
                 }
+            } else {
+                unpricedRequestCount += 1
             }
         }
     }
 
     internal typealias SurfaceAccumulator = EffortAccumulator
 
-    internal struct MatrixCellAccumulator {
+    internal struct MatrixCellAccumulator: Sendable {
         var requestCount: Int = 0
+        var pricedRequestCount: Int = 0
+        var unpricedRequestCount: Int = 0
         var totalTokens: Int64 = 0
         var totalCostUSD = FastDecimalSum()
 
@@ -6568,11 +7756,14 @@ public enum UsageAggregator {
             requestCount += 1
             totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
             if row.isPriced {
+                pricedRequestCount += 1
                 if let rare {
                     totalCostUSD.addExact(rare.totalUSD)
                 } else {
                     totalCostUSD.addPico(row.totalCostPico)
                 }
+            } else {
+                unpricedRequestCount += 1
             }
         }
     }
@@ -6661,6 +7852,120 @@ public enum UsageAggregator {
     }
 
     @inline(__always)
+    internal static func costIntensityBucket(costUSD: Decimal, maxCostUSD: Decimal, pricedCount: Int) -> Int {
+        guard pricedCount > 0 else { return 0 }
+        let costD = decimalToDouble(costUSD)
+        let maxD = decimalToDouble(maxCostUSD)
+        guard costD > 0, maxD > 0 else { return 0 }
+        let ratio = sqrt(costD / maxD)
+        if ratio <= 0.25 { return 1 }
+        if ratio <= 0.50 { return 2 }
+        if ratio <= 0.75 { return 3 }
+        return 4
+    }
+
+    internal enum TrendPaddingWindow {
+        case hourly(start: Date, endInclusive: Date)
+        case daily(start: Date, endInclusive: Date)
+
+        static func forTimeRange(_ timeRange: UsageTimeRange, cutoffDate: Date?, now: Date) -> TrendPaddingWindow? {
+            guard let cutoffDate else { return nil }
+            switch timeRange {
+            case .day24h:
+                return .hourly(start: cutoffDate, endInclusive: now)
+            case .days7, .days30:
+                return .daily(start: cutoffDate, endInclusive: now)
+            case .all:
+                return nil
+            }
+        }
+
+        static func forPreset(_ preset: UsageRangePreset, cutoffDate: Date?, now: Date, calendar: Calendar) -> TrendPaddingWindow? {
+            guard let cutoffDate else { return nil }
+            switch preset {
+            case .today:
+                return .hourly(start: calendar.startOfDay(for: now), endInclusive: now)
+            case .last24h:
+                return .hourly(start: cutoffDate, endInclusive: now)
+            case .days7, .days14, .days30:
+                return .daily(start: cutoffDate, endInclusive: now)
+            case .all:
+                return nil
+            }
+        }
+
+        static func forCustomRange(_ range: UsageCustomDateRange, now _: Date, calendar: Calendar) -> TrendPaddingWindow? {
+            guard let interval = range.dateInterval(calendar: calendar) else { return nil }
+            let lastInstant = interval.end.addingTimeInterval(-1)
+            if range.usesHourlyTrend {
+                return .hourly(start: interval.start, endInclusive: lastInstant)
+            } else {
+                return .daily(start: interval.start, endInclusive: lastInstant)
+            }
+        }
+    }
+
+    internal struct WindowBoundsInfo {
+        let startCivil: Int64?
+        let endCivilInclusive: Int64?
+        let startHourTotal: Int64?
+        let endHourTotalInclusive: Int64?
+        let restrictHours: Bool
+
+        static func from(cutoffDate: Date?, now: Date, calendar: Calendar) -> WindowBoundsInfo {
+            guard let cutoffDate else {
+                return WindowBoundsInfo(
+                    startCivil: nil,
+                    endCivilInclusive: nil,
+                    startHourTotal: nil,
+                    endHourTotalInclusive: nil,
+                    restrictHours: false
+                )
+            }
+            return fromInterval(start: cutoffDate, endInclusive: now, calendar: calendar)
+        }
+
+        static func from(interval: DateInterval?, calendar: Calendar) -> WindowBoundsInfo {
+            guard let interval, interval.end > interval.start else {
+                return WindowBoundsInfo(
+                    startCivil: 1,
+                    endCivilInclusive: 0,
+                    startHourTotal: 1,
+                    endHourTotalInclusive: 0,
+                    restrictHours: true
+                )
+            }
+            return fromInterval(start: interval.start, endInclusive: interval.end.addingTimeInterval(-1), calendar: calendar)
+        }
+
+        private static func fromInterval(start: Date, endInclusive: Date, calendar: Calendar) -> WindowBoundsInfo {
+            guard start <= endInclusive else {
+                return WindowBoundsInfo(
+                    startCivil: 1,
+                    endCivilInclusive: 0,
+                    startHourTotal: 1,
+                    endHourTotalInclusive: 0,
+                    restrictHours: true
+                )
+            }
+            let sComps = calendar.dateComponents([.year, .month, .day, .hour], from: start)
+            let eComps = calendar.dateComponents([.year, .month, .day, .hour], from: endInclusive)
+            let sCivil = unixDaysFromCivilDate(year: sComps.year ?? 1970, month: sComps.month ?? 1, day: sComps.day ?? 1)
+            let eCivil = unixDaysFromCivilDate(year: eComps.year ?? 1970, month: eComps.month ?? 1, day: eComps.day ?? 1)
+            let sTotalH = sCivil * 24 + Int64(min(max(sComps.hour ?? 0, 0), 23))
+            let eTotalH = eCivil * 24 + Int64(min(max(eComps.hour ?? 0, 0), 23))
+            let restrictHours = endInclusive.timeIntervalSince(start) < 7.0 * 86_400.0
+            return WindowBoundsInfo(
+                startCivil: sCivil,
+                endCivilInclusive: eCivil,
+                startHourTotal: sTotalH,
+                endHourTotalInclusive: eTotalH,
+                restrictHours: restrictHours
+            )
+        }
+    }
+
+    @inline(__always)
     private static func localMidnightDate(
         forCivilDay civilDay: Int64,
         timeZone: TimeZone,
@@ -6680,6 +7985,17 @@ public enum UsageAggregator {
         return Date(timeIntervalSince1970: utcMidnightSeconds - Double(offset2))
     }
 
+    @inline(__always)
+    private static func fixedOffsetIfKnownUTC(_ tz: TimeZone, referenceNow: Date, approxAfter: Date) -> Double? {
+        let id = tz.identifier
+        if id == "UTC" || id == "GMT" || id == "Etc/UTC" || id == "Etc/GMT" {
+            return 0.0
+        }
+        return tz.nextDaylightSavingTimeTransition(after: approxAfter) == nil
+            ? Double(tz.secondsFromGMT(for: referenceNow))
+            : nil
+    }
+
     internal static func buildActivityMatrix(
         matrixCells: [MatrixCellAccumulator],
         timestampedTurnCount: Int,
@@ -6688,6 +8004,7 @@ public enum UsageAggregator {
         calendar: Calendar
     ) -> UsageActivityMatrixSnapshot {
         var maxCellTokens: Int64 = 0
+        var maxCellCostUSD: Decimal = .zero
         var activeCellCount = 0
         var peakIndex = -1
         var peakCostDec: Decimal = .zero
@@ -6697,13 +8014,16 @@ public enum UsageAggregator {
             let acc = matrixCells[idx]
             guard acc.requestCount > 0 else { continue }
             activeCellCount += 1
+            let cDec = acc.pricedRequestCount > 0 ? acc.totalCostUSD.toDecimal() : .zero
+            if acc.pricedRequestCount > 0 && cDec > maxCellCostUSD {
+                maxCellCostUSD = cDec
+            }
             if acc.totalTokens > maxCellTokens {
                 maxCellTokens = acc.totalTokens
                 peakIndex = idx
-                peakCostDec = acc.totalCostUSD.toDecimal()
+                peakCostDec = cDec
                 peakRequests = acc.requestCount
             } else if acc.totalTokens == maxCellTokens && peakIndex >= 0 {
-                let cDec = acc.totalCostUSD.toDecimal()
                 if cDec > peakCostDec || (cDec == peakCostDec && acc.requestCount > peakRequests) {
                     peakIndex = idx
                     peakCostDec = cDec
@@ -6714,10 +8034,11 @@ public enum UsageAggregator {
 
         // Determine inside-window mask when the selected window spans fewer than 7 full days (e.g., 24H / Today).
         var restrictWindow = false
-        var insideWindow: [Bool] = []
+        var insideMask0: UInt64 = 0
+        var insideMask1: UInt64 = 0
+        var insideMask2: UInt64 = 0
         if let cutoffDate, now.timeIntervalSince(cutoffDate) < 7.0 * 86_400.0 {
             restrictWindow = true
-            insideWindow = [Bool](repeating: false, count: 168)
             if cutoffDate <= now {
                 let startComps = calendar.dateComponents([.year, .month, .day, .hour], from: cutoffDate)
                 let endComps = calendar.dateComponents([.year, .month, .day, .hour], from: now)
@@ -6740,7 +8061,14 @@ public enum UsageAggregator {
                         let dayCivil = floorDiv(h, 24)
                         let wd = weekdayMon0FromUnixDays(dayCivil)
                         let hr = Int(h - dayCivil * 24)
-                        insideWindow[wd * 24 + hr] = true
+                        let bitIdx = wd * 24 + hr
+                        if bitIdx < 64 {
+                            insideMask0 |= (UInt64(1) &<< bitIdx)
+                        } else if bitIdx < 128 {
+                            insideMask1 |= (UInt64(1) &<< (bitIdx - 64))
+                        } else {
+                            insideMask2 |= (UInt64(1) &<< (bitIdx - 128))
+                        }
                         h += 1
                     }
                 }
@@ -6755,16 +8083,29 @@ public enum UsageAggregator {
                 let acc = matrixCells[idx]
                 let state: UsageHeatmapCellState
                 let costDec: Decimal
+                let costBucket: Int
+                let isBitSet: Bool
+                if idx < 64 {
+                    isBitSet = (insideMask0 & (UInt64(1) &<< idx)) != 0
+                } else if idx < 128 {
+                    isBitSet = (insideMask1 & (UInt64(1) &<< (idx - 64))) != 0
+                } else {
+                    isBitSet = (insideMask2 & (UInt64(1) &<< (idx - 128))) != 0
+                }
+                let inWindow = restrictWindow ? isBitSet : true
                 if acc.requestCount > 0 {
                     let bucket = max(1, intensityBucket(tokens: acc.totalTokens, maxTokens: maxCellTokens))
                     state = .active(intensityBucket: bucket)
-                    costDec = acc.totalCostUSD.toDecimal()
-                } else if restrictWindow && !insideWindow[idx] {
+                    costDec = acc.pricedRequestCount > 0 ? acc.totalCostUSD.toDecimal() : .zero
+                    costBucket = costIntensityBucket(costUSD: costDec, maxCostUSD: maxCellCostUSD, pricedCount: acc.pricedRequestCount)
+                } else if restrictWindow && !isBitSet {
                     state = .outsideWindow
                     costDec = .zero
+                    costBucket = 0
                 } else {
                     state = .empty
                     costDec = .zero
+                    costBucket = 0
                 }
                 cells.append(
                     UsageWeekdayHourCell(
@@ -6773,7 +8114,11 @@ public enum UsageAggregator {
                         requestCount: acc.requestCount,
                         totalTokens: acc.totalTokens,
                         estimatedCostUSD: costDec,
-                        state: state
+                        state: state,
+                        pricedRequestCount: acc.pricedRequestCount,
+                        unpricedRequestCount: acc.unpricedRequestCount,
+                        costIntensityBucket: costBucket,
+                        inSelectedWindow: inWindow
                     )
                 )
             }
@@ -6810,7 +8155,8 @@ public enum UsageAggregator {
         dayCatalog: [DaySlotInfo],
         cutoffDate: Date?,
         referenceNow: Date,
-        calendar: Calendar
+        calendar: Calendar,
+        previousHeatmap: UsageCalendarHeatmapSnapshot? = nil
     ) -> UsageCalendarHeatmapSnapshot {
         let nowComps = calendar.dateComponents([.year, .month, .day], from: referenceNow)
         let todayYear = nowComps.year ?? 1970
@@ -6821,7 +8167,7 @@ public enum UsageAggregator {
             month: todayMonth,
             day: todayDay
         )
-        let todayDayID = "\(padded4(todayYear))-\(padded2(todayMonth))-\(padded2(todayDay))"
+        let todayDayID = formatISODate(year: todayYear, month: todayMonth, day: todayDay)
         let todayWeekdayMon0 = weekdayMon0FromUnixDays(todayCivil)
         let currentWeekMondayCivil = todayCivil - Int64(todayWeekdayMon0)
         // 24 full Mon...Sun weeks ending on the Sunday of `referenceNow`'s week (168 cells total).
@@ -6840,6 +8186,7 @@ public enum UsageAggregator {
 
         var dayLocalByOffset = [Int32](repeating: -1, count: totalCells)
         var maxDayTokens: Int64 = 0
+        var maxDayCostUSD: Decimal = .zero
         var peakOffset = -1
         var peakCostDec: Decimal = .zero
         var peakRequests = 0
@@ -6852,13 +8199,16 @@ public enum UsageAggregator {
             let intOffset = Int(offset)
             dayLocalByOffset[intOffset] = Int32(localIdx)
             if acc.requestCount > 0 {
+                let cDec = acc.pricedRequestCount > 0 ? acc.totalCostUSD.toDecimal() : .zero
+                if acc.pricedRequestCount > 0 && cDec > maxDayCostUSD {
+                    maxDayCostUSD = cDec
+                }
                 if acc.totalTokens > maxDayTokens {
                     maxDayTokens = acc.totalTokens
                     peakOffset = intOffset
-                    peakCostDec = acc.totalCostUSD.toDecimal()
+                    peakCostDec = cDec
                     peakRequests = acc.requestCount
                 } else if acc.totalTokens == maxDayTokens && peakOffset >= 0 {
-                    let cDec = acc.totalCostUSD.toDecimal()
                     if cDec > peakCostDec
                         || (cDec == peakCostDec && acc.requestCount > peakRequests)
                         || (cDec == peakCostDec && acc.requestCount == peakRequests && intOffset < peakOffset) {
@@ -6872,13 +8222,23 @@ public enum UsageAggregator {
 
         let tz = calendar.timeZone
         let windowStartApprox = Date(timeIntervalSince1970: Double(windowStartCivil) * 86_400.0)
-        let fixedOffsetSeconds: Double? = tz.nextDaylightSavingTimeTransition(after: windowStartApprox) == nil
-            ? Double(tz.secondsFromGMT(for: referenceNow))
-            : nil
+        let fixedOffsetSeconds = fixedOffsetIfKnownUTC(tz, referenceNow: referenceNow, approxAfter: windowStartApprox)
+        let expectedWindowStart = localMidnightDate(
+            forCivilDay: windowStartCivil,
+            timeZone: tz,
+            fixedOffsetSeconds: fixedOffsetSeconds
+        )
+        let reusePreviousCells = (previousHeatmap?.referenceDayID == todayDayID)
+            && (previousHeatmap?.cells.count == totalCells)
+            && (previousHeatmap?.cells.first?.dayStart == expectedWindowStart)
 
-        var cells: [UsageCalendarDayCell] = []
-        cells.reserveCapacity(totalCells)
-        var activeFlags = [Bool](repeating: false, count: totalCells)
+        var cells: [UsageCalendarDayCell]
+        if reusePreviousCells, let prevCells = previousHeatmap?.cells {
+            cells = prevCells
+        } else {
+            cells = []
+            cells.reserveCapacity(totalCells)
+        }
         var activeDayCount = 0
         var peakDayID: String? = nil
 
@@ -6887,59 +8247,123 @@ public enum UsageAggregator {
             let weekIndex = offset / 7
             let weekdayIndex = offset % 7
             let localIdx = Int(dayLocalByOffset[offset])
+            let isOutside = (cellCivil > todayCivil) || (cutoffCivil != nil && cellCivil < cutoffCivil!)
 
             if localIdx >= 0 {
                 let acc = days[localIdx]
                 let info = dayCatalog[Int(acc.daySlot)]
                 let state: UsageHeatmapCellState
                 let costDec: Decimal
+                let costBucket: Int
                 if acc.requestCount > 0 {
-                    activeFlags[offset] = true
                     activeDayCount += 1
                     let bucket = max(1, intensityBucket(tokens: acc.totalTokens, maxTokens: maxDayTokens))
                     state = .active(intensityBucket: bucket)
-                    costDec = acc.totalCostUSD.toDecimal()
+                    costDec = acc.pricedRequestCount > 0 ? acc.totalCostUSD.toDecimal() : .zero
+                    costBucket = costIntensityBucket(costUSD: costDec, maxCostUSD: maxDayCostUSD, pricedCount: acc.pricedRequestCount)
                     if offset == peakOffset {
                         peakDayID = info.dayKey
                     }
                 } else {
-                    let isOutside = (cellCivil > todayCivil) || (cutoffCivil != nil && cellCivil < cutoffCivil!)
                     state = isOutside ? .outsideWindow : .empty
                     costDec = .zero
+                    costBucket = 0
                 }
-                cells.append(
-                    UsageCalendarDayCell(
-                        id: info.dayKey,
-                        dayStart: info.dayStart,
-                        weekIndex: weekIndex,
-                        weekdayIndex: weekdayIndex,
-                        requestCount: acc.requestCount,
-                        totalTokens: acc.totalTokens,
-                        estimatedCostUSD: costDec,
-                        state: state
-                    )
+                let updatedCell = UsageCalendarDayCell(
+                    id: info.dayKey,
+                    dayStart: info.dayStart,
+                    weekIndex: weekIndex,
+                    weekdayIndex: weekdayIndex,
+                    requestCount: acc.requestCount,
+                    totalTokens: acc.totalTokens,
+                    estimatedCostUSD: costDec,
+                    state: state,
+                    pricedRequestCount: acc.pricedRequestCount,
+                    unpricedRequestCount: acc.unpricedRequestCount,
+                    costIntensityBucket: costBucket,
+                    inSelectedWindow: !isOutside
                 )
+                if reusePreviousCells {
+                    cells[offset] = updatedCell
+                } else {
+                    cells.append(updatedCell)
+                }
             } else {
-                let (y, m, d) = civilDateFromUnixDays(cellCivil)
-                let id = "\(padded4(y))-\(padded2(m))-\(padded2(d))"
-                let dayStart = localMidnightDate(
-                    forCivilDay: cellCivil,
-                    timeZone: tz,
-                    fixedOffsetSeconds: fixedOffsetSeconds
-                )
-                let isOutside = (cellCivil > todayCivil) || (cutoffCivil != nil && cellCivil < cutoffCivil!)
-                cells.append(
-                    UsageCalendarDayCell(
-                        id: id,
-                        dayStart: dayStart,
-                        weekIndex: weekIndex,
-                        weekdayIndex: weekdayIndex,
-                        requestCount: 0,
-                        totalTokens: 0,
-                        estimatedCostUSD: .zero,
-                        state: isOutside ? .outsideWindow : .empty
+                let targetState: UsageHeatmapCellState = isOutside ? .outsideWindow : .empty
+                let targetInWindow = !isOutside
+                if reusePreviousCells {
+                    let existing = cells[offset]
+                    if existing.requestCount == 0 {
+                        if existing.state != targetState
+                            || existing.inSelectedWindow != targetInWindow
+                            || existing.totalTokens != 0
+                            || existing.pricedRequestCount != 0
+                            || existing.unpricedRequestCount != 0
+                            || existing.costIntensityBucket != 0
+                            || existing.estimatedCostUSD != .zero {
+                            cells[offset] = UsageCalendarDayCell(
+                                id: existing.id,
+                                dayStart: existing.dayStart,
+                                weekIndex: weekIndex,
+                                weekdayIndex: weekdayIndex,
+                                requestCount: 0,
+                                totalTokens: 0,
+                                estimatedCostUSD: .zero,
+                                state: targetState,
+                                pricedRequestCount: 0,
+                                unpricedRequestCount: 0,
+                                costIntensityBucket: 0,
+                                inSelectedWindow: targetInWindow
+                            )
+                        }
+                    } else {
+                        let (y, m, d) = civilDateFromUnixDays(cellCivil)
+                        let id = formatISODate(year: y, month: m, day: d)
+                        let dayStart = localMidnightDate(
+                            forCivilDay: cellCivil,
+                            timeZone: tz,
+                            fixedOffsetSeconds: fixedOffsetSeconds
+                        )
+                        cells[offset] = UsageCalendarDayCell(
+                            id: id,
+                            dayStart: dayStart,
+                            weekIndex: weekIndex,
+                            weekdayIndex: weekdayIndex,
+                            requestCount: 0,
+                            totalTokens: 0,
+                            estimatedCostUSD: .zero,
+                            state: targetState,
+                            pricedRequestCount: 0,
+                            unpricedRequestCount: 0,
+                            costIntensityBucket: 0,
+                            inSelectedWindow: targetInWindow
+                        )
+                    }
+                } else {
+                    let (y, m, d) = civilDateFromUnixDays(cellCivil)
+                    let id = formatISODate(year: y, month: m, day: d)
+                    let dayStart = localMidnightDate(
+                        forCivilDay: cellCivil,
+                        timeZone: tz,
+                        fixedOffsetSeconds: fixedOffsetSeconds
                     )
-                )
+                    cells.append(
+                        UsageCalendarDayCell(
+                            id: id,
+                            dayStart: dayStart,
+                            weekIndex: weekIndex,
+                            weekdayIndex: weekdayIndex,
+                            requestCount: 0,
+                            totalTokens: 0,
+                            estimatedCostUSD: .zero,
+                            state: targetState,
+                            pricedRequestCount: 0,
+                            unpricedRequestCount: 0,
+                            costIntensityBucket: 0,
+                            inSelectedWindow: targetInWindow
+                        )
+                    )
+                }
             }
         }
 
@@ -6948,7 +8372,7 @@ public enum UsageAggregator {
         var longestStreak = 0
         var run = 0
         for i in 0...clampedTodayOffset {
-            if activeFlags[i] {
+            if cells[i].requestCount > 0 {
                 run += 1
                 if run > longestStreak { longestStreak = run }
             } else {
@@ -6958,15 +8382,15 @@ public enum UsageAggregator {
 
         var currentStreak = 0
         let streakAnchor: Int?
-        if activeFlags[clampedTodayOffset] {
+        if cells[clampedTodayOffset].requestCount > 0 {
             streakAnchor = clampedTodayOffset
-        } else if clampedTodayOffset > 0 && activeFlags[clampedTodayOffset - 1] {
+        } else if clampedTodayOffset > 0 && cells[clampedTodayOffset - 1].requestCount > 0 {
             streakAnchor = clampedTodayOffset - 1
         } else {
             streakAnchor = nil
         }
         if var cursor = streakAnchor {
-            while cursor >= 0 && activeFlags[cursor] {
+            while cursor >= 0 && cells[cursor].requestCount > 0 {
                 currentStreak += 1
                 cursor -= 1
             }
@@ -6984,6 +8408,447 @@ public enum UsageAggregator {
         )
     }
 
+    internal static func buildEmptyHistoricalRhythm(
+        referenceNow: Date,
+        calendar: Calendar = .current
+    ) -> UsageHistoricalRhythmSnapshot {
+        buildHistoricalRhythm(
+            matrixCells: [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168),
+            days: [],
+            timestampedTurnCount: 0,
+            windowBounds: WindowBoundsInfo.from(cutoffDate: nil, now: referenceNow, calendar: calendar),
+            referenceNow: referenceNow,
+            calendar: calendar
+        )
+    }
+
+    internal static func buildBaseWeekdayHourPairs(
+        matrixCells: [MatrixCellAccumulator]
+    ) -> BaseWeekdayHourPairs {
+        var pairReqs = [Int](repeating: 0, count: 84)
+        var pairPriced = [Int](repeating: 0, count: 84)
+        var pairUnpriced = [Int](repeating: 0, count: 84)
+        var pairTokens = [Int64](repeating: 0, count: 84)
+        var pairCosts = [Decimal](repeating: .zero, count: 84)
+        var maxPairTokens: Int64 = 0
+        var maxPairCostUSD: Decimal = .zero
+        var peakPairIdx = -1
+        var peakPairCost: Decimal = .zero
+        var peakPairReqs = 0
+
+        for weekday in 0..<7 {
+            for pairIdx in 0..<12 {
+                let h0 = weekday * 24 + pairIdx * 2
+                let h1 = h0 + 1
+                let a0 = matrixCells[h0]
+                let a1 = matrixCells[h1]
+                let req = a0.requestCount + a1.requestCount
+                let priced = a0.pricedRequestCount + a1.pricedRequestCount
+                let unpriced = a0.unpricedRequestCount + a1.unpricedRequestCount
+                let tokens = UsageTokenLimits.saturatingAdd(a0.totalTokens, a1.totalTokens)
+                var costSum = a0.totalCostUSD
+                costSum.add(a1.totalCostUSD)
+                let costDec = priced > 0 ? costSum.toDecimal() : .zero
+
+                let outIdx = weekday * 12 + pairIdx
+                pairReqs[outIdx] = req
+                pairPriced[outIdx] = priced
+                pairUnpriced[outIdx] = unpriced
+                pairTokens[outIdx] = tokens
+                pairCosts[outIdx] = costDec
+
+                if req > 0 {
+                    if priced > 0 && costDec > maxPairCostUSD {
+                        maxPairCostUSD = costDec
+                    }
+                    if tokens > maxPairTokens {
+                        maxPairTokens = tokens
+                        peakPairIdx = outIdx
+                        peakPairCost = costDec
+                        peakPairReqs = req
+                    } else if tokens == maxPairTokens && peakPairIdx >= 0 {
+                        if costDec > peakPairCost || (costDec == peakPairCost && req > peakPairReqs) {
+                            peakPairIdx = outIdx
+                            peakPairCost = costDec
+                            peakPairReqs = req
+                        }
+                    }
+                }
+            }
+        }
+
+        var pairCells: [UsageWeekdayHourPairCell] = []
+        pairCells.reserveCapacity(84)
+        for weekday in 0..<7 {
+            for pairIdx in 0..<12 {
+                let idx = weekday * 12 + pairIdx
+                let req = pairReqs[idx]
+                let priced = pairPriced[idx]
+                let unpriced = pairUnpriced[idx]
+                let tokens = pairTokens[idx]
+                let costDec = pairCosts[idx]
+                let state: UsageHeatmapCellState
+                let costBucket: Int
+                if req > 0 {
+                    let bucket = max(1, intensityBucket(tokens: tokens, maxTokens: maxPairTokens))
+                    state = .active(intensityBucket: bucket)
+                    costBucket = costIntensityBucket(costUSD: costDec, maxCostUSD: maxPairCostUSD, pricedCount: priced)
+                } else {
+                    state = .empty
+                    costBucket = 0
+                }
+                pairCells.append(
+                    UsageWeekdayHourPairCell(
+                        weekdayIndex: weekday,
+                        hourPairStart: pairIdx * 2,
+                        requestCount: req,
+                        pricedRequestCount: priced,
+                        unpricedRequestCount: unpriced,
+                        totalTokens: tokens,
+                        estimatedCostUSD: costDec,
+                        state: state,
+                        costIntensityBucket: costBucket,
+                        inSelectedWindow: true
+                    )
+                )
+            }
+        }
+        let peakPairID: String? = peakPairIdx >= 0
+            ? pairCells[peakPairIdx].id
+            : nil
+        return BaseWeekdayHourPairs(
+            cells: pairCells,
+            peakPairID: peakPairID,
+            maxPairTokens: maxPairTokens,
+            maxPairCostUSD: maxPairCostUSD
+        )
+    }
+
+    internal static func resliceHistoricalRhythm(
+        reusing previous: UsageHistoricalRhythmSnapshot,
+        catalogs: SlotCatalogs,
+        cutoffDate: Date?,
+        now: Date
+    ) -> UsageHistoricalRhythmSnapshot {
+        let nowComps = catalogs.calendar.dateComponents([.year, .month, .day], from: now)
+        let todayYear = nowComps.year ?? 1970
+        let todayMonth = nowComps.month ?? 1
+        let todayDay = nowComps.day ?? 1
+        let todayCivil = unixDaysFromCivilDate(year: todayYear, month: todayMonth, day: todayDay)
+        let todayDayID = formatISODate(year: todayYear, month: todayMonth, day: todayDay)
+        let windowBounds = WindowBoundsInfo.from(cutoffDate: cutoffDate, now: now, calendar: catalogs.calendar)
+        let todayWeekdayMon0 = weekdayMon0FromUnixDays(todayCivil)
+        let currentWeekMondayCivil = todayCivil - Int64(todayWeekdayMon0)
+        let calStartCivil = currentWeekMondayCivil - Int64((UsageHistoricalRhythmSnapshot.calendarWeekCount - 1) * 7)
+        let tz = catalogs.calendar.timeZone
+        let calStartApprox = Date(timeIntervalSince1970: Double(calStartCivil) * 86_400.0)
+        let fixedOffsetSeconds = fixedOffsetIfKnownUTC(tz, referenceNow: now, approxAfter: calStartApprox)
+        let expectedCalStart = localMidnightDate(
+            forCivilDay: calStartCivil,
+            timeZone: tz,
+            fixedOffsetSeconds: fixedOffsetSeconds
+        )
+
+        if previous.referenceDayID == todayDayID,
+           previous.timestampedTurnCount == catalogs.allHistoryTimestampedTurnCount,
+           previous.weekdayHourPairs.count == UsageHistoricalRhythmSnapshot.pairMatrixCellCount,
+           previous.calendar12Weeks.count == UsageHistoricalRhythmSnapshot.calendarCellCount,
+           previous.calendar12Weeks.first?.dayStart == expectedCalStart {
+            let pairCells: [UsageWeekdayHourPairCell]
+            if windowBounds.restrictHours {
+                var maskLow: UInt64 = 0
+                var maskHigh: UInt32 = 0
+                if let sH = windowBounds.startHourTotal,
+                   let eH = windowBounds.endHourTotalInclusive,
+                   sH <= eH {
+                    let cappedEnd = min(eH, sH + 167)
+                    var h = sH
+                    while h <= cappedEnd {
+                        let dayCivil = floorDiv(h, 24)
+                        let wd = weekdayMon0FromUnixDays(dayCivil)
+                        let hr = Int(h - dayCivil * 24)
+                        let bitIdx = wd * 12 + (hr / 2)
+                        if bitIdx < 64 {
+                            maskLow |= (UInt64(1) &<< bitIdx)
+                        } else {
+                            maskHigh |= (UInt32(1) &<< (bitIdx - 64))
+                        }
+                        h += 1
+                    }
+                }
+                var updated = previous.weekdayHourPairs
+                for idx in 0..<84 {
+                    let flag: Bool = idx < 64
+                        ? (maskLow & (UInt64(1) &<< idx)) != 0
+                        : (maskHigh & (UInt32(1) &<< (idx - 64))) != 0
+                    if updated[idx].inSelectedWindow != flag {
+                        updated[idx] = updated[idx].withInSelectedWindow(flag)
+                    }
+                }
+                pairCells = updated
+            } else {
+                pairCells = catalogs.baseWeekdayHourPairs.cells
+            }
+
+            var calendarCells = previous.calendar12Weeks
+            for offset in 0..<UsageHistoricalRhythmSnapshot.calendarCellCount {
+                let cellCivil = calStartCivil + Int64(offset)
+                let inWindow: Bool = {
+                    if cellCivil > todayCivil { return false }
+                    if let s = windowBounds.startCivil, cellCivil < s { return false }
+                    if let e = windowBounds.endCivilInclusive, cellCivil > e { return false }
+                    return true
+                }()
+                if calendarCells[offset].inSelectedWindow != inWindow {
+                    calendarCells[offset] = calendarCells[offset].withInSelectedWindow(inWindow)
+                }
+            }
+
+            return UsageHistoricalRhythmSnapshot(
+                weekdayHourPairs: pairCells,
+                calendar12Weeks: calendarCells,
+                activeDayCount12Weeks: previous.activeDayCount12Weeks,
+                currentStreakDays: previous.currentStreakDays,
+                longestStreakDays: previous.longestStreakDays,
+                peakDayID12Weeks: previous.peakDayID12Weeks,
+                maxDayTokens12Weeks: previous.maxDayTokens12Weeks,
+                maxDayCostUSD12Weeks: previous.maxDayCostUSD12Weeks,
+                peakPairID: previous.peakPairID,
+                maxPairTokens: previous.maxPairTokens,
+                maxPairCostUSD: previous.maxPairCostUSD,
+                timestampedTurnCount: previous.timestampedTurnCount,
+                referenceDayID: previous.referenceDayID
+            )
+        }
+
+        return buildHistoricalRhythm(
+            matrixCells: catalogs.allHistoryMatrixCells,
+            days: catalogs.allHistoryDays,
+            timestampedTurnCount: catalogs.allHistoryTimestampedTurnCount,
+            windowBounds: windowBounds,
+            basePairs: catalogs.baseWeekdayHourPairs,
+            referenceNow: now,
+            calendar: catalogs.calendar
+        )
+    }
+
+    internal static func buildHistoricalRhythm(
+        matrixCells: [MatrixCellAccumulator],
+        days: [HistoricalDayRecord],
+        timestampedTurnCount: Int,
+        windowBounds: WindowBoundsInfo,
+        basePairs: BaseWeekdayHourPairs? = nil,
+        referenceNow: Date,
+        calendar: Calendar
+    ) -> UsageHistoricalRhythmSnapshot {
+        // 1. 7×12 2-hour weekday matrix over full history
+        let resolvedBase = basePairs ?? buildBaseWeekdayHourPairs(matrixCells: matrixCells)
+        let pairCells: [UsageWeekdayHourPairCell]
+        if windowBounds.restrictHours {
+            var pairMask = [Bool](repeating: false, count: 84)
+            if let sH = windowBounds.startHourTotal,
+               let eH = windowBounds.endHourTotalInclusive,
+               sH <= eH {
+                let cappedEnd = min(eH, sH + 167)
+                var h = sH
+                while h <= cappedEnd {
+                    let dayCivil = floorDiv(h, 24)
+                    let wd = weekdayMon0FromUnixDays(dayCivil)
+                    let hr = Int(h - dayCivil * 24)
+                    pairMask[wd * 12 + (hr / 2)] = true
+                    h += 1
+                }
+            }
+            var updated = resolvedBase.cells
+            for idx in 0..<84 where !pairMask[idx] {
+                updated[idx] = updated[idx].withInSelectedWindow(false)
+            }
+            pairCells = updated
+        } else {
+            pairCells = resolvedBase.cells
+        }
+        let maxPairTokens = resolvedBase.maxPairTokens
+        let maxPairCostUSD = resolvedBase.maxPairCostUSD
+        let peakPairID = resolvedBase.peakPairID
+
+        // 2. 12-week (84-day) Monday-to-Sunday calendar heatmap over full history
+        let nowComps = calendar.dateComponents([.year, .month, .day], from: referenceNow)
+        let todayYear = nowComps.year ?? 1970
+        let todayMonth = nowComps.month ?? 1
+        let todayDay = nowComps.day ?? 1
+        let todayCivil = unixDaysFromCivilDate(year: todayYear, month: todayMonth, day: todayDay)
+        let todayDayID = formatISODate(year: todayYear, month: todayMonth, day: todayDay)
+        let todayWeekdayMon0 = weekdayMon0FromUnixDays(todayCivil)
+        let currentWeekMondayCivil = todayCivil - Int64(todayWeekdayMon0)
+        let totalDays = UsageHistoricalRhythmSnapshot.calendarCellCount // 84
+        let calStartCivil = currentWeekMondayCivil - Int64((UsageHistoricalRhythmSnapshot.calendarWeekCount - 1) * 7)
+        let todayOffset = Int(todayCivil - calStartCivil) // 77...83
+
+        var dayIdxByOffset = [Int](repeating: -1, count: totalDays)
+        var maxDayTokens: Int64 = 0
+        var maxDayCostUSD: Decimal = .zero
+        var peakDayOffset = -1
+        var peakDayCost: Decimal = .zero
+        var peakDayReqs = 0
+
+        for idx in days.indices {
+            let rec = days[idx]
+            let offset = rec.civilDayNumber - calStartCivil
+            guard offset >= 0 && offset < Int64(totalDays) else { continue }
+            let intOffset = Int(offset)
+            dayIdxByOffset[intOffset] = idx
+            if rec.requestCount > 0 {
+                let cDec = rec.pricedRequestCount > 0 ? rec.totalCostUSD.toDecimal() : .zero
+                if rec.pricedRequestCount > 0 && cDec > maxDayCostUSD {
+                    maxDayCostUSD = cDec
+                }
+                if rec.totalTokens > maxDayTokens {
+                    maxDayTokens = rec.totalTokens
+                    peakDayOffset = intOffset
+                    peakDayCost = cDec
+                    peakDayReqs = rec.requestCount
+                } else if rec.totalTokens == maxDayTokens && peakDayOffset >= 0 {
+                    if cDec > peakDayCost
+                        || (cDec == peakDayCost && rec.requestCount > peakDayReqs)
+                        || (cDec == peakDayCost && rec.requestCount == peakDayReqs && intOffset < peakDayOffset) {
+                        peakDayOffset = intOffset
+                        peakDayCost = cDec
+                        peakDayReqs = rec.requestCount
+                    }
+                }
+            }
+        }
+
+        let tz = calendar.timeZone
+        let windowStartApprox = Date(timeIntervalSince1970: Double(calStartCivil) * 86_400.0)
+        let fixedOffsetSeconds: Double? = tz.nextDaylightSavingTimeTransition(after: windowStartApprox) == nil
+            ? Double(tz.secondsFromGMT(for: referenceNow))
+            : nil
+
+        var calendarCells: [UsageCalendarDayCell] = []
+        calendarCells.reserveCapacity(totalDays)
+        var activeFlags = [Bool](repeating: false, count: totalDays)
+        var activeDayCount = 0
+        var peakDayID: String? = nil
+
+        for offset in 0..<totalDays {
+            let cellCivil = calStartCivil + Int64(offset)
+            let weekIndex = offset / 7
+            let weekdayIndex = offset % 7
+            let inWindow: Bool = {
+                if cellCivil > todayCivil { return false }
+                if let s = windowBounds.startCivil, cellCivil < s { return false }
+                if let e = windowBounds.endCivilInclusive, cellCivil > e { return false }
+                return true
+            }()
+            let recIdx = dayIdxByOffset[offset]
+            if recIdx >= 0 {
+                let rec = days[recIdx]
+                let state: UsageHeatmapCellState
+                let costDec: Decimal
+                let costBucket: Int
+                if rec.requestCount > 0 {
+                    activeFlags[offset] = true
+                    activeDayCount += 1
+                    let bucket = max(1, intensityBucket(tokens: rec.totalTokens, maxTokens: maxDayTokens))
+                    state = .active(intensityBucket: bucket)
+                    costDec = rec.pricedRequestCount > 0 ? rec.totalCostUSD.toDecimal() : .zero
+                    costBucket = costIntensityBucket(costUSD: costDec, maxCostUSD: maxDayCostUSD, pricedCount: rec.pricedRequestCount)
+                    if offset == peakDayOffset {
+                        peakDayID = rec.dayKey
+                    }
+                } else {
+                    state = (cellCivil > todayCivil) ? .outsideWindow : .empty
+                    costDec = .zero
+                    costBucket = 0
+                }
+                calendarCells.append(
+                    UsageCalendarDayCell(
+                        id: rec.dayKey,
+                        dayStart: rec.dayStart,
+                        weekIndex: weekIndex,
+                        weekdayIndex: weekdayIndex,
+                        requestCount: rec.requestCount,
+                        totalTokens: rec.totalTokens,
+                        estimatedCostUSD: costDec,
+                        state: state,
+                        pricedRequestCount: rec.pricedRequestCount,
+                        unpricedRequestCount: rec.unpricedRequestCount,
+                        costIntensityBucket: costBucket,
+                        inSelectedWindow: inWindow
+                    )
+                )
+            } else {
+                let (y, m, d) = civilDateFromUnixDays(cellCivil)
+                let id = formatISODate(year: y, month: m, day: d)
+                let dayStart = localMidnightDate(
+                    forCivilDay: cellCivil,
+                    timeZone: tz,
+                    fixedOffsetSeconds: fixedOffsetSeconds
+                )
+                calendarCells.append(
+                    UsageCalendarDayCell(
+                        id: id,
+                        dayStart: dayStart,
+                        weekIndex: weekIndex,
+                        weekdayIndex: weekdayIndex,
+                        requestCount: 0,
+                        totalTokens: 0,
+                        estimatedCostUSD: .zero,
+                        state: (cellCivil > todayCivil) ? .outsideWindow : .empty,
+                        pricedRequestCount: 0,
+                        unpricedRequestCount: 0,
+                        costIntensityBucket: 0,
+                        inSelectedWindow: inWindow
+                    )
+                )
+            }
+        }
+
+        let clampedTodayOffset = min(max(todayOffset, 0), totalDays - 1)
+        var longestStreak = 0
+        var run = 0
+        for i in 0...clampedTodayOffset {
+            if activeFlags[i] {
+                run += 1
+                if run > longestStreak { longestStreak = run }
+            } else {
+                run = 0
+            }
+        }
+        var currentStreak = 0
+        let streakAnchor: Int?
+        if activeFlags[clampedTodayOffset] {
+            streakAnchor = clampedTodayOffset
+        } else if clampedTodayOffset > 0 && activeFlags[clampedTodayOffset - 1] {
+            streakAnchor = clampedTodayOffset - 1
+        } else {
+            streakAnchor = nil
+        }
+        if var cursor = streakAnchor {
+            while cursor >= 0 && activeFlags[cursor] {
+                currentStreak += 1
+                cursor -= 1
+            }
+        }
+
+        return UsageHistoricalRhythmSnapshot(
+            weekdayHourPairs: pairCells,
+            calendar12Weeks: calendarCells,
+            activeDayCount12Weeks: activeDayCount,
+            currentStreakDays: currentStreak,
+            longestStreakDays: longestStreak,
+            peakDayID12Weeks: peakDayID,
+            maxDayTokens12Weeks: maxDayTokens,
+            maxDayCostUSD12Weeks: maxDayCostUSD,
+            peakPairID: peakPairID,
+            maxPairTokens: maxPairTokens,
+            maxPairCostUSD: maxPairCostUSD,
+            timestampedTurnCount: timestampedTurnCount,
+            referenceDayID: todayDayID
+        )
+    }
+
     /// Computes passive local rolling 5-hour burn rate from pre-sorted `epochHours` in a single
     /// zero-Dictionary O(H) pass. Disjoint 5h historical blocks prevent 1 burst from fabricating
     /// multiple baseline samples; requires `>= 3` disjoint historical blocks to emit `.calibrated`.
@@ -6991,8 +8856,17 @@ public enum UsageAggregator {
         now: Date,
         epochHours: [EpochHourRecord]
     ) -> UsageBurnRateState {
+        computeRolling5hBurnRateWithDetail(now: now, epochHours: epochHours).state
+    }
+
+    /// Computes both `UsageBurnRateState` and C4/B5 `UsageBurnRateDetail` (priced/unpriced isolation +
+    /// strictly fully-priced `>= 3` historical 5h block `p90CostUSD` with fail-closed `isAboveP90Cost`).
+    internal static func computeRolling5hBurnRateWithDetail(
+        now: Date,
+        epochHours: [EpochHourRecord]
+    ) -> (state: UsageBurnRateState, detail: UsageBurnRateDetail) {
         guard !epochHours.isEmpty else {
-            return .unavailable
+            return (.unavailable, .unavailable)
         }
 
         let nowHour = epochHourIndex(for: now)
@@ -7000,13 +8874,36 @@ public enum UsageAggregator {
 
         var hasNonFutureData = false
         var windowRequests = 0
+        var windowPricedRequests = 0
+        var windowUnpricedRequests = 0
         var windowTokens: Int64 = 0
         var windowCost = FastDecimalSum()
 
+        let estBlockCount = max(1, epochHours.count / 5 + 1)
         var historicalBlockTokens: [Int64] = []
+        historicalBlockTokens.reserveCapacity(estBlockCount)
+        var historicalFullyPricedCosts: [Double] = []
+        historicalFullyPricedCosts.reserveCapacity(estBlockCount)
         var activeBlockID: Int64 = Int64.min
         var activeBlockTokens: Int64 = 0
+        var activeBlockPricedRequests = 0
+        var activeBlockUnpricedRequests = 0
+        var activeBlockCost = FastDecimalSum()
         var hasActiveBlock = false
+
+        @inline(__always)
+        func flushActiveHistoricalBlock() {
+            guard hasActiveBlock else { return }
+            if activeBlockTokens > 0 {
+                historicalBlockTokens.append(activeBlockTokens)
+            }
+            if activeBlockPricedRequests > 0 && activeBlockUnpricedRequests == 0 {
+                let blockCostD = activeBlockCost.toDoubleFast()
+                if blockCostD.isFinite && blockCostD >= 0 {
+                    historicalFullyPricedCosts.append(blockCostD)
+                }
+            }
+        }
 
         for rec in epochHours {
             let h = rec.hourEpochIndex
@@ -7018,35 +8915,38 @@ public enum UsageAggregator {
 
             if h >= currentWindowStart {
                 windowRequests += rec.requestCount
+                windowPricedRequests += rec.pricedRequestCount
+                windowUnpricedRequests += rec.unpricedRequestCount
                 windowTokens = UsageTokenLimits.saturatingAdd(windowTokens, rec.totalTokens)
                 windowCost.add(rec.totalCostUSD)
             } else {
                 let blockID = floorDiv(h - currentWindowStart, 5)
                 if hasActiveBlock && blockID == activeBlockID {
                     activeBlockTokens = UsageTokenLimits.saturatingAdd(activeBlockTokens, rec.totalTokens)
+                    activeBlockPricedRequests += rec.pricedRequestCount
+                    activeBlockUnpricedRequests += rec.unpricedRequestCount
+                    activeBlockCost.add(rec.totalCostUSD)
                 } else {
-                    if hasActiveBlock && activeBlockTokens > 0 {
-                        historicalBlockTokens.append(activeBlockTokens)
-                    }
+                    flushActiveHistoricalBlock()
                     activeBlockID = blockID
                     activeBlockTokens = rec.totalTokens
+                    activeBlockPricedRequests = rec.pricedRequestCount
+                    activeBlockUnpricedRequests = rec.unpricedRequestCount
+                    activeBlockCost = rec.totalCostUSD
                     hasActiveBlock = true
                 }
             }
         }
-
-        if hasActiveBlock && activeBlockTokens > 0 {
-            historicalBlockTokens.append(activeBlockTokens)
-        }
+        flushActiveHistoricalBlock()
 
         guard hasNonFutureData else {
-            return .unavailable
+            return (.unavailable, .unavailable)
         }
 
         let historicalWindowCount = historicalBlockTokens.count
         var historicalP90: Int64? = nil
         var historicalPeak: Int64? = nil
-        if historicalWindowCount >= 3 {
+        if historicalWindowCount >= UsageDiagnosticThresholds.minHistoricalBlocksForP90 {
             historicalBlockTokens.sort()
             let peak = historicalBlockTokens[historicalWindowCount - 1]
             let pos = 0.90 * Double(historicalWindowCount - 1)
@@ -7066,11 +8966,32 @@ public enum UsageAggregator {
             historicalPeak = peak
         }
 
+        let fullyPricedWindowCount = historicalFullyPricedCosts.count
+        var p90CostUSD: Double? = nil
+        var peakCostUSD: Double? = nil
+        if fullyPricedWindowCount >= UsageDiagnosticThresholds.minHistoricalBlocksForP90 {
+            historicalFullyPricedCosts.sort()
+            peakCostUSD = historicalFullyPricedCosts[fullyPricedWindowCount - 1]
+            p90CostUSD = percentile(historicalFullyPricedCosts, q: 0.90)
+        }
+
         guard windowRequests > 0, windowTokens > 0 else {
-            return .quiet(
+            let quietState = UsageBurnRateState.quiet(
                 historicalP90Tokens: historicalP90,
                 historicalWindowCount: historicalWindowCount
             )
+            let quietDetail = UsageBurnRateDetail(
+                pricedRequestCount: 0,
+                unpricedRequestCount: 0,
+                windowCostUSD: nil,
+                costPerHourUSD: nil,
+                historicalFullyPricedWindowCount: fullyPricedWindowCount,
+                p90CostUSD: p90CostUSD,
+                peakCostUSD: peakCostUSD,
+                ratioToP90Cost: nil,
+                isAboveP90Cost: false
+            )
+            return (quietState, quietDetail)
         }
 
         let windowCostDec = windowCost.toDecimal()
@@ -7101,7 +9022,7 @@ public enum UsageAggregator {
             baseline = .insufficientHistory(observedWindows: historicalWindowCount)
         }
 
-        return .active(
+        let activeState = UsageBurnRateState.active(
             windowTokens: windowTokens,
             windowCostUSD: windowCostDec,
             requestCount: windowRequests,
@@ -7109,5 +9030,39 @@ public enum UsageAggregator {
             costPerHourUSD: scaledCostPerHour,
             baseline: baseline
         )
+
+        // C4 & B5 Fail-Closed cost detail:
+        // - Completely unpriced current window -> windowCostUSD = nil (never report $0.00).
+        // - Any unpriced turn in current window -> ratioToP90Cost = nil, isAboveP90Cost = false.
+        let detailWindowCost: Decimal? = windowPricedRequests > 0 ? windowCostDec : nil
+        let detailCostPerHour: Decimal? = windowPricedRequests > 0 ? scaledCostPerHour : nil
+        let ratioToP90Cost: Double?
+        let isAboveP90Cost: Bool
+        if windowUnpricedRequests == 0,
+           windowPricedRequests > 0,
+           let p90Cost = p90CostUSD,
+           p90Cost > 0 {
+            let currentCostDouble = decimalToDouble(windowCostDec)
+            let ratio = currentCostDouble / p90Cost
+            ratioToP90Cost = ratio.isFinite ? ratio : nil
+            isAboveP90Cost = currentCostDouble > p90Cost
+        } else {
+            ratioToP90Cost = nil
+            isAboveP90Cost = false
+        }
+
+        let detail = UsageBurnRateDetail(
+            pricedRequestCount: windowPricedRequests,
+            unpricedRequestCount: windowUnpricedRequests,
+            windowCostUSD: detailWindowCost,
+            costPerHourUSD: detailCostPerHour,
+            historicalFullyPricedWindowCount: fullyPricedWindowCount,
+            p90CostUSD: p90CostUSD,
+            peakCostUSD: peakCostUSD,
+            ratioToP90Cost: ratioToP90Cost,
+            isAboveP90Cost: isAboveP90Cost
+        )
+
+        return (activeState, detail)
     }
 }

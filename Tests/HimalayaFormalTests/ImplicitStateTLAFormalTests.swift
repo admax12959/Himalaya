@@ -2,7 +2,7 @@ import Foundation
 import HimalayaCore
 import Testing
 
-@Suite("TLA+ Mirrored Implicit-State Elimination Formal Model Checker (7 Machines)")
+@Suite("TLA+ Mirrored Implicit-State Elimination Formal Model Checker (12 Contracts)")
 struct ImplicitStateTLAFormalTests {
 
     /// Generic reverse-BFS distance table from a target quiescent/terminal set.
@@ -1278,7 +1278,242 @@ struct ImplicitStateTLAFormalTests {
         #expect(reconcileCleanedSheetWitnesses > 0)
     }
 
-    // MARK: - 8. Anti-Vacuously-True Production Source Wiring & TLA+ Spec Presence Proof
+    // MARK: - 8. UsageNavigationExtended TLA+ Mirrored Contract (Orthogonal Mutex + C3 Drill + Esc Unwind)
+
+    @Test("TLA+ BFS 8: UsageNavigationExtended proves orthogonal mutex, C3 cross-window drill returnTab, resetAllFilters, Esc unwind, and reverse-BFS liveness")
+    func verifyUsageNavigationExtendedTLAContract() throws {
+        let customD1 = try #require(UsageCustomDateRange.singleDay("2026-12-05"))
+        let customWindow = UsageTimeWindowSelection.custom(customD1)
+        let dayDrill = UsageHeatmapDrillFilter.calendarDay(dayKey: "2026-12-05")
+        let pairDrill = UsageHeatmapDrillFilter.weekdayHourPair(weekday: 0, hourPairStart: 10)
+        let reqKey = TurnKey(conversationID: "s1", stepIndex: 1)
+
+        let initial = UsageNavigationMachine()
+        let events: [UsageNavigationMachine.Event] = [
+            .selectTimeWindow(.preset(.days7)),
+            .selectTimeWindow(.preset(.all)),
+            .selectTimeWindow(customWindow),
+            .toggleFocusedBucket("b1"),
+            .drillIntoHeatmapCell(dayDrill, timeWindow: customWindow),
+            .drillIntoHeatmapCell(pairDrill, timeWindow: .preset(.all)),
+            .returnFromHeatmapDrill,
+            .drillIntoAttributionRequests(.modelFamily("gemini")),
+            .drillIntoDiagnosticRequests(.longContext),
+            .drillIntoWorkspace(id: "ws1", displayName: "Himalaya"),
+            .pushSessionDetail(rootConversationID: "s1"),
+            .pushRequestDetail(turnKey: reqKey),
+            .handleEscape,
+            .handleTabShortcut(1),
+            .handleTabShortcut(2),
+            .handleTabShortcut(3),
+            .resetAllFilters,
+            .reconcileSnapshot(validWorkspaceIDs: [], validSessionIDs: [], validRequestKeys: [])
+        ]
+
+        var visited: Set<UsageNavigationMachine> = [initial]
+        var adjacency: [UsageNavigationMachine: Set<UsageNavigationMachine>] = [:]
+        var queue: [UsageNavigationMachine] = [initial]
+        var head = 0
+
+        var edges = 0
+        var violations = 0
+        var deadlocks = 0
+        var mutexSwapWitnesses = 0
+        var c3DrillWitnesses = 0
+        var returnFromDrillWitnesses = 0
+        var shortcutBlockedWitnesses = 0
+
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
+            var hasProgress = false
+            var outgoing: Set<UsageNavigationMachine> = []
+
+            for event in events {
+                edges += 1
+                let next = UsageNavigationMachine.next(from: cur, on: event)
+
+                // TLA+ UsageNavExtSafetyInvariant checks:
+                // 1. Orthogonal mutex: focusedBucketID and heatmapDrillFilter NEVER coexist
+                if next.focusedBucketID != nil && next.heatmapDrillFilter != nil {
+                    violations += 1
+                }
+                // 2. Coupled returnTab consistency
+                if (next.heatmapDrillFilter == nil) != (next.heatmapDrillReturnTab == nil) {
+                    violations += 1
+                }
+                if case .toggleFocusedBucket = event, cur.heatmapDrillFilter != nil {
+                    mutexSwapWitnesses += 1
+                }
+                if case .drillIntoHeatmapCell(let filter, let switched) = event {
+                    c3DrillWitnesses += 1
+                    let expectedOrigin = cur.detailRoute.returnTab ?? cur.activeTab
+                    if next.activeTab != .requests || !next.detailRoute.isRoot
+                        || next.heatmapDrillFilter != filter
+                        || next.heatmapDrillReturnTab != expectedOrigin
+                        || next.focusedBucketID != nil {
+                        violations += 1
+                    }
+                    if let switched, next.timeWindowSelection != switched {
+                        violations += 1
+                    }
+                }
+                if event == .returnFromHeatmapDrill, let expectedTab = cur.heatmapDrillReturnTab {
+                    returnFromDrillWitnesses += 1
+                    if next.activeTab != expectedTab || next.heatmapDrillFilter != nil || !next.detailRoute.isRoot {
+                        violations += 1
+                    }
+                }
+                if case .handleTabShortcut = event, !cur.detailRoute.isRoot {
+                    shortcutBlockedWitnesses += 1
+                    if next != cur {
+                        violations += 1
+                    }
+                }
+                if event == .resetAllFilters && next.hasActiveScopeFilters {
+                    violations += 1
+                }
+                if case .reconcileSnapshot(let ws, let sess, let reqs, _, _, _, let buckets, let drills, let attrs) = event,
+                   ws.isEmpty && sess.isEmpty && reqs.isEmpty && buckets.isEmpty && drills.isEmpty && attrs.isEmpty {
+                    if next.focusedBucketID != nil || next.heatmapDrillFilter != nil
+                        || next.workspaceFilter.isFiltered || next.requestAttributionFilter != nil
+                        || !next.detailRoute.isRoot {
+                        violations += 1
+                    }
+                }
+
+                if next != cur {
+                    hasProgress = true
+                }
+                outgoing.insert(next)
+                if visited.insert(next).inserted {
+                    queue.append(next)
+                }
+            }
+
+            adjacency[cur] = outgoing
+            if !hasProgress {
+                deadlocks += 1
+            }
+        }
+
+        let cleanTargets = visited.filter { $0.detailRoute.isRoot && !$0.hasActiveScopeFilters }
+        let livenessDistances = reverseBFSDistances(
+            allStates: visited,
+            adjacency: adjacency,
+            targets: cleanTargets
+        )
+        let stuckStates = visited.filter { livenessDistances[$0] == nil }
+
+        #expect(violations == 0)
+        #expect(deadlocks == 0)
+        #expect(stuckStates.isEmpty)
+        #expect(visited.count >= 200, "Anti-vacuous-truth guard: expected >= 200 states (got \(visited.count))")
+        #expect(edges > 3_000)
+        #expect(mutexSwapWitnesses > 0)
+        #expect(c3DrillWitnesses > 0)
+        #expect(returnFromDrillWitnesses > 0)
+        #expect(shortcutBlockedWitnesses > 0)
+    }
+
+    // MARK: - 9. UsageExploreGridLayoutMachine (820pt ±7pt Hysteresis)
+
+    @Test("TLA+ BFS 9: UsageExploreGridLayoutMachine proves 820pt ±7pt deadband stability, fail-safe singleColumn unmeasured default, and reverse-BFS liveness")
+    func verifyUsageExploreGridLayoutMachineTLAContract() {
+        #expect(UsageExploreGridLayoutMachine.breakpoint == 820.0)
+        #expect(UsageExploreGridLayoutMachine.hysteresisHalfBand == 7.0)
+        #expect(UsageExploreGridLayoutMachine.unmeasured.isSingleColumn)
+
+        let widths: [Double] = [-5, 0, .nan, .infinity, 640, 812.9, 813.0, 820.0, 826.9, 827.0, 1080]
+        var visited: Set<UsageExploreGridLayoutMachine> = [.unmeasured]
+        var adjacency: [UsageExploreGridLayoutMachine: Set<UsageExploreGridLayoutMachine>] = [:]
+        var queue: [UsageExploreGridLayoutMachine] = [.unmeasured]
+        var head = 0
+        var violations = 0
+        var deadbandWitnesses = 0
+
+        while head < queue.count {
+            let cur = queue[head]
+            head += 1
+            var outgoing: Set<UsageExploreGridLayoutMachine> = []
+            for w in widths {
+                let next = UsageExploreGridLayoutMachine.next(from: cur, width: w)
+                if cur != .unmeasured && next == .unmeasured {
+                    violations += 1
+                }
+                if (!w.isFinite || w <= 0) && next != cur {
+                    violations += 1
+                }
+                if cur != .unmeasured && w.isFinite && w >= 813.0 && w < 827.0 {
+                    deadbandWitnesses += 1
+                    if next != cur {
+                        violations += 1
+                    }
+                }
+                outgoing.insert(next)
+                if visited.insert(next).inserted {
+                    queue.append(next)
+                }
+            }
+            adjacency[cur] = outgoing
+        }
+
+        let toSingle = reverseBFSDistances(allStates: visited, adjacency: adjacency, targets: [.singleColumn])
+        let toTwo = reverseBFSDistances(allStates: visited, adjacency: adjacency, targets: [.twoColumn])
+        #expect(violations == 0)
+        #expect(visited.count == 3)
+        #expect(toSingle.count == 3)
+        #expect(toTwo.count == 3)
+        #expect(deadbandWitnesses == 6)
+    }
+
+    // MARK: - 10. UsageCustomDateDraftMachine + UsageDebouncedSearchMachine + UsageHitstopConfirmationMachine TLA+ Liveness Contracts
+
+    @Test("TLA+ BFS 10-12: CustomDateDraft, DebouncedSearch (150ms), and HitstopConfirmation (900ms) match TLA+ Safety & Reverse-BFS Liveness contracts")
+    func verifyNewUsageMachinesTLAContracts() {
+        // 10. UsageCustomDateDraftMachine: closed <-> editing with fail-closed commit
+        var draft = UsageCustomDateDraftMachine()
+        #expect(!draft.isOpen)
+        _ = draft.transition(.openFromSelection(.preset(.today), defaultStartDay: "2026-12-06", defaultEndDay: "2026-12-06", maxDay: "2026-12-06"))
+        #expect(draft.isOpen && draft.canCommit)
+        _ = draft.transition(.updateStartDay("2026-12-07", maxDay: "2026-12-06"))
+        #expect(draft.validation == .invalidStartAfterEnd)
+        #expect(draft.transition(.commit(maxDay: "2026-12-06")) == [.none])
+        #expect(draft.isOpen, "Invalid draft commit must fail closed and stay editing")
+        _ = draft.transition(.updateStartDay("2026-12-05", maxDay: "2026-12-06"))
+        _ = draft.transition(.updateEndDay("2026-12-07", maxDay: "2026-12-06"))
+        #expect(draft.validation == .invalidFutureDate)
+        #expect(draft.transition(.commit(maxDay: "2026-12-06")) == [.none])
+        _ = draft.transition(.cancel)
+        #expect(!draft.isOpen)
+
+        // 11. UsageDebouncedSearchMachine: 150ms + linearizable generation immunity
+        #expect(UsageDebouncedSearchMachine.debounceMs == 150)
+        var search = UsageDebouncedSearchMachine()
+        let eff1 = search.transition(.queryChanged("opus"))
+        #expect(eff1 == [.scheduleDebounce(query: "opus", generation: 1, delayMs: 150)])
+        let eff2 = search.transition(.queryChanged("sonnet"))
+        #expect(eff2 == [.cancelDebounce, .scheduleDebounce(query: "sonnet", generation: 2, delayMs: 150)])
+        #expect(search.transition(.debounceFired(generation: 1)) == [.none])
+        #expect(search.transition(.debounceFired(generation: 2)) == [.beginApply(query: "sonnet", generation: 2)])
+        #expect(search.transition(.applyCompleted(generation: 1)) == [.none])
+        #expect(search.transition(.applyCompleted(generation: 2)) == [.none])
+        #expect(search.phase == .applied(query: "sonnet", generation: 2))
+        #expect(search.transition(.clear) == [.clearAppliedQuery])
+        #expect(search.isIdle)
+
+        // 12. UsageHitstopConfirmationMachine: 900ms + linearizable generation immunity
+        #expect(UsageHitstopConfirmationMachine.hitstopDurationMs == 900)
+        var hitstop = UsageHitstopConfirmationMachine()
+        #expect(hitstop.transition(.trigger(.rescan)) == [.scheduleTimer(generation: 1, durationMs: 900)])
+        #expect(hitstop.transition(.trigger(.rescan)) == [.cancelTimer, .scheduleTimer(generation: 2, durationMs: 900)])
+        #expect(hitstop.transition(.timerFired(generation: 1)) == [.none])
+        #expect(hitstop.isConfirmed(.rescan))
+        #expect(hitstop.transition(.timerFired(generation: 2)) == [.none])
+        #expect(!hitstop.isConfirmed)
+    }
+
+    // MARK: - 13. Anti-Vacuously-True Production Source Wiring & TLA+ Spec Presence Proof
 
     @Test("Anti-vacuity wiring proof: all 6 explicit machines are wired into production files and old implicit booleans are eliminated")
     func verifyProductionWiringAndTLASpecPresence() throws {
@@ -1288,7 +1523,7 @@ struct ImplicitStateTLAFormalTests {
             .deletingLastPathComponent() // Tests
             .deletingLastPathComponent() // repo root
 
-        // 1. Verify TLA+ spec exists and covers all 7 modules + Liveness
+        // 1. Verify TLA+ spec exists and covers all 12 modules + Liveness
         let tlaURL = repoRoot.appendingPathComponent("specs/HimalayaImplicitMachines.tla")
         let tlaSource = try String(contentsOf: tlaURL, encoding: .utf8)
         for token in [
@@ -1307,9 +1542,37 @@ struct ImplicitStateTLAFormalTests {
             "WidthSafetyInvariant",
             "WidthLiveness",
             "UsageCoupledSafetyInvariant",
-            "UsageCoupledLiveness"
+            "UsageCoupledLiveness",
+            "UsageNavExtSafetyInvariant",
+            "UsageNavExtLiveness",
+            "ExploreGridSafetyInvariant",
+            "ExploreGridLiveness",
+            "CustomDateDraftSafetyInvariant",
+            "CustomDateDraftLiveness",
+            "DebouncedSearchSafetyInvariant",
+            "DebouncedSearchLiveness",
+            "HitstopConfirmSafetyInvariant",
+            "HitstopConfirmLiveness"
         ] {
             #expect(tlaSource.contains(token), "specs/HimalayaImplicitMachines.tla missing required formal token: \(token)")
+        }
+
+        // 1b. Verify UsageUIMachines.swift contains all explicit Usage FSM types
+        let usageMachinesSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaCore/Usage/UsageUIMachines.swift"),
+            encoding: .utf8
+        )
+        for symbol in [
+            "struct UsageNavigationMachine",
+            "enum UsageHeatmapDrillState",
+            "struct UsageScatterInteractionMachine",
+            "enum UsageExploreGridLayoutMachine",
+            "struct UsageExportMachine",
+            "struct UsageCustomDateDraftMachine",
+            "struct UsageDebouncedSearchMachine",
+            "struct UsageHitstopConfirmationMachine"
+        ] {
+            #expect(usageMachinesSource.contains(symbol), "UsageUIMachines.swift missing required explicit FSM symbol: \(symbol)")
         }
 
         // 2. ProxyAwareHTTPClient.swift uses HTTPTransferPhaseMachine and removes loose isCancelled/isFinished

@@ -2777,7 +2777,7 @@ struct UsageCoreTests {
                 hasExplicitCacheFields: true
             )
         )
-        // Unpriced turn: excluded from `.request` scatter points
+        // Unpriced turn: excluded from both `.request` and `.session` scatter points (C8 Fail-Closed)
         turns.append(
             RawUsageTurn(
                 conversationID: "unpriced-conv",
@@ -2798,7 +2798,9 @@ struct UsageCoreTests {
         )
 
         let sessionPoints = snap.scatterPoints(granularity: .session)
-        #expect(sessionPoints.count == snap.sessionTrees.count)
+        #expect(snap.sessionTrees.count == 9)
+        #expect(sessionPoints.count == 8)
+        #expect(!sessionPoints.contains { $0.conversationID == "unpriced-conv" })
         let longSessionPt = try #require(sessionPoints.first { $0.conversationID == "out-longctx" })
         #expect(longSessionPt.isOutlier == true)
         #expect(longSessionPt.outlierReason == .longContextSurcharge)
@@ -3737,5 +3739,439 @@ struct UsageCoreTests {
             #expect(tree.modelBreakdown.reduce(Decimal.zero) { $0 + $1.estimatedCostUSD } == tree.totalCostUSD)
             #expect(tree.thinkingTokens == tree.totalThinkingTokens)
         }
+    }
+
+    // MARK: - 5. Atelier Redesign Tests (B1-B8, C3-C9)
+
+    @Test("B1: UsageCustomDateRange validation, two-sided binary search windowRange, and record(for:inRange:) non-zero offset slicing")
+    func testCustomDateRangeTwoSidedBinarySearchAndRecordLookup() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+
+        // Validation guards
+        #expect(UsageCustomDateRange(startDay: "2026-12-05", endDay: "2026-12-03") == nil)
+        #expect(UsageCustomDateRange(startDay: "2026-02-30", endDay: "2026-03-01") == nil)
+        let twoDay = try #require(UsageCustomDateRange(startDay: "2026-12-01", endDay: "2026-12-02"))
+        #expect(twoDay.dayCount == 2)
+        #expect(twoDay.usesHourlyTrend == true)
+        let threeDay = try #require(UsageCustomDateRange(startDay: "2026-12-01", endDay: "2026-12-03"))
+        #expect(threeDay.dayCount == 3)
+        #expect(threeDay.usesHourlyTrend == false)
+
+        let now = Date(timeIntervalSince1970: 1_796_472_000) // 2026-12-05T12:00:00Z
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(conversationID: "after", stepIndex: 1, timestamp: Date(timeIntervalSince1970: 1_796_428_800), rawModelID: "gemini-4-neon", inputTokens: 1_000, outputTokens: 100), // 2026-12-05
+            RawUsageTurn(conversationID: "in-d3", stepIndex: 1, timestamp: Date(timeIntervalSince1970: 1_796_299_200), rawModelID: "gemini-4-neon", inputTokens: 2_000, outputTokens: 200), // 2026-12-03T12:00Z
+            RawUsageTurn(conversationID: "in-d1", stepIndex: 1, timestamp: Date(timeIntervalSince1970: 1_796_083_200), rawModelID: "gemini-4-neon", inputTokens: 3_000, outputTokens: 300), // 2026-12-01T00:00Z (inclusive start)
+            RawUsageTurn(conversationID: "before", stepIndex: 1, timestamp: Date(timeIntervalSince1970: 1_796_083_199), rawModelID: "gemini-4-neon", inputTokens: 4_000, outputTokens: 400), // 2026-11-30T23:59:59Z
+            RawUsageTurn(conversationID: "untimed", stepIndex: 1, timestamp: nil, rawModelID: "gemini-4-neon", inputTokens: 5_000, outputTokens: 500)
+        ]
+
+        let index = UsageAggregator.prepareIndex(turns: turns, catalog: catalog, calendar: cal)
+        let selection = UsageTimeWindowSelection.custom(threeDay)
+        let range = index.windowRange(for: selection, now: now, calendar: cal)
+        #expect(range == 1..<3) // skips index 0 ("after") and indices 3..4 ("before", "untimed")
+
+        let indexedSnap = index.aggregate(selection: selection, now: now, calendar: cal)
+        let directSnap = UsageAggregator.aggregate(turns: turns, catalog: catalog, selection: selection, now: now, calendar: cal)
+        #expect(indexedSnap == directSnap)
+        #expect(indexedSnap.totalRequests == 2)
+        #expect(indexedSnap.requests.map(\.turnKey.conversationID) == ["in-d3", "in-d1"])
+
+        // record(for:inRange:) MUST reject both before-range ("after") and after-range ("before", "untimed")
+        #expect(index.record(for: TurnKey(conversationID: "after", stepIndex: 1), inRange: range) == nil)
+        #expect(index.record(for: TurnKey(conversationID: "in-d3", stepIndex: 1), inRange: range) != nil)
+        #expect(index.record(for: TurnKey(conversationID: "in-d1", stepIndex: 1), inRange: range) != nil)
+        #expect(index.record(for: TurnKey(conversationID: "before", stepIndex: 1), inRange: range) == nil)
+        #expect(index.record(for: TurnKey(conversationID: "untimed", stepIndex: 1), inRange: range) == nil)
+
+        // Non-zero-offset custom slice with multi-step session trajectory spanning inside/outside range + rareDecimals fallback
+        let rareCatalog = PricingCatalog(
+            generatedAt: now,
+            primarySource: .bundled,
+            entriesByProvider: [
+                "google": [
+                    "gemini-rare": ModelPricingEntry(
+                        providerID: "google",
+                        modelID: "gemini-rare",
+                        displayName: "Gemini Rare",
+                        baseRates: ModelPricingTierRates(
+                            inputPerMillion: Decimal(string: "50000.1234567890123")!,
+                            outputPerMillion: Decimal(string: "100000")!,
+                            cacheReadPerMillion: Decimal(string: "0.0000000000001")!
+                        ),
+                        sourceTier: .bundled
+                    )
+                ]
+            ]
+        )
+        let multiTurns: [RawUsageTurn] = [
+            // After range (index 0 -> forces range.lowerBound > 0)
+            RawUsageTurn(conversationID: "multi-sess", stepIndex: 3, timestamp: Date(timeIntervalSince1970: 1_796_428_800), rawModelID: "gemini-rare", inputTokens: 1_000, outputTokens: 100),
+            // Inside threeDay (indices 1, 2) with rareDecimals trigger (cacheReadTokens: 1 -> 1e-19 USD)
+            RawUsageTurn(conversationID: "multi-sess", stepIndex: 2, timestamp: Date(timeIntervalSince1970: 1_796_299_200), rawModelID: "gemini-rare", inputTokens: 1_000_000, outputTokens: 500_000, cacheReadTokens: 1, hasExplicitCacheFields: true),
+            RawUsageTurn(conversationID: "multi-sub", stepIndex: 1, timestamp: Date(timeIntervalSince1970: 1_796_126_400), rawModelID: "gemini-rare", inputTokens: 200_000, outputTokens: 100_000, cacheReadTokens: 1, hasExplicitCacheFields: true),
+            // Before range
+            RawUsageTurn(conversationID: "multi-sess", stepIndex: 1, timestamp: Date(timeIntervalSince1970: 1_796_083_199), rawModelID: "gemini-rare", inputTokens: 500, outputTokens: 50)
+        ]
+        let multiMeta: [String: UsageConversationMetadata] = [
+            "multi-sess": UsageConversationMetadata(
+                conversationID: "multi-sess",
+                title: "Multi Root",
+                workspaceURI: "file:///tmp/multi",
+                nestingDepth: 0,
+                clientSurface: .antigravity
+            ),
+            "multi-sub": UsageConversationMetadata(
+                conversationID: "multi-sub",
+                title: "Multi Sub",
+                workspaceURI: "file:///tmp/multi",
+                parentConversationID: "multi-sess",
+                nestingDepth: 1,
+                agentName: "worker-sub",
+                clientSurface: .antigravityCLI
+            )
+        ]
+        let multiIndex = UsageAggregator.prepareIndex(
+            turns: multiTurns,
+            catalog: rareCatalog,
+            calendar: cal,
+            conversationMetadata: multiMeta
+        )
+        let multiRange = multiIndex.windowRange(for: selection, now: now, calendar: cal)
+        #expect(multiRange == 1..<3)
+        let multiIndexed = multiIndex.aggregate(selection: selection, now: now, calendar: cal)
+        let multiDirect = UsageAggregator.aggregate(
+            turns: multiTurns,
+            catalog: rareCatalog,
+            selection: selection,
+            now: now,
+            calendar: cal,
+            conversationMetadata: multiMeta
+        )
+        #expect(multiIndexed == multiDirect)
+        #expect(multiIndexed.totalRequests == 2)
+        #expect(multiIndexed.sessionTrees.count == 1)
+        let tree = try #require(multiIndexed.sessionTrees.first)
+        #expect(tree.stepTrajectory.map(\.id) == ["multi-sub#1", "multi-sess#2"])
+        // Exact Decimal sum across rareDecimals records at non-zero index:
+        // input: 1.2M * 50000.1234567890123/1M = 60000.14814814681476, output: 0.6M * 100000/1M = 60000, cacheRead: 2e-19
+        let expectedCacheReadUSD = Decimal(string: "0.0000000000000000002")!
+        #expect(multiIndexed.costAnatomy.cacheReadCostUSD == expectedCacheReadUSD)
+        #expect(multiIndexed.totalCostUSD > Decimal(120_000))
+        #expect(multiIndexed.costAnatomy.totalCostUSD == multiIndexed.totalCostUSD)
+    }
+
+    @Test("B2 & B3 & C9: Trend bucket priced/unpriced/longContext counts, isAlert thresholds, and timeline zero-padding")
+    func testTrendBucketsCountsAlertsAndZeroPadding() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let day1 = Date(timeIntervalSince1970: 1_796_126_400) // 2026-12-01T12:00:00Z
+        let day3 = Date(timeIntervalSince1970: 1_796_299_200) // 2026-12-03T12:00:00Z
+        let custom3 = try #require(UsageCustomDateRange(startDay: "2026-12-01", endDay: "2026-12-03"))
+
+        let turns: [RawUsageTurn] = [
+            // Day 1: low cache hit (< 0.60) -> alert = true
+            RawUsageTurn(conversationID: "d1", stepIndex: 1, timestamp: day1, rawModelID: "gemini-4-neon", inputTokens: 80_000, outputTokens: 500, cacheReadTokens: 20_000, hasExplicitCacheFields: true),
+            // Day 3: healthy cache hit (0.80) but >200K prompt -> alert = true, plus 1 unpriced turn
+            RawUsageTurn(conversationID: "d3", stepIndex: 1, timestamp: day3, rawModelID: "claude-sonnet-4-5", inputTokens: 42_000, outputTokens: 500, cacheReadTokens: 168_000, hasExplicitCacheFields: true),
+            RawUsageTurn(conversationID: "d3", stepIndex: 2, timestamp: day3.addingTimeInterval(60), rawModelID: "unknown-unpriced", inputTokens: 5_000, outputTokens: 200)
+        ]
+
+        let snap = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            selection: .custom(custom3),
+            now: day3.addingTimeInterval(3_600),
+            calendar: cal
+        )
+        #expect(snap.dailyBuckets.count == 3)
+        #expect(snap.dailyBuckets.map(\.dayKey) == ["2026-12-01", "2026-12-02", "2026-12-03"])
+        #expect(snap.dailyBuckets[0].isAlert == true)
+        #expect(snap.dailyBuckets[1].requestCount == 0)
+        #expect(snap.dailyBuckets[1].isAlert == false)
+        #expect(snap.dailyBuckets[2].longContextRequestCount == 1)
+        #expect(snap.dailyBuckets[2].pricedRequestCount == 1)
+        #expect(snap.dailyBuckets[2].unpricedRequestCount == 1)
+        #expect(snap.dailyBuckets[2].isAlert == true)
+
+        // Single-day custom range -> 24 zero-padded hourly buckets with priced/unpriced/longContext preserved
+        let custom1 = try #require(UsageCustomDateRange.singleDay("2026-12-03"))
+        let snap1 = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            selection: .custom(custom1),
+            now: day3.addingTimeInterval(3_600),
+            calendar: cal
+        )
+        #expect(snap1.hourlyBuckets.count == 24)
+        let activeHour = try #require(snap1.hourlyBuckets.first { $0.hourOfDay == 12 })
+        #expect(activeHour.requestCount == 2)
+        #expect(activeHour.pricedRequestCount == 1)
+        #expect(activeHour.unpricedRequestCount == 1)
+        #expect(activeHour.longContextRequestCount == 1)
+        #expect(activeHour.isAlert == true)
+    }
+
+    @Test("C3 & B4: Historical Rhythm reads full history (12w + 7x12) with inSelectedWindow flags and fail-closed unpriced-only cost cells")
+    func testHistoricalRhythmFullHistoryAndUnpricedCostIsolation() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let anchor = Date(timeIntervalSince1970: 1_796_472_000) // 2026-12-05T12:00:00Z (Saturday)
+        let pastDay = Date(timeIntervalSince1970: 1_795_608_000) // 2026-11-25T12:00:00Z (Wednesday, 10 days earlier)
+
+        let turns: [RawUsageTurn] = [
+            // Today (in .today window): priced turn at Sat 12:00
+            RawUsageTurn(conversationID: "today-p", stepIndex: 1, timestamp: anchor, rawModelID: "gemini-4-neon", inputTokens: 10_000, outputTokens: 1_000),
+            // 10 days ago (outside .today window): unpriced-only turn at Wed 12:00
+            RawUsageTurn(conversationID: "past-u", stepIndex: 1, timestamp: pastDay, rawModelID: "unknown-private", inputTokens: 20_000, outputTokens: 2_000)
+        ]
+
+        let index = UsageAggregator.prepareIndex(turns: turns, catalog: catalog, calendar: cal)
+        let todaySnap = index.aggregate(preset: .today, now: anchor, calendar: cal)
+        let directToday = UsageAggregator.aggregate(turns: turns, catalog: catalog, selection: .preset(.today), now: anchor, calendar: cal)
+        #expect(todaySnap == directToday)
+
+        #expect(todaySnap.historicalRhythm.calendar12Weeks.count == 84)
+        #expect(todaySnap.historicalRhythm.weekdayHourPairs.count == 84)
+
+        let pastDayCell = try #require(todaySnap.historicalRhythm.calendar12Weeks.first { $0.id == "2026-11-25" })
+        #expect(pastDayCell.requestCount == 1)
+        #expect(pastDayCell.unpricedRequestCount == 1)
+        #expect(pastDayCell.pricedRequestCount == 0)
+        #expect(pastDayCell.inSelectedWindow == false)
+        #expect(pastDayCell.isUnpricedOnly == true)
+        #expect(pastDayCell.intensityBucket(for: .tokens) >= 1)
+        #expect(pastDayCell.intensityBucket(for: .cost) == 0) // Fail-Closed!
+
+        let todayCell = try #require(todaySnap.historicalRhythm.calendar12Weeks.first { $0.id == "2026-12-05" })
+        #expect(todayCell.inSelectedWindow == true)
+        #expect(todayCell.pricedRequestCount == 1)
+        #expect(todayCell.isUnpricedOnly == false)
+        #expect(todayCell.intensityBucket(for: .cost) >= 1)
+
+        // 7×12 pair matrix: Wed (weekday 2) 12:00-14:00 (hourPairStart = 12) is active even under .today!
+        let wedPair = try #require(todaySnap.historicalRhythm.weekdayHourPairs.first { $0.weekdayIndex == 2 && $0.hourPairStart == 12 })
+        #expect(wedPair.requestCount == 1)
+        #expect(wedPair.inSelectedWindow == false)
+        #expect(wedPair.isUnpricedOnly == true)
+        #expect(wedPair.intensityBucket(for: .cost) == 0)
+    }
+
+    @Test("C4 & B5: Rolling 5h Burn Rate isolates unpriced historical blocks and fails closed on unpriced active windows")
+    func testRolling5hBurnRateCostP90AndUnpricedGuards() {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let anchor = Date(timeIntervalSince1970: 1_796_569_200)
+
+        // 1. Completely unpriced current 5h window -> windowCostUSD == nil (never $0.00), isCompletelyUnpriced == true
+        let unpricedCurrent = UsageAggregator.aggregate(
+            turns: [
+                RawUsageTurn(conversationID: "u-now", stepIndex: 1, timestamp: anchor.addingTimeInterval(-600), rawModelID: "unknown-model", inputTokens: 15_000, outputTokens: 1_000)
+            ],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(unpricedCurrent.rolling5hBurnRateDetail.isCompletelyUnpriced == true)
+        #expect(unpricedCurrent.rolling5hBurnRateDetail.windowCostUSD == nil)
+        #expect(unpricedCurrent.rolling5hBurnRateDetail.costPerHourUSD == nil)
+        #expect(unpricedCurrent.rolling5hBurnRateDetail.isAboveP90Cost == false)
+
+        // 2. 2 fully-priced historical 5h blocks + 2 mixed historical 5h blocks (total 4 blocks, only 2 fully priced!)
+        // p90CostUSD MUST stay nil because < 3 fully-priced blocks!
+        let mixedHistory: [RawUsageTurn] = [
+            RawUsageTurn(conversationID: "h1", stepIndex: 1, timestamp: anchor.addingTimeInterval(-10 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 50_000, outputTokens: 1_000),
+            RawUsageTurn(conversationID: "h2", stepIndex: 1, timestamp: anchor.addingTimeInterval(-20 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 50_000, outputTokens: 1_000),
+            RawUsageTurn(conversationID: "h3", stepIndex: 1, timestamp: anchor.addingTimeInterval(-30 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 50_000, outputTokens: 1_000),
+            RawUsageTurn(conversationID: "h3", stepIndex: 2, timestamp: anchor.addingTimeInterval(-30 * 3_600 + 60), rawModelID: "unknown-model", inputTokens: 10_000, outputTokens: 500),
+            RawUsageTurn(conversationID: "h4", stepIndex: 1, timestamp: anchor.addingTimeInterval(-40 * 3_600), rawModelID: "unknown-model", inputTokens: 50_000, outputTokens: 1_000),
+            RawUsageTurn(conversationID: "now", stepIndex: 1, timestamp: anchor.addingTimeInterval(-300), rawModelID: "gemini-4-neon", inputTokens: 100_000, outputTokens: 5_000)
+        ]
+        let twoPricedSnap = UsageAggregator.aggregate(turns: mixedHistory, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        #expect(twoPricedSnap.rolling5hBurnRateDetail.historicalFullyPricedWindowCount == 2)
+        #expect(twoPricedSnap.rolling5hBurnRateDetail.p90CostUSD == nil)
+        #expect(twoPricedSnap.rolling5hBurnRateDetail.isAboveP90Cost == false)
+
+        // 3. Add a 3rd fully-priced historical block -> p90CostUSD becomes non-nil and surge is detected!
+        let threePricedTurns = mixedHistory + [
+            RawUsageTurn(conversationID: "h5", stepIndex: 1, timestamp: anchor.addingTimeInterval(-50 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 50_000, outputTokens: 1_000)
+        ]
+        let calibratedIndex = UsageAggregator.prepareIndex(turns: threePricedTurns, catalog: catalog, calendar: cal)
+        let calibrated24h = calibratedIndex.aggregate(timeRange: .day24h, now: anchor)
+        let directCalibrated24h = UsageAggregator.aggregate(turns: threePricedTurns, catalog: catalog, timeRange: .day24h, now: anchor, calendar: cal)
+        #expect(calibrated24h == directCalibrated24h)
+        #expect(calibrated24h.rolling5hBurnRateDetail.historicalFullyPricedWindowCount == 3)
+        #expect(calibrated24h.rolling5hBurnRateDetail.p90CostUSD != nil)
+        #expect(calibrated24h.rolling5hBurnRateDetail.isAboveP90Cost == true)
+
+        // 4. Add 1 unpriced turn to current 5h block -> Fail-Closed: ratioToP90Cost == nil, isAboveP90Cost == false!
+        let taintedCurrent = threePricedTurns + [
+            RawUsageTurn(conversationID: "now", stepIndex: 2, timestamp: anchor.addingTimeInterval(-120), rawModelID: "unknown-model", inputTokens: 5_000, outputTokens: 500)
+        ]
+        let taintedSnap = UsageAggregator.aggregate(turns: taintedCurrent, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        #expect(taintedSnap.rolling5hBurnRateDetail.unpricedRequestCount == 1)
+        #expect(taintedSnap.rolling5hBurnRateDetail.pricedRequestCount == 1)
+        #expect(taintedSnap.rolling5hBurnRateDetail.p90CostUSD != nil)
+        #expect(taintedSnap.rolling5hBurnRateDetail.ratioToP90Cost == nil)
+        #expect(taintedSnap.rolling5hBurnRateDetail.isAboveP90Cost == false)
+    }
+
+    @Test("C5, C7, C8: partiallyPriced CostAnatomy subset conservation, thinkingReportedRequestCount Fail-Closed, and scatter unpriced session filtering")
+    func testPartiallyPricedThinkingReportedAndScatterFilter() {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+
+        let turns: [RawUsageTurn] = [
+            // Session 1 (priced, thinkingTokens = nil -> unreported)
+            RawUsageTurn(conversationID: "s-priced", stepIndex: 1, timestamp: anchor, rawModelID: "gemini-4-neon", inputTokens: 10_000, outputTokens: 2_000, thinkingTokens: nil, cacheReadTokens: 40_000, cacheWriteTokens: 5_000, hasExplicitCacheFields: true),
+            // Session 2 (completely unpriced, thinkingTokens = nil)
+            RawUsageTurn(conversationID: "s-unpriced", stepIndex: 1, timestamp: anchor.addingTimeInterval(-60), rawModelID: "unknown-custom-llm", inputTokens: 50_000, outputTokens: 3_000, thinkingTokens: nil)
+        ]
+        let snap = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+
+        // C5: CostAnatomy priced subset isolates unpriced tokens & keeps exact 4-bucket USD conservation
+        #expect(snap.costAnatomy.pricingCoverage == .partiallyPriced(pricedCount: 1, unpricedCount: 1))
+        let subset = snap.costAnatomy.pricedSubsetAnatomy
+        #expect(subset.freshInputTokens == 10_000)
+        #expect(subset.cacheReadTokens == 40_000)
+        #expect(subset.cacheWriteTokens == 5_000)
+        #expect(subset.outputTokens == 2_000)
+        #expect(subset.totalCostUSD == snap.totalCostUSD)
+        #expect(snap.finOps.hasUnpricedIsolation == true)
+        #expect(snap.finOps.effectiveCacheNetSavingsUSD == nil)
+        #expect(snap.finOps.effectiveLongContextSurchargeUSD == nil)
+
+        // C7: thinkingTokens == nil -> thinkingReportedRequestCount == 0, thinkingShareOfOutput == nil
+        #expect(snap.finOps.thinkingReportedRequestCount == 0)
+        #expect(snap.finOps.thinkingShareOfOutput == nil)
+        #expect(snap.finOps.effectiveThinkingShareOfOutput == nil)
+        for tier in snap.effortTiers {
+            #expect(tier.thinkingReportedRequestCount == 0)
+            #expect(tier.thinkingShareOfOutput == nil)
+        }
+
+        // Explicit 0 thinkingTokens IS reported -> thinkingReportedRequestCount == 1, thinkingShareOfOutput == 0.0
+        let explicitZeroSnap = UsageAggregator.aggregate(
+            turns: [RawUsageTurn(conversationID: "z", stepIndex: 1, timestamp: anchor, rawModelID: "gemini-4-neon", inputTokens: 1_000, outputTokens: 500, thinkingTokens: 0)],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(explicitZeroSnap.finOps.thinkingReportedRequestCount == 1)
+        #expect(explicitZeroSnap.finOps.thinkingShareOfOutput == 0.0)
+
+        // C8: buildSessionScatterPoints drops completely unpriced sessions
+        #expect(snap.sessionTrees.count == 2)
+        #expect(snap.sessionScatterPoints.count == 1)
+        #expect(snap.sessionScatterPoints.first?.conversationID == "s-priced")
+    }
+
+    @Test("C6, B6, B7, B8: Focused bucket session overlap, FinOps/Attribution enrichment, and multi-dimensional request filtering")
+    func testFocusedBucketAttributionAndMultiDimensionalRequestFilters() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let hour10 = Date(timeIntervalSince1970: 1_796_205_600) // 2026-12-02T10:00:00Z (Wednesday)
+        let hour11 = hour10.addingTimeInterval(3_600)           // 2026-12-02T11:00:00Z
+
+        let metadata: [String: UsageConversationMetadata] = [
+            "root-a": UsageConversationMetadata(
+                conversationID: "root-a",
+                title: "Atelier Pipeline",
+                workspaceURI: "file:///workspace/Projects/Himalaya",
+                nestingDepth: 0,
+                clientSurface: .antigravity
+            ),
+            "sub-a": UsageConversationMetadata(
+                conversationID: "sub-a",
+                title: "Worker Subagent",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/root-a/w1",
+                parentConversationID: "root-a",
+                nestingDepth: 1,
+                agentName: "worker-1",
+                clientSurface: .antigravityCLI
+            )
+        ]
+
+        let turns: [RawUsageTurn] = [
+            // Hour 10: root-a high thinking (>= 50%), low cache (< 60%), xhigh effort
+            RawUsageTurn(conversationID: "root-a", stepIndex: 1, timestamp: hour10.addingTimeInterval(60), rawModelID: "gemini-4-neon-xhigh", inputTokens: 80_000, outputTokens: 2_000, thinkingTokens: 1_200, cacheReadTokens: 20_000, hasExplicitCacheFields: true, clientSurface: .antigravity),
+            // Hour 11: sub-a >200K long-context on claude-sonnet-4-5, CLI surface
+            RawUsageTurn(conversationID: "sub-a", stepIndex: 1, timestamp: hour11.addingTimeInterval(60), rawModelID: "claude-sonnet-4-5", inputTokens: 60_000, outputTokens: 2_000, thinkingTokens: 400, cacheReadTokens: 180_000, hasExplicitCacheFields: true, clientSurface: .antigravityCLI)
+        ]
+
+        let snap = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            selection: .custom(try #require(UsageCustomDateRange.singleDay("2026-12-02"))),
+            now: hour11.addingTimeInterval(3_600),
+            calendar: cal,
+            conversationMetadata: metadata
+        )
+
+        // B6 FinOps fields
+        #expect(snap.finOps.maxPromptTokens == 240_000)
+        #expect(snap.finOps.peakPromptSessionID == "root-a")
+        #expect(snap.finOps.totalSubagentCount == 1)
+        #expect(snap.finOps.subagentCostShare > 0)
+        #expect((snap.finOps.subagentAmplificationRatio ?? 0) > 1.0)
+        #expect(snap.finOps.thinkingReportedRequestCount == 2)
+
+        // B7 Attribution enrichment + UsageRequestRecord.effortTier
+        let ws = try #require(snap.workspaces.first)
+        #expect(ws.longContextRequestCount == 1)
+        #expect(ws.pricedRequestCount == 2)
+        #expect(ws.unpricedRequestCount == 0)
+        let cliSurface = try #require(snap.clientSurfaces.first { $0.surface == .antigravityCLI })
+        #expect(cliSurface.subagentCount == 1)
+        #expect(cliSurface.sessionCount == 1)
+        #expect(snap.sessionTrees.first?.pricedRequestCount == 2)
+        #expect(snap.requests.contains { $0.effortTier == .xhigh })
+
+        // C6 Focused bucket semantics: root-a spans hour 10 and hour 11 -> scatter includes it in both without cost splitting
+        let focus10 = try #require(snap.bucketFocus(forBucketID: "2026-12-02T10", isHourly: true, calendar: cal))
+        let focus11 = try #require(snap.bucketFocus(forBucketID: "2026-12-02T11", isHourly: true, calendar: cal))
+        #expect(snap.sessionScatterPoints(overlappingBucketInterval: focus10.interval).count == 1)
+        #expect(snap.sessionScatterPoints(overlappingBucketInterval: focus11.interval).count == 1)
+
+        // B8 Multi-dimensional filterAndSortRequests
+        let byBucket10 = UsageAggregator.filterAndSortRequests(snap.requests, focusedBucketInterval: focus10.interval, calendar: cal)
+        #expect(byBucket10.map(\.turnKey.conversationID) == ["root-a"])
+
+        let byDrillPair = UsageAggregator.filterAndSortRequests(
+            snap.requests,
+            heatmapDrillFilter: .weekdayHourPair(weekday: 2, hourPairStart: 10),
+            calendar: cal
+        )
+        #expect(byDrillPair.count == 2)
+
+        let byLongCtx = UsageAggregator.filterAndSortRequests(snap.requests, diagnosticFilter: .longContext)
+        #expect(byLongCtx.map(\.turnKey.conversationID) == ["sub-a"])
+
+        let byLowCache = UsageAggregator.filterAndSortRequests(snap.requests, diagnosticFilter: .lowCache)
+        #expect(byLowCache.map(\.turnKey.conversationID) == ["root-a"])
+
+        let byHighThink = UsageAggregator.filterAndSortRequests(snap.requests, diagnosticFilter: .highThinking)
+        #expect(byHighThink.map(\.turnKey.conversationID) == ["root-a"])
+
+        let byEffort = UsageAggregator.filterAndSortRequests(snap.requests, requestAttributionFilter: .effortTier(.xhigh))
+        #expect(byEffort.map(\.turnKey.conversationID) == ["root-a"])
+
+        let bySurface = UsageAggregator.filterAndSortRequests(
+            snap.requests,
+            requestAttributionFilter: .clientSurface(.antigravityCLI),
+            conversationMetadata: metadata
+        )
+        #expect(bySurface.map(\.turnKey.conversationID) == ["sub-a"])
+
+        let byQuery = UsageAggregator.filterAndSortRequests(
+            snap.requests,
+            searchQuery: "atelier",
+            conversationMetadata: metadata
+        )
+        #expect(byQuery.count == 2)
     }
 }

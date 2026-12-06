@@ -17,6 +17,8 @@ public struct UsageCollectionResult: Sendable, Equatable {
     public let scannedDatabases: Int
     public let scannedTranscripts: Int
     public let skippedBusyDatabases: Int
+    /// Number of `<root>/conversation_summaries.db` SQLite databases skipped due to active WAL lock contention.
+    public let skippedBusySummaryDBs: Int
     public let cacheHits: Int
     public let collectedAt: Date
     /// Monotonic revision emitted by `AntigravityUsageCollector`; identical across 100% cache-hit scans
@@ -44,6 +46,7 @@ public struct UsageCollectionResult: Sendable, Equatable {
         collectedAt: Date,
         contentRevision: UInt64? = nil,
         conversationMetadata: [String: UsageConversationMetadata] = [:],
+        skippedBusySummaryDBs: Int = 0,
         corruptedDatabases: Int = 0,
         protobufDecodeFailures: Int = 0,
         incrementalDatabaseReads: Int = 0,
@@ -54,6 +57,7 @@ public struct UsageCollectionResult: Sendable, Equatable {
         self.scannedDatabases = scannedDatabases
         self.scannedTranscripts = scannedTranscripts
         self.skippedBusyDatabases = skippedBusyDatabases
+        self.skippedBusySummaryDBs = skippedBusySummaryDBs
         self.cacheHits = cacheHits
         self.collectedAt = collectedAt
         self.contentRevision = contentRevision
@@ -1160,6 +1164,7 @@ public actor AntigravityUsageCollector {
                 collectedAt: now,
                 contentRevision: cachedSnap.revision,
                 conversationMetadata: cachedSnap.conversationMetadata,
+                skippedBusySummaryDBs: skippedBusySummaryDBs,
                 corruptedDatabases: corruptedDatabases,
                 protobufDecodeFailures: protobufDecodeFailures,
                 incrementalDatabaseReads: incrementalDatabaseReads,
@@ -1201,6 +1206,7 @@ public actor AntigravityUsageCollector {
             collectedAt: now,
             contentRevision: nextRevision,
             conversationMetadata: deduplicatedMetadata,
+            skippedBusySummaryDBs: skippedBusySummaryDBs,
             corruptedDatabases: corruptedDatabases,
             protobufDecodeFailures: protobufDecodeFailures,
             incrementalDatabaseReads: incrementalDatabaseReads,

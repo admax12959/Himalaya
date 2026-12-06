@@ -1112,6 +1112,14 @@ struct UsageInfraTests {
         #expect(outcome.source == .modelsDev)
         #expect(!outcome.wasNotModified)
         #expect(outcome.refreshedAt == t0)
+        #expect(
+            outcome.tierReport == PricingTierAttemptReport(
+                modelsDev: .active,
+                liteLLM: .standby,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        )
 
         let recorded = recorder.snapshot()
         #expect(recorded.count == 1)
@@ -1285,6 +1293,14 @@ struct UsageInfraTests {
         let second = try await service.refreshRemote(policy: .direct, now: t1)
         #expect(second.source == .liteLLM)
         #expect(!second.wasNotModified)
+        #expect(
+            second.tierReport == PricingTierAttemptReport(
+                modelsDev: .failed(.httpError),
+                liteLLM: .active,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        )
         // LiteLLM rate for gemini-4-neon is active (3.5), while retired remote model from models.dev survived!
         #expect(second.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == Decimal(string: "3.5", locale: Locale(identifier: "en_US_POSIX")))
         #expect(second.catalog.resolvePricing(for: "claude-retired-remote") != nil)
@@ -1357,8 +1373,18 @@ struct UsageInfraTests {
             _ = try await service.refreshRemote(policy: .direct, now: t1)
             Issue.record("Expected implausible catalog refresh to throw")
         } catch let error as PricingRefreshError {
-            #expect(error == .implausibleCatalog(source: .liteLLM))
+            #expect(error.reason == .implausibleCatalog(source: .liteLLM))
+            #expect(error.primaryReason == .implausibleCatalog(source: .modelsDev))
             #expect(error.failureKind == .implausibleCatalog)
+            #expect(error.primaryFailureKind == .implausibleCatalog)
+            #expect(
+                error.tierReport == PricingTierAttemptReport(
+                    modelsDev: .failed(.implausibleCatalog),
+                    liteLLM: .failed(.implausibleCatalog),
+                    bundledSnapshot: .standby,
+                    retainedStaleRemoteCache: true
+                )
+            )
         }
 
         // Previous verified remote cache & ETag MUST remain intact in memory AND on disk!
@@ -1401,8 +1427,18 @@ struct UsageInfraTests {
             _ = try await service.refreshRemote(policy: .direct)
             Issue.record("Expected responseTooLarge error")
         } catch let error as PricingRefreshError {
-            #expect(error == .responseTooLarge(limit: ModelPricingService.defaultMaxResponseBytes))
+            let expectedLimit = ModelPricingService.defaultMaxResponseBytes
+            #expect(error.reason == .responseTooLarge(limit: expectedLimit))
+            #expect(error.primaryReason == .responseTooLarge(limit: expectedLimit))
             #expect(error.failureKind == .responseTooLarge)
+            #expect(
+                error.tierReport == PricingTierAttemptReport(
+                    modelsDev: .failed(.responseTooLarge),
+                    liteLLM: .failed(.responseTooLarge),
+                    bundledSnapshot: .active,
+                    retainedStaleRemoteCache: false
+                )
+            )
         }
         #expect(recorder.snapshot().count == 2) // Primary + Fallback attempted
     }
@@ -2145,23 +2181,35 @@ struct UsageInfraTests {
                 ]
             )
         )
-        defer { sqlite3_close(writer) }
+        defer {
+            _ = try? Self.execSQL(writer, "PRAGMA locking_mode=NORMAL; SELECT 1 FROM conversation_summaries LIMIT 1;")
+            sqlite3_close(writer)
+        }
 
         let busyCollector = AntigravityUsageCollector(roots: [busyRoot], cacheFileURL: busyCacheURL)
         let warmed = try await busyCollector.collect()
+        #expect(warmed.skippedBusySummaryDBs == 0)
         #expect(warmed.conversationMetadata["conv-busy"]?.title == "Cached Before Lock")
 
-        // Mutate WAL under an uncommitted EXCLUSIVE transaction so reader hits SQLITE_BUSY/LOCKED
-        try Self.execSQL(writer, "BEGIN EXCLUSIVE;")
+        // Acquire EXCLUSIVE WAL lock and COMMIT so -wal advances on disk (invalidating fingerprint cache)
+        // while keeping EXCLUSIVE lock held under locking_mode=EXCLUSIVE!
+        try Self.execSQL(writer, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
         try Self.execSQL(
             writer,
-            "UPDATE conversation_summaries SET title = 'Uncommitted Exclusive' WHERE conversation_id = 'conv-busy';"
+            "UPDATE conversation_summaries SET title = 'Locked Exclusive v2' WHERE conversation_id = 'conv-busy';"
         )
-        defer { _ = try? Self.execSQL(writer, "ROLLBACK;") }
+        try Self.execSQL(writer, "COMMIT;")
 
         let duringBusy = try await busyCollector.collect()
         #expect(duringBusy.turns.count == 1)
+        #expect(duringBusy.skippedBusySummaryDBs == 1)
         #expect(duringBusy.conversationMetadata["conv-busy"]?.title == "Cached Before Lock")
+
+        // Release exclusive lock and verify updated summary metadata recovers cleanly.
+        try Self.execSQL(writer, "PRAGMA locking_mode=NORMAL; SELECT 1 FROM conversation_summaries LIMIT 1;")
+        let afterUnlock = try await busyCollector.collect()
+        #expect(afterUnlock.skippedBusySummaryDBs == 0)
+        #expect(afterUnlock.conversationMetadata["conv-busy"]?.title == "Locked Exclusive v2")
     }
 
     @Test("Adversarial SQLite collector fuzz: symlink loop, 0-byte/random-garbage DB, missing columns, NULL fields, malformed workspace JSON, extreme nesting_depth (-5 & 999999), and parent cycles")
@@ -2422,5 +2470,416 @@ struct UsageInfraTests {
         #expect(warm.scannedTranscripts == 0)
         #expect(warm.cacheHits == dbCount + transcriptCount)
         #expect(warm.turns == cold.turns)
+    }
+
+    // MARK: - 14. Track 1C [C1]: 3-Tier Pricing Attempt Diagnostics & Non-Downgrade Cache Semantics
+
+    @Test("C1: PricingTierAttemptReport records honest primary/fallback results, preserves primaryError on dual failure, and distinguishes retained remote cache from bundled takeover")
+    func pricingServiceThreeTierAttemptReportAndNonDowngradeInvariant() async throws {
+        let dir = try Self.makeTempDir("pricing-tier-report")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let t0 = Date(timeIntervalSince1970: 1_796_200_000)
+        let t1 = t0.addingTimeInterval(1_800)
+        let t2 = t1.addingTimeInterval(1_800)
+        let t3 = t2.addingTimeInterval(1_800)
+
+        // Hydrated report helper semantics: cold -> bundled active; cached -> remote active with honest staleness.
+        #expect(PricingTierAttemptReport.forHydratedCache(source: nil, isStale: true) == .bundledOnly)
+        #expect(
+            PricingTierAttemptReport.forHydratedCache(source: .modelsDev, isStale: false) == PricingTierAttemptReport(
+                modelsDev: .active,
+                liteLLM: .standby,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        )
+        #expect(
+            PricingTierAttemptReport.forHydratedCache(source: .liteLLM, isStale: true) == PricingTierAttemptReport(
+                modelsDev: .standby,
+                liteLLM: .active,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: true
+            )
+        )
+
+        // Phase A: Dual failure WITHOUT any remote cache -> bundledSnapshot MUST become `.active`
+        // (`retainedStaleRemoteCache == false`), and BOTH distinct failure reasons MUST survive!
+        let coldRecorder = RecordedRequests()
+        let coldService = ModelPricingService(
+            cacheDirectory: nil,
+            transport: { request, proxy, maxBytes in
+                coldRecorder.record(request: request, proxy: proxy, maxBytes: maxBytes)
+                if request.url == ModelPricingService.defaultPrimaryURL {
+                    throw HTTPClientError.networkFailed("DNS lookup failed for models.dev")
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("not-valid-json".utf8))
+            }
+        )
+
+        do {
+            _ = try await coldService.refreshRemote(policy: .direct, now: t0)
+            Issue.record("Expected dual-source failure on cold service")
+        } catch let error as PricingRefreshError {
+            #expect(error.primaryReason == .networkError("DNS lookup failed for models.dev"))
+            #expect(error.primaryFailureKind == .networkError)
+            #expect(error.failureKind == .invalidPayload)
+            #expect(error.fallbackFailureKind == .invalidPayload)
+            if case .invalidPayload = error.reason {
+                // Expected malformed JSON fallback reason
+            } else {
+                Issue.record("Expected .invalidPayload fallback reason, got \(error.reason)")
+            }
+            #expect(error.errorDescription?.contains("primary models.dev error") == true)
+            #expect(
+                error.tierReport == PricingTierAttemptReport(
+                    modelsDev: .failed(.networkError),
+                    liteLLM: .failed(.invalidPayload),
+                    bundledSnapshot: .active,
+                    retainedStaleRemoteCache: false
+                )
+            )
+        }
+        #expect(coldRecorder.snapshot().count == 2)
+
+        // Phase B: Stateful progression across primary success -> fallback rescue -> dual failure with retained cache -> fail-closed block.
+        enum Stage: Sendable {
+            case primaryOK
+            case primary304
+            case primaryHTTP503FallbackOK
+            case dualFailureDistinct
+        }
+
+        final class StageController: @unchecked Sendable {
+            private let lock = NSLock()
+            private var stage: Stage = .primaryOK
+            private var networkCallCount = 0
+
+            func setStage(_ next: Stage) {
+                lock.lock()
+                stage = next
+                lock.unlock()
+            }
+
+            func nextCall() -> Stage {
+                lock.lock()
+                defer { lock.unlock() }
+                networkCallCount += 1
+                return stage
+            }
+
+            func calls() -> Int {
+                lock.lock()
+                defer { lock.unlock() }
+                return networkCallCount
+            }
+        }
+
+        let controller = StageController()
+        let service = ModelPricingService(
+            cacheDirectory: dir,
+            transport: { request, _, _ in
+                let stage = controller.nextCall()
+                if request.url == ModelPricingService.defaultPrimaryURL {
+                    switch stage {
+                    case .primaryOK:
+                        return HTTPByteResponse(statusCode: 200, etag: "\"md-v1\"", data: Self.sampleModelsDevJSON)
+                    case .primary304:
+                        return HTTPByteResponse(statusCode: 304, etag: "\"md-v1\"", data: Data())
+                    case .primaryHTTP503FallbackOK, .dualFailureDistinct:
+                        return HTTPByteResponse(statusCode: 503, etag: nil, data: Data())
+                    }
+                }
+                switch stage {
+                case .primaryHTTP503FallbackOK:
+                    return HTTPByteResponse(statusCode: 200, etag: "\"ll-v1\"", data: Self.sampleLiteLLMJSON)
+                case .dualFailureDistinct:
+                    return HTTPByteResponse(
+                        statusCode: 200,
+                        etag: "\"ll-bad\"",
+                        data: Self.implausibleMissingGoogleLiteLLMJSON
+                    )
+                case .primaryOK, .primary304:
+                    Issue.record("Fallback should not be called when primary succeeds")
+                    return HTTPByteResponse(statusCode: 500, etag: nil, data: Data())
+                }
+            }
+        )
+
+        // B1: Primary 200 OK -> modelsDev=.active, liteLLM=.standby, bundledSnapshot=.standby
+        let ok200 = try await service.refreshRemote(policy: .direct, now: t0)
+        #expect(ok200.source == .modelsDev)
+        #expect(
+            ok200.tierReport == PricingTierAttemptReport(
+                modelsDev: .active,
+                liteLLM: .standby,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        )
+
+        // B2: Primary 304 Not Modified -> modelsDev=.active, liteLLM=.standby, bundledSnapshot=.standby
+        controller.setStage(.primary304)
+        let ok304 = try await service.refreshRemote(policy: .direct, now: t1)
+        #expect(ok304.wasNotModified)
+        #expect(
+            ok304.tierReport == PricingTierAttemptReport(
+                modelsDev: .active,
+                liteLLM: .standby,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        )
+
+        // B3: Primary fails (HTTP 503) + LiteLLM succeeds -> modelsDev=.failed(.httpError), liteLLM=.active, bundledSnapshot=.standby
+        controller.setStage(.primaryHTTP503FallbackOK)
+        let rescued = try await service.refreshRemote(policy: .direct, now: t2)
+        #expect(rescued.source == .liteLLM)
+        #expect(
+            rescued.tierReport == PricingTierAttemptReport(
+                modelsDev: .failed(.httpError),
+                liteLLM: .active,
+                bundledSnapshot: .standby,
+                retainedStaleRemoteCache: false
+            )
+        )
+
+        // B4: Dual failure WITH verified remote cache -> retains remote cache (`retainedStaleRemoteCache == true`),
+        // `bundledSnapshot` MUST remain `.standby` (NOT `.active`!), and both distinct errors survive.
+        controller.setStage(.dualFailureDistinct)
+        do {
+            _ = try await service.refreshRemote(policy: .direct, now: t3)
+            Issue.record("Expected dual failure when primary returns 503 and fallback returns implausible catalog")
+        } catch let error as PricingRefreshError {
+            #expect(
+                error.primaryReason == .httpError(
+                    statusCode: 503,
+                    url: ModelPricingService.defaultPrimaryURL.absoluteString
+                )
+            )
+            #expect(error.reason == .implausibleCatalog(source: .liteLLM))
+            #expect(error.primaryFailureKind == .httpError)
+            #expect(error.failureKind == .implausibleCatalog)
+            #expect(
+                error.tierReport == PricingTierAttemptReport(
+                    modelsDev: .failed(.httpError),
+                    liteLLM: .failed(.implausibleCatalog),
+                    bundledSnapshot: .standby,
+                    retainedStaleRemoteCache: true
+                )
+            )
+        }
+
+        // B5: Fail-closed policy on fresh service backed by the same persisted disk cache hydrates local state
+        // without issuing ANY network calls and reports `retainedStaleRemoteCache == true`, `bundledSnapshot == .standby`.
+        let callsBeforeBlocked = controller.calls()
+        let diskBackedBlockedService = ModelPricingService(
+            cacheDirectory: dir,
+            transport: { _, _, _ in
+                _ = controller.nextCall()
+                throw HTTPClientError.networkFailed("Must never execute under blockedFailClosed")
+            }
+        )
+        do {
+            _ = try await diskBackedBlockedService.refreshRemote(policy: .blockedFailClosed, now: t3)
+            Issue.record("Expected blockedFailClosed error")
+        } catch let error as PricingRefreshError {
+            #expect(error.reason == .blockedFailClosed)
+            #expect(error.primaryReason == nil)
+            #expect(error.failureKind == .proxyBlockedFailClosed)
+            #expect(
+                error.tierReport == PricingTierAttemptReport(
+                    modelsDev: .failed(.proxyBlockedFailClosed),
+                    liteLLM: .failed(.proxyBlockedFailClosed),
+                    bundledSnapshot: .standby,
+                    retainedStaleRemoteCache: true
+                )
+            )
+        }
+        #expect(controller.calls() == callsBeforeBlocked)
+    }
+
+    // MARK: - 15. Track 1C [C2 & C8]: skippedBusySummaryDBs Pass-Through & Path B JSONL Fail-Closed Fidelity
+
+    @Test("C2 & C8: AntigravityUsageCollector surfaces skippedBusySummaryDBs across cold/warm passes and preserves Path B JSONL clientSurface with Fail-Closed native timing")
+    func busySummaryDBsPassThroughAndPathBJSONLFailClosedFidelity() async throws {
+        let dir = try Self.makeTempDir("busy-summary-and-jsonl-c2-c8")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let desktopRoot = dir.appendingPathComponent("antigravity", isDirectory: true)
+        let cliRoot = dir.appendingPathComponent("antigravity-cli", isDirectory: true)
+        let ideRoot = dir.appendingPathComponent("antigravity-ide", isDirectory: true)
+        let acpRoot = dir.appendingPathComponent("antigravity-acp", isDirectory: true)
+        let cacheURL = dir.appendingPathComponent("cache/usage-cache.sqlite", isDirectory: false)
+
+        // Write Path B JSONL transcripts across all 4 client surfaces (including USER_INPUT Model Selection inheritance on CLI).
+        let surfacesAndRoots: [(root: URL, convID: String, expectedSurface: UsageClientSurface, inheritModel: Bool)] = [
+            (desktopRoot, "conv-desktop-jsonl", .antigravity, false),
+            (cliRoot, "conv-cli-jsonl", .antigravityCLI, true),
+            (ideRoot, "conv-ide-jsonl", .antigravityIDE, false),
+            (acpRoot, "conv-acp-jsonl", .antigravityACP, false)
+        ]
+
+        for item in surfacesAndRoots {
+            let transcriptURL = item.root
+                .appendingPathComponent("brain/\(item.convID)/.system_generated/logs/transcript_full.jsonl", isDirectory: false)
+            try FileManager.default.createDirectory(
+                at: transcriptURL.deletingLastPathComponent(),
+                withIntermediateDirectories: true
+            )
+            var lines: [String] = []
+            if item.inheritModel {
+                lines.append(#"{"step_index":0,"type":"USER_INPUT","status":"DONE","content":"User changed setting `Model Selection` from Gemini 4 Argon (High) to Claude Opus 4.6 (High)."}"#)
+                lines.append(#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T08:00:00Z","input_tokens":3200,"output_tokens":640,"thinking_tokens":200,"cache_read_tokens":14000}"#)
+            } else {
+                lines.append(#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-03T08:05:00Z","model":"gemini-4-neon-high","input_tokens":2400,"output_tokens":480,"cache_read_tokens":10000}"#)
+            }
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: transcriptURL)
+        }
+
+        // Create 2 active WAL conversation_summaries.db files (desktopRoot + cliRoot) and lock BOTH exclusively before cold start!
+        let desktopSummaryURL = desktopRoot.appendingPathComponent("conversation_summaries.db", isDirectory: false)
+        let cliSummaryURL = cliRoot.appendingPathComponent("conversation_summaries.db", isDirectory: false)
+
+        let desktopWriter = try #require(
+            try Self.createConversationSummariesDB(
+                at: desktopSummaryURL,
+                walMode: true,
+                rows: [
+                    (
+                        id: "conv-desktop-jsonl",
+                        title: "Desktop JSONL Session",
+                        workspaceURIs: #"["file:///workspace/DesktopRepo"]"#,
+                        parentID: nil,
+                        nestingDepth: 0,
+                        agentName: nil,
+                        lastModifiedTime: "2026-12-03T08:05:00Z",
+                        appDataDir: "antigravity"
+                    )
+                ]
+            )
+        )
+        defer {
+            _ = try? Self.execSQL(desktopWriter, "PRAGMA locking_mode=NORMAL; SELECT 1 FROM conversation_summaries LIMIT 1;")
+            sqlite3_close(desktopWriter)
+        }
+
+        let cliWriter = try #require(
+            try Self.createConversationSummariesDB(
+                at: cliSummaryURL,
+                walMode: true,
+                rows: [
+                    (
+                        id: "conv-cli-jsonl",
+                        title: "CLI JSONL Session",
+                        workspaceURIs: #"["file:///workspace/CLIRepo"]"#,
+                        parentID: nil,
+                        nestingDepth: 0,
+                        agentName: nil,
+                        lastModifiedTime: "2026-12-03T08:00:00Z",
+                        appDataDir: "antigravity-cli"
+                    )
+                ]
+            )
+        )
+        defer {
+            _ = try? Self.execSQL(cliWriter, "PRAGMA locking_mode=NORMAL; SELECT 1 FROM conversation_summaries LIMIT 1;")
+            sqlite3_close(cliWriter)
+        }
+
+        try Self.execSQL(desktopWriter, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        try Self.execSQL(
+            desktopWriter,
+            "UPDATE conversation_summaries SET title = 'Desktop Locked v1' WHERE conversation_id = 'conv-desktop-jsonl';"
+        )
+        try Self.execSQL(desktopWriter, "COMMIT;")
+
+        try Self.execSQL(cliWriter, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        try Self.execSQL(
+            cliWriter,
+            "UPDATE conversation_summaries SET title = 'CLI Locked v1' WHERE conversation_id = 'conv-cli-jsonl';"
+        )
+        try Self.execSQL(cliWriter, "COMMIT;")
+
+        let collector = AntigravityUsageCollector(
+            roots: [desktopRoot, cliRoot, ideRoot, acpRoot],
+            cacheFileURL: cacheURL
+        )
+
+        // Pass 1 (Cold start, full return path): BOTH summary DBs are locked -> skippedBusySummaryDBs == 2,
+        // while all 4 Path B JSONL transcripts still collect cleanly with real clientSurface and Fail-Closed timing!
+        let coldBusy = try await collector.collect(now: Date(timeIntervalSince1970: 1_796_250_000))
+        #expect(coldBusy.turns.count == 4)
+        #expect(coldBusy.skippedBusyDatabases == 0)
+        #expect(coldBusy.skippedBusySummaryDBs == 2)
+        #expect(coldBusy.conversationMetadata.isEmpty)
+
+        let turnsByConv = Dictionary(uniqueKeysWithValues: coldBusy.turns.map { ($0.conversationID, $0) })
+        for item in surfacesAndRoots {
+            let turn = try #require(turnsByConv[item.convID])
+            #expect(turn.source == .transcriptJSONL)
+            #expect(turn.clientSurface == item.expectedSurface)
+            #expect(turn.ttftMs == nil)
+            #expect(turn.streamingMs == nil)
+            #expect(turn.hasNativeTiming == false)
+            #expect(turn.responseID == nil)
+        }
+        #expect(turnsByConv["conv-cli-jsonl"]?.rawModelID == "Claude Opus 4.6 (High)")
+
+        // Pass 2: Release ONLY desktopRoot summary lock -> skippedBusySummaryDBs drops to 1, desktop metadata recovers!
+        try Self.execSQL(desktopWriter, "PRAGMA locking_mode=NORMAL; SELECT count(*) FROM conversation_summaries;")
+        let partialRelease = try await collector.collect(now: Date(timeIntervalSince1970: 1_796_250_060))
+        #expect(partialRelease.skippedBusySummaryDBs == 1)
+        #expect(partialRelease.conversationMetadata.count == 1)
+        #expect(partialRelease.conversationMetadata["conv-desktop-jsonl"]?.title == "Desktop Locked v1")
+
+        // Pass 3: Release cliRoot summary lock -> skippedBusySummaryDBs drops to 0, both metadata entries present!
+        try Self.execSQL(cliWriter, "PRAGMA locking_mode=NORMAL; SELECT count(*) FROM conversation_summaries;")
+        let fullRelease = try await collector.collect(now: Date(timeIntervalSince1970: 1_796_250_120))
+        #expect(fullRelease.skippedBusySummaryDBs == 0)
+        #expect(fullRelease.conversationMetadata.count == 2)
+        #expect(fullRelease.conversationMetadata["conv-cli-jsonl"]?.title == "CLI Locked v1")
+
+        // Pass 4 (Warm snapshot reuse fast-path): Re-lock cliWriter with PRAGMA locking_mode=EXCLUSIVE + COMMIT
+        // so -wal grows on disk (invalidating fingerprint cache) while keeping EXCLUSIVE lock held ->
+        // hits `canReuseDeduplicatedSnapshot` fast-path return AND still surfaces skippedBusySummaryDBs == 1
+        // while preserving previously cached metadata!
+        try Self.execSQL(cliWriter, "PRAGMA locking_mode=EXCLUSIVE; BEGIN EXCLUSIVE;")
+        try Self.execSQL(
+            cliWriter,
+            "UPDATE conversation_summaries SET title = 'CLI Locked v2' WHERE conversation_id = 'conv-cli-jsonl';"
+        )
+        try Self.execSQL(cliWriter, "COMMIT;")
+
+        let warmBusy = try await collector.collect(now: Date(timeIntervalSince1970: 1_796_250_180))
+        #expect(warmBusy.skippedBusySummaryDBs == 1)
+        #expect(warmBusy.conversationMetadata["conv-cli-jsonl"]?.title == "CLI Locked v1")
+        #expect(warmBusy.contentRevision == fullRelease.contentRevision)
+
+        // Pass 5: Brand-new collector hydrating from SQLite cache preserves Path B clientSurface & Fail-Closed timing,
+        // and also observes the active EXCLUSIVE lock on cliSummaryURL (`skippedBusySummaryDBs == 1`).
+        let reloadedCollector = AntigravityUsageCollector(
+            roots: [desktopRoot, cliRoot, ideRoot, acpRoot],
+            cacheFileURL: cacheURL
+        )
+        let reloaded = try await reloadedCollector.collect(now: Date(timeIntervalSince1970: 1_796_250_240))
+        #expect(reloaded.turns.count == 4)
+        #expect(reloaded.skippedBusySummaryDBs == 1)
+        let reloadedByConv = Dictionary(uniqueKeysWithValues: reloaded.turns.map { ($0.conversationID, $0) })
+        for item in surfacesAndRoots {
+            let turn = try #require(reloadedByConv[item.convID])
+            #expect(turn.source == .transcriptJSONL)
+            #expect(turn.clientSurface == item.expectedSurface)
+            #expect(turn.ttftMs == nil)
+            #expect(turn.streamingMs == nil)
+            #expect(turn.hasNativeTiming == false)
+            #expect(turn.responseID == nil)
+        }
+
+        // Release exclusive lock cleanly before teardown and verify CLI Locked v2 is observed.
+        try Self.execSQL(cliWriter, "PRAGMA locking_mode=NORMAL; SELECT 1 FROM conversation_summaries LIMIT 1;")
+        let afterFinalUnlock = try await reloadedCollector.collect(now: Date(timeIntervalSince1970: 1_796_250_300))
+        #expect(afterFinalUnlock.skippedBusySummaryDBs == 0)
+        #expect(afterFinalUnlock.conversationMetadata["conv-cli-jsonl"]?.title == "CLI Locked v2")
     }
 }
