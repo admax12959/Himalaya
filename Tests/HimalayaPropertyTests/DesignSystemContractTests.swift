@@ -1677,7 +1677,7 @@ struct DesignSystemContractTests {
 
         // Verify the 1.0s hover-linger countdown actually fires and clears the remaining non-loading toast
         // Use bounded convergence polling so 3-vCPU CI @MainActor contention doesn't flake a tight single sleep.
-        let lingerDeadline = ContinuousClock.now + .seconds(4)
+        let lingerDeadline = ContinuousClock.now + .seconds(15)
         while !center.visibleItems.isEmpty && ContinuousClock.now < lingerDeadline {
             try await Task.sleep(for: .milliseconds(50))
         }

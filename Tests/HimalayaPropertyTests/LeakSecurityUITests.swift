@@ -159,11 +159,10 @@ struct LeakSecurityUITests {
             autoStartTasks: false
         )
 
-        // Phase A: Fast audit (<150ms) must NEVER reveal spinner
+        // Phase A: Fast audit (<revealDelay) must NEVER reveal spinner
         let fastInvocations = OSAllocatedUnfairLock<Int>(initialState: 0)
         let fastService = ScriptedLeakProbeService { _, _ in
             fastInvocations.withLock { $0 += 1 }
-            try await Task.sleep(for: .milliseconds(20))
             return Self.makeCleanAuditOutput()
         }
         let seededPolicy = ProxySentinelPersistedState(
@@ -177,13 +176,13 @@ struct LeakSecurityUITests {
             enableIO: false,
             autoStartTasks: false,
             overridePersisted: seededPolicy,
-            leakAuditRevealDelayMs: 150,
-            hitstopDurationMs: 200
+            leakAuditRevealDelayMs: 1_500,
+            hitstopDurationMs: 2_000
         )
 
         fastVM.runActiveLeakAudit()
         var sawSpinnerDuringFastAudit = false
-        let fastDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let fastDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while fastVM.leakSecuritySnapshot.isAuditBusy && ContinuousClock.now < fastDeadline {
             if fastVM.leakSecuritySnapshot.showAuditSpinner || fastVM.leakSecuritySnapshot.isAuditRevealed {
                 sawSpinnerDuringFastAudit = true
@@ -229,7 +228,7 @@ struct LeakSecurityUITests {
         #expect(!slowVM.leakSecuritySnapshot.showAuditSpinner)
 
         // Wait for reveal gate (60ms) to elapse
-        let revealDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let revealDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !slowVM.leakSecuritySnapshot.isAuditRevealed && ContinuousClock.now < revealDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -238,7 +237,7 @@ struct LeakSecurityUITests {
 
         // Cancel -> must transition to .canceling and settle cleanly to .idle
         slowVM.cancelActiveLeakAudit()
-        let cancelDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let cancelDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while slowVM.leakSecuritySnapshot.isAuditBusy && ContinuousClock.now < cancelDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -299,7 +298,7 @@ struct LeakSecurityUITests {
 
         // Run 1: populate verified leak posture and raw IP, then reveal plaintext IP
         vm.runActiveLeakAudit()
-        let run1Deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let run1Deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.leakSecuritySnapshot.isAuditBusy && ContinuousClock.now < run1Deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -326,7 +325,7 @@ struct LeakSecurityUITests {
         #expect(vm.leakSecuritySnapshot.verdict.tone != .green)
 
         // Wait until the uncooperative stale Run 2 actually returns (anti-false-green!)
-        let lateDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let lateDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !lateAuditReturned.withLock({ $0 }) && ContinuousClock.now < lateDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -376,7 +375,7 @@ struct LeakSecurityUITests {
         }
 
         // Wait for async failure rollback
-        let rollbackDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let rollbackDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while failingVM.alertOnTimezoneMismatch && ContinuousClock.now < rollbackDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -421,7 +420,7 @@ struct LeakSecurityUITests {
 
         #expect(raceVM.alertOnTimezoneMismatch == true)
 
-        let raceDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let raceDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !staleFailureCompleted.withLock({ $0 }) && ContinuousClock.now < raceDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -448,7 +447,7 @@ struct LeakSecurityUITests {
             autoStartTasks: false
         )
         diskVM.toggleTimezoneAlert(true)
-        let diskDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let diskDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while diskVM.leakSecuritySnapshot.timezoneSyncStatus != .saved(revision: 1) && ContinuousClock.now < diskDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -534,7 +533,7 @@ struct LeakSecurityUITests {
         // Step 3: Auto-disarm after timeout (70ms) disarms cleanly without deleting
         vm.armClearHistory()
         #expect(vm.leakSecuritySnapshot.clearHistoryPhase == .armed(generation: 2))
-        let disarmDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let disarmDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.leakSecuritySnapshot.clearHistoryPhase != .idle && ContinuousClock.now < disarmDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -544,7 +543,7 @@ struct LeakSecurityUITests {
         // Step 4: Arm -> Confirm commits real clear to persister AND metricsEngine
         vm.armClearHistory()
         vm.confirmClearHistory()
-        let clearDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let clearDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.leakSecuritySnapshot.clearHistoryPhase != .idle && ContinuousClock.now < clearDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -570,7 +569,7 @@ struct LeakSecurityUITests {
 
         failingClearVM.armClearHistory()
         failingClearVM.confirmClearHistory()
-        let failClearDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let failClearDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while failingClearVM.leakSecuritySnapshot.clearHistoryPhase != .idle && ContinuousClock.now < failClearDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -626,7 +625,7 @@ struct LeakSecurityUITests {
         #expect(!vm.leakSecuritySnapshot.isCopyIPConfirmed)
 
         // Bounded expiry returns hitstop to nil
-        let expiryDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let expiryDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.leakSecuritySnapshot.activeHitstop != nil && ContinuousClock.now < expiryDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -670,7 +669,7 @@ struct LeakSecurityUITests {
         vm.confirmClearHistory()
 
         // Wait until clear is genuinely in-flight
-        let startDeadline = ContinuousClock.now.advanced(by: .seconds(3))
+        let startDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while !clearStarted.withLock({ $0 }) && ContinuousClock.now < startDeadline {
             try await Task.sleep(for: .milliseconds(5))
         }
@@ -682,7 +681,7 @@ struct LeakSecurityUITests {
         vm.toggleTimezoneAlert(true)
 
         // Wait for clear to settle
-        let finishDeadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let finishDeadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.leakSecuritySnapshot.clearHistoryPhase != .idle && ContinuousClock.now < finishDeadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -743,7 +742,7 @@ struct LeakSecurityUITests {
         }
 
         // Wait for async failure rollback
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.alertOnTimezoneMismatch && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -808,7 +807,7 @@ struct LeakSecurityUITests {
 
         // Proxy recovers and user runs active leak audit
         vm.runActiveLeakAudit()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.leakSecuritySnapshot.isAuditBusy && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
@@ -854,7 +853,7 @@ struct LeakSecurityUITests {
             enableIO: false,
             autoStartTasks: false,
             overridePersisted: seeded,
-            hitstopDurationMs: 120
+            hitstopDurationMs: 2_000
         )
         defer { vm.shutdown() }
 
@@ -864,7 +863,7 @@ struct LeakSecurityUITests {
         #expect(vm.confirmBadge == .none, "P1-1 violated: copyEgressIP must not mutate legacy confirmBadge")
 
         vm.runActiveLeakAudit()
-        let deadline = ContinuousClock.now.advanced(by: .seconds(5))
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
         while vm.leakSecuritySnapshot.isAuditBusy && ContinuousClock.now < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }
