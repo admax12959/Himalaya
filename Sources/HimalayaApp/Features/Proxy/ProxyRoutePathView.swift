@@ -94,7 +94,7 @@ private struct HopDisplayEntry: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Tab 02 · Full-Width 3D Vector Route Globe + Metro Route-Spine Waterfall Hop Table
+/// Tab 02 · Full-Width 2D Vector Route Map + Metro Route-Spine Waterfall Hop Table
 /// + Compact Conditional Fake-IP / Direct Proxy-Host Trace Bar.
 internal struct ProxyRoutePathView: View {
     @Bindable var sentinel: ProxySentinelViewModel
@@ -111,7 +111,6 @@ internal struct ProxyRoutePathView: View {
     @State private var expandedHopNumbers: Set<Int> = []
     @State private var focusedHopNumber: Int? = nil
     @State private var hoveredPublicHopNumber: Int? = nil
-    @State private var hoverFocusTask: Task<Void, Never>? = nil
     @State private var showHostValidationError = false
     @State private var hostValidationTask: Task<Void, Never>? = nil
     @FocusState private var isProxyHostFieldFocused: Bool
@@ -131,22 +130,22 @@ internal struct ProxyRoutePathView: View {
             || (report?.verdict.status == .tunEncapsulated)
         let showDirectTraceBar = isProxyHostTarget || isFakeIPOrTUNStopped
 
-        let globeNodes = Self.buildGlobeNodes(
+        let mapNodes = Self.buildMapNodes(
             report: report,
             snapshot: snapshot,
             egress: egress,
             l10n: l10n
         )
-        let globeTone = Self.resolvedGlobeTone(report: report, snapshot: snapshot)
-        let globeHeadline = Self.resolvedGlobeHeadline(
+        let mapTone = Self.resolvedMapTone(report: report, snapshot: snapshot)
+        let mapHeadline = Self.resolvedMapHeadline(
             report: report,
             snapshot: snapshot,
             isTracing: sentinel.isProbingRoute,
             l10n: l10n
         )
-        let globeMetrics = Self.resolvedGlobeMetrics(report: report, snapshot: snapshot)
+        let mapMetrics = Self.resolvedMapMetrics(report: report, snapshot: snapshot)
 
-        let onSelectGlobeNode: @MainActor @Sendable (RouteGlobeNode) -> Void = { node in
+        let onSelectMapNode: @MainActor @Sendable (RouteMapNode) -> Void = { node in
             withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
                 focusedHopNumber = node.hopNumber
                 if let hopNum = node.hopNumber {
@@ -164,17 +163,18 @@ internal struct ProxyRoutePathView: View {
                 )
             }
 
-            // Full-width 3D Orthographic Aviation Vector Globe (Hero)
-            RouteGlobeView(
-                nodes: globeNodes,
-                verdictHeadline: globeHeadline,
-                metricSummary: globeMetrics,
-                tone: globeTone,
+            // Full-width 2D Web Mercator Vector Route Map (Hero)
+            RouteMapView(
+                nodes: mapNodes,
+                verdictHeadline: mapHeadline,
+                metricSummary: mapMetrics,
+                tone: mapTone,
                 focusedHopNumber: focusedHopNumber,
+                hoveredHopNumber: hoveredPublicHopNumber,
                 isNarrow: isNarrow,
                 isTracing: sentinel.isProbingRoute,
                 l10n: l10n,
-                onSelectNode: onSelectGlobeNode
+                onSelectNode: onSelectMapNode
             )
 
             // Metro Route-Spine Waterfall Hop Table (Never hidden just for TUN topology)
@@ -209,12 +209,8 @@ internal struct ProxyRoutePathView: View {
         .onDisappear {
             hostValidationTask?.cancel()
             hostValidationTask = nil
-            hoverFocusTask?.cancel()
-            hoverFocusTask = nil
         }
         .onChange(of: sentinel.routeReport?.capturedAt) { _, _ in
-            hoverFocusTask?.cancel()
-            hoverFocusTask = nil
             hoveredPublicHopNumber = nil
             expandPrivateHops = false
             expandSilentHops = false
@@ -395,8 +391,6 @@ internal struct ProxyRoutePathView: View {
             )
         }
         let onSelectRow: @MainActor @Sendable (Int) -> Void = { hopNum in
-            hoverFocusTask?.cancel()
-            hoverFocusTask = nil
             withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
                 focusedHopNumber = hopNum
                 if expandedHopNumbers.contains(hopNum) {
@@ -408,23 +402,11 @@ internal struct ProxyRoutePathView: View {
         }
         let onHoverPublicHop: @MainActor @Sendable (Int, Bool) -> Void = { hopNum, hovering in
             if hovering {
-                hoveredPublicHopNumber = hopNum
-                hoverFocusTask?.cancel()
-                hoverFocusTask = Task { @MainActor in
-                    do {
-                        try await Task.sleep(for: .milliseconds(120))
-                    } catch {
-                        return
-                    }
-                    guard !Task.isCancelled, hoveredPublicHopNumber == hopNum else { return }
-                    if focusedHopNumber != hopNum {
-                        focusedHopNumber = hopNum
-                    }
+                if hoveredPublicHopNumber != hopNum {
+                    hoveredPublicHopNumber = hopNum
                 }
             } else if hoveredPublicHopNumber == hopNum {
                 hoveredPublicHopNumber = nil
-                hoverFocusTask?.cancel()
-                hoverFocusTask = nil
             }
         }
 
@@ -541,16 +523,16 @@ internal struct ProxyRoutePathView: View {
         }
     }
 
-    // MARK: - Pure Globe & Display Data Builders
+    // MARK: - Pure Map & Display Data Builders
 
-    private static func buildGlobeNodes(
+    private static func buildMapNodes(
         report: RouteTraceReport?,
         snapshot: ProxyRoutePathSnapshot?,
         egress: ProxyEgressIdentity?,
         l10n: L10n
-    ) -> [RouteGlobeNode] {
+    ) -> [RouteMapNode] {
         let preferCN = l10n.prefersChineseCities
-        var rawPoints: [RouteGlobeNode] = []
+        var rawPoints: [RouteMapNode] = []
 
         if let report {
             for hop in report.hops where !hop.isSilent && !hop.isPrivateOrFakeIP {
@@ -572,7 +554,7 @@ internal struct ProxyRoutePathView: View {
                     if !mergedHops.contains(hop.hop) {
                         mergedHops.append(hop.hop)
                     }
-                    rawPoints[rawPoints.count - 1] = RouteGlobeNode(
+                    rawPoints[rawPoints.count - 1] = RouteMapNode(
                         id: "hop-\(hop.hop)",
                         hopNumber: hop.hop,
                         representedHopNumbers: mergedHops,
@@ -592,7 +574,7 @@ internal struct ProxyRoutePathView: View {
                     )
                 } else {
                     rawPoints.append(
-                        RouteGlobeNode(
+                        RouteMapNode(
                             id: "hop-\(hop.hop)",
                             hopNumber: hop.hop,
                             representedHopNumbers: [hop.hop],
@@ -615,7 +597,7 @@ internal struct ProxyRoutePathView: View {
             }
         }
 
-        // Offline 0ms POP / City coordinate fallback so the 3D globe immediately renders real coordinates
+        // Offline 0ms POP / City coordinate fallback so the 2D route map immediately renders real coordinates
         if rawPoints.count < 2 {
             let egressCity = snapshot?.egressCity ?? egress?.city
             if let egressCity, !egressCity.isEmpty,
@@ -627,7 +609,7 @@ internal struct ProxyRoutePathView: View {
                 }) {
                     let rawCity = shortCityLabel(pop.location)
                     rawPoints.append(
-                        RouteGlobeNode(
+                        RouteMapNode(
                             id: "fallback-egress",
                             hopNumber: nil,
                             coordinate: coord,
@@ -656,7 +638,7 @@ internal struct ProxyRoutePathView: View {
                         ?? GlobeProjection.airportCode(forCityOrPOP: rawCity)
                         ?? (colo.count == 3 ? colo.uppercased() : nil)
                     rawPoints.append(
-                        RouteGlobeNode(
+                        RouteMapNode(
                             id: "fallback-pop-\(colo)",
                             hopNumber: nil,
                             coordinate: coord,
@@ -681,7 +663,7 @@ internal struct ProxyRoutePathView: View {
                     to: item.coordinate
                 )
                 : nil
-            return RouteGlobeNode(
+            return RouteMapNode(
                 id: item.id,
                 hopNumber: item.hopNumber,
                 representedHopNumbers: item.representedHopNumbers,
@@ -782,10 +764,10 @@ internal struct ProxyRoutePathView: View {
         return tag.contains("CN2") || tag.contains("9929") || tag.contains("CMIN2")
     }
 
-    private static func resolvedGlobeTone(
+    private static func resolvedMapTone(
         report: RouteTraceReport?,
         snapshot: ProxyRoutePathSnapshot?
-    ) -> RouteGlobeTone {
+    ) -> RouteMapTone {
         if let status = report?.verdict.status {
             switch status {
             case .directOptimal, .directStandard:
@@ -799,7 +781,7 @@ internal struct ProxyRoutePathView: View {
         return snapshot != nil ? .healthy : .neutral
     }
 
-    private static func resolvedGlobeHeadline(
+    private static func resolvedMapHeadline(
         report: RouteTraceReport?,
         snapshot: ProxyRoutePathSnapshot?,
         isTracing: Bool,
@@ -822,7 +804,7 @@ internal struct ProxyRoutePathView: View {
         return l10n.sentinelStatusUntested
     }
 
-    private static func resolvedGlobeMetrics(
+    private static func resolvedMapMetrics(
         report: RouteTraceReport?,
         snapshot: ProxyRoutePathSnapshot?
     ) -> String? {

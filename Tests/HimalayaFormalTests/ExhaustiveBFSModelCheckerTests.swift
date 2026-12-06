@@ -2896,6 +2896,821 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(GlobeProjection.airportCode(forCityOrPOP: "苏州") == nil)
     }
 
+    @Test("RouteMapProjection Web Mercator math, antimeridian unwrapping, short-hop arch, vertical clamping & auto-fit invariants")
+    func verifyRouteMapProjectionFormalInvariants() {
+        // 1. Round-trip Mercator projection & non-finite safety guards
+        for lon in [-180.0, -118.2437, 0.0, 121.4737, 180.0, 241.7563] {
+            let u = RouteMapProjection.mercatorU(lon: lon)
+            let roundTrip = RouteMapProjection.longitude(fromMercatorU: u)
+            #expect(abs(roundTrip - lon) < 1e-9, "Longitude round-trip drift for \(lon)")
+        }
+        for lat in [-58.0, -33.8688, 0.0, 31.2304, 50.1109, 76.0] {
+            let v = RouteMapProjection.mercatorV(lat: lat)
+            #expect(v > 0.0 && v < 1.0)
+            let roundTrip = RouteMapProjection.latitude(fromMercatorV: v)
+            #expect(abs(roundTrip - lat) < 1e-7, "Latitude round-trip drift for \(lat)")
+        }
+        #expect(RouteMapProjection.mercatorU(lon: .nan) == 0.5)
+        #expect(RouteMapProjection.mercatorV(lat: .infinity) == 0.5)
+        #expect(RouteMapProjection.clampedZoom(.nan) == RouteMapProjection.minZoom)
+        #expect(RouteMapProjection.clampedZoom(99.0) == RouteMapProjection.maxZoom)
+        #expect(RouteMapProjection.clampedZoom(0.2) == RouteMapProjection.minZoom)
+
+        // 2. Precomputed Mercator coastline polygons match Natural Earth source 1:1 with tight valid bounds
+        let mercPolys = RouteMapProjection.worldCoastlinesMercator
+        #expect(mercPolys.count == GlobeProjection.worldCoastlines.count)
+        #expect(mercPolys.count >= 35)
+        for poly in mercPolys {
+            #expect(poly.points.count >= 4)
+            #expect(poly.minU <= poly.maxU && poly.minV <= poly.maxV)
+            #expect(poly.minU >= 0.0 - 1e-9 && poly.maxU <= 1.0 + 1e-9)
+            #expect(poly.points.allSatisfy { $0.u.isFinite && $0.v.isFinite })
+        }
+
+        // 3. Antimeridian-safe continuous unwrapping for trans-Pacific routes
+        let sha = GlobeCoordinate(lon: 121.4737, lat: 31.2304)
+        let tyo = GlobeCoordinate(lon: 139.6503, lat: 35.6762)
+        let lax = GlobeCoordinate(lon: -118.2437, lat: 34.0522)
+        let phx = GlobeCoordinate(lon: -112.0740, lat: 33.4484)
+        let fra = GlobeCoordinate(lon: 8.6821, lat: 50.1109)
+
+        let unwrappedTP = RouteMapProjection.unwrapRouteCoordinates([sha, tyo, lax])
+        #expect(unwrappedTP.count == 3)
+        for i in 1..<unwrappedTP.count {
+            let delta = abs(unwrappedTP[i].lon - unwrappedTP[i - 1].lon)
+            #expect(delta <= 180.0 + 1e-9, "Unwrapped longitude step exceeded 180 deg: \(delta)")
+        }
+        #expect(unwrappedTP[2].lon > 200.0, "Trans-Pacific LAX must unwrap eastward past +180 deg, got \(unwrappedTP[2].lon)")
+
+        // 4. Great-circle Mercator sampling must never tear across the antimeridian & lifts compact short hops
+        let tpArc = RouteMapProjection.greatCircleMercatorSamples(
+            fromUnwrapped: unwrappedTP[0],
+            toUnwrapped: unwrappedTP[2],
+            steps: 44,
+            ensureSubtleShortHopArch: true
+        )
+        #expect(tpArc.count == 45)
+        for i in 1..<tpArc.count {
+            let du = abs(tpArc[i].u - tpArc[i - 1].u)
+            let dv = abs(tpArc[i].v - tpArc[i - 1].v)
+            #expect(du < 0.05 && dv < 0.05, "Great-circle Mercator sample tore at index \(i): du=\(du), dv=\(dv)")
+        }
+
+        let unwrappedShort = RouteMapProjection.unwrapRouteCoordinates([lax, phx])
+        let shortArc = RouteMapProjection.greatCircleMercatorSamples(
+            fromUnwrapped: unwrappedShort[0],
+            toUnwrapped: unwrappedShort[1],
+            steps: 24,
+            ensureSubtleShortHopArch: true
+        )
+        let midShort = shortArc[12]
+        let avgEndV = (shortArc[0].v + shortArc[24].v) * 0.5
+        #expect(midShort.v < avgEndV, "Compact regional leg LAX->PHX should arch subtly northward (smaller v)")
+
+        // 5. Vertical clamping prevents exposing empty polar margins at any latitude/zoom
+        for zoom in [1.0, 1.8, 4.0, 6.5] {
+            for targetLat in [-80.0, -58.0, 0.0, 35.0, 76.0, 85.0] {
+                let vp = RouteMapProjection.resolveViewport(
+                    width: 820,
+                    height: 368,
+                    camera: RouteMapCamera(lon: 140, lat: targetLat, zoom: zoom)
+                )
+                let topVisV = vp.centerV - (vp.height * 0.5) / vp.worldWidth
+                let botVisV = vp.centerV + (vp.height * 0.5) / vp.worldWidth
+                #expect(topVisV >= RouteMapProjection.topMapV - 1e-6, "Top polar margin exposed at lat=\(targetLat), zoom=\(zoom)")
+                #expect(botVisV <= RouteMapProjection.bottomMapV + 1e-6, "Bottom polar margin exposed at lat=\(targetLat), zoom=\(zoom)")
+            }
+        }
+
+        // 6. Auto-fit camera framing: empty fallback, monotonicity, and all nodes strictly inside viewport
+        #expect(
+            RouteMapProjection.autoFitCamera(for: [], viewportWidth: 820, viewportHeight: 368)
+                == RouteMapProjection.defaultCamera
+        )
+        #expect(abs(RouteMapProjection.autoFitMaxZoom - 5.0) < 1e-9)
+        let camSingle = RouteMapProjection.autoFitCamera(for: [sha], viewportWidth: 820, viewportHeight: 368)
+        #expect(abs(camSingle.zoom - 2.15) < 1e-6)
+
+        let camRegional = RouteMapProjection.autoFitCamera(for: [sha, tyo], viewportWidth: 820, viewportHeight: 368)
+        let camTransPac = RouteMapProjection.autoFitCamera(for: [sha, lax], viewportWidth: 820, viewportHeight: 368)
+        let camDetour = RouteMapProjection.autoFitCamera(for: [sha, fra, lax], viewportWidth: 820, viewportHeight: 368)
+
+        #expect(camRegional.zoom > camTransPac.zoom, "Regional zoom (\(camRegional.zoom)) must exceed trans-Pacific zoom (\(camTransPac.zoom))")
+        #expect(camTransPac.zoom >= camDetour.zoom, "Trans-Pacific zoom (\(camTransPac.zoom)) must be >= intercontinental detour zoom (\(camDetour.zoom))")
+        #expect(abs(camTransPac.lon) > 150.0, "Trans-Pacific auto-fit must center over the Pacific, got lon=\(camTransPac.lon)")
+
+        for (label, route, cam) in [
+            ("regional", [sha, tyo], camRegional),
+            ("transPacific", [sha, lax], camTransPac),
+            ("detour", [sha, fra, lax], camDetour)
+        ] {
+            let vp = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: cam)
+            let unwrapped = RouteMapProjection.unwrapRouteCoordinates(route)
+            let mercNodes = unwrapped.map(RouteMapProjection.projectMercator)
+            let centerU = ((mercNodes.map(\.u).min() ?? 0.5) + (mercNodes.map(\.u).max() ?? 0.5)) * 0.5
+            let shift = vp.nearestWrapShift(forU: centerU)
+            for pt in mercNodes {
+                let screen = vp.screenPoint(for: pt, wrapShift: shift)
+                #expect(
+                    screen.x >= 0 && screen.x <= 820 && screen.y >= 0 && screen.y <= 368,
+                    "Auto-fit \(label) placed node out of viewport: (\(screen.x), \(screen.y))"
+                )
+            }
+        }
+
+        // 7. 1:1 pixel panning linearity & vertical clamp stability
+        let panStart = RouteMapCamera(lon: 175.0, lat: 30.0, zoom: 2.0)
+        let panVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: panStart)
+        let pannedEast = RouteMapProjection.pannedCamera(from: panStart, deltaX: -120, deltaY: 0, viewport: panVP)
+        #expect(pannedEast.lon > panStart.lon, "Dragging map left must pan viewport eastward continuously across +180 deg")
+        let pannedFarNorth = RouteMapProjection.pannedCamera(from: panStart, deltaX: 0, deltaY: 50_000, viewport: panVP)
+        let pannedVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: pannedFarNorth)
+        #expect(pannedVP.centerV - (pannedVP.height * 0.5) / pannedVP.worldWidth >= RouteMapProjection.topMapV - 1e-6)
+
+        // 8. Cursor-anchored zoom fixed-point invariance: geographic coordinate under cursor stays pinned to (anchorX, anchorY)
+        let zoomStart = RouteMapCamera(lon: 140.0, lat: 28.0, zoom: 1.6)
+        let zoomVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: zoomStart)
+        let anchorX = 610.0
+        let anchorY = 142.0
+        let anchorMerc = RouteMapMercatorPoint(
+            u: zoomVP.centerU + (anchorX - zoomVP.width * 0.5) / zoomVP.worldWidth,
+            v: zoomVP.centerV + (anchorY - zoomVP.height * 0.5) / zoomVP.worldWidth
+        )
+        let zoomedCam = RouteMapProjection.zoomedCamera(
+            from: zoomStart,
+            factor: 1.75,
+            anchorX: anchorX,
+            anchorY: anchorY,
+            viewport: zoomVP
+        )
+        #expect(abs(zoomedCam.zoom - 2.8) < 1e-6)
+        let zoomedVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: zoomedCam)
+        let pinnedScreen = zoomedVP.screenPoint(for: anchorMerc)
+        #expect(abs(pinnedScreen.x - anchorX) < 1e-6, "Cursor-anchored zoom drifted X: \(pinnedScreen.x) vs \(anchorX)")
+        #expect(abs(pinnedScreen.y - anchorY) < 1e-6, "Cursor-anchored zoom drifted Y: \(pinnedScreen.y) vs \(anchorY)")
+
+        // 9. Smoothed closed coastline polygons stay cleanly closed, finite, and bounded within source hulls
+        for poly in mercPolys {
+            let smoothed = RouteMapProjection.smoothedClosedPolygon(poly.points)
+            #expect(smoothed.count >= 4)
+            #expect(smoothed.first == smoothed.last)
+            for pt in smoothed {
+                #expect(pt.u >= poly.minU - 1e-9 && pt.u <= poly.maxU + 1e-9)
+                #expect(pt.v >= poly.minV - 1e-9 && pt.v <= poly.maxV + 1e-9)
+            }
+        }
+
+        // 10. Ground-track shadow polyline (Spec §2.5): touches exact endpoints & interpolates 72% toward chord
+        let tpArc24 = RouteMapProjection.greatCircleMercatorSamples(
+            fromUnwrapped: unwrappedTP[0],
+            toUnwrapped: unwrappedTP[2],
+            steps: 24,
+            ensureSubtleShortHopArch: true
+        )
+        let shadowTP = RouteMapProjection.groundShadowMercatorSamples(forArcSamples: tpArc24)
+        #expect(shadowTP.count == 25)
+        let startMerc = RouteMapProjection.projectMercator(unwrappedTP[0])
+        let endMerc = RouteMapProjection.projectMercator(unwrappedTP[2])
+        #expect(abs(shadowTP[0].u - startMerc.u) < 1e-9 && abs(shadowTP[0].v - startMerc.v) < 1e-9)
+        #expect(abs(shadowTP[24].u - endMerc.u) < 1e-9 && abs(shadowTP[24].v - endMerc.v) < 1e-9)
+        let chordMidU = (startMerc.u + endMerc.u) * 0.5
+        let chordMidV = (startMerc.v + endMerc.v) * 0.5
+        let expectedShadowMidU = tpArc24[12].u + 0.72 * (chordMidU - tpArc24[12].u)
+        let expectedShadowMidV = tpArc24[12].v + 0.72 * (chordMidV - tpArc24[12].v)
+        #expect(abs(shadowTP[12].u - expectedShadowMidU) < 1e-9)
+        #expect(abs(shadowTP[12].v - expectedShadowMidV) < 1e-9)
+        #expect(shadowTP[12].v > tpArc24[12].v, "Ground shadow midpoint must sit beneath (south of) the elevated great-circle arc")
+
+        // 11. RouteMapCameraMachine exhaustive BFS (Spec §3.2 & §3.4 #3):
+        //     userIdle/panning/zooming route-revision immunity, stale runID drop, zero deadlock, all 6 modes reachable
+        let fitA = RouteMapCamera(lon: 170, lat: 30, zoom: 1.4)
+        let fitB = RouteMapCamera(lon: 120, lat: 25, zoom: 2.2)
+        let panCam = RouteMapCamera(lon: 155, lat: 28, zoom: 1.8)
+        let zoomCam = RouteMapCamera(lon: 150, lat: 27, zoom: 2.6)
+        let ensureCam = RouteMapCamera(lon: 139.65, lat: 35.67, zoom: 2.6)
+
+        enum ModeKind: Hashable {
+            case awaitingGeometry, auto, userIdle, panning, zooming, animatingAuto, animatingUser
+        }
+        func classifyMode(_ mode: RouteMapCameraMachine.Mode) -> ModeKind {
+            switch mode {
+            case .awaitingGeometry: return .awaitingGeometry
+            case .auto: return .auto
+            case .userIdle: return .userIdle
+            case .panning: return .panning
+            case .zooming: return .zooming
+            case .animating(_, destination: .auto): return .animatingAuto
+            case .animating(_, destination: .userIdle): return .animatingUser
+            }
+        }
+
+        var visitedKinds = Set<ModeKind>([.awaitingGeometry])
+        var queue: [RouteMapCameraMachine] = [RouteMapCameraMachine()]
+        var head = 0
+        var userProtectedCount = 0
+        var staleCompletionDroppedCount = 0
+        var validCompletionSettledCount = 0
+
+        while head < queue.count {
+            let current = queue[head]
+            head += 1
+
+            let activeID = current.runID
+            let staleID = activeID > 0 ? (activeID - 1) : 999
+            let events: [RouteMapCameraMachine.Event] = [
+                .geometryMeasured(autoFitCamera: fitA, clampedCurrentLat: 26.0),
+                .routeRevisionChanged(autoFitCamera: fitB),
+                .panBegan,
+                .panMoved(camera: panCam),
+                .panEnded(camera: panCam, animated: false),
+                .panEnded(camera: panCam, animated: true),
+                .zoomChanged(camera: zoomCam),
+                .zoomEnded,
+                .animatedZoom(camera: zoomCam),
+                .ensureVisible(camera: ensureCam),
+                .resetToAutoFit(autoFitCamera: fitA),
+                .animationCompleted(runID: staleID),
+                .animationCompleted(runID: activeID)
+            ]
+
+            for event in events {
+                var next = current
+                let prevCamera = current.camera
+                let prevMode = current.mode
+                let transition = next.send(event)
+
+                // Invariant A: userIdle / panning / zooming / animating(->userIdle) NEVER lose camera to routeRevisionChanged
+                if case .routeRevisionChanged = event, !current.allowsAutoRefit {
+                    #expect(next.camera == prevCamera, "User-owned camera hijacked by routeRevisionChanged in mode \(prevMode)")
+                    #expect(next.mode == prevMode, "User-owned mode hijacked by routeRevisionChanged in mode \(prevMode)")
+                    userProtectedCount += 1
+                }
+
+                // Invariant B: panning is NEVER hijacked by geometryMeasured, zoomChanged, animatedZoom, or ensureVisible
+                if current.isPanning {
+                    switch event {
+                    case .geometryMeasured, .zoomChanged, .animatedZoom, .ensureVisible:
+                        #expect(next.isPanning, "Active pan hijacked by \(event)")
+                        #expect(next.camera == prevCamera, "Active pan camera mutated by \(event)")
+                    default:
+                        break
+                    }
+                }
+
+                // Invariant C: stale animationCompleted(runID != activeID) MUST be deterministically dropped
+                if case .animationCompleted(let cid) = event, cid != activeID {
+                    #expect(next.mode == prevMode, "Stale animationCompleted(runID=\(cid)) mutated mode \(prevMode)")
+                    #expect(next.camera == prevCamera)
+                    #expect(!transition.shouldSolveLayout)
+                    staleCompletionDroppedCount += 1
+                }
+
+                // Invariant D: matching animationCompleted settles .animating -> destination
+                if case .animating(let aid, let dest) = prevMode,
+                   case .animationCompleted(let cid) = event,
+                   cid == aid,
+                   cid == activeID
+                {
+                    let expected: RouteMapCameraMachine.Mode = (dest == .auto) ? .auto : .userIdle
+                    #expect(next.mode == expected)
+                    #expect(transition.shouldSolveLayout)
+                    validCompletionSettledCount += 1
+                }
+
+                // Invariant E: resetToAutoFit always clears showsResetButton and targets .auto
+                if case .resetToAutoFit = event {
+                    #expect(!next.showsResetButton)
+                    #expect(next.allowsAutoRefit)
+                }
+
+                let kind = classifyMode(next.mode)
+                if visitedKinds.insert(kind).inserted {
+                    queue.append(next)
+                }
+            }
+        }
+
+        #expect(visitedKinds.count == 7, "All 7 camera FSM mode classes must be reachable, got \(visitedKinds)")
+        #expect(userProtectedCount >= 4, "Anti-false-green: user-owned routeRevisionChanged immunity must be exercised")
+        #expect(staleCompletionDroppedCount >= 7, "Anti-false-green: stale runID drops must be exercised")
+        #expect(validCompletionSettledCount >= 2, "Anti-false-green: valid animation completions must settle both .auto and .userIdle")
+    }
+
+    @Test("RouteMap Scheme C adversarial verification: 7-point spec §3.4 compliance, 1000-frame <0.5ms benchmark & extreme boundaries")
+    func verifyRouteMapSchemeCAdversarialSuite() {
+        // Deterministic SplitMix64 PRNG for zero-flakiness property testing
+        var rngState: UInt64 = 0x5C4E_3EC0_CAFE_BABE
+        func nextUInt64() -> UInt64 {
+            rngState &+= 0x9E37_79B9_7F4A_7C15
+            var z = rngState
+            z = (z ^ (z >> 30)) &* 0xBF58_476D_1CE4_E5B9
+            z = (z ^ (z >> 27)) &* 0x94D0_49BB_1331_11EB
+            return z ^ (z >> 31)
+        }
+        func nextDouble(_ low: Double, _ high: Double) -> Double {
+            let unit = Double(nextUInt64() >> 11) / Double(1 << 53)
+            return low + unit * (high - low)
+        }
+
+        let standardHUD: [RouteMapRect] = [
+            RouteMapRect(x: 8, y: 8, width: 260, height: 36),
+            RouteMapRect(x: 680, y: 324, width: 128, height: 36)
+        ]
+
+        func buildInputs(
+            from coords: [GlobeCoordinate],
+            deltas: [Double?],
+            anomalies: [Bool],
+            fullWidth: Double = 62.0,
+            codeWidth: Double = 34.0
+        ) -> (nodes: [RouteMapAnnotationNodeInput], segments: [RouteMapAnnotationSegmentInput], centerU: Double) {
+            let unwrapped = RouteMapProjection.unwrapRouteCoordinates(coords)
+            let mercs = unwrapped.map(RouteMapProjection.projectMercator)
+            let minU = mercs.map(\.u).min() ?? 0.5
+            let maxU = mercs.map(\.u).max() ?? 0.5
+            let centerU = (minU + maxU) * 0.5
+
+            let nodes: [RouteMapAnnotationNodeInput] = mercs.enumerated().map { idx, m in
+                RouteMapAnnotationNodeInput(
+                    id: "n-\(idx)",
+                    index: idx,
+                    mercator: m,
+                    isOrigin: idx == 0,
+                    isDestination: idx == mercs.count - 1 && mercs.count > 1,
+                    isDetour: idx < anomalies.count ? anomalies[idx] : false,
+                    isBottleneck: false,
+                    fullLabelWidth: fullWidth,
+                    codeOnlyLabelWidth: codeWidth,
+                    hasDistinctCode: true
+                )
+            }
+
+            var segs: [RouteMapAnnotationSegmentInput] = []
+            if unwrapped.count >= 2 {
+                for idx in 0..<(unwrapped.count - 1) {
+                    let samples = RouteMapProjection.greatCircleMercatorSamples(
+                        fromUnwrapped: unwrapped[idx],
+                        toUnwrapped: unwrapped[idx + 1],
+                        steps: 44,
+                        ensureSubtleShortHopArch: true
+                    )
+                    let d = idx < deltas.count ? deltas[idx] : 25.0
+                    let isAnom = (idx + 1 < anomalies.count && anomalies[idx + 1]) || (idx < anomalies.count && anomalies[idx])
+                    segs.append(
+                        RouteMapAnnotationSegmentInput(
+                            id: "s-\(idx)",
+                            index: idx,
+                            samples: samples,
+                            deltaRttMs: d,
+                            isAnomaly: isAnom,
+                            pillTextWidth: (d ?? 0) >= 1.0 ? 34.0 : 0.0
+                        )
+                    )
+                }
+            }
+            return (nodes, segs, centerU)
+        }
+
+        // 1. Spec §3.4 #1: Randomized 2..8 node routes — zero overlap, no covering pins, no covering other route segments, endpoints always non-nil
+        var randomRoutesChecked = 0
+        var totalLabelsPlaced = 0
+        var totalPillsPlaced = 0
+        for trial in 0..<40 {
+            let count = 2 + (trial % 7) // 2..8 nodes
+            var coords: [GlobeCoordinate] = []
+            var lon = nextDouble(-150, 150)
+            for _ in 0..<count {
+                let lat = nextDouble(-35, 58)
+                coords.append(GlobeCoordinate(lon: GlobeProjection.normalizeLongitude(lon), lat: lat))
+                lon += nextDouble(12, 48)
+            }
+            let deltas: [Double?] = (0..<(count - 1)).map { _ in nextDouble(8, 180) }
+            let anomalies: [Bool] = (0..<count).map { $0 == count / 2 && (trial % 3 == 0) }
+            let built = buildInputs(from: coords, deltas: deltas, anomalies: anomalies)
+            let cam = RouteMapProjection.autoFitCamera(for: coords, viewportWidth: 820, viewportHeight: 368)
+            let vp = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: cam)
+            let wrapShift = vp.nearestWrapShift(forU: built.centerU)
+
+            let layout = RouteMapAnnotationSolver.solve(
+                nodes: built.nodes,
+                segments: built.segments,
+                viewport: vp,
+                routeCenterU: built.centerU,
+                hudObstacles: standardHUD
+            )
+
+            // Both endpoints must ALWAYS be placed
+            #expect(layout.labelsByNodeID["n-0"] != nil, "Origin label dropped in trial \(trial)")
+            #expect(layout.labelsByNodeID["n-\(count - 1)"] != nil, "Destination label dropped in trial \(trial)")
+            #expect(layout.uniformPillWidth >= RouteMapAnnotationSolver.minPillWidth)
+
+            // Verify all placed non-endpoint labels and all placed Δ pills have zero collisions
+            var placedRects: [(id: String, rect: RouteMapRect, isEndpoint: Bool, exemptSeg: Int?)] = []
+            for node in built.nodes {
+                guard let placed = layout.labelsByNodeID[node.id] else { continue }
+                let pin = vp.screenPoint(for: node.mercator, wrapShift: wrapShift)
+                let rect = RouteMapRect(
+                    x: pin.x + placed.offsetDX - placed.width * 0.5,
+                    y: pin.y + placed.offsetDY - placed.height * 0.5,
+                    width: placed.width,
+                    height: placed.height
+                )
+                placedRects.append((node.id, rect, node.isOrigin || node.isDestination, nil))
+                totalLabelsPlaced += 1
+            }
+            for seg in built.segments {
+                guard let pill = layout.pillsBySegmentID[seg.id] else { continue }
+                #expect(abs(pill.width - layout.uniformPillWidth) < 1e-9, "Δ pill width must be uniform across route")
+                let pt = vp.screenPoint(for: pill.mercatorAnchor, wrapShift: wrapShift)
+                let rect = RouteMapRect(
+                    x: pt.x - pill.width * 0.5,
+                    y: pt.y - pill.height * 0.5,
+                    width: pill.width,
+                    height: pill.height
+                )
+                placedRects.append((seg.id, rect, false, seg.index))
+                totalPillsPlaced += 1
+            }
+
+            // Pairwise non-overlap among all non-fallback items (and pills vs everything)
+            for i in 0..<placedRects.count {
+                let a = placedRects[i]
+                for j in (i + 1)..<placedRects.count {
+                    let b = placedRects[j]
+                    if !a.isEndpoint || !b.isEndpoint {
+                        #expect(
+                            !a.rect.intersects(b.rect),
+                            "Collision between \(a.id) and \(b.id) in trial \(trial)"
+                        )
+                    }
+                }
+                if !a.isEndpoint {
+                    // Must not cover any node pin exclusion box
+                    for node in built.nodes {
+                        let pin = vp.screenPoint(for: node.mercator, wrapShift: wrapShift)
+                        let nodeBox = RouteMapRect(
+                            x: pin.x - RouteMapAnnotationSolver.nodeObstacleHalfExtent,
+                            y: pin.y - RouteMapAnnotationSolver.nodeObstacleHalfExtent,
+                            width: RouteMapAnnotationSolver.nodeObstacleHalfExtent * 2,
+                            height: RouteMapAnnotationSolver.nodeObstacleHalfExtent * 2
+                        )
+                        #expect(!a.rect.intersects(nodeBox), "Item \(a.id) covered pin \(node.id) in trial \(trial)")
+                    }
+                    // Must not cover any non-exempt route sample point
+                    for seg in built.segments where seg.index != a.exemptSeg {
+                        for k in 1..<(seg.samples.count - 1) {
+                            let sp = vp.screenPoint(for: seg.samples[k], wrapShift: wrapShift)
+                            let sbox = RouteMapRect(
+                                x: sp.x - RouteMapAnnotationSolver.routeSampleHalfExtent,
+                                y: sp.y - RouteMapAnnotationSolver.routeSampleHalfExtent,
+                                width: RouteMapAnnotationSolver.routeSampleHalfExtent * 2,
+                                height: RouteMapAnnotationSolver.routeSampleHalfExtent * 2
+                            )
+                            #expect(!a.rect.intersects(sbox), "Item \(a.id) overlapped segment \(seg.id) sample \(k) in trial \(trial)")
+                        }
+                    }
+                }
+            }
+            randomRoutesChecked += 1
+        }
+        #expect(randomRoutesChecked == 40)
+        #expect(totalLabelsPlaced >= 80)
+        #expect(totalPillsPlaced > 0, "Anti-false-green: solver must place valid Δ pills across multi-hop trials")
+
+        // 2. Spec §3.4 #2: Pan invariance & midline crossing immunity (zero slot jumps when elements stay in bounds)
+        let tpCoords = [
+            GlobeCoordinate(lon: 121.4737, lat: 31.2304), // PVG
+            GlobeCoordinate(lon: 139.6503, lat: 35.6762), // NRT
+            GlobeCoordinate(lon: -118.2437, lat: 34.0522) // LAX
+        ]
+        let tpBuilt = buildInputs(from: tpCoords, deltas: [28, 92], anomalies: [false, false, false])
+        let tpCam = RouteMapProjection.autoFitCamera(for: tpCoords, viewportWidth: 820, viewportHeight: 368)
+        let tpVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: tpCam)
+        let initialLayout = RouteMapAnnotationSolver.solve(
+            nodes: tpBuilt.nodes,
+            segments: tpBuilt.segments,
+            viewport: tpVP,
+            routeCenterU: tpBuilt.centerU,
+            hudObstacles: standardHUD
+        )
+        #expect(initialLayout.labelsByNodeID.count == 3)
+        let initialSlots = initialLayout.slotMemory
+
+        // Pan across random (dx, dy) including pushing NRT across viewport horizontal midline (x = 410)
+        let panDeltas: [(Double, Double)] = [
+            (25, 10), (-25, -10), (48, 6), (-40, 12), (18, -14), (-18, 14)
+        ]
+        for (dx, dy) in panDeltas {
+            let pannedCam = RouteMapProjection.pannedCamera(from: tpCam, deltaX: dx, deltaY: dy, viewport: tpVP)
+            let pannedVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: pannedCam)
+            let nextLayout = RouteMapAnnotationSolver.solve(
+                nodes: tpBuilt.nodes,
+                segments: tpBuilt.segments,
+                viewport: pannedVP,
+                routeCenterU: tpBuilt.centerU,
+                hudObstacles: standardHUD,
+                previousSlots: initialSlots
+            )
+            #expect(
+                nextLayout.slotMemory == initialSlots,
+                "Pan (\(dx), \(dy)) caused label slot jump: \(nextLayout.slotMemory) vs \(initialSlots)"
+            )
+        }
+
+        // 3. Spec §3.4 #4: Projection consistency across log2Zoom anchored interpolation (0px drift)
+        let anchorStartCam = RouteMapCamera(lon: 165.0, lat: 30.0, zoom: 1.5)
+        let anchorStartVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: anchorStartCam)
+        let scrX = 540.0
+        let scrY = 172.0
+        let geoAnchor = RouteMapMercatorPoint(
+            u: anchorStartVP.centerU + (scrX - anchorStartVP.width * 0.5) / anchorStartVP.worldWidth,
+            v: anchorStartVP.centerV + (scrY - anchorStartVP.height * 0.5) / anchorStartVP.worldWidth
+        )
+        let logZ0 = log2(1.5)
+        let logZ1 = log2(3.6)
+        for step in 0...10 {
+            let t = Double(step) / 10.0
+            let interpZoom = exp2(logZ0 + (logZ1 - logZ0) * t)
+            let interpVP = RouteMapProjection.resolveAnchoredViewport(
+                width: 820,
+                height: 368,
+                zoom: interpZoom,
+                screenAnchorX: scrX,
+                screenAnchorY: scrY,
+                geoAnchor: geoAnchor
+            )
+            let pinned = interpVP.screenPoint(for: geoAnchor)
+            #expect(abs(pinned.x - scrX) < 1e-6, "Anchored zoom X drifted at t=\(t): \(pinned.x) vs \(scrX)")
+            #expect(abs(pinned.y - scrY) < 1e-6, "Anchored zoom Y drifted at t=\(t): \(pinned.y) vs \(scrY)")
+        }
+
+        // Verify ensureVisibleCamera preserves zoom and returns nil when inside 48pt safe frame
+        let insideCoord = tpCoords[1]
+        let ensureInside = RouteMapProjection.ensureVisibleCamera(
+            for: insideCoord,
+            currentCamera: tpCam,
+            viewport: tpVP,
+            safeInset: 48.0
+        )
+        #expect(ensureInside == nil, "Visible node inside safe inset must NOT trigger camera movement")
+        let offscreenCoord = GlobeCoordinate(lon: 8.6821, lat: 50.1109) // FRA while zoomed on Pacific
+        let zoomedPacificCam = RouteMapCamera(lon: 170.0, lat: 32.0, zoom: 3.0)
+        let zoomedPacificVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: zoomedPacificCam)
+        let ensureOffscreen = RouteMapProjection.ensureVisibleCamera(
+            for: offscreenCoord,
+            currentCamera: zoomedPacificCam,
+            viewport: zoomedPacificVP,
+            safeInset: 48.0
+        )
+        #expect(ensureOffscreen != nil)
+        #expect(abs((ensureOffscreen?.zoom ?? 0) - zoomedPacificCam.zoom) < 1e-9, "ensureVisibleCamera must NEVER alter zoom")
+
+        // 4. Spec §3.4 #5: Scroll-wheel routing policy (zero scroll trap for non-precise mouse wheel)
+        #expect(
+            RouteMapScrollPolicy.classify(deltaY: 3.0, hasPreciseDeltas: false, commandPressed: false, optionPressed: false)
+                == .passThroughToPage(showZoomHint: true)
+        )
+        #expect(
+            RouteMapScrollPolicy.classify(deltaY: 12.0, hasPreciseDeltas: true, commandPressed: false, optionPressed: false)
+                == .passThroughToPage(showZoomHint: false)
+        )
+        #expect(
+            RouteMapScrollPolicy.classify(deltaY: .nan, hasPreciseDeltas: false, commandPressed: true, optionPressed: false)
+                == .passThroughToPage(showZoomHint: false)
+        )
+        if case .zoom(let fCmd) = RouteMapScrollPolicy.classify(deltaY: 3.0, hasPreciseDeltas: false, commandPressed: true, optionPressed: false) {
+            #expect(fCmd > 1.0 && fCmd.isFinite)
+        } else {
+            Issue.record("Cmd + scroll wheel must zoom")
+        }
+        if case .zoom(let fOpt) = RouteMapScrollPolicy.classify(deltaY: -3.0, hasPreciseDeltas: false, commandPressed: false, optionPressed: true) {
+            #expect(fOpt > 0.0 && fOpt < 1.0 && fOpt.isFinite)
+        } else {
+            Issue.record("Option + scroll wheel must zoom out")
+        }
+
+        // 5. Spec §3.4 #6: Δ micro-badge semantics (single leg, negative ICMP artifact, <1ms, nil, short arc -> 0 pills)
+        let singleLegCoords = [tpCoords[0], tpCoords[2]]
+        let singleLegBuilt = buildInputs(from: singleLegCoords, deltas: [120.0], anomalies: [false, false])
+        let singleLegVP = RouteMapProjection.resolveViewport(
+            width: 820,
+            height: 368,
+            camera: RouteMapProjection.autoFitCamera(for: singleLegCoords, viewportWidth: 820, viewportHeight: 368)
+        )
+        let singleLegLayout = RouteMapAnnotationSolver.solve(
+            nodes: singleLegBuilt.nodes,
+            segments: singleLegBuilt.segments,
+            viewport: singleLegVP,
+            routeCenterU: singleLegBuilt.centerU,
+            hudObstacles: standardHUD
+        )
+        #expect(singleLegLayout.pillsBySegmentID.isEmpty, "Single-segment route must NEVER emit a Δ pill")
+
+        // Negative Δ, <1ms Δ, and nil Δ on a 4-node route
+        let badDeltaCoords = [
+            GlobeCoordinate(lon: 121.47, lat: 31.23),
+            GlobeCoordinate(lon: 139.65, lat: 35.67),
+            GlobeCoordinate(lon: -157.85, lat: 21.30),
+            GlobeCoordinate(lon: -118.24, lat: 34.05)
+        ]
+        let badDeltaBuilt = buildInputs(from: badDeltaCoords, deltas: [-8.5, 0.45, nil], anomalies: [false, false, false, false])
+        let badDeltaVP = RouteMapProjection.resolveViewport(
+            width: 820,
+            height: 368,
+            camera: RouteMapProjection.autoFitCamera(for: badDeltaCoords, viewportWidth: 820, viewportHeight: 368)
+        )
+        let badDeltaLayout = RouteMapAnnotationSolver.solve(
+            nodes: badDeltaBuilt.nodes,
+            segments: badDeltaBuilt.segments,
+            viewport: badDeltaVP,
+            routeCenterU: badDeltaBuilt.centerU,
+            hudObstacles: standardHUD
+        )
+        #expect(badDeltaLayout.pillsBySegmentID.isEmpty, "Negative, <1ms, and nil Δ segments must produce 0 pills")
+
+        // 6. Extreme boundary stress: 0 nodes, 1 node, 2 ultra-close (<20pt), antimeridian 179°E -> -179°W, NaN/Inf, 7-hop global detour
+        let emptyLayout = RouteMapAnnotationSolver.solve(
+            nodes: [],
+            segments: [],
+            viewport: tpVP,
+            routeCenterU: 0.5,
+            hudObstacles: standardHUD
+        )
+        #expect(emptyLayout == .empty)
+
+        let oneNodeCoords = [GlobeCoordinate(lon: 121.47, lat: 31.23)]
+        let oneBuilt = buildInputs(from: oneNodeCoords, deltas: [], anomalies: [false])
+        let oneVP = RouteMapProjection.resolveViewport(
+            width: 820,
+            height: 368,
+            camera: RouteMapProjection.autoFitCamera(for: oneNodeCoords, viewportWidth: 820, viewportHeight: 368)
+        )
+        let oneLayout = RouteMapAnnotationSolver.solve(
+            nodes: oneBuilt.nodes,
+            segments: oneBuilt.segments,
+            viewport: oneVP,
+            routeCenterU: oneBuilt.centerU,
+            hudObstacles: standardHUD
+        )
+        #expect(oneLayout.labelsByNodeID["n-0"] != nil)
+
+        // Ultra-close 2 nodes (~0.1 deg apart -> < 20pt even at max zoom)
+        let ultraClose = [
+            GlobeCoordinate(lon: 121.47, lat: 31.23),
+            GlobeCoordinate(lon: 121.57, lat: 31.25)
+        ]
+        let ultraBuilt = buildInputs(from: ultraClose, deltas: [2.0], anomalies: [false, false])
+        let ultraVP = RouteMapProjection.resolveViewport(
+            width: 820,
+            height: 368,
+            camera: RouteMapProjection.autoFitCamera(for: ultraClose, viewportWidth: 820, viewportHeight: 368)
+        )
+        let ultraLayout = RouteMapAnnotationSolver.solve(
+            nodes: ultraBuilt.nodes,
+            segments: ultraBuilt.segments,
+            viewport: ultraVP,
+            routeCenterU: ultraBuilt.centerU,
+            hudObstacles: standardHUD
+        )
+        #expect(ultraLayout.labelsByNodeID["n-0"] != nil && ultraLayout.labelsByNodeID["n-1"] != nil)
+        #expect(ultraLayout.pillsBySegmentID.isEmpty)
+
+        // Antimeridian crossing: 179°E -> -179°W (2° apart, NOT 358°!)
+        let antiCoords = [
+            GlobeCoordinate(lon: 179.0, lat: 18.0),
+            GlobeCoordinate(lon: -179.0, lat: 19.0)
+        ]
+        let antiUnwrapped = RouteMapProjection.unwrapRouteCoordinates(antiCoords)
+        #expect(abs((antiUnwrapped[1].lon - antiUnwrapped[0].lon) - 2.0) < 1e-6)
+        let antiArc = RouteMapProjection.greatCircleMercatorSamples(
+            fromUnwrapped: antiUnwrapped[0],
+            toUnwrapped: antiUnwrapped[1],
+            steps: 24,
+            ensureSubtleShortHopArch: true
+        )
+        for i in 1..<antiArc.count {
+            #expect(abs(antiArc[i].u - antiArc[i - 1].u) < 0.01, "Antimeridian arc tore across date line")
+        }
+
+        // NaN / Inf coordinate resilience
+        let nanCoords = [
+            GlobeCoordinate(lon: .nan, lat: .infinity),
+            GlobeCoordinate(lon: -.infinity, lat: .nan)
+        ]
+        let nanCam = RouteMapProjection.autoFitCamera(for: nanCoords, viewportWidth: .nan, viewportHeight: -10)
+        #expect(nanCam == RouteMapProjection.defaultCamera)
+        let nanUnwrapped = RouteMapProjection.unwrapRouteCoordinates(nanCoords)
+        #expect(nanUnwrapped.allSatisfy { $0.lon.isFinite && $0.lat.isFinite })
+
+        // 7. Nested Binary Dot Matrix invariants (3 tiers, non-empty, finite, smoothstep monotonicity)
+        let dotLevels = RouteMapDotMatrix.levels
+        #expect(dotLevels.count == 3)
+        for lvl in 0..<3 {
+            #expect(!dotLevels[lvl].isEmpty, "Dot matrix level \(lvl) must be non-empty")
+            for tile in dotLevels[lvl] {
+                #expect(!tile.points.isEmpty)
+                #expect(tile.points.allSatisfy {
+                    $0.u >= 0.0 && $0.u <= 1.0
+                        && $0.v >= RouteMapProjection.topMapV - 1e-6
+                        && $0.v <= RouteMapProjection.bottomMapV + 1e-6
+                })
+            }
+        }
+        let op1x = RouteMapDotMatrix.levelOpacities(worldWidth: 820.0)
+        let op3x = RouteMapDotMatrix.levelOpacities(worldWidth: 820.0 * 3.0)
+        let op6x = RouteMapDotMatrix.levelOpacities(worldWidth: 820.0 * 6.0)
+        #expect(op1x[0] == 1.0 && op3x[0] == 1.0 && op6x[0] == 1.0)
+        #expect(op6x[1] >= op3x[1] && op3x[1] >= op1x[1])
+        #expect(op6x[2] >= op3x[2] && op3x[2] >= op1x[2])
+        #expect(op6x[2] > 0.5, "Level 2 incremental dots must fade in cleanly at high zoom")
+
+        // 8. Performance Benchmark: 1,000 continuous pan/zoom frames must average < 0.5 ms/frame
+        let sevenHopCoords = [
+            GlobeCoordinate(lon: 121.47, lat: 31.23),  // PVG
+            GlobeCoordinate(lon: 114.17, lat: 22.32),  // HKG
+            GlobeCoordinate(lon: 103.82, lat: 1.35),   // SIN
+            GlobeCoordinate(lon: 55.27, lat: 25.20),   // DXB
+            GlobeCoordinate(lon: 8.68, lat: 50.11),    // FRA
+            GlobeCoordinate(lon: -73.78, lat: 40.64),  // JFK
+            GlobeCoordinate(lon: -121.89, lat: 37.33)  // SJC
+        ]
+        let sevenBuilt = buildInputs(
+            from: sevenHopCoords,
+            deltas: [22, 34, 88, 112, 94, 68],
+            anomalies: [false, false, false, true, true, false, false]
+        )
+        let sevenCam = RouteMapProjection.autoFitCamera(for: sevenHopCoords, viewportWidth: 820, viewportHeight: 368)
+        let sevenVP = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: sevenCam)
+        let sevenLayout = RouteMapAnnotationSolver.solve(
+            nodes: sevenBuilt.nodes,
+            segments: sevenBuilt.segments,
+            viewport: sevenVP,
+            routeCenterU: sevenBuilt.centerU,
+            hudObstacles: standardHUD
+        )
+
+        var accumulator = 0.0
+        let clock = ContinuousClock()
+        let elapsed = clock.measure {
+            var curCam = sevenCam
+            for frame in 0..<1000 {
+                let zoom = 1.0 + Double(frame % 55) * 0.1
+                curCam = RouteMapCamera(
+                    lon: GlobeProjection.normalizeLongitude(sevenCam.lon + Double(frame) * 0.37),
+                    lat: 24.0 + sin(Double(frame) * 0.05) * 18.0,
+                    zoom: zoom
+                )
+                let vp = RouteMapProjection.resolveViewport(width: 820, height: 368, camera: curCam)
+                let uRange = vp.visibleURange(paddingFraction: 0.02)
+                let vRange = vp.visibleVRange(paddingFraction: 0.02)
+                let opacities = RouteMapDotMatrix.levelOpacities(worldWidth: vp.worldWidth)
+                let startWrap = Int(floor(uRange.minU))
+                let endWrap = Int(floor(uRange.maxU))
+
+                // Tile culling across active dot matrix levels (exact hot path)
+                for lvl in 0..<3 where opacities[lvl] > 0.005 {
+                    for wrap in startWrap...endWrap {
+                        let wOff = Double(wrap)
+                        for tile in dotLevels[lvl] {
+                            if (tile.maxU + wOff) >= uRange.minU && (tile.minU + wOff) <= uRange.maxU
+                                && tile.maxV >= vRange.minV && tile.minV <= vRange.maxV
+                            {
+                                accumulator += Double(tile.points.count) * opacities[lvl]
+                            }
+                        }
+                    }
+                }
+
+                // Project 7 nodes, rigid settled labels, Δ pills & 6*45 route samples
+                let shift = vp.nearestWrapShift(forU: sevenBuilt.centerU)
+                for node in sevenBuilt.nodes {
+                    let pt = vp.screenPoint(for: node.mercator, wrapShift: shift)
+                    if let placed = sevenLayout.labelsByNodeID[node.id] {
+                        accumulator += pt.x + placed.offsetDX + pt.y + placed.offsetDY
+                    }
+                }
+                for seg in sevenBuilt.segments {
+                    for s in seg.samples {
+                        let sp = vp.screenPoint(for: s, wrapShift: shift)
+                        accumulator += sp.x + sp.y
+                    }
+                    if let pill = sevenLayout.pillsBySegmentID[seg.id] {
+                        let pp = vp.screenPoint(for: pill.mercatorAnchor, wrapShift: shift)
+                        accumulator += pp.x + pp.y
+                    }
+                }
+            }
+        }
+        #expect(accumulator.isFinite && accumulator != 0.0)
+        let totalMs = Double(elapsed.components.seconds) * 1000.0
+            + Double(elapsed.components.attoseconds) / 1e15
+        let avgMsPerFrame = totalMs / 1000.0
+        #expect(
+            avgMsPerFrame < 0.5,
+            "1000-frame pan/zoom hot path exceeded 0.5ms/frame budget: avg=\(String(format: "%.4f", avgMsPerFrame))ms (total=\(String(format: "%.2f", totalMs))ms)"
+        )
+    }
+
     @Test("OfflineCarrierClassifier POP coordinate lookup and backward-compatible geo fields")
     func verifyOfflineCarrierClassifierPOPAndGeoMetadata() {
         let legacyMatch = OfflineCarrierMatch(carrier: .cn2GIA)

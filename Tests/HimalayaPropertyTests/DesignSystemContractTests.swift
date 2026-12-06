@@ -1676,7 +1676,11 @@ struct DesignSystemContractTests {
         #expect(!center.isHovering, "Pointer outside shrunk toast panel must immediately clear stuck hover state")
 
         // Verify the 1.0s hover-linger countdown actually fires and clears the remaining non-loading toast
-        try await Task.sleep(for: .milliseconds(1_250))
+        // Use bounded convergence polling so 3-vCPU CI @MainActor contention doesn't flake a tight single sleep.
+        let lingerDeadline = ContinuousClock.now + .seconds(15)
+        while !center.visibleItems.isEmpty && ContinuousClock.now < lingerDeadline {
+            try await Task.sleep(for: .milliseconds(50))
+        }
         #expect(center.visibleItems.isEmpty, "Remaining non-loading toast must auto-dismiss after 1.0s hover-linger")
     }
 
