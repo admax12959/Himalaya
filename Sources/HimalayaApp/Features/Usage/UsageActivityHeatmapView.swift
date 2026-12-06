@@ -3,40 +3,194 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-/// Overview Card 2: "活跃节奏" (Activity Rhythm) — single `ConcentricCard` combining
-/// passive local 5h Rolling Pace Strip + 2-lens pure-`Shape` 24×7 heatmap (`星期×小时` | `24 周日历`).
+/// Atelier embedded Activity Rhythm content (2×2 switcher: `[成本 | Tokens]` × `[按小时(7×12) | 按日(12周)]`)
+/// backed by `viewModel.historicalRhythmSnapshot(metric:l10n:)` (C3 Scheme A full-history rhythm + click drill-down).
+internal struct UsageActivityHeatmapContentView: View {
+    @Bindable var viewModel: UsageViewModel
+    let l10n: L10n
+    let showBurnRateBadge: Bool
+
+    init(
+        viewModel: UsageViewModel,
+        l10n: L10n,
+        showBurnRateBadge: Bool = false
+    ) {
+        self.viewModel = viewModel
+        self.l10n = l10n
+        self.showBurnRateBadge = showBurnRateBadge
+    }
+
+    var body: some View {
+        let metric = viewModel.heatmapMetric
+        let rhythmSnapshot = viewModel.historicalRhythmSnapshot(metric: metric, l10n: l10n)
+        let unpricedMetadata = Self.extractUnpricedMetadata(from: viewModel.historicalRhythm, mode: viewModel.activityViewMode)
+
+        UsageActivityHeatmapCardBody(
+            snapshot: rhythmSnapshot,
+            partialAmberCoords: metric == .cost ? unpricedMetadata.partialAmberCoords : [],
+            unpricedCountByID: unpricedMetadata.unpricedCountByID,
+            metric: $viewModel.heatmapMetric,
+            mode: $viewModel.activityViewMode,
+            dataRevision: viewModel.rowDataRevision,
+            showBurnRateBadge: showBurnRateBadge,
+            isCopyConfirmed: viewModel.isCopyConfirmed(.copyActivityCell),
+            l10n: l10n,
+            onDrillCell: { filter in
+                viewModel.drillIntoHeatmapCell(filter)
+            },
+            onCopyCellSummary: { summary in
+                viewModel.copyActivityCellSummary(summary, l10n: l10n)
+            }
+        )
+    }
+
+    private struct UnpricedCellMetadata {
+        let partialAmberCoords: [UsageHeatmapGridCoord]
+        let unpricedCountByID: [String: Int]
+    }
+
+    private static func extractUnpricedMetadata(
+        from rhythm: UsageHistoricalRhythmSnapshot,
+        mode: UsageActivityViewMode
+    ) -> UnpricedCellMetadata {
+        var partial: [UsageHeatmapGridCoord] = []
+        var counts: [String: Int] = [:]
+
+        switch mode {
+        case .weekdayHour:
+            for cell in rhythm.weekdayHourPairs where cell.unpricedRequestCount > 0 {
+                counts[cell.id] = cell.unpricedRequestCount
+                if !cell.isUnpricedOnly {
+                    partial.append(UsageHeatmapGridCoord(col: cell.hourPairStart / 2, row: cell.weekdayIndex))
+                }
+            }
+        case .calendar24Weeks:
+            for cell in rhythm.calendar12Weeks where cell.unpricedRequestCount > 0 {
+                counts[cell.id] = cell.unpricedRequestCount
+                if !cell.isUnpricedOnly {
+                    partial.append(UsageHeatmapGridCoord(col: cell.weekIndex, row: cell.weekdayIndex))
+                }
+            }
+        }
+        return UnpricedCellMetadata(partialAmberCoords: partial, unpricedCountByID: counts)
+    }
+}
+
+/// Backward-compatible standalone section wrapper for legacy `UsageModuleView` call sites
+/// prior to Step 2.D final assembly.
 internal struct UsageActivityHeatmapSectionView: View {
     @Bindable var viewModel: UsageViewModel
     let l10n: L10n
 
     var body: some View {
-        let heatmapSnapshot = viewModel.activityHeatmapSnapshot(l10n: l10n)
-
         VStack(alignment: .leading, spacing: 0) {
             HimalayaSectionHeader(l10n.usageSectionActivityRhythm)
 
             ConcentricCard {
-                UsageActivityHeatmapCardBody(
-                    snapshot: heatmapSnapshot,
-                    mode: $viewModel.activityViewMode,
-                    dataRevision: viewModel.rowDataRevision,
+                UsageActivityHeatmapContentView(
+                    viewModel: viewModel,
                     l10n: l10n,
-                    onCopyCellSummary: { summary in
-                        viewModel.copyActivityCellSummary(summary, l10n: l10n)
-                    }
+                    showBurnRateBadge: true
                 )
             }
         }
     }
 }
 
-/// Leaf heatmap card isolating 120Hz hover & selection strictly inside local `@State`
-/// (`UsageScatterInteractionMachine`), guaranteeing zero parent `@Observable UsageViewModel` writes on hover.
+/// C4 Scheme A live rolling 5-hour burn pill (`实时 5h · N 次 · $X` + optional `>P90` badge).
+/// Strictly fail-closed: `windowCostUSD == nil` displays `—（未定价）`, and `>P90` badge appears
+/// ONLY when `burnRateDetail.isAboveP90Cost == true`.
+internal struct UsageLive5hBurnPillView: View {
+    let burnRateState: UsageBurnRateState
+    let burnRateDetail: UsageBurnRateDetail
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+
+        switch burnRateState {
+        case .unavailable:
+            Text(l10n.usageBurnRateUnavailable)
+                .font(.system(size: 11, weight: .regular))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+                .help(l10n.usageBurnRateWindowHelp(observedWindows: 0, p90Tokens: nil))
+
+        case .quiet(let historicalP90, let windowCount):
+            let p90Text = historicalP90.map { UsageViewModel.formatCompactTokens($0) }
+            Text(verbatim: l10n.usageBurnRateQuiet(p90Tokens: p90Text))
+                .font(.system(size: 11, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .help(l10n.usageBurnRateWindowHelp(observedWindows: windowCount, p90Tokens: p90Text))
+
+        case .active(_, _, let requestCount, _, _, let baseline):
+            let requestsText = UsageViewModel.formatExactInteger(Int64(requestCount))
+            let costOrDash: String = if let windowCost = burnRateDetail.windowCostUSD {
+                UsageViewModel.formatCostUSD(windowCost)
+            } else {
+                l10n.usageHeatmapUnpricedCellValue
+            }
+            let summaryText = l10n.usageBurnRateLive5hSummary(
+                requests: requestsText,
+                costOrDash: costOrDash,
+                isLivePrefix: true,
+                isAboveP90: false
+            )
+            let isUnpricedCost = burnRateDetail.windowCostUSD == nil
+            let showAboveP90 = burnRateDetail.isAboveP90Cost
+            let tooltipText = buildTooltip(baseline: baseline)
+
+            HStack(spacing: 6) {
+                Text(verbatim: summaryText)
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(
+                        isUnpricedCost
+                            ? HimalayaColor.statusAmber(isDark)
+                            : HimalayaColor.textSecondary(isDark)
+                    )
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+
+                if showAboveP90 {
+                    HimalayaBadge(l10n.usageBurnRateAboveP90Badge, tone: .amber, monospaced: true)
+                }
+            }
+            .help(tooltipText)
+        }
+    }
+
+    private func buildTooltip(baseline: UsageBurnRateBaseline) -> String {
+        switch baseline {
+        case .insufficientHistory(let observed):
+            return l10n.usageBurnRateWindowHelp(observedWindows: observed, p90Tokens: nil)
+        case .calibrated(let p90Tokens, let peakTokens, _, _):
+            return l10n.usageBurnRateCalibratedHelp(
+                p90Tokens: UsageViewModel.formatCompactTokens(p90Tokens),
+                peakTokens: UsageViewModel.formatCompactTokens(peakTokens)
+            )
+        }
+    }
+}
+
+/// Leaf heatmap view isolating 120Hz hover & selection strictly inside local `@State`
+/// (`UsageScatterInteractionMachine`, 120ms Coyote time) and unified 900ms `UsageHitstopTarget` copy feedback.
 private struct UsageActivityHeatmapCardBody: View {
-    let snapshot: UsageActivityHeatmapViewSnapshot
+    let snapshot: UsageHistoricalRhythmViewSnapshot
+    let partialAmberCoords: [UsageHeatmapGridCoord]
+    let unpricedCountByID: [String: Int]
+    @Binding var metric: UsageHeatmapMetric
     @Binding var mode: UsageActivityViewMode
     let dataRevision: UInt64
+    let showBurnRateBadge: Bool
+    let isCopyConfirmed: Bool
     let l10n: L10n
+    let onDrillCell: @MainActor (UsageHeatmapDrillFilter) -> Void
     let onCopyCellSummary: @MainActor (String) -> Void
 
     @Environment(\.colorScheme) private var colorScheme
@@ -44,38 +198,30 @@ private struct UsageActivityHeatmapCardBody: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var rowLayout: UsageCompactRowLayoutMachine = .unmeasured
-    @State private var paceLayout: UsageFinOpsLedgerLayoutMachine = .unmeasured
     @State private var interaction: UsageScatterInteractionMachine = UsageScatterInteractionMachine()
     @State private var graceTimerTask: Task<Void, Never>? = nil
-    @State private var copyConfirmedGen: UInt64 = 0
-    @State private var isCopyConfirmed: Bool = false
-    @State private var copyConfirmTask: Task<Void, Never>? = nil
     @State private var gridOpacity: Double = 1.0
     @State private var measuredGridWidth: CGFloat = 0
 
-    private var activeCell: UsageActivityCellReadout? {
+    private var activeCell: UsageHistoricalRhythmCellReadout? {
         guard let activeID = interaction.activePointID else { return nil }
         return snapshot.readout(for: mode, id: activeID)
     }
 
-    private var pinnedCell: UsageActivityCellReadout? {
-        guard let selectedID = interaction.selectedPointID else { return nil }
-        return snapshot.readout(for: mode, id: selectedID)
-    }
-
     var body: some View {
         let isDark = colorScheme == .dark
-        let modeLabel = mode == .weekdayHour
-            ? l10n.usageActivityModeWeekdayHour
-            : l10n.usageActivityModeCalendar24Weeks
-        let activeCount = mode == .weekdayHour ? snapshot.matrixActiveCount : snapshot.calendarActiveDays
+        let modeLabel = l10n.usageHeatmapModeShortLabel(mode)
+        let activeCount: Int = switch mode {
+        case .weekdayHour:
+            snapshot.matrixReadoutsByID.values.reduce(0) { $0 + ($1.isActive ? 1 : 0) }
+        case .calendar24Weeks:
+            snapshot.calendarActiveDays
+        }
 
         VStack(alignment: .leading, spacing: 12) {
-            // Fixed-height 36pt 2-line readout header + [星期×小时 | 24 周日历] segmented lens + help
-            headerReadoutRow(isDark: isDark)
+            controlsBar(isDark: isDark)
 
-            // Quiet local-only 5h Rolling Pace Strip (zero fake server quota bars)
-            rolling5hPaceStrip(isDark: isDark)
+            readoutBar(isDark: isDark)
 
             if !snapshot.hasAnyTimestampedData {
                 VStack {
@@ -103,32 +249,24 @@ private struct UsageActivityHeatmapCardBody: View {
                 footerRow(isDark: isDark)
             }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
         .background(
             Color.clear
                 .onGeometryChange(for: CGFloat.self) { proxy in
                     proxy.size.width
                 } action: { width in
-                    guard width > 0 else { return }
+                    guard width.isFinite, width > 0 else { return }
                     let nextRow = UsageCompactRowLayoutMachine.next(from: rowLayout, width: Double(width))
                     if rowLayout != nextRow {
                         rowLayout = nextRow
                     }
-                    let nextPace = UsageFinOpsLedgerLayoutMachine.next(from: paceLayout, width: Double(width))
-                    if paceLayout != nextPace {
-                        paceLayout = nextPace
-                    }
                 }
         )
         .onChange(of: mode) { _, _ in
-            applyInteractionEvent(.reset)
-            guard !reduceMotion else { return }
-            gridOpacity = 0.25
-            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-                gridOpacity = 1.0
-            }
+            handleGridSwitchAnimation()
+        }
+        .onChange(of: metric) { _, _ in
+            handleGridSwitchAnimation()
         }
         .onChange(of: dataRevision) { _, _ in
             let validIDs: Set<String> = switch mode {
@@ -148,8 +286,15 @@ private struct UsageActivityHeatmapCardBody: View {
         .onDisappear {
             graceTimerTask?.cancel()
             graceTimerTask = nil
-            copyConfirmTask?.cancel()
-            copyConfirmTask = nil
+        }
+    }
+
+    private func handleGridSwitchAnimation() {
+        applyInteractionEvent(.reset)
+        guard !reduceMotion else { return }
+        gridOpacity = 0.25
+        withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+            gridOpacity = 1.0
         }
     }
 
@@ -175,43 +320,45 @@ private struct UsageActivityHeatmapCardBody: View {
                     guard !Task.isCancelled else { return }
                     applyInteractionEvent(.graceTimerFired(generation: generation))
                 }
-            case .openTarget:
-                HimalayaHaptics.snap()
+            case .openTarget(let cellID):
+                if let cell = snapshot.readout(for: mode, id: cellID), cell.isActive {
+                    HimalayaHaptics.snap()
+                    onDrillCell(cell.drillFilter)
+                }
             }
         }
     }
 
-    private func triggerCopyPinnedCell(_ summary: String) {
-        onCopyCellSummary(summary)
-        copyConfirmTask?.cancel()
-        copyConfirmedGen &+= 1
-        let gen = copyConfirmedGen
-        isCopyConfirmed = true
-        copyConfirmTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(1_200))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, copyConfirmedGen == gen else { return }
-            isCopyConfirmed = false
-        }
-    }
-
-    // MARK: - Header Readout Bar (36pt Fixed Height)
+    // MARK: - 2×2 Switcher Bar (`[成本 | Tokens]` × `[按小时 | 按日]` + 「历史节律」)
 
     @ViewBuilder
-    private func headerReadoutRow(isDark: Bool) -> some View {
+    private func controlsBar(isDark: Bool) -> some View {
+        let metricOptions: [HimalayaSegmentedOption<UsageHeatmapMetric>] = [
+            HimalayaSegmentedOption(.cost, title: l10n.usageHeatmapMetricShortLabel(.cost)),
+            HimalayaSegmentedOption(.tokens, title: l10n.usageHeatmapMetricShortLabel(.tokens))
+        ]
         let modeOptions: [HimalayaSegmentedOption<UsageActivityViewMode>] = [
-            HimalayaSegmentedOption(.weekdayHour, title: l10n.usageActivityModeWeekdayHour),
-            HimalayaSegmentedOption(.calendar24Weeks, title: l10n.usageActivityModeCalendar24Weeks)
+            HimalayaSegmentedOption(.weekdayHour, title: l10n.usageHeatmapModeShortLabel(.weekdayHour)),
+            HimalayaSegmentedOption(.calendar24Weeks, title: l10n.usageHeatmapModeShortLabel(.calendar24Weeks))
         ]
 
-        let controls = HStack(spacing: 4) {
-            HimalayaSegmentedControl(
-                options: modeOptions,
-                selection: $mode
-            )
+        let switchers = HStack(spacing: 8) {
+            HimalayaSegmentedControl(options: metricOptions, selection: $metric)
+            HimalayaSegmentedControl(options: modeOptions, selection: $mode)
+        }
+
+        let trailingMeta = HStack(spacing: 6) {
+            Text(l10n.usageHeatmapHistoricalRhythmBadge)
+                .font(.system(size: 10.5, weight: .medium))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(
+                    HimalayaColor.segmentedTrack(isDark),
+                    in: Capsule(style: .circular)
+                )
+                .help(l10n.usageHeatmapHistoricalRhythmHelp)
 
             HimalayaHelpPopoverTrigger(
                 accessibilityLabel: l10n.usageActivityHelpTitle,
@@ -226,240 +373,137 @@ private struct UsageActivityHeatmapCardBody: View {
         if rowLayout.isCompact {
             VStack(alignment: .leading, spacing: 6) {
                 HStack(spacing: 8) {
-                    controls
+                    switchers
                     Spacer(minLength: 0)
                 }
-                readoutLines(isDark: isDark)
-                    .frame(height: 36, alignment: .leading)
+                HStack(spacing: 8) {
+                    if showBurnRateBadge {
+                        UsageLive5hBurnPillView(
+                            burnRateState: snapshot.burnRateState,
+                            burnRateDetail: snapshot.burnRateDetail,
+                            l10n: l10n
+                        )
+                    }
+                    Spacer(minLength: 0)
+                    trailingMeta
+                }
             }
         } else {
-            HStack(alignment: .center, spacing: 12) {
-                readoutLines(isDark: isDark)
-                    .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
-
-                controls
+            HStack(alignment: .center, spacing: 8) {
+                switchers
+                Spacer(minLength: 6)
+                if showBurnRateBadge {
+                    UsageLive5hBurnPillView(
+                        burnRateState: snapshot.burnRateState,
+                        burnRateDetail: snapshot.burnRateDetail,
+                        l10n: l10n
+                    )
+                }
+                trailingMeta
             }
-            .frame(height: 36)
         }
     }
 
+    // MARK: - Fixed-Height 36pt Readout Bar (Zero CLS, Fail-Closed Unpriced Callout)
+
     @ViewBuilder
-    private func readoutLines(isDark: Bool) -> some View {
-        if let cell = activeCell {
-            HStack(spacing: 6) {
+    private func readoutBar(isDark: Bool) -> some View {
+        HStack(alignment: .center, spacing: 8) {
+            if let cell = activeCell {
+                let unpricedCount = unpricedCountByID[cell.id] ?? 0
+                let showUnpricedCallout = snapshot.metric == .cost && unpricedCount > 0
+
                 VStack(alignment: .leading, spacing: 2) {
-                    Text(verbatim: cell.primaryTitle)
-                        .font(.system(size: 12, weight: .medium))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                    HStack(spacing: 6) {
+                        Text(verbatim: cell.primaryTitle)
+                            .font(.system(size: 12, weight: .medium))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
 
-                    Text(verbatim: cell.detailLine)
-                        .font(.system(size: 11, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(
-                            cell.isActive
-                                ? HimalayaColor.textSecondary(isDark)
-                                : HimalayaColor.textTertiary(isDark)
-                        )
-                        .lineLimit(1)
-                        .truncationMode(.tail)
+                        if cell.isUnpricedOnly && snapshot.metric == .cost {
+                            Text(l10n.usageHeatmapUnpricedCellValue)
+                                .font(.system(size: 11, weight: .medium))
+                                .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+
+                        if cell.isActive {
+                            Text(l10n.usageHeatmapClickDrillHint)
+                                .font(.system(size: 10.5, weight: .regular))
+                                .foregroundStyle(theme.accent)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
+
+                    HStack(spacing: 5) {
+                        Text(verbatim: cell.detailLine)
+                            .font(.system(size: 11, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(
+                                cell.isActive
+                                    ? HimalayaColor.textSecondary(isDark)
+                                    : HimalayaColor.textTertiary(isDark)
+                            )
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+
+                        if showUnpricedCallout {
+                            Text(verbatim: "· \(l10n.usageHabitUnpricedCountMeta(unpricedCount))")
+                                .font(.system(size: 11, weight: .medium))
+                                .monospacedDigit()
+                                .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
+                        }
+                    }
                 }
+                .frame(maxWidth: .infinity, alignment: .leading)
 
-                if let pinned = pinnedCell, pinned.id == cell.id {
+                if cell.isActive {
                     HimalayaIconButton(
                         systemImage: isCopyConfirmed ? "checkmark" : "doc.on.doc",
-                        helpText: l10n.usageActivityCopyCellHelp
+                        helpText: isCopyConfirmed ? l10n.usageHitstopCopiedShort : l10n.usageActivityCopyCellHelp
                     ) {
-                        triggerCopyPinnedCell(pinned.copySummary)
+                        onCopyCellSummary(cell.copySummary)
                     }
                 }
-            }
-        } else {
-            VStack(alignment: .leading, spacing: 2) {
-                Text(l10n.usageActivityIdlePrompt)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                    .lineLimit(1)
-
-                Text(verbatim: " ")
-                    .font(.system(size: 11, weight: .regular))
-                    .lineLimit(1)
-                    .accessibilityHidden(true)
-            }
-        }
-    }
-
-    // MARK: - Quiet Passive Rolling 5h Local Pace Strip (Zero Fake Quota Bar)
-
-    @ViewBuilder
-    private func rolling5hPaceStrip(isDark: Bool) -> some View {
-        let stripShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
-
-        Group {
-            switch snapshot.burnRateState {
-            case .unavailable:
-                HStack(spacing: 8) {
-                    Text(l10n.usageBurnRateLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    Text(l10n.usageBurnRateUnavailable)
-                        .font(.system(size: 11, weight: .regular))
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(l10n.usageActivityIdlePrompt)
+                        .font(.system(size: 12, weight: .medium))
                         .foregroundStyle(HimalayaColor.textTertiary(isDark))
                         .lineLimit(1)
-                    Spacer(minLength: 0)
-                }
-                .help(l10n.usageBurnRateWindowHelp(observedWindows: 0, p90Tokens: nil))
 
-            case .quiet(let historicalP90, let windowCount):
-                let p90Text = historicalP90.map { UsageViewModel.formatCompactTokens($0) }
-                HStack(spacing: 8) {
-                    Text(l10n.usageBurnRateLabel)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    Text(verbatim: l10n.usageBurnRateQuiet(p90Tokens: p90Text))
+                    Text(verbatim: " ")
                         .font(.system(size: 11, weight: .regular))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
                         .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 0)
+                        .accessibilityHidden(true)
                 }
-                .help(l10n.usageBurnRateWindowHelp(observedWindows: windowCount, p90Tokens: p90Text))
-
-            case .active(_, _, _, let tokensPerHour, let costPerHourUSD, let baseline):
-                let rateText = l10n.usageBurnRatePerHour(
-                    tokens: UsageViewModel.formatCompactTokens(tokensPerHour),
-                    cost: snapshot.hasPricedData ? UsageViewModel.formatCostUSD(costPerHourUSD) : "—"
-                )
-
-                switch baseline {
-                case .insufficientHistory(let observed):
-                    if paceLayout.isStacked {
-                        VStack(alignment: .leading, spacing: 3) {
-                            HStack(spacing: 8) {
-                                Text(l10n.usageBurnRateLabel)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                                Spacer(minLength: 8)
-                                Text(verbatim: rateText)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            }
-                            Text(verbatim: l10n.usageBurnRateInsufficientHistory(observed))
-                                .font(.system(size: 10.5, weight: .regular))
-                                .monospacedDigit()
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                                .lineLimit(1)
-                        }
-                        .help(l10n.usageBurnRateWindowHelp(observedWindows: observed, p90Tokens: nil))
-                    } else {
-                        HStack(spacing: 12) {
-                            Text(l10n.usageBurnRateLabel)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                            Text(verbatim: rateText)
-                                .font(.system(size: 12, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            Text(verbatim: l10n.usageBurnRateInsufficientHistory(observed))
-                                .font(.system(size: 11, weight: .regular))
-                                .monospacedDigit()
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                                .lineLimit(1)
-                                .truncationMode(.tail)
-                            Spacer(minLength: 0)
-                        }
-                        .help(l10n.usageBurnRateWindowHelp(observedWindows: observed, p90Tokens: nil))
-                    }
-
-                case .calibrated(let p90Tokens, let peakTokens, let ratioToP90, let paceTier):
-                    let p90Str = UsageViewModel.formatCompactTokens(p90Tokens)
-                    let peakStr = UsageViewModel.formatCompactTokens(peakTokens)
-                    let ratioStr = formatBurnRatio(ratioToP90)
-                    let ratioLabel = l10n.usageBurnRateRatioToP90(ratioStr)
-                    let badgeTone: HimalayaBadgeTone = switch paceTier {
-                    case .calm: .green
-                    case .elevated: .amber
-                    case .surge: .red
-                    }
-                    let paceLabel = l10n.usageBurnPaceLabel(paceTier)
-                    let helpText = l10n.usageBurnRateCalibratedHelp(p90Tokens: p90Str, peakTokens: peakStr)
-
-                    if paceLayout.isStacked {
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack(spacing: 8) {
-                                Text(l10n.usageBurnRateLabel)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                                Spacer(minLength: 8)
-                                Text(verbatim: rateText)
-                                    .font(.system(size: 12, weight: .semibold))
-                                    .monospacedDigit()
-                                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            }
-                            HStack(spacing: 8) {
-                                Text(verbatim: ratioLabel)
-                                    .font(.system(size: 11, weight: .medium))
-                                    .monospacedDigit()
-                                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                                HimalayaBadge(paceLabel, tone: badgeTone)
-                                Spacer(minLength: 0)
-                            }
-                        }
-                        .help(helpText)
-                    } else {
-                        HStack(spacing: 12) {
-                            Text(l10n.usageBurnRateLabel)
-                                .font(.system(size: 11, weight: .medium))
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                            Text(verbatim: rateText)
-                                .font(.system(size: 12, weight: .semibold))
-                                .monospacedDigit()
-                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            Text(verbatim: "·")
-                                .font(.system(size: 11))
-                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                            Text(verbatim: ratioLabel)
-                                .font(.system(size: 11.5, weight: .medium))
-                                .monospacedDigit()
-                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                            HimalayaBadge(paceLabel, tone: badgeTone)
-                            Spacer(minLength: 0)
-                        }
-                        .help(helpText)
-                    }
-                }
+                .frame(maxWidth: .infinity, alignment: .leading)
             }
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 6)
-        .frame(maxWidth: .infinity, minHeight: 32, alignment: .leading)
-        .background(HimalayaColor.inputSurface(isDark), in: stripShape)
+        .frame(height: 36, alignment: .leading)
     }
 
-    private func formatBurnRatio(_ ratio: Double) -> String {
-        guard ratio.isFinite, ratio >= 0 else { return "0.0" }
-        let tenths = Int64((ratio * 10.0).rounded(.toNearestOrEven))
-        let intPart = tenths / 10
-        let fracPart = tenths % 10
-        return "\(intPart).\(fracPart)"
-    }
-
-    // MARK: - 5-Layer Nonisolated Path Heatmap Grid + O(1) Arithmetic Hit-Test
+    // MARK: - 12×7 Nonisolated Path Heatmap Grid + O(1) Arithmetic Hit-Test
 
     @ViewBuilder
     private func heatmapGridSection(isDark: Bool) -> some View {
         let isCompact = rowLayout.isCompact
-        let yLabelWidth: CGFloat = isCompact ? 18 : 26
-        let gap: CGFloat = isCompact ? 2 : 3
-        let cellHeight: CGFloat = isCompact ? 14 : 16
-        let rowsCount = 7
+        let yLabelWidth: CGFloat = isCompact ? 18 : 24
+        let gap: CGFloat = isCompact ? 3 : 4
+        let cellHeight: CGFloat = isCompact ? 16 : 19
+        let rowsCount = UsageHistoricalRhythmViewSnapshot.weekdayRowCount
+        let colsCount = mode == .weekdayHour
+            ? UsageHistoricalRhythmViewSnapshot.pairMatrixColumnCount
+            : UsageHistoricalRhythmViewSnapshot.calendarWeekCount
         let totalHeight = CGFloat(rowsCount) * cellHeight + CGFloat(rowsCount - 1) * gap
+        let gridSize = CGSize(width: measuredGridWidth, height: totalHeight)
 
         HStack(alignment: .top, spacing: 6) {
-            // 7 compact weekday labels (Mon=0 ... Sun=6)
             VStack(alignment: .trailing, spacing: gap) {
                 ForEach(0..<7, id: \.self) { @Sendable dayIdx in
                     UsageHeatmapWeekdayLabel(
@@ -472,15 +516,8 @@ private struct UsageActivityHeatmapCardBody: View {
             }
             .frame(width: yLabelWidth, height: totalHeight)
 
-            let colsCount = mode == .weekdayHour
-                ? UsageActivityHeatmapViewSnapshot.matrixColumnCount
-                : UsageActivityHeatmapViewSnapshot.calendarWeekCount
-            // Both 7×24 Weekday×Hour and 24-Week Calendar share identical 24×7 full-width geometry (zero layout shift).
-            // Avoid GeometryReader completely so neither arm64 nor x86_64 emits a DisplayLink-unsafe [GeometryProxy] thunk.
-            let gridSize = CGSize(width: measuredGridWidth, height: totalHeight)
-
             VStack(alignment: .leading, spacing: 6) {
-                heatmapCanvasLayers(
+                heatmapShapeLayers(
                     cols: colsCount,
                     rows: rowsCount,
                     gap: gap,
@@ -507,54 +544,59 @@ private struct UsageActivityHeatmapCardBody: View {
         }
     }
 
-    private func heatmapCanvasLayers(
+    private func heatmapShapeLayers(
         cols: Int,
         rows: Int,
         gap: CGFloat,
         gridSize: CGSize,
         isDark: Bool
     ) -> some View {
-        let outsideCoords = mode == .weekdayHour ? snapshot.matrixOutside : snapshot.calendarOutside
         let emptyCoords = mode == .weekdayHour ? snapshot.matrixEmpty : snapshot.calendarEmpty
+        let outsideEmpty = mode == .weekdayHour ? snapshot.matrixOutsideWindowEmpty : snapshot.calendarOutsideWindowEmpty
         let b1 = mode == .weekdayHour ? snapshot.matrixBucket1 : snapshot.calendarBucket1
         let b2 = mode == .weekdayHour ? snapshot.matrixBucket2 : snapshot.calendarBucket2
         let b3 = mode == .weekdayHour ? snapshot.matrixBucket3 : snapshot.calendarBucket3
         let b4 = mode == .weekdayHour ? snapshot.matrixBucket4 : snapshot.calendarBucket4
-        let cornerRadius: CGFloat = mode == .weekdayHour ? 2.5 : 3.0
+        let unpricedAmber = mode == .weekdayHour ? snapshot.matrixUnpricedAmber : snapshot.calendarUnpricedAmber
+        let cornerRadius: CGFloat = 3.5
         let active = activeCell
 
-        let emptyFill = Color.primary.opacity(isDark ? 0.10 : 0.08)
-        let outsideStroke = Color.primary.opacity(isDark ? 0.12 : 0.10)
-        let activeOpacity1: Double = isDark ? 0.38 : 0.32
-        let activeOpacity2: Double = isDark ? 0.58 : 0.52
+        let emptyFill = Color.primary.opacity(isDark ? 0.08 : 0.065)
+        let outsideEmptyFill = Color.primary.opacity(isDark ? 0.045 : 0.04)
+        let outsideStroke = Color.primary.opacity(isDark ? 0.11 : 0.09)
+        let activeOpacity1: Double = isDark ? 0.34 : 0.28
+        let activeOpacity2: Double = isDark ? 0.56 : 0.50
         let activeOpacity3: Double = isDark ? 0.78 : 0.74
-        let activeOpacity4: Double = 1.0
+        let activeOpacity4: Double = 0.98
         let lightActiveBorder = Color.primary.opacity(0.06)
+        let amberColor = HimalayaColor.statusAmber(isDark)
 
         let cellW = max(1, (gridSize.width - CGFloat(cols - 1) * gap) / CGFloat(cols))
         let cellH = max(1, (gridSize.height - CGFloat(rows - 1) * gap) / CGFloat(rows))
 
         return ZStack(alignment: .topLeading) {
-            // Layer 0a: Empty in-window cells (crisp neutral fill)
+            // Layer 0a: Empty cells inside selected window
             if !emptyCoords.isEmpty {
                 UsageHeatmapCellsShape(coords: emptyCoords, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
                     .fill(emptyFill)
             }
 
-            // Layer 0b: Outside-window cells (no fill + crisp 1pt inset stroke)
-            if !outsideCoords.isEmpty {
+            // Layer 0b: Empty historical cells outside selected window
+            if !outsideEmpty.isEmpty {
+                UsageHeatmapCellsShape(coords: outsideEmpty, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
+                    .fill(outsideEmptyFill)
                 UsageHeatmapCellsShape(
-                    coords: outsideCoords,
+                    coords: outsideEmpty,
                     cols: cols,
                     rows: rows,
                     gap: gap,
                     cornerRadius: cornerRadius,
                     inset: 0.5
                 )
-                .stroke(outsideStroke, style: StrokeStyle(lineWidth: 1.0))
+                .stroke(outsideStroke, style: StrokeStyle(lineWidth: 0.75))
             }
 
-            // Layers 1–4: Relative token intensity buckets (Opus high-contrast ramp + Light 0.5pt border)
+            // Layers 1-4: Relative intensity buckets (cost or tokens)
             if !b1.isEmpty {
                 UsageHeatmapCellsShape(coords: b1, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
                     .fill(theme.accent.opacity(activeOpacity1))
@@ -588,7 +630,37 @@ private struct UsageActivityHeatmapCardBody: View {
                 }
             }
 
-            // Active hover / pinned selection crisp focus ring (1.5pt Color.primary.opacity(0.55))
+            // Layer 5a: Partially unpriced cells in Cost mode (subtle amber outline)
+            if !partialAmberCoords.isEmpty {
+                UsageHeatmapCellsShape(
+                    coords: partialAmberCoords,
+                    cols: cols,
+                    rows: rows,
+                    gap: gap,
+                    cornerRadius: cornerRadius,
+                    inset: 0.5
+                )
+                .stroke(amberColor.opacity(0.85), style: StrokeStyle(lineWidth: 1.25))
+            }
+
+            // Layer 5b: Fail-Closed Unpriced-Only cells in Cost mode (amber fill + hatch + dashed border)
+            if !unpricedAmber.isEmpty {
+                UsageHeatmapCellsShape(coords: unpricedAmber, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
+                    .fill(amberColor.opacity(isDark ? 0.30 : 0.26))
+                UsageHeatmapAmberHatchShape(coords: unpricedAmber, cols: cols, rows: rows, gap: gap)
+                    .stroke(amberColor.opacity(isDark ? 0.62 : 0.56), lineWidth: 1.0)
+                UsageHeatmapCellsShape(
+                    coords: unpricedAmber,
+                    cols: cols,
+                    rows: rows,
+                    gap: gap,
+                    cornerRadius: cornerRadius,
+                    inset: 0.5
+                )
+                .stroke(amberColor.opacity(0.88), style: StrokeStyle(lineWidth: 1.0, dash: [2.5, 2]))
+            }
+
+            // Active hover / selection focus ring
             if gridSize.width > 0, let cell = active, cell.col >= 0, cell.col < cols, cell.row >= 0, cell.row < rows {
                 let x = round(CGFloat(cell.col) * (cellW + gap))
                 let y = round(CGFloat(cell.row) * (cellH + gap))
@@ -616,7 +688,8 @@ private struct UsageActivityHeatmapCardBody: View {
         .gesture(
             SpatialTapGesture()
                 .onEnded { value in
-                    if let hit = hitTestCell(location: value.location, cols: cols, rows: rows, gap: gap, size: gridSize) {
+                    if let hit = hitTestCell(location: value.location, cols: cols, rows: rows, gap: gap, size: gridSize),
+                       hit.isActive {
                         applyInteractionEvent(.pointTapped(pointID: hit.id))
                     }
                 }
@@ -630,7 +703,7 @@ private struct UsageActivityHeatmapCardBody: View {
         rows: Int,
         gap: CGFloat,
         size: CGSize
-    ) -> UsageActivityCellReadout? {
+    ) -> UsageHistoricalRhythmCellReadout? {
         guard let index = UsageActivityHeatmapHitTest.cellIndex(
             location: location,
             cols: cols,
@@ -647,15 +720,15 @@ private struct UsageActivityHeatmapCardBody: View {
     private func xAxisFooterLabels(isDark: Bool) -> some View {
         if mode == .weekdayHour {
             HStack(spacing: 0) {
-                Text(verbatim: "00")
+                Text(verbatim: "00:00")
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Text(verbatim: "06")
+                Text(verbatim: "06:00")
                     .frame(maxWidth: .infinity, alignment: .center)
-                Text(verbatim: "12")
+                Text(verbatim: "12:00")
                     .frame(maxWidth: .infinity, alignment: .center)
-                Text(verbatim: "18")
+                Text(verbatim: "18:00")
                     .frame(maxWidth: .infinity, alignment: .center)
-                Text(verbatim: "23")
+                Text(verbatim: "22:00")
                     .frame(maxWidth: .infinity, alignment: .trailing)
             }
             .font(.system(size: 10, weight: .regular))
@@ -681,6 +754,10 @@ private struct UsageActivityHeatmapCardBody: View {
         case .weekdayHour: snapshot.matrixSummaryText ?? ""
         case .calendar24Weeks: snapshot.calendarSummaryText
         }
+        let hasAmberCells = snapshot.metric == .cost && (
+            !(mode == .weekdayHour ? snapshot.matrixUnpricedAmber : snapshot.calendarUnpricedAmber).isEmpty
+                || !partialAmberCoords.isEmpty
+        )
 
         return HStack(spacing: 10) {
             if !summaryText.isEmpty {
@@ -694,22 +771,41 @@ private struct UsageActivityHeatmapCardBody: View {
 
             Spacer(minLength: 8)
 
-            HStack(spacing: 4) {
-                Text(l10n.usageActivityLegendLess)
-                    .font(.system(size: 10, weight: .regular))
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            HStack(spacing: 8) {
+                if hasAmberCells {
+                    HStack(spacing: 4) {
+                        RoundedRectangle(cornerRadius: 2, style: .continuous)
+                            .fill(HimalayaColor.statusAmber(isDark).opacity(0.32))
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                                    .strokeBorder(HimalayaColor.statusAmber(isDark).opacity(0.9), lineWidth: 1)
+                            )
+                            .frame(width: 9, height: 9)
+                        Text(l10n.usageHeroUnpricedLabel)
+                            .font(.system(size: 10, weight: .regular))
+                            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                            .lineLimit(1)
+                    }
+                    .help(l10n.usageHeatmapUnpricedAmberHint)
+                }
 
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(Color.primary.opacity(isDark ? 0.10 : 0.08))
-                    .frame(width: 9, height: 9)
-                legendActiveSwatch(opacity: isDark ? 0.38 : 0.32, isDark: isDark)
-                legendActiveSwatch(opacity: isDark ? 0.58 : 0.52, isDark: isDark)
-                legendActiveSwatch(opacity: isDark ? 0.78 : 0.74, isDark: isDark)
-                legendActiveSwatch(opacity: 1.0, isDark: isDark)
+                HStack(spacing: 4) {
+                    Text(l10n.usageActivityLegendLess)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
 
-                Text(l10n.usageActivityLegendMore)
-                    .font(.system(size: 10, weight: .regular))
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    RoundedRectangle(cornerRadius: 2, style: .continuous)
+                        .fill(Color.primary.opacity(isDark ? 0.08 : 0.065))
+                        .frame(width: 9, height: 9)
+                    legendActiveSwatch(opacity: isDark ? 0.34 : 0.28, isDark: isDark)
+                    legendActiveSwatch(opacity: isDark ? 0.56 : 0.50, isDark: isDark)
+                    legendActiveSwatch(opacity: isDark ? 0.78 : 0.74, isDark: isDark)
+                    legendActiveSwatch(opacity: 0.98, isDark: isDark)
+
+                    Text(l10n.usageActivityLegendMore)
+                        .font(.system(size: 10, weight: .regular))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                }
             }
             .fixedSize(horizontal: true, vertical: false)
         }
@@ -726,7 +822,7 @@ private struct UsageActivityHeatmapCardBody: View {
     }
 }
 
-// MARK: - DisplayLink-Safe Nonisolated Heatmap Shape, Hit-Test & Labels
+// MARK: - DisplayLink-Safe Nonisolated Heatmap Shapes, Hit-Test & Labels
 
 internal enum UsageActivityHeatmapHitTest {
     /// Pure O(1) arithmetic pointer-to-cell mapper hardened against NaN, Inf, zero, and negative geometry.
@@ -815,6 +911,55 @@ internal struct UsageHeatmapCellsShape: Shape {
                 in: targetRect,
                 cornerSize: CGSize(width: r, height: r)
             )
+        }
+        return path
+    }
+}
+
+/// Pure nonisolated diagonal hatch shape for unpriced-only amber cells (Fail-Closed visual texture).
+internal struct UsageHeatmapAmberHatchShape: Shape {
+    let coords: [UsageHeatmapGridCoord]
+    let cols: Int
+    let rows: Int
+    let gap: CGFloat
+
+    nonisolated init(
+        coords: [UsageHeatmapGridCoord],
+        cols: Int,
+        rows: Int,
+        gap: CGFloat
+    ) {
+        self.coords = coords
+        self.cols = cols
+        self.rows = rows
+        self.gap = gap
+    }
+
+    nonisolated func path(in rect: CGRect) -> Path {
+        var path = Path()
+        guard !coords.isEmpty,
+              cols > 0, rows > 0,
+              rect.minX.isFinite, rect.minY.isFinite,
+              rect.width.isFinite, rect.height.isFinite,
+              rect.width > 0, rect.height > 0,
+              gap.isFinite, gap >= 0 else {
+            return path
+        }
+        let cellW = max(1, (rect.width - CGFloat(cols - 1) * gap) / CGFloat(cols))
+        let cellH = max(1, (rect.height - CGFloat(rows - 1) * gap) / CGFloat(rows))
+        let roundedW = max(1, floor(cellW))
+        let roundedH = max(1, floor(cellH))
+
+        for coord in coords {
+            guard coord.col >= 0, coord.col < cols, coord.row >= 0, coord.row < rows else { continue }
+            let x = round(rect.minX + CGFloat(coord.col) * (cellW + gap))
+            let y = round(rect.minY + CGFloat(coord.row) * (cellH + gap))
+            guard x.isFinite, y.isFinite else { continue }
+            let insetRect = CGRect(x: x + 2, y: y + 2, width: max(0, roundedW - 4), height: max(0, roundedH - 4))
+            guard insetRect.width >= 4, insetRect.height >= 4 else { continue }
+            // Two crisp diagonal strokes per cell for unmistakable unpriced texture
+            path.move(to: CGPoint(x: insetRect.minX, y: insetRect.maxY))
+            path.addLine(to: CGPoint(x: insetRect.maxX, y: insetRect.minY))
         }
         return path
     }

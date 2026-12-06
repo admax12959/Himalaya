@@ -15,11 +15,15 @@ internal struct UsageSessionsTabContentView: View {
     private static let maxInlineSubagents: Int = 6
 
     var body: some View {
+        let hasMetadata = viewModel.hasConversationMetadata
         let viewSnapshot = viewModel.sessionsViewSnapshot(l10n: l10n, maxInlineSubagents: Self.maxInlineSubagents)
         let summary = viewSnapshot.summary
         let rows = viewSnapshot.rows
         let compact = rowLayout.isCompact
         let hasWorkspaceFilter = viewModel.workspaceFilterState.isFiltered
+        let isBucketFocused = viewModel.focusedBucketID != nil
+        let hasActiveFilters = hasWorkspaceFilter || isBucketFocused || viewModel.hasActiveScopeFilters
+        let isAllTimeWindow = viewModel.timeWindowSelection == .preset(.all)
         let expandedIDs = viewModel.expandedSessionIDs
         let expandHelp = l10n.usageSessionExpandHelp
         let toggleAction: @MainActor @Sendable (String) -> Void = { id in
@@ -30,39 +34,69 @@ internal struct UsageSessionsTabContentView: View {
         }
 
         VStack(alignment: .leading, spacing: 10) {
-            // §4.1 Live Filtered Summary Line (11.5pt secondary)
-            Text(verbatim: summaryLineText(summary: summary))
-                .font(.system(size: 11.5, weight: .regular))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                .lineLimit(2)
+            if hasMetadata {
+                // §4.1 Live Filtered Summary Line + C6 Honest Whole-Session Attribution Note
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(verbatim: summaryLineText(summary: summary))
+                        .font(.system(size: 11.5, weight: .regular))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(2)
+
+                    if isBucketFocused {
+                        HimalayaBadge(
+                            l10n.usageSessionsBucketActiveWholeSessionNote,
+                            tone: .neutral
+                        )
+                    }
+
+                    Spacer(minLength: 0)
+                }
                 .padding(.horizontal, 4)
+            }
 
             ConcentricCard {
-                if rows.isEmpty {
-                    if hasWorkspaceFilter {
+                if !hasMetadata {
+                    // C8 Graceful Degradation: Metadata DB offline — never blank or crash, offer 1-click jump to Requests.
+                    HimalayaEmptyStateView(
+                        kind: .filtered,
+                        title: l10n.usageSessionsMetadataOfflineTitle,
+                        message: l10n.usageSessionsMetadataOfflineMessage,
+                        actionTitle: l10n.usageSessionsMetadataOfflineInspectRequests,
+                        actionSystemImage: "list.bullet.rectangle"
+                    ) {
+                        viewModel.activeTab = .requests
+                    } icon: {
+                        UsageModuleMark(size: 20, isSelected: false)
+                    }
+                } else if rows.isEmpty {
+                    if hasActiveFilters {
                         HimalayaEmptyStateView(
                             kind: .filtered,
-                            title: l10n.usageSessionsEmptyFiltered,
-                            actionTitle: l10n.usageResetFilter,
+                            title: isBucketFocused ? l10n.usageSessionsEmptyMatchedTitle : l10n.usageSessionsEmptyFiltered,
+                            actionTitle: hasWorkspaceFilter && !isBucketFocused ? l10n.usageResetFilter : l10n.usageClearAllFilters,
                             actionSystemImage: "line.3.horizontal.decrease.circle"
                         ) {
-                            viewModel.clearWorkspaceFilter()
+                            if hasWorkspaceFilter && !isBucketFocused {
+                                viewModel.clearWorkspaceFilter()
+                            } else {
+                                viewModel.resetAllFilters()
+                            }
                         } icon: {
                             UsageModuleMark(size: 20, isSelected: false)
                         }
                     } else {
                         HimalayaEmptyStateView(
                             kind: .initial,
-                            title: viewModel.selectedTimeRange == .all ? l10n.usageEmptyInitialTitle : l10n.usageEmptyWindow,
+                            title: isAllTimeWindow ? l10n.usageEmptyInitialTitle : l10n.usageEmptyWindow,
                             message: l10n.usageEmptyInitialMessage,
-                            actionTitle: viewModel.selectedTimeRange != .all ? l10n.usageShowAllRange : l10n.rescan,
-                            actionSystemImage: viewModel.selectedTimeRange != .all ? "calendar" : "arrow.clockwise"
+                            actionTitle: isAllTimeWindow ? l10n.rescan : l10n.usageShowAllRange,
+                            actionSystemImage: isAllTimeWindow ? "arrow.clockwise" : "calendar"
                         ) {
-                            if viewModel.selectedTimeRange != .all {
-                                viewModel.resetTimeRangeFilter()
-                            } else {
+                            if isAllTimeWindow {
                                 viewModel.manualRescan()
+                            } else {
+                                viewModel.resetTimeRangeFilter()
                             }
                         } icon: {
                             UsageModuleMark(size: 20, isSelected: false)
@@ -105,12 +139,10 @@ internal struct UsageSessionsTabContentView: View {
             }
         }
         .onKeyPress(.escape) {
-            guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(),
-                  viewModel.workspaceFilterState.isFiltered else {
+            guard HimalayaKeyboardSafety.canHandleCustomKeyEvent() else {
                 return .ignored
             }
-            viewModel.clearWorkspaceFilter()
-            return .handled
+            return viewModel.handleEscape() ? .handled : .ignored
         }
         .transaction(value: viewModel.rowDataRevision) { transaction in
             transaction.animation = nil

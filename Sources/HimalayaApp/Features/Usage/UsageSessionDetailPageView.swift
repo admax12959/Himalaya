@@ -42,7 +42,7 @@ internal struct UsageDetailBreadcrumbBar<TrailingActions: View>: View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
         let hairlineHeight = 1.0 / max(1.0, displayScale)
-        let backLabel = l10n.usageBreadcrumbBackLabel(returnTab)
+        let backLabel = l10n.usageDetailBackButtonLabel(returnTab)
         let backShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
 
         HStack(spacing: 8) {
@@ -115,6 +115,7 @@ internal struct UsageDetailBreadcrumbBar<TrailingActions: View>: View {
 // MARK: - Full-Width In-Page Session Detail View (Zero Modal Popup, 5 ConcentricCard Sections)
 
 internal struct UsageSessionDetailPageView: View {
+    let viewModel: UsageViewModel?
     let snapshot: UsageSessionDetailViewSnapshot
     let returnTab: UsageViewTab
     let expandedStepID: String?
@@ -134,31 +135,41 @@ internal struct UsageSessionDetailPageView: View {
     @State private var showScrollSeparator = false
     @State private var rowLayout: UsageCompactRowLayoutMachine = .unmeasured
     @State private var kpiLayout: UsageCostAnatomyLegendLayoutMachine = .unmeasured
-    @State private var copyConfirmState: CopyConfirmState = .idle
-    @State private var copyGeneration: UInt64 = 0
-    @State private var copyConfirmTask: Task<Void, Never>?
 
-    private enum CopyConfirmKind: Equatable {
-        case sessionID
-        case summary
-    }
-
-    private enum CopyConfirmState: Equatable {
-        case idle
-        case confirmed(kind: CopyConfirmKind, generation: UInt64)
-    }
-
-    private func isConfirmed(_ kind: CopyConfirmKind) -> Bool {
-        if case .confirmed(let activeKind, _) = copyConfirmState {
-            return activeKind == kind
-        }
-        return false
+    init(
+        viewModel: UsageViewModel? = nil,
+        snapshot: UsageSessionDetailViewSnapshot,
+        returnTab: UsageViewTab,
+        expandedStepID: String?,
+        l10n: L10n,
+        onPop: @escaping @MainActor () -> Void,
+        onSelectActor: @escaping @MainActor @Sendable (String?) -> Void,
+        onSelectTopStepSort: @escaping @MainActor (UsageSessionTopStepSort) -> Void,
+        onToggleExpandStep: @escaping @MainActor @Sendable (String) -> Void,
+        onCopySessionID: @escaping @MainActor (String) -> Void,
+        onCopySummary: @escaping @MainActor () -> Void,
+        onCopyStepSummary: @escaping @MainActor (UsageSessionStepPoint) -> Void
+    ) {
+        self.viewModel = viewModel
+        self.snapshot = snapshot
+        self.returnTab = returnTab
+        self.expandedStepID = expandedStepID
+        self.l10n = l10n
+        self.onPop = onPop
+        self.onSelectActor = onSelectActor
+        self.onSelectTopStepSort = onSelectTopStepSort
+        self.onToggleExpandStep = onToggleExpandStep
+        self.onCopySessionID = onCopySessionID
+        self.onCopySummary = onCopySummary
+        self.onCopyStepSummary = onCopyStepSummary
     }
 
     var body: some View {
         let isDark = colorScheme == .dark
         let isCompact = rowLayout.isCompact
         let separatorBinding = $showScrollSeparator
+        let isSessionIDConfirmed = viewModel?.isCopyConfirmed(.copySessionID) ?? false
+        let isSummaryConfirmed = viewModel?.isCopyConfirmed(.copySessionSummary) ?? false
 
         VStack(alignment: .leading, spacing: 0) {
             UsageDetailBreadcrumbBar(
@@ -171,31 +182,33 @@ internal struct UsageSessionDetailPageView: View {
                 HStack(spacing: 8) {
                     if isCompact {
                         HimalayaIconButton(
-                            systemImage: isConfirmed(.sessionID) ? "checkmark" : "doc.on.doc",
-                            helpText: l10n.usageSessionSheetCopyID
+                            systemImage: "doc.on.doc",
+                            helpText: l10n.usageSessionSheetCopyID,
+                            isConfirmed: isSessionIDConfirmed
                         ) {
-                            triggerCopy(.sessionID)
+                            handleCopySessionID()
                         }
                         HimalayaIconButton(
-                            systemImage: isConfirmed(.summary) ? "checkmark" : "text.alignleft",
-                            helpText: l10n.usageSessionSheetCopySummary
+                            systemImage: "text.alignleft",
+                            helpText: l10n.usageSessionSheetCopySummary,
+                            isConfirmed: isSummaryConfirmed
                         ) {
-                            triggerCopy(.summary)
+                            handleCopySummary()
                         }
                     } else {
                         HimalayaSecondaryButton(
                             l10n.usageSessionSheetCopyID,
                             systemImage: "doc.on.doc",
-                            isConfirmed: isConfirmed(.sessionID)
+                            isConfirmed: isSessionIDConfirmed
                         ) {
-                            triggerCopy(.sessionID)
+                            handleCopySessionID()
                         }
                         HimalayaSecondaryButton(
                             l10n.usageSessionSheetCopySummary,
                             systemImage: "text.alignleft",
-                            isConfirmed: isConfirmed(.summary)
+                            isConfirmed: isSummaryConfirmed
                         ) {
-                            triggerCopy(.summary)
+                            handleCopySummary()
                         }
                     }
                 }
@@ -260,33 +273,16 @@ internal struct UsageSessionDetailPageView: View {
             onPop()
             return .handled
         }
-        .onDisappear {
-            copyConfirmTask?.cancel()
-            copyConfirmTask = nil
-        }
     }
 
-    private func triggerCopy(_ kind: CopyConfirmKind) {
-        switch kind {
-        case .sessionID:
-            onCopySessionID(snapshot.rootConversationID)
-        case .summary:
-            onCopySummary()
-        }
-        copyConfirmTask?.cancel()
-        copyGeneration &+= 1
-        let gen = copyGeneration
-        copyConfirmState = .confirmed(kind: kind, generation: gen)
-        copyConfirmTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(1_200))
-            } catch {
-                return
-            }
-            if case .confirmed(_, let active) = copyConfirmState, active == gen {
-                copyConfirmState = .idle
-            }
-        }
+    private func handleCopySessionID() {
+        onCopySessionID(snapshot.rootConversationID)
+        viewModel?.triggerCopyConfirmation(.copySessionID)
+    }
+
+    private func handleCopySummary() {
+        onCopySummary()
+        viewModel?.triggerCopyConfirmation(.copySessionSummary)
     }
 
     // MARK: - Card 1: 6-KPI Summary Grid (6×1 Wide, 3×2 Medium/640pt, Zero 5+1 Orphan)
@@ -557,6 +553,13 @@ internal struct UsageSessionDetailPageView: View {
         let toggleExpand = onToggleExpandStep
         let expandHelp = l10n.usageSessionDetailExpandStepHelp
         let currentExpandedID = expandedStepID
+        let isStepCopyConfirmed = viewModel?.isCopyConfirmed(.copyStepSummary) ?? false
+        let copyStepCallback = onCopyStepSummary
+        let copyViewModel = viewModel
+        let copyStepAction: @MainActor @Sendable (UsageSessionStepPoint) -> Void = { step in
+            copyStepCallback(step)
+            copyViewModel?.triggerCopyConfirmation(.copyStepSummary)
+        }
 
         return VStack(alignment: .leading, spacing: 0) {
             HimalayaSectionHeader(l10n.usageSessionDetailTopStepsCardTitle)
@@ -597,12 +600,13 @@ internal struct UsageSessionDetailPageView: View {
                                 UsageSessionTopStepRowView(
                                     row: row,
                                     isExpanded: currentExpandedID == row.id,
+                                    isCopyConfirmed: (currentExpandedID == row.id) && isStepCopyConfirmed,
                                     isCompact: isCompact,
                                     expandHelp: expandHelp,
                                     l10n: l10n,
                                     isDark: isDark,
                                     onToggleExpand: toggleExpand,
-                                    onCopyStepSummary: onCopyStepSummary
+                                    onCopyStepSummary: copyStepAction
                                 )
                             }
                         }
@@ -1491,33 +1495,33 @@ private struct UsageActiveActorFilterChip: View {
 private struct UsageSessionTopStepRowView: View {
     let row: UsageSessionTopStepRowSnapshot
     let isExpanded: Bool
+    let isCopyConfirmed: Bool
     let isCompact: Bool
     let expandHelp: String
     let l10n: L10n
     let isDark: Bool
     let onToggleExpand: @MainActor @Sendable (String) -> Void
-    let onCopyStepSummary: @MainActor (UsageSessionStepPoint) -> Void
+    let onCopyStepSummary: @MainActor @Sendable (UsageSessionStepPoint) -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isHovered = false
     @State private var isKeyboardFocused = false
-    @State private var isCopyConfirmed = false
-    @State private var copyConfirmGen: UInt64 = 0
-    @State private var copyConfirmTask: Task<Void, Never>?
     @FocusState private var isFocused: Bool
 
     nonisolated init(
         row: UsageSessionTopStepRowSnapshot,
         isExpanded: Bool,
+        isCopyConfirmed: Bool,
         isCompact: Bool,
         expandHelp: String,
         l10n: L10n,
         isDark: Bool,
         onToggleExpand: @escaping @MainActor @Sendable (String) -> Void,
-        onCopyStepSummary: @escaping @MainActor (UsageSessionStepPoint) -> Void
+        onCopyStepSummary: @escaping @MainActor @Sendable (UsageSessionStepPoint) -> Void
     ) {
         self.row = row
         self.isExpanded = isExpanded
+        self.isCopyConfirmed = isCopyConfirmed
         self.isCompact = isCompact
         self.expandHelp = expandHelp
         self.l10n = l10n
@@ -1638,6 +1642,10 @@ private struct UsageSessionTopStepRowView: View {
                     )
 
                     let detailGridCols = [GridItem(.adaptive(minimum: 118), spacing: 10, alignment: .leading)]
+                    let speedFirstTokenValue = l10n.usageSessionDetailStepSpeedFirstTokenValue(
+                        speed: row.primarySpeedText,
+                        ttft: row.ttftText
+                    )
                     LazyVGrid(columns: detailGridCols, alignment: .leading, spacing: 6) {
                         inlineTokenPair(label: l10n.usageCostAnatomyFreshInput, value: row.freshInputTokensText)
                         inlineTokenPair(label: l10n.usageCostAnatomyCacheRead, value: row.cacheReadTokensText)
@@ -1646,6 +1654,10 @@ private struct UsageSessionTopStepRowView: View {
                         if let thinking = row.thinkingTokensText {
                             inlineTokenPair(label: l10n.usageDetailThinking, value: thinking)
                         }
+                        inlineTokenPair(
+                            label: l10n.usageSessionDetailStepSpeedFirstTokenLabel,
+                            value: speedFirstTokenValue
+                        )
                     }
 
                     HStack(spacing: 10) {
@@ -1667,7 +1679,7 @@ private struct UsageSessionTopStepRowView: View {
                             systemImage: "doc.on.doc",
                             isConfirmed: isCopyConfirmed
                         ) {
-                            triggerCopyStep()
+                            onCopyStepSummary(row.step)
                         }
                     }
                 }
@@ -1676,10 +1688,6 @@ private struct UsageSessionTopStepRowView: View {
                 .padding(.horizontal, 6)
                 .padding(.bottom, 8)
             }
-        }
-        .onDisappear {
-            copyConfirmTask?.cancel()
-            copyConfirmTask = nil
         }
     }
 
@@ -1713,23 +1721,6 @@ private struct UsageSessionTopStepRowView: View {
                 .foregroundStyle(HimalayaColor.textPrimary(isDark))
                 .lineLimit(1)
                 .textSelection(.enabled)
-        }
-    }
-
-    private func triggerCopyStep() {
-        onCopyStepSummary(row.step)
-        copyConfirmTask?.cancel()
-        copyConfirmGen &+= 1
-        let gen = copyConfirmGen
-        isCopyConfirmed = true
-        copyConfirmTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(1_200))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled, copyConfirmGen == gen else { return }
-            isCopyConfirmed = false
         }
     }
 }

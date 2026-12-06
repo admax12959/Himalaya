@@ -1747,3 +1747,577 @@ private struct UsageRequestTableLocalizedStrings {
         }
     }
 }
+
+// MARK: - Requests Tab Container & B8 Diagnostic + 150ms Debounced Search Toolbar
+
+/// Full-viewport Requests tab content combining the B8 single-row diagnostic/search toolbar
+/// above the pure AppKit `UsageRequestTableView` virtualized list (zero horizontal scroll).
+internal struct UsageRequestsTabContentView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+    let isDark: Bool
+    let theme: HimalayaTheme
+    let isWindowActive: Bool
+
+    @State private var tableLayoutMode: UsageRequestTableLayoutMode = .wideSingleLine
+
+    var body: some View {
+        let requests = viewModel.filteredRequests
+        let totalInWindow = viewModel.heroMetrics.totalRequests
+        let hasAnyInWindow = viewModel.hasRequestsInWindow
+        let isFiltering = viewModel.requestQueryState.isFiltering
+        let isAllTimeWindow = viewModel.timeWindowSelection == .preset(.all)
+        let orderedColumns = UsageRequestTableColumns.orderedVisibleColumns(from: viewModel.visibleRequestColumns)
+
+        VStack(alignment: .leading, spacing: 10) {
+            UsageRequestToolbarView(
+                viewModel: viewModel,
+                l10n: l10n,
+                isDark: isDark
+            )
+
+            ConcentricCard {
+                if !hasAnyInWindow {
+                    VStack {
+                        Spacer(minLength: 0)
+                        HimalayaEmptyStateView(
+                            kind: .initial,
+                            title: isAllTimeWindow ? l10n.usageEmptyInitialTitle : l10n.usageEmptyWindow,
+                            message: l10n.usageEmptyInitialMessage,
+                            actionTitle: isAllTimeWindow ? l10n.rescan : l10n.usageShowAllRange,
+                            actionSystemImage: isAllTimeWindow ? "arrow.clockwise" : "calendar"
+                        ) {
+                            if isAllTimeWindow {
+                                viewModel.manualRescan()
+                            } else {
+                                viewModel.resetTimeRangeFilter()
+                            }
+                        } icon: {
+                            UsageModuleMark(size: 20, isSelected: false)
+                        }
+                        Spacer(minLength: 0)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .transition(.identity)
+                } else {
+                    VStack(alignment: .leading, spacing: 0) {
+                        if requests.isEmpty && !isFiltering {
+                            VStack {
+                                Spacer(minLength: 0)
+                                HimalayaEmptyStateView(
+                                    kind: .filtered,
+                                    title: l10n.usageEmptyRequestsFiltered,
+                                    actionTitle: l10n.usageClearAllFilters,
+                                    actionSystemImage: "line.3.horizontal.decrease.circle"
+                                ) {
+                                    viewModel.resetRequestFilters()
+                                } icon: {
+                                    UsageModuleMark(size: 20, isSelected: false)
+                                }
+                                Spacer(minLength: 0)
+                            }
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                            .transition(.identity)
+                        } else if requests.isEmpty {
+                            Color.clear
+                                .frame(maxWidth: .infinity, maxHeight: .infinity)
+                                .transition(.identity)
+                        } else {
+                            UsageRequestTableView(
+                                requests: requests,
+                                dataRevision: viewModel.requestDataRevision,
+                                scrollToTopToken: viewModel.requestScrollToTopToken,
+                                selectedKey: viewModel.selectedRequestKey,
+                                visibleColumns: viewModel.visibleRequestColumns,
+                                layoutMode: tableLayoutMode,
+                                activeSortKey: viewModel.requestSortKey,
+                                referenceDate: viewModel.effectiveReferenceDate,
+                                theme: theme,
+                                isWindowActive: isWindowActive,
+                                l10n: l10n,
+                                onSelectSortKey: { key in
+                                    viewModel.selectRequestSortKey(key)
+                                },
+                                onSelectRequest: { key in
+                                    viewModel.selectRequestRow(key)
+                                },
+                                onInspectRequest: { key in
+                                    viewModel.inspectRequest(key)
+                                },
+                                onCopySummary: { record in
+                                    viewModel.copyRequestSummary(record, l10n: l10n)
+                                },
+                                onFilterModel: { familyID in
+                                    viewModel.selectRequestModelFilter(familyID)
+                                },
+                                fastRowIndexLookup: { key in
+                                    viewModel.fastRowIndexInFilteredRequests(for: key)
+                                }
+                            )
+                            .frame(maxWidth: .infinity, maxHeight: .infinity)
+                            .clipped()
+                            .transition(.identity)
+
+                            HimalayaRowDivider()
+
+                            HStack(spacing: 8) {
+                                Text(verbatim: l10n.usageRecordCountFooter(requests.count, total: totalInWindow))
+                                    .font(.system(size: 11, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                Spacer(minLength: 8)
+                            }
+                            .padding(.horizontal, 10)
+                            .padding(.top, 8)
+                            .padding(.bottom, 2)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .onGeometryChange(for: UsageRequestTableLayoutMode.self) { proxy in
+                        UsageRequestTableColumns.layoutMode(
+                            for: orderedColumns,
+                            availableWidth: proxy.size.width
+                        )
+                    } action: { nextMode in
+                        if tableLayoutMode != nextMode {
+                            tableLayoutMode = nextMode
+                        }
+                    }
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .transaction(value: viewModel.requestDataRevision) { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+        .transaction(value: hasAnyInWindow) { transaction in
+            transaction.animation = nil
+            transaction.disablesAnimations = true
+        }
+    }
+}
+
+/// Single-row (with deterministic 2-row narrow fallback via `UsageTabToolbarLayoutMachine`)
+/// B8 diagnostic segmented filter + 150ms debounced search bar + optional heatmap drill return button.
+internal struct UsageRequestToolbarView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+    let isDark: Bool
+
+    @State private var toolbarLayout: UsageTabToolbarLayoutMachine = .unmeasured
+
+    var body: some View {
+        let selectedFilter = viewModel.requestDiagnosticFilter
+        let drillState = viewModel.heatmapDrillState
+        let selectFilter: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void = { filter in
+            viewModel.selectRequestDiagnosticFilter(filter)
+        }
+
+        ZStack(alignment: .leading) {
+            if toolbarLayout.isTwoRows {
+                VStack(alignment: .leading, spacing: 8) {
+                    HStack(spacing: 8) {
+                        if case .active(let filter, let returnTab) = drillState {
+                            UsageHeatmapDrillReturnButton(
+                                title: l10n.usageDetailBackButtonLabel(returnTab),
+                                helpText: l10n.usageHeatmapDrillChipLabel(filter),
+                                isDark: isDark
+                            ) {
+                                viewModel.returnFromHeatmapDrill()
+                            }
+                        }
+
+                        UsageRequestDiagnosticFilterStripView(
+                            selectedFilter: selectedFilter,
+                            l10n: l10n,
+                            isDark: isDark,
+                            onSelect: selectFilter
+                        )
+
+                        Spacer(minLength: 0)
+                    }
+
+                    UsageRequestDebouncedSearchField(
+                        viewModel: viewModel,
+                        l10n: l10n,
+                        isDark: isDark
+                    )
+                    .frame(minWidth: 160, maxWidth: .infinity)
+                }
+            } else {
+                HStack(spacing: 8) {
+                    if case .active(let filter, let returnTab) = drillState {
+                        UsageHeatmapDrillReturnButton(
+                            title: l10n.usageDetailBackButtonLabel(returnTab),
+                            helpText: l10n.usageHeatmapDrillChipLabel(filter),
+                            isDark: isDark
+                        ) {
+                            viewModel.returnFromHeatmapDrill()
+                        }
+                    }
+
+                    UsageRequestDiagnosticFilterStripView(
+                        selectedFilter: selectedFilter,
+                        l10n: l10n,
+                        isDark: isDark,
+                        onSelect: selectFilter
+                    )
+
+                    Spacer(minLength: 8)
+
+                    UsageRequestDebouncedSearchField(
+                        viewModel: viewModel,
+                        l10n: l10n,
+                        isDark: isDark
+                    )
+                    .frame(minWidth: 180, maxWidth: 248)
+                }
+            }
+        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+        .background(
+            Color.clear
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    guard width > 0 else { return }
+                    let next = UsageTabToolbarLayoutMachine.next(from: toolbarLayout, width: Double(width))
+                    if toolbarLayout != next {
+                        toolbarLayout = next
+                    }
+                }
+        )
+    }
+}
+
+private struct UsageRequestDiagnosticFilterOption: Identifiable, Sendable, Equatable {
+    let filter: UsageRequestDiagnosticFilter
+    let title: String
+    let helpText: String
+
+    var id: UsageRequestDiagnosticFilter { filter }
+}
+
+private struct UsageRequestDiagnosticFilterStripView: View {
+    let selectedFilter: UsageRequestDiagnosticFilter
+    let l10n: L10n
+    let isDark: Bool
+    let onSelect: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+
+    var body: some View {
+        let increasedContrast = colorSchemeContrast == .increased
+        let trackShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let options: [UsageRequestDiagnosticFilterOption] = UsageRequestDiagnosticFilter.allCases.map { filter in
+            UsageRequestDiagnosticFilterOption(
+                filter: filter,
+                title: l10n.usageRequestDiagnosticFilterLabel(filter),
+                helpText: l10n.usageRequestDiagnosticFilterHelp(filter)
+            )
+        }
+
+        HStack(spacing: 2) {
+            ForEach(options) { @Sendable option in
+                UsageRequestDiagnosticFilterOptionButton(
+                    filter: option.filter,
+                    title: option.title,
+                    helpText: option.helpText,
+                    isSelected: selectedFilter == option.filter,
+                    isDark: isDark,
+                    onSelect: onSelect
+                )
+            }
+        }
+        .padding(2)
+        .frame(height: HimalayaControlHeight.standard)
+        .background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
+        .overlay(
+            trackShape.strokeBorder(
+                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                lineWidth: 1
+            )
+        )
+    }
+}
+
+private struct UsageRequestDiagnosticFilterOptionButton: View {
+    let filter: UsageRequestDiagnosticFilter
+    let title: String
+    let helpText: String
+    let isSelected: Bool
+    let isDark: Bool
+    let onSelect: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    nonisolated init(
+        filter: UsageRequestDiagnosticFilter,
+        title: String,
+        helpText: String,
+        isSelected: Bool,
+        isDark: Bool,
+        onSelect: @escaping @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void
+    ) {
+        self.filter = filter
+        self.title = title
+        self.helpText = helpText
+        self.isSelected = isSelected
+        self.isDark = isDark
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let bgColor: Color = if isSelected {
+            HimalayaColor.cardSurface(isDark)
+        } else if isHovered {
+            HimalayaColor.hoverNeutral(isDark)
+        } else {
+            Color.clear
+        }
+
+        Button {
+            HimalayaHaptics.snap()
+            onSelect(filter)
+        } label: {
+            Text(verbatim: title)
+                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(
+                    isSelected
+                        ? HimalayaColor.textPrimary(isDark)
+                        : HimalayaColor.textSecondary(isDark)
+                )
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+                .padding(.horizontal, 8)
+                .frame(height: 28)
+                .background(bgColor, in: shape)
+                .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+                .frame(minHeight: HimalayaHitTarget.minimum)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(helpText)
+        .accessibilityLabel(title)
+        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isSelected)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+}
+
+private struct UsageHeatmapDrillReturnButton: View {
+    let title: String
+    let helpText: String
+    let isDark: Bool
+    let action: @MainActor () -> Void
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+
+        Button {
+            HimalayaHaptics.snap()
+            action()
+        } label: {
+            HStack(spacing: 4) {
+                HimalayaIcon("chevron.left", size: 10)
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                Text(verbatim: title)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered
+                    ? HimalayaColor.controlSurfaceHover(isDark)
+                    : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(helpText)
+        .accessibilityLabel(title)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+}
+
+/// 150ms debounced request search input bound to `UsageViewModel.searchQueryText` / `isSearchPending`.
+private struct UsageRequestDebouncedSearchField: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+    let isDark: Bool
+
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @State private var draftText: String = ""
+    @FocusState private var isSearchFocused: Bool
+
+    var body: some View {
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let hasText = !draftText.isEmpty
+        let isPending = viewModel.isSearchPending
+
+        HStack(spacing: 0) {
+            LeadingIndicatorSlot(
+                idleContent: .symbol(
+                    name: "magnifyingglass",
+                    size: 11.5,
+                    color: HimalayaColor.textTertiary(isDark)
+                ),
+                isLoading: isPending,
+                isConfirmed: false,
+                checkmarkSize: 11.5,
+                checkmarkColor: HimalayaColor.statusGreen(isDark),
+                spinnerTint: HimalayaColor.textSecondary(isDark),
+                trailingSpacing: 6
+            )
+
+            TextField(l10n.usageRequestSearchPlaceholder, text: $draftText)
+                .textFieldStyle(.plain)
+                .font(.system(size: 12, weight: .regular))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .autocorrectionDisabled(true)
+                .focused($isSearchFocused)
+                .padding(.trailing, hasText ? 24 : 0)
+                .onSubmit {
+                    viewModel.submitRequestSearchImmediately(draftText)
+                }
+                .onKeyPress(.escape) {
+                    handleEscape()
+                }
+                .onExitCommand {
+                    _ = handleEscape()
+                }
+        }
+        .padding(.leading, 9)
+        .padding(.trailing, 8)
+        .frame(height: HimalayaControlHeight.standard)
+        .background(HimalayaColor.inputSurface(isDark), in: shape)
+        .overlay(
+            ZStack {
+                shape.strokeBorder(
+                    HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                    lineWidth: 1
+                )
+                HimalayaFocusRing(shape: shape, isVisible: isSearchFocused)
+            }
+        )
+        .overlay(alignment: .trailing) {
+            if hasText {
+                UsageRequestSearchClearButton(
+                    helpText: l10n.usageRequestSearchClearHelp,
+                    isDark: isDark
+                ) {
+                    draftText = ""
+                    viewModel.clearRequestSearch()
+                }
+                .padding(.trailing, 4)
+            }
+        }
+        .onAppear {
+            if draftText != viewModel.searchQueryText {
+                draftText = viewModel.searchQueryText
+            }
+        }
+        .onChange(of: draftText) { _, newValue in
+            if newValue != viewModel.searchQueryText {
+                viewModel.updateRequestSearchQuery(newValue)
+            }
+        }
+        .onChange(of: viewModel.searchQueryText) { _, externalValue in
+            if draftText != externalValue {
+                draftText = externalValue
+            }
+        }
+    }
+
+    private func handleEscape() -> KeyPress.Result {
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), isSearchFocused else {
+            return .ignored
+        }
+        if !draftText.isEmpty {
+            draftText = ""
+            viewModel.clearRequestSearch()
+            return .handled
+        }
+        isSearchFocused = false
+        NSApp?.keyWindow?.makeFirstResponder(nil)
+        return .handled
+    }
+}
+
+private struct UsageRequestSearchClearButton: View {
+    let helpText: String
+    let isDark: Bool
+    let action: @MainActor () -> Void
+
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+
+        Button {
+            HimalayaHaptics.snap()
+            action()
+        } label: {
+            HimalayaIcon("xmark.circle.fill", size: 12)
+                .foregroundStyle(
+                    isHovered
+                        ? HimalayaColor.textSecondary(isDark)
+                        : HimalayaColor.textTertiary(isDark)
+                )
+                .frame(width: 24, height: 24)
+                .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+                .frame(minHeight: HimalayaHitTarget.minimum)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+}

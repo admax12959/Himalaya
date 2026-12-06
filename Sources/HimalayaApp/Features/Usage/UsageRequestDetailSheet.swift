@@ -7,6 +7,7 @@ import SwiftUI
 /// Shares the sticky `44pt` `UsageDetailBreadcrumbBar` with `UsageSessionDetailPageView`, plus
 /// `ConcentricCard` sections for KPI summary, 4-bucket token/cost anatomy, throughput/latency, and metadata.
 internal struct UsageRequestDetailPageView: View {
+    let viewModel: UsageViewModel?
     let record: UsageRequestRecord
     let returnTab: UsageViewTab
     let l10n: L10n
@@ -18,25 +19,33 @@ internal struct UsageRequestDetailPageView: View {
     @Environment(\.himalayaTheme) private var theme
 
     @State private var showScrollSeparator = false
-    @State private var copyConfirmState: CopyConfirmState = .idle
-    @State private var copyGeneration: UInt64 = 0
-    @State private var copyConfirmTask: Task<Void, Never>?
+    @State private var rowLayout: UsageCompactRowLayoutMachine = .unmeasured
 
-    private enum CopyConfirmState: Equatable {
-        case idle
-        case confirmed(generation: UInt64)
-    }
-
-    private var isJSONCopyConfirmed: Bool {
-        if case .confirmed = copyConfirmState { return true }
-        return false
+    init(
+        viewModel: UsageViewModel? = nil,
+        record: UsageRequestRecord,
+        returnTab: UsageViewTab,
+        l10n: L10n,
+        onCopyField: @escaping @MainActor (String, String) -> Void,
+        onCopyJSON: @escaping @MainActor (UsageRequestRecord) -> Void,
+        onPop: @escaping @MainActor () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.record = record
+        self.returnTab = returnTab
+        self.l10n = l10n
+        self.onCopyField = onCopyField
+        self.onCopyJSON = onCopyJSON
+        self.onPop = onPop
     }
 
     var body: some View {
         let isDark = colorScheme == .dark
+        let isCompact = rowLayout.isCompact
         let title = "\(record.effectiveDisplayModelID) · #\(record.turnKey.stepIndex)"
         let anatomy = UsageViewModel.requestCostAnatomySnapshot(for: record, l10n: l10n)
         let separatorBinding = $showScrollSeparator
+        let isJSONCopyConfirmed = viewModel?.isCopyConfirmed(.copyRequestJSON) ?? false
 
         VStack(alignment: .leading, spacing: 0) {
             UsageDetailBreadcrumbBar(
@@ -46,12 +55,22 @@ internal struct UsageRequestDetailPageView: View {
                 l10n: l10n,
                 onPop: onPop
             ) {
-                HimalayaSecondaryButton(
-                    l10n.usageDetailCopyJSON,
-                    systemImage: "doc.on.doc",
-                    isConfirmed: isJSONCopyConfirmed
-                ) {
-                    triggerCopyJSON()
+                if isCompact {
+                    HimalayaIconButton(
+                        systemImage: "doc.on.doc",
+                        helpText: l10n.usageDetailCopyJSON,
+                        isConfirmed: isJSONCopyConfirmed
+                    ) {
+                        triggerCopyJSON()
+                    }
+                } else {
+                    HimalayaSecondaryButton(
+                        l10n.usageDetailCopyJSON,
+                        systemImage: "doc.on.doc",
+                        isConfirmed: isJSONCopyConfirmed
+                    ) {
+                        triggerCopyJSON()
+                    }
                 }
             }
 
@@ -113,16 +132,24 @@ internal struct UsageRequestDetailPageView: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            Color.clear
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    guard width > 0 else { return }
+                    let next = UsageCompactRowLayoutMachine.next(from: rowLayout, width: Double(width))
+                    if rowLayout != next {
+                        rowLayout = next
+                    }
+                }
+        )
         .onKeyPress(.escape) {
             guard HimalayaKeyboardSafety.canHandleCustomKeyEvent() else {
                 return .ignored
             }
             onPop()
             return .handled
-        }
-        .onDisappear {
-            copyConfirmTask?.cancel()
-            copyConfirmTask = nil
         }
     }
 
@@ -219,20 +246,7 @@ internal struct UsageRequestDetailPageView: View {
 
     private func triggerCopyJSON() {
         onCopyJSON(record)
-        copyConfirmTask?.cancel()
-        copyGeneration &+= 1
-        let gen = copyGeneration
-        copyConfirmState = .confirmed(generation: gen)
-        copyConfirmTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(1_200))
-            } catch {
-                return
-            }
-            if case .confirmed(let active) = copyConfirmState, active == gen {
-                copyConfirmState = .idle
-            }
-        }
+        viewModel?.triggerCopyConfirmation(.copyRequestJSON)
     }
 }
 
@@ -464,6 +478,7 @@ private struct UsageRequestCostRowsView: View {
 /// Legacy sheet wrapper retained for design-system contract compatibility; UsageModuleView routes strictly
 /// through in-page `UsageRequestDetailPageView` with zero modal popups.
 struct UsageRequestDetailSheet: View {
+    let viewModel: UsageViewModel?
     let record: UsageRequestRecord
     let l10n: L10n
     let onCopyField: @MainActor (String, String) -> Void
@@ -472,19 +487,27 @@ struct UsageRequestDetailSheet: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
-    @State private var copyConfirmState: SheetCopyConfirmState = .idle
-    @State private var copyConfirmTask: Task<Void, Never>?
 
-    private enum SheetCopyConfirmState: Equatable {
-        case idle
-        case confirmed(generation: UInt64)
+    init(
+        viewModel: UsageViewModel? = nil,
+        record: UsageRequestRecord,
+        l10n: L10n,
+        onCopyField: @escaping @MainActor (String, String) -> Void,
+        onCopyJSON: @escaping @MainActor (UsageRequestRecord) -> Void,
+        onClose: @escaping @MainActor () -> Void
+    ) {
+        self.viewModel = viewModel
+        self.record = record
+        self.l10n = l10n
+        self.onCopyField = onCopyField
+        self.onCopyJSON = onCopyJSON
+        self.onClose = onClose
     }
-
-    @State private var copyGeneration: UInt64 = 0
 
     var body: some View {
         let isDark = colorScheme == .dark
         let title = "\(record.effectiveDisplayModelID) · #\(record.turnKey.stepIndex)"
+        let isJSONCopyConfirmed = viewModel?.isCopyConfirmed(.copyRequestJSON) ?? false
 
         HimalayaSheetChrome(
             title: title,
@@ -510,33 +533,11 @@ struct UsageRequestDetailSheet: View {
             tokensSection(isDark: isDark)
             costSection(isDark: isDark)
         }
-        .onDisappear {
-            copyConfirmTask?.cancel()
-            copyConfirmTask = nil
-        }
-    }
-
-    private var isJSONCopyConfirmed: Bool {
-        if case .confirmed = copyConfirmState { return true }
-        return false
     }
 
     private func triggerCopyJSON() {
         onCopyJSON(record)
-        copyConfirmTask?.cancel()
-        copyGeneration &+= 1
-        let gen = copyGeneration
-        copyConfirmState = .confirmed(generation: gen)
-        copyConfirmTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(1_200))
-            } catch {
-                return
-            }
-            if case .confirmed(let active) = copyConfirmState, active == gen {
-                copyConfirmState = .idle
-            }
-        }
+        viewModel?.triggerCopyConfirmation(.copyRequestJSON)
     }
 
     // MARK: - Sections

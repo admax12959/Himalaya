@@ -3,14 +3,48 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-/// Section wrapper for Overview Card 1: "用量 × 成本" double-log scatter plot (#4 §3).
+/// Atelier embedded scatter plot content rendered inside the left Explore card of
+/// `UsageExploreAttributionGridView`. Header lens & granularity controls live in the parent card.
+internal struct UsageScatterPlotContentView: View {
+    @Bindable var viewModel: UsageViewModel
+    let l10n: L10n
+
+    var body: some View {
+        let hasMetadata = viewModel.hasConversationMetadata
+        let effectiveGranularity: UsageScatterGranularity = hasMetadata
+            ? viewModel.scatterGranularity
+            : .request
+        let model = viewModel.scatterPlotModel(granularity: effectiveGranularity)
+        let hasAnyRequests = viewModel.heroMetrics.totalRequests > 0
+
+        UsageScatterPlotCardBody(
+            model: model,
+            granularity: $viewModel.scatterGranularity,
+            effectiveGranularity: effectiveGranularity,
+            hasConversationMetadata: hasMetadata,
+            hasAnyRequests: hasAnyRequests,
+            dataRevision: viewModel.rowDataRevision,
+            showGranularityControl: false,
+            l10n: l10n,
+            onInspectPoint: { point in
+                viewModel.inspectScatterPoint(point)
+            }
+        )
+    }
+}
+
+/// Backward-compatible standalone section wrapper for legacy `UsageModuleView` call sites
+/// prior to Step 2.D final assembly.
 internal struct UsageScatterPlotSectionView: View {
     @Bindable var viewModel: UsageViewModel
     let l10n: L10n
 
     var body: some View {
-        let model = viewModel.scatterPlotModel()
-        let costAnatomy = viewModel.overviewCostAnatomySnapshot(l10n: l10n)
+        let hasMetadata = viewModel.hasConversationMetadata
+        let effectiveGranularity: UsageScatterGranularity = hasMetadata
+            ? viewModel.scatterGranularity
+            : .request
+        let model = viewModel.scatterPlotModel(granularity: effectiveGranularity)
         let hasAnyRequests = viewModel.heroMetrics.totalRequests > 0
 
         VStack(alignment: .leading, spacing: 0) {
@@ -19,10 +53,12 @@ internal struct UsageScatterPlotSectionView: View {
             ConcentricCard {
                 UsageScatterPlotCardBody(
                     model: model,
-                    costAnatomy: costAnatomy,
                     granularity: $viewModel.scatterGranularity,
+                    effectiveGranularity: effectiveGranularity,
+                    hasConversationMetadata: hasMetadata,
                     hasAnyRequests: hasAnyRequests,
                     dataRevision: viewModel.rowDataRevision,
+                    showGranularityControl: true,
                     l10n: l10n,
                     onInspectPoint: { point in
                         viewModel.inspectScatterPoint(point)
@@ -33,14 +69,17 @@ internal struct UsageScatterPlotSectionView: View {
     }
 }
 
-/// Leaf scatter plot card isolating 120Hz pointer hover & selection strictly inside local `@State`
-/// (`UsageScatterInteractionMachine`), guaranteeing zero parent `@Observable UsageViewModel` invalidations on mouse move.
+/// Leaf scatter plot view isolating 120Hz pointer hover & selection strictly inside local `@State`
+/// (`UsageScatterInteractionMachine`, 120ms Coyote time), guaranteeing zero `@Observable UsageViewModel`
+/// mutations on pointer motion and strictly coloring outliers from `UsageScatterOutlierReason` (C9).
 private struct UsageScatterPlotCardBody: View {
     let model: UsageScatterPlotModel
-    let costAnatomy: UsageOverviewCostAnatomySnapshot
     @Binding var granularity: UsageScatterGranularity
+    let effectiveGranularity: UsageScatterGranularity
+    let hasConversationMetadata: Bool
     let hasAnyRequests: Bool
     let dataRevision: UInt64
+    let showGranularityControl: Bool
     let l10n: L10n
     let onInspectPoint: @MainActor (UsageScatterPoint) -> Void
 
@@ -48,7 +87,8 @@ private struct UsageScatterPlotCardBody: View {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var measuredWidth: CGFloat = 760
+    @State private var measuredWidth: CGFloat = 560
+    @State private var measuredPlotWidth: CGFloat = 0
     @State private var rowLayout: UsageCompactRowLayoutMachine = .unmeasured
     @State private var interaction: UsageScatterInteractionMachine = UsageScatterInteractionMachine()
     @State private var graceTimerTask: Task<Void, Never>? = nil
@@ -56,15 +96,61 @@ private struct UsageScatterPlotCardBody: View {
 
     private static let plotInset: CGFloat = 10
 
+    /// Single source of truth for scatter dot coloring (C9): exclusively driven by `UsageScatterOutlierReason`.
+    private nonisolated static func dotLayer(for reason: UsageScatterOutlierReason?) -> UsageScatterDotLayer {
+        switch reason {
+        case .none:
+            return .normal
+        case .longContextSurcharge:
+            return .redOutlier
+        case .lowCacheEfficiency, .highBlendedRate, .highAbsoluteCost:
+            return .amberOutlier
+        }
+    }
+
+    private struct PartitionedDots: Sendable {
+        let normal: [UsageScatterDotGeometry]
+        let amber: [UsageScatterDotGeometry]
+        let red: [UsageScatterDotGeometry]
+
+        var hasRed: Bool { !red.isEmpty }
+        var hasAmber: Bool { !amber.isEmpty }
+        var outlierCount: Int { amber.count + red.count }
+    }
+
+    private var partitionedDots: PartitionedDots {
+        var normal: [UsageScatterDotGeometry] = []
+        var amber: [UsageScatterDotGeometry] = []
+        var red: [UsageScatterDotGeometry] = []
+        normal.reserveCapacity(model.pointsSortedByX.count)
+
+        for rendered in model.pointsSortedByX {
+            let dot = UsageScatterDotGeometry(
+                nx: rendered.nx,
+                ny: rendered.ny,
+                diameter: rendered.diameter
+            )
+            switch Self.dotLayer(for: rendered.point.outlierReason) {
+            case .normal:
+                normal.append(dot)
+            case .amberOutlier:
+                amber.append(dot)
+            case .redOutlier:
+                red.append(dot)
+            }
+        }
+        return PartitionedDots(normal: normal, amber: amber, red: red)
+    }
+
     private var plotHeight: CGFloat {
-        let raw = measuredWidth * 0.34
-        let clamped = min(max(raw, 220), 320)
-        let quantized = (clamped / 20.0).rounded() * 20.0
-        return min(max(quantized, 220), 320)
+        let raw = measuredWidth * 0.36
+        let clamped = min(max(raw, 196), 260)
+        let quantized = (clamped / 16.0).rounded() * 16.0
+        return min(max(quantized, 196), 260)
     }
 
     private var yAxisWidth: CGFloat {
-        rowLayout.isCompact ? 40 : 46
+        rowLayout.isCompact ? 38 : 44
     }
 
     private var activeReadoutPoint: UsageScatterRenderedPoint? {
@@ -72,40 +158,50 @@ private struct UsageScatterPlotCardBody: View {
         return model.point(forID: activeID)
     }
 
-    private var showFootnote: Bool {
-        !model.isEmpty && (
-            model.hasRedOutliers
-                || model.hasAmberOutliers
-                || model.isTruncated
-                || model.unpricedOrZeroOmittedCount > 0
-        )
-    }
-
     var body: some View {
         let isDark = colorScheme == .dark
-        let outlierCount = model.amberDots.count + model.redDots.count
+        let dots = partitionedDots
+        let showFootnote = !model.isEmpty && (
+            dots.hasRed
+                || dots.hasAmber
+                || model.isTruncated
+                || model.unpricedOrZeroOmittedCount > 0
+                || !hasConversationMetadata
+        )
 
         VStack(alignment: .leading, spacing: 0) {
             readoutHeaderBar(isDark: isDark)
 
-            Spacer().frame(height: 12)
+            Spacer().frame(height: 10)
 
             if model.isEmpty {
                 emptyPlotState(isDark: isDark)
                     .frame(maxWidth: .infinity)
-                    .frame(height: plotHeight + 22)
+                    .frame(height: plotHeight + 20)
             } else {
                 HStack(alignment: .top, spacing: 8) {
                     yAxisColumn(isDark: isDark)
                         .frame(width: yAxisWidth, height: plotHeight)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        plotSurface(isDark: isDark)
+                        plotSurface(dots: dots, isDark: isDark)
                             .frame(maxWidth: .infinity)
                             .frame(height: plotHeight)
                             .opacity(layerOpacity)
+                            .background(
+                                Color.clear
+                                    .onGeometryChange(for: CGFloat.self) { proxy in
+                                        proxy.size.width
+                                    } action: { width in
+                                        guard width.isFinite, width > 0 else { return }
+                                        if abs(measuredPlotWidth - width) >= 0.5 {
+                                            measuredPlotWidth = width
+                                        }
+                                    }
+                            )
 
                         xAxisRow(isDark: isDark)
+                            .frame(maxWidth: .infinity)
                             .frame(height: 14)
                     }
                 }
@@ -113,47 +209,34 @@ private struct UsageScatterPlotCardBody: View {
                 .accessibilityLabel(
                     l10n.usageScatterAccessibilitySummary(
                         count: model.plottedCount,
-                        outlierCount: outlierCount
+                        outlierCount: dots.outlierCount
                     )
                 )
 
                 if showFootnote {
                     Spacer().frame(height: 8)
-                    footnoteRow(isDark: isDark)
+                    footnoteRow(dots: dots, isDark: isDark)
                 }
             }
-
-            if costAnatomy.totalTokens > 0 {
-                Spacer().frame(height: 16)
-                HimalayaRowDivider()
-                Spacer().frame(height: 12)
-                UsageCostAnatomyBlockView(
-                    anatomy: costAnatomy,
-                    barHeight: 8,
-                    showInlineTokens: false,
-                    title: l10n.usageCostAnatomyTitle,
-                    l10n: l10n,
-                    isDark: isDark
-                )
-            }
         }
-        .padding(.horizontal, 4)
-        .padding(.vertical, 4)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            guard width > 0 else { return }
-            let roundedWidth = width.rounded()
-            if abs(measuredWidth - roundedWidth) >= 2 {
-                measuredWidth = roundedWidth
-            }
-            let nextLayout = UsageCompactRowLayoutMachine.next(from: rowLayout, width: Double(width))
-            if rowLayout != nextLayout {
-                rowLayout = nextLayout
-            }
-        }
-        .onChange(of: granularity) { _, _ in
+        .background(
+            Color.clear
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    guard width.isFinite, width > 0 else { return }
+                    let roundedWidth = width.rounded()
+                    if abs(measuredWidth - roundedWidth) >= 2 {
+                        measuredWidth = roundedWidth
+                    }
+                    let nextLayout = UsageCompactRowLayoutMachine.next(from: rowLayout, width: Double(width))
+                    if rowLayout != nextLayout {
+                        rowLayout = nextLayout
+                    }
+                }
+        )
+        .onChange(of: effectiveGranularity) { _, _ in
             applyInteractionEvent(.reset)
             guard !reduceMotion else { return }
             layerOpacity = 0.25
@@ -210,46 +293,66 @@ private struct UsageScatterPlotCardBody: View {
         }
     }
 
-    // MARK: - Readout Header Bar (Fixed 36pt Two-Line Readout + Controls)
+    // MARK: - Readout Header Bar (Fixed 36pt Two-Line Readout, Zero CLS)
 
     @ViewBuilder
     private func readoutHeaderBar(isDark: Bool) -> some View {
-        let granularityOptions: [HimalayaSegmentedOption<UsageScatterGranularity>] = [
-            HimalayaSegmentedOption(.session, title: l10n.usageScatterGranularitySessions),
-            HimalayaSegmentedOption(.request, title: l10n.usageScatterGranularityRequests)
-        ]
-
-        let controls = HStack(spacing: 4) {
-            HimalayaSegmentedControl(
-                options: granularityOptions,
-                selection: $granularity
-            )
-
-            HimalayaHelpPopoverTrigger(
-                accessibilityLabel: l10n.usageScatterHelpTitle,
-                helpText: l10n.usageScatterHelpTitle,
-                arrowEdge: .bottom,
-                preferDarkPopover: true
-            ) {
-                UsageScatterHelpPopoverCard(l10n: l10n, accent: theme.accent)
-            }
+        let helpButton = HimalayaHelpPopoverTrigger(
+            accessibilityLabel: l10n.usageScatterHelpTitle,
+            helpText: l10n.usageScatterHelpTitle,
+            arrowEdge: .bottom,
+            preferDarkPopover: true
+        ) {
+            UsageScatterHelpPopoverCard(l10n: l10n, accent: theme.accent)
         }
 
-        if rowLayout.isCompact {
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    controls
-                    Spacer(minLength: 0)
+        if showGranularityControl {
+            let controls = HStack(spacing: 6) {
+                if hasConversationMetadata {
+                    let granularityOptions: [HimalayaSegmentedOption<UsageScatterGranularity>] = [
+                        HimalayaSegmentedOption(.session, title: l10n.usageScatterBySession),
+                        HimalayaSegmentedOption(.request, title: l10n.usageScatterByRequest)
+                    ]
+                    HimalayaSegmentedControl(
+                        options: granularityOptions,
+                        selection: $granularity
+                    )
+                } else {
+                    HimalayaBadge(
+                        l10n.usageScatterByRequest,
+                        tone: .neutral,
+                        leading: .symbol("lock")
+                    )
+                    .help(l10n.usageScatterMetadataOfflineLockedHint)
                 }
-                readoutLines(isDark: isDark)
-                    .frame(height: 36, alignment: .leading)
+
+                helpButton
+            }
+
+            if rowLayout.isCompact {
+                VStack(alignment: .leading, spacing: 6) {
+                    HStack(spacing: 8) {
+                        controls
+                        Spacer(minLength: 0)
+                    }
+                    readoutLines(isDark: isDark)
+                        .frame(height: 36, alignment: .leading)
+                }
+            } else {
+                HStack(alignment: .center, spacing: 10) {
+                    readoutLines(isDark: isDark)
+                        .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
+
+                    controls
+                }
+                .frame(height: 36)
             }
         } else {
-            HStack(alignment: .center, spacing: 12) {
+            HStack(alignment: .center, spacing: 8) {
                 readoutLines(isDark: isDark)
                     .frame(maxWidth: .infinity, minHeight: 36, maxHeight: 36, alignment: .leading)
 
-                controls
+                helpButton
             }
             .frame(height: 36)
         }
@@ -259,6 +362,7 @@ private struct UsageScatterPlotCardBody: View {
     private func readoutLines(isDark: Bool) -> some View {
         if let active = activeReadoutPoint {
             let pt = active.point
+            let layer = Self.dotLayer(for: pt.outlierReason)
             let primaryLine: String = {
                 if pt.granularity == .request, let ts = pt.timestamp {
                     return "\(pt.primaryModelName) · \(UsageViewModel.formatShortClockTime(ts))"
@@ -272,11 +376,19 @@ private struct UsageScatterPlotCardBody: View {
             let baseMetrics = "\(tokensText) tok · \(costText) · \(rateText) · \(cacheText)"
 
             VStack(alignment: .leading, spacing: 2) {
-                Text(verbatim: primaryLine)
-                    .font(.system(size: 12, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                HStack(spacing: 6) {
+                    Text(verbatim: primaryLine)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+
+                    Text(l10n.usageScatterClickInspectHint)
+                        .font(.system(size: 10.5, weight: .regular))
+                        .foregroundStyle(theme.accent)
+                        .lineLimit(1)
+                        .fixedSize(horizontal: true, vertical: false)
+                }
 
                 HStack(spacing: 4) {
                     Text(verbatim: baseMetrics)
@@ -286,11 +398,11 @@ private struct UsageScatterPlotCardBody: View {
                         .lineLimit(1)
                         .truncationMode(.tail)
 
-                    if pt.isOutlier, let reason = pt.outlierReason {
+                    if let reason = pt.outlierReason {
                         Text(verbatim: "· \(l10n.usageScatterOutlierReason(reason))")
                             .font(.system(size: 11, weight: .medium))
                             .foregroundStyle(
-                                active.layer == .redOutlier
+                                layer == .redOutlier
                                     ? HimalayaColor.statusRed(isDark)
                                     : HimalayaColor.statusAmber(isDark)
                             )
@@ -306,31 +418,32 @@ private struct UsageScatterPlotCardBody: View {
                     .foregroundStyle(HimalayaColor.textTertiary(isDark))
                     .lineLimit(1)
 
-                Text(verbatim: " ")
-                    .font(.system(size: 11, weight: .regular))
+                Text(verbatim: hasConversationMetadata ? " " : l10n.usageScatterMetadataOfflineLockedHint)
+                    .font(.system(size: 10.5, weight: .regular))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
                     .lineLimit(1)
-                    .accessibilityHidden(true)
+                    .truncationMode(.tail)
+                    .accessibilityHidden(hasConversationMetadata)
             }
         }
     }
 
-    // MARK: - Axes
+    // MARK: - Axes (Zero GeometryReader — Pure Value Positions)
 
     private func yAxisColumn(isDark: Bool) -> some View {
         let ticks = model.yTicks
         let inset = Self.plotInset
-        return GeometryReader { proxy in
-            let w = proxy.size.width
-            let usableH = max(1, proxy.size.height - inset * 2)
-            ZStack(alignment: .trailing) {
-                ForEach(ticks) { @Sendable tick in
-                    UsageScatterYTickLabel(
-                        label: tick.label,
-                        y: round(inset + (1.0 - tick.t) * usableH),
-                        width: w,
-                        isDark: isDark
-                    )
-                }
+        let width = yAxisWidth
+        let usableH = max(1, plotHeight - inset * 2)
+
+        return ZStack(alignment: .trailing) {
+            ForEach(ticks) { @Sendable tick in
+                UsageScatterYTickLabel(
+                    label: tick.label,
+                    y: round(inset + (1.0 - tick.t) * usableH),
+                    width: width,
+                    isDark: isDark
+                )
             }
         }
     }
@@ -338,10 +451,11 @@ private struct UsageScatterPlotCardBody: View {
     private func xAxisRow(isDark: Bool) -> some View {
         let ticks = model.xTicks
         let inset = Self.plotInset
-        return GeometryReader { proxy in
-            let w = proxy.size.width
-            let usableW = max(1, w - inset * 2)
-            ZStack(alignment: .leading) {
+        let w = max(1, measuredPlotWidth)
+        let usableW = max(1, w - inset * 2)
+
+        return ZStack(alignment: .leading) {
+            if measuredPlotWidth > 0 {
                 ForEach(ticks) { @Sendable tick in
                     UsageScatterXTickLabel(
                         label: tick.label,
@@ -354,37 +468,38 @@ private struct UsageScatterPlotCardBody: View {
         }
     }
 
-    // MARK: - 3-Layer DisplayLink-Safe Plot Surface
+    // MARK: - 3-Layer DisplayLink-Safe Nonisolated Shape Surface
 
-    private func plotSurface(isDark: Bool) -> some View {
+    private func plotSurface(dots: PartitionedDots, isDark: Bool) -> some View {
         let inset = Self.plotInset
-        let normalOpacity = isDark ? 0.42 : 0.32
+        let normalOpacity = isDark ? 0.44 : 0.34
         let yTickFractions = model.yTicks.map(\.t)
         let isoLines = model.isoCostLines
-        let normalDots = model.normalDots
-        let amberDots = model.amberDots
-        let redDots = model.redDots
         let cardBG = HimalayaColor.cardSurface(isDark)
+        let surfaceTint = HimalayaColor.inputSurface(isDark).opacity(isDark ? 0.55 : 0.65)
+        let plotShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
         let ringTarget = activeReadoutPoint
+        let size = CGSize(width: measuredPlotWidth, height: plotHeight)
+        let plotW = max(1, size.width - inset * 2)
+        let plotH = max(1, size.height - inset * 2)
 
-        return GeometryReader { proxy in
-            let size = proxy.size
-            let plotW = max(1, size.width - inset * 2)
-            let plotH = max(1, size.height - inset * 2)
+        return ZStack(alignment: .topLeading) {
+            plotShape
+                .fill(surfaceTint)
 
-            ZStack(alignment: .topLeading) {
-                UsageScatterHorizontalGridShape(tickFractions: yTickFractions, inset: inset)
-                    .stroke(
-                        HimalayaColor.borderSubtle(isDark).opacity(0.65),
-                        style: StrokeStyle(lineWidth: 1, dash: [3, 3])
-                    )
+            UsageScatterHorizontalGridShape(tickFractions: yTickFractions, inset: inset)
+                .stroke(
+                    HimalayaColor.borderSubtle(isDark).opacity(0.60),
+                    style: StrokeStyle(lineWidth: 1, dash: [3, 3])
+                )
 
-                UsageScatterIsoCostLinesShape(lines: isoLines, inset: inset)
-                    .stroke(
-                        HimalayaColor.borderSubtle(isDark),
-                        style: StrokeStyle(lineWidth: 1)
-                    )
+            UsageScatterIsoCostLinesShape(lines: isoLines, inset: inset)
+                .stroke(
+                    HimalayaColor.borderSubtle(isDark).opacity(0.90),
+                    style: StrokeStyle(lineWidth: 1, dash: [3, 4])
+                )
 
+            if size.width > 0 {
                 ForEach(isoLines) { @Sendable line in
                     UsageScatterIsoLabelBadge(
                         line: line,
@@ -395,82 +510,87 @@ private struct UsageScatterPlotCardBody: View {
                         isDark: isDark
                     )
                 }
-
-                // Layer 1: Normal dots
-                UsageScatterDotsShape(dots: normalDots, inset: inset)
-                    .fill(HimalayaColor.textSecondary(isDark).opacity(normalOpacity))
-
-                // Layer 2: Amber outlier dots
-                if !amberDots.isEmpty {
-                    UsageScatterDotsShape(dots: amberDots, inset: inset)
-                        .fill(HimalayaColor.statusAmber(isDark).opacity(0.90))
-                    UsageScatterDotsShape(dots: amberDots, inset: inset)
-                        .stroke(cardBG, lineWidth: 1)
-                }
-
-                // Layer 3: Red >200K outlier dots (top layer)
-                if !redDots.isEmpty {
-                    UsageScatterDotsShape(dots: redDots, inset: inset)
-                        .fill(HimalayaColor.statusRed(isDark).opacity(0.90))
-                    UsageScatterDotsShape(dots: redDots, inset: inset)
-                        .stroke(cardBG, lineWidth: 1)
-                }
-
-                // Concentric hover / selection ring
-                if let target = ringTarget {
-                    let cx = round(inset + target.nx * plotW)
-                    let cy = round(inset + (1.0 - target.ny) * plotH)
-                    let innerDiameter = round(target.diameter + 3)
-                    let outerDiameter = round(target.diameter + 7)
-                    ZStack {
-                        Circle()
-                            .strokeBorder(cardBG, lineWidth: 1.5)
-                            .frame(width: innerDiameter, height: innerDiameter)
-                        Circle()
-                            .strokeBorder(theme.accent, lineWidth: 2)
-                            .frame(width: outerDiameter, height: outerDiameter)
-                    }
-                    .position(x: cx, y: cy)
-                    .allowsHitTesting(false)
-                }
             }
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                switch phase {
-                case .active(let location):
-                    let nearest = model.nearestPoint(
-                        to: location,
+
+            // Layer 1: Normal dots (outlierReason == nil)
+            if !dots.normal.isEmpty {
+                UsageScatterDotsShape(dots: dots.normal, inset: inset)
+                    .fill(theme.accent.opacity(normalOpacity))
+            }
+
+            // Layer 2: Amber outlier dots (lowCacheEfficiency / highBlendedRate / highAbsoluteCost)
+            if !dots.amber.isEmpty {
+                UsageScatterDotsShape(dots: dots.amber, inset: inset)
+                    .fill(HimalayaColor.statusAmber(isDark).opacity(0.92))
+                UsageScatterDotsShape(dots: dots.amber, inset: inset)
+                    .stroke(cardBG, lineWidth: 1)
+            }
+
+            // Layer 3: Red >200K outlier dots (longContextSurcharge)
+            if !dots.red.isEmpty {
+                UsageScatterDotsShape(dots: dots.red, inset: inset)
+                    .fill(HimalayaColor.statusRed(isDark).opacity(0.92))
+                UsageScatterDotsShape(dots: dots.red, inset: inset)
+                    .stroke(cardBG, lineWidth: 1)
+            }
+
+            // Concentric hover / selection focus ring
+            if size.width > 0, let target = ringTarget {
+                let cx = round(inset + target.nx * plotW)
+                let cy = round(inset + (1.0 - target.ny) * plotH)
+                let innerDiameter = round(target.diameter + 3)
+                let outerDiameter = round(target.diameter + 7)
+                ZStack {
+                    Circle()
+                        .strokeBorder(cardBG, lineWidth: 1.5)
+                        .frame(width: innerDiameter, height: innerDiameter)
+                    Circle()
+                        .strokeBorder(theme.accent, lineWidth: 2)
+                        .frame(width: outerDiameter, height: outerDiameter)
+                }
+                .position(x: cx, y: cy)
+                .allowsHitTesting(false)
+            }
+        }
+        .clipShape(plotShape)
+        .contentShape(Rectangle())
+        .onContinuousHover { phase in
+            guard size.width > 0 else { return }
+            switch phase {
+            case .active(let location):
+                let nearest = model.nearestPoint(
+                    to: location,
+                    in: size,
+                    currentHoveredID: interaction.hoveredPointID
+                )
+                applyInteractionEvent(.pointerHovered(nearestID: nearest?.id))
+            case .ended:
+                applyInteractionEvent(.pointerExited)
+            }
+        }
+        .gesture(
+            SpatialTapGesture()
+                .onEnded { value in
+                    guard size.width > 0 else { return }
+                    let hit = model.nearestPoint(
+                        to: value.location,
                         in: size,
                         currentHoveredID: interaction.hoveredPointID
                     )
-                    applyInteractionEvent(.pointerHovered(nearestID: nearest?.id))
-                case .ended:
-                    applyInteractionEvent(.pointerExited)
-                }
-            }
-            .gesture(
-                SpatialTapGesture()
-                    .onEnded { value in
-                        let hit = model.nearestPoint(
-                            to: value.location,
-                            in: size,
-                            currentHoveredID: interaction.hoveredPointID
-                        )
-                        if let hit {
-                            applyInteractionEvent(.pointTapped(pointID: hit.id))
-                        }
+                    if let hit {
+                        applyInteractionEvent(.pointTapped(pointID: hit.id))
                     }
-            )
-        }
+                }
+        )
     }
 
     // MARK: - Footnote & Empty State
 
-    private func footnoteRow(isDark: Bool) -> some View {
-        HStack(spacing: 12) {
-            if model.hasRedOutliers || model.hasAmberOutliers {
+    private func footnoteRow(dots: PartitionedDots, isDark: Bool) -> some View {
+        HStack(spacing: 10) {
+            if dots.hasRed || dots.hasAmber {
                 HStack(spacing: 10) {
-                    if model.hasRedOutliers {
+                    if dots.hasRed {
                         HStack(spacing: 4) {
                             Circle()
                                 .fill(HimalayaColor.statusRed(isDark))
@@ -481,7 +601,7 @@ private struct UsageScatterPlotCardBody: View {
                                 .lineLimit(1)
                         }
                     }
-                    if model.hasAmberOutliers {
+                    if dots.hasAmber {
                         HStack(spacing: 4) {
                             Circle()
                                 .fill(HimalayaColor.statusAmber(isDark))
@@ -544,6 +664,11 @@ internal struct UsageScatterDotsShape: Shape {
     let dots: [UsageScatterDotGeometry]
     let inset: CGFloat
 
+    nonisolated init(dots: [UsageScatterDotGeometry], inset: CGFloat) {
+        self.dots = dots
+        self.inset = inset
+    }
+
     nonisolated func path(in rect: CGRect) -> Path {
         var path = Path()
         guard !dots.isEmpty,
@@ -572,6 +697,11 @@ internal struct UsageScatterHorizontalGridShape: Shape {
     let tickFractions: [CGFloat]
     let inset: CGFloat
 
+    nonisolated init(tickFractions: [CGFloat], inset: CGFloat) {
+        self.tickFractions = tickFractions
+        self.inset = inset
+    }
+
     nonisolated func path(in rect: CGRect) -> Path {
         var path = Path()
         guard rect.minX.isFinite, rect.minY.isFinite,
@@ -595,6 +725,11 @@ internal struct UsageScatterHorizontalGridShape: Shape {
 internal struct UsageScatterIsoCostLinesShape: Shape {
     let lines: [UsageScatterIsoCostLine]
     let inset: CGFloat
+
+    nonisolated init(lines: [UsageScatterIsoCostLine], inset: CGFloat) {
+        self.lines = lines
+        self.inset = inset
+    }
 
     nonisolated func path(in rect: CGRect) -> Path {
         var path = Path()
