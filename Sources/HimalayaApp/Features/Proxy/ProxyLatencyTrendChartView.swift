@@ -2,51 +2,105 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-/// Pure SwiftUI, zero-`Canvas`, DisplayLink-safe flagship latency trend chart for any `ProbeTarget`.
-/// Supports smooth cubic Bezier curves, gradient fill, P50-P95 stability band, P95 dashed reference,
-/// full-height red outage bands, honest single-point cold start, and 100ms Coyote-time hover callout.
+// MARK: - Precomputed Equatable Static Plot Payload (Zero Hover Re-Tessellation)
+
+internal struct StaticLatencyPlotPayload: Sendable, Equatable {
+    let normalizedHeights: [CGFloat?]
+    let outageFlags: [Bool]
+    let validCount: Int
+    let outageCount: Int
+    let chartMaxMs: Int
+    let p50Fraction: CGFloat?
+    let p95Fraction: CGFloat?
+    let p95Ms: Int?
+    let lastValidIndex: Int?
+    let isSinglePointColdStart: Bool
+    let singlePointFraction: CGFloat?
+    let latestStatus: ProbeTargetStatus?
+    let isDark: Bool
+    let palette: AccentPalette
+
+    nonisolated init(metrics: ProxyTargetMetricsSnapshot, isDark: Bool, palette: AccentPalette) {
+        let points = metrics.chartPoints
+        let maxMs = Double(max(300, metrics.chartMaxMs))
+        var normalized: [CGFloat?] = []
+        var outages: [Bool] = []
+        normalized.reserveCapacity(points.count)
+        outages.reserveCapacity(points.count)
+
+        var valid = 0
+        var outage = 0
+        var lastValid: Int? = nil
+        var singleFrac: CGFloat? = nil
+
+        for (idx, pt) in points.enumerated() {
+            let isOutage = pt.sampleCount > 0 && (pt.status == .unreachable || pt.status == .restricted)
+            outages.append(isOutage)
+            if isOutage { outage += 1 }
+            if let ms = pt.latencyMs {
+                let frac = CGFloat(min(max(Double(ms) / maxMs, 0.02), 1.0))
+                normalized.append(frac)
+                valid += 1
+                lastValid = idx
+                if singleFrac == nil { singleFrac = frac }
+            } else {
+                normalized.append(nil)
+            }
+        }
+
+        self.normalizedHeights = normalized
+        self.outageFlags = outages
+        self.validCount = valid
+        self.outageCount = outage
+        self.chartMaxMs = metrics.chartMaxMs
+        self.p50Fraction = metrics.p50Ms.map { CGFloat(min(Double($0) / maxMs, 1.0)) }
+        self.p95Fraction = metrics.p95Ms.map { CGFloat(min(Double($0) / maxMs, 1.0)) }
+        self.p95Ms = metrics.p95Ms
+        self.lastValidIndex = lastValid
+        self.isSinglePointColdStart = (valid == 1 && outage == 0)
+        self.singlePointFraction = singleFrac
+        self.latestStatus = metrics.latest?.status
+        self.isDark = isDark
+        self.palette = palette
+    }
+}
+
+/// Pure SwiftUI, zero-`Canvas`, DisplayLink-safe 2-layer flagship latency trend chart.
+/// - Layer 1 (`SentinelStaticLatencyPlotLayer`, `.equatable()`): Grid, P50–P95 stability band,
+///   dedicated right-gutter P95 annotation (zero curve collision), outage bands, smooth cubic Bezier
+///   curve & area. NEVER re-evaluates or re-tessellates paths during cursor hover.
+/// - Layer 2 (`SentinelChartHoverOverlayLayer`): Lightweight sibling crosshair & floating callout pill
+///   with 100ms Coyote-time hover linger.
 internal struct ProxyLatencyTrendChartView: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.himalayaTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let metrics: ProxyTargetMetricsSnapshot
     let selectedRange: ProxyMonitorTimeRange
     let l10n: L10n
     let onSelectRange: @MainActor @Sendable (ProxyMonitorTimeRange) -> Void
 
-    @State private var hoveredIndex: Int? = nil
-    @State private var hoverClearTask: Task<Void, Never>? = nil
-
-    private let plotHeight: CGFloat = 166
-    private let yAxisWidth: CGFloat = 42
+    private let plotHeight: CGFloat = 168
+    private let emptyPlotHeight: CGFloat = 84
+    private let yAxisWidth: CGFloat = 40
+    private let rightAnnotationGutterWidth: CGFloat = 62
     private let plotTopInset: CGFloat = 24
     private let plotBottomInset: CGFloat = 6
 
-    private var hoveredPoint: ProxyLatencyChartPoint? {
-        guard let hoveredIndex, metrics.chartPoints.indices.contains(hoveredIndex) else {
-            return nil
-        }
-        return metrics.chartPoints[hoveredIndex]
-    }
-
     var body: some View {
         let isDark = colorScheme == .dark
-        let accent = resolvedAccent(isDark: isDark)
-        let points = metrics.chartPoints
-        let validCount = points.filter { $0.latencyMs != nil }.count
-        let outageCount = points.filter { Self.isOutagePoint($0) }.count
-        let hasAnyData = validCount > 0 || outageCount > 0
-        let isSinglePointColdStart = (validCount == 1 && outageCount == 0)
+        let payload = StaticLatencyPlotPayload(metrics: metrics, isDark: isDark, palette: theme.palette)
+        let hasAnyData = payload.validCount > 0 || payload.outageCount > 0
 
         VStack(alignment: .leading, spacing: 10) {
             HStack(spacing: 8) {
-                Text(verbatim: resolvedRangeDescription(hasAnyData: hasAnyData, isSinglePoint: isSinglePointColdStart))
-                    .font(.system(size: 11.5))
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    .lineLimit(1)
-                    .truncationMode(.tail)
+                if hasAnyData {
+                    Text(verbatim: resolvedRangeDescription(hasAnyData: hasAnyData, isSinglePoint: payload.isSinglePointColdStart))
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                }
 
                 Spacer(minLength: 6)
 
@@ -64,61 +118,64 @@ internal struct ProxyLatencyTrendChartView: View {
                     .font(.system(size: 12))
                     .foregroundStyle(HimalayaColor.textTertiary(isDark))
                     .frame(maxWidth: .infinity)
-                    .frame(height: plotHeight + 20)
+                    .frame(height: emptyPlotHeight)
             } else {
                 HStack(alignment: .top, spacing: 8) {
-                    yAxisColumn(isDark: isDark)
-                        .frame(width: yAxisWidth, height: plotHeight, alignment: .trailing)
+                    SentinelYAxisColumn(
+                        chartMaxMs: payload.chartMaxMs,
+                        topInset: plotTopInset,
+                        bottomInset: plotBottomInset,
+                        isDark: isDark
+                    )
+                    .equatable()
+                    .frame(width: yAxisWidth, height: plotHeight, alignment: .trailing)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        plotArea(
-                            isDark: isDark,
-                            accent: accent,
-                            isSinglePointColdStart: isSinglePointColdStart
-                        )
+                        ZStack(alignment: .topLeading) {
+                            // LAYER 1: Isolated Equatable Static Vector Plot (Zero Hover Recompute)
+                            SentinelStaticLatencyPlotLayer(
+                                payload: payload,
+                                topInset: plotTopInset,
+                                bottomInset: plotBottomInset,
+                                rightGutterWidth: rightAnnotationGutterWidth
+                            )
+                            .equatable()
+
+                            // LAYER 2: Lightweight Hover Crosshair + Floating Callout Pill
+                            if !payload.isSinglePointColdStart {
+                                SentinelChartHoverOverlayLayer(
+                                    targetID: metrics.target.id,
+                                    selectedRange: selectedRange,
+                                    points: metrics.chartPoints,
+                                    normalizedHeights: payload.normalizedHeights,
+                                    outageFlags: payload.outageFlags,
+                                    topInset: plotTopInset,
+                                    bottomInset: plotBottomInset,
+                                    rightGutterWidth: rightAnnotationGutterWidth,
+                                    l10n: l10n
+                                )
+                            }
+                        }
                         .frame(maxWidth: .infinity)
                         .frame(height: plotHeight)
 
-                        if isSinglePointColdStart, let onlyPoint = points.first(where: { $0.latencyMs != nil }) {
+                        if payload.isSinglePointColdStart,
+                           let onlyPoint = metrics.chartPoints.first(where: { $0.latencyMs != nil })
+                        {
                             singlePointAxisFooter(point: onlyPoint, isDark: isDark)
+                                .padding(.trailing, rightAnnotationGutterWidth)
                         } else {
-                            xAxisLabels(isDark: isDark)
+                            SentinelXAxisRow(
+                                ticks: Self.selectedAxisTicks(points: metrics.chartPoints),
+                                isDark: isDark
+                            )
+                            .equatable()
+                            .padding(.trailing, rightAnnotationGutterWidth)
                         }
                     }
                 }
             }
         }
-        .onDisappear {
-            hoverClearTask?.cancel()
-            hoverClearTask = nil
-        }
-        .onChange(of: metrics.target.id) { _, _ in
-            cancelHoverImmediately()
-        }
-        .onChange(of: selectedRange) { _, _ in
-            cancelHoverImmediately()
-        }
-    }
-
-    private func yAxisColumn(isDark: Bool) -> some View {
-        VStack(alignment: .trailing, spacing: 0) {
-            Text(verbatim: "\(metrics.chartMaxMs)")
-                .font(.system(size: 10.5, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-            Spacer(minLength: 0)
-            Text(verbatim: "\(metrics.chartMaxMs / 2)")
-                .font(.system(size: 10.5, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-            Spacer(minLength: 0)
-            Text(verbatim: "0")
-                .font(.system(size: 10.5, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-        }
-        .padding(.top, plotTopInset - 5)
-        .padding(.bottom, plotBottomInset - 4)
     }
 
     private func resolvedRangeDescription(hasAnyData: Bool, isSinglePoint: Bool) -> String {
@@ -130,14 +187,27 @@ internal struct ProxyLatencyTrendChartView: View {
         return l10n.sentinelChartCoverageLabel(samples: metrics.sampleCount, coverageText: coverageText)
     }
 
+    private func singlePointAxisFooter(point: ProxyLatencyChartPoint, isDark: Bool) -> some View {
+        HStack(spacing: 8) {
+            Text(verbatim: point.axisLabel)
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+            Spacer(minLength: 4)
+            Text(verbatim: point.tooltipLabel)
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+        }
+        .frame(maxWidth: .infinity)
+    }
+
     private static func formatCoverageDuration(_ seconds: TimeInterval) -> String {
         let clamped = max(0, Int(seconds.rounded()))
-        if clamped < 60 {
-            return "\(max(1, clamped))s"
-        }
-        if clamped < 3_600 {
-            return "\(clamped / 60)m"
-        }
+        if clamped < 60 { return "\(max(1, clamped))s" }
+        if clamped < 3_600 { return "\(clamped / 60)m" }
         if clamped < 86_400 {
             let hours = clamped / 3_600
             let mins = (clamped % 3_600) / 60
@@ -148,52 +218,78 @@ internal struct ProxyLatencyTrendChartView: View {
         return hours > 0 ? "\(days)d \(hours)h" : "\(days)d"
     }
 
-    private static func isOutagePoint(_ pt: ProxyLatencyChartPoint) -> Bool {
-        pt.sampleCount > 0 && (pt.status == .unreachable || pt.status == .restricted)
-    }
-
-    private func resolvedAccent(isDark: Bool) -> Color {
-        guard let status = metrics.latest?.status else {
-            return theme.accent
+    private static func selectedAxisTicks(points: [ProxyLatencyChartPoint]) -> [SentinelAxisTick] {
+        let count = points.count
+        guard count > 0 else { return [] }
+        let desired = min(4, count)
+        var indices: [Int] = []
+        for step in 0..<desired {
+            let idx = Int((Double(step) * Double(count - 1) / Double(max(1, desired - 1))).rounded())
+            if indices.last != idx {
+                indices.append(idx)
+            }
         }
-        return colorForStatus(status, isDark: isDark)
+        return indices.enumerated().map { pos, idx in
+            let align: SentinelTickAlignment = pos == 0 ? .leading : (pos == indices.count - 1 ? .trailing : .center)
+            return SentinelAxisTick(id: "\(idx)-\(pos)", label: points[idx].axisLabel, alignment: align)
+        }
     }
 
-    private func colorForStatus(_ status: ProbeTargetStatus?, isDark: Bool) -> Color {
+    nonisolated static func pointX(index: Int, count: Int, width: CGFloat) -> CGFloat {
+        guard count > 1 else { return width * 0.5 }
+        let usableWidth = max(1, width - 8)
+        return 4 + (CGFloat(index) / CGFloat(count - 1)) * usableWidth
+    }
+
+    nonisolated static func nearestPointIndex(forX x: CGFloat, count: Int, width: CGFloat) -> Int {
+        guard count > 1 else { return 0 }
+        let usableWidth = max(1, width - 8)
+        let frac = min(max((x - 4) / usableWidth, 0), 1)
+        return Int((frac * CGFloat(count - 1)).rounded())
+    }
+
+    nonisolated static func colorForStatus(_ status: ProbeTargetStatus?, isDark: Bool, palette: AccentPalette) -> Color {
         switch status {
         case .ok: return HimalayaColor.statusGreen(isDark)
         case .highLatency: return HimalayaColor.statusAmber(isDark)
         case .restricted, .unreachable: return HimalayaColor.statusRed(isDark)
-        case .none: return HimalayaColor.textTertiary(isDark)
+        case .none: return HimalayaTheme.accentColor(for: palette, isDark: isDark)
         }
     }
+}
 
-    private func plotArea(
-        isDark: Bool,
-        accent: Color,
-        isSinglePointColdStart: Bool
-    ) -> some View {
-        let points = metrics.chartPoints
-        let maxMs = Double(max(300, metrics.chartMaxMs))
-        let normalized: [CGFloat?] = points.map { pt in
-            guard let ms = pt.latencyMs else { return nil }
-            return CGFloat(min(max(Double(ms) / maxMs, 0.02), 1.0))
-        }
-        let outageFlags: [Bool] = points.map { Self.isOutagePoint($0) }
-        let count = points.count
+// MARK: - Layer 1: Equatable Static Vector Plot (Zero Hover Invalidations, Dedicated Right P95 Gutter)
+
+private struct SentinelStaticLatencyPlotLayer: View, Equatable {
+    let payload: StaticLatencyPlotPayload
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let rightGutterWidth: CGFloat
+
+    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
+        lhs.payload == rhs.payload
+            && lhs.topInset == rhs.topInset
+            && lhs.bottomInset == rhs.bottomInset
+            && lhs.rightGutterWidth == rhs.rightGutterWidth
+    }
+
+    var body: some View {
+        let isDark = payload.isDark
+        let accent = ProxyLatencyTrendChartView.colorForStatus(payload.latestStatus, isDark: isDark, palette: payload.palette)
         let red = HimalayaColor.statusRed(isDark)
         let amber = HimalayaColor.statusAmber(isDark)
-        let increasedContrast = colorSchemeContrast == .increased
+        let count = payload.normalizedHeights.count
 
-        return GeometryReader { proxy in
-            let width = max(1, proxy.size.width)
+        GeometryReader { proxy in
+            let totalWidth = max(1, proxy.size.width)
+            let plotWidth = max(48, totalWidth - rightGutterWidth)
             let height = max(1, proxy.size.height)
-            let drawableTop = plotTopInset
-            let drawableBottom = max(drawableTop + 1, height - plotBottomInset)
+            let drawableTop = topInset
+            let drawableBottom = max(drawableTop + 1, height - bottomInset)
             let drawableHeight = drawableBottom - drawableTop
 
             ZStack(alignment: .topLeading) {
-                // 1. Horizontal Hairline Grid (0%, 50%, 100%)
+                // 1. Horizontal Hairline Grid constrained strictly to curve plotWidth
                 VStack(spacing: 0) {
                     SentinelDashedGridLine(color: HimalayaColor.borderSubtle(isDark))
                     Spacer(minLength: 0)
@@ -203,194 +299,255 @@ internal struct ProxyLatencyTrendChartView: View {
                         .fill(HimalayaColor.borderSubtle(isDark))
                         .frame(height: 1)
                 }
+                .frame(width: plotWidth)
                 .padding(.top, drawableTop)
-                .padding(.bottom, plotBottomInset)
+                .padding(.bottom, bottomInset)
 
-                // 2. P50-to-P95 Stability Band + P95 Dashed Reference Line (multi-sample only)
-                if !isSinglePointColdStart,
-                   let p50 = metrics.p50Ms,
-                   let p95 = metrics.p95Ms,
-                   points.filter({ $0.latencyMs != nil }).count >= 2
+                // 2. P50-to-P95 Stability Band + P95 Reference Line extending cleanly into dedicated right gutter
+                if !payload.isSinglePointColdStart,
+                   let p50Frac = payload.p50Fraction,
+                   let p95Frac = payload.p95Fraction,
+                   let p95Ms = payload.p95Ms,
+                   payload.validCount >= 2
                 {
-                    let y50 = drawableBottom - CGFloat(min(Double(p50) / maxMs, 1.0)) * drawableHeight
-                    let y95 = drawableBottom - CGFloat(min(Double(p95) / maxMs, 1.0)) * drawableHeight
+                    let y50 = drawableBottom - p50Frac * drawableHeight
+                    let y95 = drawableBottom - p95Frac * drawableHeight
                     let bandTop = min(y50, y95)
                     let bandHeight = max(2, abs(y50 - y95))
+                    let clampedLabelY = min(max(drawableTop + 7, y95), drawableBottom - 7)
 
                     Rectangle()
-                        .fill(HimalayaColor.textPrimary(isDark).opacity(isDark ? 0.05 : 0.035))
-                        .frame(width: width, height: bandHeight)
-                        .position(x: width / 2.0, y: bandTop + bandHeight / 2.0)
+                        .fill(HimalayaColor.textPrimary(isDark).opacity(isDark ? 0.05 : 0.032))
+                        .frame(width: plotWidth, height: bandHeight)
+                        .position(x: plotWidth / 2.0, y: bandTop + bandHeight / 2.0)
 
                     SentinelHorizontalLineShape()
                         .stroke(amber.opacity(0.55), style: StrokeStyle(lineWidth: 1.1, dash: [4, 3]))
-                        .frame(width: width, height: 1)
-                        .position(x: width / 2.0, y: y95)
+                        .frame(width: plotWidth + 5, height: 1)
+                        .position(x: (plotWidth + 5) / 2.0, y: y95)
 
-                    if hoveredIndex == nil {
-                        Text(verbatim: "P95 \(p95)ms")
-                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(amber)
-                            .padding(.trailing, 2)
-                            .frame(width: width, alignment: .trailing)
-                            .position(x: width / 2.0, y: max(drawableTop + 6, y95 - 9))
-                    }
+                    // Dedicated right gutter label — mathematically guaranteed ZERO collision with the curve
+                    Text(verbatim: "P95 \(p95Ms)")
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(amber)
+                        .lineLimit(1)
+                        .frame(width: rightGutterWidth - 8, alignment: .leading)
+                        .position(x: plotWidth + 8 + (rightGutterWidth - 8) / 2.0, y: round(clampedLabelY))
                 }
 
-                // 3. Plot Body: Honest Single-Point Cold Start vs Smooth Cubic Bezier Spline
-                if isSinglePointColdStart,
-                   let onlyPoint = points.first(where: { $0.latencyMs != nil }),
-                   let onlyMs = onlyPoint.latencyMs
-                {
-                    let frac = CGFloat(min(max(Double(onlyMs) / maxMs, 0.02), 1.0))
-                    let cy = drawableBottom - frac * drawableHeight
-                    let cx = max(12, width * 0.86)
+                // 3. Plot Geometry (Strictly within plotWidth)
+                ZStack(alignment: .topLeading) {
+                    if payload.isSinglePointColdStart, let singleFrac = payload.singlePointFraction {
+                        let cy = drawableBottom - singleFrac * drawableHeight
+                        let cx = max(12, plotWidth * 0.86)
 
-                    SentinelHorizontalLineShape()
-                        .stroke(accent.opacity(0.36), style: StrokeStyle(lineWidth: 1.4, dash: [4, 4]))
-                        .frame(width: cx, height: 2)
-                        .position(x: cx / 2.0, y: cy)
+                        SentinelHorizontalLineShape()
+                            .stroke(accent.opacity(0.36), style: StrokeStyle(lineWidth: 1.4, dash: [4, 4]))
+                            .frame(width: cx, height: 2)
+                            .position(x: cx / 2.0, y: cy)
 
-                    Circle()
-                        .fill(accent.opacity(0.16))
-                        .frame(width: 22, height: 22)
-                        .position(x: cx, y: cy)
+                        Circle()
+                            .fill(accent.opacity(0.16))
+                            .frame(width: 22, height: 22)
+                            .position(x: cx, y: cy)
 
-                    Circle()
-                        .fill(accent)
-                        .overlay(Circle().strokeBorder(HimalayaColor.cardSurface(isDark), lineWidth: 2))
-                        .frame(width: 9, height: 9)
-                        .position(x: cx, y: cy)
-                } else {
-                    // Full-height red outage bands + bottom anchor squares
-                    SentinelOutageBandShape(
-                        outageFlags: outageFlags,
-                        topInset: drawableTop,
-                        bottomInset: plotBottomInset
-                    )
-                    .fill(red.opacity(isDark ? 0.14 : 0.09))
-
-                    SentinelOutageAnchorShape(
-                        outageFlags: outageFlags,
-                        bottomInset: plotBottomInset
-                    )
-                    .fill(red)
-
-                    // Smooth area gradient under cubic Bezier curve
-                    SentinelSmoothAreaShape(
-                        normalizedHeights: normalized,
-                        topInset: drawableTop,
-                        bottomInset: plotBottomInset
-                    )
-                    .fill(
-                        LinearGradient(
-                            colors: [accent.opacity(isDark ? 0.22 : 0.16), accent.opacity(0.0)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        )
-                    )
-
-                    // Smooth cubic Bezier curve
-                    SentinelSmoothLineShape(
-                        normalizedHeights: normalized,
-                        topInset: drawableTop,
-                        bottomInset: plotBottomInset
-                    )
-                    .stroke(
-                        accent,
-                        style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
-                    )
-
-                    // Isolated single-point dots (when flanked by outages/empty buckets)
-                    SentinelIsolatedDotsShape(
-                        normalizedHeights: normalized,
-                        topInset: drawableTop,
-                        bottomInset: plotBottomInset
-                    )
-                    .fill(accent)
-
-                    // Terminal dot on the latest valid point
-                    if let lastValidIdx = normalized.lastIndex(where: { $0 != nil }),
-                       let lastH = normalized[lastValidIdx]
-                    {
-                        let x = Self.pointX(index: lastValidIdx, count: count, width: width)
-                        let y = drawableBottom - lastH * drawableHeight
                         Circle()
                             .fill(accent)
-                            .overlay(Circle().strokeBorder(HimalayaColor.cardSurface(isDark), lineWidth: 1.8))
-                            .frame(width: 7.5, height: 7.5)
-                            .position(x: x, y: y)
-                    }
+                            .overlay(Circle().strokeBorder(HimalayaColor.canvas(isDark), lineWidth: 2))
+                            .frame(width: 9, height: 9)
+                            .position(x: cx, y: cy)
+                    } else {
+                        SentinelOutageBandShape(
+                            outageFlags: payload.outageFlags,
+                            topInset: drawableTop,
+                            bottomInset: bottomInset
+                        )
+                        .fill(red.opacity(isDark ? 0.14 : 0.09))
 
-                    // 4. Interactive Crosshair & Floating Callout Pill (100ms Coyote Linger)
-                    if let hoveredIndex,
-                       hoveredIndex >= 0,
-                       hoveredIndex < count
-                    {
-                        let pt = points[hoveredIndex]
-                        let x = Self.pointX(index: hoveredIndex, count: count, width: width)
-                        let isOutage = Self.isOutagePoint(pt)
-                        let crosshairColor = isOutage ? red.opacity(0.50) : HimalayaColor.textPrimary(isDark).opacity(0.24)
+                        SentinelOutageAnchorShape(
+                            outageFlags: payload.outageFlags,
+                            bottomInset: bottomInset
+                        )
+                        .fill(red)
 
-                        Rectangle()
-                            .fill(crosshairColor)
-                            .frame(width: 1, height: drawableHeight)
-                            .position(x: round(x), y: drawableTop + drawableHeight / 2.0)
+                        SentinelSmoothAreaShape(
+                            normalizedHeights: payload.normalizedHeights,
+                            topInset: drawableTop,
+                            bottomInset: bottomInset
+                        )
+                        .fill(
+                            LinearGradient(
+                                colors: [accent.opacity(isDark ? 0.22 : 0.15), accent.opacity(0.0)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
 
-                        if let h = normalized[hoveredIndex] {
-                            let y = drawableBottom - h * drawableHeight
-                            let pointColor = colorForStatus(pt.status, isDark: isDark)
+                        SentinelSmoothLineShape(
+                            normalizedHeights: payload.normalizedHeights,
+                            topInset: drawableTop,
+                            bottomInset: bottomInset
+                        )
+                        .stroke(
+                            accent,
+                            style: StrokeStyle(lineWidth: 2, lineCap: .round, lineJoin: .round)
+                        )
 
+                        SentinelIsolatedDotsShape(
+                            normalizedHeights: payload.normalizedHeights,
+                            topInset: drawableTop,
+                            bottomInset: bottomInset
+                        )
+                        .fill(accent)
+
+                        if let lastIdx = payload.lastValidIndex,
+                           let lastH = payload.normalizedHeights[lastIdx]
+                        {
+                            let x = ProxyLatencyTrendChartView.pointX(index: lastIdx, count: count, width: plotWidth)
+                            let y = drawableBottom - lastH * drawableHeight
                             Circle()
-                                .fill(pointColor.opacity(0.18))
-                                .frame(width: 15, height: 15)
-                                .position(x: x, y: y)
-
-                            Circle()
-                                .fill(pointColor)
-                                .overlay(Circle().strokeBorder(HimalayaColor.cardSurface(isDark), lineWidth: 2))
+                                .fill(accent)
+                                .overlay(Circle().strokeBorder(HimalayaColor.canvas(isDark), lineWidth: 1.8))
                                 .frame(width: 8, height: 8)
                                 .position(x: x, y: y)
                         }
+                    }
+                }
+                .frame(width: plotWidth, height: height, alignment: .topLeading)
+            }
+        }
+        .allowsHitTesting(false)
+    }
+}
 
-                        hoverCalloutPill(
-                            point: pt,
-                            anchorX: x,
-                            plotWidth: width,
+// MARK: - Layer 2: Lightweight Hover Crosshair Overlay (100ms Coyote Time, Isolated @State)
+
+private struct SentinelChartHoverOverlayLayer: View {
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
+
+    let targetID: String
+    let selectedRange: ProxyMonitorTimeRange
+    let points: [ProxyLatencyChartPoint]
+    let normalizedHeights: [CGFloat?]
+    let outageFlags: [Bool]
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let rightGutterWidth: CGFloat
+    let l10n: L10n
+
+    @State private var hoveredIndex: Int? = nil
+    @State private var hoverClearTask: Task<Void, Never>? = nil
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let red = HimalayaColor.statusRed(isDark)
+        let count = points.count
+
+        GeometryReader { proxy in
+            let totalWidth = max(1, proxy.size.width)
+            let plotWidth = max(48, totalWidth - rightGutterWidth)
+            let height = max(1, proxy.size.height)
+            let drawableTop = topInset
+            let drawableBottom = max(drawableTop + 1, height - bottomInset)
+            let drawableHeight = drawableBottom - drawableTop
+
+            ZStack(alignment: .topLeading) {
+                Color.clear
+                    .frame(width: plotWidth, height: height)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        guard count > 0 else { return }
+                        switch phase {
+                        case .active(let location):
+                            hoverClearTask?.cancel()
+                            hoverClearTask = nil
+                            let idx = ProxyLatencyTrendChartView.nearestPointIndex(
+                                forX: location.x,
+                                count: count,
+                                width: plotWidth
+                            )
+                            if hoveredIndex != idx {
+                                hoveredIndex = idx
+                            }
+                        case .ended:
+                            scheduleHoverClear()
+                        }
+                    }
+
+                if let idx = hoveredIndex,
+                   idx >= 0,
+                   idx < count
+                {
+                    let pt = points[idx]
+                    let x = ProxyLatencyTrendChartView.pointX(index: idx, count: count, width: plotWidth)
+                    let isOutage = outageFlags[idx]
+                    let crosshairColor = isOutage
+                        ? red.opacity(0.50)
+                        : HimalayaColor.textPrimary(isDark).opacity(0.24)
+
+                    Rectangle()
+                        .fill(crosshairColor)
+                        .frame(width: 1, height: drawableHeight)
+                        .position(x: round(x), y: drawableTop + drawableHeight / 2.0)
+                        .allowsHitTesting(false)
+
+                    if let h = normalizedHeights[idx] {
+                        let y = drawableBottom - h * drawableHeight
+                        let pointColor = ProxyLatencyTrendChartView.colorForStatus(
+                            pt.status,
                             isDark: isDark,
-                            increasedContrast: increasedContrast
+                            palette: theme.palette
                         )
+
+                        Circle()
+                            .fill(pointColor.opacity(0.18))
+                            .frame(width: 15, height: 15)
+                            .position(x: x, y: y)
+                            .allowsHitTesting(false)
+
+                        Circle()
+                            .fill(pointColor)
+                            .overlay(Circle().strokeBorder(HimalayaColor.canvas(isDark), lineWidth: 2))
+                            .frame(width: 8, height: 8)
+                            .position(x: x, y: y)
+                            .allowsHitTesting(false)
                     }
+
+                    hoverCalloutPill(
+                        point: pt,
+                        isOutage: isOutage,
+                        anchorX: x,
+                        plotWidth: plotWidth,
+                        isDark: isDark,
+                        increasedContrast: increasedContrast
+                    )
                 }
             }
-            .contentShape(Rectangle())
-            .onContinuousHover { phase in
-                guard !isSinglePointColdStart, count > 0 else { return }
-                switch phase {
-                case .active(let location):
-                    hoverClearTask?.cancel()
-                    hoverClearTask = nil
-                    let clampedIdx = Self.nearestPointIndex(forX: location.x, count: count, width: width)
-                    if hoveredIndex != clampedIdx {
-                        hoveredIndex = clampedIdx
-                    }
-                case .ended:
-                    scheduleHoverClear()
-                }
-            }
+        }
+        .onDisappear {
+            cancelHoverImmediately()
+        }
+        .onChange(of: targetID) { _, _ in
+            cancelHoverImmediately()
+        }
+        .onChange(of: selectedRange) { _, _ in
+            cancelHoverImmediately()
         }
     }
 
     @ViewBuilder
     private func hoverCalloutPill(
         point: ProxyLatencyChartPoint,
+        isOutage: Bool,
         anchorX: CGFloat,
         plotWidth: CGFloat,
         isDark: Bool,
         increasedContrast: Bool
     ) -> some View {
-        let isOutage = Self.isOutagePoint(point)
         let red = HimalayaColor.statusRed(isDark)
         let calloutText: String = {
             if isOutage {
@@ -430,51 +587,6 @@ internal struct ProxyLatencyTrendChartView: View {
             .allowsHitTesting(false)
     }
 
-    private func singlePointAxisFooter(point: ProxyLatencyChartPoint, isDark: Bool) -> some View {
-        HStack(spacing: 8) {
-            Text(verbatim: point.axisLabel)
-                .font(.system(size: 10.5, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .lineLimit(1)
-            Spacer(minLength: 4)
-            Text(verbatim: point.tooltipLabel)
-                .font(.system(size: 10.5, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                .lineLimit(1)
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func xAxisLabels(isDark: Bool) -> some View {
-        let ticks = selectedAxisTicks()
-        return HStack(spacing: 0) {
-            ForEach(ticks) { @Sendable tick in
-                SentinelAxisTickView(label: tick.label, alignment: tick.alignment, isDark: isDark)
-            }
-        }
-        .frame(maxWidth: .infinity)
-    }
-
-    private func selectedAxisTicks() -> [SentinelAxisTick] {
-        let pts = metrics.chartPoints
-        let count = pts.count
-        guard count > 0 else { return [] }
-        let desired = min(4, count)
-        var indices: [Int] = []
-        for step in 0..<desired {
-            let idx = Int((Double(step) * Double(count - 1) / Double(max(1, desired - 1))).rounded())
-            if indices.last != idx {
-                indices.append(idx)
-            }
-        }
-        return indices.enumerated().map { pos, idx in
-            let align: Alignment = pos == 0 ? .leading : (pos == indices.count - 1 ? .trailing : .center)
-            return SentinelAxisTick(id: "\(idx)-\(pos)", label: pts[idx].axisLabel, alignment: align)
-        }
-    }
-
     private func scheduleHoverClear() {
         hoverClearTask?.cancel()
         hoverClearTask = Task { @MainActor in
@@ -494,39 +606,84 @@ internal struct ProxyLatencyTrendChartView: View {
         hoverClearTask = nil
         hoveredIndex = nil
     }
+}
 
-    nonisolated static func pointX(index: Int, count: Int, width: CGFloat) -> CGFloat {
-        guard count > 1 else { return width * 0.5 }
-        let usableWidth = max(1, width - 8)
-        return 4 + (CGFloat(index) / CGFloat(count - 1)) * usableWidth
+// MARK: - Equatable Axis Views
+
+private struct SentinelYAxisColumn: View, Equatable {
+    let chartMaxMs: Int
+    let topInset: CGFloat
+    let bottomInset: CGFloat
+    let isDark: Bool
+
+    var body: some View {
+        VStack(alignment: .trailing, spacing: 0) {
+            Text(verbatim: "\(chartMaxMs)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            Spacer(minLength: 0)
+            Text(verbatim: "\(chartMaxMs / 2)")
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            Spacer(minLength: 0)
+            Text(verbatim: "0")
+                .font(.system(size: 10.5, design: .monospaced))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+        }
+        .padding(.top, topInset - 5)
+        .padding(.bottom, bottomInset - 4)
     }
+}
 
-    nonisolated static func nearestPointIndex(forX x: CGFloat, count: Int, width: CGFloat) -> Int {
-        guard count > 1 else { return 0 }
-        let usableWidth = max(1, width - 8)
-        let frac = min(max((x - 4) / usableWidth, 0), 1)
-        return Int((frac * CGFloat(count - 1)).rounded())
+private enum SentinelTickAlignment: Sendable, Equatable {
+    case leading
+    case center
+    case trailing
+
+    var swiftUIAlignment: Alignment {
+        switch self {
+        case .leading: return .leading
+        case .center: return .center
+        case .trailing: return .trailing
+        }
     }
 }
 
 private struct SentinelAxisTick: Identifiable, Sendable, Equatable {
     let id: String
     let label: String
-    let alignment: Alignment
+    let alignment: SentinelTickAlignment
 
-    nonisolated init(id: String, label: String, alignment: Alignment) {
+    nonisolated init(id: String, label: String, alignment: SentinelTickAlignment) {
         self.id = id
         self.label = label
         self.alignment = alignment
     }
 }
 
-private struct SentinelAxisTickView: View {
-    let label: String
-    let alignment: Alignment
+private struct SentinelXAxisRow: View, Equatable {
+    let ticks: [SentinelAxisTick]
     let isDark: Bool
 
-    nonisolated init(label: String, alignment: Alignment, isDark: Bool) {
+    var body: some View {
+        HStack(spacing: 0) {
+            ForEach(ticks) { @Sendable tick in
+                SentinelAxisTickView(label: tick.label, alignment: tick.alignment, isDark: isDark)
+            }
+        }
+        .frame(maxWidth: .infinity)
+    }
+}
+
+private struct SentinelAxisTickView: View {
+    let label: String
+    let alignment: SentinelTickAlignment
+    let isDark: Bool
+
+    nonisolated init(label: String, alignment: SentinelTickAlignment, isDark: Bool) {
         self.label = label
         self.alignment = alignment
         self.isDark = isDark
@@ -538,7 +695,7 @@ private struct SentinelAxisTickView: View {
             .monospacedDigit()
             .foregroundStyle(HimalayaColor.textTertiary(isDark))
             .lineLimit(1)
-            .frame(maxWidth: .infinity, alignment: alignment)
+            .frame(maxWidth: .infinity, alignment: alignment.swiftUIAlignment)
     }
 }
 

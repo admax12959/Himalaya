@@ -107,6 +107,42 @@ public struct L10n: Sendable, Equatable {
     public var menuBarTestingProxy: String { t(en: "Testing…", zhHans: "测速中…", zhHant: "測速中…", ja: "確認中…", de: "Prüfe…") }
     public var menuBarTimezoneShortTitle: String { t(en: "Timezone", zhHans: "时区", zhHant: "時區", ja: "時差", de: "Zeitzone") }
     public var menuBarTimezoneAlignedShort: String { t(en: "Aligned", zhHans: "一致", zhHant: "一致", ja: "一致", de: "Gleich") }
+    public var menuBarStatusHealthy: String { t(en: "Healthy", zhHans: "运行正常", zhHant: "運作正常", ja: "正常", de: "Bereit") }
+    public var menuBarStatusWarning: String { t(en: "Attention", zhHans: "存在提醒", zhHant: "存在提醒", ja: "注意", de: "Hinweis") }
+    public var menuBarStatusCritical: String { t(en: "Action needed", zhHans: "需要处理", zhHant: "需要處理", ja: "要対応", de: "Handlungsbedarf") }
+    public var menuBarStatusStandby: String { t(en: "Standby", zhHans: "待检测", zhHant: "待檢測", ja: "待機中", de: "Standby") }
+    public var menuBarUsageIdle: String { t(en: "No data", zhHans: "暂无记录", zhHant: "尚無記錄", ja: "記録なし", de: "Keine Daten") }
+    public var menuBarLogsQuiet: String { t(en: "Quiet", zhHans: "无异常", zhHant: "無異常", ja: "異常なし", de: "Ruhig") }
+
+    public func menuBarLogsErrors(count: Int) -> String {
+        t(
+            en: count == 1 ? "1 error" : "\(count) errors",
+            zhHans: "\(count) 条错误",
+            zhHant: "\(count) 筆錯誤",
+            ja: "エラー \(count) 件",
+            de: "\(count) Fehler"
+        )
+    }
+
+    public func menuBarLogsWarnings(count: Int) -> String {
+        t(
+            en: count == 1 ? "1 warning" : "\(count) warnings",
+            zhHans: "\(count) 条警告",
+            zhHant: "\(count) 筆警告",
+            ja: "警告 \(count) 件",
+            de: count == 1 ? "1 Warnung" : "\(count) Warnungen"
+        )
+    }
+
+    public func menuBarLogsEntries(count: Int) -> String {
+        t(
+            en: count == 1 ? "1 entry" : "\(count) entries",
+            zhHans: "\(count) 条记录",
+            zhHant: "\(count) 筆記錄",
+            ja: "\(count) 件",
+            de: count == 1 ? "1 Eintrag" : "\(count) Einträge"
+        )
+    }
 
     public func menuBarAntigravityRunning(pid: Int32) -> String {
         t(
@@ -1819,9 +1855,9 @@ public struct L10n: Sendable, Equatable {
     public var sentinelConfigureProxyHelp: String { t(en: "Open proxy connection settings", zhHans: "打开代理连接配置", zhHant: "開啟代理連線設定", ja: "プロキシ接続設定を開く", de: "Proxy-Verbindungseinstellungen öffnen") }
     public var sentinelConfigSheetTitle: String { t(en: "Proxy Configuration", zhHans: "代理连接配置", zhHant: "代理連線設定", ja: "プロキシ設定", de: "Proxy-Konfiguration") }
     public var sentinelSaveAndProbe: String { t(en: "Done & Probe", zhHans: "完成并探测", zhHant: "完成並探測", ja: "完了して計測", de: "Fertig & Prüfen") }
-    public var sentinelRunSweep: String { t(en: "Probe All", zhHans: "并发全检", zhHant: "並發全檢", ja: "一括計測", de: "Alle prüfen") }
-    public var sentinelRunSweepHelp: String { t(en: "Probe Google, Antigravity, GPT, Claude, egress IP & leak policy concurrently", zhHans: "并发探测 Google / Antigravity / GPT / Claude 延迟、出口 IP、时区与防泄漏策略", zhHant: "並發探測 Google / Antigravity / GPT / Claude 延遲、出口 IP、時區與防洩漏策略", ja: "Google・Antigravity・GPT・Claudeの遅延とリーク検査を並列実行", de: "Google, Antigravity, GPT, Claude, Exit-IP und Leak-Schutz parallel prüfen") }
-    public var sentinelSweepingShort: String { t(en: "Probing…", zhHans: "并发探测中…", zhHant: "並發探測中…", ja: "計測中…", de: "Prüfe…") }
+    public var sentinelRunSweep: String { t(en: "Probe All", zhHans: "全部探测", zhHant: "全部探測", ja: "一括計測", de: "Alle prüfen") }
+    public var sentinelRunSweepHelp: String { t(en: "Stagger-probe each enabled endpoint sequentially to avoid proxy tunnel contention", zhHans: "错峰逐项探测各已启用节点与出口状态，避免同时探测互相干扰延迟", zhHant: "錯峰逐項探測各已啟用節點與出口狀態，避免同時探測互相干擾延遲", ja: "各エンドポイントを順番にずらして計測し、プロキシ競合による遅延の偏りを防ぎます", de: "Prüft aktivierte Endpunkte nacheinander mit Pause, um Proxy-Konkurrenz zu vermeiden") }
+    public var sentinelSweepingShort: String { t(en: "Probing…", zhHans: "探测中…", zhHant: "探測中…", ja: "計測中…", de: "Prüfe…") }
     public var sentinelSectionAIServices: String { t(en: "AI Services Latency & History", zhHans: "AI 服务连通与延迟记录", zhHant: "AI 服務連通與延遲記錄", ja: "AIサービス遅延・履歴", de: "KI-Dienste Latenz & Verlauf") }
     public var sentinelSectionLeakGuard: String { t(en: "Egress Identity & Leak Sentinel", zhHans: "出口身份与泄漏哨兵", zhHant: "出口身分與洩漏哨兵", ja: "出口ID・リーク監視", de: "Exit-Identität & Leak-Wächter") }
     public var sentinelReprobeServiceHelp: String { t(en: "Re-probe this service only", zhHans: "仅重测当前服务", zhHant: "僅重測目前服務", ja: "このサービスのみ再計測", de: "Nur diesen Dienst neu prüfen") }
@@ -1829,7 +1865,7 @@ public struct L10n: Sendable, Equatable {
     public var sentinelStatusRestricted: String { t(en: "403 Blocked", zhHans: "403 受限", zhHant: "403 受限", ja: "403 制限", de: "403 Gesperrt") }
     public var sentinelStatusUnreachable: String { t(en: "Offline", zhHans: "不可达", zhHant: "不可達", ja: "到達不可", de: "Offline") }
     public var sentinelZeroKeyHint: String { t(en: "Zero API keys · Public endpoints", zhHans: "零 Key / 零 Token 消耗", zhHant: "零 Key / 零 Token 消耗", ja: "APIキー不要・公開エンドポイント", de: "Ohne API-Key · Öffentliche Endpunkte") }
-    public var sentinelChartEmpty: String { t(en: "Run a probe to record latency history", zhHans: "点击「并发全检」后开始记录延迟曲线", zhHant: "點擊「並發全檢」後開始記錄延遲曲線", ja: "計測を実行すると遅延履歴が記録されます", de: "Prüfung starten, um Latenzverlauf aufzuzeichnen") }
+    public var sentinelChartEmpty: String { t(en: "Run a probe to record latency history", zhHans: "点击「全部探测」后开始记录延迟曲线", zhHant: "點擊「全部探測」後開始記錄延遲曲線", ja: "計測を実行すると遅延履歴が記録されます", de: "Prüfung starten, um Latenzverlauf aufzuzeichnen") }
     public var sentinelClearHistory: String { t(en: "Clear History", zhHans: "清空记录", zhHant: "清空記錄", ja: "履歴を消去", de: "Verlauf löschen") }
     public var sentinelRangeRecent: String { t(en: "Recent", zhHans: "近期", zhHant: "近期", ja: "直近", de: "Aktuell") }
     public var sentinelRange1h: String { "1h" }
@@ -1864,6 +1900,32 @@ public struct L10n: Sendable, Equatable {
     public var sentinelTabConnectivity: String { t(en: "Connectivity", zhHans: "连通探测", zhHant: "連通探測", ja: "接続計測", de: "Verbindung") }
     public var sentinelTabRoutePath: String { t(en: "Route Path", zhHans: "链路追踪", zhHant: "鏈路追蹤", ja: "経路解析", de: "Routenpfad") }
     public var sentinelTabLeakAudit: String { t(en: "Leak Security", zhHans: "泄漏安全", zhHant: "洩漏安全", ja: "リーク診断", de: "Leak-Schutz") }
+    public var sentinelNodesLedgerTitle: String { t(en: "Monitored Endpoints", zhHans: "监测节点", zhHant: "監測節點", ja: "監視エンドポイント", de: "Überwachte Endpunkte") }
+    public var sentinelPostureSmooth: String { t(en: "Connection steady · low latency", zhHans: "连通顺畅 · 延迟稳定", zhHant: "連通順暢 · 延遲穩定", ja: "接続良好・低遅延", de: "Verbindung stabil · geringe Latenz") }
+    public var sentinelPostureUntested: String { t(en: "Awaiting first connectivity sample", zhHans: "尚未采集首轮连通样本", zhHant: "尚未採集首輪連通樣本", ja: "初回計測待機中", de: "Wartet auf erste Messung") }
+    public var sentinelMetricsHelpLabel: String { t(en: "Latency methodology", zhHans: "指标与错峰探测说明", zhHant: "指標與錯峰探測說明", ja: "計測方式と指標の説明", de: "Messmethodik & Kennzahlen") }
+    public var sentinelMetricsHelpTitle: String { t(en: "Paced Probing & Metrics", zhHans: "错峰探测与统计口径", zhHant: "錯峰探測與統計口徑", ja: "分散計測と統計基準", de: "Gestaffelte Messung & Kennzahlen") }
+    public var sentinelMetricsHelpBody: String { t(en: "Endpoints are probed sequentially with a cool-down gap so proxy queues never contend. P50/P95 reflect valid handshakes in the selected window; jitter is the median delta between adjacent samples.", zhHans: "全量探测时各节点按 120ms 间隔错峰依次执行，避免同时抢占代理通道导致延迟虚高。P50/P95 统计当前窗口内有效响应，抖动为相邻样本绝对差中位数。", zhHant: "全量探測時各節點按 120ms 間隔錯峰依序執行，避免同時搶占代理通道導致延遲虛高。P50/P95 統計目前視窗內有效回應，抖動為相鄰樣本絕對差中位數。", ja: "一括計測は各エンドポイントを120ms間隔で順番に実行し、プロキシ競合による遅延誤差を防ぎます。P50/P95は選択期間内の有効応答から算出します。", de: "Endpunkte werden nacheinander mit 120ms Pause geprüft, um Proxy-Konkurrenz zu vermeiden. P50/P95 basieren auf gültigen Antworten im gewählten Zeitraum.") }
+    public var sentinelRowReprobeShort: String { t(en: "Probe", zhHans: "重测", zhHant: "重測", ja: "再計測", de: "Prüfen") }
+    public var sentinelRowTraceShort: String { t(en: "Trace", zhHans: "追踪", zhHant: "追蹤", ja: "経路", de: "Route") }
+    public func sentinelOpenRouteForTargetHelp(_ name: String) -> String {
+        t(
+            en: "Open Route Path targeting \(name)",
+            zhHans: "在链路追踪中打开 \(name)",
+            zhHant: "在鏈路追蹤中開啟 \(name)",
+            ja: "経路解析で \(name) を開く",
+            de: "Routenpfad für \(name) öffnen"
+        )
+    }
+    public func sentinelLastSettledLabel(_ time: String) -> String {
+        t(
+            en: "Last checked \(time)",
+            zhHans: "上次探测 \(time)",
+            zhHant: "上次探測 \(time)",
+            ja: "最終計測 \(time)",
+            de: "Zuletzt \(time)"
+        )
+    }
 
     public func sentinelCategoryFilterTitle(_ filter: ProbeCategoryFilter) -> String {
         switch filter {

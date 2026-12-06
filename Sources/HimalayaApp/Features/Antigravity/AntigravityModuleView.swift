@@ -82,7 +82,8 @@ public struct AntigravityModuleView: View {
 
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.antigravity.rawValue,
-            title: isDetailsRoute ? l10n.agDetailsHeaderTitle : l10n.moduleAntigravity
+            title: isDetailsRoute ? l10n.agDetailsHeaderTitle : l10n.moduleAntigravity,
+            widthPolicy: .workbench
         ) {
             WorkspaceModuleIconView(moduleID: .antigravity, size: 20)
         } content: {

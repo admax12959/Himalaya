@@ -1294,4 +1294,193 @@ struct ProxySentinelTests {
         let actual = try #require(recordedReason, "Leak audit failure must record a .leakAuditFailed event")
         #expect(actual.contains("UNTRUNCATED_OK"), "Diagnostics Sheet event trail must preserve full untruncated error reason (got: \(actual))")
     }
+
+    @Test("Staggered endpoint sweep guarantees non-overlapping probes (maxInFlight == 1), real stagger gap, and instant mid-gap cancellation")
+    func staggeredEndpointSweepNonOverlappingAndCancelable() async throws {
+        struct Telemetry: Sendable {
+            var inFlight: Int = 0
+            var maxInFlight: Int = 0
+            var starts: [ContinuousClock.Instant] = []
+            var endpoints: [String] = []
+        }
+
+        let telemetry = OSAllocatedUnfairLock<Telemetry>(initialState: Telemetry())
+        let gap: Duration = .milliseconds(35)
+
+        let service = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 2, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { req, _, _, _, _ in
+                let host = req.url?.host?.lowercased() ?? "unknown"
+                telemetry.withLock {
+                    $0.inFlight += 1
+                    $0.maxInFlight = max($0.maxInFlight, $0.inFlight)
+                    $0.starts.append(.now)
+                    $0.endpoints.append(host)
+                }
+                defer { telemetry.withLock { $0.inFlight -= 1 } }
+                try await Task.sleep(for: .milliseconds(10))
+                if host == "ipinfo.io" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.10","country":"US"}"#.utf8))
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.10\nloc=US\ncolo=SJC\n".utf8))
+            },
+            headerTransport: { req, _, _, _ in
+                let host = req.url?.host?.lowercased() ?? "unknown"
+                telemetry.withLock {
+                    $0.inFlight += 1
+                    $0.maxInFlight = max($0.maxInFlight, $0.inFlight)
+                    $0.starts.append(.now)
+                    $0.endpoints.append(host)
+                }
+                defer { telemetry.withLock { $0.inFlight -= 1 } }
+                try await Task.sleep(for: .milliseconds(10))
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data())
+            },
+            interfacesInspector: { LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: [], hasGlobalIPv6: false) },
+            systemProxyProvider: { nil },
+            endpointStaggerGap: gap
+        )
+
+        let targets: [ProbeTarget] = [
+            ProbeTarget(id: "t1", name: "Target 1", urlString: "https://one.example.com/", category: .ai, expectation: .websiteReachable, isEnabled: true, isBuiltIn: false),
+            ProbeTarget(id: "t2", name: "Target 2", urlString: "https://two.example.com/", category: .general, expectation: .websiteReachable, isEnabled: true, isBuiltIn: false),
+            ProbeTarget(id: "t3", name: "Target 3", urlString: "https://three.example.com/", category: .dev, expectation: .websiteReachable, isEnabled: true, isBuiltIn: false)
+        ]
+
+        var cfg = ProxyConfig()
+        cfg.routingMode = .externalProxy
+        cfg.host = "127.0.0.1"
+        cfg.mixedPort = 7897
+
+        let output = try await service.runConcurrentSweep(
+            config: cfg,
+            targets: targets,
+            onLocalHealthCompleted: { _ in },
+            onTargetCompleted: { _ in },
+            onEgressCompleted: { _ in },
+            onRouteCompleted: { _ in },
+            onPolicyCompleted: { _, _ in }
+        )
+
+        let snap = telemetry.withLock { $0 }
+        #expect(output.samples.count == 3)
+        // 3 targets + ipinfo + cloudflare trace = 5 remote calls, strictly serialized
+        #expect(snap.endpoints.count == 5, "Anti-false-green: expected 5 staggered remote endpoint probes, got \(snap.endpoints.count)")
+        #expect(snap.maxInFlight == 1, "Endpoints must NEVER overlap during staggered sweep (maxInFlight=\(snap.maxInFlight))")
+
+        for idx in 1..<snap.starts.count {
+            let delta = snap.starts[idx - 1].duration(to: snap.starts[idx])
+            #expect(delta >= .milliseconds(25), "Expected staggered spacing >=25ms between endpoint \(idx - 1) and \(idx), got \(delta)")
+        }
+
+        // Liveness: cancel immediately during stagger breather between endpoint 1 and endpoint 2
+        let cancelCounter = OSAllocatedUnfairLock<Int>(initialState: 0)
+        let cancelService = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 1, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { _, _, _, _, _ in
+                HTTPByteResponse(statusCode: 200, etag: nil, data: Data())
+            },
+            headerTransport: { _, _, _, _ in
+                cancelCounter.withLock { $0 += 1 }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data())
+            },
+            interfacesInspector: { LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: [], hasGlobalIPv6: false) },
+            systemProxyProvider: { nil },
+            endpointStaggerGap: .milliseconds(250)
+        )
+
+        let task = Task {
+            try await cancelService.runConcurrentSweep(
+                config: cfg,
+                targets: targets,
+                onLocalHealthCompleted: { _ in },
+                onTargetCompleted: { _ in },
+                onEgressCompleted: { _ in },
+                onRouteCompleted: { _ in },
+                onPolicyCompleted: { _, _ in }
+            )
+        }
+        try await Task.sleep(for: .milliseconds(45))
+        task.cancel()
+        do {
+            _ = try await task.value
+            Issue.record("Expected CancellationError when cancelled during stagger breather")
+        } catch is CancellationError {
+            // Expected
+        }
+        let launched = cancelCounter.withLock { $0 }
+        #expect(launched >= 1 && launched < targets.count, "Mid-stagger cancel must stop remaining endpoints (launched=\(launched)/\(targets.count))")
+    }
+
+    @Test("ConnectivityWorkspaceSnapshot hides empty filters below 6 targets, omits 0-count chips, and isolates unrelated ViewModel state")
+    @MainActor
+    func connectivitySnapshotProgressiveDisclosureAndIsolation() {
+        let twoTargets: [ProbeTarget] = [
+            ProbeTarget(id: "a", name: "Antigravity", urlString: "https://antigravity.google/", category: .ai, expectation: .websiteReachable, isEnabled: true, isBuiltIn: true),
+            ProbeTarget(id: "b", name: "Cloudflare", urlString: "https://cloudflare.com/", category: .general, expectation: .websiteReachable, isEnabled: true, isBuiltIn: true)
+        ]
+
+        // < 6 targets: category filters hidden, and stale category never hides targets (fail-closed)
+        let smallSnap = ConnectivityWorkspaceSnapshot.build(
+            enabledTargets: twoTargets,
+            metricsByTargetID: [:],
+            selectedTargetID: "a",
+            selectedCategory: .dev,
+            selectedRange: .recent,
+            probingTargetIDs: [],
+            isSweeping: false,
+            activeSweepRunID: 0
+        )
+        #expect(!smallSnap.showCategoryFilters)
+        #expect(smallSnap.categoryChips.isEmpty)
+        #expect(smallSnap.rows.count == 2)
+        #expect(smallSnap.selectedCategory == .all)
+
+        // >= 6 targets across 2 categories (0 dev): show filters, omit empty dev chip
+        let sixTargets: [ProbeTarget] = twoTargets + [
+            ProbeTarget(id: "c", name: "OpenAI", urlString: "https://api.openai.com/", category: .ai, expectation: .websiteReachable, isEnabled: true, isBuiltIn: false),
+            ProbeTarget(id: "d", name: "Claude", urlString: "https://api.anthropic.com/", category: .ai, expectation: .websiteReachable, isEnabled: true, isBuiltIn: false),
+            ProbeTarget(id: "e", name: "Gemini", urlString: "https://generativelanguage.googleapis.com/", category: .ai, expectation: .websiteReachable, isEnabled: true, isBuiltIn: false),
+            ProbeTarget(id: "f", name: "Google", urlString: "https://www.google.com/", category: .general, expectation: .websiteReachable, isEnabled: true, isBuiltIn: false)
+        ]
+        let largeSnap = ConnectivityWorkspaceSnapshot.build(
+            enabledTargets: sixTargets,
+            metricsByTargetID: [:],
+            selectedTargetID: "a",
+            selectedCategory: .all,
+            selectedRange: .recent,
+            probingTargetIDs: [],
+            isSweeping: false,
+            activeSweepRunID: 0
+        )
+        #expect(largeSnap.showCategoryFilters)
+        #expect(largeSnap.categoryChips.map(\.id) == [.all, .ai, .general])
+        #expect(!largeSnap.categoryChips.contains { $0.id == .dev })
+
+        // Unrelated ViewModel mutations must NOT mutate connectivitySnapshot
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-conn-iso-\(UUID().uuidString)", isDirectory: true)
+        let paths = AppSupportPaths(rootURL: tempDir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(paths: paths, enableIO: false, autoStartTasks: false)
+        let vm = ProxySentinelViewModel(
+            proxyHub: proxyHub,
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: false,
+            autoStartTasks: false
+        )
+        defer { vm.shutdown() }
+
+        let before = vm.connectivitySnapshot
+        vm.egressMaskPhase = .revealed
+        vm.routeTargetKind = .vpnEgress
+        vm.configSheetPhase = .presented
+        vm.configSheetPhase = .hidden
+        #expect(vm.connectivitySnapshot == before, "Unrelated tab/sheet state must not churn connectivitySnapshot")
+    }
 }

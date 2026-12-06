@@ -100,9 +100,11 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
         proxyHubViewModel: ProxyHubViewModel,
         proxySentinelViewModel: ProxySentinelViewModel,
         antigravityViewModel: AntigravityViewModel,
+        usageViewModel: UsageViewModel,
+        logsViewModel: LogsViewModel,
         appUpdateViewModel: AppUpdateViewModel,
         onReopenMainWindow: @escaping () -> Void,
-        onOpenProxyConfig: @escaping () -> Void
+        onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void
     ) {
         self.onReopenMainWindow = onReopenMainWindow
         self.proxySentinelViewModel = proxySentinelViewModel
@@ -120,12 +122,14 @@ final class HimalayaAppDelegate: NSObject, NSApplicationDelegate {
             proxyHubViewModel: proxyHubViewModel,
             proxySentinelViewModel: proxySentinelViewModel,
             antigravityViewModel: antigravityViewModel,
+            usageViewModel: usageViewModel,
+            logsViewModel: logsViewModel,
             onOpenMainWindow: { [weak self] in
                 self?.requestReopenMainWindow()
             },
-            onOpenProxyConfig: { [weak self] in
+            onSelectModule: { [weak self] moduleID in
                 self?.requestReopenMainWindow()
-                onOpenProxyConfig()
+                onSelectModule(moduleID)
             }
         )
         statusBarController = controller
@@ -347,13 +351,14 @@ public struct HimalayaDesktopApp: App {
                     proxyHubViewModel: proxyHubViewModel,
                     proxySentinelViewModel: proxySentinelViewModel,
                     antigravityViewModel: antigravityViewModel,
+                    usageViewModel: usageViewModel,
+                    logsViewModel: logsViewModel,
                     appUpdateViewModel: appUpdateViewModel,
                     onReopenMainWindow: {
                         openWindow(id: "main")
                     },
-                    onOpenProxyConfig: {
-                        navigationState.select(.proxy)
-                        proxySentinelViewModel.openConfigSheet()
+                    onSelectModule: { moduleID in
+                        navigationState.select(moduleID)
                     }
                 )
                 appDelegate.handleMainWindowShown()
