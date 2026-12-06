@@ -1823,4 +1823,464 @@ struct UsageInfraTests {
         #expect(loaded.lastRefreshedAt == tNew)
         #expect(loaded.catalog.resolvePricing(for: "gemini-4-neon")?.baseRates.inputPerMillion == expectedNewRate)
     }
+
+    // MARK: - Conversation Summaries DB & Client Surface Tests
+
+    private static func createConversationSummariesDB(
+        at url: URL,
+        walMode: Bool,
+        rows: [(
+            id: String,
+            title: String?,
+            workspaceURIs: String?,
+            parentID: String?,
+            nestingDepth: Int,
+            agentName: String?,
+            lastModifiedTime: String?,
+            appDataDir: String?
+        )]
+    ) throws -> OpaquePointer? {
+        let db = try openWritableDB(at: url)
+        if walMode {
+            try execSQL(db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+        }
+        try execSQL(db, """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT,
+            workspace_uris TEXT,
+            parent_conversation_id TEXT,
+            nesting_depth INTEGER,
+            agent_name TEXT,
+            last_modified_time TEXT,
+            app_data_dir TEXT,
+            source TEXT,
+            group_id TEXT,
+            battle_id TEXT
+        );
+        """)
+
+        let insertSQL = """
+        INSERT INTO conversation_summaries (
+            conversation_id, title, workspace_uris, parent_conversation_id,
+            nesting_depth, agent_name, last_modified_time, app_data_dir,
+            source, group_id, battle_id
+        ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, '', '', '');
+        """
+        var stmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(db, insertSQL, -1, &stmt, nil) == SQLITE_OK)
+        defer { sqlite3_finalize(stmt) }
+
+        func bindOptText(_ idx: Int32, _ value: String?) {
+            if let value {
+                sqlite3_bind_text(stmt, idx, value, -1, sqliteTransient)
+            } else {
+                sqlite3_bind_null(stmt, idx)
+            }
+        }
+
+        for row in rows {
+            sqlite3_reset(stmt)
+            sqlite3_clear_bindings(stmt)
+            sqlite3_bind_text(stmt, 1, row.id, -1, sqliteTransient)
+            bindOptText(2, row.title)
+            bindOptText(3, row.workspaceURIs)
+            bindOptText(4, row.parentID)
+            sqlite3_bind_int64(stmt, 5, Int64(row.nestingDepth))
+            bindOptText(6, row.agentName)
+            bindOptText(7, row.lastModifiedTime)
+            bindOptText(8, row.appDataDir)
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        }
+
+        if walMode {
+            // Keep writer connection open so -wal/-shm sidecars remain active with uncheckpointed rows
+            return db
+        } else {
+            sqlite3_close(db)
+            return nil
+        }
+    }
+
+    @Test("AntigravityUsageCollector reads conversation_summaries.db (idle zero-write + active WAL), deduplicates across roots, tags clientSurface, and caches under schema v3")
+    func conversationSummariesIdleWalDedupAndCache() async throws {
+        let dir = try Self.makeTempDir("conv-summaries")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let desktopRoot = dir.appendingPathComponent("antigravity", isDirectory: true)
+        let cliRoot = dir.appendingPathComponent("antigravity-cli", isDirectory: true)
+        let cacheURL = dir.appendingPathComponent("usage-cache.json", isDirectory: false)
+
+        // Desktop root: 1 conversation DB + idle (no -wal/-shm) conversation_summaries.db
+        let desktopConvDB = desktopRoot.appendingPathComponent("conversations/conv-root.db")
+        let convHandle = try Self.openWritableDB(at: desktopConvDB)
+        try Self.createAntigravitySchema(convHandle)
+        try Self.insertStep(
+            convHandle,
+            idx: 1,
+            stepType: 15,
+            status: 3,
+            metadata: Self.makeStepMetadataBlob(epochSeconds: 1_796_120_000, generationIndex: 0)
+        )
+        try Self.insertGenMetadata(
+            convHandle,
+            idx: 0,
+            data: Self.makeGenMetadataBlob(canonicalModel: "gemini-4-neon", inputTokens: 12_000, outputTokens: 800, cacheReadTokens: 60_000)
+        )
+        sqlite3_close(convHandle)
+
+        let desktopSummaryURL = desktopRoot.appendingPathComponent("conversation_summaries.db")
+        _ = try Self.createConversationSummariesDB(
+            at: desktopSummaryURL,
+            walMode: false,
+            rows: [
+                (
+                    id: "conv-root",
+                    title: "Himalaya Desktop Session",
+                    workspaceURIs: #"["file:///workspace/himalaya-repo"]"#,
+                    parentID: nil,
+                    nestingDepth: 0,
+                    agentName: nil,
+                    lastModifiedTime: "2026-12-01T10:00:00Z",
+                    appDataDir: "antigravity"
+                ),
+                (
+                    id: "conv-sub-1",
+                    title: "Core Worker",
+                    workspaceURIs: #"["file:///workspace/.gemini/antigravity/worktrees/conv-root/swarm-core"]"#,
+                    parentID: "conv-root",
+                    nestingDepth: 1,
+                    agentName: "core-infra-dev",
+                    lastModifiedTime: "2026-12-01T10:05:00Z",
+                    appDataDir: "antigravity"
+                )
+            ]
+        )
+
+        // CLI root: 1 transcript + active WAL conversation_summaries.db containing a mirrored row for conv-root (with app_data_dir="antigravity") and a native CLI row
+        let cliTranscriptURL = cliRoot.appendingPathComponent("brain/conv-cli/.system_generated/logs/transcript_full.jsonl")
+        try FileManager.default.createDirectory(at: cliTranscriptURL.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let cliLine = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T11:00:00Z","model":"claude-sonnet-4-6","input_tokens":5000,"output_tokens":900,"cache_read_tokens":20000}"# + "\n"
+        try Data(cliLine.utf8).write(to: cliTranscriptURL)
+
+        let cliSummaryURL = cliRoot.appendingPathComponent("conversation_summaries.db")
+        let walWriter = try Self.createConversationSummariesDB(
+            at: cliSummaryURL,
+            walMode: true,
+            rows: [
+                // Mirrored sparse row for conv-root inside antigravity-cli with app_data_dir="antigravity"
+                (
+                    id: "conv-root",
+                    title: nil,
+                    workspaceURIs: #"[]"#,
+                    parentID: nil,
+                    nestingDepth: 0,
+                    agentName: nil,
+                    lastModifiedTime: "2026-12-01T09:00:00Z",
+                    appDataDir: "antigravity"
+                ),
+                // Native CLI session written in active WAL mode
+                (
+                    id: "conv-cli",
+                    title: "CLI Audit Run",
+                    workspaceURIs: #"["file:///workspace/.gemini/antigravity-cli/worktrees/tmp","file:///workspace/Projects/ColabFleet"]"#,
+                    parentID: nil,
+                    nestingDepth: 0,
+                    agentName: nil,
+                    lastModifiedTime: "2026-12-01T11:00:00Z",
+                    appDataDir: "antigravity-cli"
+                )
+            ]
+        )
+        defer {
+            if let walWriter { sqlite3_close(walWriter) }
+        }
+        #expect(FileManager.default.fileExists(atPath: cliSummaryURL.path + "-wal"))
+
+        let collector = AntigravityUsageCollector(roots: [desktopRoot, cliRoot], cacheFileURL: cacheURL)
+        let first = try await collector.collect()
+
+        // Zero-write verification on idle desktop summary DB: NO -wal or -shm sidecars created!
+        #expect(!FileManager.default.fileExists(atPath: desktopSummaryURL.path + "-wal"))
+        #expect(!FileManager.default.fileExists(atPath: desktopSummaryURL.path + "-shm"))
+
+        // Turns tagged with actual scan root clientSurface
+        let desktopTurn = try #require(first.turns.first { $0.conversationID == "conv-root" })
+        #expect(desktopTurn.clientSurface == .antigravity)
+        let cliTurn = try #require(first.turns.first { $0.conversationID == "conv-cli" })
+        #expect(cliTurn.clientSurface == .antigravityCLI)
+
+        // Metadata deduplicated: desktop richer row wins for conv-root, active WAL CLI row parsed,
+        // and non-worktree URI chosen over worktree URI from workspace_uris array!
+        #expect(first.conversationMetadata.count == 3)
+        let rootMeta = try #require(first.conversationMetadata["conv-root"])
+        #expect(rootMeta.title == "Himalaya Desktop Session")
+        #expect(rootMeta.workspaceURI == "file:///workspace/himalaya-repo")
+        #expect(rootMeta.clientSurface == .antigravity)
+
+        let subMeta = try #require(first.conversationMetadata["conv-sub-1"])
+        #expect(subMeta.parentConversationID == "conv-root")
+        #expect(subMeta.nestingDepth == 1)
+        #expect(subMeta.agentName == "core-infra-dev")
+
+        let cliMeta = try #require(first.conversationMetadata["conv-cli"])
+        #expect(cliMeta.title == "CLI Audit Run")
+        #expect(cliMeta.workspaceURI == "file:///workspace/Projects/ColabFleet")
+        #expect(cliMeta.clientSurface == .antigravityCLI)
+
+        // Cache schema version is bumped to 3 and second collect hits cache + preserves contentRevision
+        #expect(AntigravityUsageCollector.cacheSchemaVersion == 3)
+        let cacheData = try Data(contentsOf: cacheURL)
+        let cacheText = String(decoding: cacheData, as: UTF8.self)
+        #expect(cacheText.contains("\"schemaVersion\":3"))
+
+        let second = try await collector.collect()
+        #expect(second.conversationMetadata == first.conversationMetadata)
+        #expect(second.contentRevision == first.contentRevision)
+        #expect(second.cacheHits >= 4) // 1 conv DB + 1 transcript + 2 summary DBs
+    }
+
+    @Test("AntigravityUsageCollector rejects symlinked conversation_summaries.db and degrades gracefully on missing or foreign schema")
+    func conversationSummariesSymlinkAndGracefulDegradation() async throws {
+        let dir = try Self.makeTempDir("conv-summaries-safety")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Symlinked conversation_summaries.db -> rejected non-fatally while turns still collect
+        let symlinkRoot = dir.appendingPathComponent("antigravity", isDirectory: true)
+        let externalDB = dir.appendingPathComponent("external-summaries.db")
+        _ = try Self.createConversationSummariesDB(
+            at: externalDB,
+            walMode: false,
+            rows: [
+                (id: "conv-sym", title: "Should Be Rejected", workspaceURIs: #"["file:///tmp/repo"]"#, parentID: nil, nestingDepth: 0, agentName: nil, lastModifiedTime: nil, appDataDir: "antigravity")
+            ]
+        )
+        try FileManager.default.createDirectory(at: symlinkRoot, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symlinkRoot.appendingPathComponent("conversation_summaries.db"),
+            withDestinationURL: externalDB
+        )
+        let symTranscript = symlinkRoot.appendingPathComponent("brain/conv-sym/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: symTranscript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let line = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon","input_tokens":1000,"output_tokens":200}"# + "\n"
+        try Data(line.utf8).write(to: symTranscript)
+
+        let symCollector = AntigravityUsageCollector(roots: [symlinkRoot], cacheFileURL: nil)
+        let symResult = try await symCollector.collect()
+        #expect(symResult.turns.count == 1)
+        #expect(symResult.conversationMetadata.isEmpty)
+
+        // 2. Foreign schema conversation_summaries.db -> non-fatal graceful empty metadata
+        let foreignRoot = dir.appendingPathComponent("antigravity-ide", isDirectory: true)
+        try FileManager.default.createDirectory(at: foreignRoot, withIntermediateDirectories: true)
+        let foreignDBURL = foreignRoot.appendingPathComponent("conversation_summaries.db")
+        let foreignDB = try Self.openWritableDB(at: foreignDBURL)
+        try Self.execSQL(foreignDB, "CREATE TABLE unrelated_table (id INTEGER PRIMARY KEY, val TEXT);")
+        sqlite3_close(foreignDB)
+
+        let foreignTranscript = foreignRoot.appendingPathComponent("brain/conv-ide/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: foreignTranscript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(line.utf8).write(to: foreignTranscript)
+
+        let foreignCollector = AntigravityUsageCollector(roots: [foreignRoot], cacheFileURL: nil)
+        let foreignResult = try await foreignCollector.collect()
+        #expect(foreignResult.turns.count == 1)
+        #expect(foreignResult.turns[0].clientSurface == .antigravityIDE)
+        #expect(foreignResult.conversationMetadata.isEmpty)
+
+        // 3. Truncated / corrupted conversation_summaries.db -> non-fatal graceful degradation
+        let corruptRoot = dir.appendingPathComponent("antigravity-acp", isDirectory: true)
+        try FileManager.default.createDirectory(at: corruptRoot, withIntermediateDirectories: true)
+        let corruptDBURL = corruptRoot.appendingPathComponent("conversation_summaries.db")
+        try Data("SQLite format 3\0corrupt-truncated-header".utf8).write(to: corruptDBURL)
+        let corruptTranscript = corruptRoot.appendingPathComponent("brain/conv-acp/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: corruptTranscript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(line.utf8).write(to: corruptTranscript)
+
+        let corruptCollector = AntigravityUsageCollector(roots: [corruptRoot], cacheFileURL: nil)
+        let corruptResult = try await corruptCollector.collect()
+        #expect(corruptResult.turns.count == 1)
+        #expect(corruptResult.turns[0].clientSurface == .antigravityACP)
+        #expect(corruptResult.conversationMetadata.isEmpty)
+
+        // 4. Busy / exclusive-locked WAL conversation_summaries.db -> skips cleanly, preserves cached metadata & turns
+        let busyRoot = dir.appendingPathComponent("antigravity-cli", isDirectory: true)
+        let busySummaryURL = busyRoot.appendingPathComponent("conversation_summaries.db")
+        let busyCacheURL = dir.appendingPathComponent("busy-summary-cache.json")
+        let busyTranscript = busyRoot.appendingPathComponent("brain/conv-busy/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: busyTranscript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(line.utf8).write(to: busyTranscript)
+
+        let writer = try #require(
+            try Self.createConversationSummariesDB(
+                at: busySummaryURL,
+                walMode: true,
+                rows: [
+                    (
+                        id: "conv-busy",
+                        title: "Cached Before Lock",
+                        workspaceURIs: #"["file:///workspace/BusyRepo"]"#,
+                        parentID: nil,
+                        nestingDepth: 0,
+                        agentName: nil,
+                        lastModifiedTime: "2026-12-01T10:00:00Z",
+                        appDataDir: "antigravity-cli"
+                    )
+                ]
+            )
+        )
+        defer { sqlite3_close(writer) }
+
+        let busyCollector = AntigravityUsageCollector(roots: [busyRoot], cacheFileURL: busyCacheURL)
+        let warmed = try await busyCollector.collect()
+        #expect(warmed.conversationMetadata["conv-busy"]?.title == "Cached Before Lock")
+
+        // Mutate WAL under an uncommitted EXCLUSIVE transaction so reader hits SQLITE_BUSY/LOCKED
+        try Self.execSQL(writer, "BEGIN EXCLUSIVE;")
+        try Self.execSQL(
+            writer,
+            "UPDATE conversation_summaries SET title = 'Uncommitted Exclusive' WHERE conversation_id = 'conv-busy';"
+        )
+        defer { _ = try? Self.execSQL(writer, "ROLLBACK;") }
+
+        let duringBusy = try await busyCollector.collect()
+        #expect(duringBusy.turns.count == 1)
+        #expect(duringBusy.conversationMetadata["conv-busy"]?.title == "Cached Before Lock")
+    }
+
+    @Test("Adversarial SQLite collector fuzz: symlink loop, 0-byte/random-garbage DB, missing columns, NULL fields, malformed workspace JSON, extreme nesting_depth (-5 & 999999), and parent cycles")
+    func testHostileSQLiteConversationSummariesFuzz() async throws {
+        let dir = try Self.makeTempDir("hostile-sqlite-fuzz")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let line = #"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-neon-xhigh","input_tokens":2000,"output_tokens":300,"cache_read_tokens":5000}"# + "\n"
+
+        // 1. Symlink loop (loop-a -> loop-b -> loop-a) at conversation_summaries.db
+        let loopRoot = dir.appendingPathComponent("loop-root/antigravity", isDirectory: true)
+        try FileManager.default.createDirectory(at: loopRoot, withIntermediateDirectories: true)
+        let loopA = loopRoot.appendingPathComponent("conversation_summaries.db")
+        let loopB = loopRoot.appendingPathComponent("loop-target.db")
+        try FileManager.default.createSymbolicLink(at: loopA, withDestinationURL: loopB)
+        try FileManager.default.createSymbolicLink(at: loopB, withDestinationURL: loopA)
+        let loopTranscript = loopRoot.appendingPathComponent("brain/conv-loop/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: loopTranscript.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(line.utf8).write(to: loopTranscript)
+
+        let loopResult = try await AntigravityUsageCollector(roots: [loopRoot], cacheFileURL: nil).collect()
+        #expect(loopResult.turns.count == 1)
+        #expect(loopResult.conversationMetadata.isEmpty)
+
+        // 2. 0-byte empty file and random garbage bytes at conversation_summaries.db
+        for (name, payload) in [("zero", Data()), ("garbage", Data((0..<4096).map { UInt8(($0 * 37 + 13) & 0xFF) }))] {
+            let root = dir.appendingPathComponent("\(name)-root/antigravity-cli", isDirectory: true)
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try payload.write(to: root.appendingPathComponent("conversation_summaries.db"))
+            let tr = root.appendingPathComponent("brain/conv-\(name)/.system_generated/logs/transcript.jsonl")
+            try FileManager.default.createDirectory(at: tr.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(line.utf8).write(to: tr)
+
+            let res = try await AntigravityUsageCollector(roots: [root], cacheFileURL: nil).collect()
+            #expect(res.turns.count == 1)
+            #expect(res.conversationMetadata.isEmpty)
+        }
+
+        // 3. Minimal missing-columns schema: ONLY `conversation_id` column exists
+        let minimalRoot = dir.appendingPathComponent("minimal-root/antigravity-ide", isDirectory: true)
+        try FileManager.default.createDirectory(at: minimalRoot, withIntermediateDirectories: true)
+        let minDBURL = minimalRoot.appendingPathComponent("conversation_summaries.db")
+        let minDB = try Self.openWritableDB(at: minDBURL)
+        try Self.execSQL(minDB, "CREATE TABLE conversation_summaries (conversation_id TEXT);")
+        try Self.execSQL(minDB, "INSERT INTO conversation_summaries (conversation_id) VALUES ('conv-min'), (NULL);")
+        sqlite3_close(minDB)
+        let minTr = minimalRoot.appendingPathComponent("brain/conv-min/.system_generated/logs/transcript.jsonl")
+        try FileManager.default.createDirectory(at: minTr.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try Data(line.utf8).write(to: minTr)
+
+        let minRes = try await AntigravityUsageCollector(roots: [minimalRoot], cacheFileURL: nil).collect()
+        #expect(minRes.turns.count == 1)
+        let minMeta = try #require(minRes.conversationMetadata["conv-min"])
+        #expect(minMeta.title == nil)
+        #expect(minMeta.workspaceURI == nil)
+        #expect(minMeta.nestingDepth == 0)
+        #expect(minMeta.clientSurface == .antigravityIDE)
+
+        // 4. Hostile valid SQLite rows: NULLs, malformed workspace JSON, negative & huge nesting_depth, self-loop & 3-cycle
+        let hostileRoot = dir.appendingPathComponent("hostile-root/antigravity", isDirectory: true)
+        try FileManager.default.createDirectory(at: hostileRoot, withIntermediateDirectories: true)
+        let hostileDBURL = hostileRoot.appendingPathComponent("conversation_summaries.db")
+        let hostileDB = try Self.createConversationSummariesDB(
+            at: hostileDBURL,
+            walMode: false,
+            rows: [
+                (
+                    id: "self-cyc",
+                    title: nil,
+                    workspaceURIs: "{not-valid-json",
+                    parentID: "self-cyc",
+                    nestingDepth: -5,
+                    agentName: nil,
+                    lastModifiedTime: nil,
+                    appDataDir: nil
+                ),
+                (
+                    id: "cyc-1",
+                    title: "Cycle 1",
+                    workspaceURIs: "[123, null, \"\"]",
+                    parentID: "cyc-2",
+                    nestingDepth: 999_999,
+                    agentName: "worker-cyc",
+                    lastModifiedTime: "2026-12-01T10:00:00Z",
+                    appDataDir: "antigravity"
+                ),
+                (
+                    id: "cyc-2",
+                    title: "Cycle 2",
+                    workspaceURIs: #"["file:///workspace/CycleRepo"]"#,
+                    parentID: "cyc-3",
+                    nestingDepth: 2,
+                    agentName: nil,
+                    lastModifiedTime: "2026-12-01T10:00:00Z",
+                    appDataDir: "antigravity"
+                ),
+                (
+                    id: "cyc-3",
+                    title: nil,
+                    workspaceURIs: nil,
+                    parentID: "cyc-1",
+                    nestingDepth: -999,
+                    agentName: nil,
+                    lastModifiedTime: nil,
+                    appDataDir: nil
+                )
+            ]
+        )
+        if let hostileDB { sqlite3_close(hostileDB) }
+
+        for conv in ["self-cyc", "cyc-1", "cyc-2", "cyc-3"] {
+            let tr = hostileRoot.appendingPathComponent("brain/\(conv)/.system_generated/logs/transcript.jsonl")
+            try FileManager.default.createDirectory(at: tr.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(line.utf8).write(to: tr)
+        }
+
+        let hostileRes = try await AntigravityUsageCollector(roots: [hostileRoot], cacheFileURL: nil).collect()
+        #expect(hostileRes.turns.count == 4)
+        #expect(hostileRes.conversationMetadata["self-cyc"]?.nestingDepth == 0)
+        #expect(hostileRes.conversationMetadata["self-cyc"]?.workspaceURI == nil)
+        #expect(hostileRes.conversationMetadata["cyc-1"]?.nestingDepth == 64)
+        #expect(hostileRes.conversationMetadata["cyc-3"]?.nestingDepth == 0)
+
+        // End-to-end aggregation over hostile cyclic metadata terminates cleanly & preserves conservation
+        let snap = UsageAggregator.aggregate(
+            turns: hostileRes.turns,
+            catalog: BundledPricingSnapshot.defaultCatalog,
+            timeRange: .all,
+            now: Date(timeIntervalSince1970: 1_796_126_400),
+            conversationMetadata: hostileRes.conversationMetadata
+        )
+        #expect(snap.totalRequests == 4)
+        #expect(snap.sessionTrees.count == 2) // "self-cyc" + collapsed 3-cycle rooted at "cyc-1"
+        #expect(snap.workspaces.reduce(0) { $0 + $1.requestCount } == 4)
+        #expect(snap.effortTiers.reduce(0) { $0 + $1.requestCount } == 4)
+        #expect(snap.clientSurfaces.reduce(0) { $0 + $1.requestCount } == 4)
+    }
 }

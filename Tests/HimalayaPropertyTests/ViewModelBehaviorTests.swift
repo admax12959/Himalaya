@@ -2322,4 +2322,762 @@ struct ViewModelBehaviorTests {
         #expect(pathViewSrc.contains("hoveredHopNumber: hoveredPublicHopNumber"))
         #expect(!pathViewSrc.contains("hoverFocusTask"), "Table row hover must NOT schedule focusCamera")
     }
+    // MARK: - 8. Usage P1 Spatial Analytics (Tab Migration, Metadata Wiring, Sheet Mutex, Workspace Pill, Scatter & FinOps)
+
+    @Test("UsageViewTab Codable decodes overview/sessions/requests and falls back legacy 'models' or unknown strings to .overview")
+    func usageViewTabCodableFallback() throws {
+        let decoder = JSONDecoder()
+        let encoder = JSONEncoder()
+
+        #expect(try decoder.decode(UsageViewTab.self, from: Data("\"overview\"".utf8)) == .overview)
+        #expect(try decoder.decode(UsageViewTab.self, from: Data("\"sessions\"".utf8)) == .sessions)
+        #expect(try decoder.decode(UsageViewTab.self, from: Data("\"requests\"".utf8)) == .requests)
+        #expect(try decoder.decode(UsageViewTab.self, from: Data("\"models\"".utf8)) == .overview)
+        #expect(try decoder.decode(UsageViewTab.self, from: Data("\"legacy-unknown\"".utf8)) == .overview)
+        #expect(try decoder.decode(UsageViewTab.self, from: Data("\"\"".utf8)) == .overview)
+
+        for tab in UsageViewTab.allCases {
+            let encoded = try encoder.encode(tab)
+            let decoded = try decoder.decode(UsageViewTab.self, from: encoded)
+            #expect(decoded == tab)
+        }
+    }
+
+    @MainActor
+    @Test("UsageViewModel wires conversationMetadata into prepareIndex and preserves session trees & workspaces across range switches")
+    func usageViewModelConversationMetadataWiring() async throws {
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let metadata: [String: UsageConversationMetadata] = [
+            "root-1": UsageConversationMetadata(
+                conversationID: "root-1",
+                title: "Swarm Root Task",
+                workspaceURI: "file:///workspace/Projects/Himalaya",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                agentName: nil,
+                clientSurface: .antigravity
+            ),
+            "sub-1": UsageConversationMetadata(
+                conversationID: "sub-1",
+                title: "Worker Subagent",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/root-1/worker-1",
+                parentConversationID: "root-1",
+                nestingDepth: 1,
+                agentName: "ui-proto-dev",
+                clientSurface: .antigravity
+            )
+        ]
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "root-1",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-3_600),
+                rawModelID: "gemini-4-neon",
+                displayLabel: "Gemini 4 Neon",
+                inputTokens: 20_000,
+                outputTokens: 2_000,
+                thinkingTokens: 800,
+                cacheReadTokens: 100_000,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "sub-1",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-1_800),
+                rawModelID: "claude-opus-4-6-thinking",
+                displayLabel: "Claude Opus 4.6",
+                inputTokens: 30_000,
+                outputTokens: 3_500,
+                thinkingTokens: 1_500,
+                cacheReadTokens: 150_000,
+                clientSurface: .antigravity
+            )
+        ]
+
+        let vm = UsageViewModel(
+            enableIO: true,
+            collector: AntigravityUsageCollector(roots: [], cacheFileURL: nil),
+            pricingService: ModelPricingService(cacheDirectory: nil),
+            overrideReferenceDate: anchor,
+            collectOverride: { _ in
+                UsageCollectionResult(
+                    turns: turns,
+                    scannedDatabases: 1,
+                    scannedTranscripts: 0,
+                    skippedBusyDatabases: 0,
+                    cacheHits: 0,
+                    collectedAt: anchor,
+                    contentRevision: 42,
+                    conversationMetadata: metadata
+                )
+            }
+        )
+        vm.manualRescan()
+        let loaded = await waitUntil(timeoutMs: 2_000) {
+            vm.snapshot.totalRequests == 2
+        }
+        #expect(loaded)
+        #expect(vm.snapshot.hasConversationMetadata == true)
+        #expect(vm.heroMetrics.hasConversationMetadata == true)
+        #expect(vm.snapshot.sessionTrees.count == 1)
+        let firstTree = try #require(vm.snapshot.sessionTrees.first)
+        #expect(firstTree.rootConversationID == "root-1")
+        #expect(firstTree.subagentCount == 1)
+        #expect(vm.snapshot.workspaces.contains(where: { $0.displayName == "Himalaya" }))
+
+        // Reslicing to 24H and All preserves conversationMetadata
+        vm.selectRangePreset(.last24h)
+        #expect(vm.snapshot.hasConversationMetadata == true)
+        #expect(vm.snapshot.sessionTrees.count == 1)
+        #expect(vm.snapshot.sessionTrees.first?.subagentCount == 1)
+
+        vm.selectRangePreset(.all)
+        #expect(vm.snapshot.hasConversationMetadata == true)
+        #expect(vm.snapshot.sessionTrees.count == 1)
+    }
+
+    @MainActor
+    @Test("UsageViewModel enforces UsageNavigationMachine enum sheet mutual exclusion, workspace filter pill, cached snapshots, and live filtered summary")
+    func usageViewModelSheetMutexAndWorkspacePill() throws {
+        let sample = UsageAggregateSnapshot.smokeSample
+        let vm = UsageViewModel(
+            enableIO: false,
+            overrideSnapshot: sample,
+            overrideReferenceDate: sample.generatedAt
+        )
+        let l10n = L10n(.zhHans)
+        #expect(vm.activeTab == .overview)
+        #expect(vm.navigationMachine.activeTab == .overview)
+        #expect(vm.inspectionTarget == nil)
+
+        let firstSession = try #require(sample.sessionTrees.first)
+        let firstReq = try #require(sample.requests.first)
+
+        // Open session sheet -> single enum target guarantees inspectedRequestKey is nil
+        vm.inspectSession(firstSession.rootConversationID)
+        #expect(vm.inspectionTarget == .session(rootConversationID: firstSession.rootConversationID))
+        #expect(vm.inspectedSessionID == firstSession.rootConversationID)
+        #expect(vm.inspectedSession?.rootConversationID == firstSession.rootConversationID)
+        #expect(vm.inspectedRequestKey == nil)
+
+        // Open request sheet -> replaces enum target atomically
+        vm.inspectRequest(firstReq.turnKey)
+        #expect(vm.inspectionTarget == .request(turnKey: firstReq.turnKey))
+        #expect(vm.inspectedRequestKey == firstReq.turnKey)
+        #expect(vm.inspectedSessionID == nil)
+
+        // Setting inspectedSessionID directly replaces request target
+        vm.inspectedSessionID = firstSession.rootConversationID
+        #expect(vm.inspectionTarget == .session(rootConversationID: firstSession.rootConversationID))
+        #expect(vm.inspectedRequestKey == nil)
+
+        vm.dismissInspection()
+        #expect(vm.inspectionTarget == nil)
+
+        // Precomputed workspace row snapshots are cached and non-empty
+        let wsRows1 = vm.workspaceRowSnapshots(l10n: l10n)
+        let wsRows2 = vm.workspaceRowSnapshots(l10n: l10n)
+        #expect(wsRows1 == wsRows2)
+        #expect(wsRows1.count == sample.workspaces.count)
+
+        // Expansion state lives inside navigationMachine
+        vm.toggleSessionExpanded(firstSession.rootConversationID)
+        #expect(vm.expandedSessionIDs.contains(firstSession.rootConversationID))
+        vm.toggleSessionExpanded(firstSession.rootConversationID)
+        #expect(!vm.expandedSessionIDs.contains(firstSession.rootConversationID))
+
+        // Workspace filter pill: drill-down switches to .sessions and updates live filtered summary
+        let fullSessionsSnap = vm.sessionsViewSnapshot(l10n: l10n)
+        #expect(fullSessionsSnap.rows.count >= 3)
+        #expect(fullSessionsSnap.summary.sessionCount == fullSessionsSnap.rows.count)
+
+        let targetWorkspace = try #require(sample.workspaces.first { !$0.isUnassigned })
+        vm.inspectWorkspaceSessions(targetWorkspace.workspaceID)
+        #expect(vm.activeTab == .sessions)
+        #expect(vm.workspaceFilterState == .workspace(id: targetWorkspace.workspaceID, displayName: targetWorkspace.displayName))
+        #expect(vm.selectedWorkspaceFilterDisplayName(l10n: l10n) == targetWorkspace.displayName)
+
+        let filteredSnap = vm.sessionsViewSnapshot(l10n: l10n)
+        #expect(!filteredSnap.rows.isEmpty)
+        #expect(filteredSnap.rows.count < fullSessionsSnap.rows.count)
+        #expect(filteredSnap.summary.sessionCount == filteredSnap.rows.count, "Live filtered summary must match visible filtered rows")
+
+        vm.clearWorkspaceFilter()
+        #expect(vm.workspaceFilterState == .all)
+        #expect(vm.sessionsViewSnapshot(l10n: l10n).rows.count == fullSessionsSnap.rows.count)
+    }
+
+    @MainActor
+    @Test("UsageViewModel snapshot reconciliation atomically clears dangling sheet, workspace filter, and expanded sessions on empty range switch")
+    func usageViewModelNavigationReconciliationOnRangeSwitch() async throws {
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let metadata: [String: UsageConversationMetadata] = [
+            "old-root": UsageConversationMetadata(
+                conversationID: "old-root",
+                title: "Historical Session",
+                workspaceURI: "file:///workspace/Projects/Himalaya",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                agentName: nil,
+                clientSurface: .antigravity
+            ),
+            "old-sub": UsageConversationMetadata(
+                conversationID: "old-sub",
+                title: "Historical Worker",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/old-root/w1",
+                parentConversationID: "old-root",
+                nestingDepth: 1,
+                agentName: "worker",
+                clientSurface: .antigravity
+            )
+        ]
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "old-root",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-3 * 86_400),
+                rawModelID: "gemini-4-neon",
+                displayLabel: "Gemini 4 Neon",
+                inputTokens: 15_000,
+                outputTokens: 1_500,
+                cacheReadTokens: 80_000,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "old-sub",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-3 * 86_400 + 60),
+                rawModelID: "claude-sonnet-4-6",
+                displayLabel: "Claude Sonnet 4.6",
+                inputTokens: 12_000,
+                outputTokens: 1_200,
+                cacheReadTokens: 60_000,
+                clientSurface: .antigravity
+            )
+        ]
+
+        let vm = UsageViewModel(
+            enableIO: true,
+            collector: AntigravityUsageCollector(roots: [], cacheFileURL: nil),
+            pricingService: ModelPricingService(cacheDirectory: nil),
+            overrideReferenceDate: anchor,
+            collectOverride: { _ in
+                UsageCollectionResult(
+                    turns: turns,
+                    scannedDatabases: 1,
+                    scannedTranscripts: 0,
+                    skippedBusyDatabases: 0,
+                    cacheHits: 0,
+                    collectedAt: anchor,
+                    contentRevision: 99,
+                    conversationMetadata: metadata
+                )
+            }
+        )
+        vm.manualRescan()
+        let loaded = await waitUntil(timeoutMs: 2_000) { vm.snapshot.totalRequests == 2 }
+        #expect(loaded)
+
+        let wsID = try #require(vm.snapshot.workspaces.first?.workspaceID)
+        vm.inspectWorkspaceSessions(wsID)
+        vm.toggleSessionExpanded("old-root")
+        vm.inspectSession("old-root")
+        #expect(vm.workspaceFilterState.workspaceID == wsID)
+        #expect(vm.expandedSessionIDs.contains("old-root"))
+        #expect(vm.inspectionTarget == .session(rootConversationID: "old-root"))
+
+        // Switch to 24H (empty window) -> reconciliation MUST atomically clear all three!
+        vm.selectRangePreset(.last24h)
+        #expect(vm.snapshot.totalRequests == 0)
+        #expect(vm.workspaceFilterState == .all, "Dangling workspace filter must clear on empty window")
+        #expect(vm.expandedSessionIDs.isEmpty, "Dangling expanded session IDs must clear on empty window")
+        #expect(vm.inspectionTarget == nil, "Dangling inspection sheet must dismiss on empty window")
+    }
+
+    @MainActor
+    @Test("UsageScatterPlotModel enforces log10 domain, <=4 iso-cost lines, 2000-point outlier-preserving cap, and nearest-neighbor hysteresis")
+    func usageScatterPlotModelAndDownsampling() throws {
+        let sample = UsageAggregateSnapshot.smokeSample
+        let vm = UsageViewModel(
+            enableIO: false,
+            overrideSnapshot: sample,
+            overrideReferenceDate: sample.generatedAt
+        )
+
+        let sessionModel1 = vm.scatterPlotModel(granularity: .session)
+        let sessionModel2 = vm.scatterPlotModel(granularity: .session)
+        #expect(sessionModel1 == sessionModel2)
+        #expect(!sessionModel1.isEmpty)
+        #expect(sessionModel1.xMaxLog - sessionModel1.xMinLog >= 2.0)
+        #expect(sessionModel1.yMaxLog - sessionModel1.yMinLog >= 2.0)
+        #expect(sessionModel1.isoCostLines.count <= UsageScatterPlotModel.maxIsoCostLines)
+        #expect(sessionModel1.hasRedOutliers, "smokeSample >200K outlier must populate red layer")
+
+        // Verify binary-search nearest neighbor hits exact center and respects hysteresis
+        let target = try #require(sessionModel1.pointsSortedByX.first)
+        let plotSize = CGSize(width: 600, height: 260)
+        let inset: CGFloat = 10
+        let cx = round(inset + target.nx * (plotSize.width - inset * 2))
+        let cy = round(inset + (1.0 - target.ny) * (plotSize.height - inset * 2))
+        let hit = sessionModel1.nearestPoint(to: CGPoint(x: cx, y: cy), in: plotSize, currentHoveredID: nil)
+        #expect(hit?.id == target.id)
+        // Hysteresis keeps current point when cursor drifts 15pt away (<= 20pt threshold)
+        let stayed = sessionModel1.nearestPoint(
+            to: CGPoint(x: cx + 15, y: cy),
+            in: plotSize,
+            currentHoveredID: target.id
+        )
+        #expect(stayed?.id == target.id)
+
+        // Request granularity 2,000-point downsampling preserves ALL outliers
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        var manyTurns: [RawUsageTurn] = []
+        manyTurns.reserveCapacity(2_400)
+        for i in 0..<2_395 {
+            manyTurns.append(
+                RawUsageTurn(
+                    conversationID: "bulk-\(i / 20)",
+                    stepIndex: (i % 20) + 1,
+                    timestamp: anchor.addingTimeInterval(-Double(i * 10)),
+                    rawModelID: "gemini-4-hydrogen-tiered-high",
+                    displayLabel: "Gemini 4 Hydrogen",
+                    inputTokens: 12_000,
+                    outputTokens: 1_000,
+                    cacheReadTokens: 80_000
+                )
+            )
+        }
+        // Add 5 explicit >200K long-context outliers at older timestamps
+        for j in 0..<5 {
+            manyTurns.append(
+                RawUsageTurn(
+                    conversationID: "outlier-\(j)",
+                    stepIndex: 1,
+                    timestamp: anchor.addingTimeInterval(-Double(100_000 + j * 100)),
+                    rawModelID: "claude-sonnet-4-5",
+                    displayLabel: "Claude Sonnet 4.5",
+                    inputTokens: 180_000,
+                    outputTokens: 4_000,
+                    cacheReadTokens: 80_000,
+                    cacheWriteTokens: 20_000
+                )
+            )
+        }
+        let bulkSnap = UsageAggregator.aggregate(
+            turns: manyTurns,
+            catalog: BundledPricingSnapshot.defaultCatalog,
+            timeRange: .all,
+            now: anchor
+        )
+        let reqModel = UsageScatterPlotModel.build(from: bulkSnap, granularity: .request)
+        #expect(reqModel.isTruncated == true)
+        #expect(reqModel.rawTotalCount == 2_400)
+        #expect(reqModel.plottedCount == UsageScatterPlotModel.maxRequestPoints)
+        #expect(reqModel.redDots.count == 5, "All 5 >200K outliers must survive 2,000-point request downsampling")
+    }
+
+    @Test("UsageViewModel FinOps ledger & P1 formatters enforce fail-closed unpriced display and zero-ICU formatting")
+    func usageFinOpsLedgerFormatting() {
+        // Fail-closed when unpriced
+        #expect(UsageViewModel.formatSignedCostUSD(Decimal(42), hasPricedData: false) == "—")
+        #expect(UsageViewModel.formatCompactDollarOrZero(Decimal(0), hasPricedData: false) == "—")
+        #expect(UsageViewModel.formatCompactDollarOrZero(Decimal(12), hasPricedData: false) == "—")
+
+        // Signed positive, negative, zero when priced
+        #expect(UsageViewModel.formatSignedCostUSD(Decimal(string: "412.8")!, hasPricedData: true, includeNegativeSign: false) == "$412.80")
+        #expect(UsageViewModel.formatSignedCostUSD(Decimal(string: "-18.5")!, hasPricedData: true, includeNegativeSign: true) == "-$18.50")
+        #expect(UsageViewModel.formatSignedCostUSD(Decimal(string: "-18.5")!, hasPricedData: true, includeNegativeSign: false) == "$18.50")
+        #expect(UsageViewModel.formatSignedCostUSD(Decimal(0), hasPricedData: true) == "$0")
+        #expect(UsageViewModel.formatCompactDollarOrZero(Decimal(0), hasPricedData: true) == "$0")
+        #expect(UsageViewModel.formatCompactDollarOrZero(Decimal(string: "38.2")!, hasPricedData: true) == "$38.20")
+
+        // Amplification & percentages & log ticks
+        #expect(UsageViewModel.formatAmplification(nil) == "—")
+        #expect(UsageViewModel.formatAmplification(0) == "—")
+        #expect(UsageViewModel.formatAmplification(2.44) == "2.4×")
+        #expect(UsageViewModel.formatWholePercent(nil) == "—")
+        #expect(UsageViewModel.formatWholePercent(0.312) == "31%")
+        #expect(UsageViewModel.formatLogTokenTick(4) == "10K")
+        #expect(UsageViewModel.formatLogTokenTick(6) == "1M")
+        #expect(UsageViewModel.formatLogDollarTick(-2) == "$0.01")
+        #expect(UsageViewModel.formatLogDollarTick(1) == "$10")
+        #expect(UsageViewModel.formatIsoCostLabel(0.3) == "$0.3/1M")
+        #expect(UsageViewModel.formatIsoCostLabel(3.0) == "$3/1M")
+    }
+
+    // MARK: - 9. Usage P2 Analytics (4-Lens Attribution, Activity Heatmap, 5h Burn Rate, Structured Export)
+
+    @MainActor
+    @Test("UsageViewModel P2 precomputes cached effort/client attribution rows, 168+91 activity heatmap grids with O(1) lookup, and calibrated 5h burn rate")
+    func usageP2AttributionHeatmapAndBurnRate() throws {
+        let sample = UsageAggregateSnapshot.smokeSample
+        let vm = UsageViewModel(
+            enableIO: false,
+            overrideSnapshot: sample,
+            overrideReferenceDate: sample.generatedAt
+        )
+        let l10n = L10n(.zhHans)
+
+        // 1. 4-lens Attribution navigation + cached effort/client snapshots
+        vm.selectAttributionLens(.effortTiers)
+        #expect(vm.attributionLens == .effortTiers)
+        let effortRows1 = vm.effortRowSnapshots(l10n: l10n)
+        let effortRows2 = vm.effortRowSnapshots(l10n: l10n)
+        #expect(effortRows1 == effortRows2)
+        #expect(effortRows1.count == sample.effortTiers.count)
+        #expect(effortRows1.count >= 4, "smokeSample must populate multiple effort tiers")
+        #expect(effortRows1.first?.showTopDivider == false)
+
+        vm.selectAttributionLens(.clientSurfaces)
+        #expect(vm.attributionLens == .clientSurfaces)
+        let clientRows1 = vm.clientSurfaceRowSnapshots(l10n: l10n)
+        let clientRows2 = vm.clientSurfaceRowSnapshots(l10n: l10n)
+        #expect(clientRows1 == clientRows2)
+        #expect(clientRows1.count == sample.clientSurfaces.count)
+        #expect(clientRows1.count >= 2, "smokeSample must populate multiple client surfaces")
+        if let unknownIndex = clientRows1.firstIndex(where: \.isUnknown) {
+            #expect(unknownIndex == clientRows1.count - 1, "Unknown client surface must always sort last")
+        }
+
+        // 2. Activity Rhythm 2-lens toggle + pre-bucketed 168 matrix & 168 (24-week) calendar cells + O(1) lookup
+        #expect(vm.activityViewMode == .weekdayHour)
+        vm.selectActivityViewMode(.calendar24Weeks)
+        #expect(vm.activityViewMode == .calendar24Weeks)
+        vm.selectActivityViewMode(.weekdayHour)
+        #expect(vm.activityViewMode == .weekdayHour)
+
+        // Codable backward compatibility for legacy "calendar13Weeks" & unknown strings
+        let decoder = JSONDecoder()
+        #expect(try decoder.decode(UsageActivityViewMode.self, from: Data("\"calendar24Weeks\"".utf8)) == .calendar24Weeks)
+        #expect(try decoder.decode(UsageActivityViewMode.self, from: Data("\"calendar13Weeks\"".utf8)) == .calendar24Weeks)
+        #expect(try decoder.decode(UsageActivityViewMode.self, from: Data("\"weekdayHour\"".utf8)) == .weekdayHour)
+        #expect(try decoder.decode(UsageActivityViewMode.self, from: Data("\"future-mode\"".utf8)) == .weekdayHour)
+
+        let heatmap1 = vm.activityHeatmapSnapshot(l10n: l10n)
+        let heatmap2 = vm.activityHeatmapSnapshot(l10n: l10n)
+        #expect(heatmap1 == heatmap2)
+        #expect(heatmap1.hasAnyTimestampedData == true)
+        #expect(heatmap1.matrixReadoutGrid.count == 168)
+        #expect(heatmap1.calendarReadoutGrid.count == 168)
+        #expect(heatmap1.matrixActiveCount > 0)
+        #expect(heatmap1.calendarActiveDays > 0)
+        #expect(heatmap1.matrixSummaryText != nil)
+        #expect(!heatmap1.calendarSummaryText.isEmpty)
+
+        // Every cell across the intensity layers partitions all 168 matrix & 168 calendar coordinates exactly once
+        let matrixCoordCount =
+            heatmap1.matrixEmpty.count
+            + heatmap1.matrixOutside.count
+            + heatmap1.matrixBucket1.count
+            + heatmap1.matrixBucket2.count
+            + heatmap1.matrixBucket3.count
+            + heatmap1.matrixBucket4.count
+        #expect(matrixCoordCount == 168)
+
+        let calCoordCount =
+            heatmap1.calendarEmpty.count
+            + heatmap1.calendarOutside.count
+            + heatmap1.calendarBucket1.count
+            + heatmap1.calendarBucket2.count
+            + heatmap1.calendarBucket3.count
+            + heatmap1.calendarBucket4.count
+        #expect(calCoordCount == 168)
+
+        // O(1) coordinate lookup returns valid cells and nil out-of-bounds
+        let originMatrixCell = try #require(heatmap1.cell(for: .weekdayHour, col: 0, row: 0))
+        #expect(originMatrixCell.col == 0 && originMatrixCell.row == 0)
+        #expect(heatmap1.cell(for: .weekdayHour, col: 24, row: 0) == nil)
+        #expect(heatmap1.cell(for: .weekdayHour, col: -1, row: 0) == nil)
+        let lastCalCell = try #require(heatmap1.cell(for: .calendar24Weeks, col: 23, row: 6))
+        #expect(lastCalCell.col == 23 && lastCalCell.row == 6)
+        #expect(heatmap1.cell(for: .calendar24Weeks, col: 24, row: 0) == nil)
+        #expect(heatmap1.cell(for: .calendar24Weeks, col: -1, row: 0) == nil)
+
+        // smokeSample date consistency: dailyBuckets last date matches calendarEndLabel
+        if let lastBucket = sample.dailyBuckets.last {
+            #expect(heatmap1.calendarEndLabel == String(lastBucket.id.dropFirst(5)))
+        }
+
+        // 3. Passive Rolling 5h Burn Rate on smokeSample is active & calibrated (never fake quota %)
+        if case .active(_, _, let reqCount, let tokensPerHour, _, let baseline) = heatmap1.burnRateState {
+            #expect(reqCount > 0)
+            #expect(tokensPerHour > 0)
+            if case .calibrated(let p90Tokens, let peakTokens, let ratioToP90, _) = baseline {
+                #expect(p90Tokens > 0)
+                #expect(peakTokens >= p90Tokens)
+                #expect(ratioToP90 > 0)
+                let p90Str = UsageViewModel.formatCompactTokens(p90Tokens)
+                let peakStr = UsageViewModel.formatCompactTokens(peakTokens)
+                let calibratedHelpZh = l10n.usageBurnRateCalibratedHelp(p90Tokens: p90Str, peakTokens: peakStr)
+                let calibratedHelpEn = L10n(.en).usageBurnRateCalibratedHelp(p90Tokens: p90Str, peakTokens: peakStr)
+                #expect(calibratedHelpZh.contains(p90Str) && calibratedHelpZh.contains(peakStr))
+                #expect(!calibratedHelpZh.contains("3 个活跃"))
+                #expect(calibratedHelpEn.contains(p90Str) && calibratedHelpEn.contains(peakStr))
+                #expect(!calibratedHelpEn.contains("across 3 active"))
+            } else {
+                Issue.record("Expected calibrated P90 baseline on smokeSample, got \(baseline)")
+            }
+        } else {
+            Issue.record("Expected active 5h burn rate on smokeSample, got \(heatmap1.burnRateState)")
+        }
+    }
+
+    @MainActor
+    @Test("UsageViewModel P2 off-main-actor structured export writes RFC 4180 CSV & JSON atomically and returns exportMachine to .idle")
+    func usageP2OffMainActorAtomicExport() async throws {
+        let sample = UsageAggregateSnapshot.smokeSample
+        let vm = UsageViewModel(
+            enableIO: false,
+            overrideSnapshot: sample,
+            overrideReferenceDate: sample.generatedAt
+        )
+        let l10n = L10n(.en)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-usage-export-test-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Export Requests CSV
+        let reqURL = tempDir.appendingPathComponent("requests.csv")
+        vm.exportUsageData(scope: .requests, format: .csv, to: reqURL, l10n: l10n)
+        let reqFinished = await waitUntil(timeoutMs: 3_000) {
+            !vm.isExporting && FileManager.default.fileExists(atPath: reqURL.path)
+        }
+        #expect(reqFinished)
+        #expect(vm.exportMachine.phase == .idle)
+        let reqCSV = try String(contentsOf: reqURL, encoding: .utf8)
+        let reqLines = reqCSV.split(whereSeparator: \.isNewline)
+        #expect(reqLines.count == sample.requests.count + 1, "Requests CSV must contain header + exact row count")
+        #expect(reqLines.first?.contains("conversation_id") == true)
+
+        // 2. Export Sessions CSV
+        let sessURL = tempDir.appendingPathComponent("sessions.csv")
+        vm.exportUsageData(scope: .sessions, format: .csv, to: sessURL, l10n: l10n)
+        let sessFinished = await waitUntil(timeoutMs: 3_000) {
+            !vm.isExporting && FileManager.default.fileExists(atPath: sessURL.path)
+        }
+        #expect(sessFinished)
+        let sessCSV = try String(contentsOf: sessURL, encoding: .utf8)
+        let sessLines = sessCSV.split(whereSeparator: \.isNewline)
+        #expect(sessLines.count == sample.sessionTrees.count + 1)
+
+        // 3. Export Summary JSON
+        let jsonURL = tempDir.appendingPathComponent("snapshot.json")
+        vm.exportUsageData(scope: .summary, format: .json, to: jsonURL, l10n: l10n)
+        let jsonFinished = await waitUntil(timeoutMs: 3_000) {
+            !vm.isExporting && FileManager.default.fileExists(atPath: jsonURL.path)
+        }
+        #expect(jsonFinished)
+        let jsonData = try Data(contentsOf: jsonURL)
+        let jsonObject = try JSONSerialization.jsonObject(with: jsonData) as? [String: Any]
+        #expect(jsonObject != nil)
+        #expect(jsonObject?["effortTiers"] != nil)
+        #expect(jsonObject?["clientSurfaces"] != nil)
+    }
+
+    // MARK: - 10. Stage 2 Adversarial Geometry, Concurrency & Export Failure Hardening
+
+    @Test("Adversarial geometry torture: heatmap & scatter Shapes and O(1) / binary-search hit-tests survive zero, negative, 1px, NaN, and Inf inputs")
+    func usageAdversarialGeometryTorture() {
+        let hostileRects: [CGRect] = [
+            .zero,
+            CGRect(x: 0, y: 0, width: -10, height: -5),
+            CGRect(x: 0, y: 0, width: 0, height: 120),
+            CGRect(x: 0, y: 0, width: 120, height: 0),
+            CGRect(x: 0, y: 0, width: 0.25, height: 0.25),
+            CGRect(x: 0, y: 0, width: 1, height: 1),
+            CGRect(x: CGFloat.nan, y: 0, width: 100, height: 100),
+            CGRect(x: 0, y: 0, width: CGFloat.nan, height: 100),
+            CGRect(x: 0, y: 0, width: 100, height: CGFloat.infinity),
+            CGRect(x: 0, y: 0, width: -CGFloat.infinity, height: 50)
+        ]
+
+        let mixedCoords: [UsageHeatmapGridCoord] = [
+            UsageHeatmapGridCoord(col: 0, row: 0),
+            UsageHeatmapGridCoord(col: 23, row: 6),
+            UsageHeatmapGridCoord(col: -1, row: 0),
+            UsageHeatmapGridCoord(col: 99, row: 99)
+        ]
+        let heatmapShape = UsageHeatmapCellsShape(
+            coords: mixedCoords,
+            cols: 24,
+            rows: 7,
+            gap: 3,
+            cornerRadius: 2.5
+        )
+        let badGapShape = UsageHeatmapCellsShape(
+            coords: mixedCoords,
+            cols: 24,
+            rows: 7,
+            gap: .nan,
+            cornerRadius: .infinity
+        )
+
+        let mixedDots: [UsageScatterDotGeometry] = [
+            UsageScatterDotGeometry(nx: 0.5, ny: 0.5, diameter: 6),
+            UsageScatterDotGeometry(nx: .nan, ny: 0.5, diameter: 6),
+            UsageScatterDotGeometry(nx: 0.2, ny: .infinity, diameter: 6),
+            UsageScatterDotGeometry(nx: 0.3, ny: 0.4, diameter: -5)
+        ]
+        let dotsShape = UsageScatterDotsShape(dots: mixedDots, inset: 10)
+        let badInsetDotsShape = UsageScatterDotsShape(dots: mixedDots, inset: .nan)
+        let gridShape = UsageScatterHorizontalGridShape(tickFractions: [0.0, 0.5, 1.0, .nan, .infinity], inset: 10)
+        let isoShape = UsageScatterIsoCostLinesShape(
+            lines: [
+                UsageScatterIsoCostLine(ratePerMillion: 1.0, label: "$1/1M", nx1: 0, ny1: 0, nx2: 1, ny2: 1, exitsTop: true),
+                UsageScatterIsoCostLine(ratePerMillion: 3.0, label: "bad", nx1: .nan, ny1: 0, nx2: .infinity, ny2: 1, exitsTop: false)
+            ],
+            inset: 10
+        )
+
+        for rect in hostileRects {
+            let paths = [
+                heatmapShape.path(in: rect),
+                badGapShape.path(in: rect),
+                dotsShape.path(in: rect),
+                badInsetDotsShape.path(in: rect),
+                gridShape.path(in: rect),
+                isoShape.path(in: rect)
+            ]
+            let isValidRect = rect.minX.isFinite && rect.minY.isFinite
+                && rect.width.isFinite && rect.height.isFinite
+                && rect.width > 0 && rect.height > 0
+            for path in paths {
+                if !isValidRect {
+                    #expect(path.isEmpty, "Hostile rect \(rect) must produce an empty Path")
+                } else if !path.isEmpty {
+                    let b = path.boundingRect
+                    #expect(!b.isNull && b.origin.x.isFinite && b.origin.y.isFinite && b.width.isFinite && b.height.isFinite)
+                }
+            }
+            if isValidRect {
+                // Valid shapes on tiny 0.25px / 1px positive rects still produce non-empty finite geometry
+                #expect(!paths[0].isEmpty)
+                #expect(!paths[2].isEmpty)
+                #expect(!paths[4].isEmpty)
+                #expect(!paths[5].isEmpty)
+                // Shapes with NaN gap / NaN inset safely stay empty
+                #expect(paths[1].isEmpty)
+                #expect(paths[3].isEmpty)
+            }
+        }
+
+        // O(1) heatmap hit-test safely returns nil on every invalid/hostile size or pointer location
+        let hostilePoints: [CGPoint] = [
+            CGPoint(x: -1, y: 10),
+            CGPoint(x: 10, y: -1),
+            CGPoint(x: CGFloat.nan, y: 10),
+            CGPoint(x: 10, y: CGFloat.nan),
+            CGPoint(x: CGFloat.infinity, y: 10),
+            CGPoint(x: 10, y: -CGFloat.infinity),
+            CGPoint(x: 500, y: 10)
+        ]
+        let validSize = CGSize(width: 400, height: 130)
+        for pt in hostilePoints {
+            #expect(UsageActivityHeatmapHitTest.cellIndex(location: pt, cols: 24, rows: 7, gap: 3, size: validSize) == nil)
+        }
+        for badSize in [CGSize.zero, CGSize(width: -10, height: 50), CGSize(width: CGFloat.nan, height: 50), CGSize(width: 50, height: CGFloat.infinity)] {
+            #expect(UsageActivityHeatmapHitTest.cellIndex(location: CGPoint(x: 5, y: 5), cols: 24, rows: 7, gap: 3, size: badSize) == nil)
+        }
+        #expect(UsageActivityHeatmapHitTest.cellIndex(location: CGPoint(x: 5, y: 5), cols: 0, rows: 7, gap: 3, size: validSize) == nil)
+        #expect(UsageActivityHeatmapHitTest.cellIndex(location: CGPoint(x: 5, y: 5), cols: 24, rows: 7, gap: -1, size: validSize) == nil)
+        // Valid 1px edge size clamps cleanly into valid cell bounds
+        let tinyHit = UsageActivityHeatmapHitTest.cellIndex(location: CGPoint(x: 0.5, y: 0.5), cols: 24, rows: 7, gap: 0, size: CGSize(width: 1, height: 1))
+        #expect(tinyHit != nil && tinyHit!.col >= 0 && tinyHit!.col < 24 && tinyHit!.row >= 0 && tinyHit!.row < 7)
+
+        // Scatter binary-search hit-test safely returns nil on hostile locations/sizes
+        let scatterModel = UsageScatterPlotModel.build(from: UsageAggregateSnapshot.smokeSample, granularity: .session)
+        for pt in hostilePoints {
+            if !pt.x.isFinite || !pt.y.isFinite {
+                #expect(scatterModel.nearestPoint(to: pt, in: CGSize(width: 600, height: 260), currentHoveredID: nil) == nil)
+            }
+        }
+        for badSize in [CGSize.zero, CGSize(width: 1, height: 1), CGSize(width: -100, height: 200), CGSize(width: CGFloat.nan, height: 200), CGSize(width: CGFloat.infinity, height: 200)] {
+            #expect(scatterModel.nearestPoint(to: CGPoint(x: 50, y: 50), in: badSize, currentHoveredID: nil) == nil)
+        }
+    }
+
+    @MainActor
+    @Test("UsageViewModel P2 export enforces single-flight overlap rejection, generation immunity, mid-export range-switch safety, and unwritable-path rollback")
+    func usageP2ExportConcurrencyAndFailureRollback() async throws {
+        let sample = UsageAggregateSnapshot.smokeSample
+        let vm = UsageViewModel(
+            enableIO: false,
+            overrideSnapshot: sample,
+            overrideReferenceDate: sample.generatedAt
+        )
+        let l10n = L10n(.en)
+        let isolatedToastCenter = HimalayaToastCenter(presentsPanel: false)
+
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-usage-export-adv-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        // 1. Rapid duplicate export attempts: single-flight guard rejects overlapping second export
+        let firstURL = tempDir.appendingPathComponent("first.csv")
+        let duplicateURL = tempDir.appendingPathComponent("duplicate.csv")
+        let firstAccepted = vm.exportUsageData(
+            scope: .requests,
+            format: .csv,
+            to: firstURL,
+            l10n: l10n,
+            toastCenter: isolatedToastCenter
+        )
+        let duplicateAccepted = vm.exportUsageData(
+            scope: .sessions,
+            format: .csv,
+            to: duplicateURL,
+            l10n: l10n,
+            toastCenter: isolatedToastCenter
+        )
+        #expect(firstAccepted == true)
+        #expect(duplicateAccepted == false, "Single-flight guard must reject overlapping export while active")
+        #expect(vm.isExporting == true)
+
+        // 2. Switching time-range preset mid-export must NOT crash or corrupt the in-flight export
+        vm.selectRangePreset(.last24h)
+        let firstDone = await waitUntil(timeoutMs: 3_000) {
+            !vm.isExporting && FileManager.default.fileExists(atPath: firstURL.path)
+        }
+        #expect(firstDone)
+        #expect(vm.exportMachine.phase == .idle)
+        #expect(!FileManager.default.fileExists(atPath: duplicateURL.path), "Rejected duplicate export must never write a file")
+        #expect(isolatedToastCenter.visibleItems.contains { $0.tone == .success })
+
+        // 3. Stale generation completion immunity on UsageExportMachine
+        var machine = UsageExportMachine()
+        let startEffects = machine.transition(.start(scope: .summary, format: .json))
+        guard case .beginExport(let activeGen, _, _) = startEffects.first else {
+            Issue.record("Expected .beginExport effect")
+            return
+        }
+        let staleFinish = machine.transition(.finish(generation: activeGen + 99))
+        let staleFail = machine.transition(.fail(generation: 0))
+        #expect(staleFinish == [.none])
+        #expect(staleFail == [.none])
+        #expect(machine.phase == .running(generation: activeGen, scope: .summary, format: .json))
+
+        // 4. Unwritable target path fails cleanly with rollback to .idle, error toast, and zero half-written files
+        let blockerFile = tempDir.appendingPathComponent("not-a-directory")
+        try Data("blocker".utf8).write(to: blockerFile)
+        let impossibleTarget = blockerFile.appendingPathComponent("nested/export.csv")
+        let failToastCenter = HimalayaToastCenter(presentsPanel: false)
+        let failStarted = vm.exportUsageData(
+            scope: .requests,
+            format: .csv,
+            to: impossibleTarget,
+            l10n: l10n,
+            toastCenter: failToastCenter
+        )
+        #expect(failStarted == true)
+        let failedCleanly = await waitUntil(timeoutMs: 3_000) {
+            !vm.isExporting && !failToastCenter.visibleItems.isEmpty
+        }
+        #expect(failedCleanly)
+        #expect(vm.exportMachine.phase == .idle, "Failed export must always return exportMachine to .idle")
+        #expect(!FileManager.default.fileExists(atPath: impossibleTarget.path))
+        #expect(failToastCenter.visibleItems.contains { $0.tone == .error })
+    }
 }

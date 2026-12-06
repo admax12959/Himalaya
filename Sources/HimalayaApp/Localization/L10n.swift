@@ -1793,6 +1793,656 @@ public struct L10n: Sendable, Equatable {
         )
     }
 
+    // MARK: - Usage P1 Spatial Analytics Strings (FinOps, Scatter, Sessions, Attribution)
+
+    public var usageTabOverviewTitle: String {
+        t(en: "Overview", zhHans: "概览", zhHant: "概覽", ja: "概要", de: "Übersicht")
+    }
+    public var usageTabSessionsTitle: String {
+        t(en: "Sessions", zhHans: "会话", zhHant: "會話", ja: "セッション", de: "Sitzungen")
+    }
+    public var usageTabRequestsShortTitle: String {
+        t(en: "Requests", zhHans: "请求", zhHant: "請求", ja: "リクエスト", de: "Anfragen")
+    }
+
+    public var usageFinOpsCacheNetSavings: String {
+        t(en: "Cache Net Savings", zhHans: "缓存净省", zhHant: "快取淨省", ja: "キャッシュ純節約", de: "Cache-Nettoersparnis")
+    }
+    public var usageFinOpsCacheNetLoss: String {
+        t(en: "Cache Net Loss", zhHans: "缓存净亏", zhHant: "快取淨虧", ja: "キャッシュ純損失", de: "Cache-Nettoverlust")
+    }
+    public var usageFinOpsLongContextSurcharge: String {
+        t(en: "Long-Context Surcharge", zhHans: "长上下文附加", zhHant: "長上下文附加", ja: "長文追加コスト", de: "Langkontext-Aufschlag")
+    }
+    public func usageFinOpsLongContextShare(_ pct: String) -> String {
+        t(en: "\(pct) reqs", zhHans: "\(pct) 请求", zhHant: "\(pct) 請求", ja: "\(pct) 件", de: "\(pct) Anfr.")
+    }
+    public var usageFinOpsThinkingShare: String {
+        t(en: "Thinking / Output", zhHans: "思考占输出", zhHant: "思考佔輸出", ja: "思考比率", de: "Denkanteil")
+    }
+    public var usageFinOpsThinkingUnreportedHelp: String {
+        t(
+            en: "Models in this range did not report thinking tokens.",
+            zhHans: "所选时段模型未上报思考 token",
+            zhHant: "所選時段模型未上報思考 token",
+            ja: "この期間のモデルは思考トークンを報告していません",
+            de: "Modelle in diesem Zeitraum haben keine Thinking-Tokens gemeldet."
+        )
+    }
+    public func usageFinOpsCacheBreakdownHelp(baseline: String, actual: String, fresh: String, read: String, write: String) -> String {
+        t(
+            en: "Uncached prompt baseline \(baseline) vs actual prompt \(actual) (Fresh \(fresh) + Read \(read) + Write \(write)).",
+            zhHans: "无缓存基线输入 \(baseline) vs 实际输入 \(actual)（新增 \(fresh) + 命中 \(read) + 写入 \(write)）。",
+            zhHant: "無快取基線輸入 \(baseline) vs 實際輸入 \(actual)（新增 \(fresh) + 命中 \(read) + 寫入 \(write)）。",
+            ja: "基準入力 \(baseline) 対 実際入力 \(actual)（新規 \(fresh) + 読取 \(read) + 書込 \(write)）。",
+            de: "Ungecachte Basis \(baseline) vs. tatsächlicher Prompt \(actual) (Neu \(fresh) + Lesen \(read) + Schreiben \(write))."
+        )
+    }
+    public func usageFinOpsLongContextActionHelp(count: Int, surcharge: String) -> String {
+        t(
+            en: "\(count) requests exceeded 200K tiered pricing, adding \(surcharge) extra cost. Compacting context ≤200K avoids this surcharge.",
+            zhHans: "共 \(count) 次请求触发 >200K 阶梯价，额外产生 \(surcharge) 附加费用；压缩单次上下文至 ≤200K 可避免加价。",
+            zhHant: "共 \(count) 次請求觸發 >200K 階梯價，額外產生 \(surcharge) 附加費用；壓縮單次上下文至 ≤200K 可避免加價。",
+            ja: "\(count) 件のリクエストが >200K 段階料金となり \(surcharge) の追加コストが発生しました。≤200K に圧縮すると回避できます。",
+            de: "\(count) Anfragen über 200K verursachten \(surcharge) Aufschlag. Kontext ≤200K halten vermeidet diesen Zuschlag."
+        )
+    }
+    public func usageFinOpsThinkingReportedHelp(thinking: String, output: String) -> String {
+        t(
+            en: "Thinking \(thinking) of \(output) total billed output tokens.",
+            zhHans: "思考 \(thinking) / 总计费输出 \(output) tokens（已含在输出中，不重复计费）。",
+            zhHant: "思考 \(thinking) / 總計費輸出 \(output) tokens（已含在輸出中，不重複計費）。",
+            ja: "思考 \(thinking) / 課金出力合計 \(output) トークン。",
+            de: "Thinking \(thinking) von \(output) abgerechneten Output-Tokens."
+        )
+    }
+    public var usageFinOpsHelpTitle: String {
+        t(en: "FinOps Ledger Formulas", zhHans: "FinOps 账本计算口径", zhHant: "FinOps 帳本計算口徑", ja: "FinOps 計算式", de: "FinOps-Berechnungsformeln")
+    }
+    public var usageFinOpsHelpCacheFormula: String {
+        t(
+            en: "Baseline uncached prompt cost minus actual prompt cost (including cache write surcharge). Can be negative when cold writes outweigh reads.",
+            zhHans: "无缓存基线输入成本减去实际输入成本（含缓存写入溢价）；若冷写入多于命中读取，净省可能为负（缓存净亏）。",
+            zhHant: "無快取基線輸入成本減去實際輸入成本（含快取寫入溢價）；若冷寫入多於命中讀取，淨省可能為負。",
+            ja: "キャッシュ無し基準入力コスト − 実際入力コスト（書込割増含む）。書込超過時は負値になります。",
+            de: "Ungecachte Prompt-Basiskosten minus tatsächliche Prompt-Kosten inkl. Cache-Schreibkosten (kann negativ sein)."
+        )
+    }
+    public var usageFinOpsHelpLongContextFormula: String {
+        t(
+            en: "Extra USD incurred by >200K tiered rates above standard ≤200K rates across all long-context turns.",
+            zhHans: "超过 200K 上下文阶梯费率相比标准 ≤200K 费率多产生的附加费用。",
+            zhHant: "超過 200K 上下文階梯費率相比標準 ≤200K 費率多產生的附加費用。",
+            ja: "200K 超の段階料金と標準 ≤200K 料金との差額合計。",
+            de: "Zusatzkosten durch >200K-Tarifstufen gegenüber dem Standardtarif (≤200K)."
+        )
+    }
+    public var usageFinOpsHelpThinkingFormula: String {
+        t(
+            en: "Thinking tokens divided by total billed output tokens (output already includes thinking tokens).",
+            zhHans: "思考 token 占总计费输出 token 的比例（输出已包含思考 token，不重复计费）。",
+            zhHant: "思考 token 佔總計費輸出 token 的比例（輸出已包含思考 token，不重複計費）。",
+            ja: "思考トークン ÷ 課金出力トークン合計（出力に思考トークンを含みます）。",
+            de: "Thinking-Tokens geteilt durch abgerechnete Output-Tokens (Output enthält Thinking bereits)."
+        )
+    }
+
+    public var usageSectionUsageVsCost: String {
+        t(en: "Usage × Cost", zhHans: "用量 × 成本", zhHant: "用量 × 成本", ja: "使用量 × コスト", de: "Nutzung × Kosten")
+    }
+    public var usageScatterIdlePrompt: String {
+        t(en: "Hover to inspect · Click to open details", zhHans: "悬停查看 · 点击打开详情", zhHant: "懸停檢視 · 點擊開啟詳情", ja: "ホバーで確認・クリックで詳細を開く", de: "Zum Prüfen bewegen · Klick für Details")
+    }
+    public var usageScatterGranularitySessions: String {
+        t(en: "Sessions", zhHans: "会话", zhHant: "會話", ja: "セッション", de: "Sitzungen")
+    }
+    public var usageScatterGranularityRequests: String {
+        t(en: "Requests", zhHans: "请求", zhHant: "請求", ja: "リクエスト", de: "Anfragen")
+    }
+    public var usageScatterHelpTitle: String {
+        t(en: "Scatter Encoding", zhHans: "散点编码说明", zhHant: "散點編碼說明", ja: "散布図の見方", de: "Streudiagramm-Codierung")
+    }
+    public var usageScatterHelpDetail: String {
+        t(
+            en: "Log–log axes (Total Tokens × USD). Session dot area scales with request count; diagonal iso-cost lines mark $/1M tokens (cheaper toward bottom-right, pricier toward top-left).",
+            zhHans: "双对数坐标（总 Token × 成本 USD）。会话点面积编码请求数；斜对角参考线为等单价线（$/1M），右下更便宜、左上更贵。",
+            zhHant: "雙對數座標（總 Token × 成本 USD）。會話點面積編碼請求數；斜對角參考線為等單價線（$/1M），右下更便宜、左上更貴。",
+            ja: "両対数軸（総トークン × USD）。セッション点の面積はリクエスト数を表し、対角線は等単価線（$/1M）です。",
+            de: "Log-Log-Achsen (Tokens × USD). Punktfläche entspricht Anfragen; Diagonalen markieren $/1M (günstiger unten rechts)."
+        )
+    }
+    public var usageScatterLegendLongContext: String {
+        t(en: ">200K tier", zhHans: ">200K 档位", zhHant: ">200K 檔位", ja: ">200K 枠", de: ">200K Stufe")
+    }
+    public var usageScatterLegendOtherOutlier: String {
+        t(en: "Cache miss / low yield", zhHans: "缓存未命中 / 低产出", zhHant: "快取未命中 / 低產出", ja: "キャッシュ未命中 / 低効率", de: "Cache-Miss / Niedrigeffizienz")
+    }
+    public func usageScatterTruncatedFootnote(shown: String, total: String) -> String {
+        t(
+            en: "Showing \(shown) / \(total) requests · all outliers included",
+            zhHans: "显示 \(shown) / \(total) 个请求 · 异常点已全部包含",
+            zhHant: "顯示 \(shown) / \(total) 個請求 · 異常點已全部包含",
+            ja: "\(shown) / \(total) 件を表示・異常値はすべて含む",
+            de: "\(shown) / \(total) Anfragen gezeigt · alle Ausreißer enthalten"
+        )
+    }
+    public func usageScatterUnpricedOmitted(_ count: Int) -> String {
+        t(
+            en: "\(count) unpriced omitted",
+            zhHans: "\(count) 个未定价点未显示",
+            zhHant: "\(count) 個未定價點未顯示",
+            ja: "未価格 \(count) 件を除外",
+            de: "\(count) ohne Preis ausgeblendet"
+        )
+    }
+    public var usageScatterEmptyNoData: String {
+        t(en: "No activity in this range", zhHans: "所选时段暂无用量数据", zhHant: "所選時段暫無用量資料", ja: "この期間のデータはありません", de: "Keine Aktivität in diesem Zeitraum")
+    }
+    public var usageScatterEmptyUnpriced: String {
+        t(en: "No priced data to plot", zhHans: "所选时段暂无已定价数据", zhHant: "所選時段暫無已定價資料", ja: "価格付きの表示データがありません", de: "Keine bepreisten Daten für Diagramm")
+    }
+    public var usageScatterEmptyUnpricedMessage: String {
+        t(
+            en: "Pricing rates are unavailable for these turns, so cost coordinates cannot be plotted.",
+            zhHans: "当前记录缺少模型定价，无法计算成本坐标。",
+            zhHant: "目前記錄缺少模型定價，無法計算成本座標。",
+            ja: "モデル単価が見つからないためコスト座標を描画できません。",
+            de: "Für diese Einträge fehlen Modellpreise, daher fehlen Kostenkoordinaten."
+        )
+    }
+    public func usageScatterCacheShort(_ pct: String) -> String {
+        t(en: "Cache \(pct)", zhHans: "缓存 \(pct)", zhHant: "快取 \(pct)", ja: "キャッシュ \(pct)", de: "Cache \(pct)")
+    }
+    public func usageScatterOutlierReason(_ reason: UsageScatterOutlierReason) -> String {
+        switch reason {
+        case .longContextSurcharge:
+            return t(en: ">200K long context", zhHans: ">200K 长上下文", zhHant: ">200K 長上下文", ja: ">200K 長文", de: ">200K Langkontext")
+        case .lowCacheEfficiency:
+            return t(en: "Low cache hit", zhHans: "缓存命中偏低", zhHant: "快取命中偏低", ja: "キャッシュ低命中", de: "Niedrige Cache-Rate")
+        case .highBlendedRate:
+            return t(en: "High $/1M rate", zhHans: "单价偏高", zhHant: "單價偏高", ja: "単価高騰", de: "Hoher $/1M-Preis")
+        case .highAbsoluteCost:
+            return t(en: "High total cost", zhHans: "高总成本", zhHant: "高總成本", ja: "高総コスト", de: "Hohe Gesamtkosten")
+        }
+    }
+    public func usageScatterAccessibilitySummary(count: Int, outlierCount: Int) -> String {
+        t(
+            en: "Usage versus cost log-log scatter plot with \(count) points and \(outlierCount) outliers.",
+            zhHans: "用量与成本双对数散点图，共 \(count) 个数据点，其中 \(outlierCount) 个异常点。",
+            zhHant: "用量與成本雙對數散點圖，共 \(count) 個資料點，其中 \(outlierCount) 個異常點。",
+            ja: "使用量とコストの両対数散布図（\(count) 点、異常値 \(outlierCount) 点）。",
+            de: "Log-Log-Streudiagramm Nutzung gegen Kosten mit \(count) Punkten und \(outlierCount) Ausreißern."
+        )
+    }
+
+    public var usageSectionAttribution: String {
+        t(en: "Attribution", zhHans: "归属", zhHant: "歸屬", ja: "帰属", de: "Zuordnung")
+    }
+    public var usageAttributionLensWorkspaces: String {
+        t(en: "Projects", zhHans: "项目", zhHant: "專案", ja: "プロジェクト", de: "Projekte")
+    }
+    public var usageAttributionLensModels: String {
+        t(en: "Models", zhHans: "模型", zhHant: "模型", ja: "モデル", de: "Modelle")
+    }
+    public var usageColWorkspace: String {
+        t(en: "Project", zhHans: "项目", zhHant: "專案", ja: "プロジェクト", de: "Projekt")
+    }
+    public var usageColSessions: String {
+        t(en: "Sessions", zhHans: "会话", zhHant: "會話", ja: "セッション", de: "Sitzungen")
+    }
+    public var usageColShare: String {
+        t(en: "Share", zhHans: "占比", zhHant: "佔比", ja: "構成比", de: "Anteil")
+    }
+    public var usageColCacheNetSavings: String {
+        t(en: "Cache Net", zhHans: "缓存净省", zhHant: "快取淨省", ja: "キャッシュ純節約", de: "Cache-Netto")
+    }
+    public var usageWorkspaceUnassigned: String {
+        t(en: "Unassigned", zhHans: "未归属", zhHant: "未歸屬", ja: "未割当", de: "Nicht zugeordnet")
+    }
+    public var usageWorkspaceDrillDownHelp: String {
+        t(en: "Filter sessions by this project", zhHans: "切到会话并按此项目筛选", zhHant: "切到會話並按此專案篩選", ja: "このプロジェクトでセッションを絞り込む", de: "Sitzungen nach diesem Projekt filtern")
+    }
+    public var usageWorkspaceFilterClearHelp: String {
+        t(en: "Clear project filter", zhHans: "清除项目筛选", zhHant: "清除專案篩選", ja: "プロジェクトフィルタを解除", de: "Projektfilter zurücksetzen")
+    }
+    public var usageEmptyWorkspaces: String {
+        t(en: "No project attribution in this range", zhHans: "所选时段暂无项目归属数据", zhHant: "所選時段暫無專案歸屬資料", ja: "この期間のプロジェクト帰属はありません", de: "Keine Projektzuordnung in diesem Zeitraum")
+    }
+
+    public func usageSessionsSummary(sessions: String, subagentCostPct: String, medianAmp: String) -> String {
+        t(
+            en: "\(sessions) sessions · Subagents \(subagentCostPct) of cost · Median amp. \(medianAmp)",
+            zhHans: "\(sessions) 个会话 · 子代理占成本 \(subagentCostPct) · 放大中位 \(medianAmp)",
+            zhHant: "\(sessions) 個會話 · 子代理佔成本 \(subagentCostPct) · 放大中位 \(medianAmp)",
+            ja: "\(sessions) セッション・サブエージェント比 \(subagentCostPct)・増幅中央値 \(medianAmp)",
+            de: "\(sessions) Sitzungen · Subagenten \(subagentCostPct) Kosten · Median-Verst. \(medianAmp)"
+        )
+    }
+    public func usageSessionsSummaryNoSubagents(sessions: String) -> String {
+        t(
+            en: "\(sessions) sessions · No subagent delegation",
+            zhHans: "\(sessions) 个会话 · 暂无子代理归并",
+            zhHant: "\(sessions) 個會話 · 暫無子代理歸併",
+            ja: "\(sessions) セッション・サブエージェント委譲なし",
+            de: "\(sessions) Sitzungen · Keine Subagenten"
+        )
+    }
+    public var usageSessionsMetadataUnavailable: String {
+        t(
+            en: "Session metadata unavailable · Subagent rollup disabled",
+            zhHans: "未读取到会话元数据 · 子代理归并不可用",
+            zhHant: "未讀取到會話中繼資料 · 子代理歸併不可用",
+            ja: "セッションメタデータ未取得・サブエージェント集約不可",
+            de: "Sitzungsmetadaten nicht verfügbar · Subagenten-Rollup deaktiviert"
+        )
+    }
+    public var usageSessionSortMenuLabel: String {
+        t(en: "Sort", zhHans: "排序", zhHant: "排序", ja: "並び替え", de: "Sortieren")
+    }
+    public func usageSessionSortOption(_ key: UsageSessionSortKey) -> String {
+        switch key {
+        case .costDescending:
+            return t(en: "By Cost", zhHans: "按成本", zhHant: "按成本", ja: "コスト順", de: "Nach Kosten")
+        case .recentDescending:
+            return t(en: "Most Recent", zhHans: "按最近活跃", zhHant: "按最近活躍", ja: "最新順", de: "Neueste")
+        case .amplificationDescending:
+            return t(en: "By Amplification", zhHans: "按放大倍数", zhHant: "按放大倍數", ja: "増幅率順", de: "Nach Verstärkung")
+        case .tokensDescending:
+            return t(en: "By Tokens", zhHans: "按 Tokens", zhHant: "按 Tokens", ja: "トークン順", de: "Nach Tokens")
+        }
+    }
+    public var usageColAmplification: String {
+        t(en: "Amp.", zhHans: "放大", zhHant: "放大", ja: "増幅", de: "Verst.")
+    }
+    public func usageSessionSubagentCount(_ count: Int) -> String {
+        t(en: "\(count) subagents", zhHans: "\(count) 个子代理", zhHant: "\(count) 個子代理", ja: "サブエージェント \(count)", de: "\(count) Subagenten")
+    }
+    public func usageSessionLongContextHelp(_ count: Int) -> String {
+        t(en: "Includes \(count) >200K requests", zhHans: "含 \(count) 次 >200K 请求", zhHant: "含 \(count) 次 >200K 請求", ja: ">200K リクエスト \(count) 件を含む", de: "Enthält \(count) >200K-Anfragen")
+    }
+    public var usageSessionExpandHelp: String {
+        t(en: "Expand or collapse subagents", zhHans: "展开或收起子代理", zhHant: "展開或收合子代理", ja: "サブエージェントを展開/折畳", de: "Subagenten ein-/ausklappen")
+    }
+    public func usageSessionViewAllSubagents(_ count: Int) -> String {
+        t(en: "View all \(count) subagents ›", zhHans: "查看全部 \(count) 个子代理 ›", zhHant: "檢視全部 \(count) 個子代理 ›", ja: "全 \(count) 件のサブエージェントを表示 ›", de: "Alle \(count) Subagenten anzeigen ›")
+    }
+    public var usageSessionsEmptyFiltered: String {
+        t(en: "No sessions for this project in range", zhHans: "该项目在此时间范围内暂无会话", zhHant: "該專案在此時間範圍內暫無會話", ja: "この期間に該当プロジェクトのセッションはありません", de: "Keine Sitzungen für dieses Projekt im Zeitraum")
+    }
+
+    public var usageRelativeJustNow: String {
+        t(en: "Just now", zhHans: "刚刚", zhHant: "剛剛", ja: "たった今", de: "Gerade eben")
+    }
+    public func usageRelativeMinutesAgo(_ minutes: Int) -> String {
+        t(en: "\(minutes)m ago", zhHans: "\(minutes) 分钟前", zhHant: "\(minutes) 分鐘前", ja: "\(minutes) 分前", de: "vor \(minutes) Min.")
+    }
+    public func usageRelativeHoursAgo(_ hours: Int) -> String {
+        t(en: "\(hours)h ago", zhHans: "\(hours) 小时前", zhHant: "\(hours) 小時前", ja: "\(hours) 時間前", de: "vor \(hours) Std.")
+    }
+    public func usageRelativeDaysAgo(_ days: Int) -> String {
+        t(en: "\(days)d ago", zhHans: "\(days) 天前", zhHant: "\(days) 天前", ja: "\(days) 日前", de: "vor \(days) T.")
+    }
+
+    public var usageSessionSheetTotalCost: String {
+        t(en: "Total Cost", zhHans: "总成本", zhHant: "總成本", ja: "総コスト", de: "Gesamtkosten")
+    }
+    public var usageSessionSheetRootCost: String {
+        t(en: "Root Session", zhHans: "主会话", zhHant: "主會話", ja: "親セッション", de: "Hauptsitzung")
+    }
+    public var usageSessionSheetSubagentCost: String {
+        t(en: "Subagents", zhHans: "子代理", zhHant: "子代理", ja: "サブエージェント", de: "Subagenten")
+    }
+    public var usageSessionSheetAmplification: String {
+        t(en: "Amplification", zhHans: "放大", zhHant: "放大", ja: "増幅率", de: "Verstärkung")
+    }
+    public var usageSessionSheetRequests: String {
+        t(en: "Requests", zhHans: "请求", zhHant: "請求", ja: "リクエスト", de: "Anfragen")
+    }
+    public var usageSessionSheetCacheHit: String {
+        t(en: "Cache Hit", zhHans: "缓存命中", zhHant: "快取命中", ja: "キャッシュ命中", de: "Cache-Rate")
+    }
+    public var usageSessionSheetContextGrowthTitle: String {
+        t(en: "Context Growth", zhHans: "上下文增长", zhHant: "上下文增長", ja: "コンテキスト推移", de: "Kontextwachstum")
+    }
+    public var usageSessionSheetContextReadoutIdle: String {
+        t(en: "Hover step to inspect prompt context", zhHans: "悬停步序查看主会话与子代理上下文", zhHant: "懸停步序檢視主會話與子代理上下文", ja: "ステップにホバーしてコンテキストを確認", de: "Schritt für Prompt-Kontext anfahren")
+    }
+    public func usageSessionSheetLongContextFooter(count: Int, firstStep: Int) -> String {
+        t(
+            en: "\(count) long-context requests · first at step \(firstStep)",
+            zhHans: "长上下文请求 \(count) 次 · 首次在第 \(firstStep) 步",
+            zhHant: "長上下文請求 \(count) 次 · 首次在第 \(firstStep) 步",
+            ja: "長文リクエスト \(count) 件・初回ステップ \(firstStep)",
+            de: "\(count) Langkontext-Anfragen · zuerst bei Schritt \(firstStep)"
+        )
+    }
+    public var usageSessionSheetNoLongContextFooter: String {
+        t(
+            en: "All steps within ≤200K standard context",
+            zhHans: "全部请求均在 ≤200K 标准上下文内",
+            zhHant: "全部請求均在 ≤200K 標準上下文內",
+            ja: "全ステップが ≤200K 標準コンテキスト内",
+            de: "Alle Schritte innerhalb ≤200K Standardkontext"
+        )
+    }
+    public func usageSessionSheetAbove200KFlatRateFooter(peak: String) -> String {
+        t(
+            en: "Peak \(peak) · No >200K surcharge-tier requests",
+            zhHans: "峰值 \(peak) · 无 >200K 超档加价请求",
+            zhHant: "峰值 \(peak) · 無 >200K 超檔加價請求",
+            ja: "ピーク \(peak) ・ >200K 追加課金リクエストなし",
+            de: "Spitze \(peak) · Keine >200K-Aufschlagsanfragen"
+        )
+    }
+    public func usageSessionSheetSubagentsSectionTitle(_ count: Int) -> String {
+        t(en: "Subagents (\(count))", zhHans: "子代理列表 (\(count))", zhHant: "子代理列表 (\(count))", ja: "サブエージェント (\(count))", de: "Subagenten (\(count))")
+    }
+    public var usageSessionSheetCopyID: String {
+        t(en: "Copy Session ID", zhHans: "复制会话 ID", zhHant: "複製會話 ID", ja: "セッション ID をコピー", de: "Sitzungs-ID kopieren")
+    }
+    public var usageSessionSheetIDCopied: String {
+        t(en: "Session ID copied", zhHans: "已复制会话 ID", zhHant: "已複製會話 ID", ja: "セッション ID をコピーしました", de: "Sitzungs-ID kopiert")
+    }
+    public var usageSessionSheetCopySummary: String {
+        t(en: "Copy Summary", zhHans: "复制摘要", zhHant: "複製摘要", ja: "概要をコピー", de: "Zusammenfassung kopieren")
+    }
+    public var usageSessionSheetSummaryCopied: String {
+        t(en: "Session summary copied", zhHans: "已复制会话摘要", zhHant: "已複製會話摘要", ja: "セッション概要をコピーしました", de: "Sitzungszusammenfassung kopiert")
+    }
+    public var usageSessionSheetStepCopied: String {
+        t(en: "Step summary copied", zhHans: "已复制步骤摘要", zhHant: "已複製步驟摘要", ja: "ステップ概要をコピーしました", de: "Schrittzusammenfassung kopiert")
+    }
+    public func usageSessionSheetOutputShort(_ tokens: String) -> String {
+        t(en: "Out \(tokens)", zhHans: "输出 \(tokens)", zhHant: "輸出 \(tokens)", ja: "出力 \(tokens)", de: "Ausg. \(tokens)")
+    }
+    public var usageSessionSheetMainAgentLabel: String {
+        t(en: "Main", zhHans: "主会话", zhHant: "主會話", ja: "メイン", de: "Haupt")
+    }
+    public func usageSessionStepPrefix(_ step: Int) -> String {
+        t(en: "Step \(step)", zhHans: "第 \(step) 步", zhHant: "第 \(step) 步", ja: "ステップ \(step)", de: "Schritt \(step)")
+    }
+    public func usageClientSurfaceLabel(_ surface: UsageClientSurface) -> String {
+        switch surface {
+        case .antigravity: return "Antigravity"
+        case .antigravityCLI: return "Antigravity CLI"
+        case .antigravityIDE: return "Antigravity IDE"
+        case .antigravityACP: return "Antigravity ACP"
+        case .unknown: return t(en: "Unknown Client", zhHans: "未知客户端", zhHant: "未知用戶端", ja: "不明クライアント", de: "Unbekannter Client")
+        }
+    }
+
+    // MARK: - Usage P2 Strings (Effort/Client Lenses, Activity Rhythm, 5h Burn Rate, Structured Export)
+
+    public var usageAttributionLensEffortTiers: String {
+        t(en: "Effort", zhHans: "档位", zhHant: "檔位", ja: "推論強度", de: "Stufe")
+    }
+    public var usageAttributionLensClientSurfaces: String {
+        t(en: "Clients", zhHans: "客户端", zhHant: "用戶端", ja: "クライアント", de: "Clients")
+    }
+    public var usageColEffortTier: String {
+        t(en: "Effort Tier", zhHans: "推理档位", zhHant: "推理檔位", ja: "推論強度", de: "Denkstufe")
+    }
+    public var usageColClientSurface: String {
+        t(en: "Client", zhHans: "客户端", zhHant: "用戶端", ja: "クライアント", de: "Client")
+    }
+    public var usageColThinkingShare: String {
+        t(en: "Thinking", zhHans: "思考占比", zhHant: "思考佔比", ja: "思考比", de: "Denkanteil")
+    }
+    public var usageEmptyEffortTiers: String {
+        t(en: "No effort tier data in this range", zhHans: "所选时段暂无推理档位数据", zhHant: "所選時段暫無推理檔位資料", ja: "この期間の推論強度データはありません", de: "Keine Stufendaten in diesem Zeitraum")
+    }
+    public var usageEmptyClientSurfaces: String {
+        t(en: "No client surface data in this range", zhHans: "所选时段暂无客户端归属数据", zhHant: "所選時段暫無用戶端歸屬資料", ja: "この期間のクライアントデータはありません", de: "Keine Client-Daten in diesem Zeitraum")
+    }
+
+    public var usageSectionActivityRhythm: String {
+        t(en: "Activity Rhythm", zhHans: "活跃节奏", zhHant: "活躍節奏", ja: "稼働リズム", de: "Aktivitätsrhythmus")
+    }
+    public var usageActivityModeWeekdayHour: String {
+        t(en: "Weekday × Hour", zhHans: "星期×小时", zhHant: "星期×小時", ja: "曜日×時刻", de: "Wochentag × Std.")
+    }
+    public var usageActivityModeCalendar24Weeks: String {
+        t(en: "24w Calendar", zhHans: "24 周日历", zhHant: "24 週日曆", ja: "24週カレンダー", de: "24-Wochen-Kalender")
+    }
+    public var usageActivityHelpTitle: String {
+        t(en: "Activity Rhythm & 5h Local Baseline", zhHans: "活跃节奏与近 5h 本地基线", zhHant: "活躍節奏與近 5h 本機基線", ja: "稼働リズムと5時間ローカル基準", de: "Aktivitätsrhythmus & 5h-Lokalbasis")
+    }
+    public var usageActivityHelpDetail: String {
+        t(
+            en: "Color intensity encodes token volume across 4 relative buckets. The 5-hour rolling pace compares your local 5h consumption against your own historical P90 active 5h windows (strictly local telemetry; never guesses server quota caps).",
+            zhHans: "色深分 4 档编码各时段 Token 消耗强度。近 5h 速率仅基于本地历史统计，将当前 5 小时滚动消耗与你自己的历史活跃 5 小时 P90 基线对比，绝不猜测服务端额度上限。",
+            zhHant: "色深分 4 檔編碼各時段 Token 消耗強度。近 5h 速率僅基於本機歷史統計，與自身歷史活躍 5 小時 P90 基線對比，絕不猜測服務端額度上限。",
+            ja: "色の濃さはトークン量の4段階を表します。5時間ペースはローカル履歴のP90基準との比較のみで、サーバー枠を推測しません。",
+            de: "Farbintensität zeigt Token-Volumen in 4 Stufen. Die 5h-Rate vergleicht nur lokal gegen Ihr historisches P90 (keine geschätzten Server-Quoten)."
+        )
+    }
+    public var usageActivityIdlePrompt: String {
+        t(en: "Hover any cell to inspect tokens & cost", zhHans: "悬停格子查看该时段消耗 · 点击锁定", zhHant: "懸停格子檢視該時段消耗 · 點擊鎖定", ja: "セルにホバーして詳細確認・クリックで固定", de: "Zelle anfahren für Details · Klick zum Fixieren")
+    }
+    public func usageActivityWeekdayShort(_ weekdayIndex: Int) -> String {
+        switch weekdayIndex {
+        case 0: return t(en: "Mon", zhHans: "一", zhHant: "一", ja: "月", de: "Mo")
+        case 1: return t(en: "Tue", zhHans: "二", zhHant: "二", ja: "火", de: "Di")
+        case 2: return t(en: "Wed", zhHans: "三", zhHant: "三", ja: "水", de: "Mi")
+        case 3: return t(en: "Thu", zhHans: "四", zhHant: "四", ja: "木", de: "Do")
+        case 4: return t(en: "Fri", zhHans: "五", zhHant: "五", ja: "金", de: "Fr")
+        case 5: return t(en: "Sat", zhHans: "六", zhHant: "六", ja: "土", de: "Sa")
+        default: return t(en: "Sun", zhHans: "日", zhHant: "日", ja: "日", de: "So")
+        }
+    }
+    public func usageActivityWeekdayFull(_ weekdayIndex: Int) -> String {
+        switch weekdayIndex {
+        case 0: return t(en: "Monday", zhHans: "周一", zhHant: "週一", ja: "月曜", de: "Montag")
+        case 1: return t(en: "Tuesday", zhHans: "周二", zhHant: "週二", ja: "火曜", de: "Dienstag")
+        case 2: return t(en: "Wednesday", zhHans: "周三", zhHant: "週三", ja: "水曜", de: "Mittwoch")
+        case 3: return t(en: "Thursday", zhHans: "周四", zhHant: "週四", ja: "木曜", de: "Donnerstag")
+        case 4: return t(en: "Friday", zhHans: "周五", zhHant: "週五", ja: "金曜", de: "Freitag")
+        case 5: return t(en: "Saturday", zhHans: "周六", zhHant: "週六", ja: "土曜", de: "Samstag")
+        default: return t(en: "Sunday", zhHans: "周日", zhHant: "週日", ja: "日曜", de: "Sonntag")
+        }
+    }
+    public var usageActivityEmptyNoData: String {
+        t(en: "No timestamped activity in this range", zhHans: "所选时段暂无带时间戳的活跃记录", zhHant: "所選時段暫無帶時間戳的活躍記錄", ja: "この期間のタイムスタンプ付き履歴はありません", de: "Keine zeitgestempelte Aktivität in diesem Zeitraum")
+    }
+    public var usageActivityLegendLess: String {
+        t(en: "Less", zhHans: "少", zhHant: "少", ja: "少", de: "Weniger")
+    }
+    public var usageActivityLegendMore: String {
+        t(en: "More", zhHans: "多", zhHant: "多", ja: "多", de: "Mehr")
+    }
+    public func usageActivityCalendarSummary(activeDays: Int, streak: Int, longest: Int) -> String {
+        t(
+            en: "\(activeDays) active days · \(streak)d streak · \(longest)d best",
+            zhHans: "活跃 \(activeDays) 天 · 当前连续 \(streak) 天 · 最长 \(longest) 天",
+            zhHant: "活躍 \(activeDays) 天 · 目前連續 \(streak) 天 · 最長 \(longest) 天",
+            ja: "稼働 \(activeDays) 日・連続 \(streak) 日・最長 \(longest) 日",
+            de: "\(activeDays) aktive Tage · Serie \(streak) T. · Rekord \(longest) T."
+        )
+    }
+    public func usageActivityMatrixSummary(activeCells: Int, peakLabel: String) -> String {
+        t(
+            en: "\(activeCells) active slots · Peak \(peakLabel)",
+            zhHans: "活跃 \(activeCells) 个时段 · 峰值 \(peakLabel)",
+            zhHant: "活躍 \(activeCells) 個時段 · 峰值 \(peakLabel)",
+            ja: "稼働 \(activeCells) 枠・ピーク \(peakLabel)",
+            de: "\(activeCells) aktive Slots · Spitze \(peakLabel)"
+        )
+    }
+    public var usageActivityOutsideWindowNote: String {
+        t(en: "Outside selected range", zhHans: "超出所选时间范围", zhHant: "超出所選時間範圍", ja: "選択期間外", de: "Außerhalb des Zeitraums")
+    }
+    public var usageActivityNoRequestsInSlot: String {
+        t(en: "No requests", zhHans: "无请求", zhHant: "無請求", ja: "リクエストなし", de: "Keine Anfragen")
+    }
+
+    public var usageBurnRateLabel: String {
+        t(en: "5h Pace", zhHans: "近 5h 速率", zhHant: "近 5h 速率", ja: "直近5hペース", de: "5h-Tempo")
+    }
+    public func usageBurnRatePerHour(tokens: String, cost: String) -> String {
+        "\(tokens)/h · \(cost)/h"
+    }
+    public func usageBurnRateRatioToP90(_ ratio: String) -> String {
+        "\(ratio)× P90"
+    }
+    public func usageBurnRateInsufficientHistory(_ observed: Int) -> String {
+        t(
+            en: "Calibrating P90 (\(observed)/3 active 5h windows)",
+            zhHans: "历史窗口不足（\(observed)/3），P90 基线校准中",
+            zhHant: "歷史視窗不足（\(observed)/3），P90 基線校準中",
+            ja: "P90 基準校正中（\(observed)/3 窓）",
+            de: "P90-Kalibrierung (\(observed)/3 aktive 5h-Fenster)"
+        )
+    }
+    public func usageBurnRateQuiet(p90Tokens: String?) -> String {
+        if let p90Tokens {
+            return t(
+                en: "Quiet in last 5h · Local P90 \(p90Tokens) / 5h",
+                zhHans: "近 5h 无活动 · 本地历史 P90 \(p90Tokens) / 5h",
+                zhHant: "近 5h 無活動 · 本機歷史 P90 \(p90Tokens) / 5h",
+                ja: "直近5h活動なし・ローカルP90 \(p90Tokens) / 5h",
+                de: "Keine Aktivität in 5h · Lokales P90 \(p90Tokens) / 5h"
+            )
+        }
+        return t(
+            en: "Quiet in last 5h",
+            zhHans: "近 5h 暂无活动",
+            zhHant: "近 5h 暫無活動",
+            ja: "直近5hの活動なし",
+            de: "Keine Aktivität in den letzten 5h"
+        )
+    }
+    public var usageBurnRateUnavailable: String {
+        t(en: "No local activity history", zhHans: "暂无本地历史节奏数据", zhHant: "暫無本機歷史節奏資料", ja: "ローカル稼働履歴なし", de: "Keine lokale Aktivitätshistorie")
+    }
+    public var usageBurnPaceCalm: String {
+        t(en: "Calm", zhHans: "平稳", zhHant: "平穩", ja: "安定", de: "Ruhig")
+    }
+    public var usageBurnPaceElevated: String {
+        t(en: "Elevated", zhHans: "偏高", zhHant: "偏高", ja: "高め", de: "Erhöht")
+    }
+    public var usageBurnPaceSurge: String {
+        t(en: "Surge", zhHans: "高峰", zhHant: "高峰", ja: "急増", de: "Spitze")
+    }
+    public func usageBurnPaceLabel(_ tier: UsageBurnPaceTier) -> String {
+        switch tier {
+        case .calm: return usageBurnPaceCalm
+        case .elevated: return usageBurnPaceElevated
+        case .surge: return usageBurnPaceSurge
+        }
+    }
+    public func usageEffortTierLabel(_ tier: UsageEffortTier) -> String {
+        switch tier {
+        case .xhigh: return t(en: "XHigh", zhHans: "极高 (XHigh)", zhHant: "極高 (XHigh)", ja: "最高 (XHigh)", de: "Sehr hoch (XHigh)")
+        case .high: return t(en: "High", zhHans: "高 (High)", zhHant: "高 (High)", ja: "高 (High)", de: "Hoch (High)")
+        case .medium: return t(en: "Medium", zhHans: "中 (Medium)", zhHant: "中 (Medium)", ja: "中 (Medium)", de: "Mittel (Medium)")
+        case .low: return t(en: "Low", zhHans: "低 (Low)", zhHant: "低 (Low)", ja: "低 (Low)", de: "Niedrig (Low)")
+        case .standard: return t(en: "Standard", zhHans: "标准 / 默认", zhHant: "標準 / 預設", ja: "標準 / デフォルト", de: "Standard")
+        }
+    }
+
+    public var usageExportRequestsCSV: String {
+        t(en: "Export Requests (CSV)...", zhHans: "导出请求明细 (CSV)...", zhHant: "匯出請求明細 (CSV)...", ja: "リクエスト明細を書き出す (CSV)...", de: "Anfragen exportieren (CSV)...")
+    }
+    public func usageExportRequestsCSVWithCount(_ count: String) -> String {
+        t(en: "Export Requests CSV (\(count))...", zhHans: "导出请求明细 CSV (\(count))...", zhHant: "匯出請求明細 CSV (\(count))...", ja: "リクエスト CSV を書き出す (\(count))...", de: "Anfragen als CSV (\(count))...")
+    }
+    public var usageExportSessionsCSV: String {
+        t(en: "Export Sessions (CSV)...", zhHans: "导出会话树汇总 (CSV)...", zhHant: "匯出會話樹彙總 (CSV)...", ja: "セッション一覧を書き出す (CSV)...", de: "Sitzungen exportieren (CSV)...")
+    }
+    public func usageExportSessionsCSVWithCount(_ count: String) -> String {
+        t(en: "Export Sessions CSV (\(count))...", zhHans: "导出会话树 CSV (\(count))...", zhHant: "匯出會話樹 CSV (\(count))...", ja: "セッション CSV を書き出す (\(count))...", de: "Sitzungen als CSV (\(count))...")
+    }
+    public var usageExportSnapshotJSON: String {
+        t(en: "Export Analytics Snapshot (JSON)...", zhHans: "导出分析快照 (JSON)...", zhHant: "匯出分析快照 (JSON)...", ja: "分析スナップショットを書き出す (JSON)...", de: "Analyse-Snapshot exportieren (JSON)...")
+    }
+    public var usageExportMenuHelp: String {
+        t(en: "Export Usage Data (CSV / JSON)", zhHans: "导出用量数据（CSV / JSON）", zhHant: "匯出用量資料（CSV / JSON）", ja: "使用量データを書き出す（CSV / JSON）", de: "Nutzungsdaten exportieren (CSV / JSON)")
+    }
+    public var usageActivityCellCopied: String {
+        t(en: "Activity cell summary copied", zhHans: "已复制时段活动摘要", zhHant: "已複製時段活動摘要", ja: "時間帯サマリーをコピーしました", de: "Aktivitätszusammenfassung kopiert")
+    }
+    public var usageActivityCopyCellHelp: String {
+        t(en: "Copy selected cell summary", zhHans: "复制当前选中时段摘要", zhHant: "複製目前選取時段摘要", ja: "選択セルの概要をコピー", de: "Ausgewählte Zelle kopieren")
+    }
+    public func usageActivityShareOfPeak(_ pct: String) -> String {
+        t(en: "\(pct) of peak", zhHans: "峰值占比 \(pct)", zhHant: "峰值佔比 \(pct)", ja: "ピーク比 \(pct)", de: "\(pct) vom Peak")
+    }
+    public func usageEffortRowHelp(requests: String, avgTokens: String, thinkingPct: String) -> String {
+        t(
+            en: "\(requests) requests · Avg \(avgTokens) tok/req · Thinking \(thinkingPct) of output",
+            zhHans: "共 \(requests) 次请求 · 均值 \(avgTokens) tok/次 · 思考占输出 \(thinkingPct)",
+            zhHant: "共 \(requests) 次請求 · 均值 \(avgTokens) tok/次 · 思考佔輸出 \(thinkingPct)",
+            ja: "\(requests) 件・平均 \(avgTokens) tok/件・思考比 \(thinkingPct)",
+            de: "\(requests) Anfragen · Ø \(avgTokens) Tok/Anfr. · Denken \(thinkingPct)"
+        )
+    }
+    public func usageClientRowHelp(requests: String, tokenShare: String, costShare: String) -> String {
+        t(
+            en: "\(requests) requests · \(tokenShare) of tokens · \(costShare) of cost",
+            zhHans: "共 \(requests) 次请求 · 占总 Token \(tokenShare) · 占总成本 \(costShare)",
+            zhHant: "共 \(requests) 次請求 · 佔總 Token \(tokenShare) · 佔總成本 \(costShare)",
+            ja: "\(requests) 件・トークン比 \(tokenShare)・コスト比 \(costShare)",
+            de: "\(requests) Anfragen · \(tokenShare) Tokens · \(costShare) Kosten"
+        )
+    }
+    public func usageBurnRateCalibratedHelp(p90Tokens: String, peakTokens: String) -> String {
+        t(
+            en: "Strictly local rolling 5h window compared against your historical local P90 (\(p90Tokens) tokens; historical 5h peak \(peakTokens) tokens). Never fabricates a server quota cap.",
+            zhHans: "纯本地滚动 5 小时窗口统计，与你本地历史活跃 5 小时窗口的 P90（\(p90Tokens) tokens，历史 5h 峰值 \(peakTokens) tokens）对比，绝不虚构服务端配额上限。",
+            zhHant: "純本機滾動 5 小時視窗統計，與本機歷史活躍 5 小時視窗的 P90（\(p90Tokens) tokens，歷史 5h 峰值 \(peakTokens) tokens）對比，絕不虛構服務端配額上限。",
+            ja: "直近5時間のローカル実績をローカル履歴の P90（\(p90Tokens) tokens・5hピーク \(peakTokens) tokens）と比較しています（サーバー上限は推測しません）。",
+            de: "Rein lokales 5h-Fenster im Vergleich zum historischen P90 (\(p90Tokens) Tokens; historisches 5h-Maximum \(peakTokens) Tokens). Keine geschätzte Server-Quote."
+        )
+    }
+    public func usageBurnRateWindowHelp(observedWindows: Int, p90Tokens: String?) -> String {
+        if let p90Tokens {
+            return t(
+                en: "Strictly local rolling 5h window compared against your historical P90 (\(p90Tokens) tokens across \(observedWindows) active 5h windows). Never fabricates a server quota cap.",
+                zhHans: "纯本地滚动 5 小时窗口统计，与你历史 \(observedWindows) 个活跃 5 小时窗口的 P90（\(p90Tokens) tokens）对比，绝不虚构服务端配额上限。",
+                zhHant: "純本機滾動 5 小時視窗統計，與歷史 \(observedWindows) 個活躍 5 小時視窗的 P90（\(p90Tokens) tokens）對比，絕不虛構服務端配額上限。",
+                ja: "直近5時間のローカル実績を過去 \(observedWindows) 窓の P90（\(p90Tokens) tokens）と比較しています（サーバー上限は推測しません）。",
+                de: "Rein lokales 5h-Fenster im Vergleich zum historischen P90 (\(p90Tokens) Tokens aus \(observedWindows) aktiven 5h-Fenstern). Keine geschätzte Server-Quote."
+            )
+        }
+        return t(
+            en: "Strictly local rolling 5h window (\(observedWindows) historical active 5h windows observed; P90 calibrates once ≥3 windows exist). Never fabricates a server quota cap.",
+            zhHans: "纯本地滚动 5 小时窗口统计（当前已观测 \(observedWindows) 个历史活跃 5 小时窗口，满 3 个后启用 P90 基线），绝不虚构服务端配额上限。",
+            zhHant: "純本機滾動 5 小時視窗統計（已觀測 \(observedWindows) 個歷史活躍 5 小時視窗，滿 3 個後啟用 P90 基線），絕不虛構服務端配額上限。",
+            ja: "純ローカル5時間統計（現在 \(observedWindows) 窓観測済み、3窓以上で P90 基準を有効化）。",
+            de: "Rein lokales 5h-Fenster (\(observedWindows) historische 5h-Fenster beobachtet; P90 ab ≥3 Fenstern)."
+        )
+    }
+    public var usageExportingStatus: String {
+        t(en: "Exporting...", zhHans: "正在导出...", zhHant: "正在匯出...", ja: "書き出し中...", de: "Exportiere...")
+    }
+    public func usageExportSuccessToast(filename: String, rows: Int) -> String {
+        t(
+            en: "Exported \(filename) (\(rows) rows)",
+            zhHans: "已导出 \(filename)（\(rows) 条）",
+            zhHant: "已匯出 \(filename)（\(rows) 筆）",
+            ja: "\(filename) を書き出しました（\(rows) 件）",
+            de: "\(filename) exportiert (\(rows) Zeilen)"
+        )
+    }
+    public func usageExportFailureToast(_ detail: String) -> String {
+        t(
+            en: "Export failed: \(detail)",
+            zhHans: "导出失败：\(detail)",
+            zhHant: "匯出失敗：\(detail)",
+            ja: "書き出しに失敗しました：\(detail)",
+            de: "Export fehlgeschlagen: \(detail)"
+        )
+    }
+    public func usageActivityAccessibilitySummary(modeLabel: String, activeCount: Int) -> String {
+        t(
+            en: "\(modeLabel) activity heatmap with \(activeCount) active cells.",
+            zhHans: "\(modeLabel) 活跃度热力图，共 \(activeCount) 个活跃格子。",
+            zhHant: "\(modeLabel) 活躍度熱力圖，共 \(activeCount) 個活躍格子。",
+            ja: "\(modeLabel) アクティビティヒートマップ（稼働 \(activeCount) セル）。",
+            de: "\(modeLabel)-Aktivitäts-Heatmap mit \(activeCount) aktiven Zellen."
+        )
+    }
+
     public func usageSourceTierLabel(_ tier: PricingSourceTier) -> String {
         switch tier {
         case .modelsDev:

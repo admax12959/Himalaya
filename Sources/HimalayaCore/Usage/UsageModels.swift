@@ -57,6 +57,68 @@ public enum UsageTelemetrySource: String, Sendable, Equatable, Hashable, Codable
     case transcriptJSONL
 }
 
+/// Antigravity client surface derived from the actual collector scan root.
+public enum UsageClientSurface: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case antigravity = "antigravity"
+    case antigravityCLI = "antigravity-cli"
+    case antigravityIDE = "antigravity-ide"
+    case antigravityACP = "antigravity-acp"
+    case unknown = "unknown"
+
+    public var id: String { rawValue }
+
+    /// Derives the client surface from a scan root directory basename or `app_data_dir` value.
+    public static func fromRootName(_ raw: String?) -> UsageClientSurface {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return .unknown
+        }
+        let component = URL(fileURLWithPath: trimmed).lastPathComponent.lowercased()
+        switch component {
+        case "antigravity":
+            return .antigravity
+        case "antigravity-cli":
+            return .antigravityCLI
+        case "antigravity-ide":
+            return .antigravityIDE
+        case "antigravity-acp":
+            return .antigravityACP
+        default:
+            return .unknown
+        }
+    }
+}
+
+/// Read-only conversation metadata collected from `<root>/conversation_summaries.db`.
+public struct UsageConversationMetadata: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { conversationID }
+
+    public let conversationID: String
+    public let title: String?
+    public let workspaceURI: String?
+    public let parentConversationID: String?
+    public let nestingDepth: Int
+    public let agentName: String?
+    public let clientSurface: UsageClientSurface
+
+    public init(
+        conversationID: String,
+        title: String? = nil,
+        workspaceURI: String? = nil,
+        parentConversationID: String? = nil,
+        nestingDepth: Int = 0,
+        agentName: String? = nil,
+        clientSurface: UsageClientSurface = .unknown
+    ) {
+        self.conversationID = conversationID
+        self.title = title
+        self.workspaceURI = workspaceURI
+        self.parentConversationID = parentConversationID
+        self.nestingDepth = max(0, nestingDepth)
+        self.agentName = agentName
+        self.clientSurface = clientSurface
+    }
+}
+
 /// Price-free raw usage telemetry turn persisted in the incremental scan cache.
 ///
 /// Pricing and cost calculations are strictly decoupled from raw telemetry so that
@@ -85,6 +147,7 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
     public let hasExplicitCacheFields: Bool
     public let source: UsageTelemetrySource
     public let responseID: String?
+    public let clientSurface: UsageClientSurface?
 
     public init(
         conversationID: String,
@@ -103,7 +166,8 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
         hasNativeTiming: Bool = false,
         hasExplicitCacheFields: Bool = false,
         source: UsageTelemetrySource = .sqliteProtobuf,
-        responseID: String? = nil
+        responseID: String? = nil,
+        clientSurface: UsageClientSurface? = nil
     ) {
         self.conversationID = conversationID
         self.stepIndex = stepIndex
@@ -122,6 +186,7 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
         self.hasExplicitCacheFields = hasExplicitCacheFields
         self.source = source
         self.responseID = responseID
+        self.clientSurface = clientSurface
     }
 
     public var turnKey: TurnKey {
@@ -589,11 +654,19 @@ public enum UsageModelSortKey: String, Sendable, Equatable, Hashable, Codable, C
 }
 
 /// Active sub-view inside the Usage workspace.
+/// Decodes legacy `"models"` and any unknown persisted raw value gracefully to `.overview`.
 public enum UsageViewTab: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case models
+    case overview
+    case sessions
     case requests
 
     public var id: String { rawValue }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.singleValueContainer()
+        let raw = (try? container.decode(String.self)) ?? ""
+        self = UsageViewTab(rawValue: raw) ?? .overview
+    }
 }
 
 /// Timing-availability filter for per-request telemetry inspection.
@@ -657,6 +730,7 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
     public let costBreakdown: TurnCostBreakdown
     public let source: UsageTelemetrySource
     public let responseID: String?
+    public let clientSurface: UsageClientSurface?
 
     public init(
         turnKey: TurnKey,
@@ -684,7 +758,8 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         speedExclusionReason: UsageSpeedExclusionReason?,
         costBreakdown: TurnCostBreakdown,
         source: UsageTelemetrySource,
-        responseID: String?
+        responseID: String?,
+        clientSurface: UsageClientSurface? = nil
     ) {
         self.turnKey = turnKey
         self.timestamp = timestamp
@@ -712,6 +787,7 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         self.costBreakdown = costBreakdown
         self.source = source
         self.responseID = responseID
+        self.clientSurface = clientSurface
     }
 
     public var effectiveDisplayModelID: String {
@@ -927,6 +1003,761 @@ public struct DailyUsageBucket: Sendable, Equatable, Hashable, Codable, Identifi
     }
 }
 
+/// Explicit availability state of read-only `conversation_summaries.db` metadata.
+/// Replaces implicit boolean/empty checks so UI degradation paths are exhaustive and fail-closed.
+public enum UsageMetadataAvailability: Sendable, Equatable, Hashable, Codable {
+    case available(summaryCount: Int)
+    case unavailable
+
+    public var isAvailable: Bool {
+        if case .available = self { return true }
+        return false
+    }
+
+    public var summaryCount: Int {
+        if case .available(let count) = self { return max(0, count) }
+        return 0
+    }
+
+    public static func from(summaryCount: Int) -> UsageMetadataAvailability {
+        summaryCount > 0 ? .available(summaryCount: summaryCount) : .unavailable
+    }
+}
+
+/// Explicit fail-closed pricing coverage state eliminating implicit `pricedRequests == 0` checks.
+public enum UsagePricingCoverageState: Sendable, Equatable, Hashable, Codable {
+    case allPriced
+    case partiallyPriced(pricedCount: Int, unpricedCount: Int)
+    case completelyUnpriced
+    case empty
+
+    public var hasPricedData: Bool {
+        switch self {
+        case .allPriced, .partiallyPriced:
+            return true
+        case .completelyUnpriced, .empty:
+            return false
+        }
+    }
+
+    public static func derive(pricedCount: Int, unpricedCount: Int) -> UsagePricingCoverageState {
+        let priced = max(0, pricedCount)
+        let unpriced = max(0, unpricedCount)
+        if priced == 0 && unpriced == 0 {
+            return .empty
+        }
+        if priced == 0 {
+            return .completelyUnpriced
+        }
+        if unpriced == 0 {
+            return .allPriced
+        }
+        return .partiallyPriced(pricedCount: priced, unpricedCount: unpriced)
+    }
+}
+
+/// FinOps & cache economics summary computed with exact `Decimal` arithmetic.
+public struct UsageFinOpsSummary: Sendable, Equatable, Hashable, Codable {
+    /// Explicit pricing coverage state for fail-closed FinOps ledger display.
+    public let pricingCoverage: UsagePricingCoverageState
+    /// Signed net USD saved by prompt caching:
+    /// baseline uncached prompt cost at each turn's effective input rate minus actual prompt cost
+    /// (`inputUSD + cacheReadUSD + cacheWrite5mUSD + cacheWrite1hUSD`).
+    /// May be negative when cache write overhead outweighs cache read savings.
+    public let cacheNetSavingsUSD: Decimal
+    /// Exact extra USD paid due to `>200K` (above-threshold) tiered rates relative to base-tier rates.
+    public let longContextSurchargeUSD: Decimal
+    /// Count of requests billed under above-threshold (`usedAboveThresholdRates == true`) rates.
+    public let longContextRequestCount: Int
+    /// Share of requests in the active window billed under above-threshold rates (`0...1`).
+    public let longContextRequestShare: Double
+    /// Total reasoning/thinking tokens (already included inside `outputTokens`; never double-billed).
+    public let thinkingTokens: Int64
+    /// Visible non-thinking output tokens (`max(0, totalOutputTokens - thinkingTokens)`).
+    public let visibleOutputTokens: Int64
+    /// Share of total output tokens spent on reasoning/thinking (`nil` when `totalOutputTokens == 0`).
+    public let thinkingShareOfOutput: Double?
+    /// Exact USD itemized across fresh input, output, cache reads, and cache writes (5m + 1h).
+    public let freshInputUSD: Decimal
+    public let outputUSD: Decimal
+    public let cacheReadUSD: Decimal
+    public let cacheWriteUSD: Decimal
+
+    public init(
+        cacheNetSavingsUSD: Decimal = 0,
+        longContextSurchargeUSD: Decimal = 0,
+        longContextRequestCount: Int = 0,
+        longContextRequestShare: Double = 0,
+        thinkingTokens: Int64 = 0,
+        visibleOutputTokens: Int64 = 0,
+        thinkingShareOfOutput: Double? = nil,
+        freshInputUSD: Decimal = 0,
+        outputUSD: Decimal = 0,
+        cacheReadUSD: Decimal = 0,
+        cacheWriteUSD: Decimal = 0,
+        pricingCoverage: UsagePricingCoverageState = .empty
+    ) {
+        self.pricingCoverage = pricingCoverage
+        self.cacheNetSavingsUSD = cacheNetSavingsUSD
+        self.longContextSurchargeUSD = longContextSurchargeUSD
+        self.longContextRequestCount = longContextRequestCount
+        self.longContextRequestShare = longContextRequestShare
+        self.thinkingTokens = thinkingTokens
+        self.visibleOutputTokens = visibleOutputTokens
+        self.thinkingShareOfOutput = thinkingShareOfOutput
+        self.freshInputUSD = freshInputUSD
+        self.outputUSD = outputUSD
+        self.cacheReadUSD = cacheReadUSD
+        self.cacheWriteUSD = cacheWriteUSD
+    }
+
+    public static let empty = UsageFinOpsSummary()
+}
+
+/// Ordered per-step point inside a session tree for context growth & cost curve inspection.
+public struct UsageSessionStepPoint: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { "\(conversationID)#\(stepIndex)" }
+
+    public let conversationID: String
+    public let stepIndex: Int
+    public let timestamp: Date?
+    public let totalPromptTokens: Int64
+    public let outputTokens: Int64
+    public let costUSD: Decimal
+    public let cacheHitRate: Double?
+    public let usedAboveThreshold: Bool
+    public let modelDisplayName: String
+    public let isSubagent: Bool
+    public let agentName: String?
+
+    public init(
+        conversationID: String,
+        stepIndex: Int,
+        timestamp: Date?,
+        totalPromptTokens: Int64,
+        outputTokens: Int64,
+        costUSD: Decimal,
+        cacheHitRate: Double?,
+        usedAboveThreshold: Bool,
+        modelDisplayName: String,
+        isSubagent: Bool,
+        agentName: String? = nil
+    ) {
+        self.conversationID = conversationID
+        self.stepIndex = stepIndex
+        self.timestamp = timestamp
+        self.totalPromptTokens = totalPromptTokens
+        self.outputTokens = outputTokens
+        self.costUSD = costUSD
+        self.cacheHitRate = cacheHitRate
+        self.usedAboveThreshold = usedAboveThreshold
+        self.modelDisplayName = modelDisplayName
+        self.isSubagent = isSubagent
+        self.agentName = agentName
+    }
+}
+
+/// Descendant subagent / Swarm worker node rolled up inside a `UsageSessionTreeSummary`.
+public struct UsageSubagentNode: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { conversationID }
+
+    public let conversationID: String
+    public let agentName: String
+    public let nestingDepth: Int
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let totalCostUSD: Decimal
+    public let cacheHitRate: Double?
+    public let modelsUsed: [String]
+
+    public init(
+        conversationID: String,
+        agentName: String,
+        nestingDepth: Int,
+        requestCount: Int,
+        totalTokens: Int64,
+        totalCostUSD: Decimal,
+        cacheHitRate: Double?,
+        modelsUsed: [String]
+    ) {
+        self.conversationID = conversationID
+        self.agentName = agentName
+        self.nestingDepth = nestingDepth
+        self.requestCount = requestCount
+        self.totalTokens = totalTokens
+        self.totalCostUSD = totalCostUSD
+        self.cacheHitRate = cacheHitRate
+        self.modelsUsed = modelsUsed
+    }
+}
+
+/// Root conversation tree rolling up the root session plus all descendant subagents / Swarm workers.
+public struct UsageSessionTreeSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { rootConversationID }
+
+    public let rootConversationID: String
+    public let title: String
+    public let workspaceName: String
+    public let workspacePath: String?
+    public let clientSurface: UsageClientSurface
+    public let startedAt: Date?
+    public let lastActivityAt: Date?
+    public let activeDurationSeconds: TimeInterval
+    public let requestCount: Int
+    public let rootRequestCount: Int
+    public let subagentCount: Int
+    public let subagentRequestCount: Int
+    public let totalTokens: Int64
+    public let totalPromptTokens: Int64
+    public let totalOutputTokens: Int64
+    public let totalThinkingTokens: Int64
+    public let cacheHitRate: Double?
+    public let totalCostUSD: Decimal
+    public let rootCostUSD: Decimal
+    public let subagentCostUSD: Decimal
+    public let subagentCostShare: Double
+    public let subagentAmplificationRatio: Double?
+    public let longContextRequestCount: Int
+    public let firstLongContextStepIndex: Int?
+    public let maxPromptTokens: Int64
+    public let primaryModelFamilyID: String
+    public let primaryModelName: String
+    public let modelsUsed: [String]
+    public let subagents: [UsageSubagentNode]
+    public let stepTrajectory: [UsageSessionStepPoint]
+
+    public init(
+        rootConversationID: String,
+        title: String,
+        workspaceName: String,
+        workspacePath: String?,
+        clientSurface: UsageClientSurface,
+        startedAt: Date?,
+        lastActivityAt: Date?,
+        activeDurationSeconds: TimeInterval,
+        requestCount: Int,
+        rootRequestCount: Int,
+        subagentCount: Int,
+        subagentRequestCount: Int,
+        totalTokens: Int64,
+        totalPromptTokens: Int64,
+        totalOutputTokens: Int64,
+        totalThinkingTokens: Int64,
+        cacheHitRate: Double?,
+        totalCostUSD: Decimal,
+        rootCostUSD: Decimal,
+        subagentCostUSD: Decimal,
+        subagentCostShare: Double,
+        subagentAmplificationRatio: Double?,
+        longContextRequestCount: Int,
+        firstLongContextStepIndex: Int? = nil,
+        maxPromptTokens: Int64,
+        primaryModelFamilyID: String,
+        primaryModelName: String,
+        modelsUsed: [String],
+        subagents: [UsageSubagentNode],
+        stepTrajectory: [UsageSessionStepPoint]
+    ) {
+        self.rootConversationID = rootConversationID
+        self.title = title
+        self.workspaceName = workspaceName
+        self.workspacePath = workspacePath
+        self.clientSurface = clientSurface
+        self.startedAt = startedAt
+        self.lastActivityAt = lastActivityAt
+        self.activeDurationSeconds = activeDurationSeconds
+        self.requestCount = requestCount
+        self.rootRequestCount = rootRequestCount
+        self.subagentCount = subagentCount
+        self.subagentRequestCount = subagentRequestCount
+        self.totalTokens = totalTokens
+        self.totalPromptTokens = totalPromptTokens
+        self.totalOutputTokens = totalOutputTokens
+        self.totalThinkingTokens = totalThinkingTokens
+        self.cacheHitRate = cacheHitRate
+        self.totalCostUSD = totalCostUSD
+        self.rootCostUSD = rootCostUSD
+        self.subagentCostUSD = subagentCostUSD
+        self.subagentCostShare = subagentCostShare
+        self.subagentAmplificationRatio = subagentAmplificationRatio
+        self.longContextRequestCount = longContextRequestCount
+        self.firstLongContextStepIndex = firstLongContextStepIndex
+        self.maxPromptTokens = maxPromptTokens
+        self.primaryModelFamilyID = primaryModelFamilyID
+        self.primaryModelName = primaryModelName
+        self.modelsUsed = modelsUsed
+        self.subagents = subagents
+        self.stepTrajectory = stepTrajectory
+    }
+}
+
+/// Workspace / project attribution summary with Swarm child worktrees rolled into their root repository.
+public struct UsageWorkspaceSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { workspaceID }
+
+    public let workspaceID: String
+    public let displayName: String
+    public let canonicalPath: String?
+    public let isUnassigned: Bool
+    public let sessionCount: Int
+    public let subagentCount: Int
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let totalCostUSD: Decimal
+    public let cacheHitRate: Double?
+    public let cacheNetSavingsUSD: Decimal
+    public let topModelName: String?
+    public let costShare: Double
+
+    public init(
+        workspaceID: String,
+        displayName: String,
+        canonicalPath: String?,
+        isUnassigned: Bool = false,
+        sessionCount: Int,
+        subagentCount: Int,
+        requestCount: Int,
+        totalTokens: Int64,
+        totalCostUSD: Decimal,
+        cacheHitRate: Double?,
+        cacheNetSavingsUSD: Decimal,
+        topModelName: String?,
+        costShare: Double
+    ) {
+        self.workspaceID = workspaceID
+        self.displayName = displayName
+        self.canonicalPath = canonicalPath
+        self.isUnassigned = isUnassigned
+        self.sessionCount = sessionCount
+        self.subagentCount = subagentCount
+        self.requestCount = requestCount
+        self.totalTokens = totalTokens
+        self.totalCostUSD = totalCostUSD
+        self.cacheHitRate = cacheHitRate
+        self.cacheNetSavingsUSD = cacheNetSavingsUSD
+        self.topModelName = topModelName
+        self.costShare = costShare
+    }
+}
+
+/// Granularity mode for the Usage × Cost scatter plot.
+public enum UsageScatterGranularity: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case session
+    case request
+
+    public var id: String { rawValue }
+}
+
+/// Deterministic statistical classification explaining why a scatter point is flagged as an outlier.
+public enum UsageScatterOutlierReason: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case longContextSurcharge
+    case lowCacheEfficiency
+    case highBlendedRate
+    case highAbsoluteCost
+}
+
+/// Single point in the Usage × Cost scatter / bubble plot (either a root session tree or a request).
+public struct UsageScatterPoint: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let granularity: UsageScatterGranularity
+    public let label: String
+    public let subtitle: String?
+    public let primaryModelFamilyID: String
+    public let primaryModelName: String
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let outputTokens: Int64
+    public let totalPromptTokens: Int64
+    public let totalCostUSD: Double
+    public let blendedUSDPerMillionTokens: Double?
+    public let cacheHitRate: Double?
+    public let usedAboveThreshold: Bool
+    public let isOutlier: Bool
+    public let outlierReason: UsageScatterOutlierReason?
+    public let timestamp: Date?
+    public let conversationID: String
+    public let stepIndex: Int?
+
+    public init(
+        id: String,
+        granularity: UsageScatterGranularity,
+        label: String,
+        subtitle: String?,
+        primaryModelFamilyID: String,
+        primaryModelName: String,
+        requestCount: Int = 1,
+        totalTokens: Int64,
+        outputTokens: Int64,
+        totalPromptTokens: Int64,
+        totalCostUSD: Double,
+        blendedUSDPerMillionTokens: Double?,
+        cacheHitRate: Double?,
+        usedAboveThreshold: Bool,
+        isOutlier: Bool,
+        outlierReason: UsageScatterOutlierReason?,
+        timestamp: Date?,
+        conversationID: String,
+        stepIndex: Int?
+    ) {
+        self.id = id
+        self.granularity = granularity
+        self.label = label
+        self.subtitle = subtitle
+        self.primaryModelFamilyID = primaryModelFamilyID
+        self.primaryModelName = primaryModelName
+        self.requestCount = max(1, requestCount)
+        self.totalTokens = max(0, totalTokens)
+        self.outputTokens = max(0, outputTokens)
+        self.totalPromptTokens = max(0, totalPromptTokens)
+        self.totalCostUSD = (totalCostUSD.isFinite && totalCostUSD >= 0) ? totalCostUSD : 0.0
+        self.blendedUSDPerMillionTokens = blendedUSDPerMillionTokens.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.cacheHitRate = cacheHitRate.flatMap { $0.isFinite ? min(max($0, 0.0), 1.0) : nil }
+        self.usedAboveThreshold = usedAboveThreshold
+        self.isOutlier = isOutlier
+        self.outlierReason = outlierReason
+        self.timestamp = timestamp
+        self.conversationID = conversationID
+        self.stepIndex = stepIndex
+    }
+}
+
+/// Effort tier extracted from Antigravity model identifiers or picker labels.
+/// Never fabricated: models without an explicit effort suffix/tag map to `.standard`.
+public enum UsageEffortTier: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case xhigh
+    case high
+    case medium
+    case low
+    case standard
+
+    public var id: String { rawValue }
+
+    internal var slotIndex: UInt8 {
+        switch self {
+        case .xhigh: return 0
+        case .high: return 1
+        case .medium: return 2
+        case .low: return 3
+        case .standard: return 4
+        }
+    }
+
+    internal static func fromSlotIndex(_ index: UInt8) -> UsageEffortTier {
+        switch index {
+        case 0: return .xhigh
+        case 1: return .high
+        case 2: return .medium
+        case 3: return .low
+        default: return .standard
+        }
+    }
+}
+
+/// Aggregated usage & FinOps attribution summary for a single `UsageEffortTier`.
+public struct UsageEffortSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { tier.rawValue }
+
+    public let tier: UsageEffortTier
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let thinkingTokens: Int64
+    public let cacheReadTokens: Int64
+    public let cacheWriteTokens: Int64
+    public let estimatedCostUSD: Decimal
+    public let cacheNetSavingsUSD: Decimal
+    public let costShare: Double
+    public let tokenShare: Double
+    public let thinkingShareOfOutput: Double?
+    public let longContextRequestCount: Int
+    public let hasPricedTurns: Bool
+
+    public init(
+        tier: UsageEffortTier,
+        requestCount: Int,
+        totalTokens: Int64,
+        inputTokens: Int64,
+        outputTokens: Int64,
+        thinkingTokens: Int64,
+        cacheReadTokens: Int64,
+        cacheWriteTokens: Int64,
+        estimatedCostUSD: Decimal,
+        cacheNetSavingsUSD: Decimal,
+        costShare: Double,
+        tokenShare: Double,
+        thinkingShareOfOutput: Double?,
+        longContextRequestCount: Int,
+        hasPricedTurns: Bool
+    ) {
+        self.tier = tier
+        self.requestCount = requestCount
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.thinkingTokens = thinkingTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.estimatedCostUSD = estimatedCostUSD
+        self.cacheNetSavingsUSD = cacheNetSavingsUSD
+        self.costShare = costShare
+        self.tokenShare = tokenShare
+        self.thinkingShareOfOutput = thinkingShareOfOutput
+        self.longContextRequestCount = longContextRequestCount
+        self.hasPricedTurns = hasPricedTurns
+    }
+}
+
+/// Aggregated usage & FinOps attribution summary for a single `UsageClientSurface`.
+public struct UsageClientSurfaceSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { surface.rawValue }
+
+    public let surface: UsageClientSurface
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let inputTokens: Int64
+    public let outputTokens: Int64
+    public let thinkingTokens: Int64
+    public let cacheReadTokens: Int64
+    public let cacheWriteTokens: Int64
+    public let estimatedCostUSD: Decimal
+    public let cacheNetSavingsUSD: Decimal
+    public let costShare: Double
+    public let tokenShare: Double
+    public let thinkingShareOfOutput: Double?
+    public let longContextRequestCount: Int
+    public let hasPricedTurns: Bool
+
+    public init(
+        surface: UsageClientSurface,
+        requestCount: Int,
+        totalTokens: Int64,
+        inputTokens: Int64,
+        outputTokens: Int64,
+        thinkingTokens: Int64,
+        cacheReadTokens: Int64,
+        cacheWriteTokens: Int64,
+        estimatedCostUSD: Decimal,
+        cacheNetSavingsUSD: Decimal,
+        costShare: Double,
+        tokenShare: Double,
+        thinkingShareOfOutput: Double?,
+        longContextRequestCount: Int,
+        hasPricedTurns: Bool
+    ) {
+        self.surface = surface
+        self.requestCount = requestCount
+        self.totalTokens = totalTokens
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.thinkingTokens = thinkingTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.estimatedCostUSD = estimatedCostUSD
+        self.cacheNetSavingsUSD = cacheNetSavingsUSD
+        self.costShare = costShare
+        self.tokenShare = tokenShare
+        self.thinkingShareOfOutput = thinkingShareOfOutput
+        self.longContextRequestCount = longContextRequestCount
+        self.hasPricedTurns = hasPricedTurns
+    }
+}
+
+/// Explicit total cell state for both 7×24 activity matrix and 13-week calendar heatmaps.
+public enum UsageHeatmapCellState: Sendable, Equatable, Hashable, Codable {
+    case outsideWindow
+    case empty
+    case active(intensityBucket: Int)
+}
+
+/// Single weekday × hour bucket (`weekdayIndex: 0 = Mon ... 6 = Sun`, `hour: 0...23`).
+public struct UsageWeekdayHourCell: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let weekdayIndex: Int
+    public let hour: Int
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let estimatedCostUSD: Decimal
+    public let state: UsageHeatmapCellState
+
+    public init(
+        weekdayIndex: Int,
+        hour: Int,
+        requestCount: Int,
+        totalTokens: Int64,
+        estimatedCostUSD: Decimal,
+        state: UsageHeatmapCellState
+    ) {
+        self.id = "w\(weekdayIndex)-h\(hour)"
+        self.weekdayIndex = weekdayIndex
+        self.hour = hour
+        self.requestCount = requestCount
+        self.totalTokens = totalTokens
+        self.estimatedCostUSD = estimatedCostUSD
+        self.state = state
+    }
+}
+
+/// Complete 7×24 (168-cell) weekday × local-hour activity matrix snapshot.
+public struct UsageActivityMatrixSnapshot: Sendable, Equatable, Hashable, Codable {
+    public let cells: [UsageWeekdayHourCell]
+    public let peakCellID: String?
+    public let maxCellTokens: Int64
+    public let activeCellCount: Int
+    public let timestampedTurnCount: Int
+
+    public init(
+        cells: [UsageWeekdayHourCell],
+        peakCellID: String?,
+        maxCellTokens: Int64,
+        activeCellCount: Int,
+        timestampedTurnCount: Int
+    ) {
+        self.cells = cells
+        self.peakCellID = peakCellID
+        self.maxCellTokens = maxCellTokens
+        self.activeCellCount = activeCellCount
+        self.timestampedTurnCount = timestampedTurnCount
+    }
+
+    public static let empty: UsageActivityMatrixSnapshot = {
+        var cells: [UsageWeekdayHourCell] = []
+        cells.reserveCapacity(168)
+        for weekday in 0..<7 {
+            for hour in 0..<24 {
+                cells.append(
+                    UsageWeekdayHourCell(
+                        weekdayIndex: weekday,
+                        hour: hour,
+                        requestCount: 0,
+                        totalTokens: 0,
+                        estimatedCostUSD: 0,
+                        state: .empty
+                    )
+                )
+            }
+        }
+        return UsageActivityMatrixSnapshot(
+            cells: cells,
+            peakCellID: nil,
+            maxCellTokens: 0,
+            activeCellCount: 0,
+            timestampedTurnCount: 0
+        )
+    }()
+}
+
+/// Single day cell inside the 24-week (168-day) Monday-to-Sunday calendar heatmap.
+public struct UsageCalendarDayCell: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let dayStart: Date
+    public let weekIndex: Int
+    public let weekdayIndex: Int
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let estimatedCostUSD: Decimal
+    public let state: UsageHeatmapCellState
+
+    public init(
+        id: String,
+        dayStart: Date,
+        weekIndex: Int,
+        weekdayIndex: Int,
+        requestCount: Int,
+        totalTokens: Int64,
+        estimatedCostUSD: Decimal,
+        state: UsageHeatmapCellState
+    ) {
+        self.id = id
+        self.dayStart = dayStart
+        self.weekIndex = weekIndex
+        self.weekdayIndex = weekdayIndex
+        self.requestCount = requestCount
+        self.totalTokens = totalTokens
+        self.estimatedCostUSD = estimatedCostUSD
+        self.state = state
+    }
+}
+
+/// Complete 24-week (168-day, 24 cols × 7 rows) Monday-anchored calendar heatmap snapshot.
+public struct UsageCalendarHeatmapSnapshot: Sendable, Equatable, Hashable, Codable {
+    public static let weekCount: Int = 24
+    public static let cellCount: Int = 168
+
+    public let cells: [UsageCalendarDayCell]
+    public let activeDayCount: Int
+    public let currentStreakDays: Int
+    public let longestStreakDays: Int
+    public let peakDayID: String?
+    public let maxDayTokens: Int64
+    public let windowStartDate: Date?
+    /// Exact local civil date (`yyyy-MM-dd`) of the snapshot's `referenceNow` (never a padded future Sunday).
+    public let referenceDayID: String?
+
+    public init(
+        cells: [UsageCalendarDayCell],
+        activeDayCount: Int,
+        currentStreakDays: Int,
+        longestStreakDays: Int,
+        peakDayID: String?,
+        maxDayTokens: Int64,
+        windowStartDate: Date?,
+        referenceDayID: String? = nil
+    ) {
+        self.cells = cells
+        self.activeDayCount = activeDayCount
+        self.currentStreakDays = currentStreakDays
+        self.longestStreakDays = longestStreakDays
+        self.peakDayID = peakDayID
+        self.maxDayTokens = maxDayTokens
+        self.windowStartDate = windowStartDate
+        self.referenceDayID = referenceDayID
+    }
+
+    public static func empty(
+        referenceNow: Date = Date(timeIntervalSince1970: 0),
+        calendar: Calendar = .current
+    ) -> UsageCalendarHeatmapSnapshot {
+        UsageAggregator.buildEmptyCalendarHeatmap(referenceNow: referenceNow, calendar: calendar)
+    }
+
+    public static let empty: UsageCalendarHeatmapSnapshot = {
+        var utc = Calendar(identifier: .gregorian)
+        utc.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
+        return UsageAggregator.buildEmptyCalendarHeatmap(
+            referenceNow: Date(timeIntervalSince1970: 0),
+            calendar: utc
+        )
+    }()
+}
+
+/// Pace classification of current 5-hour burn relative to calibrated local historical P90.
+public enum UsageBurnPaceTier: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case calm
+    case elevated
+    case surge
+}
+
+/// Fail-closed historical calibration state for the passive rolling 5-hour burn rate.
+public enum UsageBurnRateBaseline: Sendable, Equatable, Hashable, Codable {
+    case insufficientHistory(observedWindows: Int)
+    case calibrated(p90Tokens: Int64, peakTokens: Int64, ratioToP90: Double, paceTier: UsageBurnPaceTier)
+}
+
+/// Explicit total state of local-only passive rolling 5-hour burn telemetry (never fabricates server quota caps).
+public enum UsageBurnRateState: Sendable, Equatable, Hashable, Codable {
+    case unavailable
+    case quiet(historicalP90Tokens: Int64?, historicalWindowCount: Int)
+    case active(
+        windowTokens: Int64,
+        windowCostUSD: Decimal,
+        requestCount: Int,
+        tokensPerHour: Int64,
+        costPerHourUSD: Decimal,
+        baseline: UsageBurnRateBaseline
+    )
+}
+
 /// Complete immutable usage aggregation snapshot consumed by UI views and smoke harnesses.
 public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     public let timeRange: UsageTimeRange
@@ -950,6 +1781,27 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     public let dailyBuckets: [DailyUsageBucket]
     public let hourlyBuckets: [HourlyUsageBucket]
     public let requests: [UsageRequestRecord]
+    public let finOps: UsageFinOpsSummary
+    public let sessionTrees: [UsageSessionTreeSummary]
+    public let workspaces: [UsageWorkspaceSummary]
+    public let sessionScatterPoints: [UsageScatterPoint]
+    public let effortTiers: [UsageEffortSummary]
+    public let clientSurfaces: [UsageClientSurfaceSummary]
+    public let activityMatrix: UsageActivityMatrixSnapshot
+    public let calendarHeatmap: UsageCalendarHeatmapSnapshot
+    public let rolling5hBurnRate: UsageBurnRateState
+    /// Explicit availability state of read-only `conversation_summaries.db` metadata.
+    public let metadataAvailability: UsageMetadataAvailability
+
+    /// Pure derived convenience property backed strictly by `metadataAvailability`.
+    public var hasConversationMetadata: Bool {
+        metadataAvailability.isAvailable
+    }
+
+    /// Explicit fail-closed pricing coverage state derived strictly from priced/unpriced request counts.
+    public var pricingCoverage: UsagePricingCoverageState {
+        UsagePricingCoverageState.derive(pricedCount: pricedRequests, unpricedCount: unpricedRequests)
+    }
 
     public init(
         timeRange: UsageTimeRange,
@@ -972,7 +1824,18 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         models: [ModelUsageSummary],
         dailyBuckets: [DailyUsageBucket],
         hourlyBuckets: [HourlyUsageBucket] = [],
-        requests: [UsageRequestRecord] = []
+        requests: [UsageRequestRecord] = [],
+        finOps: UsageFinOpsSummary = .empty,
+        sessionTrees: [UsageSessionTreeSummary] = [],
+        workspaces: [UsageWorkspaceSummary] = [],
+        sessionScatterPoints: [UsageScatterPoint] = [],
+        effortTiers: [UsageEffortSummary] = [],
+        clientSurfaces: [UsageClientSurfaceSummary] = [],
+        activityMatrix: UsageActivityMatrixSnapshot = .empty,
+        calendarHeatmap: UsageCalendarHeatmapSnapshot = .empty,
+        rolling5hBurnRate: UsageBurnRateState = .unavailable,
+        metadataAvailability: UsageMetadataAvailability? = nil,
+        hasConversationMetadata: Bool = false
     ) {
         self.timeRange = timeRange
         self.generatedAt = generatedAt
@@ -995,6 +1858,44 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         self.dailyBuckets = dailyBuckets
         self.hourlyBuckets = hourlyBuckets
         self.requests = requests
+        self.finOps = finOps
+        self.sessionTrees = sessionTrees
+        self.workspaces = workspaces
+        self.sessionScatterPoints = sessionScatterPoints
+        self.effortTiers = effortTiers
+        self.clientSurfaces = clientSurfaces
+        self.activityMatrix = activityMatrix
+        self.calendarHeatmap = calendarHeatmap
+        self.rolling5hBurnRate = rolling5hBurnRate
+        if let metadataAvailability {
+            self.metadataAvailability = metadataAvailability
+        } else if hasConversationMetadata {
+            self.metadataAvailability = .available(summaryCount: max(1, sessionTrees.count))
+        } else {
+            self.metadataAvailability = .unavailable
+        }
+    }
+
+    /// Returns scatter plot points for the requested granularity.
+    /// `.session` returns precomputed `sessionScatterPoints` in O(1); `.request` builds points on demand
+    /// from `requests` enriched with session titles and workspaces from `sessionTrees`.
+    public func scatterPoints(
+        granularity: UsageScatterGranularity,
+        limit: Int? = nil
+    ) -> [UsageScatterPoint] {
+        switch granularity {
+        case .session:
+            if let limit, limit > 0, sessionScatterPoints.count > limit {
+                return UsageAggregator.downsampleScatterPoints(sessionScatterPoints, limit: limit)
+            }
+            return sessionScatterPoints
+        case .request:
+            return UsageAggregator.buildRequestScatterPoints(
+                from: requests,
+                sessionTrees: sessionTrees,
+                limit: limit
+            )
+        }
     }
 
     public var totalCacheWriteTokens: Int64 {
@@ -1024,7 +1925,11 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
 
     public static func empty(
         timeRange: UsageTimeRange = .days7,
-        generatedAt: Date = Date(timeIntervalSince1970: 0)
+        generatedAt: Date = Date(timeIntervalSince1970: 0),
+        calendar: Calendar = .current,
+        rolling5hBurnRate: UsageBurnRateState = .unavailable,
+        metadataAvailability: UsageMetadataAvailability? = nil,
+        hasConversationMetadata: Bool = false
     ) -> UsageAggregateSnapshot {
         UsageAggregateSnapshot(
             timeRange: timeRange,
@@ -1044,22 +1949,127 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
             medianTTFTMs: nil,
             totalCostUSD: 0,
             models: [],
-            dailyBuckets: []
+            dailyBuckets: [],
+            effortTiers: [],
+            clientSurfaces: [],
+            activityMatrix: .empty,
+            calendarHeatmap: UsageCalendarHeatmapSnapshot.empty(referenceNow: generatedAt, calendar: calendar),
+            rolling5hBurnRate: rolling5hBurnRate,
+            metadataAvailability: metadataAvailability,
+            hasConversationMetadata: hasConversationMetadata
         )
     }
 
     /// Deterministic offline sample snapshot for `--gui-smoke` and `SnapshotRenderer` (zero disk/network IO).
+    /// Includes 3 projects (`Himalaya`, `ColabFleet`, `ShaderLab`), a 4-worker Swarm session tree with
+    /// temporary worktrees rolled into `Himalaya`, a `>200K` long-context surcharge outlier, and multi-model turns.
     public static var smokeSample: UsageAggregateSnapshot {
-        // Fixed reference timestamp: 2026-12-01T12:00:00Z
-        let anchor = Date(timeIntervalSince1970: 1_796_126_400)
+        // Fixed deterministic Sunday reference timestamp: 2026-11-29T12:00:00Z
+        // Aligns dailyBuckets (11-23..11-29), 24-week calendarHeatmap end (11-29), activityMatrix,
+        // rolling5hBurnRate, and historical pre-2026-12-01 rateSchedule turns onto ONE anchor date.
+        let anchor = Date(timeIntervalSince1970: 1_795_953_600)
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
 
+        let metadata: [String: UsageConversationMetadata] = [
+            "smoke-swarm-root": UsageConversationMetadata(
+                conversationID: "smoke-swarm-root",
+                title: "Usage FinOps & Scatter Plot Prototype",
+                workspaceURI: "file:///workspace/Projects/Himalaya",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                agentName: nil,
+                clientSurface: .antigravity
+            ),
+            "smoke-swarm-core": UsageConversationMetadata(
+                conversationID: "smoke-swarm-core",
+                title: "Core FinOps & Session Tree Engine",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-core-infra-dev",
+                parentConversationID: "smoke-swarm-root",
+                nestingDepth: 1,
+                agentName: "core-infra-dev",
+                clientSurface: .antigravity
+            ),
+            "smoke-swarm-design": UsageConversationMetadata(
+                conversationID: "smoke-swarm-design",
+                title: "Spatial Design & Motion Spec",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-design-advisor",
+                parentConversationID: "smoke-swarm-root",
+                nestingDepth: 1,
+                agentName: "design-advisor",
+                clientSurface: .antigravity
+            ),
+            "smoke-swarm-ui": UsageConversationMetadata(
+                conversationID: "smoke-swarm-ui",
+                title: "SwiftUI Scatter & Tree Inspector",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-ui-builder",
+                parentConversationID: "smoke-swarm-root",
+                nestingDepth: 1,
+                agentName: "ui-builder",
+                clientSurface: .antigravity
+            ),
+            "smoke-swarm-verify": UsageConversationMetadata(
+                conversationID: "smoke-swarm-verify",
+                title: "Property Tests & DisplayLink Audit",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-verifier",
+                parentConversationID: "smoke-swarm-root",
+                nestingDepth: 1,
+                agentName: "verifier",
+                clientSurface: .antigravity
+            ),
+            "smoke-conv-1": UsageConversationMetadata(
+                conversationID: "smoke-conv-1",
+                title: "Proxy Tunnel Zero-Drop Handshake",
+                workspaceURI: "file:///workspace/Projects/Himalaya",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                agentName: nil,
+                clientSurface: .antigravity
+            ),
+            "smoke-conv-2": UsageConversationMetadata(
+                conversationID: "smoke-conv-2",
+                title: "ColabFleet Multi-Node Scheduler Audit",
+                workspaceURI: "file:///workspace/Projects/ColabFleet",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                agentName: nil,
+                clientSurface: .antigravityCLI
+            ),
+            "smoke-conv-2-sub": UsageConversationMetadata(
+                conversationID: "smoke-conv-2-sub",
+                title: "Worker Lease Stress Probe",
+                workspaceURI: "file:///workspace/.gemini/antigravity-cli/worktrees/smoke-conv-2/swarm-probe",
+                parentConversationID: "smoke-conv-2",
+                nestingDepth: 1,
+                agentName: "lease-auditor",
+                clientSurface: .antigravityCLI
+            ),
+            "smoke-conv-3": UsageConversationMetadata(
+                conversationID: "smoke-conv-3",
+                title: "Metal PBR Path Tracer Kernel",
+                workspaceURI: "file:///workspace/Projects/ShaderLab",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                agentName: nil,
+                clientSurface: .antigravityIDE
+            ),
+            "smoke-conv-outlier": UsageConversationMetadata(
+                conversationID: "smoke-conv-outlier",
+                title: "Full-Repo Monolith Context Dump (>200K)",
+                workspaceURI: "file:///workspace/Projects/ColabFleet",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                agentName: nil,
+                clientSurface: .antigravityCLI
+            )
+        ]
+
         let turns: [RawUsageTurn] = [
+            // Day -6 (2026-11-25): Himalaya — Gemini 4 Argon (pre-doubling historical rateSchedule)
             RawUsageTurn(
                 conversationID: "smoke-conv-1",
                 stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-6 * 86_400),
+                timestamp: anchor.addingTimeInterval(-6 * 86_400 + 2 * 3_600),
                 rawModelID: "gemini-4-argon-high",
                 displayLabel: "Gemini 4 Argon (High)",
                 inputTokens: 42_000,
@@ -1070,12 +2080,14 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
                 ttftMs: 1_820,
                 streamingMs: 26_500,
                 hasNativeTiming: true,
-                hasExplicitCacheFields: true
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
             ),
+            // Day -5 (2026-11-26): Himalaya — Gemini 4 Carbon (pre-doubling historical rateSchedule)
             RawUsageTurn(
                 conversationID: "smoke-conv-1",
                 stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-5 * 86_400),
+                timestamp: anchor.addingTimeInterval(-5 * 86_400 - 3 * 3_600),
                 rawModelID: "gemini-4-carbon",
                 displayLabel: "Gemini 4 Carbon (High)",
                 inputTokens: 31_500,
@@ -1086,12 +2098,14 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
                 ttftMs: 2_140,
                 streamingMs: 22_800,
                 hasNativeTiming: true,
-                hasExplicitCacheFields: true
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
             ),
+            // Day -4 (2026-11-27): ColabFleet — Claude Opus 4.6 + subagent
             RawUsageTurn(
                 conversationID: "smoke-conv-2",
                 stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-4 * 86_400),
+                timestamp: anchor.addingTimeInterval(-4 * 86_400 + 4 * 3_600),
                 rawModelID: "claude-opus-4-6-thinking",
                 displayLabel: "Claude Opus 4.6 (Thinking)",
                 inputTokens: 18_400,
@@ -1102,12 +2116,31 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
                 ttftMs: 2_450,
                 streamingMs: 29_000,
                 hasNativeTiming: true,
-                hasExplicitCacheFields: true
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
             ),
+            RawUsageTurn(
+                conversationID: "smoke-conv-2-sub",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-4 * 86_400 + 4 * 3_600 + 480),
+                rawModelID: "claude-sonnet-4-6",
+                displayLabel: "Claude Sonnet 4.6",
+                inputTokens: 16_000,
+                outputTokens: 1_900,
+                thinkingTokens: 700,
+                cacheReadTokens: 98_000,
+                cacheWriteTokens: 12_000,
+                ttftMs: 1_380,
+                streamingMs: 17_400,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
+            ),
+            // Day -3 (2026-11-28): ColabFleet — follow-up
             RawUsageTurn(
                 conversationID: "smoke-conv-2",
                 stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-3 * 86_400),
+                timestamp: anchor.addingTimeInterval(-3 * 86_400 - 1 * 3_600),
                 rawModelID: "claude-sonnet-4-6",
                 displayLabel: "Claude Sonnet 4.6",
                 inputTokens: 22_000,
@@ -1118,14 +2151,16 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
                 ttftMs: 1_490,
                 streamingMs: 19_200,
                 hasNativeTiming: true,
-                hasExplicitCacheFields: true
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
             ),
+            // Day -2 (2026-11-29): ShaderLab — Gemini 4 Hydrogen fast turns (Medium + Low effort)
             RawUsageTurn(
                 conversationID: "smoke-conv-3",
                 stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-2 * 86_400),
-                rawModelID: "gemini-4-hydrogen-tiered-high",
-                displayLabel: "Gemini 4 Hydrogen (High)",
+                timestamp: anchor.addingTimeInterval(-2 * 86_400 + 7 * 3_600),
+                rawModelID: "gemini-4-hydrogen-tiered-medium",
+                displayLabel: "Gemini 4 Hydrogen (Medium)",
                 inputTokens: 38_000,
                 outputTokens: 2_400,
                 thinkingTokens: 800,
@@ -1134,39 +2169,180 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
                 ttftMs: 780,
                 streamingMs: 12_400,
                 hasNativeTiming: true,
-                hasExplicitCacheFields: true
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityIDE
             ),
             RawUsageTurn(
-                conversationID: "smoke-conv-4",
+                conversationID: "smoke-conv-3",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-2 * 86_400 + 7 * 3_600 + 1_200),
+                rawModelID: "gemini-4-hydrogen-tiered-low",
+                displayLabel: "Gemini 4 Hydrogen (Low)",
+                inputTokens: 24_000,
+                outputTokens: 3_100,
+                thinkingTokens: 1_050,
+                cacheReadTokens: 240_000,
+                cacheWriteTokens: 0,
+                ttftMs: 710,
+                streamingMs: 14_800,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityIDE
+            ),
+            // Day -1 (2026-11-30): ColabFleet — >200K Long-Context Outlier (Claude Sonnet 4.5 aboveThreshold)
+            RawUsageTurn(
+                conversationID: "smoke-conv-outlier",
                 stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-1 * 86_400),
+                timestamp: anchor.addingTimeInterval(-1 * 86_400 + 3 * 3_600),
+                rawModelID: "claude-sonnet-4-5",
+                displayLabel: "Claude Sonnet 4.5",
+                inputTokens: 148_000,
+                outputTokens: 5_400,
+                thinkingTokens: 2_600,
+                cacheReadTokens: 72_000,
+                cacheWriteTokens: 45_000,
+                ttftMs: 3_420,
+                streamingMs: 41_000,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
+            ),
+            RawUsageTurn(
+                conversationID: "smoke-conv-outlier",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-1 * 86_400 + 3 * 3_600 + 600),
+                rawModelID: "gemini-3.1-pro-preview",
+                displayLabel: "Gemini 3.1 Pro",
+                inputTokens: 125_000,
+                outputTokens: 4_100,
+                thinkingTokens: 1_900,
+                cacheReadTokens: 110_000,
+                cacheWriteTokens: 0,
+                ttftMs: 2_890,
+                streamingMs: 32_500,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
+            ),
+            // Day 0 (2026-12-01): Himalaya — Swarm Session Tree (root + 4 named subagents)
+            RawUsageTurn(
+                conversationID: "smoke-swarm-root",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-7_200),
                 rawModelID: "gemini-4-neon-xhigh",
                 displayLabel: "Gemini 4 Neon (XHigh)",
-                inputTokens: 54_000,
+                inputTokens: 28_000,
+                outputTokens: 2_900,
+                thinkingTokens: 1_300,
+                cacheReadTokens: 110_000,
+                cacheWriteTokens: 0,
+                ttftMs: 1_780,
+                streamingMs: 21_400,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "smoke-swarm-design",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-6_600),
+                rawModelID: "claude-opus-4-6-thinking",
+                displayLabel: "Claude Opus 4.6 (Thinking)",
+                inputTokens: 24_000,
+                outputTokens: 4_200,
+                thinkingTokens: 2_100,
+                cacheReadTokens: 160_000,
+                cacheWriteTokens: 18_000,
+                ttftMs: 2_310,
+                streamingMs: 36_000,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "smoke-swarm-core",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-5_800),
+                rawModelID: "gemini-4-neon-xhigh",
+                displayLabel: "Gemini 4 Neon (XHigh)",
+                inputTokens: 36_000,
                 outputTokens: 4_800,
                 thinkingTokens: 2_200,
-                cacheReadTokens: 340_000,
+                cacheReadTokens: 245_000,
                 cacheWriteTokens: 0,
                 ttftMs: 1_960,
                 streamingMs: 34_200,
                 hasNativeTiming: true,
-                hasExplicitCacheFields: true
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
             ),
             RawUsageTurn(
-                conversationID: "smoke-conv-5",
+                conversationID: "smoke-swarm-core",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-4_900),
+                rawModelID: "gemini-4-neon",
+                displayLabel: "Gemini 4 Neon (High)",
+                inputTokens: 19_500,
+                outputTokens: 3_600,
+                thinkingTokens: 1_450,
+                cacheReadTokens: 320_000,
+                cacheWriteTokens: 0,
+                ttftMs: 1_640,
+                streamingMs: 24_500,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "smoke-swarm-ui",
                 stepIndex: 1,
                 timestamp: anchor.addingTimeInterval(-3_600),
                 rawModelID: "gemini-4-neon",
                 displayLabel: "Gemini 4 Neon (High)",
                 inputTokens: 28_500,
-                outputTokens: 3_100,
-                thinkingTokens: 1_250,
+                outputTokens: 3_900,
+                thinkingTokens: 1_500,
                 cacheReadTokens: 260_000,
                 cacheWriteTokens: 0,
-                ttftMs: 1_640,
-                streamingMs: 21_500,
+                ttftMs: 1_580,
+                streamingMs: 26_100,
                 hasNativeTiming: true,
-                hasExplicitCacheFields: true
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "smoke-swarm-verify",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-2_400),
+                rawModelID: "gemini-4-hydrogen-tiered-high",
+                displayLabel: "Gemini 4 Hydrogen (High)",
+                inputTokens: 21_000,
+                outputTokens: 2_200,
+                thinkingTokens: 780,
+                cacheReadTokens: 185_000,
+                cacheWriteTokens: 0,
+                ttftMs: 840,
+                streamingMs: 11_900,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "smoke-swarm-root",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-1_200),
+                rawModelID: "gemini-4-neon",
+                displayLabel: "Gemini 4 Neon (High)",
+                inputTokens: 18_000,
+                outputTokens: 2_400,
+                thinkingTokens: 920,
+                cacheReadTokens: 295_000,
+                cacheWriteTokens: 0,
+                ttftMs: 1_480,
+                streamingMs: 18_600,
+                hasNativeTiming: true,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
             )
         ]
 
@@ -1175,7 +2351,8 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
             catalog: BundledPricingSnapshot.defaultCatalog,
             timeRange: .days7,
             now: anchor,
-            calendar: utc
+            calendar: utc,
+            conversationMetadata: metadata
         )
     }
 }

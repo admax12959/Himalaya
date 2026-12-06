@@ -75,19 +75,25 @@ public struct UsageTimeRangeSnapshotBundle: Sendable, Equatable {
 public struct UsagePreparedIndex: Sendable {
     public let records: [UsageRequestRecord]
     public let recordIndexByKey: [TurnKey: Int]
-    internal let metadata: [UsageAggregator.PreparedTurnMetadata]
+    public let conversationMetadata: [String: UsageConversationMetadata]
+    internal let rows: [UsageAggregator.PreparedTurnRow]
+    internal let catalogs: UsageAggregator.SlotCatalogs
     internal let preparedPricingByFamilyID: [String: PricingCatalog.PreparedModelPricing]
 
     internal init(
         records: [UsageRequestRecord],
         recordIndexByKey: [TurnKey: Int],
-        metadata: [UsageAggregator.PreparedTurnMetadata],
-        preparedPricingByFamilyID: [String: PricingCatalog.PreparedModelPricing] = [:]
+        rows: [UsageAggregator.PreparedTurnRow],
+        catalogs: UsageAggregator.SlotCatalogs,
+        preparedPricingByFamilyID: [String: PricingCatalog.PreparedModelPricing] = [:],
+        conversationMetadata: [String: UsageConversationMetadata] = [:]
     ) {
         self.records = records
         self.recordIndexByKey = recordIndexByKey
-        self.metadata = metadata
+        self.rows = rows
+        self.catalogs = catalogs
         self.preparedPricingByFamilyID = preparedPricingByFamilyID
+        self.conversationMetadata = conversationMetadata
     }
 
     public var isEmpty: Bool {
@@ -124,12 +130,14 @@ public struct UsagePreparedIndex: Sendable {
     }
 
     private func prefixCount(since cutoff: Date) -> Int {
-        // `records` is sorted by timestamp descending, with `nil` timestamps strictly at the end.
+        // `rows` is sorted by timestamp descending, with `!hasTimestamp` strictly at the end.
+        let cutoffRef = cutoff.timeIntervalSinceReferenceDate
         var low = 0
-        var high = records.count
+        var high = rows.count
         while low < high {
             let mid = low + (high - low) / 2
-            if let ts = records[mid].timestamp, ts >= cutoff {
+            let r = rows[mid]
+            if r.hasTimestamp && r.timestampRef >= cutoffRef {
                 low = mid + 1
             } else {
                 high = mid
@@ -146,15 +154,30 @@ public struct UsagePreparedIndex: Sendable {
     ) -> UsageAggregateSnapshot {
         let end = windowCount(for: preset, now: now, calendar: calendar)
         let mappedRange = preset.equivalentTimeRange
+        let cutoff = preset.cutoffDate(relativeTo: now, calendar: calendar)
         guard end > 0 else {
-            return UsageAggregateSnapshot.empty(timeRange: mappedRange, generatedAt: now)
+            return UsageAggregateSnapshot.empty(
+                timeRange: mappedRange,
+                generatedAt: now,
+                calendar: catalogs.calendar,
+                rolling5hBurnRate: UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours),
+                metadataAvailability: catalogs.metadataAvailability
+            )
         }
-        var state = UsageAggregator.AggregationState(includeHourlyBuckets: preset.isHourlyChart)
+        var state = UsageAggregator.AggregationState(
+            includeHourlyBuckets: preset.isHourlyChart,
+            catalogs: catalogs
+        )
         for i in 0..<end {
-            state.append(record: records[i], meta: metadata[i])
+            state.append(recordIndex: i, row: rows[i])
         }
         let windowRequests = (end == records.count) ? records : Array(records[0..<end])
-        return state.finalize(timeRange: mappedRange, now: now, requests: windowRequests)
+        return state.finalize(
+            timeRange: mappedRange,
+            cutoffDate: cutoff,
+            now: now,
+            requests: windowRequests
+        )
     }
 
     /// Computes all four window prefix lengths (`24H`, `7D`, `30D`, `All`) in O(log N) binary searches.
@@ -182,14 +205,28 @@ public struct UsagePreparedIndex: Sendable {
     ) -> UsageAggregateSnapshot {
         let end = windowCount(for: timeRange, now: now)
         guard end > 0 else {
-            return UsageAggregateSnapshot.empty(timeRange: timeRange, generatedAt: now)
+            return UsageAggregateSnapshot.empty(
+                timeRange: timeRange,
+                generatedAt: now,
+                calendar: catalogs.calendar,
+                rolling5hBurnRate: UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours),
+                metadataAvailability: catalogs.metadataAvailability
+            )
         }
-        var state = UsageAggregator.AggregationState(includeHourlyBuckets: timeRange == .day24h)
+        var state = UsageAggregator.AggregationState(
+            includeHourlyBuckets: timeRange == .day24h,
+            catalogs: catalogs
+        )
         for i in 0..<end {
-            state.append(record: records[i], meta: metadata[i])
+            state.append(recordIndex: i, row: rows[i])
         }
         let windowRequests = (end == records.count) ? records : Array(records[0..<end])
-        return state.finalize(timeRange: timeRange, now: now, requests: windowRequests)
+        return state.finalize(
+            timeRange: timeRange,
+            cutoffDate: timeRange.cutoffDate(relativeTo: now),
+            now: now,
+            requests: windowRequests
+        )
     }
 
     /// Aggregates all four `UsageTimeRange` windows (`24H`, `7D`, `30D`, `All`) in one single O(N) prefix pass.
@@ -198,62 +235,98 @@ public struct UsagePreparedIndex: Sendable {
         let end7d = windowCount(for: .days7, now: now)
         let end30d = windowCount(for: .days30, now: now)
         let endAll = records.count
+        let burnRate = UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
 
-        var state = UsageAggregator.AggregationState(includeHourlyBuckets: true)
+        var state = UsageAggregator.AggregationState(
+            includeHourlyBuckets: true,
+            catalogs: catalogs
+        )
 
         for i in 0..<end24h {
-            state.append(record: records[i], meta: metadata[i])
+            state.append(recordIndex: i, row: rows[i])
         }
         let snap24h: UsageAggregateSnapshot = end24h == 0
-            ? UsageAggregateSnapshot.empty(timeRange: .day24h, generatedAt: now)
+            ? UsageAggregateSnapshot.empty(
+                timeRange: .day24h,
+                generatedAt: now,
+                calendar: catalogs.calendar,
+                rolling5hBurnRate: burnRate,
+                metadataAvailability: catalogs.metadataAvailability
+            )
             : state.finalize(
                 timeRange: .day24h,
+                cutoffDate: UsageTimeRange.day24h.cutoffDate(relativeTo: now),
                 now: now,
-                requests: (end24h == endAll) ? records : Array(records[0..<end24h])
+                requests: (end24h == endAll) ? records : Array(records[0..<end24h]),
+                precomputedBurnRate: burnRate
             )
 
         // Multi-day windows plot daily buckets; disable hourly accumulation beyond 24H to stay O(1) per day.
         state.stopCollectingHourlyBuckets()
 
         let snap7d: UsageAggregateSnapshot
-        if end7d == end24h {
-            snap7d = snap24h.withTimeRange(.days7, preserveHourlyBuckets: false)
+        if end7d == 0 {
+            snap7d = UsageAggregateSnapshot.empty(
+                timeRange: .days7,
+                generatedAt: now,
+                calendar: catalogs.calendar,
+                rolling5hBurnRate: burnRate,
+                metadataAvailability: catalogs.metadataAvailability
+            )
         } else {
             for i in end24h..<end7d {
-                state.append(record: records[i], meta: metadata[i])
+                state.append(recordIndex: i, row: rows[i])
             }
             snap7d = state.finalize(
                 timeRange: .days7,
+                cutoffDate: UsageTimeRange.days7.cutoffDate(relativeTo: now),
                 now: now,
-                requests: (end7d == endAll) ? records : Array(records[0..<end7d])
+                requests: (end7d == endAll) ? records : Array(records[0..<end7d]),
+                precomputedBurnRate: burnRate
             )
         }
 
         let snap30d: UsageAggregateSnapshot
-        if end30d == end7d {
-            snap30d = snap7d.withTimeRange(.days30, preserveHourlyBuckets: false)
+        if end30d == 0 {
+            snap30d = UsageAggregateSnapshot.empty(
+                timeRange: .days30,
+                generatedAt: now,
+                calendar: catalogs.calendar,
+                rolling5hBurnRate: burnRate,
+                metadataAvailability: catalogs.metadataAvailability
+            )
         } else {
             for i in end7d..<end30d {
-                state.append(record: records[i], meta: metadata[i])
+                state.append(recordIndex: i, row: rows[i])
             }
             snap30d = state.finalize(
                 timeRange: .days30,
+                cutoffDate: UsageTimeRange.days30.cutoffDate(relativeTo: now),
                 now: now,
-                requests: (end30d == endAll) ? records : Array(records[0..<end30d])
+                requests: (end30d == endAll) ? records : Array(records[0..<end30d]),
+                precomputedBurnRate: burnRate
             )
         }
 
         let snapAll: UsageAggregateSnapshot
-        if endAll == end30d {
-            snapAll = snap30d.withTimeRange(.all, preserveHourlyBuckets: false)
+        if endAll == 0 {
+            snapAll = UsageAggregateSnapshot.empty(
+                timeRange: .all,
+                generatedAt: now,
+                calendar: catalogs.calendar,
+                rolling5hBurnRate: burnRate,
+                metadataAvailability: catalogs.metadataAvailability
+            )
         } else {
             for i in end30d..<endAll {
-                state.append(record: records[i], meta: metadata[i])
+                state.append(recordIndex: i, row: rows[i])
             }
             snapAll = state.finalize(
                 timeRange: .all,
+                cutoffDate: nil,
                 now: now,
-                requests: records
+                requests: records,
+                precomputedBurnRate: burnRate
             )
         }
 
@@ -320,22 +393,34 @@ public struct UsagePreparedIndex: Sendable {
             maxEnd = end24h
         }
 
-        var state = UsageAggregator.AggregationState(includeHourlyBuckets: need24h)
+        let burnRate = UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
+        var state = UsageAggregator.AggregationState(
+            includeHourlyBuckets: need24h,
+            catalogs: catalogs
+        )
         var cursor = 0
 
         let snap24h: UsageAggregateSnapshot
         if need24h {
             let target = min(end24h, maxEnd)
             while cursor < target {
-                state.append(record: records[cursor], meta: metadata[cursor])
+                state.append(recordIndex: cursor, row: rows[cursor])
                 cursor += 1
             }
             snap24h = end24h == 0
-                ? UsageAggregateSnapshot.empty(timeRange: .day24h, generatedAt: now)
+                ? UsageAggregateSnapshot.empty(
+                    timeRange: .day24h,
+                    generatedAt: now,
+                    calendar: catalogs.calendar,
+                    rolling5hBurnRate: burnRate,
+                    metadataAvailability: catalogs.metadataAvailability
+                )
                 : state.finalize(
                     timeRange: .day24h,
+                    cutoffDate: UsageTimeRange.day24h.cutoffDate(relativeTo: now),
                     now: now,
-                    requests: (end24h == endAll) ? records : Array(records[0..<end24h])
+                    requests: (end24h == endAll) ? records : Array(records[0..<end24h]),
+                    precomputedBurnRate: burnRate
                 )
         } else {
             snap24h = previous.day24h
@@ -346,19 +431,25 @@ public struct UsagePreparedIndex: Sendable {
         let snap7d: UsageAggregateSnapshot
         if need7d {
             if end7d == 0 {
-                snap7d = UsageAggregateSnapshot.empty(timeRange: .days7, generatedAt: now)
-            } else if need24h && end7d == end24h {
-                snap7d = snap24h.withTimeRange(.days7, preserveHourlyBuckets: false)
+                snap7d = UsageAggregateSnapshot.empty(
+                    timeRange: .days7,
+                    generatedAt: now,
+                    calendar: catalogs.calendar,
+                    rolling5hBurnRate: burnRate,
+                    metadataAvailability: catalogs.metadataAvailability
+                )
             } else {
                 let target = min(end7d, maxEnd)
                 while cursor < target {
-                    state.append(record: records[cursor], meta: metadata[cursor])
+                    state.append(recordIndex: cursor, row: rows[cursor])
                     cursor += 1
                 }
                 snap7d = state.finalize(
                     timeRange: .days7,
+                    cutoffDate: UsageTimeRange.days7.cutoffDate(relativeTo: now),
                     now: now,
-                    requests: (end7d == endAll) ? records : Array(records[0..<end7d])
+                    requests: (end7d == endAll) ? records : Array(records[0..<end7d]),
+                    precomputedBurnRate: burnRate
                 )
             }
         } else {
@@ -368,19 +459,25 @@ public struct UsagePreparedIndex: Sendable {
         let snap30d: UsageAggregateSnapshot
         if need30d {
             if end30d == 0 {
-                snap30d = UsageAggregateSnapshot.empty(timeRange: .days30, generatedAt: now)
-            } else if need7d && end30d == end7d {
-                snap30d = snap7d.withTimeRange(.days30, preserveHourlyBuckets: false)
+                snap30d = UsageAggregateSnapshot.empty(
+                    timeRange: .days30,
+                    generatedAt: now,
+                    calendar: catalogs.calendar,
+                    rolling5hBurnRate: burnRate,
+                    metadataAvailability: catalogs.metadataAvailability
+                )
             } else {
                 let target = min(end30d, maxEnd)
                 while cursor < target {
-                    state.append(record: records[cursor], meta: metadata[cursor])
+                    state.append(recordIndex: cursor, row: rows[cursor])
                     cursor += 1
                 }
                 snap30d = state.finalize(
                     timeRange: .days30,
+                    cutoffDate: UsageTimeRange.days30.cutoffDate(relativeTo: now),
                     now: now,
-                    requests: (end30d == endAll) ? records : Array(records[0..<end30d])
+                    requests: (end30d == endAll) ? records : Array(records[0..<end30d]),
+                    precomputedBurnRate: burnRate
                 )
             }
         } else {
@@ -390,18 +487,24 @@ public struct UsagePreparedIndex: Sendable {
         let snapAll: UsageAggregateSnapshot
         if needAll {
             if endAll == 0 {
-                snapAll = UsageAggregateSnapshot.empty(timeRange: .all, generatedAt: now)
-            } else if need30d && endAll == end30d {
-                snapAll = snap30d.withTimeRange(.all, preserveHourlyBuckets: false)
+                snapAll = UsageAggregateSnapshot.empty(
+                    timeRange: .all,
+                    generatedAt: now,
+                    calendar: catalogs.calendar,
+                    rolling5hBurnRate: burnRate,
+                    metadataAvailability: catalogs.metadataAvailability
+                )
             } else {
                 while cursor < endAll {
-                    state.append(record: records[cursor], meta: metadata[cursor])
+                    state.append(recordIndex: cursor, row: rows[cursor])
                     cursor += 1
                 }
                 snapAll = state.finalize(
                     timeRange: .all,
+                    cutoffDate: nil,
                     now: now,
-                    requests: records
+                    requests: records,
+                    precomputedBurnRate: burnRate
                 )
             }
         } else {
@@ -414,37 +517,6 @@ public struct UsagePreparedIndex: Sendable {
             days7: snap7d,
             days30: snap30d,
             all: snapAll
-        )
-    }
-}
-
-private extension UsageAggregateSnapshot {
-    func withTimeRange(
-        _ nextRange: UsageTimeRange,
-        preserveHourlyBuckets: Bool = true
-    ) -> UsageAggregateSnapshot {
-        UsageAggregateSnapshot(
-            timeRange: nextRange,
-            generatedAt: generatedAt,
-            totalRequests: totalRequests,
-            pricedRequests: pricedRequests,
-            unpricedRequests: unpricedRequests,
-            totalInputTokens: totalInputTokens,
-            totalOutputTokens: totalOutputTokens,
-            totalThinkingTokens: totalThinkingTokens,
-            totalCacheReadTokens: totalCacheReadTokens,
-            totalCacheWrite5mTokens: totalCacheWrite5mTokens,
-            totalCacheWrite1hTokens: totalCacheWrite1hTokens,
-            overallCacheHitRate: overallCacheHitRate,
-            weightedDecodeTokensPerSecond: weightedDecodeTokensPerSecond,
-            weightedE2ETokensPerSecond: weightedE2ETokensPerSecond,
-            weightedEstimatedTokensPerSecond: weightedEstimatedTokensPerSecond,
-            medianTTFTMs: medianTTFTMs,
-            totalCostUSD: totalCostUSD,
-            models: models,
-            dailyBuckets: dailyBuckets,
-            hourlyBuckets: preserveHourlyBuckets ? hourlyBuckets : [],
-            requests: requests
         )
     }
 }
@@ -473,6 +545,13 @@ public enum UsageAggregator {
     /// Fallback multiplier for 1-hour cache writes relative to 5-minute cache writes (`1.6x`).
     public static let cacheWrite1hFallbackMultiplier: Decimal = Decimal(string: "1.6", locale: Locale(identifier: "en_US_POSIX"))!
 
+    /// Maximum parent-chain hops when resolving root ancestor conversations (cycle & depth guard).
+    public static let maxParentTraversalDepth: Int = 16
+
+    /// Canonical workspace ID and display name for conversations without an assignable project workspace.
+    public static let unassignedWorkspaceID: String = "unassigned"
+    public static let unassignedWorkspaceDisplayName: String = "Unassigned"
+
     /// Computes exact per-turn USD cost breakdown using `Decimal` arithmetic.
     ///
     /// Rules:
@@ -500,7 +579,7 @@ public enum UsageAggregator {
         resolvedPricing pricing: ResolvedModelPricing
     ) -> TurnCostBreakdown {
         let outcome = PricingCatalog.PreparedPricingOutcome(resolved: pricing)
-        return costForTurn(
+        return computeTurnCost(
             input: UsageTokenLimits.clampField(turn.inputTokens),
             output: UsageTokenLimits.clampField(turn.outputTokens),
             cacheRead: UsageTokenLimits.clampField(turn.cacheReadTokens),
@@ -508,10 +587,22 @@ public enum UsageAggregator {
             cacheWrite1h: UsageTokenLimits.clampField(turn.cacheWrite1hTokens),
             totalPrompt: turn.totalPromptTokens,
             preparedOutcome: outcome
+        ).breakdown
+    }
+
+    private struct TurnCostComputation {
+        let breakdown: TurnCostBreakdown
+        let cacheNetSavingsUSD: Decimal
+        let longContextSurchargeUSD: Decimal
+
+        static let unpriced = TurnCostComputation(
+            breakdown: .unpriced,
+            cacheNetSavingsUSD: .zero,
+            longContextSurchargeUSD: .zero
         )
     }
 
-    private static func costForTurn(
+    private static func computeTurnCost(
         input: Int64,
         output: Int64,
         cacheRead: Int64,
@@ -519,7 +610,7 @@ public enum UsageAggregator {
         cacheWrite1h: Int64,
         totalPrompt: Int64,
         preparedOutcome outcome: PricingCatalog.PreparedPricingOutcome
-    ) -> TurnCostBreakdown {
+    ) -> TurnCostComputation {
         let useAbove: Bool
         let rates: PricingCatalog.EffectiveTierRates
         if let aboveRates = outcome.aboveEffectiveRates, totalPrompt > outcome.contextThresholdTokens {
@@ -541,7 +632,40 @@ public enum UsageAggregator {
         if cacheWrite5mUSD != .zero { totalUSD += cacheWrite5mUSD }
         if cacheWrite1hUSD != .zero { totalUSD += cacheWrite1hUSD }
 
-        return TurnCostBreakdown(
+        // Exact FinOps cache net savings: baseline uncached cost of all prompt tokens at the turn's
+        // effective input rate minus actual prompt cost (input + cacheRead + cacheWrite5m + cacheWrite1h).
+        // Signed honestly: negative when cache write overhead exceeds cache read discount.
+        let cacheNetSavingsUSD: Decimal
+        if cacheRead > 0 || cacheWrite5m > 0 || cacheWrite1h > 0 {
+            let baselinePromptUSD = tokenCostUSD(tokens: totalPrompt, ratePerMillion: rates.inputRate)
+            var actualPromptUSD = inputUSD
+            if cacheReadUSD != .zero { actualPromptUSD += cacheReadUSD }
+            if cacheWrite5mUSD != .zero { actualPromptUSD += cacheWrite5mUSD }
+            if cacheWrite1hUSD != .zero { actualPromptUSD += cacheWrite1hUSD }
+            cacheNetSavingsUSD = baselinePromptUSD - actualPromptUSD
+        } else {
+            cacheNetSavingsUSD = .zero
+        }
+
+        // Exact FinOps long-context (>threshold) surcharge relative to base-tier counterfactual cost.
+        let longContextSurchargeUSD: Decimal
+        if useAbove {
+            let base = outcome.baseEffectiveRates
+            var baseTotalUSD = tokenCostUSD(tokens: input, ratePerMillion: base.inputRate)
+            let baseOutputUSD = tokenCostUSD(tokens: output, ratePerMillion: base.outputRate)
+            let baseCacheReadUSD = tokenCostUSD(tokens: cacheRead, ratePerMillion: base.cacheReadRate)
+            let baseCacheWrite5mUSD = tokenCostUSD(tokens: cacheWrite5m, ratePerMillion: base.cacheWrite5mRate)
+            let baseCacheWrite1hUSD = tokenCostUSD(tokens: cacheWrite1h, ratePerMillion: base.cacheWrite1hRate)
+            if baseOutputUSD != .zero { baseTotalUSD += baseOutputUSD }
+            if baseCacheReadUSD != .zero { baseTotalUSD += baseCacheReadUSD }
+            if baseCacheWrite5mUSD != .zero { baseTotalUSD += baseCacheWrite5mUSD }
+            if baseCacheWrite1hUSD != .zero { baseTotalUSD += baseCacheWrite1hUSD }
+            longContextSurchargeUSD = totalUSD - baseTotalUSD
+        } else {
+            longContextSurchargeUSD = .zero
+        }
+
+        let breakdown = TurnCostBreakdown(
             totalUSD: totalUSD,
             inputUSD: inputUSD,
             outputUSD: outputUSD,
@@ -550,6 +674,11 @@ public enum UsageAggregator {
             cacheWrite1hUSD: cacheWrite1hUSD,
             usedAboveThresholdRates: useAbove,
             provenance: outcome.resolved.provenance
+        )
+        return TurnCostComputation(
+            breakdown: breakdown,
+            cacheNetSavingsUSD: cacheNetSavingsUSD,
+            longContextSurchargeUSD: longContextSurchargeUSD
         )
     }
 
@@ -588,35 +717,51 @@ public enum UsageAggregator {
         turns: [RawUsageTurn],
         catalog: PricingCatalog,
         calendar: Calendar = .current,
-        assumeDeduplicated: Bool = false
+        assumeDeduplicated: Bool = false,
+        conversationMetadata: [String: UsageConversationMetadata] = [:]
     ) -> UsagePreparedIndex {
-        let (pairs, sortedOrder, pricingByFamily) = buildPreparedPairsAndOrder(
+        let resolver = ConversationTreeResolver(metadata: conversationMetadata)
+        let prepared = buildPreparedPairsAndOrder(
             turns: turns,
             catalog: catalog,
             cutoff: nil,
             calendar: calendar,
-            assumeDeduplicated: assumeDeduplicated
+            assumeDeduplicated: assumeDeduplicated,
+            conversationResolver: resolver
         )
 
         var records: [UsageRequestRecord] = []
-        var metadata: [PreparedTurnMetadata] = []
+        var rows: [PreparedTurnRow] = []
         var indexByKey: [TurnKey: Int] = [:]
-        records.reserveCapacity(sortedOrder.count)
-        metadata.reserveCapacity(sortedOrder.count)
-        indexByKey.reserveCapacity(sortedOrder.count)
+        var rareDecimalsByRecordIndex: [Int: RareTurnDecimals] = [:]
+        records.reserveCapacity(prepared.order.count)
+        rows.reserveCapacity(prepared.order.count)
+        indexByKey.reserveCapacity(prepared.order.count)
 
-        for (outIdx, key) in sortedOrder.enumerated() {
-            let item = pairs[key.index]
+        for (outIdx, key) in prepared.order.enumerated() {
+            let item = prepared.pairs[key.index]
             records.append(item.record)
-            metadata.append(item.meta)
+            rows.append(item.row)
             indexByKey[item.record.turnKey] = outIdx
+            if let rare = item.rareDecimals {
+                rareDecimalsByRecordIndex[outIdx] = rare
+            }
         }
+
+        let catalogs = prepared.slotBuilder.finalize(
+            calendar: calendar,
+            epochHours: prepared.epochHours,
+            metadataAvailability: UsageMetadataAvailability.from(summaryCount: conversationMetadata.count),
+            rareDecimalsByRecordIndex: rareDecimalsByRecordIndex
+        )
 
         return UsagePreparedIndex(
             records: records,
             recordIndexByKey: indexByKey,
-            metadata: metadata,
-            preparedPricingByFamilyID: pricingByFamily
+            rows: rows,
+            catalogs: catalogs,
+            preparedPricingByFamilyID: prepared.pricingByFamily,
+            conversationMetadata: conversationMetadata
         )
     }
 
@@ -627,37 +772,376 @@ public enum UsageAggregator {
         catalog: PricingCatalog,
         timeRange: UsageTimeRange,
         now: Date = Date(),
-        calendar: Calendar = .current
+        calendar: Calendar = .current,
+        conversationMetadata: [String: UsageConversationMetadata] = [:]
     ) -> UsageAggregateSnapshot {
+        let resolver = ConversationTreeResolver(metadata: conversationMetadata)
+        let metadataAvailability = UsageMetadataAvailability.from(summaryCount: conversationMetadata.count)
         let cutoff = timeRange.cutoffDate(relativeTo: now)
-        let (pairs, sortedOrder, _) = buildPreparedPairsAndOrder(
+        let prepared = buildPreparedPairsAndOrder(
             turns: turns,
             catalog: catalog,
             cutoff: cutoff,
             calendar: calendar,
-            assumeDeduplicated: false
+            assumeDeduplicated: false,
+            conversationResolver: resolver
         )
 
-        guard !sortedOrder.isEmpty else {
-            return UsageAggregateSnapshot.empty(timeRange: timeRange, generatedAt: now)
+        let burnRate = computeRolling5hBurnRate(now: now, epochHours: prepared.epochHours)
+
+        guard !prepared.order.isEmpty else {
+            return UsageAggregateSnapshot.empty(
+                timeRange: timeRange,
+                generatedAt: now,
+                calendar: calendar,
+                rolling5hBurnRate: burnRate,
+                metadataAvailability: metadataAvailability
+            )
         }
 
-        var state = AggregationState(includeHourlyBuckets: timeRange == .day24h)
         var requestRecords: [UsageRequestRecord] = []
-        requestRecords.reserveCapacity(sortedOrder.count)
-
-        for key in sortedOrder {
-            let item = pairs[key.index]
-            state.append(record: item.record, meta: item.meta)
+        var rareDecimalsByRecordIndex: [Int: RareTurnDecimals] = [:]
+        requestRecords.reserveCapacity(prepared.order.count)
+        for (outIdx, key) in prepared.order.enumerated() {
+            let item = prepared.pairs[key.index]
             requestRecords.append(item.record)
+            if let rare = item.rareDecimals {
+                rareDecimalsByRecordIndex[outIdx] = rare
+            }
         }
 
-        return state.finalize(timeRange: timeRange, now: now, requests: requestRecords)
+        let catalogs = prepared.slotBuilder.finalize(
+            calendar: calendar,
+            epochHours: prepared.epochHours,
+            metadataAvailability: metadataAvailability,
+            rareDecimalsByRecordIndex: rareDecimalsByRecordIndex
+        )
+        var state = AggregationState(
+            includeHourlyBuckets: timeRange == .day24h,
+            catalogs: catalogs
+        )
+        for (outIdx, key) in prepared.order.enumerated() {
+            state.append(recordIndex: outIdx, row: prepared.pairs[key.index].row)
+        }
+
+        return state.finalize(
+            timeRange: timeRange,
+            cutoffDate: cutoff,
+            now: now,
+            requests: requestRecords,
+            precomputedBurnRate: burnRate
+        )
+    }
+
+    internal struct RareTurnDecimals: Sendable {
+        let totalUSD: Decimal
+        let inputUSD: Decimal
+        let outputUSD: Decimal
+        let cacheReadUSD: Decimal
+        let cacheWriteUSD: Decimal
+        let cacheNetSavingsUSD: Decimal
+        let longContextSurchargeUSD: Decimal
+    }
+
+    internal struct ModelSlotInfo: Sendable {
+        let canonicalFamilyID: String
+        let defaultDisplayName: String
+        let defaultProviderID: String?
+        let supportsCaching: Bool
+    }
+
+    internal struct DaySlotInfo: Sendable {
+        let dayKey: String
+        let dayStart: Date
+        let civilDayNumber: Int64
+    }
+
+    internal struct EpochHourRecord: Sendable {
+        let hourEpochIndex: Int64
+        var requestCount: Int
+        var totalTokens: Int64
+        var totalCostUSD: FastDecimalSum
+    }
+
+    internal struct HourSlotInfo: Sendable {
+        let hourKey: String
+        let hourStart: Date
+        let hourOfDay: Int
+    }
+
+    internal struct WorkspaceSlotInfo: Sendable {
+        let workspaceID: String
+        let displayName: String
+        let canonicalPath: String?
+        let isUnassigned: Bool
+    }
+
+    internal struct SessionSlotInfo: Sendable {
+        let rootConversationID: String
+        let title: String
+        let workspaceSlot: Int32
+        let metaClientSurface: UsageClientSurface
+    }
+
+    internal struct SubagentSlotInfo: Sendable {
+        let conversationID: String
+        let agentName: String
+        let nestingDepth: Int
+        let sessionSlot: Int32
+    }
+
+    /// Immutable dense integer slot catalogs built once per `UsagePreparedIndex`, enabling
+    /// O(1) flat-array indexing with zero `String` hashing or `Dictionary` lookups during aggregation.
+    internal struct SlotCatalogs: Sendable {
+        let models: [ModelSlotInfo]
+        let days: [DaySlotInfo]
+        let hours: [HourSlotInfo]
+        let workspaces: [WorkspaceSlotInfo]
+        let sessions: [SessionSlotInfo]
+        let subagents: [SubagentSlotInfo]
+        let displayNames: [String]
+        let providerIDs: [String]
+        let calendar: Calendar
+        let epochHours: [EpochHourRecord]
+        let metadataAvailability: UsageMetadataAvailability
+        let rareDecimalsByRecordIndex: [Int: RareTurnDecimals]
+
+        static let empty = SlotCatalogs(
+            models: [],
+            days: [],
+            hours: [],
+            workspaces: [],
+            sessions: [],
+            subagents: [],
+            displayNames: [],
+            providerIDs: [],
+            calendar: .current,
+            epochHours: [],
+            metadataAvailability: .unavailable,
+            rareDecimalsByRecordIndex: [:]
+        )
+    }
+
+    private struct SlotCatalogBuilder {
+        var models: [ModelSlotInfo] = []
+        var modelSlotByFamilyID: [String: Int32] = [:]
+
+        var days: [DaySlotInfo] = []
+        var daySlotByKey: [String: Int32] = [:]
+        var lastDayKey: String = ""
+        var lastDaySlot: Int32 = -1
+
+        var hours: [HourSlotInfo] = []
+        var hourSlotByKey: [String: Int32] = [:]
+        var lastHourKey: String = ""
+        var lastHourSlot: Int32 = -1
+
+        var workspaces: [WorkspaceSlotInfo] = []
+        var workspaceSlotByID: [String: Int32] = [:]
+
+        var sessions: [SessionSlotInfo] = []
+        var sessionSlotByRootID: [String: Int32] = [:]
+        var lastRootID: String = ""
+        var lastSessionSlot: Int32 = -1
+
+        var subagents: [SubagentSlotInfo] = []
+        var subagentSlotByConvID: [String: Int32] = [:]
+
+        var displayNames: [String] = []
+        var displayNameSlotByString: [String: Int32] = [:]
+
+        var providerIDs: [String] = []
+        var providerSlotByString: [String: Int32] = [:]
+
+        mutating func internModel(
+            familyID: String,
+            defaultDisplayName: String,
+            defaultProviderID: String?,
+            supportsCaching: Bool
+        ) -> Int32 {
+            if let existing = modelSlotByFamilyID[familyID] {
+                return existing
+            }
+            let slot = Int32(models.count)
+            models.append(
+                ModelSlotInfo(
+                    canonicalFamilyID: familyID,
+                    defaultDisplayName: defaultDisplayName,
+                    defaultProviderID: defaultProviderID,
+                    supportsCaching: supportsCaching
+                )
+            )
+            modelSlotByFamilyID[familyID] = slot
+            return slot
+        }
+
+        mutating func internDay(key: String, start: Date, civilDayNumber: Int64) -> Int32 {
+            if lastDaySlot >= 0 && lastDayKey == key {
+                return lastDaySlot
+            }
+            if let existing = daySlotByKey[key] {
+                lastDayKey = key
+                lastDaySlot = existing
+                return existing
+            }
+            let slot = Int32(days.count)
+            days.append(DaySlotInfo(dayKey: key, dayStart: start, civilDayNumber: civilDayNumber))
+            daySlotByKey[key] = slot
+            lastDayKey = key
+            lastDaySlot = slot
+            return slot
+        }
+
+        mutating func internHour(key: String, start: Date, hourOfDay: Int) -> Int32 {
+            if lastHourSlot >= 0 && lastHourKey == key {
+                return lastHourSlot
+            }
+            if let existing = hourSlotByKey[key] {
+                lastHourKey = key
+                lastHourSlot = existing
+                return existing
+            }
+            let slot = Int32(hours.count)
+            hours.append(HourSlotInfo(hourKey: key, hourStart: start, hourOfDay: hourOfDay))
+            hourSlotByKey[key] = slot
+            lastHourKey = key
+            lastHourSlot = slot
+            return slot
+        }
+
+        mutating func internWorkspace(
+            id: String,
+            displayName: String,
+            canonicalPath: String?,
+            isUnassigned: Bool
+        ) -> Int32 {
+            if let existing = workspaceSlotByID[id] {
+                return existing
+            }
+            let slot = Int32(workspaces.count)
+            workspaces.append(
+                WorkspaceSlotInfo(
+                    workspaceID: id,
+                    displayName: displayName,
+                    canonicalPath: canonicalPath,
+                    isUnassigned: isUnassigned
+                )
+            )
+            workspaceSlotByID[id] = slot
+            return slot
+        }
+
+        mutating func internSession(
+            rootConversationID: String,
+            resolver: ConversationTreeResolver
+        ) -> Int32 {
+            if lastSessionSlot >= 0 && lastRootID == rootConversationID {
+                return lastSessionSlot
+            }
+            if let existing = sessionSlotByRootID[rootConversationID] {
+                lastRootID = rootConversationID
+                lastSessionSlot = existing
+                return existing
+            }
+            let staticInfo = resolver.staticRootInfo(for: rootConversationID)
+            let wsSlot = internWorkspace(
+                id: staticInfo.workspaceID,
+                displayName: staticInfo.workspaceDisplayName,
+                canonicalPath: staticInfo.workspaceCanonicalPath,
+                isUnassigned: staticInfo.isUnassigned
+            )
+            let slot = Int32(sessions.count)
+            sessions.append(
+                SessionSlotInfo(
+                    rootConversationID: rootConversationID,
+                    title: staticInfo.title,
+                    workspaceSlot: wsSlot,
+                    metaClientSurface: staticInfo.metaClientSurface
+                )
+            )
+            sessionSlotByRootID[rootConversationID] = slot
+            lastRootID = rootConversationID
+            lastSessionSlot = slot
+            return slot
+        }
+
+        mutating func internSubagent(
+            conversationID: String,
+            agentName: String,
+            nestingDepth: Int,
+            sessionSlot: Int32
+        ) -> Int32 {
+            if let existing = subagentSlotByConvID[conversationID] {
+                return existing
+            }
+            let slot = Int32(subagents.count)
+            subagents.append(
+                SubagentSlotInfo(
+                    conversationID: conversationID,
+                    agentName: agentName,
+                    nestingDepth: nestingDepth,
+                    sessionSlot: sessionSlot
+                )
+            )
+            subagentSlotByConvID[conversationID] = slot
+            return slot
+        }
+
+        mutating func internDisplayName(_ value: String) -> Int32 {
+            if let existing = displayNameSlotByString[value] {
+                return existing
+            }
+            let slot = Int32(displayNames.count)
+            displayNames.append(value)
+            displayNameSlotByString[value] = slot
+            return slot
+        }
+
+        mutating func internProviderID(_ value: String) -> Int32 {
+            if let existing = providerSlotByString[value] {
+                return existing
+            }
+            let slot = Int32(providerIDs.count)
+            providerIDs.append(value)
+            providerSlotByString[value] = slot
+            return slot
+        }
+
+        func finalize(
+            calendar: Calendar,
+            epochHours: [EpochHourRecord],
+            metadataAvailability: UsageMetadataAvailability,
+            rareDecimalsByRecordIndex: [Int: RareTurnDecimals]
+        ) -> SlotCatalogs {
+            SlotCatalogs(
+                models: models,
+                days: days,
+                hours: hours,
+                workspaces: workspaces,
+                sessions: sessions,
+                subagents: subagents,
+                displayNames: displayNames,
+                providerIDs: providerIDs,
+                calendar: calendar,
+                epochHours: epochHours,
+                metadataAvailability: metadataAvailability,
+                rareDecimalsByRecordIndex: rareDecimalsByRecordIndex
+            )
+        }
     }
 
     private struct PreparedRecordPair {
         let record: UsageRequestRecord
-        let meta: PreparedTurnMetadata
+        let row: PreparedTurnRow
+        let rareDecimals: RareTurnDecimals?
+    }
+
+    private struct PreparedBatch {
+        let pairs: [PreparedRecordPair]
+        let order: [TimeIndexSortKey]
+        let pricingByFamily: [String: PricingCatalog.PreparedModelPricing]
+        let slotBuilder: SlotCatalogBuilder
+        let epochHours: [EpochHourRecord]
     }
 
     private struct TimeIndexSortKey {
@@ -671,34 +1155,111 @@ public enum UsageAggregator {
         catalog: PricingCatalog,
         cutoff: Date?,
         calendar: Calendar,
-        assumeDeduplicated: Bool
-    ) -> (pairs: [PreparedRecordPair], order: [TimeIndexSortKey], pricingByFamily: [String: PricingCatalog.PreparedModelPricing]) {
-        guard !turns.isEmpty else { return ([], [], [:]) }
+        assumeDeduplicated: Bool,
+        conversationResolver: ConversationTreeResolver
+    ) -> PreparedBatch {
+        guard !turns.isEmpty else {
+            return PreparedBatch(
+                pairs: [],
+                order: [],
+                pricingByFamily: [:],
+                slotBuilder: SlotCatalogBuilder(),
+                epochHours: []
+            )
+        }
 
         var modelCache: [ModelLookupCacheKey: CachedModelResolution] = [:]
         var dayKeyCache = DayKeyCache(calendar: calendar)
+        var slotBuilder = SlotCatalogBuilder()
+        var epochHoursByIndex: [Int64: EpochHourRecord] = [:]
         var pairs: [PreparedRecordPair] = []
         var order: [TimeIndexSortKey] = []
+
+        @inline(__always)
+        func recordTurn(_ turn: RawUsageTurn) {
+            if turn.isEmptyUsage {
+                return
+            }
+
+            // Always accumulate epoch-hour buckets across all deduplicated non-empty timestamped turns
+            // BEFORE applying `cutoff`, ensuring `rolling5hBurnRate` is range-invariant and bit-identical
+            // between `UsagePreparedIndex` and direct `UsageAggregator.aggregate`.
+            if let cutoff {
+                guard let ts = turn.timestamp else {
+                    return
+                }
+                if ts < cutoff {
+                    let hourIdx = UsageAggregator.epochHourIndex(for: ts)
+                    let clampedTotal = UsageAggregator.clampedTotalTokens(of: turn)
+                    if var existing = epochHoursByIndex[hourIdx] {
+                        existing.requestCount += 1
+                        existing.totalTokens = UsageTokenLimits.saturatingAdd(existing.totalTokens, clampedTotal)
+                        epochHoursByIndex[hourIdx] = existing
+                    } else {
+                        epochHoursByIndex[hourIdx] = EpochHourRecord(
+                            hourEpochIndex: hourIdx,
+                            requestCount: 1,
+                            totalTokens: clampedTotal,
+                            totalCostUSD: FastDecimalSum()
+                        )
+                    }
+                    return
+                }
+            }
+
+            if let pair = prepareTurn(
+                turn,
+                catalog: catalog,
+                conversationResolver: conversationResolver,
+                modelCache: &modelCache,
+                dayKeyCache: &dayKeyCache,
+                slotBuilder: &slotBuilder
+            ) {
+                if pair.row.hasTimestamp {
+                    let hourIdx = pair.row.hourEpochIndex
+                    if var existing = epochHoursByIndex[hourIdx] {
+                        existing.requestCount += 1
+                        existing.totalTokens = UsageTokenLimits.saturatingAdd(existing.totalTokens, pair.row.totalTokens)
+                        if pair.row.isPriced {
+                            if let rare = pair.rareDecimals {
+                                existing.totalCostUSD.addExact(rare.totalUSD)
+                            } else {
+                                existing.totalCostUSD.addPico(pair.row.totalCostPico)
+                            }
+                        }
+                        epochHoursByIndex[hourIdx] = existing
+                    } else {
+                        var costSum = FastDecimalSum()
+                        if pair.row.isPriced {
+                            if let rare = pair.rareDecimals {
+                                costSum.addExact(rare.totalUSD)
+                            } else {
+                                costSum.addPico(pair.row.totalCostPico)
+                            }
+                        }
+                        epochHoursByIndex[hourIdx] = EpochHourRecord(
+                            hourEpochIndex: hourIdx,
+                            requestCount: 1,
+                            totalTokens: pair.row.totalTokens,
+                            totalCostUSD: costSum
+                        )
+                    }
+                }
+                let idx = pairs.count
+                pairs.append(pair)
+                if pair.row.hasTimestamp {
+                    order.append(TimeIndexSortKey(timestamp: pair.row.timestampRef, index: idx, hasTimestamp: true))
+                } else {
+                    order.append(TimeIndexSortKey(timestamp: 0, index: idx, hasTimestamp: false))
+                }
+            }
+        }
 
         if assumeDeduplicated {
             pairs.reserveCapacity(turns.count)
             order.reserveCapacity(turns.count)
             for turn in turns {
-                if let pair = prepareTurn(
-                    turn,
-                    cutoff: cutoff,
-                    catalog: catalog,
-                    modelCache: &modelCache,
-                    dayKeyCache: &dayKeyCache
-                ) {
-                    let idx = pairs.count
-                    pairs.append(pair)
-                    if let ts = pair.record.timestamp {
-                        order.append(TimeIndexSortKey(timestamp: ts.timeIntervalSinceReferenceDate, index: idx, hasTimestamp: true))
-                    } else {
-                        order.append(TimeIndexSortKey(timestamp: 0, index: idx, hasTimestamp: false))
-                    }
-                }
+                recordTurn(turn)
             }
         } else {
             var byKey: [TurnKey: RawUsageTurn] = [:]
@@ -716,21 +1277,7 @@ public enum UsageAggregator {
             pairs.reserveCapacity(byKey.count)
             order.reserveCapacity(byKey.count)
             for turn in byKey.values {
-                if let pair = prepareTurn(
-                    turn,
-                    cutoff: cutoff,
-                    catalog: catalog,
-                    modelCache: &modelCache,
-                    dayKeyCache: &dayKeyCache
-                ) {
-                    let idx = pairs.count
-                    pairs.append(pair)
-                    if let ts = pair.record.timestamp {
-                        order.append(TimeIndexSortKey(timestamp: ts.timeIntervalSinceReferenceDate, index: idx, hasTimestamp: true))
-                    } else {
-                        order.append(TimeIndexSortKey(timestamp: 0, index: idx, hasTimestamp: false))
-                    }
-                }
+                recordTurn(turn)
             }
         }
 
@@ -753,26 +1300,38 @@ public enum UsageAggregator {
             }
         }
 
-        return (pairs, order, pricingByFamily)
+        let sortedEpochHours = epochHoursByIndex.values.sorted { $0.hourEpochIndex < $1.hourEpochIndex }
+
+        return PreparedBatch(
+            pairs: pairs,
+            order: order,
+            pricingByFamily: pricingByFamily,
+            slotBuilder: slotBuilder,
+            epochHours: sortedEpochHours
+        )
+    }
+
+    @inline(__always)
+    private static func clampedTotalTokens(of turn: RawUsageTurn) -> Int64 {
+        let input = UsageTokenLimits.clampField(turn.inputTokens)
+        let output = UsageTokenLimits.clampField(turn.outputTokens)
+        let cacheRead = UsageTokenLimits.clampField(turn.cacheReadTokens)
+        let cacheWrite5m = UsageTokenLimits.clampField(turn.cacheWriteTokens)
+        let cacheWrite1h = UsageTokenLimits.clampField(turn.cacheWrite1hTokens)
+        let cacheWrite = UsageTokenLimits.saturatingAdd(cacheWrite5m, cacheWrite1h)
+        let promptA = UsageTokenLimits.saturatingAdd(input, cacheRead)
+        let prompt = UsageTokenLimits.saturatingAdd(promptA, cacheWrite)
+        return UsageTokenLimits.saturatingAdd(prompt, output)
     }
 
     private static func prepareTurn(
         _ turn: RawUsageTurn,
-        cutoff: Date?,
         catalog: PricingCatalog,
+        conversationResolver: ConversationTreeResolver,
         modelCache: inout [ModelLookupCacheKey: CachedModelResolution],
-        dayKeyCache: inout DayKeyCache
+        dayKeyCache: inout DayKeyCache,
+        slotBuilder: inout SlotCatalogBuilder
     ) -> PreparedRecordPair? {
-        if turn.isEmptyUsage {
-            return nil
-        }
-
-        if let cutoff {
-            guard let ts = turn.timestamp, ts >= cutoff else {
-                return nil
-            }
-        }
-
         let cacheKey = ModelLookupCacheKey(rawModelID: turn.rawModelID, displayLabel: turn.displayLabel)
         let resolution: CachedModelResolution
         if let existing = modelCache[cacheKey] {
@@ -794,12 +1353,17 @@ public enum UsageAggregator {
                 canonicalFamilyID: normalized.canonicalFamilyID
             )
             let supportsCaching = ModelIDNormalizer.supportsContextCaching(canonicalFamilyID: normalized.canonicalFamilyID)
+            let effortTier = ModelIDNormalizer.extractEffortTier(
+                rawModelID: turn.rawModelID,
+                displayLabel: turn.displayLabel
+            )
             let created = CachedModelResolution(
                 normalized: normalized,
                 preparedPricing: prepared,
                 defaultDisplayName: defaultDisplay,
                 displayModelID: displayModelID,
-                supportsCaching: supportsCaching
+                supportsCaching: supportsCaching,
+                effortTier: effortTier
             )
             modelCache[cacheKey] = created
             resolution = created
@@ -821,9 +1385,9 @@ public enum UsageAggregator {
 
         let pricingOutcome = resolution.preparedPricing?.resolveOutcome(at: turn.timestamp)
         let resolvedPricing = pricingOutcome?.resolved
-        let costBreakdown: TurnCostBreakdown = {
+        let costComputation: TurnCostComputation = {
             if let pricingOutcome {
-                return costForTurn(
+                return computeTurnCost(
                     input: input,
                     output: output,
                     cacheRead: cacheRead,
@@ -835,6 +1399,7 @@ public enum UsageAggregator {
             }
             return .unpriced
         }()
+        let costBreakdown = costComputation.breakdown
 
         let validTTFTMs: Int64? = {
             guard turn.hasNativeTiming,
@@ -966,7 +1531,8 @@ public enum UsageAggregator {
             speedExclusionReason: speedExclusion,
             costBreakdown: costBreakdown,
             source: turn.source,
-            responseID: turn.responseID
+            responseID: turn.responseID,
+            clientSurface: turn.clientSurface
         )
 
         let timeBucketInfo = turn.timestamp.map { dayKeyCache.dayAndHourInfo(for: $0) }
@@ -976,54 +1542,408 @@ public enum UsageAggregator {
             }
             return nil
         }()
+        let resolvedConv = conversationResolver.resolveConversation(turn.conversationID)
 
-        let meta = PreparedTurnMetadata(
+        // Pre-assign dense integer slots once per turn so AggregationState.append is 100% O(1) flat array indexing.
+        let modelSlot = slotBuilder.internModel(
+            familyID: familyID,
             defaultDisplayName: resolution.defaultDisplayName,
             defaultProviderID: normalized.preferredProviders.first,
-            resolvedDisplayName: resolvedDisplay,
-            resolvedProviderID: resolvedPricing?.matchedProviderID,
-            supportsCaching: resolution.supportsCaching,
-            hasExplicitCacheFields: turn.hasExplicitCacheFields,
-            qualifiedStreamingMs: qualifiedStreamingMs,
-            qualifiedEstimatedDurationMs: qualifiedEstimatedDurationMs,
-            dayKey: timeBucketInfo?.dayKey,
-            dayStart: timeBucketInfo?.dayStart,
-            hourKey: timeBucketInfo?.hourKey,
-            hourStart: timeBucketInfo?.hourStart,
-            hourOfDay: timeBucketInfo?.hourOfDay
+            supportsCaching: resolution.supportsCaching
         )
-        return PreparedRecordPair(record: record, meta: meta)
+        let daySlot: Int32
+        let hourSlot: Int32
+        let localWeekdayMon0: UInt8
+        let localHour: UInt8
+        if let tb = timeBucketInfo {
+            daySlot = slotBuilder.internDay(key: tb.dayKey, start: tb.dayStart, civilDayNumber: tb.civilDayNumber)
+            hourSlot = slotBuilder.internHour(key: tb.hourKey, start: tb.hourStart, hourOfDay: tb.hourOfDay)
+            localWeekdayMon0 = tb.weekdayMon0
+            localHour = UInt8(min(max(tb.hourOfDay, 0), 23))
+        } else {
+            daySlot = -1
+            hourSlot = -1
+            localWeekdayMon0 = 255
+            localHour = 255
+        }
+        let hourEpochIndex: Int64 = turn.timestamp.map(UsageAggregator.epochHourIndex(for:)) ?? 0
+        let sessionSlot = slotBuilder.internSession(
+            rootConversationID: resolvedConv.rootConversationID,
+            resolver: conversationResolver
+        )
+        let subagentSlot: Int32
+        if turn.conversationID != resolvedConv.rootConversationID {
+            subagentSlot = slotBuilder.internSubagent(
+                conversationID: turn.conversationID,
+                agentName: resolvedConv.subagentName ?? fallbackSubagentName(for: turn.conversationID),
+                nestingDepth: max(1, resolvedConv.effectiveDepth),
+                sessionSlot: sessionSlot
+            )
+        } else {
+            subagentSlot = -1
+        }
+        let requestDisplaySlot = slotBuilder.internDisplayName(requestDisplayName)
+        let resolvedDisplaySlot: Int32 = resolvedDisplay.map { slotBuilder.internDisplayName($0) } ?? -1
+        let resolvedProviderSlot: Int32 = (resolvedPricing?.matchedProviderID).map { slotBuilder.internProviderID($0) } ?? -1
+
+        let isPriced = costBreakdown.totalUSD != nil
+        let pricingTierBit: UInt8 = {
+            guard isPriced, let tier = costBreakdown.provenance.sourceTier else { return 0 }
+            switch tier {
+            case .modelsDev: return 1
+            case .liteLLM: return 2
+            case .bundled: return 4
+            case .rateSchedule: return 8
+            }
+        }()
+        let surfaceCode: UInt8 = {
+            switch turn.clientSurface ?? .unknown {
+            case .unknown: return 0
+            case .antigravity: return 1
+            case .antigravityCLI: return 2
+            case .antigravityIDE: return 3
+            case .antigravityACP: return 4
+            }
+        }()
+        let effectiveSurface: UsageClientSurface = {
+            if let s = turn.clientSurface, s != .unknown {
+                return s
+            }
+            return conversationResolver.clientSurface(
+                for: turn.conversationID,
+                rootConversationID: resolvedConv.rootConversationID
+            )
+        }()
+        let surfaceSlot = UsageAggregator.surfaceSlotIndex(for: effectiveSurface)
+        let effortSlot = resolution.effortTier.slotIndex
+
+        // Pre-compute exact fixed-point Int64 picodollars (1e-12 USD); keep lossless Decimal fallback only for rare extremes.
+        let totalCostPico: Int64
+        let inputCostPico: Int64
+        let outputCostPico: Int64
+        let cacheReadCostPico: Int64
+        let cacheWriteCostPico: Int64
+        let cacheNetSavingsPico: Int64
+        let longContextSurchargePico: Int64
+        let rareDecimals: RareTurnDecimals?
+        var hasRareFallback = false
+
+        if isPriced {
+            let totalDec = costBreakdown.totalUSD ?? .zero
+            let inDec = costBreakdown.inputUSD ?? .zero
+            let outDec = costBreakdown.outputUSD ?? .zero
+            let crDec = costBreakdown.cacheReadUSD ?? .zero
+            let cw5Dec = costBreakdown.cacheWrite5mUSD ?? .zero
+            let cw1hDec = costBreakdown.cacheWrite1hUSD ?? .zero
+            let cwDec = cw1hDec.isZero ? cw5Dec : (cw5Dec.isZero ? cw1hDec : (cw5Dec + cw1hDec))
+
+            if let tP = exactPicodollars(from: totalDec),
+               let iP = exactPicodollars(from: inDec),
+               let oP = exactPicodollars(from: outDec),
+               let crP = exactPicodollars(from: crDec),
+               let cwP = exactPicodollars(from: cwDec),
+               let netP = exactPicodollars(from: costComputation.cacheNetSavingsUSD),
+               let surP = exactPicodollars(from: costComputation.longContextSurchargeUSD) {
+                totalCostPico = tP
+                inputCostPico = iP
+                outputCostPico = oP
+                cacheReadCostPico = crP
+                cacheWriteCostPico = cwP
+                cacheNetSavingsPico = netP
+                longContextSurchargePico = surP
+                rareDecimals = nil
+            } else {
+                totalCostPico = 0
+                inputCostPico = 0
+                outputCostPico = 0
+                cacheReadCostPico = 0
+                cacheWriteCostPico = 0
+                cacheNetSavingsPico = 0
+                longContextSurchargePico = 0
+                hasRareFallback = true
+                rareDecimals = RareTurnDecimals(
+                    totalUSD: totalDec,
+                    inputUSD: inDec,
+                    outputUSD: outDec,
+                    cacheReadUSD: crDec,
+                    cacheWriteUSD: cwDec,
+                    cacheNetSavingsUSD: costComputation.cacheNetSavingsUSD,
+                    longContextSurchargeUSD: costComputation.longContextSurchargeUSD
+                )
+            }
+        } else {
+            totalCostPico = 0
+            inputCostPico = 0
+            outputCostPico = 0
+            cacheReadCostPico = 0
+            cacheWriteCostPico = 0
+            cacheNetSavingsPico = 0
+            longContextSurchargePico = 0
+            rareDecimals = nil
+        }
+
+        var flags: UInt8 = 0
+        if turn.hasExplicitCacheFields { flags |= PreparedTurnRow.flagHasExplicitCacheFields }
+        if turnCacheHitRate != nil { flags |= PreparedTurnRow.flagHasCacheHitRate }
+        if isPriced { flags |= PreparedTurnRow.flagIsPriced }
+        if costBreakdown.usedAboveThresholdRates { flags |= PreparedTurnRow.flagUsedAboveThreshold }
+        if hasRareFallback { flags |= PreparedTurnRow.flagHasRareDecimalFallback }
+        if turn.timestamp != nil { flags |= PreparedTurnRow.flagHasTimestamp }
+
+        let row = PreparedTurnRow(
+            modelSlot: modelSlot,
+            daySlot: daySlot,
+            hourSlot: hourSlot,
+            sessionSlot: sessionSlot,
+            subagentSlot: subagentSlot,
+            requestDisplaySlot: requestDisplaySlot,
+            resolvedDisplaySlot: resolvedDisplaySlot,
+            resolvedProviderSlot: resolvedProviderSlot,
+            flags: flags,
+            pricingTierBit: pricingTierBit,
+            surfaceCode: surfaceCode,
+            effortSlot: effortSlot,
+            surfaceSlot: surfaceSlot,
+            localWeekdayMon0: localWeekdayMon0,
+            localHour: localHour,
+            hourEpochIndex: hourEpochIndex,
+            inputTokens: input,
+            outputTokens: output,
+            thinkingTokens: thinkingClamped ?? 0,
+            cacheReadTokens: cacheRead,
+            cacheWrite5mTokens: cacheWrite5m,
+            cacheWrite1hTokens: cacheWrite1h,
+            totalPromptTokens: turnPrompt,
+            totalTokens: turnTotal,
+            ttftMs: validTTFTMs ?? -1,
+            qualifiedStreamingMs: qualifiedStreamingMs ?? -1,
+            qualifiedEstimatedDurationMs: qualifiedEstimatedDurationMs ?? -1,
+            timestampRef: turn.timestamp?.timeIntervalSinceReferenceDate ?? 0.0,
+            totalCostPico: totalCostPico,
+            inputCostPico: inputCostPico,
+            outputCostPico: outputCostPico,
+            cacheReadCostPico: cacheReadCostPico,
+            cacheWriteCostPico: cacheWriteCostPico,
+            cacheNetSavingsPico: cacheNetSavingsPico,
+            longContextSurchargePico: longContextSurchargePico
+        )
+        return PreparedRecordPair(record: record, row: row, rareDecimals: rareDecimals)
     }
 
-    internal struct PreparedTurnMetadata: Sendable {
-        let defaultDisplayName: String
-        let defaultProviderID: String?
-        let resolvedDisplayName: String?
-        let resolvedProviderID: String?
-        let supportsCaching: Bool
-        let hasExplicitCacheFields: Bool
-        let qualifiedStreamingMs: Int64?
-        let qualifiedEstimatedDurationMs: Int64?
-        let dayKey: String?
-        let dayStart: Date?
-        let hourKey: String?
-        let hourStart: Date?
-        let hourOfDay: Int?
+    /// 100% zero-ARC, trivial POD row consumed by `AggregationState.append`.
+    /// Eliminates all `String` hashing, `Dictionary` lookups, `Decimal` ops, and ARC traffic on the hot path.
+    internal struct PreparedTurnRow: Sendable {
+        static let flagHasExplicitCacheFields: UInt8 = 1 << 0
+        static let flagHasCacheHitRate: UInt8 = 1 << 1
+        static let flagIsPriced: UInt8 = 1 << 2
+        static let flagUsedAboveThreshold: UInt8 = 1 << 3
+        static let flagHasRareDecimalFallback: UInt8 = 1 << 4
+        static let flagHasTimestamp: UInt8 = 1 << 5
+
+        let modelSlot: Int32
+        let daySlot: Int32
+        let hourSlot: Int32
+        let sessionSlot: Int32
+        let subagentSlot: Int32
+        let requestDisplaySlot: Int32
+        let resolvedDisplaySlot: Int32
+        let resolvedProviderSlot: Int32
+
+        let flags: UInt8
+        let pricingTierBit: UInt8
+        let surfaceCode: UInt8
+        let effortSlot: UInt8
+        let surfaceSlot: UInt8
+        let localWeekdayMon0: UInt8
+        let localHour: UInt8
+        let hourEpochIndex: Int64
+
+        let inputTokens: Int64
+        let outputTokens: Int64
+        let thinkingTokens: Int64
+        let cacheReadTokens: Int64
+        let cacheWrite5mTokens: Int64
+        let cacheWrite1hTokens: Int64
+        let totalPromptTokens: Int64
+        let totalTokens: Int64
+
+        let ttftMs: Int64
+        let qualifiedStreamingMs: Int64
+        let qualifiedEstimatedDurationMs: Int64
+        let timestampRef: Double
+
+        let totalCostPico: Int64
+        let inputCostPico: Int64
+        let outputCostPico: Int64
+        let cacheReadCostPico: Int64
+        let cacheWriteCostPico: Int64
+        let cacheNetSavingsPico: Int64
+        let longContextSurchargePico: Int64
+
+        @inline(__always) var hasExplicitCacheFields: Bool { (flags & Self.flagHasExplicitCacheFields) != 0 }
+        @inline(__always) var hasCacheHitRate: Bool { (flags & Self.flagHasCacheHitRate) != 0 }
+        @inline(__always) var isPriced: Bool { (flags & Self.flagIsPriced) != 0 }
+        @inline(__always) var usedAboveThreshold: Bool { (flags & Self.flagUsedAboveThreshold) != 0 }
+        @inline(__always) var hasRareDecimalFallback: Bool { (flags & Self.flagHasRareDecimalFallback) != 0 }
+        @inline(__always) var hasTimestamp: Bool { (flags & Self.flagHasTimestamp) != 0 }
+    }
+
+    /// Exact `Int64` picodollar (`1e-12` USD) accumulator with automatic lossless `Decimal` fallback
+    /// for sub-picodollar or extreme-magnitude values. Eliminates `NSDecimalAdd` C-call overhead on hot loops.
+    internal struct FastDecimalSum {
+        var pico: Int64 = 0
+        var overflow: Decimal = 0
+        var hasOverflow: Bool = false
+
+        @inline(__always)
+        var isZero: Bool {
+            pico == 0 && !hasOverflow
+        }
+
+        @inline(__always)
+        mutating func addPico(_ p: Int64) {
+            if p == 0 { return }
+            let (sum, didOverflow) = pico.addingReportingOverflow(p)
+            if !didOverflow {
+                pico = sum
+                return
+            }
+            var raw = Decimal(p)
+            var scaled = Decimal()
+            NSDecimalMultiplyByPowerOf10(&scaled, &raw, -12, .plain)
+            overflow += scaled
+            hasOverflow = true
+        }
+
+        @inline(__always)
+        mutating func addExact(_ exact: Decimal) {
+            if !exact.isZero {
+                overflow += exact
+                hasOverflow = true
+            }
+        }
+
+        @inline(__always)
+        mutating func add(pico turnPico: Int64?, exact: Decimal) {
+            if let p = turnPico {
+                addPico(p)
+                return
+            }
+            addExact(exact)
+        }
+
+        @inline(__always)
+        mutating func add(_ other: FastDecimalSum) {
+            if other.pico != 0 {
+                let (sum, didOverflow) = pico.addingReportingOverflow(other.pico)
+                if !didOverflow {
+                    pico = sum
+                } else {
+                    var raw = Decimal(other.pico)
+                    var scaled = Decimal()
+                    NSDecimalMultiplyByPowerOf10(&scaled, &raw, -12, .plain)
+                    overflow += scaled
+                    hasOverflow = true
+                }
+            }
+            if other.hasOverflow {
+                overflow += other.overflow
+                hasOverflow = true
+            }
+        }
+
+        func toDecimal() -> Decimal {
+            var result: Decimal
+            if pico == 0 {
+                result = .zero
+            } else {
+                var raw = Decimal(pico)
+                var scaled = Decimal()
+                NSDecimalMultiplyByPowerOf10(&scaled, &raw, -12, .plain)
+                result = scaled
+            }
+            if hasOverflow {
+                result += overflow
+            }
+            return result
+        }
+    }
+
+    private static let powersOf10UInt64: [UInt64] = [
+        1,
+        10,
+        100,
+        1_000,
+        10_000,
+        100_000,
+        1_000_000,
+        10_000_000,
+        100_000_000,
+        1_000_000_000,
+        10_000_000_000,
+        100_000_000_000,
+        1_000_000_000_000,
+        10_000_000_000_000,
+        100_000_000_000_000,
+        1_000_000_000_000_000,
+        10_000_000_000_000_000,
+        100_000_000_000_000_000,
+        1_000_000_000_000_000_000
+    ]
+
+    /// Converts an exact `Decimal` USD amount into signed `Int64` picodollars (`1e-12` USD)
+    /// iff representable with zero precision loss and safe headroom; otherwise returns `nil`.
+    @inline(__always)
+    internal static func exactPicodollars(from value: Decimal) -> Int64? {
+        if value.isNaN { return nil }
+        if value.isZero { return 0 }
+        let length = Int(value._length)
+        if length == 0 { return 0 }
+        guard length <= 4 else { return nil }
+        let shift = Int(value._exponent) + 12
+        guard shift >= 0, shift < powersOf10UInt64.count else { return nil }
+
+        let m = value._mantissa
+        var mantissa: UInt64 = UInt64(m.0)
+        if length >= 2 { mantissa |= UInt64(m.1) << 16 }
+        if length >= 3 { mantissa |= UInt64(m.2) << 32 }
+        if length >= 4 { mantissa |= UInt64(m.3) << 48 }
+
+        let (scaled, overflow) = mantissa.multipliedReportingOverflow(by: powersOf10UInt64[shift])
+        // Cap per-turn value to <= 1e15 picodollars ($1,000) so sums stay comfortably inside Int64.
+        guard !overflow, scaled <= 1_000_000_000_000_000 else { return nil }
+        let signed = Int64(scaled)
+        return value._isNegative != 0 ? -signed : signed
     }
 
     internal struct AggregationState {
         var collectHourlyBuckets: Bool
+        let catalogs: SlotCatalogs
 
-        init(includeHourlyBuckets: Bool = false) {
+        // Dense sparse-set slot mappers (zero Dictionary, zero String hashing, zero ARC!)
+        var modelSlotToLocal: [Int32]
+        var daySlotToLocal: [Int32]
+        var hourSlotToLocal: [Int32]
+        var sessionSlotToLocal: [Int32]
+        var subagentSlotToLocal: [Int32]
+
+        init(
+            includeHourlyBuckets: Bool = false,
+            catalogs: SlotCatalogs = .empty
+        ) {
             self.collectHourlyBuckets = includeHourlyBuckets
+            self.catalogs = catalogs
+            self.modelSlotToLocal = [Int32](repeating: -1, count: catalogs.models.count)
+            self.daySlotToLocal = [Int32](repeating: -1, count: catalogs.days.count)
+            self.hourSlotToLocal = includeHourlyBuckets ? [Int32](repeating: -1, count: catalogs.hours.count) : []
+            self.sessionSlotToLocal = [Int32](repeating: -1, count: catalogs.sessions.count)
+            self.subagentSlotToLocal = [Int32](repeating: -1, count: catalogs.subagents.count)
         }
 
         mutating func stopCollectingHourlyBuckets() {
             collectHourlyBuckets = false
             hours.removeAll(keepingCapacity: false)
-            hourIndexByKey.removeAll(keepingCapacity: false)
-            lastHourKey = ""
-            lastHourIndex = -1
+            hourSlotToLocal.removeAll(keepingCapacity: false)
         }
 
         var totalRequests = 0
@@ -1035,7 +1955,14 @@ public enum UsageAggregator {
         var totalCacheReadTokens: Int64 = 0
         var totalCacheWrite5mTokens: Int64 = 0
         var totalCacheWrite1hTokens: Int64 = 0
-        var totalCostUSD: Decimal = 0
+
+        // FinOps accumulators (exact Int64 picodollars with lossless Decimal fallback)
+        var freshInputUSD = FastDecimalSum()
+        var outputUSD = FastDecimalSum()
+        var cacheReadUSD = FastDecimalSum()
+        var cacheWriteUSD = FastDecimalSum()
+        var longContextSurchargeUSD = FastDecimalSum()
+        var longContextRequestCount: Int = 0
 
         var overallDecodeOutputSum: Int64 = 0
         var overallDecodeStreamingMsSum: Int64 = 0
@@ -1045,32 +1972,30 @@ public enum UsageAggregator {
         var overallEstSpeedDurationMsSum: Int64 = 0
         var overallTTFTSamples: [Int64] = []
 
-        // Contiguous array storage + index maps guarantee strict in-place mutation with ZERO CoW
-        // array/set cloning on `ttftSamples` / `observedTiers` / `resolvedDisplayNames`.
+        // Dense active-only flat arrays (zero CoW, zero Dictionary, zero Set)
         var models: [ModelAccumulator] = []
-        var modelIndexByID: [String: Int] = [:]
-        var lastModelID: String = ""
-        var lastModelIndex: Int = -1
-
         var days: [DailyAccumulator] = []
-        var dayIndexByKey: [String: Int] = [:]
-        var lastDayKey: String = ""
-        var lastDayIndex: Int = -1
-
         var hours: [HourlyAccumulator] = []
-        var hourIndexByKey: [String: Int] = [:]
-        var lastHourKey: String = ""
-        var lastHourIndex: Int = -1
+        var sessions: [SessionTreeAccumulator] = []
+        var subagents: [SubagentAccumulator] = []
 
-        mutating func append(record: UsageRequestRecord, meta: PreparedTurnMetadata) {
-            let input = record.inputTokens
-            let output = record.outputTokens
-            let thinking = record.thinkingTokens ?? 0
-            let cacheRead = record.cacheReadTokens
-            let cacheWrite5m = record.cacheWrite5mTokens
-            let cacheWrite1h = record.cacheWrite1hTokens
-            let turnCacheWrite = record.cacheWriteTokens
-            let turnTotal = record.totalTokens
+        // Fixed-size Priority 2 flat arrays (O(1) direct indexing, zero hashing, zero Calendar)
+        var effortBuckets = [EffortAccumulator](repeating: EffortAccumulator(), count: 5)
+        var surfaceBuckets = [SurfaceAccumulator](repeating: SurfaceAccumulator(), count: 5)
+        var matrixCells = [MatrixCellAccumulator](repeating: MatrixCellAccumulator(), count: 168)
+        var timestampedTurnCount: Int = 0
+
+        mutating func append(recordIndex: Int, row: PreparedTurnRow) {
+            let input = row.inputTokens
+            let output = row.outputTokens
+            let thinking = row.thinkingTokens
+            let cacheRead = row.cacheReadTokens
+            let cacheWrite5m = row.cacheWrite5mTokens
+            let cacheWrite1h = row.cacheWrite1hTokens
+            let turnCacheWrite = UsageTokenLimits.saturatingAdd(cacheWrite5m, cacheWrite1h)
+            let isPriced = row.isPriced
+            let isRare = row.hasRareDecimalFallback
+            let rare: RareTurnDecimals? = isRare ? catalogs.rareDecimalsByRecordIndex[recordIndex] : nil
 
             totalRequests += 1
             totalInputTokens = UsageTokenLimits.saturatingAdd(totalInputTokens, input)
@@ -1080,184 +2005,152 @@ public enum UsageAggregator {
             totalCacheWrite5mTokens = UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, cacheWrite5m)
             totalCacheWrite1hTokens = UsageTokenLimits.saturatingAdd(totalCacheWrite1hTokens, cacheWrite1h)
 
-            if let turnUSD = record.costBreakdown.totalUSD {
+            if isPriced {
                 pricedRequests += 1
-                totalCostUSD += turnUSD
+                if let rare {
+                    freshInputUSD.addExact(rare.inputUSD)
+                    outputUSD.addExact(rare.outputUSD)
+                    cacheReadUSD.addExact(rare.cacheReadUSD)
+                    cacheWriteUSD.addExact(rare.cacheWriteUSD)
+                    if row.usedAboveThreshold {
+                        longContextRequestCount += 1
+                        longContextSurchargeUSD.addExact(rare.longContextSurchargeUSD)
+                    }
+                } else {
+                    freshInputUSD.addPico(row.inputCostPico)
+                    outputUSD.addPico(row.outputCostPico)
+                    cacheReadUSD.addPico(row.cacheReadCostPico)
+                    cacheWriteUSD.addPico(row.cacheWriteCostPico)
+                    if row.usedAboveThreshold {
+                        longContextRequestCount += 1
+                        longContextSurchargeUSD.addPico(row.longContextSurchargePico)
+                    }
+                }
             } else {
                 unpricedRequests += 1
             }
 
-            if let streamingMs = meta.qualifiedStreamingMs {
+            let ttft = row.ttftMs
+            let streamingMs = row.qualifiedStreamingMs
+            if streamingMs >= 0 {
                 overallDecodeOutputSum = UsageTokenLimits.saturatingAdd(overallDecodeOutputSum, output)
                 overallDecodeStreamingMsSum = UsageTokenLimits.saturatingAdd(overallDecodeStreamingMsSum, streamingMs)
-                if let ttft = record.ttftMs {
+                if ttft >= 0 {
                     overallE2EOutputSum = UsageTokenLimits.saturatingAdd(overallE2EOutputSum, output)
                     let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
                     overallE2ETotalMsSum = UsageTokenLimits.saturatingAdd(overallE2ETotalMsSum, e2eStepMs)
                 }
             }
-            if let estDurationMs = meta.qualifiedEstimatedDurationMs {
+            let estDurationMs = row.qualifiedEstimatedDurationMs
+            if estDurationMs >= 0 {
                 overallEstSpeedOutputSum = UsageTokenLimits.saturatingAdd(overallEstSpeedOutputSum, output)
                 overallEstSpeedDurationMsSum = UsageTokenLimits.saturatingAdd(overallEstSpeedDurationMsSum, estDurationMs)
             }
-            if let ttft = record.ttftMs {
+            if ttft >= 0 {
                 overallTTFTSamples.append(ttft)
             }
 
-            let familyID = record.canonicalFamilyID
-            let modelIdx: Int
-            if lastModelIndex >= 0 && lastModelID == familyID {
-                modelIdx = lastModelIndex
-            } else if let existingIdx = modelIndexByID[familyID] {
-                modelIdx = existingIdx
-                lastModelID = familyID
-                lastModelIndex = existingIdx
-            } else {
-                modelIdx = models.count
-                models.append(
-                    ModelAccumulator(
-                        canonicalFamilyID: familyID,
-                        defaultDisplayName: meta.defaultDisplayName,
-                        defaultProviderID: meta.defaultProviderID,
-                        supportsCaching: meta.supportsCaching
-                    )
-                )
-                modelIndexByID[familyID] = modelIdx
-                lastModelID = familyID
-                lastModelIndex = modelIdx
+            // 1. Model bucket — O(1) dense array lookup
+            let rawModelSlot = Int(row.modelSlot)
+            var modelLocal = Int(modelSlotToLocal[rawModelSlot])
+            if modelLocal < 0 {
+                modelLocal = models.count
+                modelSlotToLocal[rawModelSlot] = Int32(modelLocal)
+                models.append(ModelAccumulator(modelSlot: row.modelSlot))
+            }
+            models[modelLocal].appendRow(row, rare: rare, catalogs: catalogs)
+
+            // 2. Day bucket — O(1) dense array lookup
+            let rawDaySlot = Int(row.daySlot)
+            if rawDaySlot >= 0 {
+                var dayLocal = Int(daySlotToLocal[rawDaySlot])
+                if dayLocal < 0 {
+                    dayLocal = days.count
+                    daySlotToLocal[rawDaySlot] = Int32(dayLocal)
+                    days.append(DailyAccumulator(daySlot: row.daySlot))
+                }
+                days[dayLocal].appendRow(row, turnCacheWrite: turnCacheWrite, rare: rare)
             }
 
-            models[modelIdx].requestCount += 1
-            models[modelIdx].inputTokens = UsageTokenLimits.saturatingAdd(models[modelIdx].inputTokens, input)
-            models[modelIdx].outputTokens = UsageTokenLimits.saturatingAdd(models[modelIdx].outputTokens, output)
-            models[modelIdx].thinkingTokens = UsageTokenLimits.saturatingAdd(models[modelIdx].thinkingTokens, thinking)
-            models[modelIdx].cacheReadTokens = UsageTokenLimits.saturatingAdd(models[modelIdx].cacheReadTokens, cacheRead)
-            models[modelIdx].cacheWrite5mTokens = UsageTokenLimits.saturatingAdd(models[modelIdx].cacheWrite5mTokens, cacheWrite5m)
-            models[modelIdx].cacheWrite1hTokens = UsageTokenLimits.saturatingAdd(models[modelIdx].cacheWrite1hTokens, cacheWrite1h)
-            if cacheRead > 0 || cacheWrite5m > 0 || cacheWrite1h > 0 {
-                models[modelIdx].hasCacheActivity = true
-            }
-            if meta.hasExplicitCacheFields {
-                models[modelIdx].hasExplicitCacheFields = true
-            }
-            if let streamingMs = meta.qualifiedStreamingMs {
-                models[modelIdx].decodeOutputSum = UsageTokenLimits.saturatingAdd(models[modelIdx].decodeOutputSum, output)
-                models[modelIdx].decodeStreamingMsSum = UsageTokenLimits.saturatingAdd(models[modelIdx].decodeStreamingMsSum, streamingMs)
-                models[modelIdx].speedSampleCount += 1
-                if let ttft = record.ttftMs {
-                    models[modelIdx].e2eOutputSum = UsageTokenLimits.saturatingAdd(models[modelIdx].e2eOutputSum, output)
-                    let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
-                    models[modelIdx].e2eTotalMsSum = UsageTokenLimits.saturatingAdd(models[modelIdx].e2eTotalMsSum, e2eStepMs)
-                }
-            }
-            if let estDurationMs = meta.qualifiedEstimatedDurationMs {
-                models[modelIdx].estSpeedOutputSum = UsageTokenLimits.saturatingAdd(models[modelIdx].estSpeedOutputSum, output)
-                models[modelIdx].estSpeedDurationMsSum = UsageTokenLimits.saturatingAdd(models[modelIdx].estSpeedDurationMsSum, estDurationMs)
-                models[modelIdx].estSpeedSampleCount += 1
-            }
-            if let ttft = record.ttftMs {
-                models[modelIdx].ttftSamples.append(ttft)
-            }
-            if let turnUSD = record.costBreakdown.totalUSD, let tier = record.costBreakdown.provenance.sourceTier {
-                models[modelIdx].totalCostUSD += turnUSD
-                models[modelIdx].pricedRequestCount += 1
-                models[modelIdx].observedTiers.insert(tier)
-                if let ts = record.timestamp {
-                    if let existingLatest = models[modelIdx].latestPricedTimestamp {
-                        if ts > existingLatest {
-                            models[modelIdx].latestPricedTimestamp = ts
-                        }
-                    } else {
-                        models[modelIdx].latestPricedTimestamp = ts
+            // 3. Hour bucket — O(1) dense array lookup (24H / Today only)
+            if collectHourlyBuckets {
+                let rawHourSlot = Int(row.hourSlot)
+                if rawHourSlot >= 0 {
+                    var hourLocal = Int(hourSlotToLocal[rawHourSlot])
+                    if hourLocal < 0 {
+                        hourLocal = hours.count
+                        hourSlotToLocal[rawHourSlot] = Int32(hourLocal)
+                        hours.append(HourlyAccumulator(hourSlot: row.hourSlot))
                     }
-                }
-                if let resolvedDisplay = meta.resolvedDisplayName {
-                    models[modelIdx].resolvedDisplayNames.insert(resolvedDisplay)
-                }
-                if let resolvedProvider = meta.resolvedProviderID {
-                    models[modelIdx].resolvedProviderIDs.insert(resolvedProvider)
-                }
-            } else {
-                models[modelIdx].unpricedRequestCount += 1
-            }
-
-            if let dayKey = meta.dayKey, let dayStart = meta.dayStart {
-                let dayIdx: Int
-                if lastDayIndex >= 0 && lastDayKey == dayKey {
-                    dayIdx = lastDayIndex
-                } else if let existingDayIdx = dayIndexByKey[dayKey] {
-                    dayIdx = existingDayIdx
-                    lastDayKey = dayKey
-                    lastDayIndex = existingDayIdx
-                } else {
-                    dayIdx = days.count
-                    days.append(DailyAccumulator(dayKey: dayKey, dayStart: dayStart))
-                    dayIndexByKey[dayKey] = dayIdx
-                    lastDayKey = dayKey
-                    lastDayIndex = dayIdx
-                }
-                days[dayIdx].requestCount += 1
-                days[dayIdx].inputTokens = UsageTokenLimits.saturatingAdd(days[dayIdx].inputTokens, input)
-                days[dayIdx].outputTokens = UsageTokenLimits.saturatingAdd(days[dayIdx].outputTokens, output)
-                days[dayIdx].cacheReadTokens = UsageTokenLimits.saturatingAdd(days[dayIdx].cacheReadTokens, cacheRead)
-                days[dayIdx].cacheWriteTokens = UsageTokenLimits.saturatingAdd(days[dayIdx].cacheWriteTokens, turnCacheWrite)
-                days[dayIdx].totalTokens = UsageTokenLimits.saturatingAdd(days[dayIdx].totalTokens, turnTotal)
-                if let turnUSD = record.costBreakdown.totalUSD {
-                    days[dayIdx].totalCostUSD += turnUSD
-                    days[dayIdx].pricedRequestCount += 1
-                } else {
-                    days[dayIdx].unpricedRequestCount += 1
+                    hours[hourLocal].appendRow(row, turnCacheWrite: turnCacheWrite, rare: rare)
                 }
             }
 
-            if collectHourlyBuckets,
-               let hourKey = meta.hourKey,
-               let hourStart = meta.hourStart,
-               let hourOfDay = meta.hourOfDay {
-                let hourIdx: Int
-                if lastHourIndex >= 0 && lastHourKey == hourKey {
-                    hourIdx = lastHourIndex
-                } else if let existingHourIdx = hourIndexByKey[hourKey] {
-                    hourIdx = existingHourIdx
-                    lastHourKey = hourKey
-                    lastHourIndex = existingHourIdx
-                } else {
-                    hourIdx = hours.count
-                    hours.append(HourlyAccumulator(hourKey: hourKey, hourStart: hourStart, hourOfDay: hourOfDay))
-                    hourIndexByKey[hourKey] = hourIdx
-                    lastHourKey = hourKey
-                    lastHourIndex = hourIdx
+            // 4. Session Tree bucket — O(1) dense array lookup
+            let rawSessionSlot = Int(row.sessionSlot)
+            var sessionLocal = Int(sessionSlotToLocal[rawSessionSlot])
+            if sessionLocal < 0 {
+                sessionLocal = sessions.count
+                sessionSlotToLocal[rawSessionSlot] = Int32(sessionLocal)
+                sessions.append(SessionTreeAccumulator(sessionSlot: row.sessionSlot))
+            }
+
+            let rawSubagentSlot = Int(row.subagentSlot)
+            if rawSubagentSlot >= 0 {
+                var subLocal = Int(subagentSlotToLocal[rawSubagentSlot])
+                let isNewSubagent = (subLocal < 0)
+                if isNewSubagent {
+                    subLocal = subagents.count
+                    subagentSlotToLocal[rawSubagentSlot] = Int32(subLocal)
+                    subagents.append(SubagentAccumulator(subagentSlot: row.subagentSlot))
+                    sessions[sessionLocal].subagentLocalIndices.append(Int32(subLocal))
                 }
-                hours[hourIdx].requestCount += 1
-                hours[hourIdx].inputTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].inputTokens, input)
-                hours[hourIdx].outputTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].outputTokens, output)
-                hours[hourIdx].cacheReadTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].cacheReadTokens, cacheRead)
-                hours[hourIdx].cacheWriteTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].cacheWriteTokens, turnCacheWrite)
-                hours[hourIdx].totalTokens = UsageTokenLimits.saturatingAdd(hours[hourIdx].totalTokens, turnTotal)
-                if let turnUSD = record.costBreakdown.totalUSD {
-                    hours[hourIdx].totalCostUSD += turnUSD
-                    hours[hourIdx].pricedRequestCount += 1
-                } else {
-                    hours[hourIdx].unpricedRequestCount += 1
-                }
+                subagents[subLocal].appendRow(row, rare: rare, catalogs: catalogs)
+            }
+
+            sessions[sessionLocal].appendRow(
+                recordIndex: Int32(recordIndex),
+                row: row,
+                isSubagent: rawSubagentSlot >= 0,
+                rare: rare,
+                catalogs: catalogs
+            )
+
+            // 5. Effort tier bucket — O(1) fixed-size array lookup
+            effortBuckets[Int(row.effortSlot)].appendRow(row, turnCacheWrite: turnCacheWrite, rare: rare)
+
+            // 6. Client surface bucket — O(1) fixed-size array lookup
+            surfaceBuckets[Int(row.surfaceSlot)].appendRow(row, turnCacheWrite: turnCacheWrite, rare: rare)
+
+            // 7. 7×24 activity matrix — O(1) fixed-size array lookup
+            if row.hasTimestamp && row.localWeekdayMon0 < 7 && row.localHour < 24 {
+                timestampedTurnCount += 1
+                matrixCells[Int(row.localWeekdayMon0) * 24 + Int(row.localHour)].appendRow(row, rare: rare)
             }
         }
 
         func finalize(
             timeRange: UsageTimeRange,
+            cutoffDate: Date? = nil,
             now: Date,
-            requests: [UsageRequestRecord]
+            requests: [UsageRequestRecord],
+            precomputedBurnRate: UsageBurnRateState? = nil
         ) -> UsageAggregateSnapshot {
             var overallCacheEligibleRead: Int64 = 0
             var overallCacheEligiblePrompt: Int64 = 0
+            var totalCostSum = FastDecimalSum()
             var summaries: [ModelUsageSummary] = []
             summaries.reserveCapacity(models.count)
 
             for acc in models {
+                let slotInfo = catalogs.models[Int(acc.modelSlot)]
+                if acc.pricedRequestCount > 0 {
+                    totalCostSum.add(acc.totalCostUSD)
+                }
                 let promptA = UsageTokenLimits.saturatingAdd(acc.inputTokens, acc.cacheReadTokens)
                 let promptB = UsageTokenLimits.saturatingAdd(acc.cacheWrite5mTokens, acc.cacheWrite1hTokens)
                 let groupPrompt = UsageTokenLimits.saturatingAdd(promptA, promptB)
-                let cachingApplicable = acc.supportsCaching
+                let cachingApplicable = slotInfo.supportsCaching
                     || acc.hasCacheActivity
                     || acc.hasExplicitCacheFields
 
@@ -1285,14 +2178,21 @@ public enum UsageAggregator {
                 let medianTTFT = UsageAggregator.exactMedian(of: acc.ttftSamples)
                 let provenance = UsageAggregator.summarizeProvenance(
                     pricedCount: acc.pricedRequestCount,
-                    tiers: acc.observedTiers
+                    tierMask: acc.tierMask
                 )
-                let displayName = acc.resolvedDisplayNames.sorted().first ?? acc.defaultDisplayName
-                let providerID = acc.resolvedProviderIDs.sorted().first ?? acc.defaultProviderID
+                let displayName = acc.minResolvedDisplaySlot >= 0
+                    ? catalogs.displayNames[Int(acc.minResolvedDisplaySlot)]
+                    : slotInfo.defaultDisplayName
+                let providerID = acc.minResolvedProviderSlot >= 0
+                    ? catalogs.providerIDs[Int(acc.minResolvedProviderSlot)]
+                    : slotInfo.defaultProviderID
+                let latestPricedDate: Date? = acc.hasLatestPricedTimestamp
+                    ? Date(timeIntervalSinceReferenceDate: acc.latestPricedTimestampRef)
+                    : nil
 
                 summaries.append(
                     ModelUsageSummary(
-                        canonicalFamilyID: acc.canonicalFamilyID,
+                        canonicalFamilyID: slotInfo.canonicalFamilyID,
                         displayName: displayName,
                         providerID: providerID,
                         requestCount: acc.requestCount,
@@ -1310,51 +2210,54 @@ public enum UsageAggregator {
                         speedSampleCount: acc.speedSampleCount,
                         estimatedSpeedSampleCount: acc.estSpeedSampleCount,
                         ttftSampleCount: acc.ttftSamples.count,
-                        totalCostUSD: acc.pricedRequestCount > 0 ? acc.totalCostUSD : nil,
+                        totalCostUSD: acc.pricedRequestCount > 0 ? acc.totalCostUSD.toDecimal() : nil,
                         pricedRequestCount: acc.pricedRequestCount,
                         unpricedRequestCount: acc.unpricedRequestCount,
                         costProvenance: provenance,
-                        latestPricedTimestamp: acc.latestPricedTimestamp
+                        latestPricedTimestamp: latestPricedDate
                     )
                 )
             }
 
+            let totalCostUSD = totalCostSum.toDecimal()
             let sortedModels = UsageAggregator.sortModels(summaries, by: .costDescending)
 
             let dailyBuckets = days
-                .sorted { $0.dayKey < $1.dayKey }
-                .map { acc in
-                    DailyUsageBucket(
-                        dayKey: acc.dayKey,
-                        dayStart: acc.dayStart,
+                .map { acc -> DailyUsageBucket in
+                    let info = catalogs.days[Int(acc.daySlot)]
+                    return DailyUsageBucket(
+                        dayKey: info.dayKey,
+                        dayStart: info.dayStart,
                         requestCount: acc.requestCount,
                         inputTokens: acc.inputTokens,
                         outputTokens: acc.outputTokens,
                         cacheReadTokens: acc.cacheReadTokens,
                         cacheWriteTokens: acc.cacheWriteTokens,
                         totalTokens: acc.totalTokens,
-                        totalCostUSD: acc.totalCostUSD,
+                        totalCostUSD: acc.totalCostUSD.toDecimal(),
                         pricedRequestCount: acc.pricedRequestCount,
                         unpricedRequestCount: acc.unpricedRequestCount
                     )
                 }
+                .sorted { $0.dayKey < $1.dayKey }
 
             let hourlyBuckets = hours
-                .sorted { $0.hourKey < $1.hourKey }
-                .map { acc in
-                    HourlyUsageBucket(
-                        hourKey: acc.hourKey,
-                        hourStart: acc.hourStart,
-                        hourOfDay: acc.hourOfDay,
+                .map { acc -> HourlyUsageBucket in
+                    let info = catalogs.hours[Int(acc.hourSlot)]
+                    return HourlyUsageBucket(
+                        hourKey: info.hourKey,
+                        hourStart: info.hourStart,
+                        hourOfDay: info.hourOfDay,
                         requestCount: acc.requestCount,
                         inputTokens: acc.inputTokens,
                         outputTokens: acc.outputTokens,
                         cacheReadTokens: acc.cacheReadTokens,
                         cacheWriteTokens: acc.cacheWriteTokens,
                         totalTokens: acc.totalTokens,
-                        totalCostUSD: acc.totalCostUSD
+                        totalCostUSD: acc.totalCostUSD.toDecimal()
                     )
                 }
+                .sorted { $0.hourKey < $1.hourKey }
 
             let overallCacheHitRate: Double? = overallCacheEligiblePrompt > 0
                 ? Double(overallCacheEligibleRead) / Double(overallCacheEligiblePrompt)
@@ -1373,6 +2276,421 @@ public enum UsageAggregator {
                 : nil
 
             let overallMedianTTFT = UsageAggregator.exactMedian(of: overallTTFTSamples)
+
+            // Finalize Session Trees & roll up Workspaces using dense flat arrays (zero Dictionary!)
+            var finalizedSessions: [UsageSessionTreeSummary] = []
+            finalizedSessions.reserveCapacity(sessions.count)
+            var workspaceSlotToLocal = [Int32](repeating: -1, count: catalogs.workspaces.count)
+            var workspaceAccumulators: [WorkspaceAccumulator] = []
+            workspaceAccumulators.reserveCapacity(min(catalogs.workspaces.count, sessions.count))
+            var totalCacheNetSavingsSum = FastDecimalSum()
+
+            for acc in sessions {
+                totalCacheNetSavingsSum.add(acc.cacheNetSavingsUSD)
+                let sessionInfo = catalogs.sessions[Int(acc.sessionSlot)]
+                let wsInfo = catalogs.workspaces[Int(sessionInfo.workspaceSlot)]
+
+                let rootCostDec = acc.rootCostUSD.toDecimal()
+                let subagentCostDec = acc.subagentCostUSD.toDecimal()
+                let totalSessionCost = acc.subagentCostUSD.isZero
+                    ? rootCostDec
+                    : (rootCostDec + subagentCostDec)
+                let requestCount = acc.rootRequestCount + acc.subagentRequestCount
+
+                let startedAt: Date? = acc.hasTimestamp ? Date(timeIntervalSinceReferenceDate: acc.startedAtRef) : nil
+                let lastActivityAt: Date? = acc.hasTimestamp ? Date(timeIntervalSinceReferenceDate: acc.lastActivityAtRef) : nil
+                let activeDuration: TimeInterval = acc.hasTimestamp ? max(0, acc.lastActivityAtRef - acc.startedAtRef) : 0
+
+                let sessionCacheHitRate: Double? = acc.cacheEligiblePromptTokens > 0
+                    ? Double(acc.cacheEligibleReadTokens) / Double(acc.cacheEligiblePromptTokens)
+                    : nil
+
+                let totalCostDouble = UsageAggregator.decimalToDouble(totalSessionCost)
+                let rootCostDouble = acc.subagentCostUSD.isZero
+                    ? totalCostDouble
+                    : UsageAggregator.decimalToDouble(rootCostDec)
+                let subagentCostDouble = acc.subagentCostUSD.isZero
+                    ? 0.0
+                    : UsageAggregator.decimalToDouble(subagentCostDec)
+                let subagentCostShare: Double = totalCostDouble > 0
+                    ? min(max(subagentCostDouble / totalCostDouble, 0.0), 1.0)
+                    : 0.0
+                let amplificationRatio: Double? = rootCostDouble > 0
+                    ? (totalCostDouble / rootCostDouble)
+                    : nil
+
+                let orderedModels = acc.orderedModels(totalCost: totalSessionCost, catalogs: catalogs)
+                let primaryModelFamilyID = orderedModels.first.map { catalogs.models[Int($0.modelSlot)].canonicalFamilyID } ?? "unknown"
+                let primaryModelName = orderedModels.first.map { catalogs.displayNames[Int($0.displaySlot)] } ?? "Unknown"
+                let modelsUsed = orderedModels.map { catalogs.displayNames[Int($0.displaySlot)] }
+
+                let sortedSubagents: [UsageSubagentNode]
+                var subagentNameByConvID: [String: String]? = nil
+                if acc.subagentLocalIndices.isEmpty {
+                    sortedSubagents = []
+                } else {
+                    var nameMap: [String: String] = [:]
+                    nameMap.reserveCapacity(acc.subagentLocalIndices.count)
+                    sortedSubagents = acc.subagentLocalIndices
+                        .map { localIdx -> UsageSubagentNode in
+                            let sub = subagents[Int(localIdx)]
+                            let subInfo = catalogs.subagents[Int(sub.subagentSlot)]
+                            nameMap[subInfo.conversationID] = subInfo.agentName
+                            let subCacheHit: Double? = sub.cacheEligiblePromptTokens > 0
+                                ? Double(sub.cacheEligibleReadTokens) / Double(sub.cacheEligiblePromptTokens)
+                                : nil
+                            let subCostDec = sub.totalCostUSD.toDecimal()
+                            let subModels = sub.orderedModels(totalCost: subCostDec, catalogs: catalogs)
+                                .map { catalogs.displayNames[Int($0.displaySlot)] }
+                            return UsageSubagentNode(
+                                conversationID: subInfo.conversationID,
+                                agentName: subInfo.agentName,
+                                nestingDepth: subInfo.nestingDepth,
+                                requestCount: sub.requestCount,
+                                totalTokens: sub.totalTokens,
+                                totalCostUSD: subCostDec,
+                                cacheHitRate: subCacheHit,
+                                modelsUsed: subModels
+                            )
+                        }
+                        .sorted { lhs, rhs in
+                            if lhs.totalCostUSD != rhs.totalCostUSD {
+                                return lhs.totalCostUSD > rhs.totalCostUSD
+                            }
+                            if lhs.totalTokens != rhs.totalTokens {
+                                return lhs.totalTokens > rhs.totalTokens
+                            }
+                            if lhs.nestingDepth != rhs.nestingDepth {
+                                return lhs.nestingDepth < rhs.nestingDepth
+                            }
+                            return lhs.conversationID < rhs.conversationID
+                        }
+                    subagentNameByConvID = nameMap
+                }
+
+                // Materialize `stepTrajectory` directly in chronological order (reverse of newest-first `stepRecordIndices`)
+                // with inline monotonicity check -> zero `.reversed()` copy and zero `.sorted()` in 99.99% of sessions!
+                let stepCount = acc.stepRecordIndices.count
+                var sortedSteps: [UsageSessionStepPoint] = []
+                sortedSteps.reserveCapacity(stepCount)
+                var isChronologicallySorted = true
+                var idxPos = stepCount - 1
+                while idxPos >= 0 {
+                    let rec = requests[Int(acc.stepRecordIndices[idxPos])]
+                    let convID = rec.turnKey.conversationID
+                    let isSub = (convID != sessionInfo.rootConversationID)
+                    let stepPoint = UsageSessionStepPoint(
+                        conversationID: convID,
+                        stepIndex: rec.turnKey.stepIndex,
+                        timestamp: rec.timestamp,
+                        totalPromptTokens: rec.totalPromptTokens,
+                        outputTokens: rec.outputTokens,
+                        costUSD: rec.costBreakdown.totalUSD ?? .zero,
+                        cacheHitRate: rec.cacheHitRate,
+                        usedAboveThreshold: rec.costBreakdown.usedAboveThresholdRates,
+                        modelDisplayName: rec.displayName,
+                        isSubagent: isSub,
+                        agentName: isSub ? subagentNameByConvID?[convID] : nil
+                    )
+                    if isChronologicallySorted, let prev = sortedSteps.last {
+                        if UsageAggregator.isStepChronologicallyBefore(stepPoint, prev) {
+                            isChronologicallySorted = false
+                        }
+                    }
+                    sortedSteps.append(stepPoint)
+                    idxPos -= 1
+                }
+                if !isChronologicallySorted {
+                    sortedSteps.sort(by: UsageAggregator.isStepChronologicallyBefore)
+                }
+                let firstLongContextStepIndex: Int? = acc.longContextRequestCount > 0
+                    ? sortedSteps.first(where: \.usedAboveThreshold)?.stepIndex
+                    : nil
+
+                let resolvedSurface = ConversationTreeResolver.resolveSurface(
+                    metaSurface: sessionInfo.metaClientSurface,
+                    rootVotes: acc.rootSurfaceVotes,
+                    allVotes: acc.allSurfaceVotes
+                )
+
+                let sessionTree = UsageSessionTreeSummary(
+                    rootConversationID: sessionInfo.rootConversationID,
+                    title: sessionInfo.title,
+                    workspaceName: wsInfo.displayName,
+                    workspacePath: wsInfo.canonicalPath,
+                    clientSurface: resolvedSurface,
+                    startedAt: startedAt,
+                    lastActivityAt: lastActivityAt,
+                    activeDurationSeconds: activeDuration,
+                    requestCount: requestCount,
+                    rootRequestCount: acc.rootRequestCount,
+                    subagentCount: sortedSubagents.count,
+                    subagentRequestCount: acc.subagentRequestCount,
+                    totalTokens: acc.totalTokens,
+                    totalPromptTokens: acc.totalPromptTokens,
+                    totalOutputTokens: acc.totalOutputTokens,
+                    totalThinkingTokens: acc.totalThinkingTokens,
+                    cacheHitRate: sessionCacheHitRate,
+                    totalCostUSD: totalSessionCost,
+                    rootCostUSD: rootCostDec,
+                    subagentCostUSD: subagentCostDec,
+                    subagentCostShare: subagentCostShare,
+                    subagentAmplificationRatio: amplificationRatio,
+                    longContextRequestCount: acc.longContextRequestCount,
+                    firstLongContextStepIndex: firstLongContextStepIndex,
+                    maxPromptTokens: acc.maxPromptTokens,
+                    primaryModelFamilyID: primaryModelFamilyID,
+                    primaryModelName: primaryModelName,
+                    modelsUsed: modelsUsed,
+                    subagents: sortedSubagents,
+                    stepTrajectory: sortedSteps
+                )
+                finalizedSessions.append(sessionTree)
+
+                let rawWsSlot = Int(sessionInfo.workspaceSlot)
+                var wsLocal = Int(workspaceSlotToLocal[rawWsSlot])
+                if wsLocal < 0 {
+                    wsLocal = workspaceAccumulators.count
+                    workspaceSlotToLocal[rawWsSlot] = Int32(wsLocal)
+                    workspaceAccumulators.append(WorkspaceAccumulator(workspaceSlot: sessionInfo.workspaceSlot))
+                }
+                workspaceAccumulators[wsLocal].appendSession(
+                    subagentCount: sortedSubagents.count,
+                    requestCount: requestCount,
+                    totalTokens: acc.totalTokens,
+                    rootCost: acc.rootCostUSD,
+                    subagentCost: acc.subagentCostUSD,
+                    cacheNetSavings: acc.cacheNetSavingsUSD,
+                    cacheEligibleRead: acc.cacheEligibleReadTokens,
+                    cacheEligiblePrompt: acc.cacheEligiblePromptTokens,
+                    orderedModels: orderedModels,
+                    catalogs: catalogs
+                )
+            }
+
+            // Finalize FinOps summary with explicit UsagePricingCoverageState
+            let pricingCoverage = UsagePricingCoverageState.derive(
+                pricedCount: pricedRequests,
+                unpricedCount: unpricedRequests
+            )
+            let visibleOutputTokens = max(Int64(0), totalOutputTokens - totalThinkingTokens)
+            let thinkingShareOfOutput: Double? = totalOutputTokens > 0
+                ? min(1.0, max(0.0, Double(totalThinkingTokens) / Double(totalOutputTokens)))
+                : nil
+            let longContextRequestShare: Double = totalRequests > 0
+                ? Double(longContextRequestCount) / Double(totalRequests)
+                : 0.0
+            let finOps = UsageFinOpsSummary(
+                cacheNetSavingsUSD: totalCacheNetSavingsSum.toDecimal(),
+                longContextSurchargeUSD: longContextSurchargeUSD.toDecimal(),
+                longContextRequestCount: longContextRequestCount,
+                longContextRequestShare: longContextRequestShare,
+                thinkingTokens: totalThinkingTokens,
+                visibleOutputTokens: visibleOutputTokens,
+                thinkingShareOfOutput: thinkingShareOfOutput,
+                freshInputUSD: freshInputUSD.toDecimal(),
+                outputUSD: outputUSD.toDecimal(),
+                cacheReadUSD: cacheReadUSD.toDecimal(),
+                cacheWriteUSD: cacheWriteUSD.toDecimal(),
+                pricingCoverage: pricingCoverage
+            )
+
+            finalizedSessions.sort { lhs, rhs in
+                if lhs.totalCostUSD != rhs.totalCostUSD {
+                    return lhs.totalCostUSD > rhs.totalCostUSD
+                }
+                if lhs.totalTokens != rhs.totalTokens {
+                    return lhs.totalTokens > rhs.totalTokens
+                }
+                switch (lhs.lastActivityAt, rhs.lastActivityAt) {
+                case (.some(let l), .some(let r)) where l != r:
+                    return l > r
+                case (.some, .none):
+                    return true
+                case (.none, .some):
+                    return false
+                default:
+                    return lhs.rootConversationID < rhs.rootConversationID
+                }
+            }
+
+            let overallTotalCostDouble = UsageAggregator.decimalToDouble(totalCostUSD)
+            let finalizedWorkspaces: [UsageWorkspaceSummary] = workspaceAccumulators
+                .map { ws -> UsageWorkspaceSummary in
+                    let wsInfo = catalogs.workspaces[Int(ws.workspaceSlot)]
+                    let wsCacheHit: Double? = ws.cacheEligiblePromptTokens > 0
+                        ? Double(ws.cacheEligibleReadTokens) / Double(ws.cacheEligiblePromptTokens)
+                        : nil
+                    let wsTotalCost = ws.totalCostUSD.toDecimal()
+                    let wsCostDouble = UsageAggregator.decimalToDouble(wsTotalCost)
+                    let costShare: Double = overallTotalCostDouble > 0
+                        ? min(max(wsCostDouble / overallTotalCostDouble, 0.0), 1.0)
+                        : 0.0
+                    let topModelName = ws.topModelDisplayName(catalogs: catalogs)
+                    return UsageWorkspaceSummary(
+                        workspaceID: wsInfo.workspaceID,
+                        displayName: wsInfo.displayName,
+                        canonicalPath: wsInfo.canonicalPath,
+                        isUnassigned: wsInfo.isUnassigned,
+                        sessionCount: ws.sessionCount,
+                        subagentCount: ws.subagentCount,
+                        requestCount: ws.requestCount,
+                        totalTokens: ws.totalTokens,
+                        totalCostUSD: wsTotalCost,
+                        cacheHitRate: wsCacheHit,
+                        cacheNetSavingsUSD: ws.cacheNetSavingsUSD.toDecimal(),
+                        topModelName: topModelName,
+                        costShare: costShare
+                    )
+                }
+                .sorted { lhs, rhs in
+                    // Unassigned workspace ALWAYS sorts last.
+                    if lhs.isUnassigned != rhs.isUnassigned {
+                        return !lhs.isUnassigned
+                    }
+                    if lhs.totalCostUSD != rhs.totalCostUSD {
+                        return lhs.totalCostUSD > rhs.totalCostUSD
+                    }
+                    if lhs.totalTokens != rhs.totalTokens {
+                        return lhs.totalTokens > rhs.totalTokens
+                    }
+                    let nameCmp = lhs.displayName.localizedCaseInsensitiveCompare(rhs.displayName)
+                    if nameCmp != .orderedSame {
+                        return nameCmp == .orderedAscending
+                    }
+                    return lhs.workspaceID < rhs.workspaceID
+                }
+
+            let sessionScatterPoints = UsageAggregator.buildSessionScatterPoints(from: finalizedSessions)
+
+            // Finalize Priority 2: Effort Tiers
+            let totalTokensAll: Int64 = {
+                let promptA = UsageTokenLimits.saturatingAdd(totalInputTokens, totalCacheReadTokens)
+                let promptB = UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, totalCacheWrite1hTokens)
+                let prompt = UsageTokenLimits.saturatingAdd(promptA, promptB)
+                return UsageTokenLimits.saturatingAdd(prompt, totalOutputTokens)
+            }()
+            var effortTiers: [UsageEffortSummary] = []
+            effortTiers.reserveCapacity(5)
+            for slot in 0..<5 {
+                let acc = effortBuckets[slot]
+                guard acc.requestCount > 0 else { continue }
+                let tier = UsageEffortTier.fromSlotIndex(UInt8(slot))
+                let costDec = acc.totalCostUSD.toDecimal()
+                let costDouble = UsageAggregator.decimalToDouble(costDec)
+                let costShare: Double = overallTotalCostDouble > 0
+                    ? min(max(costDouble / overallTotalCostDouble, 0.0), 1.0)
+                    : 0.0
+                let tokenShare: Double = totalTokensAll > 0
+                    ? min(max(Double(acc.totalTokens) / Double(totalTokensAll), 0.0), 1.0)
+                    : 0.0
+                let thinkingShare: Double? = acc.outputTokens > 0
+                    ? min(1.0, max(0.0, Double(acc.thinkingTokens) / Double(acc.outputTokens)))
+                    : nil
+                effortTiers.append(
+                    UsageEffortSummary(
+                        tier: tier,
+                        requestCount: acc.requestCount,
+                        totalTokens: acc.totalTokens,
+                        inputTokens: acc.inputTokens,
+                        outputTokens: acc.outputTokens,
+                        thinkingTokens: acc.thinkingTokens,
+                        cacheReadTokens: acc.cacheReadTokens,
+                        cacheWriteTokens: acc.cacheWriteTokens,
+                        estimatedCostUSD: costDec,
+                        cacheNetSavingsUSD: acc.cacheNetSavingsUSD.toDecimal(),
+                        costShare: costShare,
+                        tokenShare: tokenShare,
+                        thinkingShareOfOutput: thinkingShare,
+                        longContextRequestCount: acc.longContextRequestCount,
+                        hasPricedTurns: acc.pricedRequestCount > 0
+                    )
+                )
+            }
+            effortTiers.sort { lhs, rhs in
+                if lhs.estimatedCostUSD != rhs.estimatedCostUSD {
+                    return lhs.estimatedCostUSD > rhs.estimatedCostUSD
+                }
+                if lhs.totalTokens != rhs.totalTokens {
+                    return lhs.totalTokens > rhs.totalTokens
+                }
+                return lhs.tier.slotIndex < rhs.tier.slotIndex
+            }
+
+            // Finalize Priority 2: Client Surfaces (.unknown ALWAYS last)
+            var clientSurfaces: [UsageClientSurfaceSummary] = []
+            clientSurfaces.reserveCapacity(5)
+            for slot in 0..<5 {
+                let acc = surfaceBuckets[slot]
+                guard acc.requestCount > 0 else { continue }
+                let surface = UsageAggregator.surfaceFromSlotIndex(UInt8(slot))
+                let costDec = acc.totalCostUSD.toDecimal()
+                let costDouble = UsageAggregator.decimalToDouble(costDec)
+                let costShare: Double = overallTotalCostDouble > 0
+                    ? min(max(costDouble / overallTotalCostDouble, 0.0), 1.0)
+                    : 0.0
+                let tokenShare: Double = totalTokensAll > 0
+                    ? min(max(Double(acc.totalTokens) / Double(totalTokensAll), 0.0), 1.0)
+                    : 0.0
+                let thinkingShare: Double? = acc.outputTokens > 0
+                    ? min(1.0, max(0.0, Double(acc.thinkingTokens) / Double(acc.outputTokens)))
+                    : nil
+                clientSurfaces.append(
+                    UsageClientSurfaceSummary(
+                        surface: surface,
+                        requestCount: acc.requestCount,
+                        totalTokens: acc.totalTokens,
+                        inputTokens: acc.inputTokens,
+                        outputTokens: acc.outputTokens,
+                        thinkingTokens: acc.thinkingTokens,
+                        cacheReadTokens: acc.cacheReadTokens,
+                        cacheWriteTokens: acc.cacheWriteTokens,
+                        estimatedCostUSD: costDec,
+                        cacheNetSavingsUSD: acc.cacheNetSavingsUSD.toDecimal(),
+                        costShare: costShare,
+                        tokenShare: tokenShare,
+                        thinkingShareOfOutput: thinkingShare,
+                        longContextRequestCount: acc.longContextRequestCount,
+                        hasPricedTurns: acc.pricedRequestCount > 0
+                    )
+                )
+            }
+            clientSurfaces.sort { lhs, rhs in
+                let lhsUnknown = (lhs.surface == .unknown)
+                let rhsUnknown = (rhs.surface == .unknown)
+                if lhsUnknown != rhsUnknown {
+                    return !lhsUnknown
+                }
+                if lhs.estimatedCostUSD != rhs.estimatedCostUSD {
+                    return lhs.estimatedCostUSD > rhs.estimatedCostUSD
+                }
+                if lhs.totalTokens != rhs.totalTokens {
+                    return lhs.totalTokens > rhs.totalTokens
+                }
+                return lhs.surface.rawValue < rhs.surface.rawValue
+            }
+
+            // Finalize Priority 2: 7×24 Activity Matrix (always 168 cells, Mon=0...Sun=6 × Hour=0...23)
+            let activityMatrix = UsageAggregator.buildActivityMatrix(
+                matrixCells: matrixCells,
+                timestampedTurnCount: timestampedTurnCount,
+                cutoffDate: cutoffDate,
+                now: now,
+                calendar: catalogs.calendar
+            )
+
+            // Finalize Priority 2: 13-Week Calendar Heatmap (always 91 cells, Mon...Sun)
+            let calendarHeatmap = UsageAggregator.buildCalendarHeatmap(
+                days: days,
+                dayCatalog: catalogs.days,
+                cutoffDate: cutoffDate,
+                referenceNow: now,
+                calendar: catalogs.calendar
+            )
+
+            // Finalize Priority 2: Passive Rolling 5h Burn Rate (precomputed O(1) across ranges)
+            let rolling5hBurnRate = precomputedBurnRate
+                ?? UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
 
             return UsageAggregateSnapshot(
                 timeRange: timeRange,
@@ -1395,7 +2713,17 @@ public enum UsageAggregator {
                 models: sortedModels,
                 dailyBuckets: dailyBuckets,
                 hourlyBuckets: hourlyBuckets,
-                requests: requests
+                requests: requests,
+                finOps: finOps,
+                sessionTrees: finalizedSessions,
+                workspaces: finalizedWorkspaces,
+                sessionScatterPoints: sessionScatterPoints,
+                effortTiers: effortTiers,
+                clientSurfaces: clientSurfaces,
+                activityMatrix: activityMatrix,
+                calendarHeatmap: calendarHeatmap,
+                rolling5hBurnRate: rolling5hBurnRate,
+                metadataAvailability: catalogs.metadataAvailability
             )
         }
     }
@@ -1899,23 +3227,662 @@ public enum UsageAggregator {
         if candidate.inputTokens != existing.inputTokens {
             return candidate.inputTokens > existing.inputTokens
         }
-        return candidate.rawModelID > existing.rawModelID
+        if candidate.rawModelID != existing.rawModelID {
+            return candidate.rawModelID > existing.rawModelID
+        }
+        let candHasSurface = (candidate.clientSurface != nil && candidate.clientSurface != .unknown)
+        let existHasSurface = (existing.clientSurface != nil && existing.clientSurface != .unknown)
+        if candHasSurface != existHasSurface {
+            return candHasSurface
+        }
+        return false
+    }
+
+    // MARK: - Conversation Tree, Workspace Normalization & Scatter Plot Builders
+
+    /// Normalizes a raw `file://` URI or POSIX path into a canonical path, clean display name,
+    /// and flags temporary Antigravity Swarm worktree paths so they never fragment project stats.
+    public static func normalizeWorkspaceURI(
+        _ rawURI: String?
+    ) -> (canonicalPath: String, displayName: String, isTemporaryWorktree: Bool)? {
+        guard let trimmed = rawURI?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+
+        var path: String
+        if trimmed.lowercased().hasPrefix("file://") {
+            if let url = URL(string: trimmed), url.isFileURL, !url.path.isEmpty {
+                path = url.path
+            } else {
+                var stripped = String(trimmed.dropFirst("file://".count))
+                if stripped.lowercased().hasPrefix("localhost/") {
+                    stripped = String(stripped.dropFirst("localhost".count))
+                }
+                path = stripped.removingPercentEncoding ?? stripped
+            }
+        } else {
+            path = trimmed
+        }
+
+        while path.count > 1 && path.hasSuffix("/") {
+            path.removeLast()
+        }
+        guard !path.isEmpty, path != "/" else {
+            return nil
+        }
+
+        let lowered = path.lowercased()
+        let isTemporaryWorktree = lowered.contains("/.gemini/antigravity/worktrees/")
+            || lowered.contains("/.gemini/antigravity-cli/worktrees/")
+            || lowered.contains("/.gemini/antigravity-ide/worktrees/")
+            || lowered.contains("/.gemini/antigravity-acp/worktrees/")
+            || lowered.hasSuffix("/.gemini/antigravity/worktrees")
+            || lowered.hasSuffix("/.gemini/antigravity-cli/worktrees")
+            || lowered.hasSuffix("/.gemini/antigravity-ide/worktrees")
+            || lowered.hasSuffix("/.gemini/antigravity-acp/worktrees")
+
+        let displayName = URL(fileURLWithPath: path).lastPathComponent
+        guard !displayName.isEmpty, displayName != "/" else {
+            return nil
+        }
+        return (canonicalPath: path, displayName: displayName, isTemporaryWorktree: isTemporaryWorktree)
+    }
+
+    /// Resolves the root ancestor conversation ID for `conversationID` with deterministic cycle guard
+    /// and bounded traversal (`maxDepth`, default 16).
+    public static func resolveRootConversationID(
+        for conversationID: String,
+        metadata: [String: UsageConversationMetadata],
+        maxDepth: Int = maxParentTraversalDepth
+    ) -> (rootConversationID: String, effectiveDepth: Int) {
+        let clampedMaxDepth = max(1, maxDepth)
+        var path: [String] = [conversationID]
+        var visitedIndex: [String: Int] = [conversationID: 0]
+        var current = conversationID
+        var hops = 0
+
+        while hops < clampedMaxDepth {
+            guard let rawParent = metadata[current]?.parentConversationID?.trimmingCharacters(in: .whitespacesAndNewlines),
+                  !rawParent.isEmpty else {
+                break
+            }
+            if let cycleStart = visitedIndex[rawParent] {
+                let canonicalRoot = path[cycleStart...].min() ?? rawParent
+                let depth = (conversationID == canonicalRoot)
+                    ? 0
+                    : max(1, metadata[conversationID]?.nestingDepth ?? hops)
+                return (canonicalRoot, depth)
+            }
+            visitedIndex[rawParent] = path.count
+            path.append(rawParent)
+            current = rawParent
+            hops += 1
+        }
+
+        let metaDepth = metadata[conversationID]?.nestingDepth ?? 0
+        let effectiveDepth = (current == conversationID) ? 0 : max(hops, metaDepth)
+        return (current, effectiveDepth)
+    }
+
+    /// Generates Usage × Cost scatter points at `.session` granularity with deterministic outlier tagging.
+    public static func buildSessionScatterPoints(
+        from sessions: [UsageSessionTreeSummary]
+    ) -> [UsageScatterPoint] {
+        guard !sessions.isEmpty else { return [] }
+        let drafts: [ScatterDraft] = sessions.map { session in
+            let costDouble = decimalToDouble(session.totalCostUSD)
+            let blended: Double? = session.totalTokens > 0
+                ? (costDouble / (Double(session.totalTokens) / 1_000_000.0))
+                : nil
+            let subtitle: String = {
+                if session.subagentCount > 0 {
+                    return "\(session.workspaceName) · \(session.primaryModelName) · \(session.subagentCount) subagents"
+                }
+                return "\(session.workspaceName) · \(session.primaryModelName)"
+            }()
+            return ScatterDraft(
+                id: "session:\(session.rootConversationID)",
+                granularity: .session,
+                label: session.title,
+                subtitle: subtitle,
+                primaryModelFamilyID: session.primaryModelFamilyID,
+                primaryModelName: session.primaryModelName,
+                requestCount: max(1, session.requestCount),
+                totalTokens: session.totalTokens,
+                outputTokens: session.totalOutputTokens,
+                totalPromptTokens: session.totalPromptTokens,
+                totalCostUSD: costDouble,
+                blendedUSDPerMillionTokens: blended,
+                cacheHitRate: session.cacheHitRate,
+                usedAboveThreshold: session.longContextRequestCount > 0,
+                timestamp: session.lastActivityAt ?? session.startedAt,
+                conversationID: session.rootConversationID,
+                stepIndex: session.firstLongContextStepIndex
+            )
+        }
+        return classifyScatterOutliers(drafts)
+    }
+
+    /// Generates Usage × Cost scatter points at `.request` granularity (one point per priced, non-empty request)
+    /// with deterministic statistical outlier tagging and optional outlier-preserving downsampling.
+    public static func buildRequestScatterPoints(
+        from requests: [UsageRequestRecord],
+        sessionTrees: [UsageSessionTreeSummary] = [],
+        metadataByConversationID: [String: UsageConversationMetadata] = [:],
+        limit: Int? = nil
+    ) -> [UsageScatterPoint] {
+        guard !requests.isEmpty else { return [] }
+
+        var contextByConvID: [String: (title: String, workspaceName: String, agentName: String?)] = [:]
+        contextByConvID.reserveCapacity(sessionTrees.count * 2)
+        for tree in sessionTrees {
+            contextByConvID[tree.rootConversationID] = (tree.title, tree.workspaceName, nil)
+            for sub in tree.subagents {
+                contextByConvID[sub.conversationID] = (tree.title, tree.workspaceName, sub.agentName)
+            }
+        }
+
+        var drafts: [ScatterDraft] = []
+        drafts.reserveCapacity(requests.count)
+        for record in requests {
+            guard record.isPriced, record.totalTokens > 0, let costUSD = record.totalCostUSD else {
+                continue
+            }
+            let costDouble = decimalToDouble(costUSD)
+            let blended: Double? = record.totalTokens > 0
+                ? (costDouble / (Double(record.totalTokens) / 1_000_000.0))
+                : nil
+            let convID = record.turnKey.conversationID
+            let label: String
+            let subtitle: String
+            if let ctx = contextByConvID[convID] {
+                if let agent = ctx.agentName {
+                    label = "\(agent) · \(record.displayName)"
+                    subtitle = "\(ctx.workspaceName) · \(ctx.title) · Step #\(record.turnKey.stepIndex)"
+                } else {
+                    label = "\(record.displayName) · Step #\(record.turnKey.stepIndex)"
+                    subtitle = "\(ctx.workspaceName) · \(ctx.title)"
+                }
+            } else if let meta = metadataByConversationID[convID] {
+                let title = meta.title ?? fallbackSessionTitle(for: convID)
+                let wsName = normalizeWorkspaceURI(meta.workspaceURI).flatMap { $0.isTemporaryWorktree ? nil : $0.displayName }
+                    ?? unassignedWorkspaceDisplayName
+                label = "\(record.displayName) · Step #\(record.turnKey.stepIndex)"
+                subtitle = "\(wsName) · \(title)"
+            } else {
+                label = "\(record.displayName) · Step #\(record.turnKey.stepIndex)"
+                subtitle = "Step #\(record.turnKey.stepIndex)"
+            }
+            drafts.append(
+                ScatterDraft(
+                    id: "req:\(convID)#\(record.turnKey.stepIndex)",
+                    granularity: .request,
+                    label: label,
+                    subtitle: subtitle,
+                    primaryModelFamilyID: record.canonicalFamilyID,
+                    primaryModelName: record.displayName,
+                    requestCount: 1,
+                    totalTokens: record.totalTokens,
+                    outputTokens: record.outputTokens,
+                    totalPromptTokens: record.totalPromptTokens,
+                    totalCostUSD: costDouble,
+                    blendedUSDPerMillionTokens: blended,
+                    cacheHitRate: record.cacheHitRate,
+                    usedAboveThreshold: record.costBreakdown.usedAboveThresholdRates,
+                    timestamp: record.timestamp,
+                    conversationID: convID,
+                    stepIndex: record.turnKey.stepIndex
+                )
+            )
+        }
+
+        let classified = classifyScatterOutliers(drafts)
+        if let limit, limit > 0, classified.count > limit {
+            return downsampleScatterPoints(classified, limit: limit)
+        }
+        return classified
+    }
+
+    /// Deterministically downsamples scatter points to at most `limit` while preserving ALL outliers first.
+    public static func downsampleScatterPoints(
+        _ points: [UsageScatterPoint],
+        limit: Int
+    ) -> [UsageScatterPoint] {
+        guard limit > 0, points.count > limit else { return points }
+
+        let outliers = points.filter(\.isOutlier).sorted { lhs, rhs in
+            if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
+            return lhs.id < rhs.id
+        }
+        if outliers.count >= limit {
+            return Array(outliers.prefix(limit))
+        }
+
+        let normals = points.filter { !$0.isOutlier }
+        let remainingBudget = limit - outliers.count
+        var result: [UsageScatterPoint] = []
+        result.reserveCapacity(limit)
+        result.append(contentsOf: outliers)
+
+        if normals.count <= remainingBudget {
+            result.append(contentsOf: normals)
+            return result
+        }
+
+        // Deterministic even-stride selection across remaining points
+        let step = Double(normals.count) / Double(remainingBudget)
+        var pickedIndices: Set<Int> = []
+        pickedIndices.reserveCapacity(remainingBudget)
+        for i in 0..<remainingBudget {
+            let idx = min(normals.count - 1, Int((Double(i) * step).rounded(.down)))
+            if pickedIndices.insert(idx).inserted {
+                result.append(normals[idx])
+            }
+        }
+        if result.count < limit {
+            for idx in normals.indices where !pickedIndices.contains(idx) {
+                result.append(normals[idx])
+                if result.count == limit { break }
+            }
+        }
+        return result
+    }
+
+    private struct ScatterDraft {
+        let id: String
+        let granularity: UsageScatterGranularity
+        let label: String
+        let subtitle: String?
+        let primaryModelFamilyID: String
+        let primaryModelName: String
+        let requestCount: Int
+        let totalTokens: Int64
+        let outputTokens: Int64
+        let totalPromptTokens: Int64
+        let totalCostUSD: Double
+        let blendedUSDPerMillionTokens: Double?
+        let cacheHitRate: Double?
+        let usedAboveThreshold: Bool
+        let timestamp: Date?
+        let conversationID: String
+        let stepIndex: Int?
+    }
+
+    private static func classifyScatterOutliers(_ drafts: [ScatterDraft]) -> [UsageScatterPoint] {
+        guard !drafts.isEmpty else { return [] }
+
+        var positiveCosts: [Double] = []
+        var positiveRates: [Double] = []
+        positiveCosts.reserveCapacity(drafts.count)
+        positiveRates.reserveCapacity(drafts.count)
+
+        for d in drafts where d.totalCostUSD > 0 && d.totalTokens > 0 {
+            positiveCosts.append(d.totalCostUSD)
+            if let rate = d.blendedUSDPerMillionTokens, rate > 0 {
+                positiveRates.append(rate)
+            }
+        }
+        positiveCosts.sort()
+        positiveRates.sort()
+
+        let hasPeerStats = positiveCosts.count >= 4 && positiveRates.count >= 4
+        let costQ1 = percentile(positiveCosts, q: 0.25)
+        let costMedian = percentile(positiveCosts, q: 0.50)
+        let costQ3 = percentile(positiveCosts, q: 0.75)
+        let costIQR = max(0, costQ3 - costQ1)
+        let costFence = costIQR > 0 ? (costQ3 + 1.5 * costIQR) : (costMedian * 2.5)
+
+        let rateQ1 = percentile(positiveRates, q: 0.25)
+        let rateMedian = percentile(positiveRates, q: 0.50)
+        let rateQ3 = percentile(positiveRates, q: 0.75)
+        let rateIQR = max(0, rateQ3 - rateQ1)
+        let rateFence = rateIQR > 0 ? (rateQ3 + 1.5 * rateIQR) : (rateMedian * 2.0)
+
+        return drafts.map { d in
+            let reason: UsageScatterOutlierReason?
+            if d.totalCostUSD > 0 && d.totalTokens > 0 {
+                if d.usedAboveThreshold {
+                    if (d.cacheHitRate ?? 0.0) < 0.65 {
+                        reason = .longContextSurcharge
+                    } else if hasPeerStats && (d.totalCostUSD > costFence || (d.blendedUSDPerMillionTokens ?? 0) > rateFence) {
+                        reason = .longContextSurcharge
+                    } else {
+                        reason = nil
+                    }
+                } else if hasPeerStats {
+                    if let blended = d.blendedUSDPerMillionTokens, blended > rateFence && blended > rateMedian * 1.35 {
+                        if let hit = d.cacheHitRate, hit < 0.35 {
+                            reason = .lowCacheEfficiency
+                        } else if blended > rateMedian * 1.5 {
+                            reason = .highBlendedRate
+                        } else {
+                            reason = nil
+                        }
+                    } else if d.totalCostUSD > costFence && d.totalCostUSD > costMedian * 2.0 {
+                        reason = .highAbsoluteCost
+                    } else {
+                        reason = nil
+                    }
+                } else {
+                    reason = nil
+                }
+            } else {
+                reason = nil
+            }
+
+            return UsageScatterPoint(
+                id: d.id,
+                granularity: d.granularity,
+                label: d.label,
+                subtitle: d.subtitle,
+                primaryModelFamilyID: d.primaryModelFamilyID,
+                primaryModelName: d.primaryModelName,
+                requestCount: d.requestCount,
+                totalTokens: d.totalTokens,
+                outputTokens: d.outputTokens,
+                totalPromptTokens: d.totalPromptTokens,
+                totalCostUSD: d.totalCostUSD,
+                blendedUSDPerMillionTokens: d.blendedUSDPerMillionTokens,
+                cacheHitRate: d.cacheHitRate,
+                usedAboveThreshold: d.usedAboveThreshold,
+                isOutlier: reason != nil,
+                outlierReason: reason,
+                timestamp: d.timestamp,
+                conversationID: d.conversationID,
+                stepIndex: d.stepIndex
+            )
+        }
+    }
+
+    private static func percentile(_ sorted: [Double], q: Double) -> Double {
+        guard !sorted.isEmpty else { return 0 }
+        if sorted.count == 1 { return sorted[0] }
+        let clampedQ = min(max(q, 0.0), 1.0)
+        let pos = clampedQ * Double(sorted.count - 1)
+        let lower = Int(pos.rounded(.down))
+        let upper = Int(pos.rounded(.up))
+        if lower == upper { return sorted[lower] }
+        let frac = pos - Double(lower)
+        return sorted[lower] + (sorted[upper] - sorted[lower]) * frac
+    }
+
+    @inline(__always)
+    internal static func isStepChronologicallyBefore(
+        _ lhs: UsageSessionStepPoint,
+        _ rhs: UsageSessionStepPoint
+    ) -> Bool {
+        switch (lhs.timestamp, rhs.timestamp) {
+        case (.some(let l), .some(let r)) where l != r:
+            return l < r
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        default:
+            if lhs.isSubagent != rhs.isSubagent {
+                return !lhs.isSubagent
+            }
+            if lhs.conversationID != rhs.conversationID {
+                return lhs.conversationID < rhs.conversationID
+            }
+            return lhs.stepIndex < rhs.stepIndex
+        }
+    }
+
+    /// Allocation-free pure-Swift `Decimal -> Double` conversion avoiding Objective-C `NSDecimalNumber` boxing.
+    @inline(__always)
+    internal static func decimalToDouble(_ value: Decimal) -> Double {
+        if value.isNaN || value.isZero { return 0.0 }
+        let length = Int(value._length)
+        if length == 0 { return 0.0 }
+        let m = value._mantissa
+        var acc: Double = 0.0
+        switch length {
+        case 8: acc = acc * 65536.0 + Double(m.7); fallthrough
+        case 7: acc = acc * 65536.0 + Double(m.6); fallthrough
+        case 6: acc = acc * 65536.0 + Double(m.5); fallthrough
+        case 5: acc = acc * 65536.0 + Double(m.4); fallthrough
+        case 4: acc = acc * 65536.0 + Double(m.3); fallthrough
+        case 3: acc = acc * 65536.0 + Double(m.2); fallthrough
+        case 2: acc = acc * 65536.0 + Double(m.1); fallthrough
+        case 1: acc = acc * 65536.0 + Double(m.0)
+        default:
+            return 0.0
+        }
+        let scaled = acc * pow(10.0, Double(value._exponent))
+        guard scaled.isFinite else { return 0.0 }
+        return value._isNegative != 0 ? -scaled : scaled
+    }
+
+    internal static func fallbackSessionTitle(for conversationID: String) -> String {
+        let trimmed = conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Session" }
+        let short = trimmed.count > 12 ? String(trimmed.prefix(8)) : trimmed
+        return "Session \(short)"
+    }
+
+    internal static func fallbackSubagentName(for conversationID: String) -> String {
+        let trimmed = conversationID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "Subagent" }
+        let short = trimmed.count > 12 ? String(trimmed.prefix(8)) : trimmed
+        return "Subagent \(short)"
+    }
+
+    internal struct ConversationTreeResolver: Sendable {
+        struct ResolvedConversation: Sendable {
+            let rootConversationID: String
+            let effectiveDepth: Int
+            let subagentName: String?
+        }
+
+        struct ResolvedRootInfo: Sendable {
+            let title: String
+            let workspaceID: String
+            let workspaceDisplayName: String
+            let workspaceCanonicalPath: String?
+            let isUnassigned: Bool
+            let clientSurface: UsageClientSurface
+        }
+
+        private struct CanonicalWorkspace: Sendable {
+            let workspaceID: String
+            let displayName: String
+            let canonicalPath: String
+        }
+
+        let hasConversationMetadata: Bool
+        private let metadataByID: [String: UsageConversationMetadata]
+        private let resolvedByConvID: [String: ResolvedConversation]
+        private let canonicalWorkspaceByRootID: [String: CanonicalWorkspace]
+
+        init(metadata: [String: UsageConversationMetadata]) {
+            self.hasConversationMetadata = !metadata.isEmpty
+            self.metadataByID = metadata
+
+            guard !metadata.isEmpty else {
+                self.resolvedByConvID = [:]
+                self.canonicalWorkspaceByRootID = [:]
+                return
+            }
+
+            var resolved: [String: ResolvedConversation] = [:]
+            resolved.reserveCapacity(metadata.count)
+            var workspaceCandidatesByRoot: [String: [(depth: Int, ws: CanonicalWorkspace)]] = [:]
+
+            for (convID, meta) in metadata {
+                let (rootID, depth) = UsageAggregator.resolveRootConversationID(
+                    for: convID,
+                    metadata: metadata,
+                    maxDepth: UsageAggregator.maxParentTraversalDepth
+                )
+                let agentName: String? = {
+                    if let name = meta.agentName?.trimmingCharacters(in: .whitespacesAndNewlines), !name.isEmpty {
+                        return name
+                    }
+                    if convID != rootID,
+                       let title = meta.title?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !title.isEmpty {
+                        return title
+                    }
+                    return nil
+                }()
+                resolved[convID] = ResolvedConversation(
+                    rootConversationID: rootID,
+                    effectiveDepth: depth,
+                    subagentName: agentName
+                )
+
+                if let norm = UsageAggregator.normalizeWorkspaceURI(meta.workspaceURI), !norm.isTemporaryWorktree {
+                    let candidateDepth = (convID == rootID) ? 0 : max(1, depth)
+                    workspaceCandidatesByRoot[rootID, default: []].append(
+                        (
+                            depth: candidateDepth,
+                            ws: CanonicalWorkspace(
+                                workspaceID: norm.canonicalPath,
+                                displayName: norm.displayName,
+                                canonicalPath: norm.canonicalPath
+                            )
+                        )
+                    )
+                }
+            }
+
+            var canonicalByRoot: [String: CanonicalWorkspace] = [:]
+            canonicalByRoot.reserveCapacity(workspaceCandidatesByRoot.count)
+            for (rootID, candidates) in workspaceCandidatesByRoot {
+                if let best = candidates.min(by: { lhs, rhs in
+                    if lhs.depth != rhs.depth { return lhs.depth < rhs.depth }
+                    return lhs.ws.canonicalPath < rhs.ws.canonicalPath
+                }) {
+                    canonicalByRoot[rootID] = best.ws
+                }
+            }
+
+            self.resolvedByConvID = resolved
+            self.canonicalWorkspaceByRootID = canonicalByRoot
+        }
+
+        func resolveConversation(_ conversationID: String) -> ResolvedConversation {
+            if let cached = resolvedByConvID[conversationID] {
+                return cached
+            }
+            return ResolvedConversation(
+                rootConversationID: conversationID,
+                effectiveDepth: 0,
+                subagentName: nil
+            )
+        }
+
+        func clientSurface(for conversationID: String, rootConversationID: String) -> UsageClientSurface {
+            if let direct = metadataByID[conversationID]?.clientSurface, direct != .unknown {
+                return direct
+            }
+            if rootConversationID != conversationID,
+               let root = metadataByID[rootConversationID]?.clientSurface,
+               root != .unknown {
+                return root
+            }
+            return .unknown
+        }
+
+        struct StaticRootInfo: Sendable {
+            let title: String
+            let workspaceID: String
+            let workspaceDisplayName: String
+            let workspaceCanonicalPath: String?
+            let isUnassigned: Bool
+            let metaClientSurface: UsageClientSurface
+        }
+
+        typealias SurfaceVotes = (antigravity: Int32, cli: Int32, ide: Int32, acp: Int32)
+
+        func staticRootInfo(for rootConversationID: String) -> StaticRootInfo {
+            let rootMeta = metadataByID[rootConversationID]
+            let title: String = {
+                if let t = rootMeta?.title?.trimmingCharacters(in: .whitespacesAndNewlines), !t.isEmpty {
+                    return t
+                }
+                return UsageAggregator.fallbackSessionTitle(for: rootConversationID)
+            }()
+
+            let workspaceID: String
+            let workspaceDisplayName: String
+            let workspaceCanonicalPath: String?
+            let isUnassigned: Bool
+            if let ws = canonicalWorkspaceByRootID[rootConversationID] {
+                workspaceID = ws.workspaceID
+                workspaceDisplayName = ws.displayName
+                workspaceCanonicalPath = ws.canonicalPath
+                isUnassigned = false
+            } else {
+                workspaceID = UsageAggregator.unassignedWorkspaceID
+                workspaceDisplayName = UsageAggregator.unassignedWorkspaceDisplayName
+                workspaceCanonicalPath = nil
+                isUnassigned = true
+            }
+
+            return StaticRootInfo(
+                title: title,
+                workspaceID: workspaceID,
+                workspaceDisplayName: workspaceDisplayName,
+                workspaceCanonicalPath: workspaceCanonicalPath,
+                isUnassigned: isUnassigned,
+                metaClientSurface: rootMeta?.clientSurface ?? .unknown
+            )
+        }
+
+        static func resolveSurface(
+            metaSurface: UsageClientSurface,
+            rootVotes: SurfaceVotes,
+            allVotes: SurfaceVotes
+        ) -> UsageClientSurface {
+            if metaSurface != .unknown {
+                return metaSurface
+            }
+            if let votedRoot = dominantSurface(from: rootVotes) {
+                return votedRoot
+            }
+            if let votedAll = dominantSurface(from: allVotes) {
+                return votedAll
+            }
+            return .unknown
+        }
+
+        private static func dominantSurface(from votes: SurfaceVotes) -> UsageClientSurface? {
+            // Tie-break lexicographically by rawValue:
+            // "antigravity" < "antigravity-acp" < "antigravity-cli" < "antigravity-ide"
+            var bestSurface: UsageClientSurface? = nil
+            var bestCount: Int32 = 0
+            if votes.antigravity > bestCount {
+                bestCount = votes.antigravity
+                bestSurface = .antigravity
+            }
+            if votes.acp > bestCount {
+                bestCount = votes.acp
+                bestSurface = .antigravityACP
+            }
+            if votes.cli > bestCount {
+                bestCount = votes.cli
+                bestSurface = .antigravityCLI
+            }
+            if votes.ide > bestCount {
+                bestSurface = .antigravityIDE
+            }
+            return bestSurface
+        }
     }
 
     private static func summarizeProvenance(
         pricedCount: Int,
-        tiers: Set<PricingSourceTier>
+        tierMask: UInt8
     ) -> CostProvenance {
-        guard pricedCount > 0, !tiers.isEmpty else {
+        guard pricedCount > 0, tierMask != 0 else {
             return .unpriced
         }
-        if tiers.count == 1, let only = tiers.first {
-            return .priced(only)
-        }
-        let priority: [PricingSourceTier] = [.modelsDev, .liteLLM, .bundled, .rateSchedule]
-        for tier in priority where tiers.contains(tier) {
-            return .priced(tier)
-        }
+        if (tierMask & 1) != 0 { return .priced(.modelsDev) }
+        if (tierMask & 2) != 0 { return .priced(.liteLLM) }
+        if (tierMask & 4) != 0 { return .priced(.bundled) }
+        if (tierMask & 8) != 0 { return .priced(.rateSchedule) }
         return .unpriced
     }
 
@@ -1926,6 +3893,8 @@ public enum UsageAggregator {
         struct DayAndHourInfo {
             let dayKey: String
             let dayStart: Date
+            let civilDayNumber: Int64
+            let weekdayMon0: UInt8
             let hourKey: String
             let hourStart: Date
             let hourOfDay: Int
@@ -1935,6 +3904,8 @@ public enum UsageAggregator {
             let start: Date
             let end: Date
             let dayKey: String
+            let civilDayNumber: Int64
+            let weekdayMon0: UInt8
             let isStandard24HourDay: Bool
         }
 
@@ -1956,8 +3927,18 @@ public enum UsageAggregator {
                 hourOfDay = clamped
                 hourStart = interval.start.addingTimeInterval(Double(clamped) * 3_600.0)
             } else if let hourInterval = calendar.dateInterval(of: .hour, for: date) {
-                hourStart = hourInterval.start
-                hourOfDay = calendar.component(.hour, from: hourInterval.start)
+                var canonicalStart = hourInterval.start
+                let resolvedHour = calendar.component(.hour, from: canonicalStart)
+                // On 25-hour DST fall-back days, the repeated local hour occurs twice (e.g. 01:00 MDT & 01:00 MST).
+                // Canonicalize `hourStart` to the earlier occurrence so `hourKey -> hourStart` is 100%
+                // permutation-invariant and window-cutoff-invariant across `UsagePreparedIndex` and direct `aggregate`.
+                let oneHourEarlier = canonicalStart.addingTimeInterval(-3_600.0)
+                if oneHourEarlier >= interval.start,
+                   calendar.component(.hour, from: oneHourEarlier) == resolvedHour {
+                    canonicalStart = oneHourEarlier
+                }
+                hourStart = canonicalStart
+                hourOfDay = resolvedHour
             } else {
                 let offset = Int(date.timeIntervalSince(interval.start) / 3_600.0)
                 let clamped = min(max(offset, 0), 23)
@@ -1968,6 +3949,8 @@ public enum UsageAggregator {
             return DayAndHourInfo(
                 dayKey: interval.dayKey,
                 dayStart: interval.start,
+                civilDayNumber: interval.civilDayNumber,
+                weekdayMon0: interval.weekdayMon0,
                 hourKey: hourKey,
                 hourStart: hourStart,
                 hourOfDay: hourOfDay
@@ -2016,6 +3999,8 @@ public enum UsageAggregator {
             let year = comps.year ?? 1970
             let month = comps.month ?? 1
             let day = comps.day ?? 1
+            let civilDay = UsageAggregator.unixDaysFromCivilDate(year: year, month: month, day: day)
+            let weekdayMon0 = UInt8(UsageAggregator.weekdayMon0FromUnixDays(civilDay))
             let key = "\(UsageAggregator.padded4(year))-\(UsageAggregator.padded2(month))-\(UsageAggregator.padded2(day))"
             let isStandard = abs(end.timeIntervalSince(start) - 86_400.0) < 0.5
 
@@ -2023,6 +4008,8 @@ public enum UsageAggregator {
                 start: start,
                 end: end,
                 dayKey: key,
+                civilDayNumber: civilDay,
+                weekdayMon0: weekdayMon0,
                 isStandard24HourDay: isStandard
             )
             intervals.insert(newInterval, at: low)
@@ -2162,15 +4149,13 @@ public enum UsageAggregator {
         let defaultDisplayName: String
         let displayModelID: String
         let supportsCaching: Bool
+        let effortTier: UsageEffortTier
     }
 
     internal struct ModelAccumulator {
-        let canonicalFamilyID: String
-        let defaultDisplayName: String
-        let defaultProviderID: String?
-        let supportsCaching: Bool
-        var resolvedDisplayNames: Set<String> = []
-        var resolvedProviderIDs: Set<String> = []
+        let modelSlot: Int32
+        var minResolvedDisplaySlot: Int32 = -1
+        var minResolvedProviderSlot: Int32 = -1
         var requestCount: Int = 0
         var inputTokens: Int64 = 0
         var outputTokens: Int64 = 0
@@ -2189,39 +4174,1235 @@ public enum UsageAggregator {
         var estSpeedDurationMsSum: Int64 = 0
         var estSpeedSampleCount: Int = 0
         var ttftSamples: [Int64] = []
-        var totalCostUSD: Decimal = 0
+        var totalCostUSD = FastDecimalSum()
         var pricedRequestCount: Int = 0
         var unpricedRequestCount: Int = 0
-        var observedTiers: Set<PricingSourceTier> = []
-        var latestPricedTimestamp: Date? = nil
+        var tierMask: UInt8 = 0
+        var hasLatestPricedTimestamp: Bool = false
+        var latestPricedTimestampRef: Double = 0.0
+
+        mutating func appendRow(
+            _ row: PreparedTurnRow,
+            rare: RareTurnDecimals?,
+            catalogs: SlotCatalogs
+        ) {
+            requestCount += 1
+            inputTokens = UsageTokenLimits.saturatingAdd(inputTokens, row.inputTokens)
+            outputTokens = UsageTokenLimits.saturatingAdd(outputTokens, row.outputTokens)
+            thinkingTokens = UsageTokenLimits.saturatingAdd(thinkingTokens, row.thinkingTokens)
+            cacheReadTokens = UsageTokenLimits.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
+            cacheWrite5mTokens = UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, row.cacheWrite5mTokens)
+            cacheWrite1hTokens = UsageTokenLimits.saturatingAdd(cacheWrite1hTokens, row.cacheWrite1hTokens)
+            if row.cacheReadTokens > 0 || row.cacheWrite5mTokens > 0 || row.cacheWrite1hTokens > 0 {
+                hasCacheActivity = true
+            }
+            if row.hasExplicitCacheFields {
+                hasExplicitCacheFields = true
+            }
+            let streamingMs = row.qualifiedStreamingMs
+            let ttft = row.ttftMs
+            if streamingMs >= 0 {
+                decodeOutputSum = UsageTokenLimits.saturatingAdd(decodeOutputSum, row.outputTokens)
+                decodeStreamingMsSum = UsageTokenLimits.saturatingAdd(decodeStreamingMsSum, streamingMs)
+                speedSampleCount += 1
+                if ttft >= 0 {
+                    e2eOutputSum = UsageTokenLimits.saturatingAdd(e2eOutputSum, row.outputTokens)
+                    let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
+                    e2eTotalMsSum = UsageTokenLimits.saturatingAdd(e2eTotalMsSum, e2eStepMs)
+                }
+            }
+            let estDurationMs = row.qualifiedEstimatedDurationMs
+            if estDurationMs >= 0 {
+                estSpeedOutputSum = UsageTokenLimits.saturatingAdd(estSpeedOutputSum, row.outputTokens)
+                estSpeedDurationMsSum = UsageTokenLimits.saturatingAdd(estSpeedDurationMsSum, estDurationMs)
+                estSpeedSampleCount += 1
+            }
+            if ttft >= 0 {
+                ttftSamples.append(ttft)
+            }
+            if row.isPriced && row.pricingTierBit != 0 {
+                if let rare {
+                    totalCostUSD.addExact(rare.totalUSD)
+                } else {
+                    totalCostUSD.addPico(row.totalCostPico)
+                }
+                pricedRequestCount += 1
+                tierMask |= row.pricingTierBit
+                if row.hasTimestamp {
+                    if !hasLatestPricedTimestamp || row.timestampRef > latestPricedTimestampRef {
+                        hasLatestPricedTimestamp = true
+                        latestPricedTimestampRef = row.timestampRef
+                    }
+                }
+                let dSlot = row.resolvedDisplaySlot
+                if dSlot >= 0 && dSlot != minResolvedDisplaySlot {
+                    if minResolvedDisplaySlot < 0
+                        || catalogs.displayNames[Int(dSlot)] < catalogs.displayNames[Int(minResolvedDisplaySlot)] {
+                        minResolvedDisplaySlot = dSlot
+                    }
+                }
+                let pSlot = row.resolvedProviderSlot
+                if pSlot >= 0 && pSlot != minResolvedProviderSlot {
+                    if minResolvedProviderSlot < 0
+                        || catalogs.providerIDs[Int(pSlot)] < catalogs.providerIDs[Int(minResolvedProviderSlot)] {
+                        minResolvedProviderSlot = pSlot
+                    }
+                }
+            } else {
+                unpricedRequestCount += 1
+            }
+        }
     }
 
     internal struct DailyAccumulator {
-        let dayKey: String
-        let dayStart: Date
+        let daySlot: Int32
         var requestCount: Int = 0
         var inputTokens: Int64 = 0
         var outputTokens: Int64 = 0
         var cacheReadTokens: Int64 = 0
         var cacheWriteTokens: Int64 = 0
         var totalTokens: Int64 = 0
-        var totalCostUSD: Decimal = 0
+        var totalCostUSD = FastDecimalSum()
         var pricedRequestCount: Int = 0
         var unpricedRequestCount: Int = 0
+
+        @inline(__always)
+        mutating func appendRow(
+            _ row: PreparedTurnRow,
+            turnCacheWrite: Int64,
+            rare: RareTurnDecimals?
+        ) {
+            requestCount += 1
+            inputTokens = UsageTokenLimits.saturatingAdd(inputTokens, row.inputTokens)
+            outputTokens = UsageTokenLimits.saturatingAdd(outputTokens, row.outputTokens)
+            cacheReadTokens = UsageTokenLimits.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
+            cacheWriteTokens = UsageTokenLimits.saturatingAdd(cacheWriteTokens, turnCacheWrite)
+            totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            if row.isPriced {
+                if let rare {
+                    totalCostUSD.addExact(rare.totalUSD)
+                } else {
+                    totalCostUSD.addPico(row.totalCostPico)
+                }
+                pricedRequestCount += 1
+            } else {
+                unpricedRequestCount += 1
+            }
+        }
     }
 
     internal struct HourlyAccumulator {
-        let hourKey: String
-        let hourStart: Date
-        let hourOfDay: Int
+        let hourSlot: Int32
         var requestCount: Int = 0
         var inputTokens: Int64 = 0
         var outputTokens: Int64 = 0
         var cacheReadTokens: Int64 = 0
         var cacheWriteTokens: Int64 = 0
         var totalTokens: Int64 = 0
-        var totalCostUSD: Decimal = 0
+        var totalCostUSD = FastDecimalSum()
         var pricedRequestCount: Int = 0
         var unpricedRequestCount: Int = 0
+
+        @inline(__always)
+        mutating func appendRow(
+            _ row: PreparedTurnRow,
+            turnCacheWrite: Int64,
+            rare: RareTurnDecimals?
+        ) {
+            requestCount += 1
+            inputTokens = UsageTokenLimits.saturatingAdd(inputTokens, row.inputTokens)
+            outputTokens = UsageTokenLimits.saturatingAdd(outputTokens, row.outputTokens)
+            cacheReadTokens = UsageTokenLimits.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
+            cacheWriteTokens = UsageTokenLimits.saturatingAdd(cacheWriteTokens, turnCacheWrite)
+            totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            if row.isPriced {
+                if let rare {
+                    totalCostUSD.addExact(rare.totalUSD)
+                } else {
+                    totalCostUSD.addPico(row.totalCostPico)
+                }
+                pricedRequestCount += 1
+            } else {
+                unpricedRequestCount += 1
+            }
+        }
+    }
+
+    internal struct SlotModelTally {
+        let modelSlot: Int32
+        var displaySlot: Int32
+        var cost: FastDecimalSum
+        var tokens: Int64
+    }
+
+    internal struct FinalizedSlotModelTally {
+        let modelSlot: Int32
+        let displaySlot: Int32
+        let cost: Decimal
+        let costSum: FastDecimalSum
+        let tokens: Int64
+    }
+
+    internal struct SubagentAccumulator {
+        let subagentSlot: Int32
+        var requestCount: Int = 0
+        var totalTokens: Int64 = 0
+        var totalCostUSD = FastDecimalSum()
+        var cacheEligibleReadTokens: Int64 = 0
+        var cacheEligiblePromptTokens: Int64 = 0
+        var primaryModelSlot: Int32 = -1
+        var primaryDisplaySlot: Int32 = -1
+        var hasMultipleModels: Bool = false
+        var multiModels: [SlotModelTally] = []
+
+        mutating func appendRow(
+            _ row: PreparedTurnRow,
+            rare: RareTurnDecimals?,
+            catalogs: SlotCatalogs
+        ) {
+            recordModelUsage(row: row, rare: rare, catalogs: catalogs)
+            requestCount += 1
+            totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            if row.isPriced {
+                if let rare {
+                    totalCostUSD.addExact(rare.totalUSD)
+                } else {
+                    totalCostUSD.addPico(row.totalCostPico)
+                }
+            }
+            if row.hasCacheHitRate {
+                cacheEligibleReadTokens = UsageTokenLimits.saturatingAdd(cacheEligibleReadTokens, row.cacheReadTokens)
+                cacheEligiblePromptTokens = UsageTokenLimits.saturatingAdd(cacheEligiblePromptTokens, row.totalPromptTokens)
+            }
+        }
+
+        private mutating func recordModelUsage(
+            row: PreparedTurnRow,
+            rare: RareTurnDecimals?,
+            catalogs: SlotCatalogs
+        ) {
+            let mSlot = row.modelSlot
+            let dSlot = row.requestDisplaySlot
+            if !hasMultipleModels {
+                if primaryModelSlot < 0 {
+                    primaryModelSlot = mSlot
+                    primaryDisplaySlot = dSlot
+                    return
+                }
+                if primaryModelSlot == mSlot {
+                    if dSlot != primaryDisplaySlot
+                        && catalogs.displayNames[Int(dSlot)] < catalogs.displayNames[Int(primaryDisplaySlot)] {
+                        primaryDisplaySlot = dSlot
+                    }
+                    return
+                }
+                hasMultipleModels = true
+                multiModels.append(
+                    SlotModelTally(
+                        modelSlot: primaryModelSlot,
+                        displaySlot: primaryDisplaySlot,
+                        cost: totalCostUSD,
+                        tokens: totalTokens
+                    )
+                )
+            }
+            for i in multiModels.indices {
+                if multiModels[i].modelSlot == mSlot {
+                    if row.isPriced {
+                        if let rare {
+                            multiModels[i].cost.addExact(rare.totalUSD)
+                        } else {
+                            multiModels[i].cost.addPico(row.totalCostPico)
+                        }
+                    }
+                    multiModels[i].tokens = UsageTokenLimits.saturatingAdd(multiModels[i].tokens, row.totalTokens)
+                    if dSlot != multiModels[i].displaySlot
+                        && catalogs.displayNames[Int(dSlot)] < catalogs.displayNames[Int(multiModels[i].displaySlot)] {
+                        multiModels[i].displaySlot = dSlot
+                    }
+                    return
+                }
+            }
+            var costSum = FastDecimalSum()
+            if row.isPriced {
+                if let rare {
+                    costSum.addExact(rare.totalUSD)
+                } else {
+                    costSum.addPico(row.totalCostPico)
+                }
+            }
+            multiModels.append(
+                SlotModelTally(
+                    modelSlot: mSlot,
+                    displaySlot: dSlot,
+                    cost: costSum,
+                    tokens: row.totalTokens
+                )
+            )
+        }
+
+        func orderedModels(totalCost: Decimal, catalogs: SlotCatalogs) -> [FinalizedSlotModelTally] {
+            if !hasMultipleModels {
+                guard primaryModelSlot >= 0 else { return [] }
+                return [
+                    FinalizedSlotModelTally(
+                        modelSlot: primaryModelSlot,
+                        displaySlot: primaryDisplaySlot,
+                        cost: totalCost,
+                        costSum: totalCostUSD,
+                        tokens: totalTokens
+                    )
+                ]
+            }
+            return multiModels
+                .map { tally in
+                    FinalizedSlotModelTally(
+                        modelSlot: tally.modelSlot,
+                        displaySlot: tally.displaySlot,
+                        cost: tally.cost.toDecimal(),
+                        costSum: tally.cost,
+                        tokens: tally.tokens
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.cost != rhs.cost { return lhs.cost > rhs.cost }
+                    if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
+                    return catalogs.models[Int(lhs.modelSlot)].canonicalFamilyID
+                        < catalogs.models[Int(rhs.modelSlot)].canonicalFamilyID
+                }
+        }
+    }
+
+    internal struct SessionTreeAccumulator {
+        let sessionSlot: Int32
+        var hasTimestamp: Bool = false
+        var startedAtRef: Double = 0.0
+        var lastActivityAtRef: Double = 0.0
+        var rootRequestCount: Int = 0
+        var subagentRequestCount: Int = 0
+        var totalTokens: Int64 = 0
+        var totalPromptTokens: Int64 = 0
+        var totalOutputTokens: Int64 = 0
+        var totalThinkingTokens: Int64 = 0
+        var cacheEligibleReadTokens: Int64 = 0
+        var cacheEligiblePromptTokens: Int64 = 0
+        var rootCostUSD = FastDecimalSum()
+        var subagentCostUSD = FastDecimalSum()
+        var cacheNetSavingsUSD = FastDecimalSum()
+        var longContextRequestCount: Int = 0
+        var maxPromptTokens: Int64 = 0
+        var rootSurfaceVotes: ConversationTreeResolver.SurfaceVotes = (0, 0, 0, 0)
+        var allSurfaceVotes: ConversationTreeResolver.SurfaceVotes = (0, 0, 0, 0)
+        var primaryModelSlot: Int32 = -1
+        var primaryDisplaySlot: Int32 = -1
+        var hasMultipleModels: Bool = false
+        var multiModels: [SlotModelTally] = []
+        var subagentLocalIndices: [Int32] = []
+        var stepRecordIndices: [Int32] = []
+
+        mutating func appendRow(
+            recordIndex: Int32,
+            row: PreparedTurnRow,
+            isSubagent: Bool,
+            rare: RareTurnDecimals?,
+            catalogs: SlotCatalogs
+        ) {
+            // Record model usage BEFORE updating cumulative cost/tokens so lazy multi-model
+            // promotion seeds the prior single model with exact prior totals.
+            recordModelUsage(row: row, rare: rare, catalogs: catalogs)
+
+            if isSubagent {
+                subagentRequestCount += 1
+                if row.isPriced {
+                    if let rare {
+                        subagentCostUSD.addExact(rare.totalUSD)
+                    } else {
+                        subagentCostUSD.addPico(row.totalCostPico)
+                    }
+                }
+            } else {
+                rootRequestCount += 1
+                if row.isPriced {
+                    if let rare {
+                        rootCostUSD.addExact(rare.totalUSD)
+                    } else {
+                        rootCostUSD.addPico(row.totalCostPico)
+                    }
+                }
+            }
+
+            totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            totalPromptTokens = UsageTokenLimits.saturatingAdd(totalPromptTokens, row.totalPromptTokens)
+            totalOutputTokens = UsageTokenLimits.saturatingAdd(totalOutputTokens, row.outputTokens)
+            totalThinkingTokens = UsageTokenLimits.saturatingAdd(totalThinkingTokens, row.thinkingTokens)
+            if row.totalPromptTokens > maxPromptTokens {
+                maxPromptTokens = row.totalPromptTokens
+            }
+            if row.isPriced {
+                if let rare {
+                    cacheNetSavingsUSD.addExact(rare.cacheNetSavingsUSD)
+                } else {
+                    cacheNetSavingsUSD.addPico(row.cacheNetSavingsPico)
+                }
+            }
+            if row.usedAboveThreshold {
+                longContextRequestCount += 1
+            }
+            if row.hasCacheHitRate {
+                cacheEligibleReadTokens = UsageTokenLimits.saturatingAdd(cacheEligibleReadTokens, row.cacheReadTokens)
+                cacheEligiblePromptTokens = UsageTokenLimits.saturatingAdd(cacheEligiblePromptTokens, row.totalPromptTokens)
+            }
+            if row.hasTimestamp {
+                let tsRef = row.timestampRef
+                if !hasTimestamp {
+                    hasTimestamp = true
+                    startedAtRef = tsRef
+                    lastActivityAtRef = tsRef
+                } else {
+                    if tsRef < startedAtRef { startedAtRef = tsRef }
+                    if tsRef > lastActivityAtRef { lastActivityAtRef = tsRef }
+                }
+            }
+            switch row.surfaceCode {
+            case 1:
+                allSurfaceVotes.antigravity += 1
+                if !isSubagent { rootSurfaceVotes.antigravity += 1 }
+            case 2:
+                allSurfaceVotes.cli += 1
+                if !isSubagent { rootSurfaceVotes.cli += 1 }
+            case 3:
+                allSurfaceVotes.ide += 1
+                if !isSubagent { rootSurfaceVotes.ide += 1 }
+            case 4:
+                allSurfaceVotes.acp += 1
+                if !isSubagent { rootSurfaceVotes.acp += 1 }
+            default:
+                break
+            }
+            stepRecordIndices.append(recordIndex)
+        }
+
+        private mutating func recordModelUsage(
+            row: PreparedTurnRow,
+            rare: RareTurnDecimals?,
+            catalogs: SlotCatalogs
+        ) {
+            let mSlot = row.modelSlot
+            let dSlot = row.requestDisplaySlot
+            if !hasMultipleModels {
+                if primaryModelSlot < 0 {
+                    primaryModelSlot = mSlot
+                    primaryDisplaySlot = dSlot
+                    return
+                }
+                if primaryModelSlot == mSlot {
+                    if dSlot != primaryDisplaySlot
+                        && catalogs.displayNames[Int(dSlot)] < catalogs.displayNames[Int(primaryDisplaySlot)] {
+                        primaryDisplaySlot = dSlot
+                    }
+                    return
+                }
+                hasMultipleModels = true
+                var priorCost = rootCostUSD
+                priorCost.add(subagentCostUSD)
+                multiModels.append(
+                    SlotModelTally(
+                        modelSlot: primaryModelSlot,
+                        displaySlot: primaryDisplaySlot,
+                        cost: priorCost,
+                        tokens: totalTokens
+                    )
+                )
+            }
+            for i in multiModels.indices {
+                if multiModels[i].modelSlot == mSlot {
+                    if row.isPriced {
+                        if let rare {
+                            multiModels[i].cost.addExact(rare.totalUSD)
+                        } else {
+                            multiModels[i].cost.addPico(row.totalCostPico)
+                        }
+                    }
+                    multiModels[i].tokens = UsageTokenLimits.saturatingAdd(multiModels[i].tokens, row.totalTokens)
+                    if dSlot != multiModels[i].displaySlot
+                        && catalogs.displayNames[Int(dSlot)] < catalogs.displayNames[Int(multiModels[i].displaySlot)] {
+                        multiModels[i].displaySlot = dSlot
+                    }
+                    return
+                }
+            }
+            var costSum = FastDecimalSum()
+            if row.isPriced {
+                if let rare {
+                    costSum.addExact(rare.totalUSD)
+                } else {
+                    costSum.addPico(row.totalCostPico)
+                }
+            }
+            multiModels.append(
+                SlotModelTally(
+                    modelSlot: mSlot,
+                    displaySlot: dSlot,
+                    cost: costSum,
+                    tokens: row.totalTokens
+                )
+            )
+        }
+
+        func orderedModels(totalCost: Decimal, catalogs: SlotCatalogs) -> [FinalizedSlotModelTally] {
+            if !hasMultipleModels {
+                guard primaryModelSlot >= 0 else { return [] }
+                var totalSum = rootCostUSD
+                totalSum.add(subagentCostUSD)
+                return [
+                    FinalizedSlotModelTally(
+                        modelSlot: primaryModelSlot,
+                        displaySlot: primaryDisplaySlot,
+                        cost: totalCost,
+                        costSum: totalSum,
+                        tokens: totalTokens
+                    )
+                ]
+            }
+            return multiModels
+                .map { tally in
+                    FinalizedSlotModelTally(
+                        modelSlot: tally.modelSlot,
+                        displaySlot: tally.displaySlot,
+                        cost: tally.cost.toDecimal(),
+                        costSum: tally.cost,
+                        tokens: tally.tokens
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.cost != rhs.cost { return lhs.cost > rhs.cost }
+                    if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
+                    return catalogs.models[Int(lhs.modelSlot)].canonicalFamilyID
+                        < catalogs.models[Int(rhs.modelSlot)].canonicalFamilyID
+                }
+        }
+    }
+
+    internal struct WorkspaceAccumulator {
+        let workspaceSlot: Int32
+        var sessionCount: Int = 0
+        var subagentCount: Int = 0
+        var requestCount: Int = 0
+        var totalTokens: Int64 = 0
+        var totalCostUSD = FastDecimalSum()
+        var cacheNetSavingsUSD = FastDecimalSum()
+        var cacheEligibleReadTokens: Int64 = 0
+        var cacheEligiblePromptTokens: Int64 = 0
+        var primaryModelSlot: Int32 = -1
+        var primaryDisplaySlot: Int32 = -1
+        var primaryModelCost = FastDecimalSum()
+        var primaryModelTokens: Int64 = 0
+        var hasMultipleModels: Bool = false
+        var multiModels: [SlotModelTally] = []
+
+        mutating func appendSession(
+            subagentCount: Int,
+            requestCount: Int,
+            totalTokens: Int64,
+            rootCost: FastDecimalSum,
+            subagentCost: FastDecimalSum,
+            cacheNetSavings: FastDecimalSum,
+            cacheEligibleRead: Int64,
+            cacheEligiblePrompt: Int64,
+            orderedModels: [FinalizedSlotModelTally],
+            catalogs: SlotCatalogs
+        ) {
+            self.sessionCount += 1
+            self.subagentCount += subagentCount
+            self.requestCount += requestCount
+            self.totalTokens = UsageTokenLimits.saturatingAdd(self.totalTokens, totalTokens)
+            self.totalCostUSD.add(rootCost)
+            self.totalCostUSD.add(subagentCost)
+            self.cacheNetSavingsUSD.add(cacheNetSavings)
+            self.cacheEligibleReadTokens = UsageTokenLimits.saturatingAdd(self.cacheEligibleReadTokens, cacheEligibleRead)
+            self.cacheEligiblePromptTokens = UsageTokenLimits.saturatingAdd(self.cacheEligiblePromptTokens, cacheEligiblePrompt)
+
+            for modelStat in orderedModels {
+                recordModelUsage(
+                    modelSlot: modelStat.modelSlot,
+                    displaySlot: modelStat.displaySlot,
+                    costSum: modelStat.costSum,
+                    tokens: modelStat.tokens,
+                    catalogs: catalogs
+                )
+            }
+        }
+
+        private mutating func recordModelUsage(
+            modelSlot: Int32,
+            displaySlot: Int32,
+            costSum: FastDecimalSum,
+            tokens: Int64,
+            catalogs: SlotCatalogs
+        ) {
+            if !hasMultipleModels {
+                if primaryModelSlot < 0 {
+                    primaryModelSlot = modelSlot
+                    primaryDisplaySlot = displaySlot
+                    primaryModelCost = costSum
+                    primaryModelTokens = tokens
+                    return
+                }
+                if primaryModelSlot == modelSlot {
+                    primaryModelCost.add(costSum)
+                    primaryModelTokens = UsageTokenLimits.saturatingAdd(primaryModelTokens, tokens)
+                    if displaySlot != primaryDisplaySlot
+                        && catalogs.displayNames[Int(displaySlot)] < catalogs.displayNames[Int(primaryDisplaySlot)] {
+                        primaryDisplaySlot = displaySlot
+                    }
+                    return
+                }
+                hasMultipleModels = true
+                multiModels.append(
+                    SlotModelTally(
+                        modelSlot: primaryModelSlot,
+                        displaySlot: primaryDisplaySlot,
+                        cost: primaryModelCost,
+                        tokens: primaryModelTokens
+                    )
+                )
+            }
+            for i in multiModels.indices {
+                if multiModels[i].modelSlot == modelSlot {
+                    multiModels[i].cost.add(costSum)
+                    multiModels[i].tokens = UsageTokenLimits.saturatingAdd(multiModels[i].tokens, tokens)
+                    if displaySlot != multiModels[i].displaySlot
+                        && catalogs.displayNames[Int(displaySlot)] < catalogs.displayNames[Int(multiModels[i].displaySlot)] {
+                        multiModels[i].displaySlot = displaySlot
+                    }
+                    return
+                }
+            }
+            multiModels.append(
+                SlotModelTally(
+                    modelSlot: modelSlot,
+                    displaySlot: displaySlot,
+                    cost: costSum,
+                    tokens: tokens
+                )
+            )
+        }
+
+        func topModelDisplayName(catalogs: SlotCatalogs) -> String? {
+            if !hasMultipleModels {
+                guard primaryDisplaySlot >= 0 else { return nil }
+                return catalogs.displayNames[Int(primaryDisplaySlot)]
+            }
+            guard let best = multiModels.min(by: { lhs, rhs in
+                let lc = lhs.cost.toDecimal()
+                let rc = rhs.cost.toDecimal()
+                if lc != rc { return lc > rc }
+                if lhs.tokens != rhs.tokens { return lhs.tokens > rhs.tokens }
+                return catalogs.models[Int(lhs.modelSlot)].canonicalFamilyID
+                    < catalogs.models[Int(rhs.modelSlot)].canonicalFamilyID
+            }) else {
+                return nil
+            }
+            return catalogs.displayNames[Int(best.displaySlot)]
+        }
+    }
+
+    // MARK: - Priority 2 Accumulators, Activity Heatmaps & Rolling 5h Burn Rate
+
+    internal struct EffortAccumulator {
+        var requestCount: Int = 0
+        var pricedRequestCount: Int = 0
+        var totalTokens: Int64 = 0
+        var inputTokens: Int64 = 0
+        var outputTokens: Int64 = 0
+        var thinkingTokens: Int64 = 0
+        var cacheReadTokens: Int64 = 0
+        var cacheWriteTokens: Int64 = 0
+        var totalCostUSD = FastDecimalSum()
+        var cacheNetSavingsUSD = FastDecimalSum()
+        var longContextRequestCount: Int = 0
+
+        @inline(__always)
+        mutating func appendRow(
+            _ row: PreparedTurnRow,
+            turnCacheWrite: Int64,
+            rare: RareTurnDecimals?
+        ) {
+            requestCount += 1
+            totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            inputTokens = UsageTokenLimits.saturatingAdd(inputTokens, row.inputTokens)
+            outputTokens = UsageTokenLimits.saturatingAdd(outputTokens, row.outputTokens)
+            thinkingTokens = UsageTokenLimits.saturatingAdd(thinkingTokens, row.thinkingTokens)
+            cacheReadTokens = UsageTokenLimits.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
+            cacheWriteTokens = UsageTokenLimits.saturatingAdd(cacheWriteTokens, turnCacheWrite)
+            if row.usedAboveThreshold {
+                longContextRequestCount += 1
+            }
+            if row.isPriced {
+                pricedRequestCount += 1
+                if let rare {
+                    totalCostUSD.addExact(rare.totalUSD)
+                    cacheNetSavingsUSD.addExact(rare.cacheNetSavingsUSD)
+                } else {
+                    totalCostUSD.addPico(row.totalCostPico)
+                    cacheNetSavingsUSD.addPico(row.cacheNetSavingsPico)
+                }
+            }
+        }
+    }
+
+    internal typealias SurfaceAccumulator = EffortAccumulator
+
+    internal struct MatrixCellAccumulator {
+        var requestCount: Int = 0
+        var totalTokens: Int64 = 0
+        var totalCostUSD = FastDecimalSum()
+
+        @inline(__always)
+        mutating func appendRow(_ row: PreparedTurnRow, rare: RareTurnDecimals?) {
+            requestCount += 1
+            totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
+            if row.isPriced {
+                if let rare {
+                    totalCostUSD.addExact(rare.totalUSD)
+                } else {
+                    totalCostUSD.addPico(row.totalCostPico)
+                }
+            }
+        }
+    }
+
+    @inline(__always)
+    internal static func surfaceSlotIndex(for surface: UsageClientSurface) -> UInt8 {
+        switch surface {
+        case .antigravity: return 0
+        case .antigravityCLI: return 1
+        case .antigravityIDE: return 2
+        case .antigravityACP: return 3
+        case .unknown: return 4
+        }
+    }
+
+    @inline(__always)
+    internal static func surfaceFromSlotIndex(_ slot: UInt8) -> UsageClientSurface {
+        switch slot {
+        case 0: return .antigravity
+        case 1: return .antigravityCLI
+        case 2: return .antigravityIDE
+        case 3: return .antigravityACP
+        default: return .unknown
+        }
+    }
+
+    @inline(__always)
+    internal static func floorDiv(_ a: Int64, _ b: Int64) -> Int64 {
+        let q = a / b
+        let r = a % b
+        return r < 0 ? (q - 1) : q
+    }
+
+    @inline(__always)
+    internal static func epochHourIndex(for date: Date) -> Int64 {
+        let t = date.timeIntervalSince1970
+        guard t.isFinite else { return 0 }
+        let clamped = min(max(t, -62_135_596_800.0), 253_402_300_799.0)
+        return floorDiv(Int64(floor(clamped)), 3_600)
+    }
+
+    /// Howard Hinnant proleptic Gregorian civil-date -> days since 1970-01-01 (pure Swift, zero ICU).
+    @inline(__always)
+    internal static func unixDaysFromCivilDate(year: Int, month: Int, day: Int) -> Int64 {
+        var y = Int64(year)
+        let m = Int64(month)
+        let d = Int64(day)
+        y -= (m <= 2 ? 1 : 0)
+        let era = (y >= 0 ? y : y - 399) / 400
+        let yoe = y - era * 400
+        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
+        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
+        return era * 146_097 + doe - 719_468
+    }
+
+    /// Howard Hinnant days since 1970-01-01 -> proleptic Gregorian `(year, month, day)` (pure Swift, zero ICU).
+    @inline(__always)
+    internal static func civilDateFromUnixDays(_ z: Int64) -> (year: Int, month: Int, day: Int) {
+        let zAdj = z + 719_468
+        let era = (zAdj >= 0 ? zAdj : zAdj - 146_096) / 146_097
+        let doe = zAdj - era * 146_097
+        let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365
+        let y = yoe + era * 400
+        let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+        let mp = (5 * doy + 2) / 153
+        let d = doy - (153 * mp + 2) / 5 + 1
+        let m = mp + (mp < 10 ? 3 : -9)
+        let year = y + (m <= 2 ? 1 : 0)
+        return (Int(year), Int(m), Int(d))
+    }
+
+    /// Monday = 0 ... Sunday = 6 (1970-01-01 was Thursday = 3).
+    @inline(__always)
+    internal static func weekdayMon0FromUnixDays(_ z: Int64) -> Int {
+        Int(((z + 3) % 7 + 7) % 7)
+    }
+
+    @inline(__always)
+    internal static func intensityBucket(tokens: Int64, maxTokens: Int64) -> Int {
+        guard tokens > 0, maxTokens > 0 else { return 0 }
+        let ratio = sqrt(Double(tokens) / Double(maxTokens))
+        if ratio <= 0.25 { return 1 }
+        if ratio <= 0.50 { return 2 }
+        if ratio <= 0.75 { return 3 }
+        return 4
+    }
+
+    @inline(__always)
+    private static func localMidnightDate(
+        forCivilDay civilDay: Int64,
+        timeZone: TimeZone,
+        fixedOffsetSeconds: Double?
+    ) -> Date {
+        let utcMidnightSeconds = Double(civilDay) * 86_400.0
+        if let fixedOffsetSeconds {
+            return Date(timeIntervalSince1970: utcMidnightSeconds - fixedOffsetSeconds)
+        }
+        let utcMidnight = Date(timeIntervalSince1970: utcMidnightSeconds)
+        let offset1 = timeZone.secondsFromGMT(for: utcMidnight)
+        let candidate = Date(timeIntervalSince1970: utcMidnightSeconds - Double(offset1))
+        let offset2 = timeZone.secondsFromGMT(for: candidate)
+        if offset2 == offset1 {
+            return candidate
+        }
+        return Date(timeIntervalSince1970: utcMidnightSeconds - Double(offset2))
+    }
+
+    internal static func buildActivityMatrix(
+        matrixCells: [MatrixCellAccumulator],
+        timestampedTurnCount: Int,
+        cutoffDate: Date?,
+        now: Date,
+        calendar: Calendar
+    ) -> UsageActivityMatrixSnapshot {
+        var maxCellTokens: Int64 = 0
+        var activeCellCount = 0
+        var peakIndex = -1
+        var peakCostDec: Decimal = .zero
+        var peakRequests = 0
+
+        for idx in 0..<168 {
+            let acc = matrixCells[idx]
+            guard acc.requestCount > 0 else { continue }
+            activeCellCount += 1
+            if acc.totalTokens > maxCellTokens {
+                maxCellTokens = acc.totalTokens
+                peakIndex = idx
+                peakCostDec = acc.totalCostUSD.toDecimal()
+                peakRequests = acc.requestCount
+            } else if acc.totalTokens == maxCellTokens && peakIndex >= 0 {
+                let cDec = acc.totalCostUSD.toDecimal()
+                if cDec > peakCostDec || (cDec == peakCostDec && acc.requestCount > peakRequests) {
+                    peakIndex = idx
+                    peakCostDec = cDec
+                    peakRequests = acc.requestCount
+                }
+            }
+        }
+
+        // Determine inside-window mask when the selected window spans fewer than 7 full days (e.g., 24H / Today).
+        var restrictWindow = false
+        var insideWindow: [Bool] = []
+        if let cutoffDate, now.timeIntervalSince(cutoffDate) < 7.0 * 86_400.0 {
+            restrictWindow = true
+            insideWindow = [Bool](repeating: false, count: 168)
+            if cutoffDate <= now {
+                let startComps = calendar.dateComponents([.year, .month, .day, .hour], from: cutoffDate)
+                let endComps = calendar.dateComponents([.year, .month, .day, .hour], from: now)
+                let startCivil = unixDaysFromCivilDate(
+                    year: startComps.year ?? 1970,
+                    month: startComps.month ?? 1,
+                    day: startComps.day ?? 1
+                )
+                let endCivil = unixDaysFromCivilDate(
+                    year: endComps.year ?? 1970,
+                    month: endComps.month ?? 1,
+                    day: endComps.day ?? 1
+                )
+                let startTotalHour = startCivil * 24 + Int64(min(max(startComps.hour ?? 0, 0), 23))
+                let endTotalHour = endCivil * 24 + Int64(min(max(endComps.hour ?? 0, 0), 23))
+                if startTotalHour <= endTotalHour {
+                    let cappedEnd = min(endTotalHour, startTotalHour + 167)
+                    var h = startTotalHour
+                    while h <= cappedEnd {
+                        let dayCivil = floorDiv(h, 24)
+                        let wd = weekdayMon0FromUnixDays(dayCivil)
+                        let hr = Int(h - dayCivil * 24)
+                        insideWindow[wd * 24 + hr] = true
+                        h += 1
+                    }
+                }
+            }
+        }
+
+        var cells: [UsageWeekdayHourCell] = []
+        cells.reserveCapacity(168)
+        for weekday in 0..<7 {
+            for hour in 0..<24 {
+                let idx = weekday * 24 + hour
+                let acc = matrixCells[idx]
+                let state: UsageHeatmapCellState
+                let costDec: Decimal
+                if acc.requestCount > 0 {
+                    let bucket = max(1, intensityBucket(tokens: acc.totalTokens, maxTokens: maxCellTokens))
+                    state = .active(intensityBucket: bucket)
+                    costDec = acc.totalCostUSD.toDecimal()
+                } else if restrictWindow && !insideWindow[idx] {
+                    state = .outsideWindow
+                    costDec = .zero
+                } else {
+                    state = .empty
+                    costDec = .zero
+                }
+                cells.append(
+                    UsageWeekdayHourCell(
+                        weekdayIndex: weekday,
+                        hour: hour,
+                        requestCount: acc.requestCount,
+                        totalTokens: acc.totalTokens,
+                        estimatedCostUSD: costDec,
+                        state: state
+                    )
+                )
+            }
+        }
+
+        let peakCellID: String? = peakIndex >= 0
+            ? "w\(peakIndex / 24)-h\(peakIndex % 24)"
+            : nil
+
+        return UsageActivityMatrixSnapshot(
+            cells: cells,
+            peakCellID: peakCellID,
+            maxCellTokens: maxCellTokens,
+            activeCellCount: activeCellCount,
+            timestampedTurnCount: timestampedTurnCount
+        )
+    }
+
+    internal static func buildEmptyCalendarHeatmap(
+        referenceNow: Date,
+        calendar: Calendar = .current
+    ) -> UsageCalendarHeatmapSnapshot {
+        buildCalendarHeatmap(
+            days: [],
+            dayCatalog: [],
+            cutoffDate: nil,
+            referenceNow: referenceNow,
+            calendar: calendar
+        )
+    }
+
+    internal static func buildCalendarHeatmap(
+        days: [DailyAccumulator],
+        dayCatalog: [DaySlotInfo],
+        cutoffDate: Date?,
+        referenceNow: Date,
+        calendar: Calendar
+    ) -> UsageCalendarHeatmapSnapshot {
+        let nowComps = calendar.dateComponents([.year, .month, .day], from: referenceNow)
+        let todayYear = nowComps.year ?? 1970
+        let todayMonth = nowComps.month ?? 1
+        let todayDay = nowComps.day ?? 1
+        let todayCivil = unixDaysFromCivilDate(
+            year: todayYear,
+            month: todayMonth,
+            day: todayDay
+        )
+        let todayDayID = "\(padded4(todayYear))-\(padded2(todayMonth))-\(padded2(todayDay))"
+        let todayWeekdayMon0 = weekdayMon0FromUnixDays(todayCivil)
+        let currentWeekMondayCivil = todayCivil - Int64(todayWeekdayMon0)
+        // 24 full Mon...Sun weeks ending on the Sunday of `referenceNow`'s week (168 cells total).
+        let totalCells = UsageCalendarHeatmapSnapshot.cellCount // 168
+        let windowStartCivil = currentWeekMondayCivil - Int64((UsageCalendarHeatmapSnapshot.weekCount - 1) * 7)
+        let todayOffset = Int(todayCivil - windowStartCivil) // always 161...167
+
+        let cutoffCivil: Int64? = cutoffDate.map { date in
+            let comps = calendar.dateComponents([.year, .month, .day], from: date)
+            return unixDaysFromCivilDate(
+                year: comps.year ?? 1970,
+                month: comps.month ?? 1,
+                day: comps.day ?? 1
+            )
+        }
+
+        var dayLocalByOffset = [Int32](repeating: -1, count: totalCells)
+        var maxDayTokens: Int64 = 0
+        var peakOffset = -1
+        var peakCostDec: Decimal = .zero
+        var peakRequests = 0
+
+        for localIdx in days.indices {
+            let acc = days[localIdx]
+            let info = dayCatalog[Int(acc.daySlot)]
+            let offset = info.civilDayNumber - windowStartCivil
+            guard offset >= 0 && offset < Int64(totalCells) else { continue }
+            let intOffset = Int(offset)
+            dayLocalByOffset[intOffset] = Int32(localIdx)
+            if acc.requestCount > 0 {
+                if acc.totalTokens > maxDayTokens {
+                    maxDayTokens = acc.totalTokens
+                    peakOffset = intOffset
+                    peakCostDec = acc.totalCostUSD.toDecimal()
+                    peakRequests = acc.requestCount
+                } else if acc.totalTokens == maxDayTokens && peakOffset >= 0 {
+                    let cDec = acc.totalCostUSD.toDecimal()
+                    if cDec > peakCostDec
+                        || (cDec == peakCostDec && acc.requestCount > peakRequests)
+                        || (cDec == peakCostDec && acc.requestCount == peakRequests && intOffset < peakOffset) {
+                        peakOffset = intOffset
+                        peakCostDec = cDec
+                        peakRequests = acc.requestCount
+                    }
+                }
+            }
+        }
+
+        let tz = calendar.timeZone
+        let windowStartApprox = Date(timeIntervalSince1970: Double(windowStartCivil) * 86_400.0)
+        let fixedOffsetSeconds: Double? = tz.nextDaylightSavingTimeTransition(after: windowStartApprox) == nil
+            ? Double(tz.secondsFromGMT(for: referenceNow))
+            : nil
+
+        var cells: [UsageCalendarDayCell] = []
+        cells.reserveCapacity(totalCells)
+        var activeFlags = [Bool](repeating: false, count: totalCells)
+        var activeDayCount = 0
+        var peakDayID: String? = nil
+
+        for offset in 0..<totalCells {
+            let cellCivil = windowStartCivil + Int64(offset)
+            let weekIndex = offset / 7
+            let weekdayIndex = offset % 7
+            let localIdx = Int(dayLocalByOffset[offset])
+
+            if localIdx >= 0 {
+                let acc = days[localIdx]
+                let info = dayCatalog[Int(acc.daySlot)]
+                let state: UsageHeatmapCellState
+                let costDec: Decimal
+                if acc.requestCount > 0 {
+                    activeFlags[offset] = true
+                    activeDayCount += 1
+                    let bucket = max(1, intensityBucket(tokens: acc.totalTokens, maxTokens: maxDayTokens))
+                    state = .active(intensityBucket: bucket)
+                    costDec = acc.totalCostUSD.toDecimal()
+                    if offset == peakOffset {
+                        peakDayID = info.dayKey
+                    }
+                } else {
+                    let isOutside = (cellCivil > todayCivil) || (cutoffCivil != nil && cellCivil < cutoffCivil!)
+                    state = isOutside ? .outsideWindow : .empty
+                    costDec = .zero
+                }
+                cells.append(
+                    UsageCalendarDayCell(
+                        id: info.dayKey,
+                        dayStart: info.dayStart,
+                        weekIndex: weekIndex,
+                        weekdayIndex: weekdayIndex,
+                        requestCount: acc.requestCount,
+                        totalTokens: acc.totalTokens,
+                        estimatedCostUSD: costDec,
+                        state: state
+                    )
+                )
+            } else {
+                let (y, m, d) = civilDateFromUnixDays(cellCivil)
+                let id = "\(padded4(y))-\(padded2(m))-\(padded2(d))"
+                let dayStart = localMidnightDate(
+                    forCivilDay: cellCivil,
+                    timeZone: tz,
+                    fixedOffsetSeconds: fixedOffsetSeconds
+                )
+                let isOutside = (cellCivil > todayCivil) || (cutoffCivil != nil && cellCivil < cutoffCivil!)
+                cells.append(
+                    UsageCalendarDayCell(
+                        id: id,
+                        dayStart: dayStart,
+                        weekIndex: weekIndex,
+                        weekdayIndex: weekdayIndex,
+                        requestCount: 0,
+                        totalTokens: 0,
+                        estimatedCostUSD: .zero,
+                        state: isOutside ? .outsideWindow : .empty
+                    )
+                )
+            }
+        }
+
+        // Compute streaks over days <= todayCivil (ignoring future slots > todayOffset).
+        let clampedTodayOffset = min(max(todayOffset, 0), totalCells - 1)
+        var longestStreak = 0
+        var run = 0
+        for i in 0...clampedTodayOffset {
+            if activeFlags[i] {
+                run += 1
+                if run > longestStreak { longestStreak = run }
+            } else {
+                run = 0
+            }
+        }
+
+        var currentStreak = 0
+        let streakAnchor: Int?
+        if activeFlags[clampedTodayOffset] {
+            streakAnchor = clampedTodayOffset
+        } else if clampedTodayOffset > 0 && activeFlags[clampedTodayOffset - 1] {
+            streakAnchor = clampedTodayOffset - 1
+        } else {
+            streakAnchor = nil
+        }
+        if var cursor = streakAnchor {
+            while cursor >= 0 && activeFlags[cursor] {
+                currentStreak += 1
+                cursor -= 1
+            }
+        }
+
+        return UsageCalendarHeatmapSnapshot(
+            cells: cells,
+            activeDayCount: activeDayCount,
+            currentStreakDays: currentStreak,
+            longestStreakDays: longestStreak,
+            peakDayID: peakDayID,
+            maxDayTokens: maxDayTokens,
+            windowStartDate: cells[0].dayStart,
+            referenceDayID: todayDayID
+        )
+    }
+
+    /// Computes passive local rolling 5-hour burn rate from pre-sorted `epochHours` in a single
+    /// zero-Dictionary O(H) pass. Disjoint 5h historical blocks prevent 1 burst from fabricating
+    /// multiple baseline samples; requires `>= 3` disjoint historical blocks to emit `.calibrated`.
+    internal static func computeRolling5hBurnRate(
+        now: Date,
+        epochHours: [EpochHourRecord]
+    ) -> UsageBurnRateState {
+        guard !epochHours.isEmpty else {
+            return .unavailable
+        }
+
+        let nowHour = epochHourIndex(for: now)
+        let currentWindowStart = nowHour - 4 // inclusive 5-hour window: [nowHour - 4 ... nowHour]
+
+        var hasNonFutureData = false
+        var windowRequests = 0
+        var windowTokens: Int64 = 0
+        var windowCost = FastDecimalSum()
+
+        var historicalBlockTokens: [Int64] = []
+        var activeBlockID: Int64 = Int64.min
+        var activeBlockTokens: Int64 = 0
+        var hasActiveBlock = false
+
+        for rec in epochHours {
+            let h = rec.hourEpochIndex
+            // Ignore future-skewed timestamps (> nowHour) so clock skew never corrupts burn rate.
+            if h > nowHour {
+                continue
+            }
+            hasNonFutureData = true
+
+            if h >= currentWindowStart {
+                windowRequests += rec.requestCount
+                windowTokens = UsageTokenLimits.saturatingAdd(windowTokens, rec.totalTokens)
+                windowCost.add(rec.totalCostUSD)
+            } else {
+                let blockID = floorDiv(h - currentWindowStart, 5)
+                if hasActiveBlock && blockID == activeBlockID {
+                    activeBlockTokens = UsageTokenLimits.saturatingAdd(activeBlockTokens, rec.totalTokens)
+                } else {
+                    if hasActiveBlock && activeBlockTokens > 0 {
+                        historicalBlockTokens.append(activeBlockTokens)
+                    }
+                    activeBlockID = blockID
+                    activeBlockTokens = rec.totalTokens
+                    hasActiveBlock = true
+                }
+            }
+        }
+
+        if hasActiveBlock && activeBlockTokens > 0 {
+            historicalBlockTokens.append(activeBlockTokens)
+        }
+
+        guard hasNonFutureData else {
+            return .unavailable
+        }
+
+        let historicalWindowCount = historicalBlockTokens.count
+        var historicalP90: Int64? = nil
+        var historicalPeak: Int64? = nil
+        if historicalWindowCount >= 3 {
+            historicalBlockTokens.sort()
+            let peak = historicalBlockTokens[historicalWindowCount - 1]
+            let pos = 0.90 * Double(historicalWindowCount - 1)
+            let lo = Int(pos.rounded(.down))
+            let hi = Int(pos.rounded(.up))
+            let p90Val: Int64
+            if lo == hi {
+                p90Val = historicalBlockTokens[lo]
+            } else {
+                let frac = pos - Double(lo)
+                let loVal = Double(historicalBlockTokens[lo])
+                let hiVal = Double(historicalBlockTokens[hi])
+                let interpolated = loVal + (hiVal - loVal) * frac
+                p90Val = interpolated >= Double(Int64.max) ? Int64.max : max(1, Int64(interpolated.rounded()))
+            }
+            historicalP90 = p90Val
+            historicalPeak = peak
+        }
+
+        guard windowRequests > 0, windowTokens > 0 else {
+            return .quiet(
+                historicalP90Tokens: historicalP90,
+                historicalWindowCount: historicalWindowCount
+            )
+        }
+
+        let windowCostDec = windowCost.toDecimal()
+        let tokensPerHour = windowTokens / 5
+        // Exact base-10 division by 5: x / 5 == x * 0.2 (zero repeating decimal truncation).
+        var costPerHourUSD = windowCostDec * Decimal(2)
+        var scaledCostPerHour = Decimal()
+        NSDecimalMultiplyByPowerOf10(&scaledCostPerHour, &costPerHourUSD, -1, .bankers)
+
+        let baseline: UsageBurnRateBaseline
+        if let p90 = historicalP90, let peak = historicalPeak, p90 > 0 {
+            let ratio = Double(windowTokens) / Double(p90)
+            let paceTier: UsageBurnPaceTier
+            if ratio < 0.75 {
+                paceTier = .calm
+            } else if ratio <= 1.15 {
+                paceTier = .elevated
+            } else {
+                paceTier = .surge
+            }
+            baseline = .calibrated(
+                p90Tokens: p90,
+                peakTokens: peak,
+                ratioToP90: ratio,
+                paceTier: paceTier
+            )
+        } else {
+            baseline = .insufficientHistory(observedWindows: historicalWindowCount)
+        }
+
+        return .active(
+            windowTokens: windowTokens,
+            windowCostUSD: windowCostDec,
+            requestCount: windowRequests,
+            tokensPerHour: tokensPerHour,
+            costPerHourUSD: scaledCostPerHour,
+            baseline: baseline
+        )
     }
 }

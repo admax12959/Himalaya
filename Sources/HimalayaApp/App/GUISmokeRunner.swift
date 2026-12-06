@@ -1173,6 +1173,30 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                 await settle(120)
             }
             if moduleID == .usage {
+                state.usageViewModel.selectActivityViewMode(.calendar24Weeks)
+                state.usageViewModel.selectAttributionLens(.effortTiers)
+                await settle(150)
+                auditNarrow640ModuleBounds(
+                    module: .usage,
+                    sidebarMode: "collapsed-overview-calendar-effort",
+                    expectedRailWidth: AppShellMetrics.collapsedRailWidth
+                )
+                state.usageViewModel.selectAttributionLens(.clientSurfaces)
+                await settle(150)
+                auditNarrow640ModuleBounds(
+                    module: .usage,
+                    sidebarMode: "collapsed-overview-clients",
+                    expectedRailWidth: AppShellMetrics.collapsedRailWidth
+                )
+                state.usageViewModel.selectActivityViewMode(.weekdayHour)
+                state.usageViewModel.selectAttributionLens(.workspaces)
+                state.usageViewModel.selectActiveTab(.sessions)
+                await settle(150)
+                auditNarrow640ModuleBounds(
+                    module: .usage,
+                    sidebarMode: "collapsed-sessions",
+                    expectedRailWidth: AppShellMetrics.collapsedRailWidth
+                )
                 state.usageViewModel.selectActiveTab(.requests)
                 await settle(150)
                 auditNarrow640ModuleBounds(
@@ -1180,7 +1204,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                     sidebarMode: "collapsed-requests",
                     expectedRailWidth: AppShellMetrics.collapsedRailWidth
                 )
-                state.usageViewModel.selectActiveTab(.models)
+                state.usageViewModel.selectActiveTab(.overview)
                 await settle(150)
             }
             if moduleID == .antigravity {
@@ -1228,6 +1252,30 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                     await settle(120)
                 }
                 if moduleID == .usage {
+                    state.usageViewModel.selectActivityViewMode(.calendar24Weeks)
+                    state.usageViewModel.selectAttributionLens(.effortTiers)
+                    await settle(150)
+                    auditNarrow640ModuleBounds(
+                        module: .usage,
+                        sidebarMode: "expanded-overview-calendar-effort",
+                        expectedRailWidth: AppShellMetrics.expandedRailWidth
+                    )
+                    state.usageViewModel.selectAttributionLens(.clientSurfaces)
+                    await settle(150)
+                    auditNarrow640ModuleBounds(
+                        module: .usage,
+                        sidebarMode: "expanded-overview-clients",
+                        expectedRailWidth: AppShellMetrics.expandedRailWidth
+                    )
+                    state.usageViewModel.selectActivityViewMode(.weekdayHour)
+                    state.usageViewModel.selectAttributionLens(.workspaces)
+                    state.usageViewModel.selectActiveTab(.sessions)
+                    await settle(150)
+                    auditNarrow640ModuleBounds(
+                        module: .usage,
+                        sidebarMode: "expanded-sessions",
+                        expectedRailWidth: AppShellMetrics.expandedRailWidth
+                    )
                     state.usageViewModel.selectActiveTab(.requests)
                     await settle(150)
                     auditNarrow640ModuleBounds(
@@ -1235,7 +1283,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
                         sidebarMode: "expanded-requests",
                         expectedRailWidth: AppShellMetrics.expandedRailWidth
                     )
-                    state.usageViewModel.selectActiveTab(.models)
+                    state.usageViewModel.selectActiveTab(.overview)
                     await settle(150)
                 }
             }
@@ -1433,8 +1481,23 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
         prefs.logLevel = originalLogLevel
 
-        // Restore Models tab for clean baseline
-        usageVM.selectActiveTab(.models)
+        // Verify Sessions tab + Session Detail Sheet open/close cleanly on smokeSample
+        usageVM.selectActiveTab(.sessions)
+        await settle(160)
+        if usageVM.filteredAndSortedSessions().isEmpty {
+            usageRequestsFailures.append("Usage Sessions tab rendered 0 sessions for smokeSample")
+        } else if let firstSession = usageVM.filteredAndSortedSessions().first {
+            usageVM.inspectSession(firstSession.rootConversationID)
+            await settle(160)
+            if usageVM.inspectedSession?.rootConversationID != firstSession.rootConversationID {
+                usageRequestsFailures.append("Usage Session Detail Sheet failed to resolve inspectedSession")
+            }
+            usageVM.dismissSessionDetail()
+            await settle(140)
+        }
+
+        // Restore Overview tab for clean baseline
+        usageVM.selectActiveTab(.overview)
         await settle(150)
     }
 
@@ -1802,15 +1865,15 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             usageRequestsFailures.append("LiveAsync warmed 24H expected 2500 requests synchronously, got \(liveVM.snapshot.totalRequests)")
         }
 
-        // 3. Deferred Models->Requests handoff & non-empty async filtering state:
-        //    Switch to Models tab, enable costDescending, switch to 7D (deferred), then open Requests tab.
-        liveVM.selectActiveTab(.models)
+        // 3. Deferred Overview->Requests handoff & non-empty async filtering state:
+        //    Switch to Overview tab, enable costDescending, switch to 7D (deferred), then open Requests tab.
+        liveVM.selectActiveTab(.overview)
         liveVM.selectRequestSortKey(.costDescending)
         liveVM.selectedTimeRange = .days7
         if case .deferred = liveVM.requestQueryState {
             // expected
         } else {
-            usageRequestsFailures.append("LiveAsync expected .deferred on Models tab with uncached costDescending, got \(liveVM.requestQueryState)")
+            usageRequestsFailures.append("LiveAsync expected .deferred on Overview tab with uncached costDescending, got \(liveVM.requestQueryState)")
         }
         liveVM.selectActiveTab(.requests)
         // Immediately after switching to Requests tab on 6,502 rows, either filtering is in flight (clearing stale 24H rows) or already completed.
@@ -1852,8 +1915,8 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             liveVM.toggleTimedOnlyFilter()
         }
 
-        // 6. inspectRequests(forModelFamilyID:) from Models tab bumps requestScrollToTopToken exactly ONCE
-        liveVM.selectActiveTab(.models)
+        // 6. inspectRequests(forModelFamilyID:) from Overview tab bumps requestScrollToTopToken exactly ONCE
+        liveVM.selectActiveTab(.overview)
         let scrollBeforeDrillDown = liveVM.requestScrollToTopToken
         liveVM.inspectRequests(forModelFamilyID: "claude-opus-4-6")
         if !(await waitForUsageAsyncWork(liveVM)) {
@@ -1867,9 +1930,9 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             usageRequestsFailures.append("LiveAsync inspectRequests bumped scrollToTopToken \(liveVM.requestScrollToTopToken - scrollBeforeDrillDown) times (expected 1)")
         }
 
-        // 7. Empty 24H window on Models tab with active filter MUST clear filteredRequests immediately (zero stale retention!)
+        // 7. Empty 24H window on Overview tab with active filter MUST clear filteredRequests immediately (zero stale retention!)
         let historicalOnlyTurns = turns.filter { ($0.timestamp ?? now) < now.addingTimeInterval(-36 * 3_600) }
-        liveVM.selectActiveTab(.models)
+        liveVM.selectActiveTab(.overview)
         liveVM.selectRequestSortKey(.costDescending)
         liveVM.loadSyntheticTurnsForSmoke(historicalOnlyTurns, collectedAt: now)
         if !(await waitForUsageAsyncWork(liveVM)) {

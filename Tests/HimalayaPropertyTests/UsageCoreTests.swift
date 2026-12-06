@@ -2075,4 +2075,1148 @@ struct UsageCoreTests {
         let weighted24h = try #require(last24hSnap.weightedEstimatedTokensPerSecond)
         #expect(abs(weighted24h - (3_011.0 / 42.4)) < 1e-6)
     }
+
+    // MARK: - 7. Priority 1 FinOps, Session Tree, Workspace Attribution & Scatter Plot Tests
+
+    @Test("FinOps exact Decimal cache net savings (positive & negative), >200K surcharge, thinking share, and cost composition conservation")
+    func testFinOpsCacheEconomicsAndLongContextSurcharge() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+
+        // Case 1: Positive cache net savings on Claude Sonnet 4.6 ($3 in, $15 out, $0.30 cr, $3.75 cw5, $6 cw1h)
+        // input=20k ($0.060), cr=100k ($0.030), cw5=40k ($0.150), cw1h=10k ($0.060) => actualPrompt=$0.300
+        // baselinePrompt = 170k * $3 / 1M = $0.510 => netSavings = +$0.210
+        // output=4000 ($0.060), thinking=1500 => visible=2500, thinkingShare=0.375
+        let positiveTurn = RawUsageTurn(
+            conversationID: "finops-pos",
+            stepIndex: 1,
+            timestamp: anchor,
+            rawModelID: "claude-sonnet-4-6",
+            inputTokens: 20_000,
+            outputTokens: 4_000,
+            thinkingTokens: 1_500,
+            cacheReadTokens: 100_000,
+            cacheWriteTokens: 40_000,
+            cacheWrite1hTokens: 10_000,
+            hasExplicitCacheFields: true
+        )
+        let posSnap = UsageAggregator.aggregate(
+            turns: [positiveTurn],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(posSnap.finOps.cacheNetSavingsUSD == dec("0.210"))
+        #expect(posSnap.finOps.longContextSurchargeUSD == dec("0"))
+        #expect(posSnap.finOps.longContextRequestCount == 0)
+        #expect(posSnap.finOps.longContextRequestShare == 0)
+        #expect(posSnap.finOps.thinkingTokens == 1_500)
+        #expect(posSnap.finOps.visibleOutputTokens == 2_500)
+        let posThinkShare = try #require(posSnap.finOps.thinkingShareOfOutput)
+        #expect(abs(posThinkShare - 0.375) < 1e-12)
+        #expect(posSnap.finOps.freshInputUSD == dec("0.060"))
+        #expect(posSnap.finOps.outputUSD == dec("0.060"))
+        #expect(posSnap.finOps.cacheReadUSD == dec("0.030"))
+        #expect(posSnap.finOps.cacheWriteUSD == dec("0.210"))
+        #expect(
+            posSnap.finOps.freshInputUSD
+                + posSnap.finOps.outputUSD
+                + posSnap.finOps.cacheReadUSD
+                + posSnap.finOps.cacheWriteUSD == posSnap.totalCostUSD
+        )
+
+        // Case 2: Heavy cache writes with zero cache reads -> honestly signed NEGATIVE net savings
+        // input=10k ($0.030), cw5=100k ($0.375), cw1h=50k ($0.300) => actualPrompt=$0.705
+        // baselinePrompt = 160k * $3 / 1M = $0.480 => netSavings = -$0.225
+        let negativeTurn = RawUsageTurn(
+            conversationID: "finops-neg",
+            stepIndex: 1,
+            timestamp: anchor,
+            rawModelID: "claude-sonnet-4-6",
+            inputTokens: 10_000,
+            outputTokens: 1_000,
+            thinkingTokens: nil,
+            cacheReadTokens: 0,
+            cacheWriteTokens: 100_000,
+            cacheWrite1hTokens: 50_000,
+            hasExplicitCacheFields: true
+        )
+        let negSnap = UsageAggregator.aggregate(
+            turns: [negativeTurn],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(negSnap.finOps.cacheNetSavingsUSD == dec("-0.225"))
+        #expect(negSnap.finOps.thinkingTokens == 0)
+        #expect(negSnap.finOps.visibleOutputTokens == 1_000)
+
+        // Case 3: >200K long-context surcharge on gemini-3.1-pro-preview
+        // Base: $2 in, $12 out, $0.20 cr. Above (>200K): $4 in, $18 out, $0.40 cr.
+        // Turn: input=60k, cr=190k (totalPrompt=250k > 200k), output=4k
+        // Actual: 60k*4/1M (0.24) + 190k*0.4/1M (0.076) + 4k*18/1M (0.072) = $0.388
+        // Base counterfactual: 60k*2/1M (0.12) + 190k*0.2/1M (0.038) + 4k*12/1M (0.048) = $0.206
+        // Surcharge: 0.388 - 0.206 = $0.182
+        // Cache net savings at effective $4/1M rate: 250k*4/1M (1.000) - (0.24 + 0.076) = $0.684
+        let longCtxTurn = RawUsageTurn(
+            conversationID: "finops-long",
+            stepIndex: 7,
+            timestamp: anchor,
+            rawModelID: "gemini-3.1-pro-preview",
+            inputTokens: 60_000,
+            outputTokens: 4_000,
+            thinkingTokens: 1_000,
+            cacheReadTokens: 190_000,
+            hasExplicitCacheFields: true
+        )
+        let longSnap = UsageAggregator.aggregate(
+            turns: [longCtxTurn],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(longSnap.finOps.longContextRequestCount == 1)
+        #expect(longSnap.finOps.longContextRequestShare == 1.0)
+        #expect(longSnap.finOps.longContextSurchargeUSD == dec("0.182"))
+        #expect(longSnap.finOps.cacheNetSavingsUSD == dec("0.684"))
+        #expect(longSnap.totalCostUSD == dec("0.388"))
+    }
+
+    @Test("Cycle-safe parent resolution (self, 3-node cycle, >16 depth cap) and Session Tree rollup conservation")
+    func testCycleSafeParentResolutionAndSessionTreeRollup() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+
+        // 1. Self-cycle
+        let selfMeta: [String: UsageConversationMetadata] = [
+            "self-loop": UsageConversationMetadata(
+                conversationID: "self-loop",
+                title: "Self Loop",
+                parentConversationID: "self-loop",
+                nestingDepth: 1
+            )
+        ]
+        let selfResolved = UsageAggregator.resolveRootConversationID(for: "self-loop", metadata: selfMeta)
+        #expect(selfResolved.rootConversationID == "self-loop")
+        #expect(selfResolved.effectiveDepth == 0)
+
+        // 2. 3-node cycle C -> B -> A -> C + child X -> C: all resolve deterministically to lexicographical min "A"
+        let cycleMeta: [String: UsageConversationMetadata] = [
+            "A": UsageConversationMetadata(conversationID: "A", parentConversationID: "C", nestingDepth: 1),
+            "B": UsageConversationMetadata(conversationID: "B", parentConversationID: "A", nestingDepth: 1),
+            "C": UsageConversationMetadata(conversationID: "C", parentConversationID: "B", nestingDepth: 1),
+            "X": UsageConversationMetadata(conversationID: "X", parentConversationID: "C", nestingDepth: 2)
+        ]
+        for node in ["A", "B", "C", "X"] {
+            let resolved = UsageAggregator.resolveRootConversationID(for: node, metadata: cycleMeta)
+            #expect(resolved.rootConversationID == "A")
+        }
+
+        // 3. Deep 20-hop chain capped at maxDepth 16 without infinite loop
+        var deepMeta: [String: UsageConversationMetadata] = [:]
+        for i in 1...20 {
+            deepMeta["n\(i)"] = UsageConversationMetadata(
+                conversationID: "n\(i)",
+                parentConversationID: "n\(i - 1)",
+                nestingDepth: i
+            )
+        }
+        let deepResolved = UsageAggregator.resolveRootConversationID(for: "n20", metadata: deepMeta)
+        #expect(deepResolved.rootConversationID == "n4") // 20 - 16 hops = n4
+
+        // 4. Multi-subagent Session Tree rollup & amplification ratio + firstLongContextStepIndex
+        let treeMeta: [String: UsageConversationMetadata] = [
+            "root-1": UsageConversationMetadata(
+                conversationID: "root-1",
+                title: "Swarm Refactor",
+                workspaceURI: "file:///workspace/Projects/My%20Repo/",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                clientSurface: .antigravity
+            ),
+            "sub-a": UsageConversationMetadata(
+                conversationID: "sub-a",
+                title: "Worker A",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/root-1/swarm-a",
+                parentConversationID: "root-1",
+                nestingDepth: 1,
+                agentName: "worker-a",
+                clientSurface: .antigravity
+            ),
+            "sub-b": UsageConversationMetadata(
+                conversationID: "sub-b",
+                title: "Nested Worker B",
+                workspaceURI: "file:///workspace/.gemini/antigravity-cli/worktrees/root-1/swarm-b",
+                parentConversationID: "sub-a",
+                nestingDepth: 2,
+                agentName: "worker-b",
+                clientSurface: .antigravityCLI
+            ),
+            "orphan-sub": UsageConversationMetadata(
+                conversationID: "orphan-sub",
+                title: "Orphan Worker",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/missing-root/swarm-orphan",
+                parentConversationID: "missing-root",
+                nestingDepth: 1,
+                agentName: "orphan-worker",
+                clientSurface: .antigravityCLI
+            )
+        ]
+
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "root-1",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-300),
+                rawModelID: "claude-sonnet-4-5",
+                inputTokens: 20_000,
+                outputTokens: 1_000,
+                cacheReadTokens: 80_000,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "sub-a",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-200),
+                rawModelID: "claude-sonnet-4-5",
+                inputTokens: 150_000,
+                outputTokens: 2_000,
+                cacheReadTokens: 80_000, // 230K > 200K!
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "sub-b",
+                stepIndex: 5,
+                timestamp: anchor.addingTimeInterval(-100),
+                rawModelID: "claude-sonnet-4-5",
+                inputTokens: 140_000,
+                outputTokens: 1_500,
+                cacheReadTokens: 90_000, // 230K > 200K!
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
+            ),
+            // Orphan subagent whose root has 0 turns in window -> rootCostUSD == 0 -> amplification == nil
+            RawUsageTurn(
+                conversationID: "orphan-sub",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-50),
+                rawModelID: "claude-opus-4-6",
+                inputTokens: 50_000,
+                outputTokens: 10_000,
+                cacheReadTokens: 0,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
+            )
+        ]
+
+        let snap = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal,
+            conversationMetadata: treeMeta
+        )
+        #expect(snap.hasConversationMetadata == true)
+        #expect(snap.sessionTrees.count == 2)
+
+        let rootTree = try #require(snap.sessionTrees.first { $0.rootConversationID == "root-1" })
+        #expect(rootTree.title == "Swarm Refactor")
+        #expect(rootTree.workspaceName == "My Repo")
+        #expect(rootTree.workspacePath == "/workspace/Projects/My Repo")
+        #expect(rootTree.requestCount == 3)
+        #expect(rootTree.rootRequestCount == 1)
+        #expect(rootTree.subagentCount == 2)
+        #expect(rootTree.subagentRequestCount == 2)
+        #expect(rootTree.rootCostUSD + rootTree.subagentCostUSD == rootTree.totalCostUSD)
+        #expect(rootTree.subagentCostUSD > rootTree.rootCostUSD)
+        let amp = try #require(rootTree.subagentAmplificationRatio)
+        #expect(amp > 2.0)
+        #expect(rootTree.longContextRequestCount == 2)
+        #expect(rootTree.firstLongContextStepIndex == 2)
+        #expect(rootTree.activeDurationSeconds == 200)
+        #expect(rootTree.stepTrajectory.map(\.stepIndex) == [1, 2, 5])
+        #expect(rootTree.subagents.map(\.agentName).sorted() == ["worker-a", "worker-b"])
+
+        // Orphan tree has rootCostUSD == 0 -> subagentAmplificationRatio MUST be nil, workspace == Unassigned
+        let orphanTree = try #require(snap.sessionTrees.first { $0.rootConversationID == "missing-root" })
+        #expect(orphanTree.rootRequestCount == 0)
+        #expect(orphanTree.rootCostUSD == 0)
+        #expect(orphanTree.subagentAmplificationRatio == nil)
+        #expect(orphanTree.workspaceName == "Unassigned")
+        #expect(orphanTree.workspacePath == nil)
+
+        // Workspaces: NO worktree paths created, and "Unassigned" MUST sort LAST even if higher cost
+        #expect(snap.workspaces.count == 2)
+        #expect(snap.workspaces.first?.displayName == "My Repo")
+        #expect(snap.workspaces.first?.isUnassigned == false)
+        #expect(snap.workspaces.last?.displayName == "Unassigned")
+        #expect(snap.workspaces.last?.isUnassigned == true)
+
+        // Workspace conservation laws
+        #expect(snap.workspaces.reduce(0) { $0 + $1.sessionCount } == snap.sessionTrees.count)
+        #expect(snap.workspaces.reduce(0) { $0 + $1.requestCount } == snap.totalRequests)
+        #expect(snap.workspaces.reduce(Int64(0)) { $0 + $1.totalTokens } == snap.totalTokens)
+        #expect(snap.workspaces.reduce(Decimal.zero) { $0 + $1.totalCostUSD } == snap.totalCostUSD)
+        #expect(snap.workspaces.reduce(Decimal.zero) { $0 + $1.cacheNetSavingsUSD } == snap.finOps.cacheNetSavingsUSD)
+
+        // Empty metadata sets hasConversationMetadata == false; non-empty metadata on empty window preserves true
+        let noMetaSnap = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(noMetaSnap.hasConversationMetadata == false)
+        let emptyWindowWithMeta = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .day24h,
+            now: anchor.addingTimeInterval(10 * 86_400),
+            calendar: cal,
+            conversationMetadata: treeMeta
+        )
+        #expect(emptyWindowWithMeta.isEmpty)
+        #expect(emptyWindowWithMeta.hasConversationMetadata == true)
+    }
+
+    @Test("Usage × Cost scatter points (.session & .request) tag >200K / low-cache outliers deterministically and preserve outliers under downsampling")
+    func testScatterPointsAndOutlierTagging() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+
+        var turns: [RawUsageTurn] = []
+        // 6 normal well-cached baseline turns (~90% cache hit on gemini-4-hydrogen)
+        for i in 1...6 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "base-\(i)",
+                    stepIndex: 1,
+                    timestamp: anchor.addingTimeInterval(Double(-i * 3_600)),
+                    rawModelID: "gemini-4-hydrogen",
+                    inputTokens: 10_000,
+                    outputTokens: 1_000,
+                    cacheReadTokens: 140_000,
+                    hasExplicitCacheFields: true
+                )
+            )
+        }
+        // Outlier 1: >200K long-context surcharge with low cache hit
+        turns.append(
+            RawUsageTurn(
+                conversationID: "out-longctx",
+                stepIndex: 3,
+                timestamp: anchor.addingTimeInterval(-600),
+                rawModelID: "claude-sonnet-4-5",
+                inputTokens: 170_000,
+                outputTokens: 4_000,
+                cacheReadTokens: 60_000,
+                hasExplicitCacheFields: true
+            )
+        )
+        // Outlier 2: Cold cache miss on expensive Claude Opus 4.6 (0% cache hit -> high blended $/1M)
+        turns.append(
+            RawUsageTurn(
+                conversationID: "out-coldcache",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-300),
+                rawModelID: "claude-opus-4-6",
+                inputTokens: 120_000,
+                outputTokens: 6_000,
+                cacheReadTokens: 0,
+                hasExplicitCacheFields: true
+            )
+        )
+        // Unpriced turn: excluded from `.request` scatter points
+        turns.append(
+            RawUsageTurn(
+                conversationID: "unpriced-conv",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-100),
+                rawModelID: "unknown-model-xyz",
+                inputTokens: 5_000,
+                outputTokens: 500
+            )
+        )
+
+        let snap = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+
+        let sessionPoints = snap.scatterPoints(granularity: .session)
+        #expect(sessionPoints.count == snap.sessionTrees.count)
+        let longSessionPt = try #require(sessionPoints.first { $0.conversationID == "out-longctx" })
+        #expect(longSessionPt.isOutlier == true)
+        #expect(longSessionPt.outlierReason == .longContextSurcharge)
+        #expect(longSessionPt.requestCount == 1)
+
+        let coldSessionPt = try #require(sessionPoints.first { $0.conversationID == "out-coldcache" })
+        #expect(coldSessionPt.isOutlier == true)
+        #expect(coldSessionPt.outlierReason == .lowCacheEfficiency)
+
+        // Baseline well-cached sessions should NOT be flagged as outliers
+        for i in 1...6 {
+            let basePt = try #require(sessionPoints.first { $0.conversationID == "base-\(i)" })
+            #expect(basePt.isOutlier == false)
+            #expect(basePt.outlierReason == nil)
+        }
+
+        // Request scatter excludes unpriced turn (8 priced points total)
+        let requestPoints = snap.scatterPoints(granularity: .request)
+        #expect(requestPoints.count == 8)
+        #expect(requestPoints.allSatisfy { $0.granularity == .request && $0.requestCount == 1 })
+        let longReqPt = try #require(requestPoints.first { $0.conversationID == "out-longctx" })
+        #expect(longReqPt.isOutlier == true)
+        #expect(longReqPt.outlierReason == .longContextSurcharge)
+        #expect(longReqPt.stepIndex == 3)
+
+        // Downsampling to limit=4 MUST retain all outliers deterministically
+        let downsampled = snap.scatterPoints(granularity: .request, limit: 4)
+        #expect(downsampled.count == 4)
+        #expect(downsampled.contains { $0.conversationID == "out-longctx" })
+        #expect(downsampled.contains { $0.conversationID == "out-coldcache" })
+        #expect(downsampled == snap.scatterPoints(granularity: .request, limit: 4))
+    }
+
+    @Test("Enriched smokeSample includes 3 workspaces, 4-worker Swarm session tree, worktree rollup, and >200K outlier")
+    func testEnrichedSmokeSampleAnalytics() throws {
+        let smoke = UsageAggregateSnapshot.smokeSample
+        #expect(smoke.hasConversationMetadata == true)
+        #expect(smoke.workspaces.count == 3)
+        #expect(Set(smoke.workspaces.map(\.displayName)) == ["Himalaya", "ColabFleet", "ShaderLab"])
+        #expect(smoke.workspaces.allSatisfy { !$0.isUnassigned && !($0.canonicalPath?.contains("/worktrees/") ?? false) })
+
+        let swarm = try #require(smoke.sessionTrees.first { $0.rootConversationID == "smoke-swarm-root" })
+        #expect(swarm.workspaceName == "Himalaya")
+        #expect(swarm.subagentCount == 4)
+        #expect(Set(swarm.subagents.map(\.agentName)) == ["core-infra-dev", "design-advisor", "ui-builder", "verifier"])
+        let amp = try #require(swarm.subagentAmplificationRatio)
+        #expect(amp > 1.5)
+
+        #expect(smoke.finOps.cacheNetSavingsUSD > 0)
+        #expect(smoke.finOps.longContextRequestCount >= 2)
+        #expect(smoke.finOps.longContextSurchargeUSD > 0)
+        let thinkShare = try #require(smoke.finOps.thinkingShareOfOutput)
+        #expect(thinkShare > 0.2 && thinkShare < 0.8)
+
+        let sessionOutliers = smoke.sessionScatterPoints.filter(\.isOutlier)
+        #expect(sessionOutliers.contains { $0.conversationID == "smoke-conv-outlier" && $0.outlierReason == .longContextSurcharge })
+        let requestOutliers = smoke.scatterPoints(granularity: .request).filter(\.isOutlier)
+        #expect(requestOutliers.contains { $0.conversationID == "smoke-conv-outlier" && $0.outlierReason == .longContextSurcharge })
+
+        // Priority 2 enriched smokeSample checks
+        #expect(Set(smoke.effortTiers.map(\.tier)) == [.xhigh, .high, .medium, .low, .standard])
+        #expect(Set(smoke.clientSurfaces.map(\.surface)) == [.antigravity, .antigravityCLI, .antigravityIDE])
+        #expect(smoke.activityMatrix.cells.count == 168)
+        #expect(smoke.activityMatrix.activeCellCount >= 6)
+        #expect(smoke.activityMatrix.peakCellID != nil)
+        #expect(smoke.calendarHeatmap.cells.count == 168)
+        #expect(smoke.calendarHeatmap.referenceDayID == "2026-11-29")
+        #expect(smoke.dailyBuckets.last?.dayKey == "2026-11-29")
+        #expect(smoke.calendarHeatmap.cells.last?.id == "2026-11-29")
+        #expect(smoke.calendarHeatmap.activeDayCount >= 6)
+        #expect(smoke.calendarHeatmap.currentStreakDays >= 6)
+        #expect(smoke.calendarHeatmap.longestStreakDays >= 6)
+        if case let .active(windowTokens, windowCostUSD, requestCount, tokensPerHour, _, baseline) = smoke.rolling5hBurnRate {
+            #expect(windowTokens > 0)
+            #expect(windowCostUSD > 0)
+            #expect(requestCount >= 4)
+            #expect(tokensPerHour == windowTokens / 5)
+            if case let .calibrated(p90Tokens, peakTokens, ratioToP90, _) = baseline {
+                #expect(p90Tokens > 0)
+                #expect(peakTokens >= p90Tokens)
+                #expect(ratioToP90 > 0)
+            } else {
+                Issue.record("Expected smokeSample rolling5hBurnRate to have .calibrated baseline, got \(baseline)")
+            }
+        } else {
+            Issue.record("Expected smokeSample rolling5hBurnRate to be .active, got \(smoke.rolling5hBurnRate)")
+        }
+    }
+
+    @Test("Explicit state contracts: UsageMetadataAvailability & UsagePricingCoverageState cover all 4 states with fail-closed semantics")
+    func testExplicitMetadataAvailabilityAndPricingCoverageStates() {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+
+        // 1. Empty snapshot -> .empty, .unavailable
+        let emptySnap = UsageAggregator.aggregate(turns: [], catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        #expect(emptySnap.pricingCoverage == .empty)
+        #expect(emptySnap.finOps.pricingCoverage == .empty)
+        #expect(!emptySnap.pricingCoverage.hasPricedData)
+        #expect(emptySnap.metadataAvailability == .unavailable)
+        #expect(emptySnap.hasConversationMetadata == false)
+
+        // 2. Completely unpriced -> .completelyUnpriced, fail-closed hasPricedData == false
+        let unpricedTurn = RawUsageTurn(
+            conversationID: "u1",
+            stepIndex: 1,
+            timestamp: anchor,
+            rawModelID: "unknown-private-model",
+            inputTokens: 10_000,
+            outputTokens: 500
+        )
+        let unpricedSnap = UsageAggregator.aggregate(
+            turns: [unpricedTurn],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(unpricedSnap.pricingCoverage == .completelyUnpriced)
+        #expect(unpricedSnap.finOps.pricingCoverage == .completelyUnpriced)
+        #expect(!unpricedSnap.pricingCoverage.hasPricedData)
+
+        // 3. Partially priced -> .partiallyPriced(pricedCount: 1, unpricedCount: 1)
+        let pricedTurn = RawUsageTurn(
+            conversationID: "p1",
+            stepIndex: 1,
+            timestamp: anchor,
+            rawModelID: "gemini-4-neon",
+            inputTokens: 10_000,
+            outputTokens: 500,
+            cacheReadTokens: 40_000
+        )
+        let meta: [String: UsageConversationMetadata] = [
+            "p1": UsageConversationMetadata(conversationID: "p1", title: "Priced", clientSurface: .antigravity),
+            "u1": UsageConversationMetadata(conversationID: "u1", title: "Unpriced", clientSurface: .antigravityCLI)
+        ]
+        let partialSnap = UsageAggregator.aggregate(
+            turns: [pricedTurn, unpricedTurn],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal,
+            conversationMetadata: meta
+        )
+        #expect(partialSnap.pricingCoverage == .partiallyPriced(pricedCount: 1, unpricedCount: 1))
+        #expect(partialSnap.finOps.pricingCoverage == .partiallyPriced(pricedCount: 1, unpricedCount: 1))
+        #expect(partialSnap.pricingCoverage.hasPricedData)
+        #expect(partialSnap.metadataAvailability == .available(summaryCount: 2))
+        #expect(partialSnap.hasConversationMetadata == true)
+
+        // 4. All priced -> .allPriced
+        let allPricedSnap = UsageAggregator.aggregate(
+            turns: [pricedTurn],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal,
+            conversationMetadata: meta
+        )
+        #expect(allPricedSnap.pricingCoverage == .allPriced)
+        #expect(allPricedSnap.finOps.pricingCoverage == .allPriced)
+        #expect(allPricedSnap.metadataAvailability == .available(summaryCount: 2))
+    }
+
+    @Test("Adversarial stress: cycles (self/2-cycle/50-deep), Int64.max/negative/zero tokens, rare Decimal fallback parity, and NaN-proof scatter sanitization")
+    func testAdversarialCyclesExtremeTokensRareDecimalsAndNaNProofScatter() throws {
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+
+        // 1. Direct NaN / Infinity / negative scatter point sanitization
+        let sanitized = UsageScatterPoint(
+            id: "nan-test",
+            granularity: .request,
+            label: "Bad",
+            subtitle: nil,
+            primaryModelFamilyID: "x",
+            primaryModelName: "X",
+            requestCount: 0,
+            totalTokens: -50,
+            outputTokens: -10,
+            totalPromptTokens: -40,
+            totalCostUSD: .nan,
+            blendedUSDPerMillionTokens: .infinity,
+            cacheHitRate: .nan,
+            usedAboveThreshold: false,
+            isOutlier: false,
+            outlierReason: nil,
+            timestamp: nil,
+            conversationID: "c",
+            stepIndex: 1
+        )
+        #expect(sanitized.requestCount == 1)
+        #expect(sanitized.totalTokens == 0)
+        #expect(sanitized.totalCostUSD.isFinite && sanitized.totalCostUSD == 0)
+        #expect(sanitized.blendedUSDPerMillionTokens == nil)
+        #expect(sanitized.cacheHitRate == nil)
+
+        // 2. Adversarial parent graphs: self-loop, 2-cycle, and 50-deep chain
+        var advMeta: [String: UsageConversationMetadata] = [
+            "self": UsageConversationMetadata(conversationID: "self", parentConversationID: "self", nestingDepth: 1),
+            "cyc-a": UsageConversationMetadata(conversationID: "cyc-a", parentConversationID: "cyc-b", nestingDepth: 1),
+            "cyc-b": UsageConversationMetadata(conversationID: "cyc-b", parentConversationID: "cyc-a", nestingDepth: 1)
+        ]
+        for i in 1...50 {
+            advMeta["chain-\(i)"] = UsageConversationMetadata(
+                conversationID: "chain-\(i)",
+                parentConversationID: "chain-\(i - 1)",
+                nestingDepth: i
+            )
+        }
+        #expect(UsageAggregator.resolveRootConversationID(for: "self", metadata: advMeta).rootConversationID == "self")
+        #expect(UsageAggregator.resolveRootConversationID(for: "cyc-a", metadata: advMeta).rootConversationID == "cyc-a")
+        #expect(UsageAggregator.resolveRootConversationID(for: "cyc-b", metadata: advMeta).rootConversationID == "cyc-a")
+        #expect(UsageAggregator.resolveRootConversationID(for: "chain-50", metadata: advMeta).rootConversationID == "chain-34")
+
+        // 3. Rare Decimal fallback (sub-picodollar + extreme $50,000/1M rate + Int64.max / negative / zero tokens)
+        let extremeCatalog = PricingCatalog(
+            generatedAt: anchor,
+            primarySource: .bundled,
+            entriesByProvider: [
+                "google": [
+                    "gemini-4-neon": ModelPricingEntry(
+                        providerID: "google",
+                        modelID: "gemini-4-neon",
+                        displayName: "Extreme Neon",
+                        baseRates: ModelPricingTierRates(
+                            inputPerMillion: dec("50000.1234567890123"),
+                            outputPerMillion: dec("100000"),
+                            cacheReadPerMillion: dec("0.0000000000001")
+                        ),
+                        sourceTier: .bundled
+                    )
+                ]
+            ]
+        )
+        let advTurns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "self",
+                stepIndex: 1,
+                timestamp: anchor,
+                rawModelID: "gemini-4-neon",
+                inputTokens: Int64.max,
+                outputTokens: 500_000,
+                cacheReadTokens: 1,
+                hasExplicitCacheFields: true
+            ),
+            RawUsageTurn(
+                conversationID: "cyc-a",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-60),
+                rawModelID: "gemini-4-neon",
+                inputTokens: -5_000,
+                outputTokens: 100,
+                cacheReadTokens: 1,
+                hasExplicitCacheFields: true
+            ),
+            RawUsageTurn(
+                conversationID: "cyc-b",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-120),
+                rawModelID: "gemini-4-neon",
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheReadTokens: 0
+            ),
+            RawUsageTurn(
+                conversationID: "chain-50",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-180),
+                rawModelID: "gemini-4-neon",
+                inputTokens: 50_000,
+                outputTokens: 2_000,
+                cacheReadTokens: 100_000,
+                hasExplicitCacheFields: true
+            )
+        ]
+
+        let directSnap = UsageAggregator.aggregate(
+            turns: advTurns,
+            catalog: extremeCatalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal,
+            conversationMetadata: advMeta
+        )
+        let index = UsageAggregator.prepareIndex(
+            turns: advTurns,
+            catalog: extremeCatalog,
+            calendar: cal,
+            conversationMetadata: advMeta
+        )
+        let indexedSnap = index.aggregate(timeRange: .all, now: anchor)
+
+        // Exact bit-for-bit parity even when rare Decimal fallback triggers!
+        #expect(indexedSnap == directSnap)
+        #expect(directSnap.totalRequests == 3) // empty cyc-b turn dropped
+        #expect(
+            directSnap.finOps.freshInputUSD
+                + directSnap.finOps.outputUSD
+                + directSnap.finOps.cacheReadUSD
+                + directSnap.finOps.cacheWriteUSD == directSnap.totalCostUSD
+        )
+        for pt in directSnap.sessionScatterPoints + directSnap.scatterPoints(granularity: .request) {
+            #expect(pt.totalCostUSD.isFinite && pt.totalCostUSD >= 0)
+            if let rate = pt.blendedUSDPerMillionTokens {
+                #expect(rate.isFinite && rate >= 0)
+            }
+            if let hit = pt.cacheHitRate {
+                #expect(hit.isFinite && hit >= 0 && hit <= 1)
+            }
+        }
+    }
+
+    @Test("Performance gate: 20,000-turn multi-session dense-slot index matches direct aggregate bit-for-bit and reslices 20x 24H under 35ms in Debug")
+    func testDenseSlot20kMultiSessionCorrectnessAndSpeed() {
+        let now = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+        let catalog = BundledPricingSnapshot.defaultCatalog
+
+        var metadata: [String: UsageConversationMetadata] = [:]
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(20_000)
+
+        for s in 0..<20 {
+            let rootID = "perf-root-\(s)"
+            let subID = "perf-sub-\(s)"
+            metadata[rootID] = UsageConversationMetadata(
+                conversationID: rootID,
+                title: "Session \(s)",
+                workspaceURI: "file:///workspace/Projects/Proj\(s % 4)",
+                nestingDepth: 0,
+                clientSurface: .antigravity
+            )
+            metadata[subID] = UsageConversationMetadata(
+                conversationID: subID,
+                title: "Worker \(s)",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/\(rootID)/swarm-\(s)",
+                parentConversationID: rootID,
+                nestingDepth: 1,
+                agentName: "worker-\(s % 3)",
+                clientSurface: .antigravity
+            )
+        }
+
+        for i in 0..<300 {
+            let s = i % 20
+            let isSub = (i % 3 == 0)
+            turns.append(
+                RawUsageTurn(
+                    conversationID: isSub ? "perf-sub-\(s)" : "perf-root-\(s)",
+                    stepIndex: i + 1,
+                    timestamp: now.addingTimeInterval(-Double(i * 280)),
+                    rawModelID: (i % 5 == 0) ? "claude-sonnet-4-6" : "gemini-4-neon",
+                    inputTokens: 4_000,
+                    outputTokens: 600,
+                    thinkingTokens: 200,
+                    cacheReadTokens: 40_000,
+                    ttftMs: 900,
+                    streamingMs: 3_000,
+                    hasNativeTiming: true,
+                    hasExplicitCacheFields: true,
+                    clientSurface: .antigravity
+                )
+            )
+        }
+        for i in 0..<19_700 {
+            let s = i % 20
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "perf-root-\(s)",
+                    stepIndex: 1_000 + i,
+                    timestamp: now.addingTimeInterval(-Double(2 * 86_400 + i * 180)),
+                    rawModelID: "gemini-4-neon",
+                    inputTokens: 3_000,
+                    outputTokens: 500,
+                    cacheReadTokens: 30_000,
+                    hasExplicitCacheFields: true,
+                    clientSurface: .antigravity
+                )
+            )
+        }
+
+        let index = UsageAggregator.prepareIndex(
+            turns: turns,
+            catalog: catalog,
+            calendar: cal,
+            assumeDeduplicated: true,
+            conversationMetadata: metadata
+        )
+        let bundle = index.aggregateAllRanges(now: now)
+        let direct24h = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .day24h,
+            now: now,
+            calendar: cal,
+            conversationMetadata: metadata
+        )
+        #expect(bundle.day24h == direct24h)
+        #expect(bundle.day24h.workspaces.count == 4)
+        #expect(bundle.day24h.metadataAvailability == .available(summaryCount: 40))
+
+        let clock = ContinuousClock()
+        var latest = bundle
+        let elapsed = clock.measure {
+            for step in 1...20 {
+                latest = index.resliceChangedRanges(
+                    from: latest,
+                    now: now.addingTimeInterval(Double(step * 300)),
+                    upTo: .day24h
+                )
+            }
+        }
+        #expect(latest.all.totalRequests == 20_000)
+        #expect(elapsed < .milliseconds(35), "Dense-slot 20x 24H multi-session reslice took \(elapsed), expected < 35ms in Debug")
+    }
+
+    // MARK: - Priority 2: Effort Tiers, Client Surfaces, Heatmaps & Rolling 5h Burn Rate
+
+    @Test("Effort tier extraction covers English/Chinese picker tags and hyphenated suffixes without fabricating tiers")
+    func testEffortTierExtractionEdgeCases() {
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-neon-xhigh") == .xhigh)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-neon-extra-high") == .xhigh)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-neon", displayLabel: "Gemini 4 Neon (Extra High)") == .xhigh)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-neon", displayLabel: "Gemini 4 Neon (超高)") == .xhigh)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-argon-high") == .high)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-argon", displayLabel: "Gemini 4 Argon (High)") == .high)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-argon", displayLabel: "Gemini 4 Argon (高)") == .high)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-carbon-medium") == .medium)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-carbon", displayLabel: "Gemini 4 Carbon (Med)") == .medium)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-carbon", displayLabel: "Gemini 4 Carbon (中)") == .medium)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-hydrogen-low") == .low)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-hydrogen-extra-low") == .low)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-hydrogen-minimal") == .low)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-hydrogen", displayLabel: "Gemini 4 Hydrogen (极低)") == .low)
+
+        // Models without explicit effort metadata must NEVER fabricate a tier — always `.standard`
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "claude-opus-4-6-thinking") == .standard)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "claude-sonnet-4-5") == .standard)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "gemini-4-neon") == .standard)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "custom-slow-model") == .standard)
+        #expect(ModelIDNormalizer.extractEffortTier(rawModelID: "custom-highlight-v1") == .standard)
+    }
+
+    @Test("Effort tier & client surface conservation invariants, metadata surface fallback, and .unknown-last sorting")
+    func testEffortAndClientSurfaceConservationAndOrdering() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let anchor = Date(timeIntervalSince1970: 1_796_200_000)
+        let cal = utcCalendar()
+
+        let meta: [String: UsageConversationMetadata] = [
+            "conv-meta-ide": UsageConversationMetadata(
+                conversationID: "conv-meta-ide",
+                title: "IDE Session",
+                workspaceURI: "file:///workspace/Himalaya",
+                clientSurface: .antigravityIDE
+            )
+        ]
+
+        let turns: [RawUsageTurn] = [
+            // Direct xhigh on CLI
+            RawUsageTurn(
+                conversationID: "c1",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-3_600),
+                rawModelID: "gemini-4-neon-xhigh",
+                inputTokens: 12_000,
+                outputTokens: 3_000,
+                thinkingTokens: 1_500,
+                cacheReadTokens: 80_000,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravityCLI
+            ),
+            // Metadata fallback to IDE when turn.clientSurface is nil
+            RawUsageTurn(
+                conversationID: "conv-meta-ide",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-2_400),
+                rawModelID: "gemini-4-argon",
+                displayLabel: "Gemini 4 Argon (High)",
+                inputTokens: 10_000,
+                outputTokens: 2_000,
+                thinkingTokens: 800,
+                cacheReadTokens: 60_000,
+                hasExplicitCacheFields: true,
+                clientSurface: nil
+            ),
+            // Expensive turn with unknown surface -> MUST still sort LAST in clientSurfaces!
+            RawUsageTurn(
+                conversationID: "c-unknown",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-1_200),
+                rawModelID: "claude-opus-4-6-thinking",
+                inputTokens: 210_000,
+                outputTokens: 8_000,
+                thinkingTokens: 4_000,
+                cacheReadTokens: 20_000,
+                hasExplicitCacheFields: true,
+                clientSurface: nil
+            ),
+            // Low tier on desktop app
+            RawUsageTurn(
+                conversationID: "c-low",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-600),
+                rawModelID: "gemini-4-hydrogen-low",
+                inputTokens: 4_000,
+                outputTokens: 500,
+                thinkingTokens: 0,
+                cacheReadTokens: 10_000,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            )
+        ]
+
+        let snap = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal,
+            conversationMetadata: meta
+        )
+
+        // Effort conservation invariants
+        #expect(snap.effortTiers.count == 4)
+        #expect(snap.effortTiers.reduce(0) { $0 + $1.requestCount } == snap.totalRequests)
+        #expect(snap.effortTiers.reduce(Int64(0)) { $0 + $1.totalTokens } == snap.totalTokens)
+        #expect(snap.effortTiers.reduce(Decimal.zero) { $0 + $1.estimatedCostUSD } == snap.totalCostUSD)
+        #expect(snap.effortTiers.reduce(Decimal.zero) { $0 + $1.cacheNetSavingsUSD } == snap.finOps.cacheNetSavingsUSD)
+        let xhigh = try #require(snap.effortTiers.first { $0.tier == .xhigh })
+        #expect(xhigh.thinkingShareOfOutput == 0.5)
+
+        // Surface conservation invariants + .unknown MUST sort last even though it has highest cost!
+        #expect(snap.clientSurfaces.count == 4)
+        #expect(snap.clientSurfaces.reduce(0) { $0 + $1.requestCount } == snap.totalRequests)
+        #expect(snap.clientSurfaces.reduce(Int64(0)) { $0 + $1.totalTokens } == snap.totalTokens)
+        #expect(snap.clientSurfaces.reduce(Decimal.zero) { $0 + $1.estimatedCostUSD } == snap.totalCostUSD)
+        #expect(snap.clientSurfaces.reduce(Decimal.zero) { $0 + $1.cacheNetSavingsUSD } == snap.finOps.cacheNetSavingsUSD)
+        #expect(snap.clientSurfaces.last?.surface == .unknown)
+        #expect(snap.clientSurfaces.contains { $0.surface == .antigravityIDE && $0.requestCount == 1 })
+    }
+
+    @Test("7×24 activity matrix (always 168 cells) and 24-week calendar heatmap (always 168 cells) track states, peaks, and streaks accurately")
+    func testActivityMatrixAndCalendarHeatmapStatesAndStreaks() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        // 2026-12-06T15:00:00Z is Sunday (weekdayIndex == 6)
+        let anchor = Date(timeIntervalSince1970: 1_796_569_200)
+
+        // Empty snapshot MUST still emit exact 168 matrix cells & 168 calendar cells
+        let emptySnap = UsageAggregator.aggregate(turns: [], catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        #expect(emptySnap.activityMatrix.cells.count == 168)
+        #expect(emptySnap.activityMatrix.activeCellCount == 0)
+        #expect(emptySnap.activityMatrix.peakCellID == nil)
+        #expect(emptySnap.calendarHeatmap.cells.count == 168)
+        #expect(emptySnap.calendarHeatmap.referenceDayID == "2026-12-06")
+        #expect(emptySnap.calendarHeatmap.activeDayCount == 0)
+        #expect(emptySnap.calendarHeatmap.currentStreakDays == 0)
+        #expect(emptySnap.calendarHeatmap.longestStreakDays == 0)
+
+        // Build turns on:
+        // - Older 4-day streak (days -14, -13, -12, -11) -> longestStreakDays == 4
+        // - Current 3-day streak (days -2, -1, 0 [today]) -> currentStreakDays == 3
+        // - Peak on today at 14:00 UTC (Sunday w6-h14)
+        var turns: [RawUsageTurn] = []
+        for dayOffset in [-14, -13, -12, -11, -2, -1, 0] {
+            let isPeak = (dayOffset == 0)
+            let ts = anchor.addingTimeInterval(Double(dayOffset) * 86_400.0 - 3_600.0) // 14:00 UTC
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "cal-day-\(dayOffset)",
+                    stepIndex: 1,
+                    timestamp: ts,
+                    rawModelID: "gemini-4-neon",
+                    inputTokens: isPeak ? 50_000 : 10_000,
+                    outputTokens: isPeak ? 5_000 : 1_000,
+                    cacheReadTokens: isPeak ? 200_000 : 20_000,
+                    hasExplicitCacheFields: true
+                )
+            )
+        }
+
+        let snapAll = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        #expect(snapAll.activityMatrix.cells.count == 168)
+        #expect(snapAll.activityMatrix.timestampedTurnCount == 7)
+        #expect(snapAll.activityMatrix.peakCellID == "w6-h14")
+        #expect(snapAll.activityMatrix.cells.allSatisfy { $0.state != .outsideWindow })
+
+        #expect(snapAll.calendarHeatmap.cells.count == 168)
+        #expect(snapAll.calendarHeatmap.referenceDayID == "2026-12-06")
+        #expect(snapAll.calendarHeatmap.activeDayCount == 7)
+        #expect(snapAll.calendarHeatmap.currentStreakDays == 3)
+        #expect(snapAll.calendarHeatmap.longestStreakDays == 4)
+        #expect(snapAll.calendarHeatmap.peakDayID == "2026-12-06")
+        #expect(snapAll.calendarHeatmap.cells.first?.weekIndex == 0)
+        #expect(snapAll.calendarHeatmap.cells.first?.weekdayIndex == 0) // Monday
+        #expect(snapAll.calendarHeatmap.cells.last?.weekIndex == 23)
+        #expect(snapAll.calendarHeatmap.cells.last?.weekdayIndex == 6) // Sunday
+
+        // On 24H window, cells outside the 24H window MUST be marked .outsideWindow in both 7×24 and 24w grids
+        let snap24h = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: .day24h, now: anchor, calendar: cal)
+        let outsideMatrixCount = snap24h.activityMatrix.cells.filter { $0.state == .outsideWindow }.count
+        #expect(outsideMatrixCount > 100) // ~143 hours outside 24H window
+        let outsideCalendarCount = snap24h.calendarHeatmap.cells.filter { $0.state == .outsideWindow }.count
+        #expect(outsideCalendarCount >= 165)
+        #expect(snap24h.calendarHeatmap.activeDayCount == 1)
+    }
+
+    @Test("Passive rolling 5h burn rate: fail-closed states, disjoint historical blocks (1 burst != 5 windows), and calm/elevated/surge P90 tiers")
+    func testRolling5hBurnRateFailClosedDisjointBlocksAndTiers() {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let anchor = Date(timeIntervalSince1970: 1_796_569_200) // exact hour boundary
+        let cal = utcCalendar()
+
+        // 1. Empty -> .unavailable
+        let empty = UsageAggregator.aggregate(turns: [], catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        #expect(empty.rolling5hBurnRate == .unavailable)
+
+        // 2. Future-only timestamps -> .unavailable (never corrupts burn rate)
+        let futureOnly = UsageAggregator.aggregate(
+            turns: [
+                RawUsageTurn(
+                    conversationID: "future",
+                    stepIndex: 1,
+                    timestamp: anchor.addingTimeInterval(7_200),
+                    rawModelID: "gemini-4-neon",
+                    inputTokens: 10_000,
+                    outputTokens: 1_000
+                )
+            ],
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal
+        )
+        #expect(futureOnly.rolling5hBurnRate == .unavailable)
+
+        // 3. Single 3-hour historical burst inside ONE disjoint 5h block (hours -9, -8, -7) + current active turn
+        // MUST report observedWindows == 1 (.insufficientHistory), NEVER 3+!
+        let oneBurstTurns: [RawUsageTurn] = [
+            RawUsageTurn(conversationID: "b", stepIndex: 1, timestamp: anchor.addingTimeInterval(-9 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 20_000, outputTokens: 1_000),
+            RawUsageTurn(conversationID: "b", stepIndex: 2, timestamp: anchor.addingTimeInterval(-8 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 20_000, outputTokens: 1_000),
+            RawUsageTurn(conversationID: "b", stepIndex: 3, timestamp: anchor.addingTimeInterval(-7 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 20_000, outputTokens: 1_000),
+            RawUsageTurn(conversationID: "now", stepIndex: 1, timestamp: anchor.addingTimeInterval(-1_800), rawModelID: "gemini-4-neon", inputTokens: 10_000, outputTokens: 1_000)
+        ]
+        let oneBurstSnap = UsageAggregator.aggregate(turns: oneBurstTurns, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        if case let .active(windowTokens, _, reqCount, _, _, baseline) = oneBurstSnap.rolling5hBurnRate {
+            #expect(windowTokens == 11_000)
+            #expect(reqCount == 1)
+            #expect(baseline == .insufficientHistory(observedWindows: 1))
+        } else {
+            Issue.record("Expected .active with .insufficientHistory(observedWindows: 1), got \(oneBurstSnap.rolling5hBurnRate)")
+        }
+
+        // 4. Four disjoint historical 5h windows (each 100,000 tokens -> P90 == 100,000, peak == 100,000)
+        let historicalBase: [RawUsageTurn] = [
+            RawUsageTurn(conversationID: "h1", stepIndex: 1, timestamp: anchor.addingTimeInterval(-10 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 90_000, outputTokens: 10_000),
+            RawUsageTurn(conversationID: "h2", stepIndex: 1, timestamp: anchor.addingTimeInterval(-20 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 90_000, outputTokens: 10_000),
+            RawUsageTurn(conversationID: "h3", stepIndex: 1, timestamp: anchor.addingTimeInterval(-30 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 90_000, outputTokens: 10_000),
+            RawUsageTurn(conversationID: "h4", stepIndex: 1, timestamp: anchor.addingTimeInterval(-40 * 3_600), rawModelID: "gemini-4-neon", inputTokens: 90_000, outputTokens: 10_000)
+        ]
+
+        // 4a. Quiet (no turns in last 5h) -> .quiet with calibrated P90
+        let quietSnap = UsageAggregator.aggregate(turns: historicalBase, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        #expect(quietSnap.rolling5hBurnRate == .quiet(historicalP90Tokens: 100_000, historicalWindowCount: 4))
+
+        // 4b. Calm (< 0.75× P90): 50,000 tokens -> ratio 0.50 -> .calm
+        let calmTurns = historicalBase + [
+            RawUsageTurn(conversationID: "cur", stepIndex: 1, timestamp: anchor.addingTimeInterval(-600), rawModelID: "gemini-4-neon", inputTokens: 45_000, outputTokens: 5_000)
+        ]
+        let calmBundle = UsageAggregator.prepareIndex(turns: calmTurns, catalog: catalog, calendar: cal).aggregateAllRanges(now: anchor)
+        // Range invariance: 24H/7D/30D/All MUST share identical rolling5hBurnRate!
+        #expect(calmBundle.day24h.rolling5hBurnRate == calmBundle.days7.rolling5hBurnRate)
+        #expect(calmBundle.days7.rolling5hBurnRate == calmBundle.days30.rolling5hBurnRate)
+        #expect(calmBundle.days30.rolling5hBurnRate == calmBundle.all.rolling5hBurnRate)
+        // Direct aggregate(day24h) MUST match bundle bit-for-bit even though historical blocks are >24h old!
+        let calmDirect24h = UsageAggregator.aggregate(turns: calmTurns, catalog: catalog, timeRange: .day24h, now: anchor, calendar: cal)
+        #expect(calmDirect24h == calmBundle.day24h)
+        if case let .active(_, _, _, _, _, .calibrated(p90, _, ratio, tier)) = calmBundle.day24h.rolling5hBurnRate {
+            #expect(p90 == 100_000)
+            #expect(abs(ratio - 0.5) < 0.001)
+            #expect(tier == .calm)
+        } else {
+            Issue.record("Expected .calm calibrated burn rate, got \(calmBundle.day24h.rolling5hBurnRate)")
+        }
+
+        // 4c. Elevated (0.75...1.15× P90): 100,000 tokens -> ratio 1.00 -> .elevated
+        let elevatedTurns = historicalBase + [
+            RawUsageTurn(conversationID: "cur", stepIndex: 1, timestamp: anchor.addingTimeInterval(-600), rawModelID: "gemini-4-neon", inputTokens: 90_000, outputTokens: 10_000)
+        ]
+        let elevatedSnap = UsageAggregator.aggregate(turns: elevatedTurns, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        if case let .active(_, _, _, _, _, .calibrated(_, _, ratio, tier)) = elevatedSnap.rolling5hBurnRate {
+            #expect(abs(ratio - 1.0) < 0.001)
+            #expect(tier == .elevated)
+        } else {
+            Issue.record("Expected .elevated calibrated burn rate, got \(elevatedSnap.rolling5hBurnRate)")
+        }
+
+        // 4d. Surge (> 1.15× P90): 150,000 tokens -> ratio 1.50 -> .surge
+        let surgeTurns = historicalBase + [
+            RawUsageTurn(conversationID: "cur", stepIndex: 1, timestamp: anchor.addingTimeInterval(-600), rawModelID: "gemini-4-neon", inputTokens: 135_000, outputTokens: 15_000)
+        ]
+        let surgeSnap = UsageAggregator.aggregate(turns: surgeTurns, catalog: catalog, timeRange: .all, now: anchor, calendar: cal)
+        if case let .active(_, _, _, _, _, .calibrated(_, _, ratio, tier)) = surgeSnap.rolling5hBurnRate {
+            #expect(abs(ratio - 1.5) < 0.001)
+            #expect(tier == .surge)
+        } else {
+            Issue.record("Expected .surge calibrated burn rate, got \(surgeSnap.rolling5hBurnRate)")
+        }
+    }
+
+    @Test("Adversarial Priority 2 stress: future skew, epoch-0 & 2099 timestamps, DST transitions, and Int64.max token saturation across heatmaps & 5h accumulators")
+    func testAdversarialP2TimestampsDSTAndInt64MaxSaturation() {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        var denverCal = Calendar(identifier: .gregorian)
+        denverCal.timeZone = TimeZone(identifier: "America/Denver") ?? TimeZone(secondsFromGMT: -7 * 3600)!
+        // Anchor just after America/Denver fall-back DST (2026-11-01) -> 2026-11-03T18:00:00Z
+        let anchor = Date(timeIntervalSince1970: 1_793_728_800)
+
+        let epochZero = Date(timeIntervalSince1970: 0)
+        let year2099 = Date(timeIntervalSince1970: 4_102_444_799) // 2099-12-31T23:59:59Z
+        let dstDay = Date(timeIntervalSince1970: 1_793_523_600) // 2026-11-01T09:00:00Z (DST transition day in Denver)
+        let futureSkew = anchor.addingTimeInterval(48 * 3_600)
+
+        let turns: [RawUsageTurn] = [
+            // Epoch-0
+            RawUsageTurn(conversationID: "ep0", stepIndex: 1, timestamp: epochZero, rawModelID: "gemini-4-neon-xhigh", inputTokens: 1_000, outputTokens: 200, clientSurface: .antigravityCLI),
+            // Far-future 2099
+            RawUsageTurn(conversationID: "y2099", stepIndex: 1, timestamp: year2099, rawModelID: "gemini-4-argon-high", inputTokens: 2_000, outputTokens: 300, clientSurface: .antigravityIDE),
+            // Future-skewed (+48h)
+            RawUsageTurn(conversationID: "skew", stepIndex: 1, timestamp: futureSkew, rawModelID: "gemini-4-carbon-medium", inputTokens: 3_000, outputTokens: 400, clientSurface: .antigravity),
+            // DST transition day with Int64.max saturation across two turns in the same hour!
+            RawUsageTurn(conversationID: "dst", stepIndex: 1, timestamp: dstDay, rawModelID: "gemini-4-neon-xhigh", inputTokens: Int64.max, outputTokens: 500, clientSurface: .antigravity),
+            RawUsageTurn(conversationID: "dst", stepIndex: 2, timestamp: dstDay.addingTimeInterval(60), rawModelID: "gemini-4-neon-xhigh", inputTokens: Int64.max, outputTokens: 500, clientSurface: .antigravity),
+            // Current 5h window with Int64.max saturation
+            RawUsageTurn(conversationID: "now-max", stepIndex: 1, timestamp: anchor.addingTimeInterval(-120), rawModelID: "gemini-4-hydrogen-low", inputTokens: Int64.max, outputTokens: 1_000, clientSurface: .antigravityACP),
+            RawUsageTurn(conversationID: "now-max", stepIndex: 2, timestamp: anchor.addingTimeInterval(-60), rawModelID: "gemini-4-hydrogen-low", inputTokens: Int64.max, outputTokens: 1_000, clientSurface: .antigravityACP)
+        ]
+
+        let direct = UsageAggregator.aggregate(turns: turns, catalog: catalog, timeRange: .all, now: anchor, calendar: denverCal)
+        let indexed = UsageAggregator.prepareIndex(turns: turns, catalog: catalog, calendar: denverCal).aggregate(timeRange: .all, now: anchor)
+
+        #expect(direct == indexed)
+        #expect(direct.activityMatrix.cells.count == 168)
+        #expect(direct.calendarHeatmap.cells.count == 168)
+        // Verify DST day 2026-11-01 is present and active in Denver calendar heatmap
+        #expect(direct.calendarHeatmap.cells.contains { $0.id == "2026-11-01" && $0.requestCount == 2 })
+        // Verify rolling 5h burn rate saturated cleanly without overflow and ignored 2099 / +48h future turns
+        if case let .active(windowTokens, _, requestCount, tokensPerHour, _, _) = direct.rolling5hBurnRate {
+            #expect(windowTokens > 0)
+            #expect(requestCount == 2)
+            #expect(tokensPerHour == windowTokens / 5)
+        } else {
+            Issue.record("Expected active rolling5hBurnRate with Int64.max saturation, got \(direct.rolling5hBurnRate)")
+        }
+        // Conservation laws hold even under Int64.max clamping
+        #expect(direct.effortTiers.reduce(0) { $0 + $1.requestCount } == direct.totalRequests)
+        #expect(direct.clientSurfaces.reduce(0) { $0 + $1.requestCount } == direct.totalRequests)
+    }
 }

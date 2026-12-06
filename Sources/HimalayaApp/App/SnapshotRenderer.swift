@@ -17,6 +17,10 @@ public enum SnapshotRenderer {
         public let collapsed: Bool
         public let routingMode: ProxyRoutingMode
         public let portMode: ProxyPortMode
+        public let usageTab: UsageViewTab?
+        public let usageSessionSheetID: String?
+        public let usageAttributionLens: UsageAttributionLens?
+        public let usageActivityMode: UsageActivityViewMode?
 
         public init(
             filename: String,
@@ -25,7 +29,11 @@ public enum SnapshotRenderer {
             module: WorkspaceModuleID,
             collapsed: Bool,
             routingMode: ProxyRoutingMode = .externalProxy,
-            portMode: ProxyPortMode = .mixed
+            portMode: ProxyPortMode = .mixed,
+            usageTab: UsageViewTab? = nil,
+            usageSessionSheetID: String? = nil,
+            usageAttributionLens: UsageAttributionLens? = nil,
+            usageActivityMode: UsageActivityViewMode? = nil
         ) {
             self.filename = filename
             self.size = size
@@ -34,6 +42,10 @@ public enum SnapshotRenderer {
             self.collapsed = collapsed
             self.routingMode = routingMode
             self.portMode = portMode
+            self.usageTab = usageTab
+            self.usageSessionSheetID = usageSessionSheetID
+            self.usageAttributionLens = usageAttributionLens
+            self.usageActivityMode = usageActivityMode
         }
     }
 
@@ -117,28 +129,105 @@ public enum SnapshotRenderer {
             size: CGSize(width: 900, height: 920),
             colorScheme: .light,
             module: .usage,
-            collapsed: false
+            collapsed: false,
+            usageTab: .requests
         ),
         SnapshotSpec(
             filename: "usage-wide-light.png",
             size: CGSize(width: 1080, height: 920),
             colorScheme: .light,
             module: .usage,
-            collapsed: false
+            collapsed: false,
+            usageTab: .requests
         ),
         SnapshotSpec(
             filename: "usage-dark.png",
             size: CGSize(width: 1080, height: 920),
             colorScheme: .dark,
             module: .usage,
-            collapsed: false
+            collapsed: false,
+            usageTab: .requests
+        ),
+        SnapshotSpec(
+            filename: "usage-overview-light.png",
+            size: CGSize(width: 1080, height: 1680),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: false,
+            usageTab: .overview,
+            usageAttributionLens: .workspaces,
+            usageActivityMode: .weekdayHour
+        ),
+        SnapshotSpec(
+            filename: "usage-overview-dark.png",
+            size: CGSize(width: 1080, height: 1680),
+            colorScheme: .dark,
+            module: .usage,
+            collapsed: false,
+            usageTab: .overview,
+            usageAttributionLens: .workspaces,
+            usageActivityMode: .weekdayHour
+        ),
+        SnapshotSpec(
+            filename: "usage-overview-calendar-light.png",
+            size: CGSize(width: 1080, height: 1780),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: false,
+            usageTab: .overview,
+            usageAttributionLens: .effortTiers,
+            usageActivityMode: .calendar24Weeks
+        ),
+        SnapshotSpec(
+            filename: "usage-overview-clients-dark.png",
+            size: CGSize(width: 1080, height: 1680),
+            colorScheme: .dark,
+            module: .usage,
+            collapsed: false,
+            usageTab: .overview,
+            usageAttributionLens: .clientSurfaces,
+            usageActivityMode: .calendar24Weeks
+        ),
+        SnapshotSpec(
+            filename: "usage-overview-narrow-640.png",
+            size: CGSize(width: 640, height: 1420),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: true,
+            usageTab: .overview
+        ),
+        SnapshotSpec(
+            filename: "usage-sessions-light.png",
+            size: CGSize(width: 1080, height: 860),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: false,
+            usageTab: .sessions
+        ),
+        SnapshotSpec(
+            filename: "usage-sessions-dark.png",
+            size: CGSize(width: 1080, height: 860),
+            colorScheme: .dark,
+            module: .usage,
+            collapsed: false,
+            usageTab: .sessions
+        ),
+        SnapshotSpec(
+            filename: "usage-session-sheet-light.png",
+            size: CGSize(width: 600, height: 680),
+            colorScheme: .light,
+            module: .usage,
+            collapsed: false,
+            usageTab: .sessions,
+            usageSessionSheetID: "smoke-swarm-root"
         ),
         SnapshotSpec(
             filename: "usage-collapsed-light-640x560.png",
             size: CGSize(width: 640, height: 560),
             colorScheme: .light,
             module: .usage,
-            collapsed: true
+            collapsed: true,
+            usageTab: .overview
         ),
         SnapshotSpec(
             filename: "logs-light.png",
@@ -210,11 +299,46 @@ public enum SnapshotRenderer {
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
         for spec in standardSpecs {
-            let view = makeSnapshotView(for: spec)
-            let pngData = try renderRetinaPNG(view: view, size: spec.size, isDark: spec.colorScheme == .dark)
+            let pngData: Data
+            if let sheetSessionID = spec.usageSessionSheetID {
+                let sheetView = makeUsageSessionSheetSnapshotView(for: spec, sessionID: sheetSessionID)
+                pngData = try renderRetinaPNG(view: sheetView, size: spec.size, isDark: spec.colorScheme == .dark)
+            } else {
+                let view = makeSnapshotView(for: spec)
+                pngData = try renderRetinaPNG(view: view, size: spec.size, isDark: spec.colorScheme == .dark)
+            }
             let destURL = outputDir.appendingPathComponent(spec.filename)
             try pngData.write(to: destURL, options: .atomic)
         }
+    }
+
+    private static func makeUsageSessionSheetSnapshotView(for spec: SnapshotSpec, sessionID: String) -> some View {
+        let prefs = AppPreferences(
+            appearance: spec.colorScheme == .dark ? .dark : .light,
+            palette: .alpenglow,
+            language: .zhHans,
+            autoCollapseSidebar: true,
+            menuBarEnabled: true,
+            launchAtLogin: false
+        )
+        let prefsCtrl = AppPreferencesController(enableDiskPersistence: false, overridePreferences: prefs)
+        let sample = UsageAggregateSnapshot.smokeSample
+        let session = sample.sessionTrees.first { $0.rootConversationID == sessionID } ?? sample.sessionTrees[0]
+        let theme = HimalayaTheme(palette: prefs.palette, colorScheme: spec.colorScheme)
+
+        return UsageSessionDetailSheet(
+            session: session,
+            hasPricedData: sample.pricedRequests > 0,
+            hasConversationMetadata: sample.hasConversationMetadata,
+            l10n: prefsCtrl.l10n,
+            onCopySessionID: { _ in },
+            onCopySummary: { _ in },
+            onCopyStepSummary: { _ in },
+            onClose: {}
+        )
+        .frame(width: spec.size.width, height: spec.size.height)
+        .environment(\.himalayaTheme, theme)
+        .environment(\.colorScheme, spec.colorScheme)
     }
 
     private static func makeSnapshotView(for spec: SnapshotSpec) -> some View {
@@ -296,6 +420,15 @@ public enum SnapshotRenderer {
             overridePricingRefreshedAt: usageSample.generatedAt.addingTimeInterval(-120),
             overrideReferenceDate: usageSample.generatedAt
         )
+        if let usageTab = spec.usageTab {
+            usageVM.selectActiveTab(usageTab)
+        }
+        if let attributionLens = spec.usageAttributionLens {
+            usageVM.selectAttributionLens(attributionLens)
+        }
+        if let activityMode = spec.usageActivityMode {
+            usageVM.selectActivityViewMode(activityMode)
+        }
         let logsVM = LogsViewModel(
             preferencesController: prefsCtrl,
             enableIO: false,
