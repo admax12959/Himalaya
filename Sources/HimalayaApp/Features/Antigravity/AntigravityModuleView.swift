@@ -24,27 +24,6 @@ private enum KineticShockwavePhase: Equatable, Sendable {
     case touchdownImplode
 }
 
-private enum CockpitStageWidthTier: Equatable, Sendable {
-    case regular
-    case compact
-
-    static let breakpoint: CGFloat = 460
-    static let hysteresisHalfBand: CGFloat = 7
-
-    static func classify(width: CGFloat) -> CockpitStageWidthTier {
-        width < breakpoint ? .compact : .regular
-    }
-
-    static func classify(width: CGFloat, current: CockpitStageWidthTier) -> CockpitStageWidthTier {
-        switch current {
-        case .regular:
-            return width < (breakpoint - hysteresisHalfBand) ? .compact : .regular
-        case .compact:
-            return width >= (breakpoint + hysteresisHalfBand) ? .regular : .compact
-        }
-    }
-}
-
 public struct AntigravityModuleView: View {
     @Bindable public var viewModel: AntigravityViewModel
     public let proxyHub: ProxyHubViewModel
@@ -240,8 +219,7 @@ private struct AntigravityCockpitStageView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.smokeLayoutProbe) private var smokeLayoutProbe
 
-    @State private var widthTier: CockpitStageWidthTier = .regular
-    @State private var hasMeasuredWidth = false
+    @State private var widthState: WidthHysteresisState = .unmeasured
     @State private var orbHoverPhase: CockpitHoverPhase = .idle
     @State private var revealPhase: ProbingRevealPhase = .hidden
     @State private var shockwavePhase: KineticShockwavePhase = .resting
@@ -267,7 +245,7 @@ private struct AntigravityCockpitStageView: View {
             isHovered: orbHoverPhase == .hovering,
             isDark: isDark
         )
-        let stagePaddingH: CGFloat = widthTier == .compact ? 16 : 28
+        let stagePaddingH: CGFloat = widthState.isCompact ? 16 : 28
 
         VStack(spacing: 0) {
             // 1. Floating App | CLI Pill Switcher (Each segment carries its own live semantic status dot)
@@ -395,7 +373,7 @@ private struct AntigravityCockpitStageView: View {
                 summaryText: resolvedCapsuleSummaryText(isDiagRevealed: isDiagRevealed),
                 inspectLabel: l10n.agCheckCapsuleInspect,
                 helpText: l10n.agCheckCapsuleHelp,
-                isCompact: widthTier == .compact,
+                isCompact: widthState.isCompact,
                 action: onOpenDiagnosticsDetails
             )
             .accessibilityIdentifier("antigravity.diagnostics.runButton")
@@ -427,17 +405,7 @@ private struct AntigravityCockpitStageView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            guard width > 0 else { return }
-            let next: CockpitStageWidthTier
-            if hasMeasuredWidth {
-                next = CockpitStageWidthTier.classify(width: width, current: widthTier)
-            } else {
-                hasMeasuredWidth = true
-                next = CockpitStageWidthTier.classify(width: width)
-            }
-            if widthTier != next {
-                widthTier = next
-            }
+            _ = widthState.update(width: Double(width), breakpoint: 460)
         }
         .task(id: activeRunID) {
             await updateRevealPhase(for: activeRunID)

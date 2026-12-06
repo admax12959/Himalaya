@@ -33,6 +33,9 @@ struct UsageUIFSMFormalTests {
             .selectSessionSort(.costDescending),
             .selectSessionSort(.recentDescending),
             .toggleSessionExpanded(rootConversationID: "s1"),
+            .pushSessionDetail(rootConversationID: "s1"),
+            .pushRequestDetail(turnKey: k1),
+            .popDetail,
             .openInspection(.session(rootConversationID: "s1")),
             .openInspection(.request(turnKey: k1)),
             .dismissInspection,
@@ -40,18 +43,24 @@ struct UsageUIFSMFormalTests {
                 validWorkspaceIDs: ["ws1"],
                 validSessionIDs: ["s1"],
                 validRequestKeys: [k1],
+                validDetailActorIDs: ["s1", "a1"],
+                validDetailStepIDs: ["st1"],
                 workspaceDisplayNames: ["ws1": "Himalaya"]
             ),
             .reconcileSnapshot(
                 validWorkspaceIDs: [],
                 validSessionIDs: [],
                 validRequestKeys: [],
+                validDetailActorIDs: [],
+                validDetailStepIDs: [],
                 workspaceDisplayNames: [:]
             ),
             .reconcileSnapshot(
                 validWorkspaceIDs: ["ws2"],
                 validSessionIDs: ["s2"],
                 validRequestKeys: [k2],
+                validDetailActorIDs: ["s2"],
+                validDetailStepIDs: ["st2"],
                 workspaceDisplayNames: ["ws2": "ColabFleet"]
             )
         ]
@@ -102,22 +111,30 @@ struct UsageUIFSMFormalTests {
                     violations += 1
                 }
 
-                // Invariant D: reconcileSnapshot NEVER leaves dangling filter, dangling sheet, or dangling expansion
-                if case .reconcileSnapshot(let validWS, let validSessions, let validReqs, _) = event {
+                // Invariant D: reconcileSnapshot NEVER leaves dangling filter, dangling detail route, or dangling expansion
+                if case .reconcileSnapshot(let validWS, let validSessions, let validReqs, let validActors, let validSteps, _) = event {
                     if validWS.isEmpty && validSessions.isEmpty && validReqs.isEmpty {
                         reconcileEmptyChecks += 1
                     }
                     if case .workspace(let wsID, _) = next.workspaceFilter, !validWS.contains(wsID) {
                         violations += 1
                     }
-                    if let target = next.inspectionTarget {
-                        switch target {
-                        case .session(let sid) where !validSessions.contains(sid):
+                    switch next.detailRoute {
+                    case .root:
+                        break
+                    case .sessionDetail(let sid, _, let actorID, _, let stepID):
+                        if !validSessions.contains(sid) {
                             violations += 1
-                        case .request(let key) where !validReqs.contains(key):
+                        }
+                        if let actorID, !validActors.contains(actorID) {
                             violations += 1
-                        default:
-                            break
+                        }
+                        if let stepID, !validSteps.contains(stepID) {
+                            violations += 1
+                        }
+                    case .requestDetail(let key, _):
+                        if !validReqs.contains(key) {
+                            violations += 1
                         }
                     }
                     if !next.expandedSessionIDs.isSubset(of: validSessions) {
@@ -162,6 +179,173 @@ struct UsageUIFSMFormalTests {
         #expect(reconcileEmptyChecks > 0)
         #expect(violations == 0, "UsageNavigationMachine violated \(violations) invariants")
         #expect(canReachInitial.count == visited.count, "Every reachable navigation state must have a liveness path back to initial")
+    }
+
+    @Test("BFS 1b: UsageNavigationMachine in-page push/pop detail route proves returnTab restoration, single-row top-step expansion, actor filter clearing, and zero-dangling reconciliation")
+    func verifyUsageDetailPushNavigationExhaustiveBFS() {
+        let k1 = TurnKey(conversationID: "s1", stepIndex: 1)
+        let initial = UsageNavigationMachine()
+        var visited: Set<UsageNavigationMachine> = [initial]
+        var queue: [UsageNavigationMachine] = [initial]
+        var adjacency: [UsageNavigationMachine: Set<UsageNavigationMachine>] = [:]
+
+        let events: [UsageNavigationMachine.Event] = [
+            .selectTab(.overview),
+            .selectTab(.sessions),
+            .selectTab(.requests),
+            .pushSessionDetail(rootConversationID: "s1"),
+            .pushSessionDetail(rootConversationID: "s2"),
+            .pushRequestDetail(turnKey: k1),
+            .popDetail,
+            .selectDetailActorFilter(nil),
+            .selectDetailActorFilter("s1"),
+            .selectDetailActorFilter("sub1"),
+            .selectDetailTopStepSort(.costDescending),
+            .selectDetailTopStepSort(.promptDescending),
+            .toggleDetailExpandedStep("st1"),
+            .toggleDetailExpandedStep("st2"),
+            .reconcileSnapshot(
+                validWorkspaceIDs: [],
+                validSessionIDs: ["s1"],
+                validRequestKeys: [k1],
+                validDetailActorIDs: ["s1"],
+                validDetailStepIDs: ["st1"],
+                workspaceDisplayNames: [:]
+            ),
+            .reconcileSnapshot(
+                validWorkspaceIDs: [],
+                validSessionIDs: [],
+                validRequestKeys: [],
+                validDetailActorIDs: [],
+                validDetailStepIDs: [],
+                workspaceDisplayNames: [:]
+            )
+        ]
+
+        var edges = 0
+        var violations = 0
+        var popReturnChecks = 0
+        var singleRowExpandChecks = 0
+        var actorChangeClearsStepChecks = 0
+        var staleDetailReconcileChecks = 0
+
+        var cursor = 0
+        while cursor < queue.count {
+            let state = queue[cursor]
+            cursor += 1
+
+            var outgoing: Set<UsageNavigationMachine> = []
+            for event in events {
+                let next = UsageNavigationMachine.next(from: state, on: event)
+                edges += 1
+                outgoing.insert(next)
+
+                // Invariant 1: popDetail always returns to .root and restores returnTab
+                if case .popDetail = event {
+                    if !next.detailRoute.isRoot {
+                        violations += 1
+                    }
+                    if let expectedReturn = state.detailRoute.returnTab {
+                        popReturnChecks += 1
+                        if next.activeTab != expectedReturn {
+                            violations += 1
+                        }
+                    }
+                }
+
+                // Invariant 2: toggleDetailExpandedStep enforces single-row expansion (toggle same -> nil, different -> new)
+                if case .toggleDetailExpandedStep(let stepID) = event {
+                    if case .sessionDetail(_, _, _, _, let prevStep) = state.detailRoute {
+                        singleRowExpandChecks += 1
+                        let expected: String? = (prevStep == stepID) ? nil : stepID
+                        if next.detailRoute.expandedStepID != expected {
+                            violations += 1
+                        }
+                    } else if next.detailRoute != state.detailRoute {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 3: changing selectedActorID clears expandedStepID so no hidden row remains expanded
+                if case .selectDetailActorFilter(let newActor) = event,
+                   case .sessionDetail(_, _, let prevActor, _, _) = state.detailRoute,
+                   prevActor != newActor
+                {
+                    actorChangeClearsStepChecks += 1
+                    if next.detailRoute.expandedStepID != nil || next.detailRoute.selectedActorID != newActor {
+                        violations += 1
+                    }
+                }
+
+                // Invariant 4: reconcileSnapshot pops disappearing session/request and restores returnTab,
+                // and strips stale selectedActorID / expandedStepID when session remains valid.
+                if case .reconcileSnapshot(_, let validSessions, let validReqs, let validActors, let validSteps, _) = event {
+                    switch state.detailRoute {
+                    case .root:
+                        break
+                    case .sessionDetail(let sid, let retTab, _, _, _):
+                        if !validSessions.contains(sid) {
+                            staleDetailReconcileChecks += 1
+                            if !next.detailRoute.isRoot || next.activeTab != retTab {
+                                violations += 1
+                            }
+                        } else {
+                            if let a = next.detailRoute.selectedActorID, !validActors.contains(a) {
+                                violations += 1
+                            }
+                            if let st = next.detailRoute.expandedStepID, !validSteps.contains(st) {
+                                violations += 1
+                            }
+                        }
+                    case .requestDetail(let key, let retTab):
+                        if !validReqs.contains(key) {
+                            staleDetailReconcileChecks += 1
+                            if !next.detailRoute.isRoot || next.activeTab != retTab {
+                                violations += 1
+                            }
+                        }
+                    }
+                }
+
+                if visited.insert(next).inserted {
+                    queue.append(next)
+                }
+            }
+
+            if outgoing.isEmpty {
+                violations += 1
+            }
+            adjacency[state] = outgoing
+        }
+
+        // Reverse-BFS liveness proof from clean initial state
+        var reverseAdj: [UsageNavigationMachine: Set<UsageNavigationMachine>] = [:]
+        for (src, dests) in adjacency {
+            for dst in dests {
+                reverseAdj[dst, default: []].insert(src)
+            }
+        }
+        var canReachInitial: Set<UsageNavigationMachine> = [initial]
+        var revQueue: [UsageNavigationMachine] = [initial]
+        var revCursor = 0
+        while revCursor < revQueue.count {
+            let cur = revQueue[revCursor]
+            revCursor += 1
+            for prev in reverseAdj[cur] ?? [] {
+                if canReachInitial.insert(prev).inserted {
+                    revQueue.append(prev)
+                }
+            }
+        }
+
+        #expect(visited.count == 114, "Anti-vacuous-truth guard: expected exact 3 root + 108 sessionDetail + 3 requestDetail states (got \(visited.count))")
+        #expect(edges > 1_500)
+        #expect(popReturnChecks > 0)
+        #expect(singleRowExpandChecks > 0)
+        #expect(actorChangeClearsStepChecks > 0)
+        #expect(staleDetailReconcileChecks > 0)
+        #expect(violations == 0, "UsageDetailRoute push navigation violated \(violations) invariants")
+        #expect(canReachInitial.count == visited.count, "Every reachable detail route state must have a liveness path back to initial")
     }
 
     // MARK: - 2. UsageScatterInteractionMachine Exhaustive BFS
@@ -426,6 +610,33 @@ struct UsageUIFSMFormalTests {
             breakpoint: UsageCompactRowLayoutMachine.breakpoint,
             halfBand: UsageCompactRowLayoutMachine.hysteresisHalfBand,
             step: UsageCompactRowLayoutMachine.next(from:width:)
+        )
+
+        auditHysteresis(
+            initial: UsageCostAnatomyLegendLayoutMachine.unmeasured,
+            compactState: .twoByTwo,
+            regularState: .fourColumns,
+            breakpoint: UsageCostAnatomyLegendLayoutMachine.breakpoint,
+            halfBand: UsageCostAnatomyLegendLayoutMachine.hysteresisHalfBand,
+            step: UsageCostAnatomyLegendLayoutMachine.next(from:width:)
+        )
+
+        auditHysteresis(
+            initial: UsageHeroGridLayoutMachine.unmeasured,
+            compactState: .twoByTwo,
+            regularState: .fourColumns,
+            breakpoint: UsageHeroGridLayoutMachine.breakpoint,
+            halfBand: UsageHeroGridLayoutMachine.hysteresisHalfBand,
+            step: UsageHeroGridLayoutMachine.next(from:width:)
+        )
+
+        auditHysteresis(
+            initial: UsageControlBarLayoutMachine.unmeasured,
+            compactState: .twoRows,
+            regularState: .singleRow,
+            breakpoint: UsageControlBarLayoutMachine.breakpoint,
+            halfBand: UsageControlBarLayoutMachine.hysteresisHalfBand,
+            step: UsageControlBarLayoutMachine.next(from:width:)
         )
     }
 

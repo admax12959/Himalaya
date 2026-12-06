@@ -39,6 +39,36 @@ public enum LeakSecurityLayoutTier: String, Codable, Sendable, Equatable, Hashab
     }
 }
 
+/// Explicit total measurement state for the Leak Security workbench.
+/// Eliminates implicit `(hasMeasuredWidth: Bool, layoutTier: LeakSecurityLayoutTier)` pairs
+/// while delegating post-measurement updates to `LeakSecurityLayoutTier`'s ±7pt hysteresis band.
+public enum LeakSecurityLayoutState: Sendable, Equatable, Hashable {
+    case unmeasured
+    case measured(LeakSecurityLayoutTier)
+
+    public var resolvedTier: LeakSecurityLayoutTier {
+        switch self {
+        case .unmeasured:
+            return .wide
+        case .measured(let tier):
+            return tier
+        }
+    }
+
+    public mutating func update(width: Double) {
+        guard width.isFinite, width > 0 else { return }
+        switch self {
+        case .unmeasured:
+            self = .measured(LeakSecurityLayoutTier.classify(width: width))
+        case .measured(let current):
+            let next = LeakSecurityLayoutTier.classify(width: width, current: current)
+            if next != current {
+                self = .measured(next)
+            }
+        }
+    }
+}
+
 // MARK: - 2. Fail-Closed Posture Verdict & Policy Gate Projection (Anti-Vacuously-True)
 
 public enum LeakLedgerRowID: String, CaseIterable, Codable, Sendable, Equatable, Hashable, Identifiable {

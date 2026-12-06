@@ -3,9 +3,10 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-// MARK: - Responsive Layout Tier (640pt Breakpoint + 7pt Hysteresis)
+// MARK: - Responsive Layout Tier (520pt Breakpoint + 7pt Hysteresis, Explicit Total Enum)
 
 private enum RidgelineLayoutTier: Equatable, Sendable {
+    case unmeasured
     case wide
     case narrow
 
@@ -14,12 +15,15 @@ private enum RidgelineLayoutTier: Equatable, Sendable {
     static let breakpoint: CGFloat = 520
     static let hysteresisHalfBand: CGFloat = 7
 
-    static func classify(width: CGFloat) -> RidgelineLayoutTier {
-        width < breakpoint ? .narrow : .wide
+    var isNarrow: Bool {
+        self == .narrow
     }
 
-    static func classify(width: CGFloat, current: RidgelineLayoutTier) -> RidgelineLayoutTier {
+    static func next(from current: RidgelineLayoutTier, width: CGFloat) -> RidgelineLayoutTier {
+        guard width.isFinite, width > 0 else { return current }
         switch current {
+        case .unmeasured:
+            return width < breakpoint ? .narrow : .wide
         case .wide:
             return width < (breakpoint - hysteresisHalfBand) ? .narrow : .wide
         case .narrow:
@@ -28,19 +32,21 @@ private enum RidgelineLayoutTier: Equatable, Sendable {
     }
 }
 
-// MARK: - Root Tab 01 · Ridgeline Open Sanctuary Connectivity Workbench
+// MARK: - Root Tab 01 · Unified Concentric Connectivity Workbench
 
-/// Tab 01 · Ridgeline (Open Sanctuary Vertical Spine).
+/// Tab 01 · Connectivity Workbench (Unified Concentric Card Language).
 ///
-/// Architectural Parity with Tab 03 (`ProxyLeakSentinelCardView`):
-/// - Tier 1: Borderless Open Sanctuary Hero directly on canvas with subtle posture radial glow,
-///   34pt tabular mono latency, single non-duplicated posture headline, 600ms non-blocking Hitstop ✓,
-///   quiet single-line telemetry caption, Coyote-time `?` methodology popover, and width-locked actions.
-/// - Tier 2: Full-width breathing `ProxyLatencyTrendChartView` with 2-layer `Equatable` static plot
-///   and dedicated right-gutter P95 annotation (zero hover path recompute, zero curve collision).
-/// - Tier 3: Single quiet elevated Node Ledger (`ConcentricCard` + virtualized `LazyVStack`) with
-///   conditional category filters (only when >= 6 endpoints & >= 2 non-empty categories) and
-///   120ms Coyote-time trailing quick actions (`重测` / `追踪 ↗`).
+/// Architectural Parity with Usage and Tab 03 (`ProxyLeakSentinelCardView`):
+/// - Card 1 (`ConcentricCard`): Unified Hero + Latency Trend Chart containing:
+///   - Tier 1: `RidgelineHeroStageView` with subtle inner radial posture wash, 34pt tabular mono
+///     latency, single non-duplicated posture headline, 600ms non-blocking Hitstop ✓, quiet
+///     single-line telemetry caption, Coyote-time `?` methodology popover, and width-locked actions.
+///   - Hairline divider (`HimalayaRowDivider`) separating Hero posture from the trend horizon.
+///   - Tier 2: Full-width breathing `ProxyLatencyTrendChartView` with 2-layer `Equatable` static plot
+///     and dedicated right-gutter P95 annotation (zero hover path recompute, zero curve collision).
+/// - Card 2 (`ConcentricCard`): Single quiet elevated Node Ledger (`LazyVStack`) with conditional
+///   category filters (only when >= 6 endpoints & >= 2 non-empty categories) and 120ms Coyote-time
+///   trailing quick actions (`重测` / `追踪 ↗`).
 ///
 /// 100x Performance & Observation Isolation:
 /// Reads ONLY `sentinel.connectivitySnapshot` (equality-guarded in `ProxySentinelViewModel`) and
@@ -52,8 +58,7 @@ internal struct ProxyAIServicesCardView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var layoutTier: RidgelineLayoutTier = .wide
-    @State private var hasMeasuredWidth = false
+    @State private var layoutTier: RidgelineLayoutTier = .unmeasured
     @State private var confirmedTargetIDs: Set<String> = []
     @State private var confirmTasks: [String: Task<Void, Never>] = [:]
     @State private var previousProbingIDs: Set<String> = []
@@ -61,45 +66,53 @@ internal struct ProxyAIServicesCardView: View {
     var body: some View {
         let snapshot = sentinel.connectivitySnapshot
         let isDark = colorScheme == .dark
-        let isNarrow = (layoutTier == .narrow)
+        let isNarrow = layoutTier.isNarrow
         let selectedID = snapshot.selectedMetrics?.target.id
 
         VStack(alignment: .leading, spacing: 18) {
-            if let activeMetrics = snapshot.selectedMetrics {
-                // TIER 1 · Borderless Open Sanctuary Hero directly on canvas
-                RidgelineHeroStageView(
-                    data: RidgelineHeroData(
-                        metrics: activeMetrics,
-                        isProbing: snapshot.selectedTargetIsProbing,
-                        isConfirmed: confirmedTargetIDs.contains(activeMetrics.target.id) && !snapshot.selectedTargetIsProbing,
-                        isNarrow: isNarrow,
-                        isDark: isDark,
-                        l10n: l10n
-                    ),
-                    onReprobe: {
-                        sentinel.reprobeSingleTarget(id: activeMetrics.target.id)
-                    },
-                    onOpenRouteTab: {
-                        openRoutePath(for: activeMetrics.target.id)
-                    }
-                )
-                .equatable()
+            // TIER 1 + TIER 2 · Unified Hero Posture & Latency Trend ConcentricCard
+            ConcentricCard {
+                if let activeMetrics = snapshot.selectedMetrics {
+                    VStack(alignment: .leading, spacing: 14) {
+                        RidgelineHeroStageView(
+                            data: RidgelineHeroData(
+                                metrics: activeMetrics,
+                                isProbing: snapshot.selectedTargetIsProbing,
+                                isConfirmed: confirmedTargetIDs.contains(activeMetrics.target.id) && !snapshot.selectedTargetIsProbing,
+                                isNarrow: isNarrow,
+                                isDark: isDark,
+                                l10n: l10n
+                            ),
+                            onReprobe: {
+                                sentinel.reprobeSingleTarget(id: activeMetrics.target.id)
+                            },
+                            onOpenRouteTab: {
+                                openRoutePath(for: activeMetrics.target.id)
+                            }
+                        )
+                        .equatable()
 
-                // TIER 2 · Full-Width Breathing Latency Horizon (2-Layer Zero-Recompute Chart)
-                ProxyLatencyTrendChartView(
-                    metrics: activeMetrics,
-                    selectedRange: snapshot.selectedRange,
-                    l10n: l10n,
-                    onSelectRange: { range in
-                        sentinel.selectedTimeRange = range
+                        HimalayaRowDivider()
+
+                        ProxyLatencyTrendChartView(
+                            metrics: activeMetrics,
+                            selectedRange: snapshot.selectedRange,
+                            l10n: l10n,
+                            onSelectRange: { range in
+                                sentinel.selectedTimeRange = range
+                            }
+                        )
+                        .padding(.horizontal, 4)
+                        .padding(.bottom, 2)
                     }
-                )
-            } else {
-                Text(l10n.sentinelNoTargetsInCategory)
-                    .font(.system(size: 13))
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 24)
+                } else {
+                    Text(l10n.sentinelNoTargetsInCategory)
+                        .font(.system(size: 13))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(.vertical, 20)
+                        .padding(.horizontal, 6)
+                }
             }
 
             // TIER 3 · Single Quiet Elevated Node Ledger (Equilibrium for 2 or 20+ Endpoints)
@@ -137,14 +150,7 @@ internal struct ProxyAIServicesCardView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            guard width > 0 else { return }
-            let next: RidgelineLayoutTier
-            if hasMeasuredWidth {
-                next = RidgelineLayoutTier.classify(width: width, current: layoutTier)
-            } else {
-                hasMeasuredWidth = true
-                next = RidgelineLayoutTier.classify(width: width)
-            }
+            let next = RidgelineLayoutTier.next(from: layoutTier, width: width)
             if layoutTier != next {
                 layoutTier = next
             }
@@ -162,6 +168,7 @@ internal struct ProxyAIServicesCardView: View {
         .onDisappear {
             for (_, task) in confirmTasks { task.cancel() }
             confirmTasks.removeAll()
+            confirmedTargetIDs.removeAll()
         }
         .onKeyPress(phases: .down) { keyPress in
             handleWorkbenchKeyPress(
@@ -294,23 +301,21 @@ private struct RidgelineHeroStageView: View, Equatable {
         let showProbingText = data.isProbing && reprobeRevealPhase.isRevealed(for: reprobeRunCounter)
         let telemetryCaption = RidgelineStyle.telemetryCaption(metrics: data.metrics, l10n: data.l10n)
 
-        ZStack(alignment: .topLeading) {
-            // Subtle Open Sanctuary radial posture glow matching Tab 03
-            if status != nil {
-                RadialGradient(
-                    colors: [
-                        dotColor.opacity(isDark ? 0.11 : 0.065),
-                        Color.clear
-                    ],
-                    center: UnitPoint(x: 0.08, y: 0.35),
-                    startRadius: 8,
-                    endRadius: 240
+        VStack(alignment: .leading, spacing: 10) {
+            if data.isNarrow {
+                heroIdentityAndMetricBlock(
+                    dotColor: dotColor,
+                    badgeTone: badgeTone,
+                    statusCodeText: statusCodeText,
+                    heroText: heroText,
+                    heroColor: heroColor,
+                    postureText: postureText,
+                    telemetryCaption: telemetryCaption,
+                    isDark: isDark
                 )
-                .allowsHitTesting(false)
-            }
-
-            VStack(alignment: .leading, spacing: 10) {
-                if data.isNarrow {
+                heroActionsRow(showProbingText: showProbingText)
+            } else {
+                HStack(alignment: .bottom, spacing: 16) {
                     heroIdentityAndMetricBlock(
                         dotColor: dotColor,
                         badgeTone: badgeTone,
@@ -321,27 +326,34 @@ private struct RidgelineHeroStageView: View, Equatable {
                         telemetryCaption: telemetryCaption,
                         isDark: isDark
                     )
-                    heroActionsRow(showProbingText: showProbingText)
-                } else {
-                    HStack(alignment: .bottom, spacing: 16) {
-                        heroIdentityAndMetricBlock(
-                            dotColor: dotColor,
-                            badgeTone: badgeTone,
-                            statusCodeText: statusCodeText,
-                            heroText: heroText,
-                            heroColor: heroColor,
-                            postureText: postureText,
-                            telemetryCaption: telemetryCaption,
-                            isDark: isDark
-                        )
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
 
-                        heroActionsRow(showProbingText: showProbingText)
-                    }
+                    heroActionsRow(showProbingText: showProbingText)
                 }
             }
-            .padding(.top, 4)
-            .padding(.bottom, 2)
+        }
+        .padding(.horizontal, 6)
+        .padding(.top, 6)
+        .padding(.bottom, 4)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background {
+            // Subtle inner posture ambient wash contained cleanly inside the ConcentricCard header
+            if status != nil {
+                RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
+                    .fill(
+                        RadialGradient(
+                            colors: [
+                                dotColor.opacity(isDark ? 0.11 : 0.065),
+                                Color.clear
+                            ],
+                            center: UnitPoint(x: 0.08, y: 0.35),
+                            startRadius: 8,
+                            endRadius: 240
+                        )
+                    )
+                    .allowsHitTesting(false)
+                    .accessibilityHidden(true)
+            }
         }
         .onChange(of: data.isProbing) { _, probing in
             if probing {
@@ -608,8 +620,7 @@ private struct RidgelineNodeRowView: View, Equatable {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var isHovered = false
-    @State private var showQuickActions = false
+    @State private var hoverActionMachine = CoyoteHoverActionMachine()
     @State private var coyoteDismissTask: Task<Void, Never>? = nil
     @State private var isKeyboardFocused = false
     @FocusState private var isFocused: Bool
@@ -717,9 +728,9 @@ private struct RidgelineNodeRowView: View, Equatable {
                             onTrace(row.id)
                         }
                     }
-                    .opacity(showQuickActions ? 1.0 : 0.0)
-                    .allowsHitTesting(showQuickActions)
-                    .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: showQuickActions)
+                    .opacity(hoverActionMachine.showQuickActions ? 1.0 : 0.0)
+                    .allowsHitTesting(hoverActionMachine.showQuickActions)
+                    .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: hoverActionMachine.showQuickActions)
                 }
 
                 HStack(spacing: 4) {
@@ -743,7 +754,7 @@ private struct RidgelineNodeRowView: View, Equatable {
         .background(
             row.isSelected
                 ? theme.accent.opacity(isDark ? 0.14 : 0.08)
-                : (isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear),
+                : (hoverActionMachine.isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear),
             in: shape
         )
         .overlay(
@@ -756,31 +767,37 @@ private struct RidgelineNodeRowView: View, Equatable {
             }
         )
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: row.isSelected)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: hoverActionMachine.isHovered)
         .onHover { hovering in
-            isHovered = hovering
-            if hovering {
+            applyCoyoteHoverEffects(
+                hoverActionMachine.transition(hovering ? .hoverEntered : .hoverExited)
+            )
+        }
+        .onDisappear {
+            applyCoyoteHoverEffects(hoverActionMachine.transition(.disappear))
+        }
+    }
+
+    private func applyCoyoteHoverEffects(_ effects: [CoyoteHoverActionMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .cancelGraceTimer:
                 coyoteDismissTask?.cancel()
                 coyoteDismissTask = nil
-                showQuickActions = true
-            } else {
-                // 120ms Coyote Time grace before dismissing trailing quick actions
+
+            case .scheduleGraceTimer(let generation, let delayMs):
                 coyoteDismissTask?.cancel()
                 coyoteDismissTask = Task { @MainActor in
                     do {
-                        try await Task.sleep(for: .milliseconds(120))
+                        try await Task.sleep(for: .milliseconds(delayMs))
                     } catch {
                         return
                     }
                     guard !Task.isCancelled else { return }
-                    showQuickActions = false
                     coyoteDismissTask = nil
+                    _ = hoverActionMachine.transition(.graceExpired(generation: generation))
                 }
             }
-        }
-        .onDisappear {
-            coyoteDismissTask?.cancel()
-            coyoteDismissTask = nil
         }
     }
 }

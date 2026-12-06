@@ -2,16 +2,18 @@ import HimalayaCore
 import HimalayaDesign
 import SwiftUI
 
-// MARK: - Root Open Sanctuary Leak Security Workbench
+// MARK: - Root Unified Concentric Leak Security Workbench
 
-/// Tab 03 · Open Sanctuary Leak Security Workbench (v2 Spatial Calm).
-/// - Tier 1: Borderless Open Sanctuary directly on canvas with subtle radial posture glow,
-///   24pt Fail-Closed verdict, Coyote Time help popover, borderless egress identity with 0.28 resting
-///   actions + 180ms hover linger, and the single primary CTA anchored on the left reading spine.
-/// - Tier 2: Single elevated Quiet Ledger card with 4 spacious single-line rows, 52pt inset dividers,
-///   hollow-ring Fail-Closed indicators, and borderless progressive-disclosure evidence cavities.
-/// - Tier 3: Borderless Whisper Footer opening a `HimalayaSheetChrome` Diagnostics Sheet with
-///   full untruncated event details, per-event Hitstop copy, and pessimistic 2-step Clear History.
+/// Tab 03 · Unified Concentric Leak Security Workbench.
+/// - Single cohesive `ConcentricCard` containing both:
+///   - Tier 1: Security Posture Hero with subtle inner radial posture wash, 24pt Fail-Closed verdict,
+///     Coyote Time help popover, borderless egress identity with 0.28 resting actions + 180ms hover linger,
+///     single primary CTA anchored on the left reading spine, and quiet inline Diagnostics trigger.
+///   - Hairline divider (`HimalayaRowDivider`) separating Hero posture from the 4 ledger rows.
+///   - Tier 2: 4 spacious single-line Quiet Ledger rows with concentric 8pt hover geometry, inset dividers,
+///     hollow-ring Fail-Closed indicators, and progressive-disclosure evidence cavities.
+/// - Diagnostics Sheet: Opened cleanly from the Hero action bar via `HimalayaSheetChrome` with full
+///   untruncated event details, per-event Hitstop copy, and pessimistic 2-step Clear History.
 ///
 /// Performance & Concurrency Isolation:
 /// Reads ONLY `sentinel.leakSecuritySnapshot` (equality-guarded in `ProxySentinelViewModel`) and
@@ -23,8 +25,7 @@ internal struct ProxyLeakSentinelCardView: View {
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var layoutTier: LeakSecurityLayoutTier = .wide
-    @State private var hasMeasuredWidth = false
+    @State private var layoutState: LeakSecurityLayoutState = .unmeasured
     @State private var expandedRows: Set<LeakLedgerRowID> = []
     @State private var hasInitializedExpansion = false
     @State private var isDiagnosticsSheetPresented = false
@@ -32,6 +33,12 @@ internal struct ProxyLeakSentinelCardView: View {
 
     var body: some View {
         let snapshot = sentinel.leakSecuritySnapshot
+        let layoutTier: LeakSecurityLayoutTier = switch layoutState {
+        case .unmeasured:
+            .narrow
+        case .measured(let tier):
+            tier
+        }
 
         let sanctuaryData = LeakSanctuaryHeaderData(
             verdict: snapshot.verdict,
@@ -48,6 +55,7 @@ internal struct ProxyLeakSentinelCardView: View {
             canRevealEgressIP: snapshot.canRevealEgressIP,
             lastDriftSummary: snapshot.lastDriftSummary,
             lastCheckedAt: snapshot.lastCheckedAt,
+            eventCount: snapshot.events.count,
             layoutTier: layoutTier,
             l10n: l10n
         )
@@ -89,63 +97,45 @@ internal struct ProxyLeakSentinelCardView: View {
             layoutTier: layoutTier
         )
 
-        let latestEvent = snapshot.events.first
-        let footerData = LeakWhisperFooterData(
-            latestSeverity: latestEvent?.severity,
-            latestTimeText: latestEvent.map { ProxyHubViewModel.formatProbeTimestamp($0.timestamp) } ?? "",
-            latestTitle: latestEvent.map { l10n.sentinelEventTitle(for: $0.kind) } ?? l10n.sentinelWhisperEmpty,
-            eventCount: snapshot.events.count,
-            l10n: l10n
-        )
+        ConcentricCard {
+            VStack(alignment: .leading, spacing: 0) {
+                // TIER 1 · Security Posture Hero (Inside Unified ConcentricCard)
+                LeakSanctuaryHeaderView(
+                    data: sanctuaryData,
+                    onRunAudit: { sentinel.runActiveLeakAudit() },
+                    onCancelAudit: { sentinel.cancelActiveLeakAudit() },
+                    onCopyIP: { sentinel.copyEgressIP(l10n: l10n) },
+                    onToggleRevealIP: { sentinel.toggleEgressIPMask() },
+                    onRetryOfflineRecovery: { sentinel.retryOfflineProxyRecovery() },
+                    onOpenDiagnostics: {
+                        isDiagnosticsSheetPresented = true
+                    }
+                )
+                .equatable()
 
-        VStack(alignment: .leading, spacing: 0) {
-            // TIER 1 · Open Sanctuary (Borderless on Canvas)
-            LeakSanctuaryHeaderView(
-                data: sanctuaryData,
-                onRunAudit: { sentinel.runActiveLeakAudit() },
-                onCancelAudit: { sentinel.cancelActiveLeakAudit() },
-                onCopyIP: { sentinel.copyEgressIP(l10n: l10n) },
-                onToggleRevealIP: { sentinel.toggleEgressIPMask() },
-                onRetryOfflineRecovery: { sentinel.retryOfflineProxyRecovery() }
-            )
-            .equatable()
+                HimalayaRowDivider()
+                    .padding(.top, 2)
+                    .padding(.bottom, 6)
 
-            // TIER 2 · Single Elevated Quiet Ledger
-            LeakQuietLedgerCardView(
-                data: ledgerData,
-                onToggleRow: toggleRow,
-                onToggleTimezoneAlert: { enabled in
-                    sentinel.toggleTimezoneAlert(enabled)
-                }
-            )
-            .equatable()
-
-            // TIER 3 · Borderless Whisper Footer
-            LeakWhisperFooterView(
-                data: footerData,
-                onOpenDiagnostics: {
-                    isDiagnosticsSheetPresented = true
-                }
-            )
-            .equatable()
-            .padding(.top, 16)
+                // TIER 2 · Quiet Ledger Inspection Rows (Inside Same Unified ConcentricCard)
+                LeakQuietLedgerSectionView(
+                    data: ledgerData,
+                    onToggleRow: toggleRow,
+                    onToggleTimezoneAlert: { enabled in
+                        sentinel.toggleTimezoneAlert(enabled)
+                    }
+                )
+                .equatable()
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            guard width > 0 else { return }
-            let next: LeakSecurityLayoutTier
-            if hasMeasuredWidth {
-                next = LeakSecurityLayoutTier.classify(width: Double(width), current: layoutTier)
-            } else {
-                hasMeasuredWidth = true
-                next = LeakSecurityLayoutTier.classify(width: Double(width))
+        .background(
+            Color.clear.onGeometryChange(for: CGFloat.self) { proxy in
+                proxy.size.width
+            } action: { width in
+                layoutState.update(width: Double(width))
             }
-            if layoutTier != next {
-                layoutTier = next
-            }
-        }
+        )
         .onAppear {
             refreshClockMinute()
             if !hasInitializedExpansion {
@@ -208,7 +198,7 @@ internal struct ProxyLeakSentinelCardView: View {
     }
 }
 
-// MARK: - Tier 1 · Open Sanctuary (Equatable, Zero Box Cage, Ambient Radial Glow)
+// MARK: - Tier 1 · Security Posture Hero (Equatable, Inner Concentric Ambient Wash)
 
 private struct LeakSanctuaryHeaderData: Equatable, Sendable {
     let verdict: LeakPostureVerdict
@@ -225,6 +215,7 @@ private struct LeakSanctuaryHeaderData: Equatable, Sendable {
     let canRevealEgressIP: Bool
     let lastDriftSummary: String?
     let lastCheckedAt: Date?
+    let eventCount: Int
     let layoutTier: LeakSecurityLayoutTier
     let l10n: L10n
 
@@ -250,6 +241,7 @@ private struct LeakSanctuaryHeaderView: View, Equatable {
     let onCopyIP: () -> Void
     let onToggleRevealIP: () -> Void
     let onRetryOfflineRecovery: () -> Void
+    let onOpenDiagnostics: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
@@ -264,9 +256,10 @@ private struct LeakSanctuaryHeaderView: View, Equatable {
         let auraColor = resolvedAuraColor(isDark: isDark)
         let shieldSpec = resolvedShieldSpec(isDark: isDark)
         let isNarrow = data.layoutTier == .narrow
+        let isCompactOrNarrow = data.layoutTier != .wide
         let freshnessText = resolvedFreshnessText()
 
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 16) {
             // Verdict-First Headline Block
             VStack(alignment: .leading, spacing: 7) {
                 HStack(spacing: 8) {
@@ -339,31 +332,29 @@ private struct LeakSanctuaryHeaderView: View, Equatable {
             )
             .equatable()
 
-            // Single Primary CTA Anchored Directly on the Left Reading Spine
-            sanctuaryActionRow(isNarrow: isNarrow, freshnessText: freshnessText, isDark: isDark)
+            // Single Primary CTA Anchored on the Left Reading Spine + Quiet Inline Diagnostics Trigger
+            sanctuaryActionRow(freshnessText: freshnessText, isDark: isDark)
                 .padding(.top, 2)
         }
-        .padding(.top, isNarrow ? 22 : 30)
-        .padding(.bottom, isNarrow ? 20 : 28)
-        .padding(.horizontal, 4)
+        .padding(.top, isNarrow ? 10 : 12)
+        .padding(.bottom, isNarrow ? 14 : 18)
+        .padding(.horizontal, isCompactOrNarrow ? 8 : 10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(alignment: .topLeading) {
-            // Subtle 4-6% atmospheric posture wash directly on canvas (zero box cage, zero Canvas)
-            Ellipse()
+        .background {
+            // Subtle inner posture ambient wash contained cleanly inside the ConcentricCard header
+            RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
                 .fill(
                     RadialGradient(
                         stops: [
                             .init(color: auraColor.opacity(isDark ? 0.13 : 0.08), location: 0.0),
-                            .init(color: auraColor.opacity(isDark ? 0.05 : 0.03), location: 0.46),
-                            .init(color: .clear, location: 0.78)
+                            .init(color: auraColor.opacity(isDark ? 0.05 : 0.03), location: 0.48),
+                            .init(color: .clear, location: 0.85)
                         ],
-                        center: .center,
+                        center: UnitPoint(x: 0.10, y: 0.22),
                         startRadius: 4,
-                        endRadius: 170
+                        endRadius: 220
                     )
                 )
-                .frame(width: 340, height: 220)
-                .offset(x: -32, y: 0)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
                 .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: data.verdict.tone)
@@ -371,18 +362,45 @@ private struct LeakSanctuaryHeaderView: View, Equatable {
     }
 
     @ViewBuilder
-    private func sanctuaryActionRow(isNarrow: Bool, freshnessText: String, isDark: Bool) -> some View {
-        if isNarrow {
-            VStack(alignment: .leading, spacing: 8) {
-                primaryAuditButton
-                freshnessLabel(text: freshnessText, isDark: isDark)
-            }
-        } else {
+    private func sanctuaryActionRow(freshnessText: String, isDark: Bool) -> some View {
+        switch data.layoutTier {
+        case .wide:
             HStack(alignment: .center, spacing: 14) {
                 primaryAuditButton
                 freshnessLabel(text: freshnessText, isDark: isDark)
+                if data.eventCount > 0 {
+                    Spacer(minLength: 8)
+                    diagnosticsLinkButton
+                }
+            }
+        case .compact:
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(alignment: .center, spacing: 12) {
+                    primaryAuditButton
+                    if data.eventCount > 0 {
+                        Spacer(minLength: 8)
+                        diagnosticsLinkButton
+                    }
+                }
+                freshnessLabel(text: freshnessText, isDark: isDark)
+            }
+        case .narrow:
+            VStack(alignment: .leading, spacing: 8) {
+                primaryAuditButton
+                freshnessLabel(text: freshnessText, isDark: isDark)
+                if data.eventCount > 0 {
+                    diagnosticsLinkButton
+                }
             }
         }
+    }
+
+    private var diagnosticsLinkButton: some View {
+        SanctuaryDiagnosticsLinkButton(
+            label: data.l10n.sentinelWhisperViewRecords(count: data.eventCount),
+            helpText: data.l10n.sentinelDiagnosticsSheetTitle,
+            action: onOpenDiagnostics
+        )
     }
 
     private var primaryAuditButton: some View {
@@ -907,7 +925,72 @@ private struct SanctuaryPrimaryAuditButton: View {
     }
 }
 
-// MARK: - Tier 2 · Single Elevated Quiet Ledger (1 Card, 4 Spacious Rows, 52pt Inset Dividers)
+private struct SanctuaryDiagnosticsLinkButton: View {
+    let label: String
+    let helpText: String
+    let action: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+
+        Button {
+            HimalayaHaptics.tap()
+            action()
+        } label: {
+            HStack(spacing: 5) {
+                HimalayaIcon("list.bullet.rectangle.portrait", size: 11.5)
+                    .foregroundStyle(
+                        isHovered
+                            ? HimalayaColor.textPrimary(isDark)
+                            : HimalayaColor.textTertiary(isDark)
+                    )
+                    .accessibilityHidden(true)
+
+                Text(label)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(
+                        isHovered
+                            ? HimalayaColor.textPrimary(isDark)
+                            : HimalayaColor.textSecondary(isDark)
+                    )
+                    .lineLimit(1)
+
+                HimalayaIcon("chevron.right", size: 9.5)
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .accessibilityHidden(true)
+            }
+            .fixedSize(horizontal: true, vertical: false)
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+            .overlay(
+                HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(helpText)
+        .accessibilityLabel(label)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+}
+
+// MARK: - Tier 2 · Quiet Ledger Inspection Rows (Inside Unified ConcentricCard)
 
 private struct LeakQuietLedgerData: Equatable, Sendable {
     let dualPath: LeakDualPathRowData
@@ -917,7 +1000,7 @@ private struct LeakQuietLedgerData: Equatable, Sendable {
     let layoutTier: LeakSecurityLayoutTier
 }
 
-private struct LeakQuietLedgerCardView: View, Equatable {
+private struct LeakQuietLedgerSectionView: View, Equatable {
     let data: LeakQuietLedgerData
     let onToggleRow: (LeakLedgerRowID) -> Void
     let onToggleTimezoneAlert: (Bool) -> Void
@@ -932,7 +1015,6 @@ private struct LeakQuietLedgerCardView: View, Equatable {
     var body: some View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
-        let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
         let isCompactOrNarrow = data.layoutTier != .wide
 
         VStack(alignment: .leading, spacing: 0) {
@@ -969,35 +1051,14 @@ private struct LeakQuietLedgerCardView: View, Equatable {
             .equatable()
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(HimalayaColor.cardSurface(isDark), in: cardShape)
-        .clipShape(cardShape)
-        .overlay(
-            cardShape.strokeBorder(
-                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
-                lineWidth: 1
-            )
-        )
-        .overlay(alignment: .top) {
-            Rectangle()
-                .fill(HimalayaColor.topSpecular(isDark))
-                .frame(height: 1)
-                .padding(.horizontal, 16)
-                .allowsHitTesting(false)
-        }
-        .shadow(
-            color: Color.black.opacity(isDark ? 0.24 : 0.05),
-            radius: isDark ? 10 : 8,
-            x: 0,
-            y: isDark ? 4 : 3
-        )
     }
 
     private func insetLedgerDivider(isDark: Bool, increasedContrast: Bool, isCompactOrNarrow: Bool) -> some View {
         Rectangle()
             .fill(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast))
             .frame(height: 1)
-            .padding(.leading, isCompactOrNarrow ? 48 : 52)
-            .padding(.trailing, isCompactOrNarrow ? 18 : 20)
+            .padding(.leading, isCompactOrNarrow ? 38 : 40)
+            .padding(.trailing, isCompactOrNarrow ? 8 : 10)
     }
 }
 
@@ -1056,18 +1117,17 @@ private struct LeakLedgerRowShell<EvidenceContent: View>: View {
         let isDark = colorScheme == .dark
         let isNarrow = layoutTier == .narrow
         let isCompactOrNarrow = layoutTier != .wide
-        let focusShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let rowShape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
 
         VStack(alignment: .leading, spacing: 0) {
             Button(action: onToggle) {
                 rowHeaderContent(isNarrow: isNarrow, isDark: isDark)
-                    .padding(.horizontal, isCompactOrNarrow ? 18 : 22)
-                    .padding(.vertical, isCompactOrNarrow ? 15 : 17)
-                    .frame(maxWidth: .infinity, minHeight: isCompactOrNarrow ? 52 : 56, alignment: .leading)
-                    .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear)
+                    .padding(.horizontal, isCompactOrNarrow ? 8 : 10)
+                    .padding(.vertical, isCompactOrNarrow ? 12 : 14)
+                    .frame(maxWidth: .infinity, minHeight: isCompactOrNarrow ? 48 : 52, alignment: .leading)
+                    .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: rowShape)
                     .overlay(
-                        HimalayaFocusRing(shape: focusShape, isVisible: isKeyboardFocused)
-                            .padding(3)
+                        HimalayaFocusRing(shape: rowShape, isVisible: isKeyboardFocused)
                     )
                     .contentShape(Rectangle())
             }
@@ -1086,10 +1146,10 @@ private struct LeakLedgerRowShell<EvidenceContent: View>: View {
                 VStack(alignment: .leading, spacing: 0) {
                     evidence
                 }
-                .padding(.leading, isCompactOrNarrow ? 48 : 52)
-                .padding(.trailing, isCompactOrNarrow ? 18 : 24)
+                .padding(.leading, isCompactOrNarrow ? 38 : 40)
+                .padding(.trailing, isCompactOrNarrow ? 8 : 12)
                 .padding(.top, 2)
-                .padding(.bottom, isCompactOrNarrow ? 18 : 20)
+                .padding(.bottom, isCompactOrNarrow ? 14 : 16)
                 .frame(maxWidth: .infinity, alignment: .leading)
                 .transition(.opacity)
             }
@@ -1741,113 +1801,6 @@ private struct LeakTimezoneLedgerRow: View, Equatable {
                 .fixedSize(horizontal: false, vertical: true)
         }
         .frame(maxWidth: .infinity, alignment: .leading)
-    }
-}
-
-// MARK: - Tier 3 · Borderless Whisper Footer
-
-private struct LeakWhisperFooterData: Equatable, Sendable {
-    let latestSeverity: ProxySentinelSeverity?
-    let latestTimeText: String
-    let latestTitle: String
-    let eventCount: Int
-    let l10n: L10n
-}
-
-private struct LeakWhisperFooterView: View, Equatable {
-    let data: LeakWhisperFooterData
-    let onOpenDiagnostics: () -> Void
-
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
-
-    nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
-        lhs.data == rhs.data
-    }
-
-    var body: some View {
-        let isDark = colorScheme == .dark
-        let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let dotColor = resolvedSeverityColor(data.latestSeverity, isDark: isDark)
-        let recordsLabel = data.l10n.sentinelWhisperViewRecords(count: data.eventCount)
-
-        Button {
-            HimalayaHaptics.tap()
-            onOpenDiagnostics()
-        } label: {
-            HStack(spacing: 12) {
-                HStack(spacing: 9) {
-                    Circle()
-                        .fill(dotColor)
-                        .frame(width: 6, height: 6)
-                        .accessibilityHidden(true)
-
-                    if !data.latestTimeText.isEmpty {
-                        Text(verbatim: data.latestTimeText)
-                            .font(.system(size: 12, design: .monospaced))
-                            .monospacedDigit()
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                            .lineLimit(1)
-                    }
-
-                    Text(verbatim: data.latestTitle)
-                        .font(.system(size: 12))
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(spacing: 4) {
-                    Text(recordsLabel)
-                        .font(.system(size: 12))
-                        .foregroundStyle(
-                            isHovered
-                                ? HimalayaColor.textPrimary(isDark)
-                                : HimalayaColor.textSecondary(isDark)
-                        )
-                        .lineLimit(1)
-
-                    HimalayaIcon("chevron.right", size: 10.5)
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                        .accessibilityHidden(true)
-                }
-                .fixedSize(horizontal: true, vertical: false)
-            }
-            .padding(.horizontal, 12)
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
-            .overlay(
-                HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-            )
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .help(recordsLabel)
-        .accessibilityLabel("\(data.latestTitle) · \(recordsLabel)")
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
-    }
-
-    private func resolvedSeverityColor(_ severity: ProxySentinelSeverity?, isDark: Bool) -> Color {
-        guard let severity else {
-            return HimalayaColor.textTertiary(isDark).opacity(0.6)
-        }
-        switch severity {
-        case .healthy: return HimalayaColor.statusGreen(isDark)
-        case .warning: return HimalayaColor.statusAmber(isDark)
-        case .critical: return HimalayaColor.statusRed(isDark)
-        case .neutral: return HimalayaColor.textTertiary(isDark)
-        }
     }
 }
 

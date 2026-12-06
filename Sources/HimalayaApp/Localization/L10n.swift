@@ -1434,11 +1434,11 @@ public struct L10n: Sendable, Equatable {
     public var usageMethodologyDecodeTitle: String { t(en: "Decode Speed", zhHans: "解码速率", zhHant: "解碼速率", ja: "デコード速度", de: "Decode-Tempo") }
     public var usageMethodologyDecodeDetail: String {
         t(
-            en: "Σ(Output + Thinking) / Σ(Streaming Time) on native timing steps (≥32 out, ≥400ms).",
-            zhHans: "基于原生流式耗时计算 Σ(输出 + 思考) / Σ(流式时长)，过滤短样本与缓冲尖峰。",
-            zhHant: "依據原生串流耗時計算 Σ(輸出 + 思考) / Σ(串流時長)，過濾短樣本與緩衝尖峰。",
-            ja: "ネイティブ計測ステップの Σ(出力+思考) / Σ(ストリーミング時間) で加重算出（≥32出力・≥400ms）。",
-            de: "Σ(Ausgabe + Denken) / Σ(Streaming-Zeit) für native Schritte (≥32 Tokens, ≥400ms)."
+            en: "H-PATE v2 physics engine: Σ(Output − 1) / Σ(Streaming Time) on native streams (≥2 out, 150ms–1h) inside each model tier's rolling 200-sample MAD envelope. Server-buffered bursts & sleep stalls are isolated and shown as conserved E2E throughput.",
+            zhHans: "H-PATE v2 物理测速引擎：按模型档位近 200 条长流锚点动态标定 MAD 物理上下包络，对纯净流式请求计算 Σ(输出 − 1) / Σ(流式耗时)（≥2 tok、150ms–1h）；服务端整包缓冲与休眠卡顿自动隔离，不污染解码均值，列表中以「含首字」展示守恒端到端速率。",
+            zhHant: "H-PATE v2 物理測速引擎：按模型檔位近 200 條長流錨點動態標定 MAD 物理上下包絡，對純淨串流請求計算 Σ(輸出 − 1) / Σ(串流耗時)（≥2 tok、150ms–1h）；伺服器整包緩衝與休眠卡頓自動隔離，不污染解碼均值，列表中以「含首字」顯示守恆端到端速率。",
+            ja: "H-PATE v2 物理計測：モデル別直近200件アンカーの MAD 上下包絡内で Σ(出力−1)/Σ(生成時間) を加重算出（≥2出力・150ms–1h）。緩衝バーストやスリープ停滞は隔離し、保存則を満たす初回込（E2E）速度を表示。",
+            de: "H-PATE v2 Physikengine: Σ(Ausgabe − 1) / Σ(Streaming-Zeit) für native Streams (≥2 Tokens, 150ms–1h) innerhalb der rollenden 200-Sample-MAD-Hüllkurve. Bursts & Stalls werden isoliert und als E2E-Durchsatz angezeigt."
         )
     }
     public var usageMethodologyTTFTTitle: String { t(en: "Median TTFT", zhHans: "中位首字延迟", zhHant: "中位首字延遲", ja: "中央値 TTFT", de: "Median-TTFT") }
@@ -1498,7 +1498,9 @@ public struct L10n: Sendable, Equatable {
     public var usageDetailAboveTier: String { t(en: "Long-Context Tier", zhHans: "长上下文阶梯", zhHant: "長上下文階梯", ja: "長文コンテキスト枠", de: "Langkontext-Stufe") }
     public var usageDetailTelemetry: String { t(en: "Telemetry", zhHans: "遥测详情", zhHant: "遙測詳情", ja: "計測詳細", de: "Telemetrie") }
     public var usageDetailThinking: String { t(en: "Thinking", zhHans: "思考 Token", zhHant: "思考 Token", ja: "思考トークン", de: "Denken") }
-    public var usageDetailE2ESpeed: String { t(en: "E2E Speed", zhHans: "端到端速率", zhHant: "端到端速率", ja: "E2E 速度", de: "E2E-Tempo") }
+    public var usageDetailE2ESpeed: String {
+        t(en: "End-to-End (E2E)", zhHans: "端到端速率（含首字）", zhHant: "端到端速率（含首字）", ja: "E2E 速度（初回込）", de: "E2E-Tempo (inkl. TTFT)")
+    }
     public var usageDetailSource: String { t(en: "Source", zhHans: "定价来源", zhHant: "定價來源", ja: "ソース", de: "Quelle") }
     public var usageDetailUnpricedHint: String {
         t(
@@ -1544,11 +1546,11 @@ public struct L10n: Sendable, Equatable {
     public var usageFilterTimedOnly: String { t(en: "Timed", zhHans: "仅含速度", zhHant: "僅含速率", ja: "速度あり", de: "Mit Tempo") }
     public var usageFilterTimedOnlyHelp: String {
         t(
-            en: "Show only requests with native streaming timing (tok/s)",
-            zhHans: "仅显示具备原生流式计时（可计算 tok/s）的请求",
-            zhHant: "僅顯示具備原生串流計時（可計算 tok/s）的請求",
+            en: "Show only requests with measurable native timing (tok/s)",
+            zhHans: "仅显示具备原生计时（可计算速度）的请求",
+            zhHant: "僅顯示具備原生計時（可計算速率）的請求",
             ja: "ネイティブ計測（tok/s）のあるリクエストのみ表示",
-            de: "Nur Anfragen mit nativem Streaming-Timing (tok/s) anzeigen"
+            de: "Nur Anfragen mit nativem Timing (tok/s) anzeigen"
         )
     }
     public var usageFilterResetModelHelp: String {
@@ -1569,54 +1571,140 @@ public struct L10n: Sendable, Equatable {
         t(en: "Inspect requests for this model", zhHans: "查看该模型的全部请求明细", zhHant: "檢視該模型的全部請求明細", ja: "このモデルのリクエスト明細を表示", de: "Anfragen für dieses Modell anzeigen")
     }
 
+    public var usageSpeedBufferedSuffix: String {
+        t(en: "E2E", zhHans: "含首字", zhHant: "含首字", ja: "初回込", de: "E2E")
+    }
+
+    public func usageModelSpeedTooltip(isFallback: Bool, sampleCount: Int, total: Int) -> String {
+        if isFallback {
+            return t(
+                en: "All timed turns were server-buffered or stalled; displaying conserved E2E speed (incl. TTFT)",
+                zhHans: "该模型在当前窗口内全部请求均被服务端缓冲或卡顿隔离，当前展示含首字的守恒端到端速率（E2E）",
+                zhHant: "該模型在目前視窗內全部請求均被伺服器緩衝或卡頓隔離，目前顯示含首字的守恆端到端速率（E2E）",
+                ja: "全リクエストが緩衝または停滞のため隔離済み。初回待ち込みの E2E 速度を表示",
+                de: "Alle Anfragen wurden als Burst/Stall isoliert; zeige konserviertes E2E-Tempo inkl. TTFT"
+            )
+        }
+        return t(
+            en: "Pure weighted decode speed across \(sampleCount)/\(total) unbuffered streaming turns",
+            zhHans: "纯净加权解码速率（基于 \(sampleCount)/\(total) 条无缓冲流式请求）",
+            zhHant: "純淨加權解碼速率（基於 \(sampleCount)/\(total) 條無緩衝串流請求）",
+            ja: "純粋加重デコード速度（\(sampleCount)/\(total) 件の非緩衝ストリームから算出）",
+            de: "Reines gewichtetes Decode-Tempo aus \(sampleCount)/\(total) ungepufferten Streams"
+        )
+    }
+
     public func usageSpeedExclusionShort(_ reason: UsageSpeedExclusionReason) -> String {
         switch reason {
         case .noNativeTiming:
             return t(en: "No timing", zhHans: "无计时", zhHant: "無計時", ja: "計測なし", de: "Ohne Zeit")
+        case .missingTimingComponent:
+            return t(en: "Incomplete", zhHans: "计时不全", zhHant: "計時不全", ja: "計測不足", de: "Unvollst.")
         case .tooFewOutputTokens:
-            return t(en: "<32 tok", zhHans: "输出<32", zhHant: "輸出<32", ja: "<32 tok", de: "<32 tok")
+            return t(en: "<2 tok", zhHans: "输出<2", zhHant: "輸出<2", ja: "<2 tok", de: "<2 tok")
         case .tooShortStreamingDuration:
-            return "<400ms"
+            return "<150ms"
         case .implausibleBurstSpike:
-            return t(en: "Burst", zhHans: "突刺忽略", zhHant: "突刺忽略", ja: "スパイク", de: "Spitze")
+            return t(en: "Buffered", zhHans: "整包缓冲", zhHant: "整包緩衝", ja: "緩衝出力", de: "Gepuffert")
+        case .stalledDuration:
+            return t(en: "Stalled", zhHans: "卡顿/休眠", zhHant: "卡頓/休眠", ja: "停滞/休止", de: "Stockend")
+        case .sharedGenerationTiming:
+            return t(en: "Shared gen", zhHans: "共享计时", zhHant: "共享計時", ja: "共有計測", de: "Geteilt")
         }
     }
 
-    public func usageSpeedExclusionDetail(_ reason: UsageSpeedExclusionReason) -> String {
+    public func usageSpeedExclusionDetail(_ reason: UsageSpeedExclusionReason, hasE2EFallback: Bool = false) -> String {
+        let e2eNote = hasE2EFallback
+            ? t(
+                en: " — table shows conserved E2E speed",
+                zhHans: "；列表展示含首字端到端速率",
+                zhHant: "；列表顯示含首字端到端速率",
+                ja: "；一覧は初回込 E2E 速度を表示",
+                de: " — Tabelle zeigt E2E-Tempo"
+            )
+            : ""
+
         switch reason {
         case .noNativeTiming:
             return t(
-                en: "— (JSONL transcript has no streaming timing)",
-                zhHans: "—（JSONL 来源不含底层流式计时）",
-                zhHant: "—（JSONL 來源不含底層串流計時）",
-                ja: "—（JSONL ログにはストリーミング計測なし）",
-                de: "— (JSONL-Protokoll ohne Streaming-Timing)"
+                en: "— (No native streaming timing recorded)",
+                zhHans: "—（该记录不含原生流式计时）",
+                zhHant: "—（該記錄不含原生串流計時）",
+                ja: "—（ネイティブ計測データなし）",
+                de: "— (Kein natives Streaming-Timing vorhanden)"
+            )
+        case .missingTimingComponent:
+            return t(
+                en: "— (Incomplete or zero duration component)",
+                zhHans: "—（首字或流式耗时字段缺失 / 为 0）",
+                zhHant: "—（首字或串流耗時欄位缺失 / 為 0）",
+                ja: "—（初回または生成時間が欠損・0ms）",
+                de: "— (Unvollständige oder 0ms Zeitmessung)"
             )
         case .tooFewOutputTokens:
             return t(
-                en: "— (Output < 32 tokens, excluded from speed)",
-                zhHans: "—（输出 < 32 tok，不计入速度）",
-                zhHant: "—（輸出 < 32 tok，不計入速率）",
-                ja: "—（出力 32 トークン未満のため除外）",
-                de: "— (Ausgabe < 32 Tokens, ausgeschlossen)"
+                en: "Isolated (<2 output tokens; 0 decode intervals\(e2eNote))",
+                zhHans: "已隔离（输出 < 2 tok，无解码间隔\(e2eNote)）",
+                zhHant: "已隔離（輸出 < 2 tok，無解碼間隔\(e2eNote)）",
+                ja: "隔離済み（出力 2 トークン未満\(e2eNote)）",
+                de: "Isoliert (<2 Ausgabe-Tokens\(e2eNote))"
             )
         case .tooShortStreamingDuration:
             return t(
-                en: "— (Streaming < 400ms, excluded from speed)",
-                zhHans: "—（流式耗时 < 400ms，不计入速度）",
-                zhHant: "—（串流耗時 < 400ms，不計入速率）",
-                ja: "—（ストリーミング 400ms 未満のため除外）",
-                de: "— (Streaming < 400ms, ausgeschlossen)"
+                en: "Isolated (Streaming < 150ms single-packet flush\(e2eNote))",
+                zhHans: "已隔离（流式窗口 < 150ms 单包刷盘\(e2eNote)）",
+                zhHant: "已隔離（串流視窗 < 150ms 單包刷盤\(e2eNote)）",
+                ja: "隔離済み（ストリーム 150ms 未満の単一フラッシュ\(e2eNote)）",
+                de: "Isoliert (Streaming < 150ms Einzelpaket\(e2eNote))"
             )
         case .implausibleBurstSpike:
             return t(
-                en: "— (Flush spike > 2,500 tok/s, filtered)",
-                zhHans: "—（缓冲突刺 > 2,500 tok/s，已过滤）",
-                zhHant: "—（緩衝突刺 > 2,500 tok/s，已過濾）",
-                ja: "—（2,500 tok/s 超のスパイクを除外）",
-                de: "— (Burst > 2.500 tok/s gefiltert)"
+                en: "Isolated (Server-buffered burst exceeds model envelope\(e2eNote))",
+                zhHans: "已隔离（服务端整包缓冲，解码耗时并入首字等待\(e2eNote)）",
+                zhHant: "已隔離（伺服器整包緩衝，解碼耗時併入首字等待\(e2eNote)）",
+                ja: "隔離済み（サーバー緩衝バースト検出\(e2eNote)）",
+                de: "Isoliert (Server-gepufferter Burst über Modell-Hüllkurve\(e2eNote))"
+            )
+        case .stalledDuration:
+            return t(
+                en: "Isolated (Network stall or system sleep outlier\(e2eNote))",
+                zhHans: "已隔离（网络卡顿或系统休眠异常低速\(e2eNote)）",
+                zhHant: "已隔離（網路卡頓或系統休眠異常低速\(e2eNote)）",
+                ja: "隔離済み（ネットワーク停滞またはスリープ異常\(e2eNote)）",
+                de: "Isoliert (Netzwerk-Stall oder Ruhezustand-Ausreißer\(e2eNote))"
+            )
+        case .sharedGenerationTiming:
+            return t(
+                en: "— (Multiple steps share one generation timer; excluded to preserve conservation)",
+                zhHans: "—（多步骤共享同一次生成计时，已隔离以防重复计入耗时）",
+                zhHant: "—（多步驟共享同一次生成計時，已隔離以防重複計入耗時）",
+                ja: "—（複数ステップが同一生成タイマーを共有するため除外）",
+                de: "— (Mehrere Schritte teilen einen Timer; zur Konsistenz ausgeschlossen)"
             )
         }
+    }
+
+    public var usageSpeedTooltipExactDecode: String {
+        t(
+            en: "Pure streaming decode speed: (Output − 1) ÷ Streaming Duration",
+            zhHans: "纯净流式解码速率：(输出 − 1) ÷ 纯生成耗时",
+            zhHant: "純淨串流解碼速率：(輸出 − 1) ÷ 純生成耗時",
+            ja: "純粋ストリームデコード速度：(出力 − 1) ÷ 純生成時間",
+            de: "Reines Streaming-Decode-Tempo: (Ausgabe − 1) ÷ Streaming-Dauer"
+        )
+    }
+
+    public func usageSpeedTooltipBufferedE2E(_ reason: UsageSpeedExclusionReason?) -> String {
+        if let reason {
+            return usageSpeedExclusionDetail(reason, hasE2EFallback: true)
+        }
+        return t(
+            en: "Conserved end-to-end speed including TTFT: Output ÷ Total Duration",
+            zhHans: "含首字等待的守恒端到端速率（E2E）：输出 ÷ 请求总耗时",
+            zhHant: "含首字等待的守恆端到端速率（E2E）：輸出 ÷ 請求總耗時",
+            ja: "初回待ち含む端到端（E2E）速度：出力 ÷ 合計時間",
+            de: "Ende-zu-Ende-Tempo inkl. TTFT: Ausgabe ÷ Gesamtdauer"
+        )
     }
 
     public var usageLongContextShort: String { t(en: ">200K tier", zhHans: ">200K 阶梯", zhHant: ">200K 階梯", ja: ">200K 枠", de: ">200K Stufe") }
@@ -1734,7 +1822,7 @@ public struct L10n: Sendable, Equatable {
     public var usageColumnsResetLabel: String { t(en: "Reset Columns", zhHans: "恢复默认列", zhHant: "還原預設欄位", ja: "既定に戻す", de: "Standardspalten") }
     public var usageOverviewExpandTrend: String { t(en: "Trend Chart", zhHans: "展开趋势图", zhHant: "展開趨勢圖", ja: "トレンドを表示", de: "Trend anzeigen") }
     public var usageOverviewCollapseTrend: String { t(en: "Hide Trend", zhHans: "收起趋势图", zhHant: "收合趨勢圖", ja: "トレンドを隠す", de: "Trend ausblenden") }
-    public var usageEstimatedSpeedLabel: String { t(en: "Est. Speed (End-to-End)", zhHans: "估算速度（含首字）", zhHant: "估算速度（含首字）", ja: "推定速度（初回含む）", de: "Gesch. Tempo (E2E)") }
+    public var usageEstimatedSpeedLabel: String { t(en: "End-to-End Speed (E2E)", zhHans: "端到端速率（含首字 · E2E）", zhHant: "端到端速率（含首字 · E2E）", ja: "E2E 速度（初回込）", de: "E2E-Tempo (inkl. TTFT)") }
 
     public var usageSyncedJustNow: String { t(en: "Synced just now", zhHans: "刚刚同步", zhHant: "剛剛同步", ja: "たった今同期", de: "Gerade synchronisiert") }
     public func usageSyncedMinutesAgo(_ minutes: Int) -> String {
@@ -2423,6 +2511,142 @@ public struct L10n: Sendable, Equatable {
             ja: "\(filename) を書き出しました（\(rows) 件）",
             de: "\(filename) exportiert (\(rows) Zeilen)"
         )
+    }
+
+    // MARK: - Usage Cost Anatomy, Top Driver & Full-Width In-Page Detail Strings
+
+    public var usageCostAnatomyTitle: String {
+        t(en: "Cost Breakdown", zhHans: "消耗去向", zhHant: "消耗去向", ja: "コスト内訳", de: "Kostenverteilung")
+    }
+    public var usageCostAnatomyOutputThinking: String {
+        t(en: "Output & Thinking", zhHans: "输出与思考", zhHant: "輸出與思考", ja: "出力・思考", de: "Output & Thinking")
+    }
+    public var usageCostAnatomyCacheWrite: String {
+        t(en: "Cache Write", zhHans: "缓存写入", zhHant: "快取寫入", ja: "キャッシュ書込", de: "Cache-Schreiben")
+    }
+    public var usageCostAnatomyFreshInput: String {
+        t(en: "Fresh Input", zhHans: "新增输入", zhHant: "新增輸入", ja: "新規入力", de: "Frischer Input")
+    }
+    public var usageCostAnatomyCacheRead: String {
+        t(en: "Cache Read", zhHans: "缓存读取", zhHant: "快取讀取", ja: "キャッシュ読取", de: "Cache-Lesen")
+    }
+    public func usageCostAnatomyBucketHelp(label: String, exactTokens: String, thinkingTokens: String?) -> String {
+        if let thinkingTokens {
+            return t(
+                en: "\(label): \(exactTokens) tokens (incl. \(thinkingTokens) thinking)",
+                zhHans: "\(label)：\(exactTokens) tokens（含思考 \(thinkingTokens)）",
+                zhHant: "\(label)：\(exactTokens) tokens（含思考 \(thinkingTokens)）",
+                ja: "\(label)：\(exactTokens) tokens（うち思考 \(thinkingTokens)）",
+                de: "\(label): \(exactTokens) Tokens (inkl. \(thinkingTokens) Thinking)"
+            )
+        }
+        return t(
+            en: "\(label): \(exactTokens) tokens",
+            zhHans: "\(label)：\(exactTokens) tokens",
+            zhHant: "\(label)：\(exactTokens) tokens",
+            ja: "\(label)：\(exactTokens) tokens",
+            de: "\(label): \(exactTokens) Tokens"
+        )
+    }
+
+    public var usageAttributionTopDriverPrefix: String {
+        t(en: "Top Session", zhHans: "最贵会话", zhHant: "最貴會話", ja: "最高コストセッション", de: "Teuerste Sitzung")
+    }
+    public func usageAttributionTopDriverSubagentShare(_ pct: String) -> String {
+        t(en: "Subagents \(pct)", zhHans: "子代理 \(pct)", zhHant: "子代理 \(pct)", ja: "サブエージェント \(pct)", de: "Subagenten \(pct)")
+    }
+    public var usageAttributionTopDriverHelp: String {
+        t(en: "Open session detail view", zhHans: "打开此会话详情页", zhHant: "開啟此會話詳情頁", ja: "このセッション詳細を開く", de: "Sitzungsdetails öffnen")
+    }
+
+    public func usageBreadcrumbBackLabel(_ tab: UsageViewTab) -> String {
+        switch tab {
+        case .overview:
+            return t(en: "Overview", zhHans: "概览", zhHant: "概覽", ja: "概要", de: "Übersicht")
+        case .sessions:
+            return t(en: "Sessions", zhHans: "会话列表", zhHant: "會話列表", ja: "セッション一覧", de: "Sitzungen")
+        case .requests:
+            return t(en: "Requests", zhHans: "请求列表", zhHant: "請求列表", ja: "リクエスト一覧", de: "Anfragen")
+        }
+    }
+    public var usageBreadcrumbBackHelp: String {
+        t(en: "Back (⌘[ or Esc)", zhHans: "返回上一页（⌘[ 或 Esc）", zhHant: "返回上一頁（⌘[ 或 Esc）", ja: "戻る（⌘[ または Esc）", de: "Zurück (⌘[ oder Esc)")
+    }
+
+    public var usageSessionDetailKPIMainSub: String {
+        t(en: "Main / Subagents", zhHans: "主会话 / 子代理", zhHant: "主會話 / 子代理", ja: "メイン / サブ", de: "Haupt / Subagenten")
+    }
+    public var usageSessionDetailKPITotalTokens: String {
+        t(en: "Total Tokens", zhHans: "总 Tokens", zhHant: "總 Tokens", ja: "総トークン", de: "Tokens gesamt")
+    }
+    public var usageSessionDetailKPIPeakContext: String {
+        t(en: "Peak Context & Cache", zhHans: "峰值上下文 & 缓存", zhHant: "峰值上下文 & 快取", ja: "最大コンテキスト & キャッシュ", de: "Max. Kontext & Cache")
+    }
+    public var usageSessionDetailCardCostAndModels: String {
+        t(en: "Cost Breakdown & Models", zhHans: "成本构成 & 模型分布", zhHant: "成本構成 & 模型分佈", ja: "コスト構成・モデル別", de: "Kostenverteilung & Modelle")
+    }
+    public var usageSessionDetailModelsSubheader: String {
+        t(en: "Model × Effort Breakdown", zhHans: "模型 × 档位分布", zhHant: "模型 × 檔位分佈", ja: "モデル × 推論強度", de: "Modell × Denkstufe")
+    }
+    public var usageSessionDetailColEffort: String {
+        t(en: "Effort", zhHans: "档位", zhHant: "檔位", ja: "強度", de: "Stufe")
+    }
+    public var usageSessionDetailColPeakCtx: String {
+        t(en: "Peak Ctx", zhHans: "峰值 ctx", zhHant: "峰值 ctx", ja: "最大 ctx", de: "Max. Ctx")
+    }
+    public var usageSessionDetailFilterAll: String {
+        t(en: "All", zhHans: "全部", zhHant: "全部", ja: "すべて", de: "Alle")
+    }
+    public var usageSessionDetailClearActorFilter: String {
+        t(en: "Clear Filter", zhHans: "清除筛选", zhHant: "清除篩選", ja: "フィルタ解除", de: "Filter löschen")
+    }
+    public func usageSessionDetailSubagentsCardTitle(_ count: Int) -> String {
+        t(
+            en: "Subagent / Swarm Breakdown (\(count))",
+            zhHans: "子代理 / Swarm 消耗拆解 (\(count))",
+            zhHant: "子代理 / Swarm 消耗拆解 (\(count))",
+            ja: "サブエージェント / Swarm 内訳 (\(count))",
+            de: "Subagenten / Swarm-Aufschlüsselung (\(count))"
+        )
+    }
+    public var usageSessionDetailSubagentFilterHelp: String {
+        t(
+            en: "Click to filter context chart and top steps by this subagent",
+            zhHans: "点击按此子代理筛选上下文图与高消耗请求",
+            zhHant: "點擊依此子代理篩選上下文圖與高消耗請求",
+            ja: "クリックしてこのサブエージェントで絞り込む",
+            de: "Klicken, um Diagramm und Top-Schritte nach diesem Subagenten zu filtern"
+        )
+    }
+    public var usageSessionDetailTopStepsCardTitle: String {
+        t(en: "Top High-Cost Steps", zhHans: "高消耗请求排行", zhHant: "高消耗請求排行", ja: "高コストステップ上位", de: "Teuerste Schritte")
+    }
+    public var usageSessionDetailTopStepsSortCost: String {
+        t(en: "Highest Cost", zhHans: "最贵", zhHant: "最貴", ja: "コスト順", de: "Teuerste")
+    }
+    public var usageSessionDetailTopStepsSortPrompt: String {
+        t(en: "Largest Context", zhHans: "最高上下文", zhHant: "最高上下文", ja: "最大コンテキスト", de: "Größter Kontext")
+    }
+    public var usageSessionDetailCopyStepButton: String {
+        t(en: "Copy Step Summary", zhHans: "复制此步摘要", zhHant: "複製此步摘要", ja: "ステップ概要をコピー", de: "Schritt kopieren")
+    }
+    public var usageSessionDetailEmptyTopSteps: String {
+        t(en: "No steps match the active filter", zhHans: "当前筛选条件下暂无请求步骤", zhHant: "目前篩選條件下暫無請求步驟", ja: "該当するステップがありません", de: "Keine Schritte für aktiven Filter")
+    }
+    public func usageSessionDetailFooterLongContext(_ count: Int) -> String {
+        t(en: ">200K Tier: \(count)", zhHans: ">200K 超档 \(count) 次", zhHant: ">200K 超檔 \(count) 次", ja: ">200K 枠 \(count) 件", de: ">200K-Stufe: \(count)")
+    }
+    public func usageSessionDetailFooterThinking(_ pct: String) -> String {
+        t(en: "Thinking / Output \(pct)", zhHans: "思考占输出 \(pct)", zhHant: "思考佔輸出 \(pct)", ja: "思考比 \(pct)", de: "Denkanteil \(pct)")
+    }
+    public var usageSessionDetailExpandStepHelp: String {
+        t(en: "Expand step breakdown", zhHans: "展开单步成本与 Token 拆解", zhHant: "展開單步成本與 Token 拆解", ja: "ステップ内訳を展開", de: "Schrittdetails ausklappen")
+    }
+    public var usageRequestDetailKPISpeedDuration: String {
+        t(en: "Throughput / Duration", zhHans: "吞吐 / 总耗时", zhHant: "吞吐 / 總耗時", ja: "速度 / 合計時間", de: "Durchsatz / Dauer")
+    }
+    public var usageRequestDetailCardAnatomy: String {
+        t(en: "Token & Cost Anatomy", zhHans: "成本与 Token 构成", zhHant: "成本與 Token 構成", ja: "コスト・トークン構成", de: "Token- & Kostenverteilung")
     }
     public func usageExportFailureToast(_ detail: String) -> String {
         t(

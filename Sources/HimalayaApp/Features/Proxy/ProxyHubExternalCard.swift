@@ -14,7 +14,7 @@ public struct ProxyHubExternalCard: View {
 
     @State private var isAdvancedExpanded = false
     @State private var channelSelectionPulse = 0
-    @State private var useTwoColumns = true
+    @State private var channelGridWidthState: WidthHysteresisState = .unmeasured
 
     public init(viewModel: ProxyHubViewModel, l10n: L10n) {
         self.viewModel = viewModel
@@ -34,7 +34,7 @@ public struct ProxyHubExternalCard: View {
         let isAnyJobActive = viewModel.activeJob != nil
         let channels = viewModel.discoveredChannels
         let activeConfig = viewModel.config
-        let effectiveTwoColumns = useTwoColumns && channels.count >= 2
+        let effectiveTwoColumns = !channelGridWidthState.isCompact && channels.count >= 2
         let onSelectChannel: @MainActor @Sendable (DiscoveredProxyChannel) -> Void = { channel in
             channelSelectionPulse &+= 1
             viewModel.applyDiscoveredChannel(channel)
@@ -174,12 +174,7 @@ public struct ProxyHubExternalCard: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            guard width > 0 else { return }
-            if useTwoColumns && width < 433 {
-                useTwoColumns = false
-            } else if !useTwoColumns && width >= 447 {
-                useTwoColumns = true
-            }
+            _ = channelGridWidthState.update(width: Double(width), breakpoint: 440)
         }
     }
 
@@ -206,11 +201,12 @@ private struct ExternalSmartEndpointSectionView: View {
     let channelSelectionPulse: Int
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isSmartEndpointInvalid = false
+    @State private var draftMachine = SmartEndpointDraftMachine()
     @State private var smartEndpointCommitTask: Task<Void, Never>? = nil
 
     var body: some View {
         let report = viewModel.probeState.displayReport
+        let isSmartEndpointInvalid = draftMachine.isInvalid
         let isProtocolWarning = !isSmartEndpointInvalid && (report.map { !$0.isHealthy } ?? false)
         let echo = resolvedEndpointStatusEcho(isDark: isDark)
 
@@ -225,10 +221,10 @@ private struct ExternalSmartEndpointSectionView: View {
                     .frame(minWidth: HimalayaFieldWidth.host, maxWidth: .infinity)
                     .disabled(isDisabled)
                     .onChange(of: viewModel.smartEndpointText) { _, newValue in
-                        scheduleSmartEndpointCommit(newValue)
+                        handleSmartEndpointTextEdited(newValue)
                     }
                     .onSubmit {
-                        commitSmartEndpointNow(runTest: true)
+                        handleSmartEndpointSubmit()
                     }
             }
 
@@ -247,60 +243,104 @@ private struct ExternalSmartEndpointSectionView: View {
             .padding(.bottom, 8)
         }
         .onChange(of: channelSelectionPulse) { _, _ in
-            smartEndpointCommitTask?.cancel()
-            smartEndpointCommitTask = nil
-            isSmartEndpointInvalid = false
+            applyDraftEffects(draftMachine.transition(.channelSelected), rawSnapshot: viewModel.smartEndpointText)
+        }
+        .onChange(of: viewModel.routingMode) { _, mode in
+            applyDraftEffects(
+                draftMachine.transition(.routingModeChanged(isExternalProxy: mode == .externalProxy)),
+                rawSnapshot: viewModel.smartEndpointText
+            )
         }
         .onChange(of: validationPulse) { _, _ in
-            guard viewModel.routingMode == .externalProxy else { return }
-            smartEndpointCommitTask?.cancel()
-            smartEndpointCommitTask = nil
-            let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText, probeDelayMs: 0)
+            let raw = viewModel.smartEndpointText
+            let isExternal = viewModel.routingMode == .externalProxy
+            let isValid = isExternal ? isSmartEndpointSyntacticallyValid(raw) : false
             withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-                isSmartEndpointInvalid = !ok
+                applyDraftEffects(
+                    draftMachine.transition(.validationPulse(isExternalProxy: isExternal, isValid: isValid)),
+                    rawSnapshot: raw
+                )
             }
         }
         .onDisappear {
-            smartEndpointCommitTask?.cancel()
-            smartEndpointCommitTask = nil
+            applyDraftEffects(draftMachine.transition(.disappear), rawSnapshot: viewModel.smartEndpointText)
         }
     }
 
-    private func scheduleSmartEndpointCommit(_ raw: String) {
-        smartEndpointCommitTask?.cancel()
+    private func isSmartEndpointSyntacticallyValid(_ raw: String) -> Bool {
+        guard let parsed = ProxyURLParser.parse(raw),
+              ProxyHubViewModel.isValidHostText(parsed.host),
+              (1...65535).contains(parsed.port)
+        else {
+            return false
+        }
+        return true
+    }
+
+    private func handleSmartEndpointTextEdited(_ raw: String) {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         let committedEndpoint = ProxyHubViewModel.formatSmartEndpoint(for: viewModel.config)
-        if trimmed == committedEndpoint && !isSmartEndpointInvalid {
-            return
-        }
-        smartEndpointCommitTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(ProxyHubViewModel.fieldEditDebounceMs))
-            } catch {
-                return
-            }
-            guard !Task.isCancelled else { return }
-            let ok = viewModel.commitSmartEndpoint(raw, probeDelayMs: 0)
-            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-                isSmartEndpointInvalid = !ok
-            }
+        let matchesCommitted = (trimmed == committedEndpoint)
+        withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+            applyDraftEffects(
+                draftMachine.transition(.textEdited(matchesCommitted: matchesCommitted)),
+                rawSnapshot: raw
+            )
         }
     }
 
-    private func commitSmartEndpointNow(runTest: Bool) {
-        smartEndpointCommitTask?.cancel()
-        smartEndpointCommitTask = nil
-        let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText, probeDelayMs: 0)
+    private func handleSmartEndpointSubmit() {
+        let raw = viewModel.smartEndpointText
+        let isValid = isSmartEndpointSyntacticallyValid(raw)
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-            isSmartEndpointInvalid = !ok
+            applyDraftEffects(
+                draftMachine.transition(.submitRequested(isValid: isValid)),
+                rawSnapshot: raw
+            )
         }
-        if ok && runTest {
-            viewModel.testProxy(l10n: l10n)
+    }
+
+    private func applyDraftEffects(_ effects: [SmartEndpointDraftMachine.Effect], rawSnapshot: String) {
+        for effect in effects {
+            switch effect {
+            case .cancelDebounce:
+                smartEndpointCommitTask?.cancel()
+                smartEndpointCommitTask = nil
+
+            case .scheduleDebounce(let generation):
+                smartEndpointCommitTask = Task { @MainActor in
+                    do {
+                        try await Task.sleep(for: .milliseconds(ProxyHubViewModel.fieldEditDebounceMs))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    smartEndpointCommitTask = nil
+                    let isValid = isSmartEndpointSyntacticallyValid(rawSnapshot)
+                    withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+                        applyDraftEffects(
+                            draftMachine.transition(.debounceFired(generation: generation, isValid: isValid)),
+                            rawSnapshot: rawSnapshot
+                        )
+                    }
+                }
+
+            case .commitEndpoint(let runProbe):
+                let ok = viewModel.commitSmartEndpoint(rawSnapshot, probeDelayMs: 0)
+                if !ok {
+                    _ = draftMachine.transition(.submitRequested(isValid: false))
+                } else if runProbe {
+                    viewModel.testProxy(l10n: l10n)
+                }
+
+            case .reportInvalid:
+                viewModel.markProbeStale()
+            }
         }
     }
 
     private func resolvedEndpointStatusEcho(isDark: Bool) -> (dotColor: Color, textColor: Color, text: String) {
-        if isSmartEndpointInvalid {
+        if draftMachine.isInvalid {
             let red = HimalayaColor.statusRed(isDark)
             return (red, red, l10n.proxyHostInvalidShort)
         }
@@ -758,28 +798,7 @@ private struct ExternalNoProxyRowView: View {
     }
 }
 
-// MARK: - Responsive Port Mode Row (< 400pt Deterministic Stack with Hysteresis)
-
-private enum PortModeRowLayout: Equatable, Sendable {
-    case inline
-    case stacked
-
-    static let breakpoint: CGFloat = 400
-    static let hysteresisHalfBand: CGFloat = 7
-
-    static func classify(width: CGFloat) -> PortModeRowLayout {
-        width < breakpoint ? .stacked : .inline
-    }
-
-    static func classify(width: CGFloat, current: PortModeRowLayout) -> PortModeRowLayout {
-        switch current {
-        case .inline:
-            return width < (breakpoint - hysteresisHalfBand) ? .stacked : .inline
-        case .stacked:
-            return width >= (breakpoint + hysteresisHalfBand) ? .inline : .stacked
-        }
-    }
-}
+// MARK: - Responsive Port Mode Row (< 400pt Deterministic Stack with ±7pt WidthHysteresisState)
 
 private struct ExternalPortModeRowView: View {
     @Bindable var viewModel: ProxyHubViewModel
@@ -790,8 +809,7 @@ private struct ExternalPortModeRowView: View {
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var layout: PortModeRowLayout = .inline
-    @State private var hasMeasured = false
+    @State private var widthState: WidthHysteresisState = .unmeasured
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -803,7 +821,7 @@ private struct ExternalPortModeRowView: View {
         ]
 
         ZStack(alignment: .leading) {
-            if layout == .stacked {
+            if widthState.isCompact {
                 let trackShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
                 let selectedMode = viewModel.portMode
                 let onSelect: @MainActor @Sendable (ProxyPortMode) -> Void = { mode in
@@ -859,17 +877,7 @@ private struct ExternalPortModeRowView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            guard width > 0 else { return }
-            let next: PortModeRowLayout
-            if hasMeasured {
-                next = PortModeRowLayout.classify(width: width, current: layout)
-            } else {
-                hasMeasured = true
-                next = PortModeRowLayout.classify(width: width)
-            }
-            if layout != next {
-                layout = next
-            }
+            _ = widthState.update(width: Double(width), breakpoint: 400)
         }
     }
 }

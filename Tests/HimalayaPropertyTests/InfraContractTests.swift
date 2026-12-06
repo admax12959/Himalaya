@@ -6,6 +6,7 @@ import os
 import Testing
 import HimalayaCore
 import HimalayaInfra
+@testable import HimalayaFeatures
 
 /// Minimal ephemeral TCP mock server for deterministic proxy probe contract tests.
 final class EphemeralMockServer: @unchecked Sendable {
@@ -712,7 +713,9 @@ struct InfraContractTests {
         }
         await tightCenter.flushPersistence()
         let tightData = try AtomicFileStore.readData(at: tightCenter.paths.appLogURL)
-        #expect(tightData.count <= 700)
+        #expect(tightData.count <= tightCenter.highWaterDiskBytes)
+        #expect(tightData.count < 12 * 180)
+        #expect(tightCenter.diskCompactionCount >= 1)
         let tightReloaded = AppLogCenter(
             paths: tightCenter.paths,
             capacity: 100,
@@ -2446,5 +2449,211 @@ struct InfraContractTests {
         )
         #expect(badSweep.policy.passedCount == 0)
         #expect(!badSweep.policy.issues.isEmpty)
+    }
+
+    @Test("35. AppLogCenter hysteresis compaction eliminates per-append full-file rewrites (>=10x reduction) while preserving exact persisted entries and 0600 permissions")
+    func appLogCenterHysteresisCompactionEliminatesRewriteCliff() async throws {
+        let dir = try makeTempDir("applog-hysteresis")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+
+        let capacity = 200
+        let center = AppLogCenter(
+            paths: paths,
+            capacity: capacity,
+            maxDiskBytes: 256 * 1024,
+            minimumLevel: .debug,
+            enableDiskPersistence: true
+        )
+        #expect(center.highWaterLines == capacity + max(1, capacity / 4))
+        #expect(center.highWaterDiskBytes == 256 * 1024 + max(1024, (256 * 1024) / 4))
+
+        // Phase 1: Fill exactly to `capacity` (200 entries).
+        for i in 1...capacity {
+            center.log(.info, category: .diagnostics, source: "HysteresisBench", "warmup-entry-\(i)")
+        }
+        await center.flushPersistence()
+
+        var stAtFull = stat()
+        #expect(lstat(paths.appLogURL.path, &stAtFull) == 0)
+        #expect((stAtFull.st_mode & 0o777) == 0o600)
+        let inodeAtFull = stAtFull.st_ino
+        let compactionsAtFull = center.diskCompactionCount
+        let appendsAtFull = center.diskDirectAppendCount
+
+        // Phase 2: Append 40 entries strictly within hysteresis window (201...240 <= highWaterLines 250).
+        // MUST stay on O(1) O_APPEND with ZERO full-file atomic rewrites and IDENTICAL inode!
+        for i in (capacity + 1)...(capacity + 40) {
+            center.log(.info, category: .diagnostics, source: "HysteresisBench", "hysteresis-window-entry-\(i)")
+        }
+        await center.flushPersistence()
+
+        var stWithinWindow = stat()
+        #expect(lstat(paths.appLogURL.path, &stWithinWindow) == 0)
+        #expect(stWithinWindow.st_ino == inodeAtFull, "Expected zero full-file rename/rewrite while below highWaterLines")
+        #expect(center.diskCompactionCount == compactionsAtFull)
+        #expect(center.diskDirectAppendCount == appendsAtFull + 40)
+
+        // Phase 3: Append 360 more entries (total 400 consecutive appends past `capacity`, entries 201...600).
+        for i in (capacity + 41)...(capacity + 400) {
+            center.log(.info, category: .diagnostics, source: "HysteresisBench", "steady-state-entry-\(i)")
+        }
+        await center.flushPersistence()
+
+        let deltaCompactions = center.diskCompactionCount - compactionsAtFull
+        let deltaDirectAppends = center.diskDirectAppendCount - appendsAtFull
+        // Without hysteresis, 400 appends at capacity trigger 400 full-file rewrites.
+        // With 25% hysteresis (highWater=250), 400 appends compact only ~8 times (>= 40x reduction, far exceeding >= 10x gate).
+        #expect(deltaCompactions >= 1, "Anti-vacuous-truth: compaction must trigger once crossing highWaterLines")
+        #expect(deltaCompactions <= 40, "Expected >=10x reduction vs 400 rewrites, observed \(deltaCompactions) compactions")
+        #expect(deltaDirectAppends >= 360)
+
+        var stFinal = stat()
+        #expect(lstat(paths.appLogURL.path, &stFinal) == 0)
+        #expect((stFinal.st_mode & 0o777) == 0o600)
+        let finalDiskData = try AtomicFileStore.readData(at: paths.appLogURL)
+        #expect(finalDiskData.count <= center.highWaterDiskBytes)
+
+        // Reload fresh AppLogCenter and verify the newest 200 entries (#401...#600) survived intact.
+        let reloaded = AppLogCenter(
+            paths: paths,
+            capacity: capacity,
+            maxDiskBytes: 256 * 1024,
+            minimumLevel: .debug,
+            enableDiskPersistence: true
+        )
+        let reloadedEntries = reloaded.snapshot().entries
+        #expect(reloadedEntries.count == capacity)
+        #expect(reloadedEntries.first?.message == "steady-state-entry-401")
+        #expect(reloadedEntries.last?.message == "steady-state-entry-600")
+    }
+
+    @Test("36. LogsViewModel fast ASCII & Unicode search matches exact semantics and filters 5,000 entries under 50ms in Debug")
+    @MainActor
+    func logsViewModelFastSearchParityAndPerformance() throws {
+        let dir = try makeTempDir("logs-vm-search")
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let logCenter = AppLogCenter(paths: paths, capacity: 5_000, enableDiskPersistence: false)
+
+        let baseDate = Date(timeIntervalSince1970: 1_796_120_000)
+        let categories = AppLogCategory.allCases
+        let levels = AppLogLevel.allCases
+        var entries: [AppLogEntry] = []
+        entries.reserveCapacity(5_000)
+
+        for idx in 0..<5_000 {
+            let level = levels[idx % levels.count]
+            let category = categories[idx % categories.count]
+            let source: String
+            let message: String
+            if idx == 4_999 {
+                source = "NetworkDiagnosticsService"
+                message = "SOCKS5 handshake passed on 127.0.0.1:7897 [probe-4999]"
+            } else if idx % 250 == 0 {
+                source = "ProxyHealthProbe"
+                message = "中文告警: 节点延迟飙升 via Über-Proxy (seq=\(idx))"
+            } else if idx % 17 == 0 {
+                source = "AntigravityLauncher"
+                message = "TLS_HANDSHAKE verified for direct launch seq=\(idx)"
+            } else {
+                source = "HimalayaCoreWorker"
+                message = "Routine background telemetry tick #\(idx) status=ok"
+            }
+            entries.append(
+                AppLogEntry(
+                    id: UInt64(idx + 1),
+                    timestamp: baseDate.addingTimeInterval(Double(idx) * 0.1),
+                    level: level,
+                    category: category,
+                    source: source,
+                    message: message
+                )
+            )
+        }
+
+        let snapshot = AppLogSnapshot(
+            entries: entries,
+            capacity: 5_000,
+            totalWritten: 5_000,
+            evictedCount: 0,
+            minimumLevel: .debug,
+            revision: 1,
+            logFileURL: paths.appLogURL
+        )
+        let vm = LogsViewModel(
+            preferencesController: prefs,
+            logCenter: logCenter,
+            enableIO: false,
+            overrideSnapshot: snapshot
+        )
+        #expect(vm.filteredEntries.count == 5_000)
+
+        func referenceFilter(
+            query: String,
+            level: AppLogLevel? = nil,
+            category: AppLogCategory? = nil
+        ) -> [UInt64] {
+            let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
+            return entries.reversed().compactMap { entry in
+                if let level, entry.level < level { return nil }
+                if let category, entry.category != category { return nil }
+                if !trimmed.isEmpty {
+                    let matched = entry.message.range(of: trimmed, options: .caseInsensitive) != nil
+                        || entry.source.range(of: trimmed, options: .caseInsensitive) != nil
+                        || entry.category.rawValue.range(of: trimmed, options: .caseInsensitive) != nil
+                        || entry.category.displayName.range(of: trimmed, options: .caseInsensitive) != nil
+                        || entry.level.shortCode.range(of: trimmed, options: .caseInsensitive) != nil
+                        || entry.level.displayName.range(of: trimmed, options: .caseInsensitive) != nil
+                    if !matched { return nil }
+                }
+                return entry.id
+            }
+        }
+
+        // Exact semantic parity across ASCII message, source, category, level, and Unicode/CJK queries.
+        let testQueries = [
+            "socks5",
+            "PROBE-4999",
+            "networkdiagnostics",
+            "tls_handshake",
+            "antigravity",
+            "WRN",
+            "error",
+            "中文告警",
+            "über-proxy",
+            "ÜBER-PROXY",
+            "no-such-substring-xyz"
+        ]
+        for query in testQueries {
+            vm.applySearchQueryImmediately(query)
+            let expectedIDs = referenceFilter(query: query)
+            #expect(vm.filteredEntries.map(\.id) == expectedIDs, "Mismatch for query '\(query)'")
+        }
+
+        // Combined level + category + query filter parity.
+        vm.filterLevel = .warning
+        vm.selectedCategory = .proxy
+        vm.applySearchQueryImmediately("tls_handshake")
+        #expect(
+            vm.filteredEntries.map(\.id) == referenceFilter(
+                query: "tls_handshake",
+                level: .warning,
+                category: .proxy
+            )
+        )
+        vm.filterLevel = nil
+        vm.selectedCategory = nil
+        vm.applySearchQueryImmediately("")
+
+        // Performance benchmark: filtering 5,000 entries cleanly under 50ms in Debug.
+        let clock = ContinuousClock()
+        let elapsed = clock.measure {
+            vm.applySearchQueryImmediately("probe-4999")
+        }
+        #expect(vm.filteredEntries.count == 1)
+        #expect(vm.filteredEntries[0].id == 5_000)
+        #expect(elapsed < .milliseconds(50), "5,000-entry ASCII log filter took \(elapsed), expected < 50ms in Debug")
     }
 }

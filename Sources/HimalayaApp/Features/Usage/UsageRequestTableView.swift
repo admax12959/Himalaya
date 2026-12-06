@@ -5,6 +5,69 @@ import HimalayaDesign
 import QuartzCore
 import SwiftUI
 
+/// Compact `UInt16` bitmask representation of visible `UsageRequestColumnID`s
+/// for zero-allocation O(1) column visibility checks in AppKit header/cell hot paths.
+public struct UsageRequestColumnMask: OptionSet, Sendable, Equatable, Hashable {
+    public var rawValue: UInt16
+
+    public nonisolated init(rawValue: UInt16) {
+        self.rawValue = rawValue
+    }
+
+    @inline(__always)
+    public nonisolated static func bitIndex(for column: UsageRequestColumnID) -> Int {
+        switch column {
+        case .time: return 0
+        case .model: return 1
+        case .cost: return 2
+        case .freshInput: return 3
+        case .output: return 4
+        case .cacheRead: return 5
+        case .cacheWrite: return 6
+        case .hitRate: return 7
+        case .speed: return 8
+        case .firstToken: return 9
+        case .duration: return 10
+        }
+    }
+
+    @inline(__always)
+    public nonisolated static func bit(for column: UsageRequestColumnID) -> UsageRequestColumnMask {
+        let index = bitIndex(for: column)
+        precondition(index >= 0 && index < UInt16.bitWidth, "UsageRequestColumnID exceeds UInt16 bitmask capacity")
+        return UsageRequestColumnMask(rawValue: UInt16(1) &<< index)
+    }
+
+    public nonisolated static let all = UsageRequestColumnMask(columns: UsageRequestColumnID.allCases)
+
+    public nonisolated init<S: Sequence>(columns: S) where S.Element == UsageRequestColumnID {
+        precondition(
+            UsageRequestColumnID.allCases.count <= UInt16.bitWidth,
+            "UsageRequestColumnID.allCases.count must be <= 16 to fit in UInt16 bitmask"
+        )
+        var bits: UInt16 = 0
+        for column in columns {
+            bits |= UInt16(1) &<< Self.bitIndex(for: column)
+        }
+        self.rawValue = bits
+    }
+
+    @inline(__always)
+    public nonisolated func contains(_ column: UsageRequestColumnID) -> Bool {
+        (rawValue & (UInt16(1) &<< Self.bitIndex(for: column))) != 0
+    }
+
+    @inline(__always)
+    public nonisolated mutating func insert(_ column: UsageRequestColumnID) {
+        rawValue |= UInt16(1) &<< Self.bitIndex(for: column)
+    }
+
+    @inline(__always)
+    public nonisolated mutating func remove(_ column: UsageRequestColumnID) {
+        rawValue &= ~(UInt16(1) &<< Self.bitIndex(for: column))
+    }
+}
+
 /// Explicit layout state machine for `UsageRequestTableView` (zero loose booleans, zero horizontal scrolling).
 enum UsageRequestTableLayoutMode: Equatable, Sendable {
     /// Wide workbench viewport: single-line CC Switch multi-column layout (`38pt` rows).
@@ -75,9 +138,9 @@ enum UsageRequestTableColumns {
         case .cacheRead: return 58
         case .cacheWrite: return 62
         case .hitRate: return 54
-        case .speed: return 76
-        case .firstToken: return 52
-        case .duration: return 56
+        case .speed: return 90
+        case .firstToken: return 48
+        case .duration: return 52
         }
     }
 
@@ -265,6 +328,7 @@ struct UsageRequestTableView: NSViewRepresentable {
         HimalayaOverlayScroller.enforce(on: scrollView, hidden: false)
 
         let orderedCols = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
+        let visibleMask = UsageRequestColumnMask(columns: orderedCols)
 
         let tableView = UsageRequestNSTableView(frame: scrollView.bounds)
         tableView.identifier = NSUserInterfaceItemIdentifier("usage.requests.tableView")
@@ -324,8 +388,9 @@ struct UsageRequestTableView: NSViewRepresentable {
         headerView.configure(
             layoutMode: layoutMode,
             columns: orderedCols,
+            visibleColumnMask: visibleMask,
             activeSortKey: activeSortKey,
-            l10n: l10n,
+            strings: coordinator.localizedStrings,
             palette: coordinator.currentPalette
         )
         tableView.reloadData()
@@ -366,6 +431,7 @@ struct UsageRequestTableView: NSViewRepresentable {
         private var lastScrollToTopToken: UInt64
         private var lastSelectedKey: TurnKey?
         private var orderedColumns: [UsageRequestColumnID]
+        private var visibleColumnMask: UsageRequestColumnMask
         private var lastVisibleColumns: Set<UsageRequestColumnID>
         private var lastLayoutMode: UsageRequestTableLayoutMode
         private var lastActiveSortKey: UsageRequestSortKey
@@ -376,6 +442,7 @@ struct UsageRequestTableView: NSViewRepresentable {
         private var lastIsWindowActive: Bool
         private var lastLanguage: ResolvedLanguage
         private var l10n: L10n
+        fileprivate private(set) var localizedStrings: UsageRequestTableLocalizedStrings
         fileprivate private(set) var currentPalette: UsageRequestTablePalette
 
         private var onSelectSortKey: @MainActor (UsageRequestSortKey) -> Void
@@ -416,7 +483,9 @@ struct UsageRequestTableView: NSViewRepresentable {
             self.lastScrollToTopToken = scrollToTopToken
             self.lastSelectedKey = selectedKey
             self.lastVisibleColumns = visibleColumns
-            self.orderedColumns = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
+            let initialOrdered = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
+            self.orderedColumns = initialOrdered
+            self.visibleColumnMask = UsageRequestColumnMask(columns: initialOrdered)
             self.lastLayoutMode = layoutMode
             self.lastActiveSortKey = activeSortKey
             self.referenceDate = referenceDate
@@ -427,6 +496,7 @@ struct UsageRequestTableView: NSViewRepresentable {
             self.lastIsWindowActive = isWindowActive
             self.lastLanguage = l10n.lang
             self.l10n = l10n
+            self.localizedStrings = UsageRequestTableLocalizedStrings.resolve(l10n: l10n)
             self.currentPalette = UsageRequestTablePalette.resolve(theme: theme)
             self.onSelectSortKey = onSelectSortKey
             self.onSelectRequest = onSelectRequest
@@ -512,7 +582,13 @@ struct UsageRequestTableView: NSViewRepresentable {
             self.lastLanguage = l10n.lang
 
             if columnsChanged {
-                self.orderedColumns = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
+                let updatedOrdered = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
+                self.orderedColumns = updatedOrdered
+                self.visibleColumnMask = UsageRequestColumnMask(columns: updatedOrdered)
+            }
+
+            if languageChanged {
+                self.localizedStrings = UsageRequestTableLocalizedStrings.resolve(l10n: l10n)
             }
 
             if themeChanged {
@@ -525,8 +601,9 @@ struct UsageRequestTableView: NSViewRepresentable {
                 headerView?.configure(
                     layoutMode: layoutMode,
                     columns: orderedColumns,
+                    visibleColumnMask: visibleColumnMask,
                     activeSortKey: activeSortKey,
-                    l10n: l10n,
+                    strings: localizedStrings,
                     palette: currentPalette
                 )
             }
@@ -774,10 +851,12 @@ struct UsageRequestTableView: NSViewRepresentable {
                 record: record,
                 layoutMode: lastLayoutMode,
                 columns: orderedColumns,
+                visibleColumnMask: visibleColumnMask,
                 showTopDivider: row > 0,
                 referenceLocalYear: referenceLocalYear,
                 referenceLocalYearDay: referenceLocalYearDay,
                 l10n: l10n,
+                strings: localizedStrings,
                 palette: currentPalette,
                 isSelected: isSelected,
                 isHovered: isHovered,
@@ -831,6 +910,7 @@ private final class UsageRequestTableHeaderView: NSTableHeaderView {
 
     private var layoutMode: UsageRequestTableLayoutMode = .wideSingleLine
     private var columns: [UsageRequestColumnID] = []
+    private var visibleColumnMask: UsageRequestColumnMask = []
     private var activeSortKey: UsageRequestSortKey = .timeDescending
     private var labelsByColumn: [UsageRequestColumnID: NSTextField] = [:]
     private var compactLabelsByColumn: [UsageRequestCompactColumn: NSTextField] = [:]
@@ -869,12 +949,14 @@ private final class UsageRequestTableHeaderView: NSTableHeaderView {
     func configure(
         layoutMode: UsageRequestTableLayoutMode,
         columns: [UsageRequestColumnID],
+        visibleColumnMask: UsageRequestColumnMask,
         activeSortKey: UsageRequestSortKey,
-        l10n: L10n,
+        strings: UsageRequestTableLocalizedStrings,
         palette: UsageRequestTablePalette
     ) {
         self.layoutMode = layoutMode
         self.columns = columns
+        self.visibleColumnMask = visibleColumnMask
         self.activeSortKey = activeSortKey
         layer?.backgroundColor = palette.headerSurfaceCG
         bottomDividerLayer.backgroundColor = palette.borderSubtleCG
@@ -882,17 +964,22 @@ private final class UsageRequestTableHeaderView: NSTableHeaderView {
         switch layoutMode {
         case .wideSingleLine:
             for col in UsageRequestCompactColumn.allCases {
-                compactLabelsByColumn[col]?.isHidden = true
+                if let field = compactLabelsByColumn[col], !field.isHidden {
+                    field.isHidden = true
+                }
             }
-            let visibleSet = Set(columns)
             for col in UsageRequestColumnID.allCases {
                 guard let field = labelsByColumn[col] else { continue }
-                if !visibleSet.contains(col) {
-                    field.isHidden = true
+                if !visibleColumnMask.contains(col) {
+                    if !field.isHidden {
+                        field.isHidden = true
+                    }
                     continue
                 }
-                field.isHidden = false
-                let baseTitle = l10n.usageRequestColumnLabel(col)
+                if field.isHidden {
+                    field.isHidden = false
+                }
+                let baseTitle = strings.wideHeaderTitle(for: col)
                 let colSort = UsageRequestTableColumns.sortKey(for: col)
                 applyHeaderLabelStyle(
                     field: field,
@@ -905,14 +992,18 @@ private final class UsageRequestTableHeaderView: NSTableHeaderView {
 
         case .compactTwoLine:
             for col in UsageRequestColumnID.allCases {
-                labelsByColumn[col]?.isHidden = true
+                if let field = labelsByColumn[col], !field.isHidden {
+                    field.isHidden = true
+                }
             }
             for col in UsageRequestCompactColumn.allCases {
                 guard let field = compactLabelsByColumn[col] else { continue }
-                field.isHidden = false
+                if field.isHidden {
+                    field.isHidden = false
+                }
                 applyHeaderLabelStyle(
                     field: field,
-                    baseTitle: col.headerTitle(l10n: l10n),
+                    baseTitle: strings.compactHeaderTitle(for: col),
                     columnSortKey: col.sortKey,
                     activeSortKey: activeSortKey,
                     palette: palette
@@ -929,7 +1020,16 @@ private final class UsageRequestTableHeaderView: NSTableHeaderView {
         activeSortKey: UsageRequestSortKey,
         palette: UsageRequestTablePalette
     ) {
-        let isActiveSort = (columnSortKey != nil && columnSortKey == activeSortKey)
+        let isActiveSort: Bool
+        if let columnSortKey {
+            if columnSortKey == .estimatedSpeedDescending {
+                isActiveSort = (activeSortKey == .estimatedSpeedDescending || activeSortKey == .decodeSpeedDescending)
+            } else {
+                isActiveSort = (columnSortKey == activeSortKey)
+            }
+        } else {
+            isActiveSort = false
+        }
         if isActiveSort {
             let arrow = (activeSortKey == .ttftAscending) ? "↑" : "↓"
             field.stringValue = "\(baseTitle) \(arrow)"
@@ -1116,6 +1216,7 @@ private final class UsageRequestCellView: NSTableCellView {
 
     private var layoutMode: UsageRequestTableLayoutMode = .wideSingleLine
     private var visibleColumns: [UsageRequestColumnID] = []
+    private var visibleColumnMask: UsageRequestColumnMask = []
     private var showTopDivider: Bool = false
 
     override init(frame frameRect: NSRect) {
@@ -1187,10 +1288,12 @@ private final class UsageRequestCellView: NSTableCellView {
         record: UsageRequestRecord,
         layoutMode: UsageRequestTableLayoutMode,
         columns: [UsageRequestColumnID],
+        visibleColumnMask: UsageRequestColumnMask,
         showTopDivider: Bool,
         referenceLocalYear: Int32,
         referenceLocalYearDay: Int32,
         l10n: L10n,
+        strings: UsageRequestTableLocalizedStrings,
         palette: UsageRequestTablePalette,
         isSelected: Bool,
         isHovered: Bool,
@@ -1198,22 +1301,30 @@ private final class UsageRequestCellView: NSTableCellView {
     ) {
         self.layoutMode = layoutMode
         self.visibleColumns = columns
+        self.visibleColumnMask = visibleColumnMask
         self.showTopDivider = showTopDivider
-        let visibleSet = Set(columns)
 
         switch layoutMode {
         case .wideSingleLine:
             for col in UsageRequestCompactColumn.allCases {
-                compactPrimaryByColumn[col]?.isHidden = true
-                compactSecondaryByColumn[col]?.isHidden = true
+                if let primary = compactPrimaryByColumn[col], !primary.isHidden {
+                    primary.isHidden = true
+                }
+                if let secondary = compactSecondaryByColumn[col], !secondary.isHidden {
+                    secondary.isHidden = true
+                }
             }
             for col in UsageRequestColumnID.allCases {
                 guard let field = labelsByColumn[col] else { continue }
-                if !visibleSet.contains(col) {
-                    field.isHidden = true
+                if !visibleColumnMask.contains(col) {
+                    if !field.isHidden {
+                        field.isHidden = true
+                    }
                     continue
                 }
-                field.isHidden = false
+                if field.isHidden {
+                    field.isHidden = false
+                }
                 switch col {
                 case .time:
                     let timeText = UsageViewModel.formatLocalRequestRowTime(
@@ -1233,7 +1344,7 @@ private final class UsageRequestCellView: NSTableCellView {
                         Self.setText(field, UsageViewModel.formatDetailedCostUSD(record.totalCostUSD))
                         field.textColor = palette.textPrimary
                     } else {
-                        Self.setText(field, l10n.usageUnpricedShort)
+                        Self.setText(field, strings.unpricedShort)
                         field.textColor = palette.statusAmber
                     }
 
@@ -1259,17 +1370,23 @@ private final class UsageRequestCellView: NSTableCellView {
                     field.textColor = palette.cacheColor(for: tone)
 
                 case .speed:
-                    let text = UsageViewModel.formatCCSwitchEstimatedSpeed(record.estimatedTokensPerSecond)
+                    let text = strings.formatPrimarySpeed(for: record)
                     Self.setText(field, text)
-                    field.textColor = record.estimatedTokensPerSecond != nil ? palette.textSecondary : palette.textTertiary
+                    field.textColor = record.speedMeasurementKind == .exactDecode
+                        ? palette.textPrimary
+                        : palette.textTertiary
+                    let tip = strings.speedTooltip(for: record)
+                    if field.toolTip != tip {
+                        field.toolTip = tip
+                    }
 
                 case .firstToken:
-                    let text = UsageViewModel.formatCCSwitchSeconds(record.ttftMs.map(Double.init))
+                    let text = UsageViewModel.formatExactSeconds(record.ttftMs.map(Double.init))
                     Self.setText(field, text)
                     field.textColor = record.ttftMs != nil ? palette.textSecondary : palette.textTertiary
 
                 case .duration:
-                    let text = UsageViewModel.formatCCSwitchSeconds(record.totalDurationMs.map(Double.init))
+                    let text = UsageViewModel.formatExactSeconds(record.totalDurationMs.map(Double.init))
                     Self.setText(field, text)
                     field.textColor = record.totalDurationMs != nil ? palette.textSecondary : palette.textTertiary
                 }
@@ -1277,13 +1394,19 @@ private final class UsageRequestCellView: NSTableCellView {
 
         case .compactTwoLine:
             for col in UsageRequestColumnID.allCases {
-                labelsByColumn[col]?.isHidden = true
+                if let field = labelsByColumn[col], !field.isHidden {
+                    field.isHidden = true
+                }
             }
             for col in UsageRequestCompactColumn.allCases {
                 guard let primary = compactPrimaryByColumn[col],
                       let secondary = compactSecondaryByColumn[col] else { continue }
-                primary.isHidden = false
-                secondary.isHidden = false
+                if primary.isHidden {
+                    primary.isHidden = false
+                }
+                if secondary.isHidden {
+                    secondary.isHidden = false
+                }
                 secondary.textColor = palette.textTertiary
 
                 switch col {
@@ -1298,11 +1421,17 @@ private final class UsageRequestCellView: NSTableCellView {
                     Self.setText(secondary, timeText)
 
                 case .speed:
-                    let speedText = UsageViewModel.formatCCSwitchEstimatedSpeed(record.estimatedTokensPerSecond)
+                    let speedText = strings.formatPrimarySpeed(for: record)
                     Self.setText(primary, speedText)
-                    primary.textColor = record.estimatedTokensPerSecond != nil ? palette.textPrimary : palette.textTertiary
+                    primary.textColor = record.speedMeasurementKind == .exactDecode
+                        ? palette.textPrimary
+                        : palette.textTertiary
+                    let tip = strings.speedTooltip(for: record)
+                    if primary.toolTip != tip {
+                        primary.toolTip = tip
+                    }
                     if let ttftMs = record.ttftMs {
-                        let ttftText = UsageViewModel.formatCCSwitchSeconds(Double(ttftMs))
+                        let ttftText = UsageViewModel.formatExactSeconds(Double(ttftMs))
                         Self.setText(secondary, l10n.usageCompactFirstTokenShort(ttftText))
                     } else {
                         Self.setText(secondary, "—")
@@ -1313,7 +1442,7 @@ private final class UsageRequestCellView: NSTableCellView {
                     Self.setText(primary, UsageViewModel.formatCCSwitchHitRate(record.cacheHitRate))
                     primary.textColor = palette.cacheColor(for: tone)
                     let cacheReadText = UsageViewModel.formatCCSwitchTokens(record.cacheReadTokens)
-                    if visibleSet.contains(.cacheWrite) && record.cacheWriteTokens > 0 {
+                    if visibleColumnMask.contains(.cacheWrite) && record.cacheWriteTokens > 0 {
                         let writeText = UsageViewModel.formatCCSwitchTokens(record.cacheWriteTokens)
                         Self.setText(secondary, "\(cacheReadText) · +\(writeText)")
                     } else {
@@ -1333,11 +1462,11 @@ private final class UsageRequestCellView: NSTableCellView {
                         Self.setText(primary, UsageViewModel.formatDetailedCostUSD(record.totalCostUSD))
                         primary.textColor = palette.textPrimary
                     } else {
-                        Self.setText(primary, l10n.usageUnpricedShort)
+                        Self.setText(primary, strings.unpricedShort)
                         primary.textColor = palette.statusAmber
                     }
                     if let totalDurationMs = record.totalDurationMs {
-                        let durText = UsageViewModel.formatCCSwitchSeconds(Double(totalDurationMs))
+                        let durText = UsageViewModel.formatExactSeconds(Double(totalDurationMs))
                         Self.setText(secondary, l10n.usageTotalDurationShort(durText))
                     } else {
                         Self.setText(secondary, "—")
@@ -1504,6 +1633,117 @@ private struct UsageRequestTablePalette {
         case .partial: return statusAmber
         case .cold: return statusRed
         case .unavailable: return textTertiary
+        }
+    }
+}
+
+/// Pre-resolved localized header labels and static tooltips cached once per language change
+/// so scrolling AppKit cells never reallocate static `L10n` strings.
+@MainActor
+private struct UsageRequestTableLocalizedStrings {
+    private let wideHeaderTitles: [String]
+    private let compactHeaderTitles: [String]
+    let unpricedShort: String
+    let bufferedSpeedSuffix: String
+    private let exactDecodeTooltip: String
+    private let bufferedE2ETooltipNil: String
+    private let bufferedE2ETooltips: [String]
+    private let unmeasuredTooltips: [String]
+
+    private static let orderedExclusionReasons: [UsageSpeedExclusionReason] = [
+        .noNativeTiming,
+        .missingTimingComponent,
+        .tooFewOutputTokens,
+        .tooShortStreamingDuration,
+        .implausibleBurstSpike,
+        .stalledDuration,
+        .sharedGenerationTiming,
+    ]
+
+    @inline(__always)
+    private static func compactIndex(for column: UsageRequestCompactColumn) -> Int {
+        switch column {
+        case .timeModel: return 0
+        case .speed: return 1
+        case .cache: return 2
+        case .tokens: return 3
+        case .cost: return 4
+        }
+    }
+
+    @inline(__always)
+    private static func exclusionReasonIndex(for reason: UsageSpeedExclusionReason) -> Int {
+        switch reason {
+        case .noNativeTiming: return 0
+        case .missingTimingComponent: return 1
+        case .tooFewOutputTokens: return 2
+        case .tooShortStreamingDuration: return 3
+        case .implausibleBurstSpike: return 4
+        case .stalledDuration: return 5
+        case .sharedGenerationTiming: return 6
+        }
+    }
+
+    static func resolve(l10n: L10n) -> UsageRequestTableLocalizedStrings {
+        var wideTitles = Array(repeating: "", count: UsageRequestColumnID.allCases.count)
+        for col in UsageRequestColumnID.allCases {
+            wideTitles[UsageRequestColumnMask.bitIndex(for: col)] = l10n.usageRequestColumnLabel(col)
+        }
+        var compactTitles = Array(repeating: "", count: UsageRequestCompactColumn.allCases.count)
+        for col in UsageRequestCompactColumn.allCases {
+            compactTitles[compactIndex(for: col)] = col.headerTitle(l10n: l10n)
+        }
+        let bufferedTips = orderedExclusionReasons.map { l10n.usageSpeedTooltipBufferedE2E($0) }
+        let unmeasuredTips = orderedExclusionReasons.map {
+            l10n.usageSpeedExclusionDetail($0, hasE2EFallback: false)
+        }
+        return UsageRequestTableLocalizedStrings(
+            wideHeaderTitles: wideTitles,
+            compactHeaderTitles: compactTitles,
+            unpricedShort: l10n.usageUnpricedShort,
+            bufferedSpeedSuffix: l10n.usageSpeedBufferedSuffix,
+            exactDecodeTooltip: l10n.usageSpeedTooltipExactDecode,
+            bufferedE2ETooltipNil: l10n.usageSpeedTooltipBufferedE2E(nil),
+            bufferedE2ETooltips: bufferedTips,
+            unmeasuredTooltips: unmeasuredTips
+        )
+    }
+
+    @inline(__always)
+    func wideHeaderTitle(for column: UsageRequestColumnID) -> String {
+        wideHeaderTitles[UsageRequestColumnMask.bitIndex(for: column)]
+    }
+
+    @inline(__always)
+    func compactHeaderTitle(for column: UsageRequestCompactColumn) -> String {
+        compactHeaderTitles[Self.compactIndex(for: column)]
+    }
+
+    @inline(__always)
+    func formatPrimarySpeed(for record: UsageRequestRecord) -> String {
+        switch record.speedMeasurementKind {
+        case .exactDecode:
+            return UsageViewModel.formatExactSpeedInteger(record.decodeTokensPerSecond)
+        case .bufferedE2E:
+            return UsageViewModel.formatBufferedE2ESpeed(record.e2eTokensPerSecond, suffix: bufferedSpeedSuffix)
+        case .unmeasured:
+            return "—"
+        }
+    }
+
+    @inline(__always)
+    func speedTooltip(for record: UsageRequestRecord) -> String {
+        switch record.speedMeasurementKind {
+        case .exactDecode:
+            return exactDecodeTooltip
+        case .bufferedE2E:
+            if let reason = record.speedExclusionReason {
+                return bufferedE2ETooltips[Self.exclusionReasonIndex(for: reason)]
+            }
+            return bufferedE2ETooltipNil
+        case .unmeasured:
+            let reason = record.speedExclusionReason ?? .noNativeTiming
+            return unmeasuredTooltips[Self.exclusionReasonIndex(for: reason)]
         }
     }
 }

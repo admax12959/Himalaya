@@ -1376,15 +1376,21 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             await settle(120)
         }
 
-        // 3. Verify Request Detail Sheet open & close cleanly without crash
+        // 3. Verify In-Page Request Detail push & pop cleanly without modal sheet or crash
         if let firstReq = usageVM.filteredRequests.first {
             usageVM.inspectRequest(firstReq.turnKey)
             await settle(180)
             if usageVM.inspectedRequest?.turnKey != firstReq.turnKey {
-                usageRequestsFailures.append("Usage Request Detail Sheet failed to resolve inspectedRequest")
+                usageRequestsFailures.append("Usage In-Page Request Detail failed to resolve inspectedRequest")
+            }
+            if usageVM.detailRoute.returnTab != .requests {
+                usageRequestsFailures.append("Usage In-Page Request Detail did not preserve returnTab == .requests")
             }
             usageVM.dismissRequestDetail()
             await settle(160)
+            if !usageVM.detailRoute.isRoot || usageVM.activeTab != .requests {
+                usageRequestsFailures.append("Usage In-Page Request Detail pop did not restore .root / .requests")
+            }
         }
 
         // 4. Verify pure-Swift zero-ObjC formatters & local POSIX row-time parity
@@ -1481,19 +1487,55 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
         prefs.logLevel = originalLogLevel
 
-        // Verify Sessions tab + Session Detail Sheet open/close cleanly on smokeSample
+        // Verify Overview Cost Anatomy & Attribution Top Driver snapshots
+        let overviewAnatomy = usageVM.overviewCostAnatomySnapshot(l10n: prefs.l10n)
+        if overviewAnatomy.buckets.count != 4 || overviewAnatomy.totalTokens <= 0 {
+            usageRequestsFailures.append("Usage Overview Cost Anatomy expected 4 non-empty buckets for smokeSample")
+        }
+        if usageVM.attributionTopDriverSnapshot(l10n: prefs.l10n) == nil {
+            usageRequestsFailures.append("Usage Attribution Top Driver snapshot unexpectedly nil for smokeSample")
+        }
+
+        // Verify Sessions tab + In-Page Session Detail push, actor filter, inline top-step expand & pop cleanly on smokeSample
         usageVM.selectActiveTab(.sessions)
         await settle(160)
         if usageVM.filteredAndSortedSessions().isEmpty {
             usageRequestsFailures.append("Usage Sessions tab rendered 0 sessions for smokeSample")
         } else if let firstSession = usageVM.filteredAndSortedSessions().first {
             usageVM.inspectSession(firstSession.rootConversationID)
-            await settle(160)
+            await settle(180)
             if usageVM.inspectedSession?.rootConversationID != firstSession.rootConversationID {
-                usageRequestsFailures.append("Usage Session Detail Sheet failed to resolve inspectedSession")
+                usageRequestsFailures.append("Usage In-Page Session Detail failed to resolve inspectedSession")
             }
-            usageVM.dismissSessionDetail()
+            if let detailSnap = usageVM.sessionDetailViewSnapshot(l10n: prefs.l10n) {
+                if detailSnap.kpiItems.count != 6 {
+                    usageRequestsFailures.append("Usage In-Page Session Detail expected 6 KPI items, got \(detailSnap.kpiItems.count)")
+                }
+                if let firstStep = detailSnap.topSteps.first {
+                    usageVM.toggleDetailExpandedStep(firstStep.id)
+                    if usageVM.detailRoute.expandedStepID != firstStep.id {
+                        usageRequestsFailures.append("Usage In-Page Session Detail failed to expand top step inline")
+                    }
+                    usageVM.toggleDetailExpandedStep(firstStep.id)
+                    if usageVM.detailRoute.expandedStepID != nil {
+                        usageRequestsFailures.append("Usage In-Page Session Detail failed to collapse expanded top step")
+                    }
+                }
+                if let firstSub = detailSnap.subagentRows.first {
+                    usageVM.selectDetailActorFilter(firstSub.conversationID)
+                    if usageVM.detailRoute.selectedActorID != firstSub.conversationID {
+                        usageRequestsFailures.append("Usage In-Page Session Detail failed to select actor filter")
+                    }
+                    usageVM.selectDetailActorFilter(nil)
+                }
+            } else {
+                usageRequestsFailures.append("Usage In-Page Session Detail failed to build sessionDetailViewSnapshot")
+            }
+            usageVM.popDetail()
             await settle(140)
+            if !usageVM.detailRoute.isRoot || usageVM.activeTab != .sessions {
+                usageRequestsFailures.append("Usage In-Page Session Detail pop did not restore .root / .sessions")
+            }
         }
 
         // Restore Overview tab for clean baseline
@@ -1834,7 +1876,14 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
             ("ccHitRate(0.9997)", UsageViewModel.formatCCSwitchHitRate(0.9997), "100%"),
             ("ccEstSpeed(59.6)", UsageViewModel.formatCCSwitchEstimatedSpeed(59.6), "≈60 tok/s"),
             ("ccSeconds(8_500)", UsageViewModel.formatCCSwitchSeconds(8_500), "≈8.5s"),
-            ("ccSeconds(30_400)", UsageViewModel.formatCCSwitchSeconds(30_400), "≈30.4s")
+            ("ccSeconds(30_400)", UsageViewModel.formatCCSwitchSeconds(30_400), "≈30.4s"),
+            ("exactSeconds(8_500)", UsageViewModel.formatExactSeconds(8_500), "8.5s"),
+            ("exactSpeed(145.4)", UsageViewModel.formatExactSpeedInteger(145.4), "145 tok/s"),
+            ("exactSpeedOverflow(1e20)", UsageViewModel.formatExactSpeedInteger(1e20), "—"),
+            ("exactSpeedTiny(0.01)", UsageViewModel.formatExactSpeedInteger(0.01), "<0.1 tok/s"),
+            ("bufferedE2E(28.6)", UsageViewModel.formatBufferedE2ESpeed(28.6), "29/s E2E"),
+            ("bufferedE2EZH(28.6)", UsageViewModel.formatBufferedE2ESpeed(28.6, suffix: "含首字"), "29/s 含首字"),
+            ("bufferedE2EOverflow(1e20)", UsageViewModel.formatBufferedE2ESpeed(1e20), "—")
         ]
         for (label, actual, expected) in ccFormatterChecks where actual != expected {
             usageRequestsFailures.append("CC Switch formatter mismatch for \(label): got '\(actual)', expected '\(expected)'")
@@ -1902,7 +1951,7 @@ private final class GUISmokeAppDelegate: NSObject, NSApplicationDelegate {
         }
 
         // 5. O(1) reconcileRequestSelections clears selectedRequestKey when excluded by timedOnly filter
-        if let untimed = liveVM.filteredRequests.first(where: { $0.decodeTokensPerSecond == nil }) {
+        if let untimed = liveVM.filteredRequests.first(where: { $0.primaryTokensPerSecond == nil }) {
             liveVM.selectRequestRow(untimed.turnKey)
             liveVM.toggleTimedOnlyFilter()
             if liveVM.selectedRequestKey != nil {

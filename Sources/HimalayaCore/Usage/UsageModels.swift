@@ -147,6 +147,7 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
     public let hasExplicitCacheFields: Bool
     public let source: UsageTelemetrySource
     public let responseID: String?
+    public let generationIndex: Int?
     public let clientSurface: UsageClientSurface?
 
     public init(
@@ -167,6 +168,7 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
         hasExplicitCacheFields: Bool = false,
         source: UsageTelemetrySource = .sqliteProtobuf,
         responseID: String? = nil,
+        generationIndex: Int? = nil,
         clientSurface: UsageClientSurface? = nil
     ) {
         self.conversationID = conversationID
@@ -186,6 +188,7 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
         self.hasExplicitCacheFields = hasExplicitCacheFields
         self.source = source
         self.responseID = responseID
+        self.generationIndex = generationIndex
         self.clientSurface = clientSurface
     }
 
@@ -689,12 +692,28 @@ public enum UsageRequestSortKey: String, Sendable, Equatable, Hashable, Codable,
     case durationDescending
 }
 
-/// Explicit reason why a request's speed metric is `nil` (honest telemetry boundary).
+/// Explicit physical regime of a request's primary speed measurement (H-PATE).
+public enum UsageSpeedMeasurementKind: String, Sendable, Equatable, Hashable, Codable {
+    /// Pure unbuffered streaming decode: `(outputTokens - 1) / (streamingMs / 1000)`.
+    /// Qualified within the model's adaptive MAD physical envelope and included in pure-decode aggregates.
+    case exactDecode
+    /// Server-buffered burst, single-token response, or shared generation timing where pure decode time
+    /// leaked into `ttftMs` or cannot be isolated; gracefully displays conserved E2E throughput
+    /// `outputTokens / (totalDurationMs / 1000)` while remaining isolated from pure-decode aggregates.
+    case bufferedE2E
+    /// Missing native timing or non-positive total duration / zero output tokens (honest fail-closed `—`).
+    case unmeasured
+}
+
+/// Explicit reason why a request's pure decode speed metric is excluded (honest telemetry boundary).
 public enum UsageSpeedExclusionReason: String, Sendable, Equatable, Hashable, Codable {
     case noNativeTiming
+    case missingTimingComponent
     case tooFewOutputTokens
     case tooShortStreamingDuration
     case implausibleBurstSpike
+    case stalledDuration
+    case sharedGenerationTiming
 }
 
 /// Compact immutable per-request telemetry record (zero pre-formatted display strings for low memory footprint).
@@ -722,15 +741,16 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
     public let totalDurationMs: Int64?
     public let decodeTokensPerSecond: Double?
     public let e2eTokensPerSecond: Double?
-    /// CC Switch-aligned session estimated speed: `outputTokens / (totalDurationMs / 1000)`
-    /// for requests with `outputTokens >= 200`, `totalDurationMs >= 1000ms`, and `<= 10,000 tok/s`.
-    public let estimatedTokensPerSecond: Double?
     public let estimatedSpeedExclusionReason: UsageSpeedExclusionReason?
     public let speedExclusionReason: UsageSpeedExclusionReason?
+    public let speedMeasurementKind: UsageSpeedMeasurementKind
     public let costBreakdown: TurnCostBreakdown
     public let source: UsageTelemetrySource
     public let responseID: String?
     public let clientSurface: UsageClientSurface?
+
+    /// Conserved end-to-end throughput alias (`e2eTokensPerSecond`) kept zero-overhead for compatibility.
+    public var estimatedTokensPerSecond: Double? { e2eTokensPerSecond }
 
     public init(
         turnKey: TurnKey,
@@ -756,6 +776,7 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         estimatedTokensPerSecond: Double? = nil,
         estimatedSpeedExclusionReason: UsageSpeedExclusionReason? = nil,
         speedExclusionReason: UsageSpeedExclusionReason?,
+        speedMeasurementKind: UsageSpeedMeasurementKind? = nil,
         costBreakdown: TurnCostBreakdown,
         source: UsageTelemetrySource,
         responseID: String?,
@@ -779,15 +800,118 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         self.ttftMs = ttftMs
         self.streamingMs = streamingMs
         self.totalDurationMs = totalDurationMs
-        self.decodeTokensPerSecond = decodeTokensPerSecond
-        self.e2eTokensPerSecond = e2eTokensPerSecond
-        self.estimatedTokensPerSecond = estimatedTokensPerSecond
+        let validDecode = decodeTokensPerSecond.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let resolvedE2E = (e2eTokensPerSecond ?? estimatedTokensPerSecond).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        self.decodeTokensPerSecond = validDecode
+        self.e2eTokensPerSecond = resolvedE2E
         self.estimatedSpeedExclusionReason = estimatedSpeedExclusionReason
         self.speedExclusionReason = speedExclusionReason
+        // Strictly derive `speedMeasurementKind` from validated metrics so contradictory states are unrepresentable.
+        if validDecode != nil {
+            self.speedMeasurementKind = .exactDecode
+        } else if resolvedE2E != nil {
+            self.speedMeasurementKind = .bufferedE2E
+        } else {
+            _ = speedMeasurementKind
+            self.speedMeasurementKind = .unmeasured
+        }
         self.costBreakdown = costBreakdown
         self.source = source
         self.responseID = responseID
         self.clientSurface = clientSurface
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case turnKey, timestamp, canonicalFamilyID, displayName, rawModelID, displayModelID
+        case inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWrite5mTokens, cacheWrite1hTokens
+        case totalPromptTokens, totalTokens, cacheHitRate, ttftMs, streamingMs, totalDurationMs
+        case decodeTokensPerSecond, e2eTokensPerSecond, estimatedTokensPerSecond
+        case estimatedSpeedExclusionReason, speedExclusionReason, speedMeasurementKind
+        case costBreakdown, source, responseID, clientSurface
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        let decodeTPS = try c.decodeIfPresent(Double.self, forKey: .decodeTokensPerSecond)
+        let e2eTPS = try c.decodeIfPresent(Double.self, forKey: .e2eTokensPerSecond)
+        let legacyEstTPS = try c.decodeIfPresent(Double.self, forKey: .estimatedTokensPerSecond)
+        let kind = try c.decodeIfPresent(UsageSpeedMeasurementKind.self, forKey: .speedMeasurementKind)
+        self.init(
+            turnKey: try c.decode(TurnKey.self, forKey: .turnKey),
+            timestamp: try c.decodeIfPresent(Date.self, forKey: .timestamp),
+            canonicalFamilyID: try c.decode(String.self, forKey: .canonicalFamilyID),
+            displayName: try c.decode(String.self, forKey: .displayName),
+            rawModelID: try c.decode(String.self, forKey: .rawModelID),
+            displayModelID: try c.decodeIfPresent(String.self, forKey: .displayModelID),
+            inputTokens: try c.decode(Int64.self, forKey: .inputTokens),
+            outputTokens: try c.decode(Int64.self, forKey: .outputTokens),
+            thinkingTokens: try c.decodeIfPresent(Int64.self, forKey: .thinkingTokens),
+            cacheReadTokens: try c.decode(Int64.self, forKey: .cacheReadTokens),
+            cacheWrite5mTokens: try c.decode(Int64.self, forKey: .cacheWrite5mTokens),
+            cacheWrite1hTokens: try c.decode(Int64.self, forKey: .cacheWrite1hTokens),
+            totalPromptTokens: try c.decode(Int64.self, forKey: .totalPromptTokens),
+            totalTokens: try c.decode(Int64.self, forKey: .totalTokens),
+            cacheHitRate: try c.decodeIfPresent(Double.self, forKey: .cacheHitRate),
+            ttftMs: try c.decodeIfPresent(Int64.self, forKey: .ttftMs),
+            streamingMs: try c.decodeIfPresent(Int64.self, forKey: .streamingMs),
+            totalDurationMs: try c.decodeIfPresent(Int64.self, forKey: .totalDurationMs),
+            decodeTokensPerSecond: decodeTPS,
+            e2eTokensPerSecond: e2eTPS,
+            estimatedTokensPerSecond: legacyEstTPS,
+            estimatedSpeedExclusionReason: try c.decodeIfPresent(UsageSpeedExclusionReason.self, forKey: .estimatedSpeedExclusionReason),
+            speedExclusionReason: try c.decodeIfPresent(UsageSpeedExclusionReason.self, forKey: .speedExclusionReason),
+            speedMeasurementKind: kind,
+            costBreakdown: try c.decode(TurnCostBreakdown.self, forKey: .costBreakdown),
+            source: try c.decode(UsageTelemetrySource.self, forKey: .source),
+            responseID: try c.decodeIfPresent(String.self, forKey: .responseID),
+            clientSurface: try c.decodeIfPresent(UsageClientSurface.self, forKey: .clientSurface)
+        )
+    }
+
+    public func encode(to encoder: any Encoder) throws {
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(turnKey, forKey: .turnKey)
+        try c.encodeIfPresent(timestamp, forKey: .timestamp)
+        try c.encode(canonicalFamilyID, forKey: .canonicalFamilyID)
+        try c.encode(displayName, forKey: .displayName)
+        try c.encode(rawModelID, forKey: .rawModelID)
+        try c.encodeIfPresent(displayModelID, forKey: .displayModelID)
+        try c.encode(inputTokens, forKey: .inputTokens)
+        try c.encode(outputTokens, forKey: .outputTokens)
+        try c.encodeIfPresent(thinkingTokens, forKey: .thinkingTokens)
+        try c.encode(cacheReadTokens, forKey: .cacheReadTokens)
+        try c.encode(cacheWrite5mTokens, forKey: .cacheWrite5mTokens)
+        try c.encode(cacheWrite1hTokens, forKey: .cacheWrite1hTokens)
+        try c.encode(totalPromptTokens, forKey: .totalPromptTokens)
+        try c.encode(totalTokens, forKey: .totalTokens)
+        try c.encodeIfPresent(cacheHitRate, forKey: .cacheHitRate)
+        try c.encodeIfPresent(ttftMs, forKey: .ttftMs)
+        try c.encodeIfPresent(streamingMs, forKey: .streamingMs)
+        try c.encodeIfPresent(totalDurationMs, forKey: .totalDurationMs)
+        try c.encodeIfPresent(decodeTokensPerSecond, forKey: .decodeTokensPerSecond)
+        try c.encodeIfPresent(e2eTokensPerSecond, forKey: .e2eTokensPerSecond)
+        try c.encodeIfPresent(estimatedSpeedExclusionReason, forKey: .estimatedSpeedExclusionReason)
+        try c.encodeIfPresent(speedExclusionReason, forKey: .speedExclusionReason)
+        try c.encode(speedMeasurementKind, forKey: .speedMeasurementKind)
+        try c.encode(costBreakdown, forKey: .costBreakdown)
+        try c.encode(source, forKey: .source)
+        try c.encodeIfPresent(responseID, forKey: .responseID)
+        try c.encodeIfPresent(clientSurface, forKey: .clientSurface)
+    }
+
+    /// Primary display throughput under H-PATE Scheme A:
+    /// - `.exactDecode`: pure decode speed `(N - 1) / (streamingMs / 1000)`
+    /// - `.bufferedE2E`: conserved E2E speed `N / (totalDurationMs / 1000)`
+    /// - `.unmeasured`: `nil`
+    public var primaryTokensPerSecond: Double? {
+        switch speedMeasurementKind {
+        case .exactDecode:
+            return decodeTokensPerSecond
+        case .bufferedE2E:
+            return e2eTokensPerSecond
+        case .unmeasured:
+            return nil
+        }
     }
 
     public var effectiveDisplayModelID: String {
@@ -824,8 +948,6 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
     public let cacheHitRate: Double?
     public let decodeTokensPerSecond: Double?
     public let e2eTokensPerSecond: Double?
-    /// CC Switch-aligned weighted estimated speed: `Σ(eligible output) / (Σ(eligible totalDurationMs) / 1000)`.
-    public let estimatedTokensPerSecond: Double?
     public let medianTTFTMs: Double?
     public let speedSampleCount: Int
     public let estimatedSpeedSampleCount: Int
@@ -837,6 +959,9 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
     /// Timestamp of the latest priced turn included in this model summary within the active window,
     /// enabling unit-rate disclosures to match the exact point-in-time schedule used for billing.
     public let latestPricedTimestamp: Date?
+
+    /// Conserved weighted E2E speed alias (`e2eTokensPerSecond`) kept zero-overhead for compatibility.
+    public var estimatedTokensPerSecond: Double? { e2eTokensPerSecond }
 
     public init(
         canonicalFamilyID: String,
@@ -875,8 +1000,7 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
         self.cacheWrite1hTokens = cacheWrite1hTokens
         self.cacheHitRate = cacheHitRate
         self.decodeTokensPerSecond = decodeTokensPerSecond
-        self.e2eTokensPerSecond = e2eTokensPerSecond
-        self.estimatedTokensPerSecond = estimatedTokensPerSecond
+        self.e2eTokensPerSecond = e2eTokensPerSecond ?? estimatedTokensPerSecond
         self.medianTTFTMs = medianTTFTMs
         self.speedSampleCount = speedSampleCount
         self.estimatedSpeedSampleCount = estimatedSpeedSampleCount
@@ -890,6 +1014,17 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
 
     public var cacheWriteTokens: Int64 {
         UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, cacheWrite1hTokens)
+    }
+
+    /// Primary display speed for the model summary table: pure weighted decode speed,
+    /// gracefully falling back to conserved weighted E2E speed when all turns were server-buffered.
+    public var primaryTokensPerSecond: Double? {
+        decodeTokensPerSecond ?? e2eTokensPerSecond
+    }
+
+    /// True when the model's primary display speed falls back to conserved E2E throughput.
+    public var isPrimarySpeedBufferedFallback: Bool {
+        decodeTokensPerSecond == nil && e2eTokensPerSecond != nil
     }
 
     public var totalPromptTokens: Int64 {
@@ -1114,6 +1249,131 @@ public struct UsageFinOpsSummary: Sendable, Equatable, Hashable, Codable {
     public static let empty = UsageFinOpsSummary()
 }
 
+/// Exact 4-bucket cost & token anatomy (`freshInput`, `cacheRead`, `cacheWrite`, `output` + `thinkingTokens`).
+///
+/// Conservation invariant:
+/// `freshInputCostUSD + cacheReadCostUSD + cacheWriteCostUSD + outputCostUSD == totalCostUSD`.
+/// Note: `outputTokens` already includes `thinkingTokens` under Antigravity's additive token contract;
+/// `thinkingTokens` is exposed strictly as an informational subset and is never double-billed.
+public struct UsageCostAnatomy: Sendable, Equatable, Hashable, Codable {
+    public let freshInputTokens: Int64
+    public let freshInputCostUSD: Decimal
+    public let cacheReadTokens: Int64
+    public let cacheReadCostUSD: Decimal
+    public let cacheWriteTokens: Int64
+    public let cacheWriteCostUSD: Decimal
+    public let outputTokens: Int64
+    public let outputCostUSD: Decimal
+    public let thinkingTokens: Int64
+    public let totalCostUSD: Decimal
+
+    public init(
+        freshInputTokens: Int64 = 0,
+        freshInputCostUSD: Decimal = 0,
+        cacheReadTokens: Int64 = 0,
+        cacheReadCostUSD: Decimal = 0,
+        cacheWriteTokens: Int64 = 0,
+        cacheWriteCostUSD: Decimal = 0,
+        outputTokens: Int64 = 0,
+        outputCostUSD: Decimal = 0,
+        thinkingTokens: Int64 = 0
+    ) {
+        self.freshInputTokens = max(0, freshInputTokens)
+        self.freshInputCostUSD = freshInputCostUSD
+        self.cacheReadTokens = max(0, cacheReadTokens)
+        self.cacheReadCostUSD = cacheReadCostUSD
+        self.cacheWriteTokens = max(0, cacheWriteTokens)
+        self.cacheWriteCostUSD = cacheWriteCostUSD
+        self.outputTokens = max(0, outputTokens)
+        self.outputCostUSD = outputCostUSD
+        self.thinkingTokens = max(0, thinkingTokens)
+        var sum = freshInputCostUSD
+        if !cacheReadCostUSD.isZero { sum += cacheReadCostUSD }
+        if !cacheWriteCostUSD.isZero { sum += cacheWriteCostUSD }
+        if !outputCostUSD.isZero { sum += outputCostUSD }
+        self.totalCostUSD = sum
+    }
+
+    public static let zero = UsageCostAnatomy()
+
+    public var totalTokens: Int64 {
+        let promptA = UsageTokenLimits.saturatingAdd(freshInputTokens, cacheReadTokens)
+        let prompt = UsageTokenLimits.saturatingAdd(promptA, cacheWriteTokens)
+        return UsageTokenLimits.saturatingAdd(prompt, outputTokens)
+    }
+
+    public var visibleOutputTokens: Int64 {
+        max(Int64(0), outputTokens - thinkingTokens)
+    }
+
+    public var thinkingShareOfOutput: Double? {
+        guard outputTokens > 0 else { return nil }
+        return min(1.0, max(0.0, Double(thinkingTokens) / Double(outputTokens)))
+    }
+
+    public var freshInputShare: Double {
+        Self.share(of: freshInputCostUSD, in: totalCostUSD)
+    }
+
+    public var cacheReadShare: Double {
+        Self.share(of: cacheReadCostUSD, in: totalCostUSD)
+    }
+
+    public var cacheWriteShare: Double {
+        Self.share(of: cacheWriteCostUSD, in: totalCostUSD)
+    }
+
+    public var outputShare: Double {
+        Self.share(of: outputCostUSD, in: totalCostUSD)
+    }
+
+    private static func share(of part: Decimal, in total: Decimal) -> Double {
+        let totalDouble = UsageAggregator.decimalToDouble(total)
+        guard totalDouble > 0 else { return 0.0 }
+        let partDouble = UsageAggregator.decimalToDouble(part)
+        let raw = partDouble / totalDouble
+        guard raw.isFinite else { return 0.0 }
+        return min(max(raw, 0.0), 1.0)
+    }
+}
+
+/// Per-session attribution slice grouped by `(canonicalModelID, effortTier)`.
+public struct UsageSessionModelSlice: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let canonicalModelID: String
+    public let displayName: String
+    public let effortTier: UsageEffortTier
+    public let requestCount: Int
+    public let totalTokens: Int64
+    public let estimatedCostUSD: Decimal
+    public let costShare: Double
+    public let thinkingTokens: Int64
+    public let outputTokens: Int64
+
+    public init(
+        canonicalModelID: String,
+        displayName: String,
+        effortTier: UsageEffortTier,
+        requestCount: Int,
+        totalTokens: Int64,
+        estimatedCostUSD: Decimal,
+        costShare: Double,
+        thinkingTokens: Int64,
+        outputTokens: Int64
+    ) {
+        self.id = "\(canonicalModelID)|\(effortTier.rawValue)"
+        self.canonicalModelID = canonicalModelID
+        self.displayName = displayName
+        self.effortTier = effortTier
+        self.requestCount = max(0, requestCount)
+        self.totalTokens = max(0, totalTokens)
+        self.estimatedCostUSD = estimatedCostUSD
+        self.costShare = costShare.isFinite ? min(max(costShare, 0.0), 1.0) : 0.0
+        self.thinkingTokens = max(0, thinkingTokens)
+        self.outputTokens = max(0, outputTokens)
+    }
+}
+
 /// Ordered per-step point inside a session tree for context growth & cost curve inspection.
 public struct UsageSessionStepPoint: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: String { "\(conversationID)#\(stepIndex)" }
@@ -1225,6 +1485,11 @@ public struct UsageSessionTreeSummary: Sendable, Equatable, Hashable, Codable, I
     public let modelsUsed: [String]
     public let subagents: [UsageSubagentNode]
     public let stepTrajectory: [UsageSessionStepPoint]
+    public let costAnatomy: UsageCostAnatomy
+    public let modelBreakdown: [UsageSessionModelSlice]
+    public let cacheWriteTokens: Int64
+    public let freshInputTokens: Int64
+    public let thinkingTokens: Int64
 
     public init(
         rootConversationID: String,
@@ -1256,7 +1521,12 @@ public struct UsageSessionTreeSummary: Sendable, Equatable, Hashable, Codable, I
         primaryModelName: String,
         modelsUsed: [String],
         subagents: [UsageSubagentNode],
-        stepTrajectory: [UsageSessionStepPoint]
+        stepTrajectory: [UsageSessionStepPoint],
+        costAnatomy: UsageCostAnatomy = .zero,
+        modelBreakdown: [UsageSessionModelSlice] = [],
+        cacheWriteTokens: Int64 = 0,
+        freshInputTokens: Int64 = 0,
+        thinkingTokens: Int64? = nil
     ) {
         self.rootConversationID = rootConversationID
         self.title = title
@@ -1288,6 +1558,24 @@ public struct UsageSessionTreeSummary: Sendable, Equatable, Hashable, Codable, I
         self.modelsUsed = modelsUsed
         self.subagents = subagents
         self.stepTrajectory = stepTrajectory
+        self.costAnatomy = costAnatomy
+        self.modelBreakdown = modelBreakdown
+        self.cacheWriteTokens = max(0, cacheWriteTokens)
+        self.freshInputTokens = max(0, freshInputTokens)
+        self.thinkingTokens = max(0, thinkingTokens ?? totalThinkingTokens)
+    }
+
+    /// Returns the highest-cost steps in this session deterministically (sorted by `costUSD` desc,
+    /// `totalPromptTokens` desc, `stepIndex` asc, `conversationID` asc).
+    public func topStepsByCost(limit: Int = 5) -> [UsageSessionStepPoint] {
+        guard limit > 0, !stepTrajectory.isEmpty else { return [] }
+        let sorted = stepTrajectory.sorted { lhs, rhs in
+            if lhs.costUSD != rhs.costUSD { return lhs.costUSD > rhs.costUSD }
+            if lhs.totalPromptTokens != rhs.totalPromptTokens { return lhs.totalPromptTokens > rhs.totalPromptTokens }
+            if lhs.stepIndex != rhs.stepIndex { return lhs.stepIndex < rhs.stepIndex }
+            return lhs.conversationID < rhs.conversationID
+        }
+        return Array(sorted.prefix(limit))
     }
 }
 
@@ -1782,6 +2070,7 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     public let hourlyBuckets: [HourlyUsageBucket]
     public let requests: [UsageRequestRecord]
     public let finOps: UsageFinOpsSummary
+    public let costAnatomy: UsageCostAnatomy
     public let sessionTrees: [UsageSessionTreeSummary]
     public let workspaces: [UsageWorkspaceSummary]
     public let sessionScatterPoints: [UsageScatterPoint]
@@ -1826,6 +2115,7 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         hourlyBuckets: [HourlyUsageBucket] = [],
         requests: [UsageRequestRecord] = [],
         finOps: UsageFinOpsSummary = .empty,
+        costAnatomy: UsageCostAnatomy = .zero,
         sessionTrees: [UsageSessionTreeSummary] = [],
         workspaces: [UsageWorkspaceSummary] = [],
         sessionScatterPoints: [UsageScatterPoint] = [],
@@ -1859,6 +2149,7 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         self.hourlyBuckets = hourlyBuckets
         self.requests = requests
         self.finOps = finOps
+        self.costAnatomy = costAnatomy
         self.sessionTrees = sessionTrees
         self.workspaces = workspaces
         self.sessionScatterPoints = sessionScatterPoints
@@ -1950,6 +2241,7 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
             totalCostUSD: 0,
             models: [],
             dailyBuckets: [],
+            costAnatomy: .zero,
             effortTiers: [],
             clientSurfaces: [],
             activityMatrix: .empty,

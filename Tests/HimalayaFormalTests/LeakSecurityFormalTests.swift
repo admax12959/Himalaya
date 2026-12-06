@@ -577,6 +577,29 @@ struct LeakSecurityFormalTests {
         #expect(jitterChecks == 701 * 3, "Anti-false-green: expected 2103 width x tier jitter checks")
         #expect(oscillations == 0, "Detected \(oscillations) boundary oscillations within ±7pt hysteresis band")
         #expect(monotonicityViolations == 0, "Detected \(monotonicityViolations) tier monotonicity violations")
+
+        // Explicit total measurement state machine (LeakSecurityLayoutState): .unmeasured -> .measured(tier)
+        var layoutState: LeakSecurityLayoutState = .unmeasured
+        #expect(layoutState.resolvedTier == .wide)
+        layoutState.update(width: 0)
+        layoutState.update(width: -10)
+        layoutState.update(width: .nan)
+        layoutState.update(width: .infinity)
+        #expect(layoutState == .unmeasured, "Invalid/non-positive widths must leave .unmeasured untouched")
+
+        // First real measurement enters exact stateless breakpoint tier without prior hysteresis bias
+        layoutState.update(width: 639.0)
+        #expect(layoutState == .measured(.compact))
+        #expect(layoutState.resolvedTier == .compact)
+        // Subsequent measurements enforce ±7pt hysteresis deadband
+        layoutState.update(width: 646.0)
+        #expect(layoutState == .measured(.compact))
+        layoutState.update(width: 647.0)
+        #expect(layoutState == .measured(.wide))
+        layoutState.update(width: 634.0)
+        #expect(layoutState == .measured(.wide))
+        layoutState.update(width: 472.0)
+        #expect(layoutState == .measured(.narrow))
     }
 
     // MARK: - 5. LeakPostureVerdict Exhaustive Cartesian Product (Anti-Vacuously-True Proof)

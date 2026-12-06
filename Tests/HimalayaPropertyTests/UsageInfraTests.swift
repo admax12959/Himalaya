@@ -2028,11 +2028,27 @@ struct UsageInfraTests {
         #expect(cliMeta.workspaceURI == "file:///workspace/Projects/ColabFleet")
         #expect(cliMeta.clientSurface == .antigravityCLI)
 
-        // Cache schema version is bumped to 3 and second collect hits cache + preserves contentRevision
-        #expect(AntigravityUsageCollector.cacheSchemaVersion == 3)
+        // Cache schema version is bumped to 5 (SQLite WAL) and second collect hits cache + preserves contentRevision
+        #expect(AntigravityUsageCollector.cacheSchemaVersion == 5)
         let cacheData = try Data(contentsOf: cacheURL)
-        let cacheText = String(decoding: cacheData, as: UTF8.self)
-        #expect(cacheText.contains("\"schemaVersion\":3"))
+        #expect(cacheData.prefix(16) == Data("SQLite format 3\0".utf8))
+        var cacheDB: OpaquePointer?
+        #expect(sqlite3_open_v2(cacheURL.path, &cacheDB, SQLITE_OPEN_READONLY, nil) == SQLITE_OK)
+        defer { if let cacheDB { _ = sqlite3_close(cacheDB) } }
+        var versionStmt: OpaquePointer?
+        #expect(
+            sqlite3_prepare_v2(
+                cacheDB,
+                "SELECT value FROM cache_meta WHERE key = 'schema_version'",
+                -1,
+                &versionStmt,
+                nil
+            ) == SQLITE_OK
+        )
+        defer { if let versionStmt { _ = sqlite3_finalize(versionStmt) } }
+        #expect(sqlite3_step(versionStmt) == SQLITE_ROW)
+        let storedVersion = sqlite3_column_text(versionStmt, 0).map { String(cString: $0) }
+        #expect(storedVersion == "5")
 
         let second = try await collector.collect()
         #expect(second.conversationMetadata == first.conversationMetadata)
@@ -2282,5 +2298,129 @@ struct UsageInfraTests {
         #expect(snap.workspaces.reduce(0) { $0 + $1.requestCount } == 4)
         #expect(snap.effortTiers.reduce(0) { $0 + $1.requestCount } == 4)
         #expect(snap.clientSurfaces.reduce(0) { $0 + $1.requestCount } == 4)
+    }
+
+    @Test("Bounded parallel scan across 36 mixed SQLite + JSONL files produces bit-identical deduplicated results and fast warm cache hydration")
+    func boundedParallelMixedScanDeterminismAndCache() async throws {
+        let dir = try Self.makeTempDir("parallel-36-mixed")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let rootA = dir.appendingPathComponent("antigravity", isDirectory: true)
+        let rootB = dir.appendingPathComponent("antigravity-cli", isDirectory: true)
+        let cacheURL = dir.appendingPathComponent("cache/usage-cache.json", isDirectory: false)
+
+        let dbCount = 18
+        let transcriptCount = 18
+
+        // Create 18 SQLite conversation DBs (9 in rootA, 9 in rootB) with 2 steps each (36 Path A turns).
+        for idx in 0..<dbCount {
+            let root = (idx % 2 == 0) ? rootA : rootB
+            let convID = String(format: "par-conv-%02d", idx)
+            let dbURL = root
+                .appendingPathComponent("conversations", isDirectory: true)
+                .appendingPathComponent("\(convID).db", isDirectory: false)
+            let db = try Self.openWritableDB(at: dbURL)
+            defer { _ = sqlite3_close(db) }
+            try Self.createAntigravitySchema(db)
+            if idx % 3 == 0 {
+                try Self.execSQL(db, "PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;")
+            } else {
+                try Self.execSQL(db, "PRAGMA journal_mode=DELETE;")
+            }
+            for step in 1...2 {
+                let genIdx = step - 1
+                try Self.insertStep(
+                    db,
+                    idx: Int64(step),
+                    stepType: 15,
+                    status: 3,
+                    metadata: Self.makeStepMetadataBlob(
+                        epochSeconds: 1_796_120_000 + Int64(idx * 60 + step * 10),
+                        generationIndex: genIdx,
+                        omitZeroTag3: genIdx == 0
+                    )
+                )
+                try Self.insertGenMetadata(
+                    db,
+                    idx: Int64(genIdx),
+                    data: Self.makeGenMetadataBlob(
+                        canonicalModel: (idx % 2 == 0) ? "gemini-4-neon" : "claude-sonnet-4-6",
+                        displayLabel: (idx % 2 == 0) ? "Gemini 4 Neon (High)" : "Claude Sonnet 4.6",
+                        ttftMs: 900 + Int64(idx * 10),
+                        streamingMs: 2_500 + Int64(step * 100),
+                        inputTokens: 4_000 + Int64(idx * 100),
+                        outputTokens: 600 + Int64(step * 50),
+                        cacheWriteTokens: (idx % 2 == 1) ? 1_200 : 0,
+                        cacheReadTokens: 18_000 + Int64(idx * 250),
+                        thinkingTokens: 200,
+                        responseOutputTokens: 400 + Int64(step * 50),
+                        responseId: "resp-\(idx)-\(step)"
+                    )
+                )
+            }
+        }
+
+        // Create 18 JSONL transcripts:
+        // - First 6 overlap with par-conv-00..05 step 1 (Path A MUST strictly win!) and add unique step 3.
+        // - Next 12 are transcript-only conversations par-jsonl-06..17 with 2 unique steps each.
+        for idx in 0..<transcriptCount {
+            let root = (idx % 2 == 0) ? rootA : rootB
+            let convID = (idx < 6)
+                ? String(format: "par-conv-%02d", idx)
+                : String(format: "par-jsonl-%02d", idx)
+            let logsDir = root.appendingPathComponent("brain/\(convID)/.system_generated/logs", isDirectory: true)
+            try FileManager.default.createDirectory(at: logsDir, withIntermediateDirectories: true)
+            let fileName = (idx % 2 == 0) ? "transcript_full.jsonl" : "transcript.jsonl"
+            let url = logsDir.appendingPathComponent(fileName, isDirectory: false)
+
+            var lines: [String] = [
+                #"{"step_index":0,"type":"TOOL_CALL","status":"DONE","content":"ignored-tool-payload"}"#
+            ]
+            if idx < 6 {
+                // Overlapping step 1 (should lose to SQLite Path A) + unique step 3
+                lines.append(#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:00:00Z","model":"gemini-4-hydrogen-low","input_tokens":999,"output_tokens":111}"#)
+                lines.append(#"{"step_index":3,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:05:00Z","model":"gemini-4-hydrogen-medium","input_tokens":2000,"output_tokens":300,"cache_read_tokens":5000}"#)
+            } else {
+                lines.append(#"{"step_index":1,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:10:00Z","model":"gemini-4-carbon-high","input_tokens":3000,"output_tokens":450,"cache_read_tokens":9000}"#)
+                lines.append(#"{"step_index":2,"type":"PLANNER_RESPONSE","status":"DONE","created_at":"2026-12-01T10:12:00Z","model":"gemini-4-carbon-high","input_tokens":3500,"output_tokens":500,"cache_read_tokens":11000}"#)
+            }
+            try Data((lines.joined(separator: "\n") + "\n").utf8).write(to: url)
+        }
+
+        // Expected unique deduplicated turns: 18*2 (SQLite) + 6*1 (unique JSONL step 3) + 12*2 (JSONL-only) = 66 turns.
+        let coldCollector = AntigravityUsageCollector(roots: [rootA, rootB], cacheFileURL: cacheURL)
+        let cold = try await coldCollector.collect(now: Date(timeIntervalSince1970: 1_796_126_400))
+        #expect(cold.scannedDatabases == dbCount)
+        #expect(cold.scannedTranscripts == transcriptCount)
+        #expect(cold.skippedBusyDatabases == 0)
+        #expect(cold.cacheHits == 0)
+        #expect(cold.turns.count == 66)
+
+        // Verify Path A strictly won over Path B on overlapping (par-conv-00..05, step 1).
+        for idx in 0..<6 {
+            let convID = String(format: "par-conv-%02d", idx)
+            let overlap = try #require(cold.turns.first { $0.conversationID == convID && $0.stepIndex == 1 })
+            #expect(overlap.source == .sqliteProtobuf)
+            #expect(overlap.hasNativeTiming == true)
+            #expect(overlap.inputTokens == 4_000 + Int64(idx * 100))
+        }
+
+        // Repeat cold uncached parallel scans 3x and assert 100% bit-identical turns & ordering.
+        for _ in 0..<3 {
+            let uncached = AntigravityUsageCollector(roots: [rootA, rootB], cacheFileURL: nil)
+            let run = try await uncached.collect(now: Date(timeIntervalSince1970: 1_796_126_400))
+            #expect(run.scannedDatabases == dbCount)
+            #expect(run.scannedTranscripts == transcriptCount)
+            #expect(run.turns == cold.turns)
+        }
+
+        // Fresh collector hydrates from persisted disk cache with 36 cache hits and zero rescans.
+        #expect(FileManager.default.fileExists(atPath: cacheURL.path))
+        let warmCollector = AntigravityUsageCollector(roots: [rootA, rootB], cacheFileURL: cacheURL)
+        let warm = try await warmCollector.collect(now: Date(timeIntervalSince1970: 1_796_126_500))
+        #expect(warm.scannedDatabases == 0)
+        #expect(warm.scannedTranscripts == 0)
+        #expect(warm.cacheHits == dbCount + transcriptCount)
+        #expect(warm.turns == cold.turns)
     }
 }

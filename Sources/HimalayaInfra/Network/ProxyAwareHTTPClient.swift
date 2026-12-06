@@ -671,8 +671,7 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
     private var rateLimitResetEpoch: TimeInterval?
     private var buffer = Data()
     private var receivedBytes: Int64 = 0
-    private var isCancelled: Bool = false
-    private var isFinished: Bool = false
+    private var phaseMachine = HTTPTransferPhaseMachine()
 
     init(
         maxBytes: Int64,
@@ -693,10 +692,15 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         continuation: CheckedContinuation<HTTPByteResponse, any Error>
     ) {
         lock.lock()
-        if isCancelled || isFinished {
-            isFinished = true
+        let effects = phaseMachine.transition(.start)
+        if effects.contains(.resumeCancelled) {
+            buffer = Data()
             lock.unlock()
             continuation.resume(throwing: CancellationError())
+            return
+        }
+        guard effects.contains(.resumeTask) else {
+            lock.unlock()
             return
         }
 
@@ -711,13 +715,22 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
 
     func cancel() {
         lock.lock()
-        isCancelled = true
-        let cont = continuation
-        continuation = nil
-        let task = activeTask
-        activeTask = nil
-        buffer = Data()
-        isFinished = true
+        let effects = phaseMachine.transition(.cancel)
+        guard !effects.isEmpty else {
+            lock.unlock()
+            return
+        }
+        let cont = effects.contains(.resumeCancelled) ? continuation : nil
+        if effects.contains(.resumeCancelled) {
+            continuation = nil
+        }
+        let task = effects.contains(.cancelTask) ? activeTask : nil
+        if effects.contains(.cancelTask) {
+            activeTask = nil
+        }
+        if effects.contains(.cleanupResources) {
+            buffer = Data()
+        }
         lock.unlock()
 
         task?.cancel()
@@ -738,27 +751,33 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
             completionHandler(nil)
             return
         }
-        if ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts) {
+        let allowed = ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts)
+
+        lock.lock()
+        let effects = phaseMachine.transition(.redirect(allowed: allowed))
+        if effects.contains(.allowRedirect) {
+            lock.unlock()
             completionHandler(request)
             return
         }
-
-        lock.lock()
-        guard !isFinished else {
-            lock.unlock()
-            completionHandler(nil)
-            return
+        let cont = effects.contains(.resumeFailure) ? continuation : nil
+        if effects.contains(.resumeFailure) {
+            continuation = nil
         }
-        let cont = continuation
-        continuation = nil
-        let active = activeTask
-        activeTask = nil
-        buffer = Data()
-        isFinished = true
+        let active = effects.contains(.cancelTask) ? activeTask : nil
+        if effects.contains(.cancelTask) {
+            activeTask = nil
+        }
+        if effects.contains(.cleanupResources) {
+            buffer = Data()
+        }
+        let shouldCancelTask = effects.contains(.cancelTask)
         lock.unlock()
 
-        active?.cancel()
-        task.cancel()
+        if shouldCancelTask {
+            active?.cancel()
+            task.cancel()
+        }
         cont?.resume(throwing: HTTPClientError.insecureURL(request.url?.absoluteString ?? ""))
         completionHandler(nil)
     }
@@ -772,18 +791,19 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
         lock.lock()
-        if isFinished || continuation == nil {
+        guard phaseMachine.phase.isRunning, continuation != nil else {
+            _ = phaseMachine.transition(.receiveResponse(.reject))
             lock.unlock()
             completionHandler(.cancel)
             return
         }
 
         guard let http = response as? HTTPURLResponse else {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveResponse(.reject))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
             activeTask = nil
             buffer = Data()
-            isFinished = true
             lock.unlock()
             completionHandler(.cancel)
             cont?.resume(throwing: HTTPClientError.invalidHTTPResponse)
@@ -795,11 +815,11 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         let rateLimits = ProxyAwareHTTPClient.parseRateLimitHeaders(from: http)
 
         if stopAfterHeaders || http.statusCode == 304 {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveResponse(.shortCircuitSuccess))
+            let cont = effects.contains(.resumeSuccess) ? continuation : nil
             continuation = nil
             activeTask = nil
             buffer = Data()
-            isFinished = true
             lock.unlock()
             completionHandler(.cancel)
             cont?.resume(
@@ -815,14 +835,21 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         }
 
         if response.expectedContentLength > maxBytes {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveResponse(.reject))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
             activeTask = nil
             buffer = Data()
-            isFinished = true
             lock.unlock()
             completionHandler(.cancel)
             cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
+            return
+        }
+
+        let effects = phaseMachine.transition(.receiveResponse(.allow))
+        guard effects.contains(.allowResponseDisposition) else {
+            lock.unlock()
+            completionHandler(.cancel)
             return
         }
 
@@ -843,7 +870,7 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         lock.lock()
-        if isFinished || continuation == nil {
+        guard phaseMachine.phase.isRunning, continuation != nil else {
             lock.unlock()
             return
         }
@@ -851,18 +878,19 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
         let chunkLen = Int64(data.count)
         let (nextTotal, overflow) = receivedBytes.addingReportingOverflow(chunkLen)
         if overflow || nextTotal > maxBytes {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveData(accepted: false))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
-            let task = activeTask
+            let task = effects.contains(.cancelTask) ? activeTask : nil
             activeTask = nil
             buffer = Data()
-            isFinished = true
             lock.unlock()
             task?.cancel()
             cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
             return
         }
 
+        _ = phaseMachine.transition(.receiveData(accepted: true))
         buffer.append(data)
         receivedBytes = nextTotal
         lock.unlock()
@@ -870,21 +898,23 @@ private final class BoundedChunkedTransferDelegate: NSObject, URLSessionDataDele
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         lock.lock()
-        guard !isFinished, let cont = continuation else {
+        guard phaseMachine.phase.isRunning, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        let succeeded = (error == nil && httpResponse != nil)
+        let effects = phaseMachine.transition(.complete(succeeded: succeeded))
+        guard effects.contains(.resumeSuccess) || effects.contains(.resumeFailure) else {
             lock.unlock()
             return
         }
         continuation = nil
         activeTask = nil
-        isFinished = true
 
         if let error {
-            let wasCancelled = isCancelled
             buffer = Data()
             lock.unlock()
-            if wasCancelled {
-                cont.resume(throwing: CancellationError())
-            } else if let urlError = error as? URLError {
+            if let urlError = error as? URLError {
                 cont.resume(throwing: HTTPClientError.networkFailed("URLError(\(urlError.errorCode)): \(urlError.localizedDescription)"))
             } else {
                 cont.resume(throwing: HTTPClientError.networkFailed(error.localizedDescription))
@@ -940,8 +970,7 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
     private var lastReportedProgress: Double = 0.0
     private var hasReportedIndeterminateProgress: Bool = false
     private var lastReportedIndeterminateBytes: Int64 = 0
-    private var isCancelled: Bool = false
-    private var isFinished: Bool = false
+    private var phaseMachine = HTTPTransferPhaseMachine()
 
     init(
         fileHandle: FileHandle,
@@ -967,13 +996,15 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         continuation: CheckedContinuation<HTTPFileDownloadResult, any Error>
     ) {
         lock.lock()
-        if isCancelled || isFinished {
-            isFinished = true
-            let handle = fileHandle
-            fileHandle = nil
+        let effects = phaseMachine.transition(.start)
+        if effects.contains(.resumeCancelled) {
+            // Partial file & handle were already cleaned up exactly once on `.pendingStart -> .cancelledBeforeStart`.
             lock.unlock()
-            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
             continuation.resume(throwing: CancellationError())
+            return
+        }
+        guard effects.contains(.resumeTask) else {
+            lock.unlock()
             return
         }
 
@@ -988,24 +1019,34 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
 
     func cancel() {
         lock.lock()
-        // If completion already claimed ownership (`isFinished == true`), never delete the finalized file.
-        guard !isFinished else {
-            isCancelled = true
+        // Explicit HTTPTransferPhaseMachine guarantees:
+        // - `.completed -> .completed` emits `[]` (never deletes finalized file)
+        // - `.pendingStart -> .cancelledBeforeStart` cleans up handle & partial file ONCE
+        // - `.running -> .cancelled` cancels task, cleans up handle & partial file, and resumes once
+        let effects = phaseMachine.transition(.cancel)
+        guard !effects.isEmpty else {
             lock.unlock()
             return
         }
-        isCancelled = true
-        let cont = continuation
-        continuation = nil
-        let task = activeTask
-        activeTask = nil
-        let handle = fileHandle
-        fileHandle = nil
-        isFinished = true
+        let cont = effects.contains(.resumeCancelled) ? continuation : nil
+        if effects.contains(.resumeCancelled) {
+            continuation = nil
+        }
+        let task = effects.contains(.cancelTask) ? activeTask : nil
+        if effects.contains(.cancelTask) {
+            activeTask = nil
+        }
+        let shouldCleanup = effects.contains(.cleanupResources)
+        let handle = shouldCleanup ? fileHandle : nil
+        if shouldCleanup {
+            fileHandle = nil
+        }
         lock.unlock()
 
         task?.cancel()
-        Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+        if shouldCleanup {
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+        }
         cont?.resume(throwing: CancellationError())
     }
 
@@ -1016,29 +1057,38 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         newRequest request: URLRequest,
         completionHandler: @escaping @Sendable (URLRequest?) -> Void
     ) {
-        if ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts) {
+        let allowed = ProxyAwareHTTPClient.isURLAllowed(request.url, allowedHosts: allowedHosts)
+
+        lock.lock()
+        let effects = phaseMachine.transition(.redirect(allowed: allowed))
+        if effects.contains(.allowRedirect) {
+            lock.unlock()
             completionHandler(request)
             return
         }
-
-        lock.lock()
-        guard !isFinished else {
-            lock.unlock()
-            completionHandler(nil)
-            return
+        let cont = effects.contains(.resumeFailure) ? continuation : nil
+        if effects.contains(.resumeFailure) {
+            continuation = nil
         }
-        let cont = continuation
-        continuation = nil
-        let active = activeTask
-        activeTask = nil
-        let handle = fileHandle
-        fileHandle = nil
-        isFinished = true
+        let active = effects.contains(.cancelTask) ? activeTask : nil
+        if effects.contains(.cancelTask) {
+            activeTask = nil
+        }
+        let shouldCleanup = effects.contains(.cleanupResources)
+        let handle = shouldCleanup ? fileHandle : nil
+        if shouldCleanup {
+            fileHandle = nil
+        }
+        let shouldCancelTask = effects.contains(.cancelTask)
         lock.unlock()
 
-        active?.cancel()
-        task.cancel()
-        Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+        if shouldCancelTask {
+            active?.cancel()
+            task.cancel()
+        }
+        if shouldCleanup {
+            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+        }
         cont?.resume(throwing: HTTPClientError.insecureURL(request.url?.absoluteString ?? ""))
         completionHandler(nil)
     }
@@ -1050,51 +1100,65 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
         lock.lock()
-        if isFinished || continuation == nil {
+        guard phaseMachine.phase.isRunning, continuation != nil else {
+            _ = phaseMachine.transition(.receiveResponse(.reject))
             lock.unlock()
             completionHandler(.cancel)
             return
         }
 
         guard let http = response as? HTTPURLResponse else {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveResponse(.reject))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
             activeTask = nil
-            let handle = fileHandle
+            let handle = effects.contains(.cleanupResources) ? fileHandle : nil
             fileHandle = nil
-            isFinished = true
             lock.unlock()
             completionHandler(.cancel)
-            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            if effects.contains(.cleanupResources) {
+                Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            }
             cont?.resume(throwing: HTTPClientError.invalidHTTPResponse)
             return
         }
 
         guard (200...299).contains(http.statusCode) else {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveResponse(.reject))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
             activeTask = nil
-            let handle = fileHandle
+            let handle = effects.contains(.cleanupResources) ? fileHandle : nil
             fileHandle = nil
-            isFinished = true
             lock.unlock()
             completionHandler(.cancel)
-            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            if effects.contains(.cleanupResources) {
+                Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            }
             cont?.resume(throwing: HTTPClientError.networkFailed("Download HTTP \(http.statusCode)"))
             return
         }
 
         if response.expectedContentLength > maxBytes {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveResponse(.reject))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
             activeTask = nil
-            let handle = fileHandle
+            let handle = effects.contains(.cleanupResources) ? fileHandle : nil
             fileHandle = nil
-            isFinished = true
             lock.unlock()
             completionHandler(.cancel)
-            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            if effects.contains(.cleanupResources) {
+                Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            }
             cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
+            return
+        }
+
+        let effects = phaseMachine.transition(.receiveResponse(.allow))
+        guard effects.contains(.allowResponseDisposition) else {
+            lock.unlock()
+            completionHandler(.cancel)
             return
         }
 
@@ -1111,7 +1175,7 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
         var progressToReport: HTTPFileDownloadProgress?
         lock.lock()
-        if isFinished || continuation == nil {
+        guard phaseMachine.phase.isRunning, continuation != nil else {
             lock.unlock()
             return
         }
@@ -1119,28 +1183,33 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         let chunkLen = Int64(data.count)
         let (nextTotal, overflow) = receivedBytes.addingReportingOverflow(chunkLen)
         if overflow || nextTotal > maxBytes {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveData(accepted: false))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
-            let task = activeTask
+            let task = effects.contains(.cancelTask) ? activeTask : nil
             activeTask = nil
-            let handle = fileHandle
+            let handle = effects.contains(.cleanupResources) ? fileHandle : nil
             fileHandle = nil
-            isFinished = true
             lock.unlock()
             task?.cancel()
-            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            if effects.contains(.cleanupResources) {
+                Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            }
             cont?.resume(throwing: HTTPClientError.responseTooLarge(limit: maxBytes))
             return
         }
 
         guard let handle = fileHandle else {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveData(accepted: false))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
-            let task = activeTask
+            let task = effects.contains(.cancelTask) ? activeTask : nil
             activeTask = nil
-            isFinished = true
             lock.unlock()
             task?.cancel()
+            if effects.contains(.cleanupResources) {
+                Self.closeAndRemove(handle: nil, fileURL: destinationURL)
+            }
             cont?.resume(throwing: HTTPClientError.networkFailed("Download file handle closed unexpectedly"))
             return
         }
@@ -1148,19 +1217,22 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         do {
             try handle.write(contentsOf: data)
         } catch {
-            let cont = continuation
+            let effects = phaseMachine.transition(.receiveData(accepted: false))
+            let cont = effects.contains(.resumeFailure) ? continuation : nil
             continuation = nil
-            let task = activeTask
+            let task = effects.contains(.cancelTask) ? activeTask : nil
             activeTask = nil
             fileHandle = nil
-            isFinished = true
             lock.unlock()
             task?.cancel()
-            Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            if effects.contains(.cleanupResources) {
+                Self.closeAndRemove(handle: handle, fileURL: destinationURL)
+            }
             cont?.resume(throwing: HTTPClientError.networkFailed("Failed writing downloaded chunk: \(error.localizedDescription)"))
             return
         }
 
+        _ = phaseMachine.transition(.receiveData(accepted: true))
         hasher.update(data: data)
         receivedBytes = nextTotal
 
@@ -1194,7 +1266,13 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: (any Error)?) {
         lock.lock()
-        guard !isFinished, let cont = continuation else {
+        guard phaseMachine.phase.isRunning, let cont = continuation else {
+            lock.unlock()
+            return
+        }
+        let succeeded = (error == nil && httpStatusCode != nil)
+        let effects = phaseMachine.transition(.complete(succeeded: succeeded))
+        guard effects.contains(.resumeSuccess) || effects.contains(.resumeFailure) else {
             lock.unlock()
             return
         }
@@ -1202,15 +1280,11 @@ private final class BoundedFileDownloadDelegate: NSObject, URLSessionDataDelegat
         activeTask = nil
         let handle = fileHandle
         fileHandle = nil
-        isFinished = true
 
         if let error {
-            let wasCancelled = isCancelled
             lock.unlock()
             Self.closeAndRemove(handle: handle, fileURL: destinationURL)
-            if wasCancelled {
-                cont.resume(throwing: CancellationError())
-            } else if let urlError = error as? URLError {
+            if let urlError = error as? URLError {
                 cont.resume(throwing: HTTPClientError.networkFailed("URLError(\(urlError.errorCode)): \(urlError.localizedDescription)"))
             } else {
                 cont.resume(throwing: HTTPClientError.networkFailed(error.localizedDescription))

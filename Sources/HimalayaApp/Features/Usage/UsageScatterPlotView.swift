@@ -10,6 +10,7 @@ internal struct UsageScatterPlotSectionView: View {
 
     var body: some View {
         let model = viewModel.scatterPlotModel()
+        let costAnatomy = viewModel.overviewCostAnatomySnapshot(l10n: l10n)
         let hasAnyRequests = viewModel.heroMetrics.totalRequests > 0
 
         VStack(alignment: .leading, spacing: 0) {
@@ -18,6 +19,7 @@ internal struct UsageScatterPlotSectionView: View {
             ConcentricCard {
                 UsageScatterPlotCardBody(
                     model: model,
+                    costAnatomy: costAnatomy,
                     granularity: $viewModel.scatterGranularity,
                     hasAnyRequests: hasAnyRequests,
                     dataRevision: viewModel.rowDataRevision,
@@ -35,6 +37,7 @@ internal struct UsageScatterPlotSectionView: View {
 /// (`UsageScatterInteractionMachine`), guaranteeing zero parent `@Observable UsageViewModel` invalidations on mouse move.
 private struct UsageScatterPlotCardBody: View {
     let model: UsageScatterPlotModel
+    let costAnatomy: UsageOverviewCostAnatomySnapshot
     @Binding var granularity: UsageScatterGranularity
     let hasAnyRequests: Bool
     let dataRevision: UInt64
@@ -118,6 +121,20 @@ private struct UsageScatterPlotCardBody: View {
                     Spacer().frame(height: 8)
                     footnoteRow(isDark: isDark)
                 }
+            }
+
+            if costAnatomy.totalTokens > 0 {
+                Spacer().frame(height: 16)
+                HimalayaRowDivider()
+                Spacer().frame(height: 12)
+                UsageCostAnatomyBlockView(
+                    anatomy: costAnatomy,
+                    barHeight: 8,
+                    showInlineTokens: false,
+                    title: l10n.usageCostAnatomyTitle,
+                    l10n: l10n,
+                    isDark: isDark
+                )
             }
         }
         .padding(.horizontal, 4)

@@ -58,7 +58,7 @@ public struct UsageExportDocument: Sendable, Equatable, Hashable {
 ///   zero per-row Foundation/ICU bridging).
 /// - Single-reserve-per-row raw pointer writer with MRU caches and pure-Swift UTC ISO-8601.
 public enum UsageExporter {
-    public static let exportSchemaVersion: Int = 1
+    public static let exportSchemaVersion: Int = 2
 
     private static let commaByte: UInt8 = 0x2C // ','
     private static let quoteByte: UInt8 = 0x22 // '"'
@@ -78,6 +78,16 @@ public enum UsageExporter {
     private static let bytesJsonlSource: [UInt8] = Array("transcript_jsonl".utf8)
     private static let bytesTrue: [UInt8] = Array("true".utf8)
     private static let bytesFalse: [UInt8] = Array("false".utf8)
+    private static let bytesSpeedExactDecode: [UInt8] = Array("exactDecode".utf8)
+    private static let bytesSpeedBufferedE2E: [UInt8] = Array("bufferedE2E".utf8)
+    private static let bytesSpeedUnmeasured: [UInt8] = Array("unmeasured".utf8)
+    private static let bytesExclNoNativeTiming: [UInt8] = Array("noNativeTiming".utf8)
+    private static let bytesExclMissingTimingComponent: [UInt8] = Array("missingTimingComponent".utf8)
+    private static let bytesExclTooFewOutputTokens: [UInt8] = Array("tooFewOutputTokens".utf8)
+    private static let bytesExclTooShortStreamingDuration: [UInt8] = Array("tooShortStreamingDuration".utf8)
+    private static let bytesExclImplausibleBurstSpike: [UInt8] = Array("implausibleBurstSpike".utf8)
+    private static let bytesExclStalledDuration: [UInt8] = Array("stalledDuration".utf8)
+    private static let bytesExclSharedGenerationTiming: [UInt8] = Array("sharedGenerationTiming".utf8)
 
     /// Exports a `UsageAggregateSnapshot` for the requested `(scope, format)` pair.
     public static func export(
@@ -103,9 +113,9 @@ public enum UsageExporter {
     /// Exports per-request ledger rows as RFC 4180 CSV with exact Decimal USD and formula-safe text fields.
     public static func exportRequestsCSV(snapshot: UsageAggregateSnapshot) -> UsageExportDocument {
         let requests = snapshot.requests
-        let buf = FastByteBuffer(initialCapacity: requests.count * 224 + 512)
+        let buf = FastByteBuffer(initialCapacity: requests.count * 260 + 512)
 
-        let header = "conversation_id,step_index,timestamp_utc,canonical_model,model_display_name,display_model_id,raw_model_id,effort_tier,client_surface,input_tokens,output_tokens,thinking_tokens,cache_read_tokens,cache_write_5m_tokens,cache_write_1h_tokens,total_prompt_tokens,total_tokens,cache_hit_rate,used_above_threshold,is_priced,total_cost_usd,input_cost_usd,output_cost_usd,cache_read_cost_usd,cache_write_5m_cost_usd,cache_write_1h_cost_usd,ttft_ms,streaming_ms,total_duration_ms,decode_tok_per_sec,source,response_id\r\n"
+        let header = "conversation_id,step_index,timestamp_utc,canonical_model,model_display_name,display_model_id,raw_model_id,effort_tier,client_surface,input_tokens,output_tokens,thinking_tokens,cache_read_tokens,cache_write_5m_tokens,cache_write_1h_tokens,total_prompt_tokens,total_tokens,cache_hit_rate,used_above_threshold,is_priced,total_cost_usd,input_cost_usd,output_cost_usd,cache_read_cost_usd,cache_write_5m_cost_usd,cache_write_1h_cost_usd,ttft_ms,streaming_ms,total_duration_ms,decode_tok_per_sec,e2e_tok_per_sec,speed_measurement_kind,speed_exclusion_reason,source,response_id\r\n"
         buf.appendASCII(header)
 
         // Flat small-array cache for repeating model metadata columns (avoids 4-String hashing per row).
@@ -223,7 +233,7 @@ public enum UsageExporter {
                 let responseID = recPtr.pointee.responseID
                 let respExtra = responseID.map { $0.utf8.count * 2 + 4 } ?? 0
                 // Reserve once per row so all fixed/numeric fields write directly into raw memory.
-                buf.ensureCapacity(convBytes.count + modelBytes.count + respExtra + 512)
+                buf.ensureCapacity(convBytes.count + modelBytes.count + respExtra + 640)
                 let out = buf.base
                 var pos = buf.count
 
@@ -294,6 +304,26 @@ public enum UsageExporter {
                 if let v = recPtr.pointee.totalDurationMs { writeInt64(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1
                 if let v = recPtr.pointee.decodeTokensPerSecond { writeRate(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if let v = recPtr.pointee.e2eTokensPerSecond { writeRate(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                switch recPtr.pointee.speedMeasurementKind {
+                case .exactDecode: writeArray(bytesSpeedExactDecode, to: out, pos: &pos)
+                case .bufferedE2E: writeArray(bytesSpeedBufferedE2E, to: out, pos: &pos)
+                case .unmeasured: writeArray(bytesSpeedUnmeasured, to: out, pos: &pos)
+                }
+                out[pos] = commaByte; pos += 1
+                if let reason = recPtr.pointee.speedExclusionReason {
+                    switch reason {
+                    case .noNativeTiming: writeArray(bytesExclNoNativeTiming, to: out, pos: &pos)
+                    case .missingTimingComponent: writeArray(bytesExclMissingTimingComponent, to: out, pos: &pos)
+                    case .tooFewOutputTokens: writeArray(bytesExclTooFewOutputTokens, to: out, pos: &pos)
+                    case .tooShortStreamingDuration: writeArray(bytesExclTooShortStreamingDuration, to: out, pos: &pos)
+                    case .implausibleBurstSpike: writeArray(bytesExclImplausibleBurstSpike, to: out, pos: &pos)
+                    case .stalledDuration: writeArray(bytesExclStalledDuration, to: out, pos: &pos)
+                    case .sharedGenerationTiming: writeArray(bytesExclSharedGenerationTiming, to: out, pos: &pos)
+                    }
+                }
                 out[pos] = commaByte; pos += 1
 
                 switch recPtr.pointee.source {
@@ -522,6 +552,9 @@ public enum UsageExporter {
                 totalCacheWriteTokens: snapshot.totalCacheWriteTokens,
                 totalCostUSD: formatExactDecimal(snapshot.totalCostUSD),
                 overallCacheHitRate: snapshot.overallCacheHitRate,
+                weightedDecodeTokensPerSecond: snapshot.weightedDecodeTokensPerSecond,
+                weightedE2ETokensPerSecond: snapshot.weightedE2ETokensPerSecond,
+                medianTTFTMs: snapshot.medianTTFTMs,
                 finOps: snapshot.finOps,
                 rolling5hBurnRate: snapshot.rolling5hBurnRate,
                 models: snapshot.models,
@@ -1192,6 +1225,9 @@ public enum UsageExporter {
         let totalCacheWriteTokens: Int64
         let totalCostUSD: String
         let overallCacheHitRate: Double?
+        let weightedDecodeTokensPerSecond: Double?
+        let weightedE2ETokensPerSecond: Double?
+        let medianTTFTMs: Double?
         let finOps: UsageFinOpsSummary
         let rolling5hBurnRate: UsageBurnRateState
         let models: [ModelUsageSummary]

@@ -223,6 +223,7 @@ public final class ProxySentinelViewModel {
     @ObservationIgnored public private(set) var clearHistoryGate: LeakClearHistoryGate = LeakClearHistoryGate()
     @ObservationIgnored public private(set) var timezoneAlertMachine: LeakTimezoneAlertOptimisticMachine
     @ObservationIgnored public private(set) var leakHitstopMachine: LeakHitstopSlotMachine = LeakHitstopSlotMachine()
+    @ObservationIgnored public private(set) var sweepSleepMachine: SentinelSweepSleepMachine = SentinelSweepSleepMachine()
 
     /// `@ObservationIgnored` backing store so internal mutations never cause broad SwiftUI invalidation.
     @ObservationIgnored private var persistedState: ProxySentinelPersistedState
@@ -276,7 +277,6 @@ public final class ProxySentinelViewModel {
     @ObservationIgnored private var lastPathFingerprint: String?
     @ObservationIgnored private var sleepObserver: (any NSObjectProtocol)?
     @ObservationIgnored private var wakeObserver: (any NSObjectProtocol)?
-    @ObservationIgnored private var isSystemSleeping: Bool = false
 
     private struct PendingSampleCommit {
         let sample: ProbeTargetSample
@@ -537,7 +537,7 @@ public final class ProxySentinelViewModel {
 
     public func shutdown() {
         withBatchedLeakSnapshot {
-            cancelSweep()
+            applySweepSleepEffects(sweepSleepMachine.transition(.shutdown))
             cancelRouteTrace()
             forceSettleLeakAuditShutdown()
             leakAuditRevealTask?.cancel()
@@ -1020,11 +1020,94 @@ public final class ProxySentinelViewModel {
         }
     }
 
-    // MARK: - Concurrent Streaming Full Sweep (40ms Coalesced UI Commits + C4/C5/C8)
+    // MARK: - Concurrent Streaming Full Sweep (40ms Coalesced UI Commits + SentinelSweepSleepMachine + C4/C5/C8)
+
+    private static func machineTrigger(for trigger: ProxyAlertTriggerKind) -> SentinelSweepSleepMachine.Trigger {
+        switch trigger {
+        case .manual:
+            return .manual
+        case .scheduled:
+            return .scheduled
+        case .networkChange:
+            return .networkChange
+        }
+    }
+
+    private static func alertTrigger(for trigger: SentinelSweepSleepMachine.Trigger) -> ProxyAlertTriggerKind {
+        switch trigger {
+        case .manual:
+            return .manual
+        case .scheduled:
+            return .scheduled
+        case .networkChange:
+            return .networkChange
+        }
+    }
 
     public func runConcurrentSweep(trigger: ProxyAlertTriggerKind) {
+        let effects = sweepSleepMachine.transition(
+            .requestSweep(trigger: Self.machineTrigger(for: trigger))
+        )
+        applySweepSleepEffects(effects)
+    }
+
+    private func applySweepSleepEffects(_ effects: [SentinelSweepSleepMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .cancelActiveSweepAndProbes:
+                teardownActiveSweepAndProbes()
+
+            case .cancelPendingNetworkDebounce:
+                networkDebounceTask?.cancel()
+                networkDebounceTask = nil
+
+            case .cancelWakeGraceTimer:
+                wakeGraceTask?.cancel()
+                wakeGraceTask = nil
+
+            case .notifyAlertSleep:
+                let snap = alertMachine.transition(.systemWillSleep)
+                alertSnapshot = snap
+                onAlertSnapshotChanged?(snap)
+
+            case .notifyAlertWake:
+                let snap = alertMachine.transition(.systemDidWake)
+                alertSnapshot = snap
+                onAlertSnapshotChanged?(snap)
+
+            case .notifyAlertWakeGraceExpired:
+                let settled = alertMachine.transition(.wakeGraceExpired)
+                alertSnapshot = settled
+                onAlertSnapshotChanged?(settled)
+
+            case .scheduleWakeGraceTimer(let graceGeneration):
+                wakeGraceTask?.cancel()
+                wakeGraceTask = Task { [weak self] in
+                    do {
+                        try await Task.sleep(for: .seconds(Self.wakeGraceSeconds))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled, let self else { return }
+                    self.wakeGraceTask = nil
+                    self.handleWakeGraceExpired(generation: graceGeneration)
+                }
+
+            case .startSweep(let machineGeneration, let trigger):
+                startSweepExecution(
+                    generation: machineGeneration,
+                    trigger: Self.alertTrigger(for: trigger)
+                )
+            }
+        }
+    }
+
+    private func startSweepExecution(
+        generation: UInt64,
+        trigger: ProxyAlertTriggerKind
+    ) {
         activeSweepTask?.cancel()
-        let generation = nextSweepGeneration()
+        sweepGeneration = generation
         let configSnapshot = proxyHub.config
         let targetsSnapshot = persistedState.enabledTargets
         sweepPhase = .sweeping(runID: generation)
@@ -1112,6 +1195,7 @@ public final class ProxySentinelViewModel {
 
                 self.activeSweepTask = nil
                 self.sweepPhase = .idle
+                _ = self.sweepSleepMachine.transition(.sweepCompleted(generation: generation))
                 for t in targetsSnapshot where self.targetGenerations[t.id] == sweepTargetGens[t.id] {
                     self.probingTargetIDs.remove(t.id)
                 }
@@ -1147,6 +1231,7 @@ public final class ProxySentinelViewModel {
                 guard self.sweepGeneration == generation else { return }
                 self.activeSweepTask = nil
                 self.sweepPhase = .idle
+                _ = self.sweepSleepMachine.transition(.sweepFailed(generation: generation))
                 for t in targetsSnapshot where self.targetGenerations[t.id] == sweepTargetGens[t.id] {
                     self.probingTargetIDs.remove(t.id)
                 }
@@ -1155,6 +1240,7 @@ public final class ProxySentinelViewModel {
                 guard self.sweepGeneration == generation else { return }
                 self.activeSweepTask = nil
                 self.sweepPhase = .idle
+                _ = self.sweepSleepMachine.transition(.sweepFailed(generation: generation))
                 for t in targetsSnapshot where self.targetGenerations[t.id] == sweepTargetGens[t.id] {
                     self.probingTargetIDs.remove(t.id)
                 }
@@ -1174,6 +1260,11 @@ public final class ProxySentinelViewModel {
     /// C4: Advances BOTH `sweepGeneration` AND every `targetGenerations` entry, purges buffered
     /// samples, and clears `probingTargetIDs` so late callbacks from the cancelled run never mutate state.
     public func cancelSweep() {
+        _ = sweepSleepMachine.transition(.cancelSweep)
+        teardownActiveSweepAndProbes()
+    }
+
+    private func teardownActiveSweepAndProbes() {
         let wasBusy = sweepPhase.isBusy
         if wasBusy {
             let currentRun = sweepPhase.activeRunID
@@ -1198,6 +1289,7 @@ public final class ProxySentinelViewModel {
     // MARK: - Independent Single Target Re-Probe (Invariant I2: Zero Cross-Target Interference)
 
     public func reprobeSingleTarget(id targetID: String) {
+        guard sweepSleepMachine.canStartSingleTargetProbe else { return }
         guard let target = persistedState.targets.first(where: { $0.id == targetID }) else { return }
         targetTasks[targetID]?.cancel()
         let generation = nextTargetGeneration(for: targetID)
@@ -1211,7 +1303,12 @@ public final class ProxySentinelViewModel {
             guard let self else { return }
             do {
                 let sample = try await service.probeSingleTarget(target, config: configSnapshot)
-                guard !Task.isCancelled, self.targetGenerations[targetID] == generation else { return }
+                guard !Task.isCancelled,
+                      self.sweepSleepMachine.canStartSingleTargetProbe,
+                      self.targetGenerations[targetID] == generation
+                else {
+                    return
+                }
                 self.targetTasks.removeValue(forKey: targetID)
                 self.enqueueSampleCommit(
                     sample: sample,
@@ -1219,7 +1316,11 @@ public final class ProxySentinelViewModel {
                     targetGeneration: generation
                 )
                 await self.flushPendingSamplesNow()
-                guard self.targetGenerations[targetID] == generation else { return }
+                guard self.sweepSleepMachine.canStartSingleTargetProbe,
+                      self.targetGenerations[targetID] == generation
+                else {
+                    return
+                }
                 self.recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
                 self.scheduleCoalescedPersist(immediate: false)
             } catch is CancellationError {
@@ -1954,8 +2055,8 @@ public final class ProxySentinelViewModel {
         }
         if syncCommittedToPreferences, preferencesController.muteTimezoneMismatchAlert != !committed {
             isSyncingTimezonePreference = true
+            defer { isSyncingTimezonePreference = false }
             preferencesController.muteTimezoneMismatchAlert = !committed
-            isSyncingTimezonePreference = false
         }
         _ = alertMachine.transition(.timezoneAlertSettingChanged(enabled: displayed))
         alertSnapshot = alertMachine.snapshot
@@ -2459,7 +2560,7 @@ public final class ProxySentinelViewModel {
                     return
                 }
                 guard !Task.isCancelled, let self else { return }
-                guard !self.isSystemSleeping else { continue }
+                guard !self.sweepSleepMachine.isSleeping && !self.sweepSleepMachine.isInWakeGrace else { continue }
                 self.runConcurrentSweep(trigger: .scheduled)
             }
         }
@@ -2479,7 +2580,7 @@ public final class ProxySentinelViewModel {
                 }
                 guard self.lastPathFingerprint != fingerprint else { return }
                 self.lastPathFingerprint = fingerprint
-                guard !self.isSystemSleeping else { return }
+                guard !self.sweepSleepMachine.isSleeping && !self.sweepSleepMachine.isInWakeGrace else { return }
                 self.scheduleNetworkChangeSweep()
             }
         }
@@ -2495,9 +2596,28 @@ public final class ProxySentinelViewModel {
             } catch {
                 return
             }
-            guard !Task.isCancelled, let self, !self.isSystemSleeping else { return }
+            guard !Task.isCancelled,
+                  let self,
+                  !self.sweepSleepMachine.isSleeping,
+                  !self.sweepSleepMachine.isInWakeGrace
+            else {
+                return
+            }
+            self.networkDebounceTask = nil
             self.runConcurrentSweep(trigger: .networkChange)
         }
+    }
+
+    public func handleSystemSleep() {
+        applySweepSleepEffects(sweepSleepMachine.transition(.systemWillSleep))
+    }
+
+    public func handleSystemWake() {
+        applySweepSleepEffects(sweepSleepMachine.transition(.systemDidWake))
+    }
+
+    public func handleWakeGraceExpired(generation: UInt64) {
+        applySweepSleepEffects(sweepSleepMachine.transition(.wakeGraceExpired(generation: generation)))
     }
 
     private func installPowerObserversIfNeeded() {
@@ -2509,14 +2629,7 @@ public final class ProxySentinelViewModel {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.isSystemSleeping = true
-                    self.cancelSweep()
-                    self.networkDebounceTask?.cancel()
-                    self.wakeGraceTask?.cancel()
-                    let snap = self.alertMachine.transition(.systemWillSleep)
-                    self.alertSnapshot = snap
-                    self.onAlertSnapshotChanged?(snap)
+                    self?.handleSystemSleep()
                 }
             }
         }
@@ -2527,24 +2640,7 @@ public final class ProxySentinelViewModel {
                 queue: .main
             ) { [weak self] _ in
                 Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.isSystemSleeping = false
-                    let snap = self.alertMachine.transition(.systemDidWake)
-                    self.alertSnapshot = snap
-                    self.onAlertSnapshotChanged?(snap)
-                    self.wakeGraceTask?.cancel()
-                    self.wakeGraceTask = Task { [weak self] in
-                        do {
-                            try await Task.sleep(for: .seconds(Self.wakeGraceSeconds))
-                        } catch {
-                            return
-                        }
-                        guard !Task.isCancelled, let self else { return }
-                        let settled = self.alertMachine.transition(.wakeGraceExpired)
-                        self.alertSnapshot = settled
-                        self.onAlertSnapshotChanged?(settled)
-                        self.runConcurrentSweep(trigger: .networkChange)
-                    }
+                    self?.handleSystemWake()
                 }
             }
         }

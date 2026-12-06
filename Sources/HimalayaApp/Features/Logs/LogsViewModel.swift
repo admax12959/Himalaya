@@ -508,6 +508,12 @@ public final class LogsViewModel {
         setManagedTask(task, for: .searchDebounce)
     }
 
+    internal func applySearchQueryImmediately(_ query: String) {
+        searchQuery = query
+        flushPendingSearchDebounce()
+        handleFilterCriteriaChanged()
+    }
+
     private func flushPendingSearchDebounce() {
         searchDebounceTask?.cancel()
         searchDebounceTask = nil
@@ -531,6 +537,63 @@ public final class LogsViewModel {
         if minDisplayLevel == nil && categoryFilter == nil && trimmedQuery.isEmpty {
             nextEntries = Array(snapshot.entries.reversed())
         } else {
+            let hasQuery = !trimmedQuery.isEmpty
+            let loweredASCIINeedle: [UInt8]?
+            let matchingCategories: Set<AppLogCategory>
+            let matchingLevels: Set<AppLogLevel>
+
+            if hasQuery {
+                let queryBytes = Array(trimmedQuery.utf8)
+                let isASCII = queryBytes.allSatisfy { $0 < 0x80 }
+                if isASCII {
+                    let lowered = queryBytes.map { Self.asciiLower($0) }
+                    loweredASCIINeedle = lowered
+                    var cats: Set<AppLogCategory> = []
+                    for cat in AppLogCategory.allCases {
+                        if Self.asciiCaseInsensitiveContains(cat.rawValue, loweredNeedle: lowered)
+                            || Self.asciiCaseInsensitiveContains(cat.displayName, loweredNeedle: lowered) {
+                            cats.insert(cat)
+                        }
+                    }
+                    matchingCategories = cats
+
+                    var levels: Set<AppLogLevel> = []
+                    for lvl in AppLogLevel.allCases {
+                        if Self.asciiCaseInsensitiveContains(lvl.shortCode, loweredNeedle: lowered)
+                            || Self.asciiCaseInsensitiveContains(lvl.displayName, loweredNeedle: lowered) {
+                            levels.insert(lvl)
+                        }
+                    }
+                    matchingLevels = levels
+                } else {
+                    loweredASCIINeedle = nil
+                    var cats: Set<AppLogCategory> = []
+                    for cat in AppLogCategory.allCases {
+                        if cat.rawValue.range(of: trimmedQuery, options: .caseInsensitive) != nil
+                            || cat.displayName.range(of: trimmedQuery, options: .caseInsensitive) != nil {
+                            cats.insert(cat)
+                        }
+                    }
+                    matchingCategories = cats
+
+                    var levels: Set<AppLogLevel> = []
+                    for lvl in AppLogLevel.allCases {
+                        if lvl.shortCode.range(of: trimmedQuery, options: .caseInsensitive) != nil
+                            || lvl.displayName.range(of: trimmedQuery, options: .caseInsensitive) != nil {
+                            levels.insert(lvl)
+                        }
+                    }
+                    matchingLevels = levels
+                }
+            } else {
+                loweredASCIINeedle = nil
+                matchingCategories = []
+                matchingLevels = []
+            }
+
+            let hasCategoryMatches = !matchingCategories.isEmpty
+            let hasLevelMatches = !matchingLevels.isEmpty
+
             var result: [AppLogEntry] = []
             result.reserveCapacity(snapshot.entries.count)
 
@@ -541,15 +604,21 @@ public final class LogsViewModel {
                 if let categoryFilter, entry.category != categoryFilter {
                     continue
                 }
-                if !trimmedQuery.isEmpty {
-                    let matches = entry.message.localizedCaseInsensitiveContains(trimmedQuery)
-                        || entry.source.localizedCaseInsensitiveContains(trimmedQuery)
-                        || entry.category.rawValue.localizedCaseInsensitiveContains(trimmedQuery)
-                        || entry.category.displayName.localizedCaseInsensitiveContains(trimmedQuery)
-                        || entry.level.shortCode.localizedCaseInsensitiveContains(trimmedQuery)
-                        || entry.level.displayName.localizedCaseInsensitiveContains(trimmedQuery)
-                    if !matches {
-                        continue
+                if hasQuery {
+                    let metaMatched = (hasCategoryMatches && matchingCategories.contains(entry.category))
+                        || (hasLevelMatches && matchingLevels.contains(entry.level))
+                    if !metaMatched {
+                        let textMatched: Bool
+                        if let lowered = loweredASCIINeedle {
+                            textMatched = Self.asciiCaseInsensitiveContains(entry.message, loweredNeedle: lowered)
+                                || Self.asciiCaseInsensitiveContains(entry.source, loweredNeedle: lowered)
+                        } else {
+                            textMatched = entry.message.range(of: trimmedQuery, options: .caseInsensitive) != nil
+                                || entry.source.range(of: trimmedQuery, options: .caseInsensitive) != nil
+                        }
+                        if !textMatched {
+                            continue
+                        }
                     }
                 }
                 result.append(entry)
@@ -567,6 +636,57 @@ public final class LogsViewModel {
         }
         cachedFilteredEntries = nextEntries
         filterRevision &+= 1
+    }
+
+    @inline(__always)
+    private nonisolated static func asciiLower(_ byte: UInt8) -> UInt8 {
+        (byte >= 0x41 && byte <= 0x5A) ? (byte &+ 32) : byte
+    }
+
+    /// Zero-ICU UTF-8 byte matcher for pure-ASCII case-insensitive substring queries.
+    /// UTF-8 guarantees no multi-byte sequence contains bytes < 0x80, so ASCII byte matching
+    /// is 100% safe across mixed ASCII/CJK/emoji strings.
+    internal nonisolated static func asciiCaseInsensitiveContains(
+        _ haystack: String,
+        loweredNeedle: [UInt8]
+    ) -> Bool {
+        let needleCount = loweredNeedle.count
+        if needleCount == 0 { return true }
+
+        func scan(_ buffer: UnsafeBufferPointer<UInt8>) -> Bool {
+            let haystackCount = buffer.count
+            guard haystackCount >= needleCount, let base = buffer.baseAddress else {
+                return false
+            }
+            let firstLower = loweredNeedle[0]
+            let firstUpper: UInt8 = (firstLower >= 0x61 && firstLower <= 0x7A) ? (firstLower &- 32) : firstLower
+            let lastStart = haystackCount - needleCount
+
+            var i = 0
+            while i <= lastStart {
+                let b = base[i]
+                if b == firstLower || b == firstUpper {
+                    var j = 1
+                    while j < needleCount {
+                        if asciiLower(base[i &+ j]) != loweredNeedle[j] {
+                            break
+                        }
+                        j &+= 1
+                    }
+                    if j == needleCount {
+                        return true
+                    }
+                }
+                i &+= 1
+            }
+            return false
+        }
+
+        if let matched = haystack.utf8.withContiguousStorageIfAvailable(scan) {
+            return matched
+        }
+        let copied = Array(haystack.utf8)
+        return copied.withUnsafeBufferPointer(scan)
     }
 
     private static func areEntryListsEquivalent(

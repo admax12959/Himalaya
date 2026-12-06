@@ -539,27 +539,6 @@ private struct DiagnosticChecklistRowItem: View {
     }
 }
 
-private enum DiagnosticRowWidthTier: Equatable, Sendable {
-    case wide
-    case narrow
-
-    static let breakpoint: CGFloat = 420
-    static let hysteresisHalfBand: CGFloat = 7
-
-    static func classify(width: CGFloat) -> DiagnosticRowWidthTier {
-        width < breakpoint ? .narrow : .wide
-    }
-
-    static func classify(width: CGFloat, current: DiagnosticRowWidthTier) -> DiagnosticRowWidthTier {
-        switch current {
-        case .wide:
-            return width < (breakpoint - hysteresisHalfBand) ? .narrow : .wide
-        case .narrow:
-            return width >= (breakpoint + hysteresisHalfBand) ? .wide : .narrow
-        }
-    }
-}
-
 private struct DiagnosticChecklistRowView: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
@@ -575,8 +554,7 @@ private struct DiagnosticChecklistRowView: View {
     let onCopyIP: @MainActor @Sendable (String) -> Void
     let onContextAction: @MainActor @Sendable (DiagnosticsRowActionKind) -> Void
 
-    @State private var widthTier: DiagnosticRowWidthTier = .wide
-    @State private var hasMeasuredWidth = false
+    @State private var widthState: WidthHysteresisState = .unmeasured
 
     nonisolated init(
         probe: DiagnosticProbeID,
@@ -605,7 +583,7 @@ private struct DiagnosticChecklistRowView: View {
     var body: some View {
         let isDark = colorScheme == .dark
         let isNarrowEgressFailure: Bool = {
-            guard widthTier == .narrow, probe == .egressGeo, case .finished(let result) = phase else {
+            guard widthState.isCompact, probe == .egressGeo, case .finished(let result) = phase else {
                 return false
             }
             return result.severity == .fail
@@ -660,17 +638,7 @@ private struct DiagnosticChecklistRowView: View {
         .onGeometryChange(for: CGFloat.self) { proxy in
             proxy.size.width
         } action: { width in
-            guard width > 0 else { return }
-            let next: DiagnosticRowWidthTier
-            if hasMeasuredWidth {
-                next = DiagnosticRowWidthTier.classify(width: width, current: widthTier)
-            } else {
-                hasMeasuredWidth = true
-                next = DiagnosticRowWidthTier.classify(width: width)
-            }
-            if widthTier != next {
-                widthTier = next
-            }
+            _ = widthState.update(width: Double(width), breakpoint: 420)
         }
     }
 
