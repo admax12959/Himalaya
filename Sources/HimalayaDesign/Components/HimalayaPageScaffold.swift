@@ -117,6 +117,7 @@ public enum HimalayaHeaderDensity: Sendable, Equatable {
 public struct HimalayaPageScaffold<
     LeadingIcon: View,
     BadgeSlot: View,
+    CenterSlot: View,
     StatusSlot: View,
     UtilitiesSlot: View,
     SecondarySlot: View,
@@ -140,6 +141,7 @@ public struct HimalayaPageScaffold<
 
     private let leadingIcon: LeadingIcon
     private let badgeSlot: BadgeSlot
+    private let centerSlot: CenterSlot
     private let statusSlot: StatusSlot
     private let utilitiesSlot: UtilitiesSlot
     private let secondarySlot: SecondarySlot
@@ -160,6 +162,7 @@ public struct HimalayaPageScaffold<
         overflowHelpText: String = "More",
         @ViewBuilder leadingIcon: () -> LeadingIcon,
         @ViewBuilder badgeSlot: () -> BadgeSlot,
+        @ViewBuilder centerSlot: () -> CenterSlot,
         @ViewBuilder statusSlot: () -> StatusSlot,
         @ViewBuilder utilitiesSlot: () -> UtilitiesSlot,
         @ViewBuilder secondarySlot: () -> SecondarySlot,
@@ -175,6 +178,7 @@ public struct HimalayaPageScaffold<
         self.overflowHelpText = overflowHelpText
         self.leadingIcon = leadingIcon()
         self.badgeSlot = badgeSlot()
+        self.centerSlot = centerSlot()
         self.statusSlot = statusSlot()
         self.utilitiesSlot = utilitiesSlot()
         self.secondarySlot = secondarySlot()
@@ -182,6 +186,10 @@ public struct HimalayaPageScaffold<
         self.overflowMenu = overflowMenu()
         self.pinnedSubheader = pinnedSubheader()
         self.content = content()
+    }
+
+    private var hasCenterSlot: Bool {
+        CenterSlot.self != EmptyView.self
     }
 
     private var hasActionSlots: Bool {
@@ -307,6 +315,11 @@ public struct HimalayaPageScaffold<
                 Spacer(minLength: 8)
 
                 if headerDensity == .inline {
+                    if hasCenterSlot {
+                        centerSlot
+                            .layoutPriority(1)
+                        Spacer(minLength: 8)
+                    }
                     inlineTrailingCluster
                 } else if headerDensity == .compact {
                     compactTrailingCluster
@@ -315,6 +328,15 @@ public struct HimalayaPageScaffold<
                 }
             }
             .frame(maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
+
+            if headerDensity != .inline && hasCenterSlot {
+                HStack(spacing: 0) {
+                    Spacer(minLength: 0)
+                    centerSlot
+                    Spacer(minLength: 0)
+                }
+                .frame(maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
+            }
 
             if showStackedActionRow {
                 HStack(spacing: 8) {
@@ -402,8 +424,46 @@ public struct HimalayaPageScaffold<
 
 // MARK: - Ergonomic Convenience Initializers & Fluent Slot Modifiers (Zero Type Erasure)
 
-extension HimalayaPageScaffold where PinnedSubheader == EmptyView {
-    /// Convenience initializer without `pinnedSubheader`.
+extension HimalayaPageScaffold where CenterSlot == EmptyView {
+    /// Backward-compatible initializer without `centerSlot`.
+    public init(
+        moduleKey: String,
+        title: String,
+        layoutMode: HimalayaPageLayoutMode = .scrolling,
+        widthPolicy: HimalayaPageWidthPolicy = .reading,
+        overflowHelpText: String = "More",
+        @ViewBuilder leadingIcon: () -> LeadingIcon,
+        @ViewBuilder badgeSlot: () -> BadgeSlot,
+        @ViewBuilder statusSlot: () -> StatusSlot,
+        @ViewBuilder utilitiesSlot: () -> UtilitiesSlot,
+        @ViewBuilder secondarySlot: () -> SecondarySlot,
+        @ViewBuilder primarySlot: () -> PrimarySlot,
+        @ViewBuilder overflowMenu: () -> OverflowMenu,
+        @ViewBuilder pinnedSubheader: () -> PinnedSubheader,
+        @ViewBuilder content: () -> Content
+    ) {
+        self.init(
+            moduleKey: moduleKey,
+            title: title,
+            layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
+            overflowHelpText: overflowHelpText,
+            leadingIcon: leadingIcon,
+            badgeSlot: badgeSlot,
+            centerSlot: { EmptyView() },
+            statusSlot: statusSlot,
+            utilitiesSlot: utilitiesSlot,
+            secondarySlot: secondarySlot,
+            primarySlot: primarySlot,
+            overflowMenu: overflowMenu,
+            pinnedSubheader: pinnedSubheader,
+            content: content
+        )
+    }
+}
+
+extension HimalayaPageScaffold where CenterSlot == EmptyView, PinnedSubheader == EmptyView {
+    /// Convenience initializer without `centerSlot` and `pinnedSubheader`.
     public init(
         moduleKey: String,
         title: String,
@@ -427,6 +487,7 @@ extension HimalayaPageScaffold where PinnedSubheader == EmptyView {
             overflowHelpText: overflowHelpText,
             leadingIcon: leadingIcon,
             badgeSlot: badgeSlot,
+            centerSlot: { EmptyView() },
             statusSlot: statusSlot,
             utilitiesSlot: utilitiesSlot,
             secondarySlot: secondarySlot,
@@ -440,6 +501,7 @@ extension HimalayaPageScaffold where PinnedSubheader == EmptyView {
 
 extension HimalayaPageScaffold where
     BadgeSlot == EmptyView,
+    CenterSlot == EmptyView,
     StatusSlot == EmptyView,
     UtilitiesSlot == EmptyView,
     SecondarySlot == EmptyView,
@@ -463,6 +525,7 @@ extension HimalayaPageScaffold where
             overflowHelpText: "More",
             leadingIcon: leadingIcon,
             badgeSlot: { EmptyView() },
+            centerSlot: { EmptyView() },
             statusSlot: { EmptyView() },
             utilitiesSlot: { EmptyView() },
             secondarySlot: { EmptyView() },
@@ -476,6 +539,7 @@ extension HimalayaPageScaffold where
 
 extension HimalayaPageScaffold where
     BadgeSlot == EmptyView,
+    CenterSlot == EmptyView,
     StatusSlot == EmptyView,
     UtilitiesSlot == EmptyView,
     SecondarySlot == EmptyView,
@@ -499,6 +563,7 @@ extension HimalayaPageScaffold where
             overflowHelpText: "More",
             leadingIcon: leadingIcon,
             badgeSlot: { EmptyView() },
+            centerSlot: { EmptyView() },
             statusSlot: { EmptyView() },
             utilitiesSlot: { EmptyView() },
             secondarySlot: { EmptyView() },
@@ -513,8 +578,8 @@ extension HimalayaPageScaffold where
 public extension HimalayaPageScaffold {
     func headerBadge<NewBadge: View>(
         @ViewBuilder _ builder: () -> NewBadge
-    ) -> HimalayaPageScaffold<LeadingIcon, NewBadge, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
-        HimalayaPageScaffold<LeadingIcon, NewBadge, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, NewBadge, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, NewBadge, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
@@ -522,6 +587,29 @@ public extension HimalayaPageScaffold {
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: builder,
+            centerSlot: { centerSlot },
+            statusSlot: { statusSlot },
+            utilitiesSlot: { utilitiesSlot },
+            secondarySlot: { secondarySlot },
+            primarySlot: { primarySlot },
+            overflowMenu: { overflowMenu },
+            pinnedSubheader: { pinnedSubheader },
+            content: { content }
+        )
+    }
+
+    func headerCenter<NewCenter: View>(
+        @ViewBuilder _ builder: () -> NewCenter
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewCenter, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewCenter, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
+            moduleKey: moduleKey,
+            title: title,
+            layoutMode: layoutMode,
+            widthPolicy: widthPolicy,
+            overflowHelpText: overflowHelpText,
+            leadingIcon: { leadingIcon },
+            badgeSlot: { badgeSlot },
+            centerSlot: builder,
             statusSlot: { statusSlot },
             utilitiesSlot: { utilitiesSlot },
             secondarySlot: { secondarySlot },
@@ -534,8 +622,8 @@ public extension HimalayaPageScaffold {
 
     func headerStatus<NewStatus: View>(
         @ViewBuilder _ builder: () -> NewStatus
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, NewStatus, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
@@ -543,6 +631,7 @@ public extension HimalayaPageScaffold {
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
+            centerSlot: { centerSlot },
             statusSlot: builder,
             utilitiesSlot: { utilitiesSlot },
             secondarySlot: { secondarySlot },
@@ -555,8 +644,8 @@ public extension HimalayaPageScaffold {
 
     func headerUtilities<NewUtilities: View>(
         @ViewBuilder _ builder: () -> NewUtilities
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, NewUtilities, SecondarySlot, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
@@ -564,6 +653,7 @@ public extension HimalayaPageScaffold {
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
+            centerSlot: { centerSlot },
             statusSlot: { statusSlot },
             utilitiesSlot: builder,
             secondarySlot: { secondarySlot },
@@ -576,8 +666,8 @@ public extension HimalayaPageScaffold {
 
     func headerSecondary<NewSecondary: View>(
         @ViewBuilder _ builder: () -> NewSecondary
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, NewSecondary, PrimarySlot, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
@@ -585,6 +675,7 @@ public extension HimalayaPageScaffold {
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
+            centerSlot: { centerSlot },
             statusSlot: { statusSlot },
             utilitiesSlot: { utilitiesSlot },
             secondarySlot: builder,
@@ -597,8 +688,8 @@ public extension HimalayaPageScaffold {
 
     func headerPrimary<NewPrimary: View>(
         @ViewBuilder _ builder: () -> NewPrimary
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, PinnedSubheader, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, PinnedSubheader, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, NewPrimary, OverflowMenu, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
@@ -606,6 +697,7 @@ public extension HimalayaPageScaffold {
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
+            centerSlot: { centerSlot },
             statusSlot: { statusSlot },
             utilitiesSlot: { utilitiesSlot },
             secondarySlot: { secondarySlot },
@@ -619,8 +711,8 @@ public extension HimalayaPageScaffold {
     func headerOverflowMenu<NewOverflow: View>(
         helpText: String,
         @ViewBuilder _ builder: () -> NewOverflow
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, PinnedSubheader, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, PinnedSubheader, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, PinnedSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, NewOverflow, PinnedSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
@@ -628,6 +720,7 @@ public extension HimalayaPageScaffold {
             overflowHelpText: helpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
+            centerSlot: { centerSlot },
             statusSlot: { statusSlot },
             utilitiesSlot: { utilitiesSlot },
             secondarySlot: { secondarySlot },
@@ -640,8 +733,8 @@ public extension HimalayaPageScaffold {
 
     func pinnedSubheader<NewSubheader: View>(
         @ViewBuilder _ builder: () -> NewSubheader
-    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, NewSubheader, Content> {
-        HimalayaPageScaffold<LeadingIcon, BadgeSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, NewSubheader, Content>(
+    ) -> HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, NewSubheader, Content> {
+        HimalayaPageScaffold<LeadingIcon, BadgeSlot, CenterSlot, StatusSlot, UtilitiesSlot, SecondarySlot, PrimarySlot, OverflowMenu, NewSubheader, Content>(
             moduleKey: moduleKey,
             title: title,
             layoutMode: layoutMode,
@@ -649,6 +742,7 @@ public extension HimalayaPageScaffold {
             overflowHelpText: overflowHelpText,
             leadingIcon: { leadingIcon },
             badgeSlot: { badgeSlot },
+            centerSlot: { centerSlot },
             statusSlot: { statusSlot },
             utilitiesSlot: { utilitiesSlot },
             secondarySlot: { secondarySlot },

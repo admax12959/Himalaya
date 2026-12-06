@@ -2424,7 +2424,7 @@ public struct L10n: Sendable, Equatable {
         case .high: return t(en: "High", zhHans: "高 (High)", zhHant: "高 (High)", ja: "高 (High)", de: "Hoch (High)")
         case .medium: return t(en: "Medium", zhHans: "中 (Medium)", zhHant: "中 (Medium)", ja: "中 (Medium)", de: "Mittel (Medium)")
         case .low: return t(en: "Low", zhHans: "低 (Low)", zhHant: "低 (Low)", ja: "低 (Low)", de: "Niedrig (Low)")
-        case .standard: return t(en: "Standard", zhHans: "标准 / 默认", zhHant: "標準 / 預設", ja: "標準 / デフォルト", de: "Standard")
+        case .standard: return t(en: "Standard / Unspecified", zhHans: "标准 / 未指定", zhHant: "標準 / 未指定", ja: "標準 / 未指定", de: "Standard / Unspezifiziert")
         }
     }
 
@@ -2721,6 +2721,1001 @@ public struct L10n: Sendable, Equatable {
         case .implausibleCatalog:
             return t(en: "Pricing feed failed sanity validation (kept previous cache)", zhHans: "远端定价完整性校验未通过（已保留旧缓存）", zhHant: "遠端定價完整性驗證未通過（已保留舊快取）", ja: "価格データの妥当性検証に失敗（前回キャッシュを維持）", de: "Plausibilitätsprüfung fehlgeschlagen (alter Cache behalten)")
         }
+    }
+
+    // MARK: - Usage Atelier Redesign Strings (5-Language Zero-Emoji Honest Telemetry)
+
+    // 1. Root Header & Quiet Time-Range Strip
+    public var usageHeaderTabOverview: String {
+        t(en: "Overview", zhHans: "总览", zhHant: "總覽", ja: "概要", de: "Übersicht")
+    }
+    public func usageHeaderTabSessions(_ count: String) -> String {
+        t(en: "Sessions \(count)", zhHans: "会话 \(count)", zhHant: "會話 \(count)", ja: "セッション \(count)", de: "Sitzungen \(count)")
+    }
+    public func usageHeaderTabRequests(_ count: String) -> String {
+        t(en: "Requests \(count)", zhHans: "请求 \(count)", zhHant: "請求 \(count)", ja: "リクエスト \(count)", de: "Anfragen \(count)")
+    }
+    public var usageScanAction: String {
+        t(en: "Scan", zhHans: "扫描", zhHant: "掃描", ja: "スキャン", de: "Scannen")
+    }
+    public var usageCancelScan: String {
+        t(en: "Cancel Scan", zhHans: "取消扫描", zhHant: "取消掃描", ja: "スキャン中止", de: "Scan abbrechen")
+    }
+    public var usageCancelScanShort: String {
+        t(en: "Cancel", zhHans: "取消", zhHant: "取消", ja: "中止", de: "Abbrechen")
+    }
+    public var usageScanHelp: String {
+        t(
+            en: "Scan local Antigravity usage telemetry",
+            zhHans: "扫描本机 Antigravity 用量记录",
+            zhHant: "掃描本機 Antigravity 用量記錄",
+            ja: "ローカルの Antigravity 使用状況をスキャン",
+            de: "Lokale Antigravity-Nutzungsdaten scannen"
+        )
+    }
+    public var usageScanConfirmedShort: String {
+        t(en: "Synced", zhHans: "已同步", zhHant: "已同步", ja: "同期済み", de: "Synchronisiert")
+    }
+    public var usageRefreshPricing: String {
+        t(en: "Update Pricing", zhHans: "更新定价", zhHant: "更新定價", ja: "価格を更新", de: "Preise aktualisieren")
+    }
+    public var usageCancelPricingRefresh: String {
+        t(en: "Cancel Update", zhHans: "取消更新", zhHant: "取消更新", ja: "更新を中止", de: "Update abbrechen")
+    }
+    public var usagePricingConfirmedShort: String {
+        t(en: "Updated", zhHans: "已更新", zhHant: "已更新", ja: "更新済み", de: "Aktualisiert")
+    }
+    public var usageMethodologyButtonHelp: String {
+        t(
+            en: "View telemetry and FinOps calculation rules",
+            zhHans: "查看统计与计费口径",
+            zhHant: "檢視統計與計費口徑",
+            ja: "集計・課金基準を表示",
+            de: "Berechnungsmethodik anzeigen"
+        )
+    }
+    public var usagePricingStatusPillHelp: String {
+        t(
+            en: "Inspect pricing catalog chain and model coverage",
+            zhHans: "查看定价链状态与模型覆盖率",
+            zhHant: "檢視定價鏈狀態與模型覆蓋率",
+            ja: "価格チェーンの状態とカバー率を確認",
+            de: "Preiskette und Modellabdeckung prüfen"
+        )
+    }
+    public func usagePricingStatusAccessibility(badge: String, coverage: String) -> String {
+        t(
+            en: "Pricing status: \(badge), coverage \(coverage)",
+            zhHans: "定价状态：\(badge)，覆盖率 \(coverage)",
+            zhHant: "定價狀態：\(badge)，覆蓋率 \(coverage)",
+            ja: "価格ステータス：\(badge)、カバー率 \(coverage)",
+            de: "Preisstatus: \(badge), Abdeckung \(coverage)"
+        )
+    }
+
+    public var usageRangeCustom: String {
+        t(en: "Custom", zhHans: "自定义", zhHant: "自訂", ja: "カスタム", de: "Zeitraum")
+    }
+    public var usageCustomDatePopoverTitle: String {
+        t(en: "Custom Date Range", zhHans: "自定义时间段", zhHant: "自訂時間段", ja: "カスタム期間", de: "Eigener Zeitraum")
+    }
+    public var usageCustomDateStartLabel: String {
+        t(en: "Start Date", zhHans: "开始日期", zhHant: "開始日期", ja: "開始日", de: "Startdatum")
+    }
+    public var usageCustomDateEndLabel: String {
+        t(en: "End Date", zhHans: "结束日期", zhHant: "結束日期", ja: "終了日", de: "Enddatum")
+    }
+    public var usageCustomDateFormatPlaceholder: String { "YYYY-MM-DD" }
+    public var usageCustomDateQuickYesterday: String {
+        t(en: "Yesterday", zhHans: "昨日", zhHant: "昨日", ja: "昨日", de: "Gestern")
+    }
+    public var usageCustomDateQuickLast3Days: String {
+        t(en: "Last 3D", zhHans: "近 3 天", zhHant: "近 3 天", ja: "直近3日", de: "Letzte 3T")
+    }
+    public var usageCustomDateQuickLastWeek: String {
+        t(en: "Last Week", zhHans: "上周", zhHant: "上週", ja: "先週", de: "Letzte Woche")
+    }
+    public var usageCustomDateQuickThisMonth: String {
+        t(en: "This Month", zhHans: "本月", zhHant: "本月", ja: "今月", de: "Dieser Monat")
+    }
+    public var usageCustomDateQuickLastMonth: String {
+        t(en: "Last Month", zhHans: "上月", zhHant: "上月", ja: "先月", de: "Letzter Monat")
+    }
+    public var usageCustomDateApply: String {
+        t(en: "Apply", zhHans: "应用", zhHant: "套用", ja: "適用", de: "Anwenden")
+    }
+    public var usageCustomDateCancel: String {
+        t(en: "Cancel", zhHans: "取消", zhHant: "取消", ja: "キャンセル", de: "Abbrechen")
+    }
+    public var usageCustomDateErrorStartAfterEnd: String {
+        t(
+            en: "Start date cannot be after end date",
+            zhHans: "开始日期晚于结束日期",
+            zhHant: "開始日期晚於結束日期",
+            ja: "開始日が終了日より後になっています",
+            de: "Startdatum liegt nach dem Enddatum"
+        )
+    }
+    public var usageCustomDateErrorFutureDate: String {
+        t(
+            en: "Future dates cannot be selected",
+            zhHans: "不可选未来日期",
+            zhHant: "不可選未來日期",
+            ja: "未来の日付は選択できません",
+            de: "Zukünftige Daten sind nicht wählbar"
+        )
+    }
+    public var usageCustomDateErrorInvalidFormat: String {
+        t(
+            en: "Invalid date format (YYYY-MM-DD)",
+            zhHans: "日期格式无效（需为 YYYY-MM-DD）",
+            zhHant: "日期格式無效（須為 YYYY-MM-DD）",
+            ja: "日付形式が無効です（YYYY-MM-DD）",
+            de: "Ungültiges Datumsformat (JJJJ-MM-TT)"
+        )
+    }
+    public func usageCustomDateValidationMessage(_ validation: UsageCustomDateDraftMachine.Validation) -> String? {
+        switch validation {
+        case .valid:
+            return nil
+        case .invalidStartAfterEnd:
+            return usageCustomDateErrorStartAfterEnd
+        case .invalidFutureDate:
+            return usageCustomDateErrorFutureDate
+        case .invalidFormat:
+            return usageCustomDateErrorInvalidFormat
+        }
+    }
+
+    public var usageScopeChipPrefixFocus: String {
+        t(en: "Slot", zhHans: "时段", zhHant: "時段", ja: "時間帯", de: "Zeitfenster")
+    }
+    public var usageScopeChipPrefixRhythm: String {
+        t(en: "Rhythm", zhHans: "节律", zhHant: "節律", ja: "リズム", de: "Rhythmus")
+    }
+    public var usageScopeChipPrefixProject: String {
+        t(en: "Project", zhHans: "项目", zhHant: "專案", ja: "プロジェクト", de: "Projekt")
+    }
+    public var usageScopeChipPrefixModel: String {
+        t(en: "Model", zhHans: "模型", zhHant: "模型", ja: "モデル", de: "Modell")
+    }
+    public var usageScopeChipPrefixEffort: String {
+        t(en: "Effort", zhHans: "档位", zhHant: "檔位", ja: "強度", de: "Stufe")
+    }
+    public var usageScopeChipPrefixClient: String {
+        t(en: "Client", zhHans: "客户端", zhHant: "用戶端", ja: "クライアント", de: "Client")
+    }
+    public var usageScopeChipPrefixDiagnostic: String {
+        t(en: "Filter", zhHans: "诊断", zhHant: "診斷", ja: "診断", de: "Diagnose")
+    }
+    public func usageScopeChipFormatted(prefix: String, value: String) -> String {
+        t(
+            en: "\(prefix): \(value)",
+            zhHans: "\(prefix)：\(value)",
+            zhHant: "\(prefix)：\(value)",
+            ja: "\(prefix)：\(value)",
+            de: "\(prefix): \(value)"
+        )
+    }
+    public func usageScopeChipRemoveHelp(_ label: String) -> String {
+        t(
+            en: "Remove filter: \(label)",
+            zhHans: "移除筛选：\(label)",
+            zhHant: "移除篩選：\(label)",
+            ja: "フィルタを解除：\(label)",
+            de: "Filter entfernen: \(label)"
+        )
+    }
+    public var usageClearAllFilters: String {
+        t(en: "Clear All", zhHans: "全部清除", zhHant: "全部清除", ja: "すべて解除", de: "Alle löschen")
+    }
+    public var usageClearAllFiltersHelp: String {
+        t(
+            en: "Clear all active scope and diagnostic filters (Esc)",
+            zhHans: "清除全部生效筛选条件（Esc）",
+            zhHant: "清除全部生效篩選條件（Esc）",
+            ja: "有効なフィルタをすべて解除（Esc）",
+            de: "Alle aktiven Filter zurücksetzen (Esc)"
+        )
+    }
+
+    // 2. Pricing Chain Popover (C1/C2 Honest Non-Degradation & Busy WAL Semantics)
+    public var usagePricingPopoverTitle: String {
+        t(en: "Pricing Chain", zhHans: "定价来源", zhHant: "定價來源", ja: "価格ソース", de: "Preiskette")
+    }
+    public var usagePricingTierModelsDev: String { "models.dev" }
+    public var usagePricingTierLiteLLM: String { "LiteLLM" }
+    public var usagePricingTierBundledSnapshot: String {
+        t(en: "Bundled Snapshot", zhHans: "内置快照", zhHant: "內建快照", ja: "内蔵スナップショット", de: "Integrierter Snapshot")
+    }
+    public var usagePricingStatusActive: String {
+        t(en: "Active", zhHans: "当前生效", zhHant: "目前生效", ja: "有効", de: "Aktiv")
+    }
+    public var usagePricingStatusStandby: String {
+        t(en: "Standby", zhHans: "待命", zhHant: "待命", ja: "待機", de: "Bereit")
+    }
+    public var usagePricingStatusFailed: String {
+        t(en: "Fetch Failed", zhHans: "拉取失败", zhHant: "拉取失敗", ja: "取得失敗", de: "Abruf fehlgeschlagen")
+    }
+    public var usagePricingStatusRetainedStaleCache: String {
+        t(
+            en: "Retained Stale Remote Cache",
+            zhHans: "保留过期远端缓存",
+            zhHant: "保留過期遠端快取",
+            ja: "期限切れリモートキャッシュを維持",
+            de: "Veralteten Remote-Cache behalten"
+        )
+    }
+    public var usagePricingStatusBundledTakeover: String {
+        t(
+            en: "Bundled Snapshot Active",
+            zhHans: "内置快照接管",
+            zhHant: "內建快照接管",
+            ja: "内蔵スナップショットで代替",
+            de: "Integrierter Snapshot aktiv"
+        )
+    }
+    public func usagePricingFailureShort(_ kind: PricingRefreshFailureKind) -> String {
+        switch kind {
+        case .proxyBlockedFailClosed:
+            return t(en: "Proxy Gate", zhHans: "代理门禁阻断", zhHant: "代理門禁阻斷", ja: "プロキシ遮断", de: "Proxy-Sperre")
+        case .networkError:
+            return t(en: "Network Error", zhHans: "网络异常", zhHant: "網路異常", ja: "通信エラー", de: "Netzwerkfehler")
+        case .httpError:
+            return t(en: "HTTP Error", zhHans: "HTTP 异常", zhHant: "HTTP 異常", ja: "HTTP エラー", de: "HTTP-Fehler")
+        case .responseTooLarge:
+            return t(en: "Payload >16 MiB", zhHans: "响应超限", zhHant: "回應超限", ja: "サイズ超過", de: "Antwort zu groß")
+        case .invalidPayload:
+            return t(en: "Invalid Format", zhHans: "格式无效", zhHant: "格式無效", ja: "形式無効", de: "Ungültiges Format")
+        case .implausibleCatalog:
+            return t(en: "Validation Failed", zhHans: "校验未过", zhHant: "驗證未過", ja: "検証失敗", de: "Prüfung fehlgeschlagen")
+        }
+    }
+    public func usagePricingTierStatusText(
+        status: PricingTierAttemptStatus,
+        isBundledTier: Bool = false,
+        retainedStaleRemoteCache: Bool = false
+    ) -> String {
+        switch status {
+        case .active:
+            if isBundledTier {
+                return usagePricingStatusBundledTakeover
+            }
+            if retainedStaleRemoteCache {
+                return usagePricingStatusRetainedStaleCache
+            }
+            return usagePricingStatusActive
+        case .standby:
+            return usagePricingStatusStandby
+        case .failed(let kind):
+            return "\(usagePricingStatusFailed) · \(usagePricingFailureShort(kind))"
+        }
+    }
+    public var usagePricingCoverageLabel: String {
+        t(en: "Coverage", zhHans: "覆盖率", zhHant: "覆蓋率", ja: "カバー率", de: "Abdeckung")
+    }
+    public var usagePricingCoverageEmpty: String {
+        t(en: "No turns", zhHans: "无样本", zhHant: "無樣本", ja: "対象なし", de: "Keine Daten")
+    }
+    public func usagePricingCoverageSummary(priced: String, total: String, unpricedCount: Int, pct: String) -> String {
+        if unpricedCount <= 0 {
+            return "\(priced) / \(total) (\(pct))"
+        }
+        return t(
+            en: "\(priced) / \(total) (\(unpricedCount) unpriced)",
+            zhHans: "\(priced) / \(total)（\(unpricedCount) 未定价）",
+            zhHant: "\(priced) / \(total)（\(unpricedCount) 未定價）",
+            ja: "\(priced) / \(total)（未価格 \(unpricedCount)）",
+            de: "\(priced) / \(total) (\(unpricedCount) ohne Preis)"
+        )
+    }
+    public var usagePricingLastUpdatedLabel: String {
+        t(en: "Last Updated", zhHans: "上次更新", zhHant: "上次更新", ja: "最終更新", de: "Zuletzt aktualisiert")
+    }
+    public func usagePricingLastUpdatedValue(_ ageOrTime: String) -> String {
+        t(
+            en: "Updated \(ageOrTime)",
+            zhHans: "上次更新 \(ageOrTime)",
+            zhHant: "上次更新 \(ageOrTime)",
+            ja: "最終更新 \(ageOrTime)",
+            de: "Aktualisiert \(ageOrTime)"
+        )
+    }
+    public var usagePricingNeverUpdated: String {
+        t(
+            en: "Bundled baseline (not yet refreshed)",
+            zhHans: "尚未拉取远端（内置快照）",
+            zhHant: "尚未拉取遠端（內建快照）",
+            ja: "未取得（内蔵スナップショット）",
+            de: "Noch nicht aktualisiert (Snapshot)"
+        )
+    }
+    public func usageWalSkippedSessionDBs(_ count: Int) -> String {
+        t(
+            en: count == 1
+                ? "1 busy session DB skipped (kept cache / JSONL fallback)"
+                : "\(count) busy session DBs skipped (kept cache / JSONL fallback)",
+            zhHans: "\(count) 个会话库繁忙跳过（保留缓存 / JSONL 兜底）",
+            zhHant: "\(count) 個會話庫繁忙略過（保留快取 / JSONL 兜底）",
+            ja: "ビジー状態のセッションDB \(count) 個をスキップ（キャッシュ維持 / JSONL 補完）",
+            de: count == 1
+                ? "1 ausgelastete Sitzungs-DB übersprungen (Cache / JSONL)"
+                : "\(count) ausgelastete Sitzungs-DBs übersprungen (Cache / JSONL)"
+        )
+    }
+    public func usageWalSkippedSummaryDBs(_ count: Int) -> String {
+        t(
+            en: count == 1 ? "1 busy summary DB skipped" : "\(count) busy summary DBs skipped",
+            zhHans: "\(count) 个摘要库繁忙跳过",
+            zhHant: "\(count) 個摘要庫繁忙略過",
+            ja: "ビジー状態のサマリーDB \(count) 個をスキップ",
+            de: count == 1 ? "1 ausgelastete Übersichts-DB übersprungen" : "\(count) ausgelastete Übersichts-DBs übersprungen"
+        )
+    }
+
+    // 3. Hero, 4-Bucket Spectrum & 4-Habit Swiss Rail (C5/C6/C7/C8 Honest Boundaries)
+    public func usageHeroUnpricedIsolatedBadge(_ count: Int) -> String {
+        t(
+            en: count == 1 ? "1 unpriced isolated" : "\(count) unpriced isolated",
+            zhHans: "\(count) 条未定价隔离",
+            zhHant: "\(count) 筆未定價隔離",
+            ja: "未価格 \(count) 件を隔離",
+            de: "\(count) ohne Preis isoliert"
+        )
+    }
+    public func usageHeroPricedSubsetOnlyNote(_ pricedCount: Int) -> String {
+        t(
+            en: "Priced \(pricedCount) only",
+            zhHans: "仅已定价 \(pricedCount) 条",
+            zhHant: "僅已定價 \(pricedCount) 筆",
+            ja: "価格付き \(pricedCount) 件のみ",
+            de: "Nur \(pricedCount) mit Preis"
+        )
+    }
+    public var usageHeroWindowAggregateNote: String {
+        t(en: "Window total", zhHans: "窗口汇总", zhHant: "視窗彙總", ja: "期間合計", de: "Zeitraum gesamt")
+    }
+    public var usageHeroUnpricedLabel: String {
+        t(en: "Unpriced", zhHans: "未定价", zhHant: "未定價", ja: "未価格", de: "Ohne Preis")
+    }
+    public var usageHeroFocusedInspectRequests: String {
+        t(en: "Inspect Requests", zhHans: "请求明细", zhHant: "請求明細", ja: "リクエスト明細", de: "Anfragen prüfen")
+    }
+    public var usageHeroFocusedActiveSessions: String {
+        t(en: "Active Sessions", zhHans: "活跃会话", zhHant: "活躍會話", ja: "稼働セッション", de: "Aktive Sitzungen")
+    }
+    public var usageHeroRequestsShortLabel: String {
+        t(en: "Requests", zhHans: "请求", zhHant: "請求", ja: "リクエスト", de: "Anfragen")
+    }
+    public var usageHeroTokensShortLabel: String { "Tokens" }
+    public var usageHeroCacheHitShortLabel: String {
+        t(en: "Cache Hit", zhHans: "缓存命中", zhHant: "快取命中", ja: "キャッシュ命中", de: "Cache-Treffer")
+    }
+    public func usageEmptyWindowForSelection(_ rangeLabel: String) -> String {
+        t(
+            en: "No usage records in \(rangeLabel)",
+            zhHans: "\(rangeLabel)暂无记录",
+            zhHant: "\(rangeLabel)暫無記錄",
+            ja: "\(rangeLabel)の記録はありません",
+            de: "Keine Einträge in \(rangeLabel)"
+        )
+    }
+
+    public var usageSpectrumRegularInput: String {
+        t(en: "Regular Input", zhHans: "常规输入", zhHant: "常規輸入", ja: "通常入力", de: "Regulärer Input")
+    }
+    public var usageSpectrumCacheRead: String {
+        t(en: "Cache Read", zhHans: "缓存读取", zhHant: "快取讀取", ja: "キャッシュ読取", de: "Cache-Lesen")
+    }
+    public var usageSpectrumCacheWrite: String {
+        t(en: "Cache Write", zhHans: "缓存写入", zhHant: "快取寫入", ja: "キャッシュ書込", de: "Cache-Schreiben")
+    }
+    public var usageSpectrumOutputThinking: String {
+        t(en: "Output & Thinking", zhHans: "输出与思考", zhHant: "輸出與思考", ja: "出力・思考", de: "Output & Thinking")
+    }
+
+    public var usageHabitCacheNetSavings: String {
+        t(en: "Cache Net Savings", zhHans: "缓存净省", zhHant: "快取淨省", ja: "キャッシュ純節約", de: "Cache-Ersparnis")
+    }
+    public var usageHabitCacheNetLoss: String {
+        t(en: "Cache Net Loss", zhHans: "缓存净损", zhHant: "快取淨損", ja: "キャッシュ純損失", de: "Cache-Mehrkosten")
+    }
+    public var usageHabitLongContextSurcharge: String {
+        t(en: ">200K Surcharge", zhHans: ">200K 附加", zhHant: ">200K 附加", ja: ">200K 追加分", de: ">200K-Aufschlag")
+    }
+    public var usageHabitSubagentAmplification: String {
+        t(en: "Subagent Amp.", zhHans: "子 Agent 放大", zhHant: "子 Agent 放大", ja: "サブエージェント増幅", de: "Subagenten-Faktor")
+    }
+    public var usageHabitThinkingShare: String {
+        t(en: "Thinking Share", zhHans: "思考占比", zhHant: "思考佔比", ja: "思考比率", de: "Denkanteil")
+    }
+    public var usageHabitPeakPrompt: String {
+        t(en: "Peak Prompt", zhHans: "峰值 Prompt", zhHant: "峰值 Prompt", ja: "最大 Prompt", de: "Spitzen-Prompt")
+    }
+    public func usageHabitPeakPromptMeta(peak: String, longContextCount: Int) -> String {
+        t(
+            en: "Peak \(peak) · \(longContextCount) >200K",
+            zhHans: "峰值 \(peak) · \(longContextCount) 次",
+            zhHant: "峰值 \(peak) · \(longContextCount) 次",
+            ja: "最大 \(peak)・\(longContextCount) 件",
+            de: "Spitze \(peak) · \(longContextCount)×"
+        )
+    }
+    public func usageHabitSubagentMeta(subagentCount: Int, costSharePct: String) -> String {
+        if subagentCount <= 0 {
+            return t(en: "No subagents", zhHans: "无子 Agent", zhHant: "無子 Agent", ja: "サブエージェントなし", de: "Keine Subagenten")
+        }
+        return t(
+            en: "\(subagentCount) subagents · \(costSharePct) cost",
+            zhHans: "\(subagentCount) 子 Agent · 占 \(costSharePct)",
+            zhHant: "\(subagentCount) 子 Agent · 佔 \(costSharePct)",
+            ja: "サブ \(subagentCount) 件・\(costSharePct)",
+            de: "\(subagentCount) Subagenten · \(costSharePct)"
+        )
+    }
+    public func usageHabitCacheHitMeta(_ pct: String) -> String {
+        t(en: "Hit \(pct)", zhHans: "命中 \(pct)", zhHant: "命中 \(pct)", ja: "命中 \(pct)", de: "Treffer \(pct)")
+    }
+    public func usageHabitCacheWriteHitMeta(writeCost: String, hitPct: String) -> String {
+        t(
+            en: "Write \(writeCost) · Hit \(hitPct)",
+            zhHans: "写入 \(writeCost) · 命中 \(hitPct)",
+            zhHant: "寫入 \(writeCost) · 命中 \(hitPct)",
+            ja: "書込 \(writeCost)・命中 \(hitPct)",
+            de: "Schr. \(writeCost) · Treffer \(hitPct)"
+        )
+    }
+    public var usageUnreportedFieldValue: String {
+        t(en: "— (Unreported)", zhHans: "—（未上报字段）", zhHant: "—（未上報欄位）", ja: "—（未報告フィールド）", de: "— (Nicht gemeldet)")
+    }
+    public var usageUnreportedFieldShort: String {
+        t(en: "Unreported field", zhHans: "未上报字段", zhHant: "未上報欄位", ja: "未報告フィールド", de: "Nicht gemeldet")
+    }
+    public var usageHabitMetadataOfflineMeta: String {
+        t(en: "Metadata offline", zhHans: "元信息离线", zhHant: "中繼資料離線", ja: "メタデータ未取得", de: "Metadaten offline")
+    }
+    public var usageHabitPricingIncompleteMeta: String {
+        t(en: "Incomplete pricing", zhHans: "定价未覆盖", zhHant: "定價未覆蓋", ja: "価格未カバー", de: "Preise unvollständig")
+    }
+    public func usageHabitUnpricedCountMeta(_ count: Int) -> String {
+        t(
+            en: "\(count) unpriced",
+            zhHans: "\(count) 条未定价",
+            zhHant: "\(count) 筆未定價",
+            ja: "未価格 \(count) 件",
+            de: "\(count) ohne Preis"
+        )
+    }
+
+    // 4. Pulse Trend Chart
+    public var usageTrendMetricCost: String {
+        t(en: "Cost", zhHans: "成本", zhHant: "成本", ja: "コスト", de: "Kosten")
+    }
+    public var usageTrendMetricRequests: String {
+        t(en: "Requests", zhHans: "请求", zhHant: "請求", ja: "リクエスト", de: "Anfragen")
+    }
+    public var usageTrendMetricTokens: String { "Tokens" }
+    public var usageTrendMetricHitRate: String {
+        t(en: "Hit", zhHans: "命中", zhHant: "命中", ja: "命中率", de: "Treffer")
+    }
+    public var usageTrendChartStyleBar: String {
+        t(en: "Bar", zhHans: "柱状", zhHant: "柱狀", ja: "棒", de: "Balken")
+    }
+    public var usageTrendChartStyleCurve: String {
+        t(en: "Curve", zhHans: "曲线", zhHant: "曲線", ja: "曲線", de: "Kurve")
+    }
+    public var usageTrendFocusBucketHint: String {
+        t(
+            en: "Click bucket to focus · Click again or Esc to clear",
+            zhHans: "点击柱/点聚焦该时段 · 再次点击或按 Esc 清除",
+            zhHant: "點擊柱/點聚焦該時段 · 再次點擊或按 Esc 清除",
+            ja: "クリックで時間帯を絞り込み・再クリックまたは Esc で解除",
+            de: "Klick fokussiert Zeitfenster · Erneut klicken oder Esc zum Lösen"
+        )
+    }
+    public var usageTrendUnpricedDashedHint: String {
+        t(
+            en: "Amber dashed bar indicates unpriced requests in this slot (cost Fail-Closed)",
+            zhHans: "琥珀虚线柱表示该时段含未定价请求（金额按 Fail-Closed 隔离）",
+            zhHant: "琥珀虛線柱表示該時段含未定價請求（金額按 Fail-Closed 隔離）",
+            ja: "琥珀色の破線バーは未価格リクエストを含む時間帯です（Fail-Closed 隔離）",
+            de: "Gestrichelter Balken zeigt unbepreiste Anfragen (Fail-Closed)"
+        )
+    }
+    public var usageTrendAlertBucketHint: String {
+        t(
+            en: "Alert: >200K long-context tier or cache hit rate <60%",
+            zhHans: "异常时段：含 >200K 超档请求或缓存命中率 <60%",
+            zhHant: "異常時段：含 >200K 超檔請求或快取命中率 <60%",
+            ja: "警告：>200K 長文またはキャッシュ命中率 60% 未満",
+            de: "Warnung: >200K-Langkontext oder Cache-Trefferrate <60 %"
+        )
+    }
+    public var usageTrendEmptyBucketNote: String {
+        t(
+            en: "0 requests in this slot",
+            zhHans: "该时段无请求",
+            zhHant: "該時段無請求",
+            ja: "この時間帯のリクエストなし",
+            de: "Keine Anfragen in diesem Zeitfenster"
+        )
+    }
+
+    // 5. Exploration Section (Outlier Distribution + Activity Rhythm, C3/C4/C8)
+    public var usageExploreOutlierDistribution: String {
+        t(en: "Outliers", zhHans: "离群分布", zhHant: "離群分佈", ja: "外れ値分布", de: "Ausreißer")
+    }
+    public var usageExploreActivityRhythm: String {
+        t(en: "Activity Rhythm", zhHans: "活跃节奏", zhHant: "活躍節奏", ja: "稼働リズム", de: "Aktivitätsrhythmus")
+    }
+    public func usageExploreLensLabel(_ lens: UsageExploreLens) -> String {
+        switch lens {
+        case .scatter:
+            return usageExploreOutlierDistribution
+        case .activity:
+            return usageExploreActivityRhythm
+        }
+    }
+    public var usageScatterBySession: String {
+        t(en: "By Session", zhHans: "按会话", zhHant: "按會話", ja: "セッション別", de: "Pro Sitzung")
+    }
+    public var usageScatterByRequest: String {
+        t(en: "By Request", zhHans: "按单次", zhHant: "按單次", ja: "リクエスト別", de: "Pro Anfrage")
+    }
+    public var usageScatterMetadataOfflineLockedHint: String {
+        t(
+            en: "Session metadata offline · Locked to per-request view",
+            zhHans: "会话元信息离线 · 已锁定按单次请求视图",
+            zhHant: "會話中繼資料離線 · 已鎖定按單次請求檢視",
+            ja: "セッションメタデータ未取得のためリクエスト別に固定",
+            de: "Sitzungsmetadaten offline · Auf Einzelanfragen fixiert"
+        )
+    }
+    public var usageScatterClickInspectHint: String {
+        t(en: "Click to inspect details", zhHans: "点击查看详情", zhHant: "點擊檢視詳情", ja: "クリックで詳細を表示", de: "Klicken für Details")
+    }
+
+    public var usageHeatmapByCost: String {
+        t(en: "By Cost", zhHans: "按成本", zhHant: "按成本", ja: "コスト別", de: "Nach Kosten")
+    }
+    public var usageHeatmapByTokens: String {
+        t(en: "By Tokens", zhHans: "按 Tokens", zhHant: "按 Tokens", ja: "Tokens 別", de: "Nach Tokens")
+    }
+    public func usageHeatmapMetricLabel(_ metric: UsageHeatmapMetric) -> String {
+        switch metric {
+        case .cost:
+            return usageHeatmapByCost
+        case .tokens:
+            return usageHeatmapByTokens
+        }
+    }
+    public func usageHeatmapMetricShortLabel(_ metric: UsageHeatmapMetric) -> String {
+        switch metric {
+        case .cost:
+            return usageTrendMetricCost
+        case .tokens:
+            return "Tokens"
+        }
+    }
+    public var usageHeatmapByHour: String {
+        t(en: "By Hour", zhHans: "按小时", zhHant: "按小時", ja: "時間別", de: "Stündlich")
+    }
+    public var usageHeatmapByDay: String {
+        t(en: "By Day", zhHans: "按日", zhHant: "按日", ja: "日別", de: "Täglich")
+    }
+    public func usageHeatmapModeShortLabel(_ mode: UsageActivityViewMode) -> String {
+        switch mode {
+        case .weekdayHour:
+            return usageHeatmapByHour
+        case .calendar24Weeks:
+            return usageHeatmapByDay
+        }
+    }
+    public var usageHeatmapHistoricalRhythmBadge: String {
+        t(en: "Historical Rhythm", zhHans: "历史节律", zhHant: "歷史節律", ja: "履歴リズム", de: "Historischer Rhythmus")
+    }
+    public var usageHeatmapHistoricalRhythmHelp: String {
+        t(
+            en: "Displays 12-week and 7×12 historical activity rhythm across all local telemetry. Clicking an active cell outside the current range switches the time window automatically.",
+            zhHans: "展示全量本地历史的 7×12 时段矩阵与 12 周日历节律；点击当前时间窗外的活跃格将自动切换顶部时间段并下钻请求明细。",
+            zhHant: "顯示全量本機歷史的 7×12 時段矩陣與 12 週日曆節律；點擊目前時間視窗外的活躍格將自動切換頂部時間段並下鑽請求明細。",
+            ja: "全ローカル履歴の 7×12 時間帯と 12 週リズムを表示します。期間外セルをクリックすると期間を自動切替して明細を開きます。",
+            de: "Zeigt den historischen 7×12- und 12-Wochen-Rhythmus. Ein Klick außerhalb des Zeitfensters wechselt automatisch den Zeitraum."
+        )
+    }
+    public var usageBurnRateLive5hPrefix: String {
+        t(en: "Live 5h", zhHans: "实时 5h", zhHant: "即時 5h", ja: "直近 5h", de: "Live 5h")
+    }
+    public var usageBurnRateAboveP90Badge: String { ">P90" }
+    public func usageBurnRateLive5hSummary(
+        requests: String,
+        costOrDash: String,
+        isLivePrefix: Bool,
+        isAboveP90: Bool
+    ) -> String {
+        let prefix = isLivePrefix ? usageBurnRateLive5hPrefix : "5h"
+        let base = t(
+            en: "\(prefix) · \(requests) req · \(costOrDash)",
+            zhHans: "\(prefix) · \(requests) 次 · \(costOrDash)",
+            zhHant: "\(prefix) · \(requests) 次 · \(costOrDash)",
+            ja: "\(prefix) · \(requests) 件 · \(costOrDash)",
+            de: "\(prefix) · \(requests) Anfr. · \(costOrDash)"
+        )
+        guard isAboveP90 else { return base }
+        return t(
+            en: "\(base) (>P90)",
+            zhHans: "\(base)（>P90）",
+            zhHant: "\(base)（>P90）",
+            ja: "\(base)（>P90）",
+            de: "\(base) (>P90)"
+        )
+    }
+    public var usageHeatmapUnpricedCellValue: String {
+        t(en: "— (Unpriced)", zhHans: "—（未定价）", zhHant: "—（未定價）", ja: "—（未価格）", de: "— (Ohne Preis)")
+    }
+    public var usageHeatmapUnpricedAmberHint: String {
+        t(
+            en: "Amber cell contains only unpriced requests (cost Fail-Closed)",
+            zhHans: "琥珀色格仅含未定价请求（成本按 Fail-Closed 隔离）",
+            zhHant: "琥珀色格僅含未定價請求（成本按 Fail-Closed 隔離）",
+            ja: "琥珀色セルは未価格リクエストのみを含みます（Fail-Closed 隔離）",
+            de: "Bernsteinfarbene Zelle enthält nur unbepreiste Anfragen (Fail-Closed)"
+        )
+    }
+    public var usageHeatmapClickDrillHint: String {
+        t(en: "Click to inspect requests", zhHans: "点击下钻请求明细", zhHant: "點擊下鑽請求明細", ja: "クリックでリクエスト明細へ", de: "Klicken für Anfragedetails")
+    }
+    public func usageHeatmapDrillChipLabel(_ filter: UsageHeatmapDrillFilter) -> String {
+        switch filter {
+        case .calendarDay(let dayKey):
+            return t(
+                en: "Date \(dayKey)",
+                zhHans: "日期 \(dayKey)",
+                zhHant: "日期 \(dayKey)",
+                ja: "日付 \(dayKey)",
+                de: "Datum \(dayKey)"
+            )
+        case .weekdayHourPair(let weekday, let hourPairStart):
+            let clampedStart = min(max(0, hourPairStart), 22)
+            let clampedEnd = min(24, clampedStart + 2)
+            let startStr = clampedStart < 10 ? "0\(clampedStart):00" : "\(clampedStart):00"
+            let endStr = clampedEnd < 10 ? "0\(clampedEnd):00" : "\(clampedEnd):00"
+            return "\(usageActivityWeekdayFull(weekday)) \(startStr)–\(endStr)"
+        }
+    }
+
+    // 6. Attribution Section
+    public var usageAttributionTitle: String {
+        t(en: "Attribution", zhHans: "归因", zhHant: "歸因", ja: "要因内訳", de: "Zuordnung")
+    }
+    public func usageAttributionLensTitle(_ lens: UsageAttributionLens) -> String {
+        switch lens {
+        case .workspaces:
+            return usageAttributionLensWorkspaces
+        case .models:
+            return usageAttributionLensModels
+        case .effortTiers:
+            return usageAttributionLensEffortTiers
+        case .clientSurfaces:
+            return usageAttributionLensClientSurfaces
+        }
+    }
+    public var usageEffortStandardUnspecified: String {
+        usageEffortTierLabel(.standard)
+    }
+    public var usageWorkspaceOfflineUnassigned: String {
+        t(
+            en: "Unassigned (Metadata Offline)",
+            zhHans: "未归属（元信息离线）",
+            zhHant: "未歸屬（中繼資料離線）",
+            ja: "未割当（メタデータ未取得）",
+            de: "Nicht zugeordnet (Metadaten offline)"
+        )
+    }
+    public func usageAttributionWorkspaceSubtitle(
+        sessions: Int,
+        requests: String,
+        longContextCount: Int,
+        unpricedCount: Int,
+        hasMetadata: Bool
+    ) -> String {
+        if !hasMetadata {
+            if unpricedCount > 0 {
+                return t(
+                    en: "\(requests) req · \(unpricedCount) unpriced",
+                    zhHans: "\(requests) 请求 · \(unpricedCount) 未定价",
+                    zhHant: "\(requests) 請求 · \(unpricedCount) 未定價",
+                    ja: "\(requests) 件・未価格 \(unpricedCount)",
+                    de: "\(requests) Anfr. · \(unpricedCount) ohne Preis"
+                )
+            }
+            return t(
+                en: "\(requests) req",
+                zhHans: "\(requests) 请求",
+                zhHant: "\(requests) 請求",
+                ja: "\(requests) 件",
+                de: "\(requests) Anfr."
+            )
+        }
+        if longContextCount > 0 {
+            return t(
+                en: "\(sessions) sess · \(longContextCount) >200K",
+                zhHans: "\(sessions) 会话 · \(longContextCount) 次超限",
+                zhHant: "\(sessions) 會話 · \(longContextCount) 次超限",
+                ja: "\(sessions) セッション・>200K \(longContextCount) 件",
+                de: "\(sessions) Sitz. · \(longContextCount)× >200K"
+            )
+        }
+        return t(
+            en: "\(sessions) sess · \(requests) req",
+            zhHans: "\(sessions) 会话 · \(requests) 请求",
+            zhHant: "\(sessions) 會話 · \(requests) 請求",
+            ja: "\(sessions) セッション・\(requests) 件",
+            de: "\(sessions) Sitz. · \(requests) Anfr."
+        )
+    }
+    public func usageAttributionModelSubtitle(
+        requests: String,
+        speedText: String?,
+        hitPctText: String?,
+        isUnpriced: Bool
+    ) -> String {
+        let reqPart = t(
+            en: "\(requests) req",
+            zhHans: "\(requests) 请求",
+            zhHant: "\(requests) 請求",
+            ja: "\(requests) 件",
+            de: "\(requests) Anfr."
+        )
+        if isUnpriced {
+            return "\(reqPart) · \(usageHeroUnpricedLabel)"
+        }
+        var parts = [reqPart]
+        if let speedText, !speedText.isEmpty, speedText != "—" {
+            parts.append(speedText)
+        }
+        if let hitPctText, !hitPctText.isEmpty, hitPctText != "—" {
+            parts.append(usageHabitCacheHitMeta(hitPctText))
+        }
+        return parts.joined(separator: " · ")
+    }
+    public func usageAttributionEffortSubtitle(requests: String, thinkingPctText: String?) -> String {
+        if let thinkingPctText {
+            return t(
+                en: "\(requests) req · Thinking \(thinkingPctText)",
+                zhHans: "\(requests) 请求 · 思考 \(thinkingPctText)",
+                zhHant: "\(requests) 請求 · 思考 \(thinkingPctText)",
+                ja: "\(requests) 件・思考 \(thinkingPctText)",
+                de: "\(requests) Anfr. · Denken \(thinkingPctText)"
+            )
+        }
+        return t(
+            en: "\(requests) req · Unreported field",
+            zhHans: "\(requests) 请求 · 未上报字段",
+            zhHant: "\(requests) 請求 · 未上報欄位",
+            ja: "\(requests) 件・未報告フィールド",
+            de: "\(requests) Anfr. · Nicht gemeldet"
+        )
+    }
+    public func usageAttributionClientSubtitle(
+        requests: String,
+        sessions: Int,
+        subagents: Int,
+        hasMetadata: Bool
+    ) -> String {
+        if !hasMetadata {
+            return t(
+                en: "\(requests) req",
+                zhHans: "\(requests) 请求",
+                zhHant: "\(requests) 請求",
+                ja: "\(requests) 件",
+                de: "\(requests) Anfr."
+            )
+        }
+        if subagents > 0 {
+            return t(
+                en: "\(requests) req · \(subagents) subagents",
+                zhHans: "\(requests) 请求 · \(subagents) 子 Agent",
+                zhHant: "\(requests) 請求 · \(subagents) 子 Agent",
+                ja: "\(requests) 件・サブ \(subagents) 件",
+                de: "\(requests) Anfr. · \(subagents) Subagenten"
+            )
+        }
+        return t(
+            en: "\(requests) req · \(sessions) sess",
+            zhHans: "\(requests) 请求 · \(sessions) 会话",
+            zhHant: "\(requests) 請求 · \(sessions) 會話",
+            ja: "\(requests) 件・\(sessions) セッション",
+            de: "\(requests) Anfr. · \(sessions) Sitz."
+        )
+    }
+    public var usageAttributionDrillRequestsHelp: String {
+        t(
+            en: "Filter requests by this attribute",
+            zhHans: "切到请求明细并按此项筛选",
+            zhHant: "切到請求明細並按此項篩選",
+            ja: "この項目でリクエストを絞り込む",
+            de: "Anfragen nach diesem Merkmal filtern"
+        )
+    }
+
+    // 7. Sessions List, Requests List & Detail Views (C6/C8/B8/B9 + 900ms Hitstop)
+    public var usageSessionsBucketActiveWholeSessionNote: String {
+        t(
+            en: "Active in focused slot · Full-session totals",
+            zhHans: "时段活跃会话 · 整会话累计",
+            zhHant: "時段活躍會話 · 整會話累計",
+            ja: "選択時間帯に稼働・セッション全体累計",
+            de: "Im Zeitfenster aktiv · Gesamtsitzung"
+        )
+    }
+    public func usageSessionsCountSummary(_ count: Int) -> String {
+        t(
+            en: count == 1 ? "1 session" : "\(count) sessions",
+            zhHans: "\(count) 个会话",
+            zhHant: "\(count) 個會話",
+            ja: "\(count) セッション",
+            de: count == 1 ? "1 Sitzung" : "\(count) Sitzungen"
+        )
+    }
+    public var usageSessionsMetadataOfflineTitle: String {
+        t(
+            en: "Session Metadata Offline",
+            zhHans: "会话元信息离线",
+            zhHant: "會話中繼資料離線",
+            ja: "セッションメタデータ未取得",
+            de: "Sitzungsmetadaten offline"
+        )
+    }
+    public var usageSessionsMetadataOfflineMessage: String {
+        t(
+            en: "Session titles, project attribution, and subagent trees are unavailable without the summary database. Per-request telemetry remains available.",
+            zhHans: "当前未读取到会话摘要库，无法还原会话树、项目归属与子 Agent 关系；单次请求明细仍可正常查看。",
+            zhHant: "目前未讀取到會話摘要庫，無法還原會話樹、專案歸屬與子 Agent 關係；單次請求明細仍可正常檢視。",
+            ja: "サマリーDBを取得できないためセッションツリーとプロジェクト帰属を表示できません。リクエスト明細は利用可能です。",
+            de: "Sitzungsbäume und Projektzuordnung sind ohne Übersichts-DB nicht verfügbar. Einzelanfragen bleiben einsehbar."
+        )
+    }
+    public var usageSessionsMetadataOfflineInspectRequests: String {
+        t(en: "View Requests", zhHans: "查看请求", zhHant: "檢視請求", ja: "リクエストを表示", de: "Anfragen anzeigen")
+    }
+    public var usageSessionsEmptyMatchedTitle: String {
+        t(en: "No Matching Sessions", zhHans: "无匹配会话", zhHant: "無符合會話", ja: "一致するセッションなし", de: "Keine passenden Sitzungen")
+    }
+
+    public func usageRequestDiagnosticFilterLabel(_ filter: UsageRequestDiagnosticFilter) -> String {
+        switch filter {
+        case .all:
+            return t(en: "All", zhHans: "全部", zhHant: "全部", ja: "すべて", de: "Alle")
+        case .longContext:
+            return ">200K"
+        case .lowCache:
+            return t(en: "Low Cache", zhHans: "缓存低效", zhHant: "快取低效", ja: "低キャッシュ効率", de: "Niedriger Cache")
+        case .highThinking:
+            return t(en: "High Thinking", zhHans: "高思考", zhHant: "高思考", ja: "高思考比率", de: "Hoher Denkanteil")
+        case .unpriced:
+            return usageHeroUnpricedLabel
+        }
+    }
+    public func usageRequestDiagnosticFilterHelp(_ filter: UsageRequestDiagnosticFilter) -> String {
+        switch filter {
+        case .all:
+            return t(
+                en: "Show all requests in scope",
+                zhHans: "显示当前范围内的全部请求",
+                zhHant: "顯示目前範圍內的全部請求",
+                ja: "対象範囲の全リクエストを表示",
+                de: "Alle Anfragen im Bereich anzeigen"
+            )
+        case .longContext:
+            return t(
+                en: "Prompt exceeds 200K tokens",
+                zhHans: "单次上下文超过 200K tokens",
+                zhHant: "單次上下文超過 200K tokens",
+                ja: "プロンプト 200K トークン超",
+                de: "Prompt >200K Tokens"
+            )
+        case .lowCache:
+            return t(
+                en: "Cache hit rate below 60%",
+                zhHans: "缓存命中率低于 60%",
+                zhHant: "快取命中率低於 60%",
+                ja: "キャッシュ命中率 60% 未満",
+                de: "Cache-Trefferrate <60 %"
+            )
+        case .highThinking:
+            return t(
+                en: "Thinking share >=50% of output",
+                zhHans: "思考 Token 占输出 ≥50%",
+                zhHant: "思考 Token 佔輸出 ≥50%",
+                ja: "思考トークン比率 50% 以上",
+                de: "Denkanteil ≥50 % der Ausgabe"
+            )
+        case .unpriced:
+            return t(
+                en: "Model rate unavailable (Fail-Closed)",
+                zhHans: "未匹配模型费率（Fail-Closed）",
+                zhHant: "未符合模型費率（Fail-Closed）",
+                ja: "モデル単価未登録（Fail-Closed）",
+                de: "Kein Modelltarif (Fail-Closed)"
+            )
+        }
+    }
+    public var usageRequestSearchPlaceholder: String {
+        t(
+            en: "Filter model, session ID, or #step…",
+            zhHans: "筛选模型、会话 ID 或 #步序…",
+            zhHant: "篩選模型、會話 ID 或 #步序…",
+            ja: "モデル・セッションID・#ステップで検索…",
+            de: "Modell, Sitzungs-ID oder #Schritt filtern…"
+        )
+    }
+    public var usageRequestSearchClearHelp: String {
+        t(en: "Clear search query", zhHans: "清空搜索条件", zhHant: "清空搜尋條件", ja: "検索語句をクリア", de: "Suchbegriff löschen")
+    }
+    public var usageRequestColInputCacheRead: String {
+        t(en: "Fresh / Cache Read", zhHans: "新输入 / 缓存读", zhHant: "新輸入 / 快取讀", ja: "新規 / キャッシュ読", de: "Neu / Cache-Lesen")
+    }
+    public var usageRequestColSpeedTTFT: String {
+        t(en: "Speed · TTFT", zhHans: "速度 · TTFT", zhHant: "速率 · TTFT", ja: "速度・TTFT", de: "Tempo · TTFT")
+    }
+
+    public var usageSessionDetailStepSpeedFirstTokenLabel: String {
+        t(en: "Speed · TTFT", zhHans: "速度 · 首字", zhHant: "速率 · 首字", ja: "速度・初回", de: "Tempo · TTFT")
+    }
+    public func usageSessionDetailStepSpeedFirstTokenValue(speed: String?, ttft: String?) -> String {
+        let s = speed?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let tVal = ttft?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let cleanSpeed = (s.isEmpty || s == "—") ? nil : s
+        let cleanTTFT = (tVal.isEmpty || tVal == "—") ? nil : tVal
+        if cleanSpeed == nil && cleanTTFT == nil {
+            return "—"
+        }
+        return "\(cleanSpeed ?? "—") · \(cleanTTFT ?? "—")"
+    }
+    public var usageSessionDetailPeakContextShort: String {
+        t(en: "Peak Context", zhHans: "峰值上下文", zhHant: "峰值上下文", ja: "最大コンテキスト", de: "Max. Kontext")
+    }
+    public var usageSessionDetailContextThreshold200K: String {
+        t(en: "200K Tier", zhHans: "200K 阶梯线", zhHant: "200K 階梯線", ja: "200K 境界線", de: "200K-Schwelle")
+    }
+    public var usageSessionDetailActorFilteredBadge: String {
+        t(en: "Filtered", zhHans: "已筛选", zhHant: "已篩選", ja: "絞込中", de: "Gefiltert")
+    }
+
+    public var usageHitstopCopiedShort: String {
+        t(en: "Copied", zhHans: "已复制", zhHant: "已複製", ja: "コピー済み", de: "Kopiert")
+    }
+    public func usageHitstopConfirmedLabel(_ target: UsageHitstopTarget) -> String {
+        switch target {
+        case .rescan:
+            return usageScanConfirmedShort
+        case .refreshPrices:
+            return usagePricingConfirmedShort
+        case .copySessionID:
+            return t(en: "ID Copied", zhHans: "已复制 ID", zhHant: "已複製 ID", ja: "ID コピー済み", de: "ID kopiert")
+        case .copySessionSummary:
+            return t(en: "Summary Copied", zhHans: "已复制摘要", zhHant: "已複製摘要", ja: "概要コピー済み", de: "Kopiert")
+        case .copyStepSummary:
+            return t(en: "Step Copied", zhHans: "已复制此步", zhHant: "已複製此步", ja: "ステップコピー済み", de: "Schritt kopiert")
+        case .copyRequestJSON:
+            return t(en: "JSON Copied", zhHans: "已复制 JSON", zhHant: "已複製 JSON", ja: "JSON コピー済み", de: "JSON kopiert")
+        case .copyRequestField, .copyActivityCell:
+            return usageHitstopCopiedShort
+        }
+    }
+    public func usageDetailBackButtonLabel(_ tab: UsageViewTab) -> String {
+        switch tab {
+        case .overview:
+            return usageHeaderTabOverview
+        case .sessions:
+            return usageTabSessionsTitle
+        case .requests:
+            return usageTabRequestsShortTitle
+        }
+    }
+    public var usageDetailBackGenericLabel: String {
+        t(en: "Back", zhHans: "返回", zhHant: "返回", ja: "戻る", de: "Zurück")
     }
 
     // MARK: - Proxy Sentinel Monitor & Leak Guard
