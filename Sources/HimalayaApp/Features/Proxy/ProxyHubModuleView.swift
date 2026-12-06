@@ -331,6 +331,11 @@ public struct ProxyHubModuleView: View {
             case .proxyUnreachable, .proxyHTTPOnly, .serviceOutage, .serviceRestricted, .highLatency:
                 .connectivity
             }
+            // Deduplicated: Ridgeline Open Sanctuary Hero already surfaces the single authoritative
+            // posture headline on Tab 01; keep cross-tab alert pill strictly for navigating across tabs.
+            if section == .connectivity && sentinel.activeSection == .connectivity {
+                return nil
+            }
             return CrossTabAlertDescriptor(
                 title: l10n.sentinelAlertBannerTitle(for: cause),
                 tone: tone,
@@ -516,9 +521,9 @@ private struct ProxyWorkspaceSubheaderBar: View {
             }
             return l10n.sentinelSweepingShort
         }
-        guard let durationMs = sentinel.lastSweepDurationMs else { return nil }
-        let checkedStr = sentinel.lastSweepSettledAt.map(ProxyHubViewModel.formatProbeTimestamp) ?? ""
-        return checkedStr.isEmpty ? "\(durationMs) ms" : "\(checkedStr) · \(durationMs) ms"
+        guard let settledAt = sentinel.lastSweepSettledAt else { return nil }
+        let checkedStr = ProxyHubViewModel.formatProbeTimestamp(settledAt)
+        return checkedStr.isEmpty ? nil : l10n.sentinelLastSettledLabel(checkedStr)
     }
 }
 

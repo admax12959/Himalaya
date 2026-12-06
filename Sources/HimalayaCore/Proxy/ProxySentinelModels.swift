@@ -1514,3 +1514,164 @@ public enum ProxySentinelAggregator {
         return points
     }
 }
+
+// MARK: - Equatable Connectivity Workspace Snapshot (100x SwiftUI Render Isolation)
+
+public struct ConnectivityCategoryChipSnapshot: Identifiable, Sendable, Equatable {
+    public let id: ProbeCategoryFilter
+    public let count: Int
+
+    public nonisolated init(id: ProbeCategoryFilter, count: Int) {
+        self.id = id
+        self.count = count
+    }
+}
+
+public struct ConnectivityTargetRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let target: ProbeTarget
+    public let latest: ProbeTargetSample?
+    /// Pre-sliced trailing latency series so rows never allocate inside SwiftUI `body`.
+    public let sparklineValues: [Int?]
+    public let isSelected: Bool
+    public let isProbing: Bool
+
+    public nonisolated init(
+        id: String,
+        target: ProbeTarget,
+        latest: ProbeTargetSample?,
+        sparklineValues: [Int?],
+        isSelected: Bool,
+        isProbing: Bool
+    ) {
+        self.id = id
+        self.target = target
+        self.latest = latest
+        self.sparklineValues = sparklineValues
+        self.isSelected = isSelected
+        self.isProbing = isProbing
+    }
+}
+
+/// Equality-guarded projection for Tab 01 (Connectivity / Ridgeline Open Sanctuary).
+/// Isolates `ProxyAIServicesCardView` from unrelated route, leak, event, and sheet mutations.
+public struct ConnectivityWorkspaceSnapshot: Sendable, Equatable {
+    public static let filterRevealTargetThreshold: Int = 6
+
+    public let selectedMetrics: ProxyTargetMetricsSnapshot?
+    public let selectedTargetIsProbing: Bool
+    public let selectedRange: ProxyMonitorTimeRange
+    public let selectedCategory: ProbeCategoryFilter
+    /// Progressive disclosure: show category filter chips ONLY when >= 6 targets span >= 2 non-empty categories.
+    public let showCategoryFilters: Bool
+    public let categoryChips: [ConnectivityCategoryChipSnapshot]
+    public let rows: [ConnectivityTargetRowSnapshot]
+    public let totalEnabledCount: Int
+    public let isSweeping: Bool
+    public let activeSweepRunID: UInt64
+    public let probingTargetIDs: Set<String>
+
+    public nonisolated init(
+        selectedMetrics: ProxyTargetMetricsSnapshot?,
+        selectedTargetIsProbing: Bool,
+        selectedRange: ProxyMonitorTimeRange,
+        selectedCategory: ProbeCategoryFilter,
+        showCategoryFilters: Bool,
+        categoryChips: [ConnectivityCategoryChipSnapshot],
+        rows: [ConnectivityTargetRowSnapshot],
+        totalEnabledCount: Int,
+        isSweeping: Bool,
+        activeSweepRunID: UInt64,
+        probingTargetIDs: Set<String>
+    ) {
+        self.selectedMetrics = selectedMetrics
+        self.selectedTargetIsProbing = selectedTargetIsProbing
+        self.selectedRange = selectedRange
+        self.selectedCategory = selectedCategory
+        self.showCategoryFilters = showCategoryFilters
+        self.categoryChips = categoryChips
+        self.rows = rows
+        self.totalEnabledCount = totalEnabledCount
+        self.isSweeping = isSweeping
+        self.activeSweepRunID = activeSweepRunID
+        self.probingTargetIDs = probingTargetIDs
+    }
+
+    public nonisolated static func build(
+        enabledTargets: [ProbeTarget],
+        metricsByTargetID: [String: ProxyTargetMetricsSnapshot],
+        selectedTargetID: String?,
+        selectedCategory: ProbeCategoryFilter,
+        selectedRange: ProxyMonitorTimeRange,
+        probingTargetIDs: Set<String>,
+        isSweeping: Bool,
+        activeSweepRunID: UInt64
+    ) -> ConnectivityWorkspaceSnapshot {
+        let nonEmptyCategories = Set(enabledTargets.map(\.category))
+        let showCategoryFilters = enabledTargets.count >= filterRevealTargetThreshold
+            && nonEmptyCategories.count >= 2
+
+        let effectiveCategory: ProbeCategoryFilter = showCategoryFilters ? selectedCategory : .all
+
+        let categoryChips: [ConnectivityCategoryChipSnapshot]
+        if showCategoryFilters {
+            let candidates: [ProbeCategoryFilter] = [.all, .ai, .dev, .general, .custom]
+            categoryChips = candidates.compactMap { filter in
+                let count = filter == .all
+                    ? enabledTargets.count
+                    : enabledTargets.filter { filter.matches($0.category) }.count
+                guard filter == .all || count > 0 else { return nil }
+                return ConnectivityCategoryChipSnapshot(id: filter, count: count)
+            }
+        } else {
+            categoryChips = []
+        }
+
+        let visibleTargets = enabledTargets.filter { effectiveCategory.matches($0.category) }
+        let resolvedSelectedTarget: ProbeTarget? = {
+            if let id = selectedTargetID, let match = visibleTargets.first(where: { $0.id == id }) {
+                return match
+            }
+            return visibleTargets.first
+        }()
+        let resolvedSelectedID = resolvedSelectedTarget?.id
+
+        var rows: [ConnectivityTargetRowSnapshot] = []
+        rows.reserveCapacity(visibleTargets.count)
+        for target in visibleTargets {
+            let metrics = metricsByTargetID[target.id]
+            let sparkline = metrics.map { Array($0.chartPoints.suffix(14).map(\.latencyMs)) } ?? []
+            rows.append(
+                ConnectivityTargetRowSnapshot(
+                    id: target.id,
+                    target: target,
+                    latest: metrics?.latest,
+                    sparklineValues: sparkline,
+                    isSelected: target.id == resolvedSelectedID,
+                    isProbing: probingTargetIDs.contains(target.id)
+                )
+            )
+        }
+
+        let selectedMetrics: ProxyTargetMetricsSnapshot? = resolvedSelectedTarget.map { target in
+            if let cached = metricsByTargetID[target.id], cached.range == selectedRange {
+                return cached
+            }
+            return ProxySentinelAggregator.metrics(for: target, samples: [], range: selectedRange)
+        }
+
+        return ConnectivityWorkspaceSnapshot(
+            selectedMetrics: selectedMetrics,
+            selectedTargetIsProbing: resolvedSelectedID.map { probingTargetIDs.contains($0) } ?? false,
+            selectedRange: selectedRange,
+            selectedCategory: effectiveCategory,
+            showCategoryFilters: showCategoryFilters,
+            categoryChips: categoryChips,
+            rows: rows,
+            totalEnabledCount: enabledTargets.count,
+            isSweeping: isSweeping,
+            activeSweepRunID: activeSweepRunID,
+            probingTargetIDs: probingTargetIDs
+        )
+    }
+}

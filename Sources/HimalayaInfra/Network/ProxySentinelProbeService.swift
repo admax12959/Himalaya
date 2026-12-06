@@ -182,6 +182,9 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
     public static let routeTraceTimeout: Duration = TracerouteProcessRunner.defaultTotalTimeout
     public static let enrichmentGraceTimeout: Duration = .milliseconds(1_200)
     public static let egressCacheTTL: Duration = .seconds(60)
+    /// Stagger breather inserted between consecutive endpoint probes during full sweeps
+    /// so local proxy queues drain cleanly without simultaneous TLS/DNS burst contention.
+    public static let defaultEndpointStaggerGap: Duration = .milliseconds(120)
     public static let highLatencyThresholdMs: Int = 350
     public static let bottleneckDeltaRttThresholdMs: Double = 80.0
     public static let egressMaxBytes: Int64 = 16_384
@@ -215,6 +218,7 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
     private let tracerouteRunner: any TracerouteProcessRunning
     private let geoEnricher: GeoIPASNEnricher
     private let egressCache: EgressShortCache
+    private let endpointStaggerGap: Duration
     private let logCenter: AppLogCenter
 
     public init(
@@ -225,6 +229,7 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
         systemProxyProvider: @escaping SystemProxyProvider = { SystemProxyReader.readCurrent() },
         tracerouteRunner: any TracerouteProcessRunning = TracerouteProcessRunner(),
         geoEnricher: GeoIPASNEnricher? = nil,
+        endpointStaggerGap: Duration = ProxySentinelProbeService.defaultEndpointStaggerGap,
         logCenter: AppLogCenter = .shared
     ) {
         self.proxyProbe = proxyProbe
@@ -235,6 +240,7 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
         self.tracerouteRunner = tracerouteRunner
         self.geoEnricher = geoEnricher ?? GeoIPASNEnricher(httpTransport: httpTransport)
         self.egressCache = EgressShortCache(ttl: Self.egressCacheTTL)
+        self.endpointStaggerGap = endpointStaggerGap
         self.logCenter = logCenter
     }
 
@@ -247,6 +253,7 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
             systemProxyProvider: { SystemProxyReader.readCurrent() },
             tracerouteRunner: TracerouteProcessRunner(),
             geoEnricher: GeoIPASNEnricher(),
+            endpointStaggerGap: defaultEndpointStaggerGap,
             logCenter: logCenter
         )
     }
@@ -322,13 +329,9 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
             )
         }
 
-        // Phase 1: True Concurrent Fan-Out across ALL enabled targets + Egress (ipinfo) + Edge Trace (Cloudflare)
-        enum SweepItem: Sendable {
-            case target(ProbeTargetSample)
-            case egress(ProxyEgressProbeOutput?)
-            case cfTrace((CloudflareTraceRich, Int)?)
-        }
-
+        // Phase 1: Staggered Non-Overlapping Endpoint Probing
+        // Probes each enabled target (and cold egress/edge endpoints) strictly one at a time
+        // with a cool-down stagger breather so requests never contend for the proxy tunnel.
         let cachedEgressEntry = egressCache.cachedValue(for: config)
         var collectedByID: [String: ProbeTargetSample] = [:]
         var collectedEgress: ProxyEgressProbeOutput? = cachedEgressEntry?.egress
@@ -338,39 +341,43 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
             await onEgressCompleted(cachedEgressEntry.egress)
         }
 
-        try await withThrowingTaskGroup(of: SweepItem.self) { group in
-            for target in enabledTargets {
-                group.addTask {
-                    let sample = try await self.probeTargetOverRoute(target, route: route)
-                    return .target(sample)
-                }
+        var hasProbedRemoteEndpoint = false
+
+        func waitStaggerBreatherIfNeeded() async throws {
+            guard hasProbedRemoteEndpoint else { return }
+            if endpointStaggerGap > .zero {
+                try await Task.sleep(for: endpointStaggerGap)
             }
-            if cachedEgressEntry == nil {
-                group.addTask {
-                    let egress = try await self.probeEgressIdentity(route: route)
-                    return .egress(egress)
-                }
-                group.addTask {
-                    let cf = try await self.probeCloudflareEdgeTrace(route: route)
-                    return .cfTrace(cf)
-                }
+            try Task.checkCancellation()
+        }
+
+        for target in enabledTargets {
+            try Task.checkCancellation()
+            try await waitStaggerBreatherIfNeeded()
+            let sample = try await self.probeTargetOverRoute(target, route: route)
+            hasProbedRemoteEndpoint = true
+            try Task.checkCancellation()
+            collectedByID[sample.targetID] = sample
+            await onTargetCompleted(sample)
+        }
+
+        if cachedEgressEntry == nil {
+            try Task.checkCancellation()
+            try await waitStaggerBreatherIfNeeded()
+            let egress = try await self.probeEgressIdentity(route: route)
+            hasProbedRemoteEndpoint = true
+            try Task.checkCancellation()
+            collectedEgress = egress
+            if egress != nil {
+                await onEgressCompleted(egress)
             }
 
-            for try await item in group {
-                try Task.checkCancellation()
-                switch item {
-                case .target(let sample):
-                    collectedByID[sample.targetID] = sample
-                    await onTargetCompleted(sample)
-                case .egress(let egress):
-                    collectedEgress = egress
-                    if egress != nil {
-                        await onEgressCompleted(egress)
-                    }
-                case .cfTrace(let cf):
-                    collectedCF = cf
-                }
-            }
+            try Task.checkCancellation()
+            try await waitStaggerBreatherIfNeeded()
+            let cf = try await self.probeCloudflareEdgeTrace(route: route)
+            hasProbedRemoteEndpoint = true
+            try Task.checkCancellation()
+            collectedCF = cf
         }
 
         if cachedEgressEntry == nil {

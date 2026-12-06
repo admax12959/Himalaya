@@ -148,13 +148,20 @@ public final class ProxySentinelViewModel {
     public var selectedCategory: ProbeCategoryFilter = .all {
         didSet {
             ensureValidSelectedTarget()
+            syncConnectivitySnapshot()
         }
     }
-    public var selectedTargetID: String?
+    public var selectedTargetID: String? {
+        didSet {
+            guard selectedTargetID != oldValue else { return }
+            syncConnectivitySnapshot()
+        }
+    }
     public var selectedTimeRange: ProxyMonitorTimeRange = .recent {
         didSet {
             guard selectedTimeRange != oldValue else { return }
             recomputeAllMetricsForSelectedRange()
+            syncConnectivitySnapshot()
         }
     }
     public var selectedRange: ProxyMonitorTimeRange {
@@ -195,6 +202,11 @@ public final class ProxySentinelViewModel {
     /// Updated with equality guard ONLY when leak/egress/timezone/event/gate/hitstop state changes,
     /// isolating `ProxyLeakSentinelCardView` from unrelated Connectivity and Route Path telemetry.
     public private(set) var leakSecuritySnapshot: LeakSecurityViewSnapshot
+
+    /// Single fine-grained `Equatable` snapshot for the Connectivity (Ridgeline) tab.
+    /// Updated with equality guard ONLY when connectivity targets, metrics, selection, category,
+    /// time range, or probing status change, isolating `ProxyAIServicesCardView` from unrelated mutations.
+    public private(set) var connectivitySnapshot: ConnectivityWorkspaceSnapshot
 
     // Sheet, preflight & masking states
     public private(set) var preflightState: CustomTargetPreflightState = .idle
@@ -398,6 +410,17 @@ public final class ProxySentinelViewModel {
             clearHistoryPhase: .idle,
             clearHistoryFailure: nil,
             activeHitstop: nil
+        )
+
+        self.connectivitySnapshot = ConnectivityWorkspaceSnapshot.build(
+            enabledTargets: loadedState.enabledTargets,
+            metricsByTargetID: initialMetrics,
+            selectedTargetID: loadedState.enabledTargets.first?.id,
+            selectedCategory: .all,
+            selectedRange: .recent,
+            probingTargetIDs: [],
+            isSweeping: false,
+            activeSweepRunID: 0
         )
 
         recomputeAlertFromCurrentState(trigger: .scheduled, notifyCallback: false)
@@ -604,6 +627,7 @@ public final class ProxySentinelViewModel {
             )
         }
         ensureValidSelectedTarget()
+        syncConnectivitySnapshot()
         scheduleCoalescedPersist(immediate: true)
         recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
         if updatedTarget.isEnabled && enableIO {
@@ -642,6 +666,7 @@ public final class ProxySentinelViewModel {
             selectedCategory = .all
         }
         selectedTargetID = target.id
+        syncConnectivitySnapshot()
         scheduleCoalescedPersist(immediate: true)
         recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
         if enableIO {
@@ -708,6 +733,7 @@ public final class ProxySentinelViewModel {
             selectedCategory = .all
         }
         ensureValidSelectedTarget()
+        syncConnectivitySnapshot()
         scheduleCoalescedPersist(immediate: true)
         recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
         if updatedTarget.isEnabled && enableIO && urlChanged {
@@ -734,6 +760,7 @@ public final class ProxySentinelViewModel {
             await metricsEngine.removeTarget(id: id)
         }
         ensureValidSelectedTarget()
+        syncConnectivitySnapshot()
         scheduleCoalescedPersist(immediate: true)
         recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
     }
@@ -750,6 +777,7 @@ public final class ProxySentinelViewModel {
         targets = persistedState.targets
         recomputeMetricsSynchronouslyFromPersisted()
         ensureValidSelectedTarget()
+        syncConnectivitySnapshot()
         scheduleCoalescedPersist(immediate: true)
         recomputeAlertFromCurrentState(trigger: .manual, notifyCallback: true)
     }
@@ -1013,6 +1041,7 @@ public final class ProxySentinelViewModel {
         pendingSampleCommits.removeAll { commit in
             sweepTargetGens[commit.sample.targetID] != nil
         }
+        syncConnectivitySnapshot()
 
         let service = probeService
         activeSweepTask = Task { [weak self] in
@@ -1086,6 +1115,7 @@ public final class ProxySentinelViewModel {
                 for t in targetsSnapshot where self.targetGenerations[t.id] == sweepTargetGens[t.id] {
                     self.probingTargetIDs.remove(t.id)
                 }
+                self.syncConnectivitySnapshot()
 
                 let settledAt = Date()
                 self.persistedState.lastSweepDurationMs = output.elapsedMs
@@ -1120,6 +1150,7 @@ public final class ProxySentinelViewModel {
                 for t in targetsSnapshot where self.targetGenerations[t.id] == sweepTargetGens[t.id] {
                     self.probingTargetIDs.remove(t.id)
                 }
+                self.syncConnectivitySnapshot()
             } catch {
                 guard self.sweepGeneration == generation else { return }
                 self.activeSweepTask = nil
@@ -1127,6 +1158,7 @@ public final class ProxySentinelViewModel {
                 for t in targetsSnapshot where self.targetGenerations[t.id] == sweepTargetGens[t.id] {
                     self.probingTargetIDs.remove(t.id)
                 }
+                self.syncConnectivitySnapshot()
                 // C8: Explicit structured error logging & alert recompute (never drop silently to .idle)
                 let summary = Self.conciseErrorDescription(error)
                 let fullDetail = Self.fullErrorDescription(error)
@@ -1160,6 +1192,7 @@ public final class ProxySentinelViewModel {
         pendingSampleCommits.removeAll()
         probingTargetIDs.removeAll()
         sweepPhase = .idle
+        syncConnectivitySnapshot()
     }
 
     // MARK: - Independent Single Target Re-Probe (Invariant I2: Zero Cross-Target Interference)
@@ -1169,6 +1202,7 @@ public final class ProxySentinelViewModel {
         targetTasks[targetID]?.cancel()
         let generation = nextTargetGeneration(for: targetID)
         probingTargetIDs.insert(targetID)
+        syncConnectivitySnapshot()
 
         let configSnapshot = proxyHub.config
         let service = probeService
@@ -1192,10 +1226,12 @@ public final class ProxySentinelViewModel {
                 guard self.targetGenerations[targetID] == generation else { return }
                 self.targetTasks.removeValue(forKey: targetID)
                 self.probingTargetIDs.remove(targetID)
+                self.syncConnectivitySnapshot()
             } catch {
                 guard self.targetGenerations[targetID] == generation else { return }
                 self.targetTasks.removeValue(forKey: targetID)
                 self.probingTargetIDs.remove(targetID)
+                self.syncConnectivitySnapshot()
                 let summary = Self.conciseErrorDescription(error)
                 let fullDetail = Self.fullErrorDescription(error)
                 self.lastErrorMessage = summary
@@ -2122,6 +2158,22 @@ public final class ProxySentinelViewModel {
         }
     }
 
+    public func syncConnectivitySnapshot() {
+        let next = ConnectivityWorkspaceSnapshot.build(
+            enabledTargets: persistedState.enabledTargets,
+            metricsByTargetID: metricsByTargetID,
+            selectedTargetID: selectedTargetID,
+            selectedCategory: selectedCategory,
+            selectedRange: selectedTimeRange,
+            probingTargetIDs: probingTargetIDs,
+            isSweeping: sweepPhase.isBusy,
+            activeSweepRunID: sweepPhase.activeRunID
+        )
+        if connectivitySnapshot != next {
+            connectivitySnapshot = next
+        }
+    }
+
     // MARK: - 40ms Coalesced Sample Ingestion & Off-Main Metrics Hydration
 
     private func enqueueSampleCommit(
@@ -2196,6 +2248,7 @@ public final class ProxySentinelViewModel {
             }
             probingTargetIDs.remove(sample.targetID)
         }
+        syncConnectivitySnapshot()
     }
 
     private func ensureMetricsEngineHydrated() async {
@@ -2210,6 +2263,7 @@ public final class ProxySentinelViewModel {
         for (id, snapshot) in initialSnapshots {
             metricsByTargetID[id] = snapshot
         }
+        syncConnectivitySnapshot()
     }
 
     private func recomputeAllMetricsForSelectedRange() {
@@ -2232,6 +2286,7 @@ public final class ProxySentinelViewModel {
             )
             guard !Task.isCancelled, self.rangeRecomputeGeneration == gen else { return }
             self.metricsByTargetID = updated
+            self.syncConnectivitySnapshot()
         }
     }
 
@@ -2248,6 +2303,7 @@ public final class ProxySentinelViewModel {
             )
         }
         metricsByTargetID = next
+        syncConnectivitySnapshot()
     }
 
     // MARK: - Internal State, Structured Events & Alert Reduction (C3 & C7)

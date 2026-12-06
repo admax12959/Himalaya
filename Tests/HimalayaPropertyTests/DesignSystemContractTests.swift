@@ -901,6 +901,14 @@ struct DesignSystemContractTests {
         #expect(!leakCardSource.contains("Canvas {") && !leakCardSource.contains("Canvas("), "ProxyLeakSentinelCardView must not use Canvas")
         #expect(!chartSource.contains("Canvas {") && !chartSource.contains("Canvas("), "ProxyLatencyTrendChartView must not use Canvas")
         #expect(chartSource.contains("nonisolated func path(in"), "ProxyLatencyTrendChartView Shapes must be nonisolated")
+        #expect(chartSource.contains("SentinelStaticLatencyPlotLayer"), "ProxyLatencyTrendChartView must isolate static Bezier plot layer from hover overlay")
+        #expect(chartSource.contains("SentinelChartHoverOverlayLayer"), "ProxyLatencyTrendChartView must render crosshair inside dedicated hover overlay")
+        #expect(chartSource.contains("rightAnnotationGutterWidth"), "ProxyLatencyTrendChartView must reserve dedicated right gutter so P95 label never collides with curve")
+        #expect(aiCardSource.contains("sentinel.connectivitySnapshot"), "ProxyAIServicesCardView must read equality-guarded connectivitySnapshot")
+        #expect(aiCardSource.contains("RidgelineHeroStageView"), "ProxyAIServicesCardView must render Ridgeline Open Sanctuary Hero")
+        #expect(aiCardSource.contains("LazyVStack("), "ProxyAIServicesCardView must virtualize node ledger rows with LazyVStack")
+        #expect(aiCardSource.contains("HimalayaHelpPopoverTrigger("), "ProxyAIServicesCardView must use HimalayaHelpPopoverTrigger for progressive disclosure")
+        #expect(aiCardSource.contains(".equatable()"), "ProxyAIServicesCardView must apply .equatable() on isolated Ridgeline subtrees")
 
         // Gate single-flight fallback & stale-debounce recovery invariants
         let vmSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubViewModel.swift"), encoding: .utf8)
