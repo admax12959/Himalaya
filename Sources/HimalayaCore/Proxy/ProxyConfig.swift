@@ -440,16 +440,39 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
             || !preLaunchGateEnabled
     }
 
-    /// Validates `noProxy` against protected Google/Antigravity hosts, wildcards, and catch-all
-    /// CIDRs (`0.0.0.0/0`, `::/0`, `[::]/0`), and validates all `launchOverrides`.
-    public func antigravityLaunchValidationIssues() -> [AntigravityLaunchOverrideValidationError] {
+    /// Validates `noProxy` against control characters, protected Google/Antigravity hosts, wildcards,
+    /// and catch-all `/0` CIDRs (including non-zero-host forms such as `192.0.2.1/0`, `fe80::/0`,
+    /// `0.0.0.0/0`, `::/0`, `[::]/0`), and validates all `launchOverrides`.
+    /// Callers that already hold a pre-compiled `NoProxyMatcher` for `noProxy` may pass it to avoid
+    /// redundant compilation.
+    public func antigravityLaunchValidationIssues(
+        matcher: NoProxyMatcher? = nil
+    ) -> [AntigravityLaunchOverrideValidationError] {
         var issues: [AntigravityLaunchOverrideValidationError] = []
-        let matcher = NoProxyMatcher(raw: noProxy)
+        let resolvedMatcher = matcher ?? NoProxyMatcher(raw: noProxy)
+        let hasInvalidNoProxySyntax = resolvedMatcher.hasForbiddenControlScalars
+            || resolvedMatcher.firstMalformedRule != nil
+            || noProxy.unicodeScalars.contains(where: { ($0.value < 0x20 && $0 != "\t") || $0.value == 0x7F })
+        if hasInvalidNoProxySyntax {
+            issues.append(.invalidEnvironmentValue(key: "NO_PROXY"))
+        }
         var reportedRules = Set<String>()
-        for rule in matcher.rules {
+        if resolvedMatcher.hasWildcardAll, reportedRules.insert("*").inserted {
+            issues.append(.protectedNoProxyHost("*"))
+        }
+        if let disallowedWildcard = resolvedMatcher.firstDisallowedWildcardRule,
+           reportedRules.insert(disallowedWildcard).inserted
+        {
+            issues.append(.protectedNoProxyHost(disallowedWildcard))
+        }
+        if let catchAllCIDR = resolvedMatcher.firstCatchAllCIDRRule,
+           reportedRules.insert(catchAllCIDR).inserted
+        {
+            issues.append(.protectedNoProxyHost(catchAllCIDR))
+        }
+        for rule in resolvedMatcher.rules {
             let lower = rule.lowercased()
-            if rule == "*"
-                || lower == "0.0.0.0/0"
+            if lower == "0.0.0.0/0"
                 || lower == "::/0"
                 || lower == "[::]/0"
                 || lower == "*.google"
@@ -461,7 +484,9 @@ public struct ProxyConfig: Codable, Sendable, Equatable, Hashable {
                 }
             }
         }
-        for protectedHost in AntigravityLaunchOverrides.protectedNoProxyHosts where matcher.matches(host: protectedHost) {
+        for protectedHost in AntigravityLaunchOverrides.protectedNoProxyHosts
+            where resolvedMatcher.matches(host: protectedHost) || resolvedMatcher.matches(host: "www.\(protectedHost)")
+        {
             if reportedRules.insert(protectedHost).inserted {
                 issues.append(.protectedNoProxyHost(protectedHost))
             }

@@ -178,17 +178,25 @@ public struct DirectOriginalEngine: Sendable {
     /// Validates `config.noProxy` against protected Google/Antigravity hosts, wildcards,
     /// broad `.google` TLDs, and catch-all CIDRs (`0.0.0.0/0`, `::/0`).
     public static func firstProtectedNoProxyViolation(matcher: NoProxyMatcher) -> String? {
-        if matcher.rules.contains("*") {
+        if matcher.hasWildcardAll {
             return "*"
+        }
+        if let catchAllCIDR = matcher.firstCatchAllCIDRRule {
+            return catchAllCIDR
+        }
+        if let disallowedWildcard = matcher.firstDisallowedWildcardRule {
+            return disallowedWildcard
         }
         for rule in matcher.rules {
             let lower = rule.lowercased()
-            if lower == "0.0.0.0/0" || lower == "::/0" || lower == "*.google" || lower == ".google" || lower == "google" {
+            if lower == "0.0.0.0/0" || lower == "::/0" || lower == "[::]/0" || lower == "*.google" || lower == ".google" || lower == "google" {
                 return rule
             }
         }
-        for host in AntigravityLaunchOverrides.protectedNoProxyHosts where matcher.matches(host: host) {
-            return host
+        for host in AntigravityLaunchOverrides.protectedNoProxyHosts {
+            if matcher.matches(host: host) || matcher.matches(host: "www.\(host)") {
+                return host
+            }
         }
         return nil
     }
@@ -198,6 +206,12 @@ public struct DirectOriginalEngine: Sendable {
     public static func buildProxyEnvironment(
         config: ProxyConfig
     ) throws -> [String: String] {
+        try buildProxyEnvironmentAndMatcher(config: config).environment
+    }
+
+    private static func buildProxyEnvironmentAndMatcher(
+        config: ProxyConfig
+    ) throws -> (environment: [String: String], matcher: NoProxyMatcher?) {
         do {
             try config.validate()
         } catch {
@@ -212,10 +226,21 @@ public struct DirectOriginalEngine: Sendable {
         }
 
         if config.routingMode == .direct {
-            return customEnv
+            return (customEnv, nil)
+        }
+
+        if config.noProxy.unicodeScalars.contains(where: {
+            ($0.value < 0x20 && $0 != "\t")
+                || $0.value == 0x7F
+                || ($0.properties.isWhitespace && $0 != " " && $0 != "\t")
+        }) {
+            throw DirectOriginalEngineError.invalidLaunchOverrides(.invalidEnvironmentValue(key: "NO_PROXY"))
         }
 
         let matcher = NoProxyMatcher(raw: config.noProxy)
+        if matcher.hasForbiddenControlScalars || matcher.firstMalformedRule != nil {
+            throw DirectOriginalEngineError.invalidLaunchOverrides(.invalidEnvironmentValue(key: "NO_PROXY"))
+        }
         if let violation = firstProtectedNoProxyViolation(matcher: matcher) {
             throw DirectOriginalEngineError.invalidLaunchOverrides(.protectedNoProxyHost(violation))
         }
@@ -239,7 +264,101 @@ public struct DirectOriginalEngine: Sendable {
             env["NODE_USE_ENV_PROXY"] = "1"
         }
 
-        return env
+        return (env, matcher)
+    }
+
+    /// Builds the Chromium `--host-resolver-rules` value that fail-closes remote DNS via
+    /// `MAP * ~NOTFOUND` while excluding `proxyHost` and every sanitized, bounded `noProxy` rule
+    /// so bypassed LAN/loopback targets remain resolvable and reachable DIRECT.
+    public static func buildHostResolverRules(proxyHost: String, noProxy: String) -> String {
+        buildHostResolverRules(proxyHost: proxyHost, matcher: NoProxyMatcher(raw: noProxy))
+    }
+
+    public static func buildHostResolverRules(proxyHost: String, matcher: NoProxyMatcher) -> String {
+        let excludes = matcher.hostResolverExcludePatterns(proxyHost: proxyHost)
+        guard !excludes.isEmpty else {
+            return "MAP * ~NOTFOUND"
+        }
+        return "MAP * ~NOTFOUND , " + excludes.map { "EXCLUDE \($0)" }.joined(separator: " , ")
+    }
+
+    /// Convenience overload building Chromium `--host-resolver-rules` from `config.normalizedHost` and `config.noProxy`.
+    public static func buildHostResolverRules(for config: ProxyConfig) -> String {
+        buildHostResolverRules(proxyHost: config.normalizedHost, noProxy: config.noProxy)
+    }
+
+    /// Fail-closed structural validator for a Chromium `--host-resolver-rules` value:
+    /// - Must start with `MAP * ~NOTFOUND , EXCLUDE <normalizedProxyHost>`
+    /// - Must contain ONLY `EXCLUDE <safePattern>` clauses after the leading `MAP * ~NOTFOUND`
+    /// - Must NEVER contain `EXCLUDE *`, `EXCLUDE ?`, control/injection characters, smuggled directives,
+    ///   or any pattern matching `AntigravityLaunchOverrides.protectedNoProxyHosts` (or `www.<host>`).
+    public static func isValidHostResolverRules(_ rulesValue: String, proxyHost: String) -> Bool {
+        guard !rulesValue.isEmpty,
+              !rulesValue.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value >= 0x7F || $0 == ";" }),
+              let expectedProxyToken = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: proxyHost, noProxy: "").first
+        else {
+            return false
+        }
+
+        let requiredPrefix = "MAP * ~NOTFOUND , EXCLUDE \(expectedProxyToken)"
+        guard rulesValue == requiredPrefix || rulesValue.hasPrefix(requiredPrefix + " , ") else {
+            return false
+        }
+
+        let directives = rulesValue.split(separator: ",", omittingEmptySubsequences: false)
+        guard directives.count >= 2,
+              directives.count <= NoProxyMatcher.maxHostResolverExcludePatterns + 1
+        else {
+            return false
+        }
+
+        let firstDirective = directives[0].trimmingCharacters(in: .whitespaces)
+        guard firstDirective == "MAP * ~NOTFOUND" else {
+            return false
+        }
+
+        for directive in directives.dropFirst() {
+            let trimmed = directive.trimmingCharacters(in: .whitespaces)
+            let tokens = trimmed.split(whereSeparator: { $0 == " " || $0 == "\t" })
+            guard tokens.count == 2, tokens[0] == "EXCLUDE" else {
+                return false
+            }
+            let pattern = String(tokens[1])
+            guard !pattern.isEmpty,
+                  pattern != "*",
+                  pattern != "?",
+                  !pattern.contains("?")
+            else {
+                return false
+            }
+            let allAllowedChars = pattern.unicodeScalars.allSatisfy { scalar in
+                (scalar >= "a" && scalar <= "z")
+                    || (scalar >= "0" && scalar <= "9")
+                    || scalar == "."
+                    || scalar == "-"
+                    || scalar == "_"
+                    || scalar == ":"
+                    || scalar == "["
+                    || scalar == "]"
+                    || scalar == "*"
+            }
+            let hasAlphaNum = pattern.unicodeScalars.contains { scalar in
+                (scalar >= "a" && scalar <= "z")
+                    || (scalar >= "0" && scalar <= "9")
+            }
+            guard allAllowedChars, hasAlphaNum else {
+                return false
+            }
+            for protectedHost in AntigravityLaunchOverrides.protectedNoProxyHosts {
+                if NoProxyMatcher.matchesHostResolverPattern(pattern, host: protectedHost)
+                    || NoProxyMatcher.matchesHostResolverPattern(pattern, host: "www.\(protectedHost)")
+                {
+                    return false
+                }
+            }
+        }
+
+        return true
     }
 
     /// Builds the deterministic Chromium command-line switches and POSIX proxy environment variables
@@ -248,7 +367,7 @@ public struct DirectOriginalEngine: Sendable {
     public static func buildLaunchParameters(
         config: ProxyConfig
     ) throws -> (arguments: [String], environment: [String: String]) {
-        let env = try buildProxyEnvironment(config: config)
+        let (env, prebuiltMatcher) = try buildProxyEnvironmentAndMatcher(config: config)
 
         let customAppArgs: [String]
         do {
@@ -268,14 +387,15 @@ public struct DirectOriginalEngine: Sendable {
         }
 
         let host = config.formattedHostForURL
-        let resolverExcludeHost = config.normalizedHost
         let socksPort = config.effectiveSocksPort
-        let bypass = NoProxyMatcher(raw: config.noProxy).rules.joined(separator: ";")
+        let matcher = prebuiltMatcher ?? NoProxyMatcher(raw: config.noProxy)
+        let bypass = matcher.rules.joined(separator: ";")
+        let hostResolverRules = buildHostResolverRules(proxyHost: config.normalizedHost, matcher: matcher)
 
         var args = [
             "--proxy-server=socks5://\(host):\(socksPort)",
             "--proxy-bypass-list=\(bypass)",
-            "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE \(resolverExcludeHost)"
+            "--host-resolver-rules=\(hostResolverRules)"
         ]
         if config.blockUDP {
             args.append("--disable-quic")

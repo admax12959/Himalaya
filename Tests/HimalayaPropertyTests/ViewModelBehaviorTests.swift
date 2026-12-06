@@ -1295,4 +1295,399 @@ struct ViewModelBehaviorTests {
             Issue.record("resetAntigravityLaunchDefaults() must immediately mark diagnostics .stale (got \(agVM.diagnosticsMachine.state))")
         }
     }
+
+    // MARK: - 8. Systemic Stability & Performance Fixes (#5–#9)
+
+    @Test("Item #5: AntigravityViewModel prevents cross-target diagnostics fail-open (.cli -> .app) and cross-block (.app -> .cli) when blockUDP == false")
+    @MainActor
+    func antigravityCrossTargetDiagnosticsPreventsFailOpenAndCrossBlock() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-ag-item5")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let mockAppURL = tempDir.appendingPathComponent("MockTarget.app", isDirectory: true)
+        let mockMacOSDir = mockAppURL.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockMacOSDir, withIntermediateDirectories: true)
+        let mockExecURL = mockMacOSDir.appendingPathComponent("MockTarget")
+        try Data("#!/bin/sh\nexit 0\n".utf8).write(to: mockExecURL)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: mockExecURL.path)
+        let mockInfoPlist = """
+        <?xml version="1.0" encoding="UTF-8"?>
+        <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+        <plist version="1.0"><dict>
+            <key>CFBundleExecutable</key><string>MockTarget</string>
+            <key>CFBundleIdentifier</key><string>dev.himalaya.mock</string>
+            <key>CFBundleName</key><string>MockTarget</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+        </dict></plist>
+        """
+        try Data(mockInfoPlist.utf8).write(to: mockAppURL.appendingPathComponent("Contents/Info.plist"))
+
+        let mockAppPath = mockAppURL.path
+        let mockAgyPath = tempDir.appendingPathComponent("mock-agy").path
+        let mockTerminalURL = tempDir.appendingPathComponent("MockTerminal.app", isDirectory: true)
+
+        var cfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+        cfg.selectedSourceAppPath = mockAppPath
+        cfg.blockUDP = false // Valid for CLI, MUST FAIL Probe 4 policy for App!
+
+        let conflictDetector = OriginalAppConflictDetector(
+            singletonLockURL: tempDir.appendingPathComponent("SingletonLock"),
+            runningAppsProvider: { [] },
+            isPIDAlive: { _ in false }
+        )
+        let realDiag = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 5, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.42\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            cliReadinessProvider: { _ in
+                AgyCLIReadinessReport(
+                    executablePath: mockAgyPath,
+                    executableFound: true,
+                    isExecutable: true,
+                    terminalPreference: .systemDefault,
+                    resolvedTerminalURL: mockTerminalURL
+                )
+            },
+            logCenter: AppLogCenter(paths: AppSupportPaths(rootURL: tempDir), enableDiskPersistence: false)
+        )
+
+        struct GatedRealDiagnostics: NetworkDiagnosticsProbing, Sendable {
+            let underlying: NetworkDiagnosticsService
+            let targetsSeen: OSAllocatedUnfairLock<[AntigravityLaunchTarget]>
+            let firstRunPauseLock: OSAllocatedUnfairLock<CheckedContinuation<Void, any Error>?>
+            let pauseFirstRunOnly: AtomicCounter
+
+            func runDiagnostics(
+                context: NetworkDiagnosticsContext,
+                onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+                onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+            ) async throws -> NetworkDiagnosticsRunOutput {
+                targetsSeen.withLock { $0.append(context.target) }
+                if pauseFirstRunOnly.increment() == 1 {
+                    await onProbeStarted(.localProxyHandshake)
+                    try await withCheckedThrowingContinuation { (cont: CheckedContinuation<Void, any Error>) in
+                        firstRunPauseLock.withLock { $0 = cont }
+                    }
+                }
+                return try await underlying.runDiagnostics(
+                    context: context,
+                    onProbeStarted: onProbeStarted,
+                    onProbeCompleted: onProbeCompleted
+                )
+            }
+        }
+
+        // Scenario A: .cli starts first -> .app MUST NOT coalesce onto .cli (no fail-open!)
+        do {
+            let proxyHub = ProxyHubViewModel(enableIO: false, overrideConfig: cfg, autoStartTasks: false)
+            let targetsSeen = OSAllocatedUnfairLock<[AntigravityLaunchTarget]>(initialState: [])
+            let pauseLock = OSAllocatedUnfairLock<CheckedContinuation<Void, any Error>?>(initialState: nil)
+            let appSpawned = AtomicCounter()
+            let agVM = AntigravityViewModel(
+                proxyHub: proxyHub,
+                paths: AppSupportPaths(rootURL: tempDir),
+                conflictDetector: conflictDetector,
+                diagnosticsService: GatedRealDiagnostics(
+                    underlying: realDiag,
+                    targetsSeen: targetsSeen,
+                    firstRunPauseLock: pauseLock,
+                    pauseFirstRunOnly: AtomicCounter()
+                ),
+                enableIO: false,
+                overrideDiscoveredApps: [
+                    DiscoveredApp(name: "MockTarget", path: mockAppPath, bundleIdentifier: "dev.himalaya.mock", version: "1.0")
+                ],
+                overrideDiscoveredAgyCLI: .some(DiscoveredAgyCLI(path: mockAgyPath)),
+                overrideHomebrewAvailable: false,
+                agyTerminalOpener: { _ in },
+                autoStartTasks: false,
+                appLauncher: { _, _ in
+                    appSpawned.increment()
+                    return 45001
+                },
+                cliPIDReader: { _ in 45002 },
+                cliProcessAliveChecker: { _ in true }
+            )
+
+            agVM.requestLaunch(target: .cli, l10n: L10n(.en))
+            let cliPaused = await waitUntil(timeoutMs: 2_000) {
+                agVM.cliLifecycle.isGating && pauseLock.withLock { $0 != nil }
+            }
+            #expect(cliPaused)
+
+            agVM.requestLaunch(target: .app, l10n: L10n(.en))
+            #expect(agVM.appLifecycle.isGating)
+
+            pauseLock.withLock { slot -> CheckedContinuation<Void, any Error>? in
+                let c = slot
+                slot = nil
+                return c
+            }?.resume()
+
+            let settled = await waitUntil(timeoutMs: 3_000) {
+                agVM.cliLifecycle.isRunning && agVM.appLifecycle.blockReason == .policyViolation
+            }
+            #expect(settled, "CLI must launch while App runs its own diagnostics and blocks on blockUDP == false")
+            #expect(appSpawned.value == 0, "Fail-open violation: App must NEVER spawn when blockUDP == false")
+            #expect(targetsSeen.withLock { $0 } == [.cli, .app])
+        }
+
+        // Scenario B: .app starts first with blockUDP == false -> .cli MUST NOT be cross-blocked by .app's failure!
+        do {
+            let proxyHub = ProxyHubViewModel(enableIO: false, overrideConfig: cfg, autoStartTasks: false)
+            let targetsSeen = OSAllocatedUnfairLock<[AntigravityLaunchTarget]>(initialState: [])
+            let pauseLock = OSAllocatedUnfairLock<CheckedContinuation<Void, any Error>?>(initialState: nil)
+            let agVM = AntigravityViewModel(
+                proxyHub: proxyHub,
+                paths: AppSupportPaths(rootURL: tempDir),
+                conflictDetector: conflictDetector,
+                diagnosticsService: GatedRealDiagnostics(
+                    underlying: realDiag,
+                    targetsSeen: targetsSeen,
+                    firstRunPauseLock: pauseLock,
+                    pauseFirstRunOnly: AtomicCounter()
+                ),
+                enableIO: false,
+                overrideDiscoveredApps: [
+                    DiscoveredApp(name: "MockTarget", path: mockAppPath, bundleIdentifier: "dev.himalaya.mock", version: "1.0")
+                ],
+                overrideDiscoveredAgyCLI: .some(DiscoveredAgyCLI(path: mockAgyPath)),
+                overrideHomebrewAvailable: false,
+                agyTerminalOpener: { _ in },
+                autoStartTasks: false,
+                appLauncher: { _, _ in 46001 },
+                cliPIDReader: { _ in 46002 },
+                cliProcessAliveChecker: { _ in true }
+            )
+
+            agVM.requestLaunch(target: .app, l10n: L10n(.en))
+            let appPaused = await waitUntil(timeoutMs: 2_000) {
+                agVM.appLifecycle.isGating && pauseLock.withLock { $0 != nil }
+            }
+            #expect(appPaused)
+
+            agVM.requestLaunch(target: .cli, l10n: L10n(.en))
+            #expect(agVM.cliLifecycle.isGating)
+
+            pauseLock.withLock { slot -> CheckedContinuation<Void, any Error>? in
+                let c = slot
+                slot = nil
+                return c
+            }?.resume()
+
+            let settled = await waitUntil(timeoutMs: 3_000) {
+                agVM.appLifecycle.blockReason == .policyViolation && agVM.cliLifecycle.isRunning
+            }
+            #expect(settled, "App must block on blockUDP == false while CLI runs its own diagnostics and launches cleanly")
+            #expect(targetsSeen.withLock { $0 } == [.app, .cli])
+        }
+    }
+
+    @Test("Item #6: AntigravityViewModel defers discovery off @MainActor, performs a single cold-start scan, and guards rescan generations")
+    @MainActor
+    func antigravityDiscoveryOffMainActorAndGenerationGuarded() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-ag-item6")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+
+        let proxyHub = ProxyHubViewModel(paths: AppSupportPaths(rootURL: tempDir), enableIO: false, autoStartTasks: false)
+        let appCalls = AtomicCounter()
+        let cliCalls = AtomicCounter()
+        let brewCalls = AtomicCounter()
+        let ranOnMainFlags = OSAllocatedUnfairLock<[Bool]>(initialState: [])
+
+        let expectedApp = DiscoveredApp(name: "MockApp", path: "/tmp/MockApp.app", bundleIdentifier: "dev.himalaya.mock", version: "2.0")
+        let expectedCLI = DiscoveredAgyCLI(path: "/tmp/mock-agy")
+
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: AppSupportPaths(rootURL: tempDir),
+            enableIO: true,
+            autoStartTasks: true,
+            appDiscoveryProvider: {
+                let count = appCalls.increment()
+                ranOnMainFlags.withLock { $0.append(Thread.isMainThread) }
+                if count == 2 {
+                    // Slow stale rescan #1
+                    Thread.sleep(forTimeInterval: 0.12)
+                    return [DiscoveredApp(name: "StaleApp", path: "/tmp/StaleApp.app", bundleIdentifier: "dev.himalaya.stale", version: "1.0")]
+                }
+                if count >= 3 {
+                    return [DiscoveredApp(name: "FreshApp", path: "/tmp/FreshApp.app", bundleIdentifier: "dev.himalaya.fresh", version: "3.0")]
+                }
+                return [expectedApp]
+            },
+            agyCLIDiscoveryProvider: {
+                cliCalls.increment()
+                ranOnMainFlags.withLock { $0.append(Thread.isMainThread) }
+                return expectedCLI
+            },
+            homebrewAvailabilityProvider: {
+                brewCalls.increment()
+                ranOnMainFlags.withLock { $0.append(Thread.isMainThread) }
+                return true
+            }
+        )
+
+        // Zero synchronous scans on @MainActor during init!
+        #expect(appCalls.value == 0)
+        #expect(cliCalls.value == 0)
+        #expect(brewCalls.value == 0)
+        #expect(agVM.discoveredApps.isEmpty)
+
+        // bootstrap() runs exactly ONE background scan off @MainActor
+        await agVM.bootstrap()
+        #expect(appCalls.value == 1)
+        #expect(cliCalls.value == 1)
+        #expect(brewCalls.value == 1)
+        #expect(agVM.discoveredApps == [expectedApp])
+        #expect(agVM.discoveredAgyCLI == expectedCLI)
+        #expect(agVM.homebrewAvailable == true)
+        #expect(ranOnMainFlags.withLock { $0 }.allSatisfy { !$0 }, "Discovery must NEVER execute on main thread")
+
+        // Overlapping rescans: slow stale scan #1 must never clobber fast newer scan #2
+        agVM.rescanInstalledApps()
+        try? await Task.sleep(for: .milliseconds(15))
+        agVM.rescanInstalledApps()
+
+        let settledFresh = await waitUntil(timeoutMs: 2_000) {
+            agVM.discoveredApps.first?.name == "FreshApp"
+        }
+        #expect(settledFresh)
+        try? await Task.sleep(for: .milliseconds(180))
+        #expect(agVM.discoveredApps.first?.name == "FreshApp", "Stale slower discovery scan must never overwrite newer scan")
+        #expect(ranOnMainFlags.withLock { $0 }.allSatisfy { !$0 })
+    }
+
+    @Test("Item #7: ProxyHubViewModel detaches SystemProxyReader off @MainActor and cancels active probe tasks on deinit")
+    @MainActor
+    func proxyHubSystemProxyDetachedAndDeinitCancelsTasks() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-proxy-item7")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = AppSupportPaths(rootURL: tempDir)
+
+        let readerOnMainLock = OSAllocatedUnfairLock<Bool?>(initialState: nil)
+        let snapshot = SystemProxySnapshot(
+            host: "127.0.0.1",
+            portMode: .mixed,
+            socksPort: 7891,
+            httpPort: 7891,
+            httpsPort: 7891
+        )
+        let proxyVM = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            autoStartTasks: false,
+            systemProxyReader: {
+                readerOnMainLock.withLock { $0 = Thread.isMainThread }
+                return snapshot
+            }
+        )
+
+        proxyVM.importFromSystemProxy(l10n: L10n(.en))
+        let imported = await waitUntil(timeoutMs: 2_000) {
+            proxyVM.config.mixedPort == 7891 && proxyVM.workflowState.isIdle
+        }
+        #expect(imported)
+        #expect(readerOnMainLock.withLock { $0 } == false, "SystemProxyReader.readCurrent() must run off @MainActor")
+
+        // Verify deinit cancels in-flight probe & debounced tasks without retaining self
+        let listener = try makeSilentLoopbackListener()
+        defer { Darwin.close(listener.fd) }
+        var cfg = ProxyConfig(host: "127.0.0.1", mixedPort: listener.port, socksPort: listener.port, httpPort: listener.port, httpsPort: listener.port)
+        cfg.portMode = .mixed
+        weak var weakVM: ProxyHubViewModel?
+        do {
+            let ephemeral = ProxyHubViewModel(paths: paths, enableIO: true, overrideConfig: cfg, autoStartTasks: false)
+            weakVM = ephemeral
+            ephemeral.probe(reason: .manual, l10n: L10n(.en))
+            ephemeral.scheduleNoProxyCommit("localhost,127.0.0.1,.corp.local", delayMs: 5_000)
+            #expect(ephemeral.isProbing)
+        }
+        try? await Task.sleep(for: .milliseconds(50))
+        #expect(weakVM == nil, "ProxyHubViewModel must deallocate cleanly without task retain cycles")
+    }
+
+    @Test("Item #8: ProxyHubViewModel debounces port/NO_PROXY edits, preserves pending NO_PROXY on commitSmartEndpoint, and brackets IPv6")
+    @MainActor
+    func proxyHubDebouncedPortAndNoProxyCommitsAndIPv6Format() async throws {
+        let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-proxy-item8")
+        defer { try? FileManager.default.removeItem(at: tempDir) }
+        let paths = AppSupportPaths(rootURL: tempDir)
+
+        let initialCfg = ProxyConfig(host: "127.0.0.1", mixedPort: 7897, socksPort: 7897, httpPort: 7897, httpsPort: 7897)
+        let vm = ProxyHubViewModel(paths: paths, enableIO: true, overrideConfig: initialCfg, autoStartTasks: false)
+        let configChangeCount = AtomicCounter()
+        vm.onConfigChanged = {
+            configChangeCount.increment()
+        }
+
+        // Rapid keystrokes on mixed port must coalesce into ONE config mutation after debounce
+        vm.scheduleMixedPortCommit("7", delayMs: 90)
+        vm.scheduleMixedPortCommit("78", delayMs: 90)
+        vm.scheduleMixedPortCommit("789", delayMs: 90)
+        vm.scheduleMixedPortCommit("7890", delayMs: 90)
+        #expect(vm.config.mixedPort == 7897, "Port edit must be debounced instead of thrashing config/disk per keystroke")
+        #expect(configChangeCount.value == 0)
+
+        let portCommitted = await waitUntil(timeoutMs: 1_500) {
+            vm.config.mixedPort == 7890
+        }
+        #expect(portCommitted)
+        #expect(configChangeCount.value == 1, "Coalesced 4 keystrokes must emit exactly 1 config change")
+
+        // Rapid NO_PROXY typing followed immediately by commitSmartEndpoint flushes pending NO_PROXY cleanly
+        vm.noProxyText = "localhost,127.0.0.1,.corp.internal"
+        vm.scheduleNoProxyCommit(vm.noProxyText, delayMs: 500)
+        #expect(vm.config.noProxy == initialCfg.noProxy, "NO_PROXY edit must be debounced before timer fires")
+
+        let ok = vm.commitSmartEndpoint("127.0.0.1:7891", probeDelayMs: 0)
+        #expect(ok)
+        #expect(vm.config.mixedPort == 7891)
+        #expect(vm.config.noProxy == "localhost,127.0.0.1,.corp.internal", "commitSmartEndpoint must flush pending NO_PROXY edits")
+        await vm.flushPersistence()
+
+        // IPv6 smart endpoint formatting must include brackets so scheduleSmartEndpointCommit doesn't loop
+        var ipv6Cfg = initialCfg
+        ipv6Cfg.host = "::1"
+        ipv6Cfg.mixedPort = 7897
+        ipv6Cfg.socksPort = 7897
+        #expect(ProxyHubViewModel.formatSmartEndpoint(for: ipv6Cfg) == "[::1]:7897")
+    }
+
+    @Test("Item #9: ProxyConfig.antigravityLaunchValidationIssues catches non-zero-host /0 CIDRs and control scalars using pre-compiled NoProxyMatcher")
+    func proxyConfigCatchAllCIDRAndControlScalarValidation() {
+        for catchAll in ["192.0.2.1/0", "fe80::/0", "::1/0", "0.0.0.0/0", "::/0"] {
+            var cfg = ProxyConfig()
+            cfg.noProxy = "localhost,\(catchAll)"
+            let matcher = NoProxyMatcher(raw: cfg.noProxy)
+            let issues = cfg.antigravityLaunchValidationIssues(matcher: matcher)
+            #expect(
+                issues.contains(.protectedNoProxyHost(catchAll)),
+                "Expected catch-all CIDR \(catchAll) to be rejected (got \(issues))"
+            )
+            #expect(cfg.antigravityLaunchValidationIssues() == issues)
+        }
+
+        for invalidRaw in ["localhost\n127.0.0.1", "localhost,foo\u{001B}bar", "localhost,MAP * 192.0.2.9"] {
+            var controlCfg = ProxyConfig()
+            controlCfg.noProxy = invalidRaw
+            let controlIssues = controlCfg.antigravityLaunchValidationIssues()
+            #expect(controlIssues.contains(.invalidEnvironmentValue(key: "NO_PROXY")), "Expected invalid NO_PROXY syntax rejected for \(invalidRaw)")
+        }
+
+        for wildcardBypass in ["*.*", "**", "*google*", "googleapis.*", "google?.com"] {
+            var bypassCfg = ProxyConfig()
+            bypassCfg.noProxy = "localhost,\(wildcardBypass)"
+            let bypassIssues = bypassCfg.antigravityLaunchValidationIssues()
+            #expect(!bypassIssues.isEmpty, "Expected wildcard bypass \(wildcardBypass) to be rejected")
+        }
+    }
 }

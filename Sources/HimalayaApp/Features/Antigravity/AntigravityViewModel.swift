@@ -77,7 +77,7 @@ public final class AntigravityViewModel {
     public private(set) var lastLaunchErrorMessage: String?
     public private(set) var lastAgyCLIErrorMessage: String?
     public private(set) var lastDiagnosticsCompletedAt: Date?
-    public let homebrewAvailable: Bool
+    public private(set) var homebrewAvailable: Bool
 
     public let proxyHub: ProxyHubViewModel
     public let paths: AppSupportPaths
@@ -94,6 +94,12 @@ public final class AntigravityViewModel {
     private let appLauncher: (@MainActor (LaunchPlan, ProxyConfig) async throws -> Int32)?
     private let cliPIDReader: (@Sendable (URL) async throws -> Int32?)?
     private let cliProcessAliveChecker: (@Sendable (Int32) -> Bool)?
+    private let appDiscoveryProvider: @Sendable () -> [DiscoveredApp]
+    private let agyCLIDiscoveryProvider: @Sendable () -> DiscoveredAgyCLI?
+    private let homebrewAvailabilityProvider: @Sendable () -> Bool
+    private let hasOverrideDiscoveredApps: Bool
+    private let hasOverrideDiscoveredAgyCLI: Bool
+    private let hasOverrideHomebrewAvailable: Bool
     private let nowProvider: @Sendable () -> Date
     private let enableIO: Bool
     private let autoStartTasks: Bool
@@ -106,8 +112,21 @@ public final class AntigravityViewModel {
         let l10n: L10n
     }
 
+    private struct PendingGateRequest {
+        let generation: UInt64
+        let sourceApp: DiscoveredApp?
+        let l10n: L10n
+    }
+
+    private struct DiscoverySnapshot: Sendable {
+        let apps: [DiscoveredApp]?
+        let agyCLI: DiscoveredAgyCLI??
+        let homebrewAvailable: Bool?
+    }
+
     private enum ManagedTaskSlot: Hashable, Sendable {
         case diagnostics
+        case discovery
         case launch(AntigravityLaunchTarget)
         case stop(AntigravityLaunchTarget)
         case settle(AntigravityLaunchTarget)
@@ -119,6 +138,7 @@ public final class AntigravityViewModel {
 
     @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
     @ObservationIgnored private var diagnosticsTask: Task<Void, Never>?
+    @ObservationIgnored private var discoveryTask: Task<Void, Never>?
     @ObservationIgnored private var targetLaunchTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
     @ObservationIgnored private var targetStopTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
     @ObservationIgnored private var targetSettleTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
@@ -128,7 +148,10 @@ public final class AntigravityViewModel {
     @ObservationIgnored private var rescanResetTask: Task<Void, Never>?
 
     @ObservationIgnored private var gateSubscriptions: [AntigravityLaunchTarget: TargetGateSubscription] = [:]
+    @ObservationIgnored private var pendingGateRequests: [AntigravityLaunchTarget: PendingGateRequest] = [:]
+    @ObservationIgnored private var activeDiagnosticsTarget: AntigravityLaunchTarget?
     @ObservationIgnored private var probeGeneration: UInt64 = 0
+    @ObservationIgnored private var discoveryGeneration: UInt64 = 0
     @ObservationIgnored private var homebrewGeneration: UInt64 = 0
     @ObservationIgnored private var cliActivePIDFileURL: URL?
 
@@ -150,7 +173,10 @@ public final class AntigravityViewModel {
         appLauncher: (@MainActor (LaunchPlan, ProxyConfig) async throws -> Int32)? = nil,
         cliPIDReader: (@Sendable (URL) async throws -> Int32?)? = nil,
         cliProcessAliveChecker: (@Sendable (Int32) -> Bool)? = nil,
-        nowProvider: @escaping @Sendable () -> Date = { Date() }
+        nowProvider: @escaping @Sendable () -> Date = { Date() },
+        appDiscoveryProvider: (@Sendable () -> [DiscoveredApp])? = nil,
+        agyCLIDiscoveryProvider: (@Sendable () -> DiscoveredAgyCLI?)? = nil,
+        homebrewAvailabilityProvider: (@Sendable () -> Bool)? = nil
     ) {
         self.proxyHub = proxyHub
         self.paths = paths
@@ -174,22 +200,29 @@ public final class AntigravityViewModel {
         } else {
             self.cliProcessAliveChecker = nil
         }
+        self.appDiscoveryProvider = appDiscoveryProvider ?? { AppDiscovery.discoverAntigravityApps() }
+        self.agyCLIDiscoveryProvider = agyCLIDiscoveryProvider ?? { AgyCLIDiscovery.discover() }
+        self.homebrewAvailabilityProvider = homebrewAvailabilityProvider ?? { AntigravityInstaller.detectHomebrewPath() != nil }
+        self.hasOverrideDiscoveredApps = overrideDiscoveredApps != nil
+        self.hasOverrideDiscoveredAgyCLI = overrideDiscoveredAgyCLI != nil
+        self.hasOverrideHomebrewAvailable = overrideHomebrewAvailable != nil
         self.nowProvider = nowProvider
         self.enableIO = enableIO
         self.autoStartTasks = autoStartTasks
         self.l10nProvider = l10nProvider
 
-        let apps = overrideDiscoveredApps ?? (enableIO ? AppDiscovery.discoverAntigravityApps() : [])
-        self.discoveredApps = apps
+        // Defer disk / $PATH / Homebrew filesystem scans off @MainActor to `bootstrap()`
+        // so cold-start initialization never blocks the main thread or duplicates discovery.
+        self.discoveredApps = overrideDiscoveredApps ?? []
         if let overrideDiscoveredAgyCLI {
             self.discoveredAgyCLI = overrideDiscoveredAgyCLI
         } else {
-            self.discoveredAgyCLI = enableIO ? AgyCLIDiscovery.discover() : nil
+            self.discoveredAgyCLI = nil
         }
-        self.homebrewAvailable = overrideHomebrewAvailable ?? (enableIO && AntigravityInstaller.detectHomebrewPath() != nil)
+        self.homebrewAvailable = overrideHomebrewAvailable ?? false
 
         if enableIO {
-            logApp(.debug, "Initialized AntigravityViewModel (discoveredApps=\(apps.count), agyCLI=\(self.discoveredAgyCLI != nil), homebrew=\(self.homebrewAvailable))")
+            logApp(.debug, "Initialized AntigravityViewModel (deferredBackgroundDiscovery=true, overrides=\(overrideDiscoveredApps != nil))")
         }
     }
 
@@ -350,17 +383,22 @@ public final class AntigravityViewModel {
 
     public func bootstrap() async {
         guard enableIO, autoStartTasks else { return }
-        refreshInstalledAppsSilently()
+        await refreshInstalledAppsAsync(includeHomebrew: true)
     }
 
     /// App termination hook (`HimalayaApp.swift`): cancels only pending Swift async tasks.
     /// Hard Host Safety Red Line (`AGENTS.md`): NEVER terminates any launched Antigravity App or CLI process.
     public func handleApplicationWillTerminate() {
         probeGeneration &+= 1
+        discoveryGeneration &+= 1
         homebrewGeneration &+= 1
+        activeDiagnosticsTarget = nil
         gateSubscriptions.removeAll()
+        pendingGateRequests.removeAll()
         diagnosticsTask?.cancel()
         diagnosticsTask = nil
+        discoveryTask?.cancel()
+        discoveryTask = nil
         for (_, task) in targetLaunchTasks {
             task.cancel()
         }
@@ -568,6 +606,8 @@ public final class AntigravityViewModel {
 
     private func invalidateDiagnostics(reason: DiagnosticInvalidationReason) {
         probeGeneration &+= 1
+        activeDiagnosticsTarget = nil
+        pendingGateRequests.removeAll()
         let effects = diagnosticsMachine.transition(.invalidate(reason))
         for effect in effects {
             if case .cancelExecution(let runID) = effect {
@@ -603,19 +643,91 @@ public final class AntigravityViewModel {
             flashRescanConfirmed()
             return
         }
-        refreshInstalledAppsSilently()
-        logApp(.info, "Rescanned installed Antigravity apps (count=\(discoveredApps.count), agyCLI=\(discoveredAgyCLI != nil))")
-        flashRescanConfirmed()
+        startBackgroundDiscovery(
+            includeHomebrew: true,
+            logRescan: true,
+            flashConfirmationOnComplete: true
+        )
     }
 
-    private func refreshInstalledAppsSilently() {
-        let found = AppDiscovery.discoverAntigravityApps()
-        discoveredApps = found
-        discoveredAgyCLI = AgyCLIDiscovery.discover()
-        if let saved = proxyHub.config.selectedSourceAppPath,
-           !found.contains(where: { $0.path == saved }) {
-            proxyHub.config.selectedSourceAppPath = found.first?.path
+    private func refreshInstalledAppsAsync(includeHomebrew: Bool) async {
+        let task = startBackgroundDiscovery(
+            includeHomebrew: includeHomebrew,
+            logRescan: false,
+            flashConfirmationOnComplete: false
+        )
+        await task.value
+    }
+
+    @discardableResult
+    private func startBackgroundDiscovery(
+        includeHomebrew: Bool,
+        logRescan: Bool,
+        flashConfirmationOnComplete: Bool
+    ) -> Task<Void, Never> {
+        discoveryTask?.cancel()
+        discoveryGeneration &+= 1
+        if discoveryGeneration == 0 {
+            discoveryGeneration = 1
         }
+        let expectedGeneration = discoveryGeneration
+
+        let scanApps = !hasOverrideDiscoveredApps
+        let scanCLI = !hasOverrideDiscoveredAgyCLI
+        let scanHomebrew = includeHomebrew && !hasOverrideHomebrewAvailable
+        let appProvider = appDiscoveryProvider
+        let cliProvider = agyCLIDiscoveryProvider
+        let brewProvider = homebrewAvailabilityProvider
+
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.discoveryGeneration == expectedGeneration {
+                    self.discoveryTask = nil
+                    self.setManagedTask(nil, for: .discovery)
+                }
+            }
+
+            let detached = Task.detached(priority: .userInitiated) { () -> DiscoverySnapshot in
+                let apps = scanApps ? appProvider() : nil
+                let cli: DiscoveredAgyCLI?? = scanCLI ? .some(cliProvider()) : nil
+                let brew = scanHomebrew ? brewProvider() : nil
+                return DiscoverySnapshot(apps: apps, agyCLI: cli, homebrewAvailable: brew)
+            }
+            let snapshot = await withTaskCancellationHandler {
+                await detached.value
+            } onCancel: {
+                detached.cancel()
+            }
+
+            guard !Task.isCancelled, self.discoveryGeneration == expectedGeneration else { return }
+
+            if let found = snapshot.apps {
+                self.discoveredApps = found
+                if let saved = self.proxyHub.config.selectedSourceAppPath,
+                   !found.contains(where: { $0.path == saved }) {
+                    self.proxyHub.config.selectedSourceAppPath = found.first?.path
+                }
+            }
+            if let cli = snapshot.agyCLI {
+                self.discoveredAgyCLI = cli
+            }
+            if let brew = snapshot.homebrewAvailable {
+                self.homebrewAvailable = brew
+            }
+
+            if logRescan {
+                self.logApp(.info, "Rescanned installed Antigravity apps (count=\(self.discoveredApps.count), agyCLI=\(self.discoveredAgyCLI != nil))")
+            } else {
+                self.logApp(.debug, "Completed background Antigravity discovery (discoveredApps=\(self.discoveredApps.count), agyCLI=\(self.discoveredAgyCLI != nil), homebrew=\(self.homebrewAvailable))")
+            }
+            if flashConfirmationOnComplete {
+                self.flashRescanConfirmed()
+            }
+        }
+        discoveryTask = task
+        setManagedTask(task, for: .discovery)
+        return task
     }
 
     public func openOfficialDownload() {
@@ -649,7 +761,10 @@ public final class AntigravityViewModel {
                     return
                 }
                 self.homebrewState = .idle
-                self.refreshInstalledAppsSilently()
+                if self.enableIO {
+                    await self.refreshInstalledAppsAsync(includeHomebrew: true)
+                }
+                guard self.homebrewGeneration == expectedGeneration, !Task.isCancelled else { return }
                 HimalayaHaptics.success()
                 self.logApp(.info, "Homebrew install finished (discoveredApps=\(self.discoveredApps.count))")
             } catch is CancellationError {
@@ -752,6 +867,7 @@ public final class AntigravityViewModel {
             switch effect {
             case .cancelDiagnosticsGate(let effectTarget, _):
                 gateSubscriptions.removeValue(forKey: effectTarget)
+                pendingGateRequests.removeValue(forKey: effectTarget)
                 if effectTarget == .app {
                     resetLegacyLaunchGateIfNeeded()
                 }
@@ -898,8 +1014,9 @@ public final class AntigravityViewModel {
 
     public func toggleNetworkDiagnostics(l10n: L10n? = nil) {
         if diagnosticsMachine.isRunning {
-            if !gateSubscriptions.isEmpty {
-                for target in Array(gateSubscriptions.keys) {
+            let activeTargets = Set(gateSubscriptions.keys).union(pendingGateRequests.keys)
+            if !activeTargets.isEmpty {
+                for target in activeTargets {
                     cancelTarget(target)
                 }
             } else {
@@ -910,6 +1027,38 @@ public final class AntigravityViewModel {
         }
     }
 
+    /// Determines whether `target` can safely coalesce onto an in-flight diagnostics session for `activeTarget`.
+    /// - Same target always coalesces.
+    /// - `.app` NEVER coalesces onto `.cli` because `.cli` Probe 4 skips `--host-resolver-rules`,
+    ///   `customAppArguments`, and `blockUDP` validation (preventing fail-open App launches).
+    /// - `.cli` may coalesce onto `.app` ONLY when `.app` Probe 4 is a strict superset of `.cli`
+    ///   Probe 4 (i.e., no `.app`-only policy failures like `blockUDP == false` or invalid App args,
+    ///   and no `.cli`-only override violations that `.app` Probe 4 does not check).
+    private static func canCoalesceTarget(
+        _ target: AntigravityLaunchTarget,
+        onto activeTarget: AntigravityLaunchTarget?,
+        config: ProxyConfig
+    ) -> Bool {
+        guard let activeTarget else { return false }
+        if target == activeTarget {
+            return true
+        }
+        guard activeTarget == .app && target == .cli else {
+            return false
+        }
+        guard config.routingMode == .direct || config.blockUDP else {
+            return false
+        }
+        do {
+            _ = try config.launchOverrides.validatedAppArguments()
+            _ = try config.launchOverrides.normalizedCustomAgyPath()
+            _ = try config.launchOverrides.validatedAgyArguments()
+        } catch {
+            return false
+        }
+        return true
+    }
+
     private func attachOrStartDiagnosticsGate(
         for target: AntigravityLaunchTarget,
         generation: UInt64,
@@ -917,15 +1066,44 @@ public final class AntigravityViewModel {
     ) {
         let sourceApp = (target == .app) ? selectedSourceApp : nil
         if diagnosticsMachine.isRunning {
-            let activeRunID = diagnosticsMachine.activeRunID
-            gateSubscriptions[target] = TargetGateSubscription(
-                runID: activeRunID,
+            if Self.canCoalesceTarget(target, onto: activeDiagnosticsTarget, config: proxyHub.config) {
+                let activeRunID = diagnosticsMachine.activeRunID
+                gateSubscriptions[target] = TargetGateSubscription(
+                    runID: activeRunID,
+                    generation: generation,
+                    sourceApp: sourceApp,
+                    l10n: l10n
+                )
+                if target == .app {
+                    syncLegacyLaunchGateForApp(enteringDiagnostics: activeRunID)
+                }
+            } else {
+                pendingGateRequests[target] = PendingGateRequest(
+                    generation: generation,
+                    sourceApp: sourceApp,
+                    l10n: l10n
+                )
+                if target == .app {
+                    if launchGateMachine.state != .idle {
+                        _ = launchGateMachine.transition(event: .reset)
+                    }
+                    _ = launchGateMachine.transition(event: .startLaunch(requireDiagnostics: true))
+                }
+            }
+            return
+        }
+
+        if diagnosticsMachine.isCanceling {
+            pendingGateRequests[target] = PendingGateRequest(
                 generation: generation,
                 sourceApp: sourceApp,
                 l10n: l10n
             )
             if target == .app {
-                syncLegacyLaunchGateForApp(enteringDiagnostics: activeRunID)
+                if launchGateMachine.state != .idle {
+                    _ = launchGateMachine.transition(event: .reset)
+                }
+                _ = launchGateMachine.transition(event: .startLaunch(requireDiagnostics: true))
             }
             return
         }
@@ -951,6 +1129,26 @@ public final class AntigravityViewModel {
         }
     }
 
+    private func drainPendingGateRequestsIfPossible() {
+        guard !diagnosticsMachine.isBusy, !pendingGateRequests.isEmpty else { return }
+        for candidateTarget in AntigravityLaunchTarget.allCases {
+            guard let pending = pendingGateRequests.removeValue(forKey: candidateTarget) else { continue }
+            guard lifecycle(for: candidateTarget).isGating,
+                  lifecycle(for: candidateTarget).activeGeneration == pending.generation
+            else {
+                continue
+            }
+            attachOrStartDiagnosticsGate(
+                for: candidateTarget,
+                generation: pending.generation,
+                l10n: pending.l10n
+            )
+            if diagnosticsMachine.isBusy {
+                return
+            }
+        }
+    }
+
     @discardableResult
     private func startDiagnostics(
         trigger: DiagnosticRunTrigger,
@@ -972,6 +1170,7 @@ public final class AntigravityViewModel {
 
         probeGeneration &+= 1
         let expectedProbeGen = probeGeneration
+        activeDiagnosticsTarget = target
         detailsDisclosure = .collapsed
 
         let selectedApp = targetApp ?? selectedSourceApp
@@ -991,9 +1190,12 @@ public final class AntigravityViewModel {
         let task = Task { [weak self] in
             guard let self else { return }
             defer {
-                if self.diagnosticsMachine.activeRunID == runID || !self.diagnosticsMachine.isBusy {
+                if self.probeGeneration == expectedProbeGen {
                     self.diagnosticsTask = nil
                     self.setManagedTask(nil, for: .diagnostics)
+                    if !self.diagnosticsMachine.isBusy {
+                        self.activeDiagnosticsTarget = nil
+                    }
                 }
             }
             do {
@@ -1073,10 +1275,12 @@ public final class AntigravityViewModel {
         let effects = diagnosticsMachine.transition(.cancelSettled(runID: runID))
         for effect in effects {
             if case .notifyCancelled(let cancelledRunID) = effect {
+                activeDiagnosticsTarget = nil
                 logApp(.info, category: .diagnostics, "Diagnostics session #\(cancelledRunID) cancelled")
                 clearSubscriptions(forCancelledRunID: cancelledRunID)
             }
         }
+        drainPendingGateRequestsIfPossible()
     }
 
     private func clearSubscriptions(forCancelledRunID runID: UInt64) {
@@ -1119,14 +1323,17 @@ public final class AntigravityViewModel {
         for effect in effects {
             switch effect {
             case .notifyVerdict(let runID, let result):
+                activeDiagnosticsTarget = nil
                 lastDiagnosticsCompletedAt = nowProvider()
                 handleCompletedDiagnosticsVerdict(runID: runID, result: result, l10n: l10n)
             case .notifyCancelled(let runID):
+                activeDiagnosticsTarget = nil
                 clearSubscriptions(forCancelledRunID: runID)
             case .none, .beginExecution, .cancelExecution:
                 break
             }
         }
+        drainPendingGateRequestsIfPossible()
     }
 
     private func handleCompletedDiagnosticsVerdict(

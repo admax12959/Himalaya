@@ -302,18 +302,44 @@ public final class ProxyHubViewModel {
     @ObservationIgnored public var onProbeCompleted: (@MainActor (ProxyHealthReport) -> Void)?
     @ObservationIgnored public var onConfigChanged: (@MainActor () -> Void)?
 
+    enum ManagedTaskSlot: Hashable, Sendable {
+        case confirmation
+        case scheduledProbe
+        case activeProbe
+        case externalDiscovery
+        case channelScan
+        case portCommitDebounce
+        case noProxyCommitDebounce
+    }
+
+    enum PendingPortCommitKind: Equatable, Sendable {
+        case mixed
+        case socks5Only
+        case split
+    }
+
     let enableIO: Bool
     private let autoStartTasks: Bool
     private let l10nProvider: (@MainActor () -> L10n)?
+    let systemProxyReader: @Sendable () -> SystemProxySnapshot?
     private let persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.proxy.fifo")
-    private var confirmationTask: Task<Void, Never>?
-    private var scheduledProbeTask: Task<Void, Never>?
-    private var activeProbeTask: Task<ProxyHealthReport?, Never>?
-    var externalDiscoveryTask: Task<Void, Never>?
-    var channelScanTask: Task<Void, Never>?
-    var channelScanGeneration: UInt64 = 0
-    var probeGeneration: UInt64 = 0
-    private var lastCompletedProbeGeneration: UInt64 = 0
+    @ObservationIgnored private let managedTaskCancelLock = OSAllocatedUnfairLock<[ManagedTaskSlot: @Sendable () -> Void]>(initialState: [:])
+    @ObservationIgnored private var confirmationTask: Task<Void, Never>?
+    @ObservationIgnored private var confirmationGeneration: UInt64 = 0
+    @ObservationIgnored private var scheduledProbeTask: Task<Void, Never>?
+    @ObservationIgnored private var scheduledProbeGeneration: UInt64 = 0
+    @ObservationIgnored private var activeProbeTask: Task<ProxyHealthReport?, Never>?
+    @ObservationIgnored var externalDiscoveryTask: Task<Void, Never>?
+    @ObservationIgnored var externalDiscoveryGeneration: UInt64 = 0
+    @ObservationIgnored var channelScanTask: Task<Void, Never>?
+    @ObservationIgnored var channelScanGeneration: UInt64 = 0
+    @ObservationIgnored var portCommitDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var portCommitDebounceGeneration: UInt64 = 0
+    @ObservationIgnored var pendingPortCommitKind: PendingPortCommitKind?
+    @ObservationIgnored var noProxyCommitDebounceTask: Task<Void, Never>?
+    @ObservationIgnored var noProxyCommitDebounceGeneration: UInt64 = 0
+    @ObservationIgnored var probeGeneration: UInt64 = 0
+    @ObservationIgnored private var lastCompletedProbeGeneration: UInt64 = 0
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -322,12 +348,14 @@ public final class ProxyHubViewModel {
         overrideHealth: ProxyHealthReport? = nil,
         overrideHasExplicitConfig: Bool? = nil,
         autoStartTasks: Bool = true,
-        l10nProvider: (@MainActor () -> L10n)? = nil
+        l10nProvider: (@MainActor () -> L10n)? = nil,
+        systemProxyReader: (@Sendable () -> SystemProxySnapshot?)? = nil
     ) {
         self.paths = paths
         self.enableIO = enableIO
         self.autoStartTasks = autoStartTasks
         self.l10nProvider = l10nProvider
+        self.systemProxyReader = systemProxyReader ?? { SystemProxyReader.readCurrent() }
 
         var initialBanner: ProxyFeedbackBanner? = nil
 
@@ -373,6 +401,39 @@ public final class ProxyHubViewModel {
         }
 
         self.workflowState = .idle(banner: initialBanner)
+    }
+
+    deinit {
+        let cancellers = managedTaskCancelLock.withLock { table -> [@Sendable () -> Void] in
+            let active = Array(table.values)
+            table.removeAll()
+            return active
+        }
+        for cancel in cancellers {
+            cancel()
+        }
+    }
+
+    func registerManagedTask<T>(_ task: Task<T, Never>?, for slot: ManagedTaskSlot) {
+        managedTaskCancelLock.withLock { table in
+            if let task {
+                table[slot] = { task.cancel() }
+            } else {
+                table.removeValue(forKey: slot)
+            }
+        }
+    }
+
+    nonisolated static func runDetachedCancellable<T: Sendable>(
+        priority: TaskPriority = .userInitiated,
+        _ operation: @escaping @Sendable () -> T
+    ) async -> T {
+        let detached = Task.detached(priority: priority, operation: operation)
+        return await withTaskCancellationHandler {
+            await detached.value
+        } onCancel: {
+            detached.cancel()
+        }
     }
 
     public func confirmCurrentConfig() {
@@ -701,6 +762,7 @@ public final class ProxyHubViewModel {
     // MARK: - Actions & Transitions (4 Event-Driven Single-Flight Probe Triggers, Zero Polling)
 
     public static let configCommitDebounceMs: Int = 600
+    public static let fieldEditDebounceMs: Int = 350
 
     private func nextProbeGeneration() -> UInt64 {
         probeGeneration &+= 1
@@ -815,10 +877,13 @@ public final class ProxyHubViewModel {
 
     public func cancelProbe() {
         guard probeState.isProbing else { return }
+        scheduledProbeGeneration &+= 1
         scheduledProbeTask?.cancel()
         scheduledProbeTask = nil
+        registerManagedTask(nil as Task<Void, Never>?, for: .scheduledProbe)
         activeProbeTask?.cancel()
         activeProbeTask = nil
+        registerManagedTask(nil as Task<ProxyHealthReport?, Never>?, for: .activeProbe)
         _ = nextProbeGeneration()
         switch probeState.probingBaseline {
         case .completed(let previous, let checkedAt):
@@ -832,8 +897,10 @@ public final class ProxyHubViewModel {
     }
 
     func cancelScheduledProbe() {
+        scheduledProbeGeneration &+= 1
         scheduledProbeTask?.cancel()
         scheduledProbeTask = nil
+        registerManagedTask(nil as Task<Void, Never>?, for: .scheduledProbe)
     }
 
     /// Restores the 600ms debounced `.configCommitted` probe when an invalid draft cancelled the pending
@@ -849,10 +916,13 @@ public final class ProxyHubViewModel {
     }
 
     func markProbeStale() {
+        scheduledProbeGeneration &+= 1
         scheduledProbeTask?.cancel()
         scheduledProbeTask = nil
+        registerManagedTask(nil as Task<Void, Never>?, for: .scheduledProbe)
         activeProbeTask?.cancel()
         activeProbeTask = nil
+        registerManagedTask(nil as Task<ProxyHealthReport?, Never>?, for: .activeProbe)
         _ = nextProbeGeneration()
         let previous = probeState.report ?? probeState.previousReport
         probeState = .stale(previous: previous)
@@ -862,8 +932,16 @@ public final class ProxyHubViewModel {
         markProbeStale()
         guard enableIO, autoStartTasks, isExternalEndpointValid else { return }
         scheduledProbeTask?.cancel()
+        scheduledProbeGeneration &+= 1
+        let expectedGen = scheduledProbeGeneration
         let activeL10n = l10nProvider?() ?? L10n(.system)
-        scheduledProbeTask = Task { [weak self] in
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.scheduledProbeGeneration == expectedGen {
+                    self.scheduledProbeTask = nil
+                    self.registerManagedTask(nil as Task<Void, Never>?, for: .scheduledProbe)
+                }
+            }
             if delayMs > 0 {
                 do {
                     try await Task.sleep(for: .milliseconds(delayMs))
@@ -871,10 +949,11 @@ public final class ProxyHubViewModel {
                     return
                 }
             }
-            guard !Task.isCancelled, let self, self.isExternalEndpointValid else { return }
-            self.scheduledProbeTask = nil
+            guard !Task.isCancelled, let self, self.scheduledProbeGeneration == expectedGen, self.isExternalEndpointValid else { return }
             self.probe(reason: .configCommitted, l10n: activeL10n)
         }
+        scheduledProbeTask = task
+        registerManagedTask(task, for: .scheduledProbe)
     }
 
     private func externalEndpointValidationError(l10n: L10n) -> String? {
@@ -929,9 +1008,12 @@ public final class ProxyHubViewModel {
         if reason == .manual {
             clearFeedbackBannerIfIdle()
         }
+        scheduledProbeGeneration &+= 1
         scheduledProbeTask?.cancel()
         scheduledProbeTask = nil
+        registerManagedTask(nil as Task<Void, Never>?, for: .scheduledProbe)
         activeProbeTask?.cancel()
+        registerManagedTask(nil as Task<ProxyHealthReport?, Never>?, for: .activeProbe)
 
         let generation = nextProbeGeneration()
         let snapshot = config
@@ -949,11 +1031,18 @@ public final class ProxyHubViewModel {
         )
 
         let task = Task<ProxyHealthReport?, Never> { [weak self] in
+            defer {
+                if let self, self.probeGeneration == generation {
+                    self.activeProbeTask = nil
+                    self.registerManagedTask(nil as Task<ProxyHealthReport?, Never>?, for: .activeProbe)
+                }
+            }
             let report = await ProxyHealthProbe.probe(config: snapshot, timeoutMs: timeoutMs)
             guard !Task.isCancelled, let self, self.probeGeneration == generation else {
                 return nil
             }
             self.activeProbeTask = nil
+            self.registerManagedTask(nil as Task<ProxyHealthReport?, Never>?, for: .activeProbe)
             self.lastCompletedProbeGeneration = generation
             self.probeState = .completed(report, checkedAt: report.checkedAt)
             if self.enableIO {
@@ -969,6 +1058,7 @@ public final class ProxyHubViewModel {
             return report
         }
         activeProbeTask = task
+        registerManagedTask(task, for: .activeProbe)
         return task
     }
 
@@ -1039,10 +1129,17 @@ public final class ProxyHubViewModel {
 
     // MARK: - Workflow State Machine Helpers
 
+    private func cancelConfirmationAutoClear() {
+        confirmationGeneration &+= 1
+        confirmationTask?.cancel()
+        confirmationTask = nil
+        registerManagedTask(nil as Task<Void, Never>?, for: .confirmation)
+    }
+
     @discardableResult
     func beginWorkflowJob(_ job: ProxyJob) -> Bool {
         guard workflowState.isIdle else { return false }
-        confirmationTask?.cancel()
+        cancelConfirmationAutoClear()
         workflowState = .executing(job: job)
         return true
     }
@@ -1052,7 +1149,7 @@ public final class ProxyHubViewModel {
         if case .confirmed(let badge) = banner {
             scheduleConfirmationAutoClear(for: badge)
         } else {
-            confirmationTask?.cancel()
+            cancelConfirmationAutoClear()
         }
     }
 
@@ -1062,13 +1159,13 @@ public final class ProxyHubViewModel {
         if case .confirmed(let badge) = banner {
             scheduleConfirmationAutoClear(for: badge)
         } else {
-            confirmationTask?.cancel()
+            cancelConfirmationAutoClear()
         }
     }
 
     func clearFeedbackBannerIfIdle() {
         guard workflowState.isIdle else { return }
-        confirmationTask?.cancel()
+        cancelConfirmationAutoClear()
         if workflowState != .idle(banner: nil) {
             workflowState = .idle(banner: nil)
         }
@@ -1082,25 +1179,36 @@ public final class ProxyHubViewModel {
 
     private func scheduleConfirmationAutoClear(for badge: ConfirmationBadge) {
         confirmationTask?.cancel()
-        confirmationTask = Task { [weak self] in
+        confirmationGeneration &+= 1
+        let expectedGen = confirmationGeneration
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.confirmationGeneration == expectedGen {
+                    self.confirmationTask = nil
+                    self.registerManagedTask(nil as Task<Void, Never>?, for: .confirmation)
+                }
+            }
             do {
                 try await Task.sleep(for: .milliseconds(1200))
             } catch {
                 return
             }
-            guard !Task.isCancelled, let self else { return }
+            guard !Task.isCancelled, let self, self.confirmationGeneration == expectedGen else { return }
             if self.workflowState == .idle(banner: .confirmed(badge)) {
                 self.workflowState = .idle(banner: nil)
             }
         }
+        confirmationTask = task
+        registerManagedTask(task, for: .confirmation)
     }
 
-    private static func formatSmartEndpoint(for config: ProxyConfig) -> String {
+    static func formatSmartEndpoint(for config: ProxyConfig) -> String {
         let host = config.formattedHostForURL.isEmpty ? config.normalizedHost : config.formattedHostForURL
         return "\(host):\(config.effectiveSocksPort)"
     }
 
     public func syncTextFieldsFromConfig() {
+        cancelPendingFieldCommits()
         hostText = config.host
         mixedPortText = String(config.mixedPort)
         socksPortText = String(config.socksPort)

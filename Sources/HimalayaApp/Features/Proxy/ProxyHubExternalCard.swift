@@ -13,8 +13,7 @@ public struct ProxyHubExternalCard: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isAdvancedExpanded = false
-    @State private var isSmartEndpointInvalid = false
-    @State private var smartEndpointCommitTask: Task<Void, Never>? = nil
+    @State private var channelSelectionPulse = 0
     @State private var useTwoColumns = true
 
     public init(viewModel: ProxyHubViewModel, l10n: L10n) {
@@ -37,9 +36,7 @@ public struct ProxyHubExternalCard: View {
         let activeConfig = viewModel.config
         let effectiveTwoColumns = useTwoColumns && channels.count >= 2
         let onSelectChannel: @MainActor @Sendable (DiscoveredProxyChannel) -> Void = { channel in
-            smartEndpointCommitTask?.cancel()
-            smartEndpointCommitTask = nil
-            isSmartEndpointInvalid = false
+            channelSelectionPulse &+= 1
             viewModel.applyDiscoveredChannel(channel)
         }
 
@@ -108,7 +105,14 @@ public struct ProxyHubExternalCard: View {
 
                 if viewModel.routingMode == .externalProxy {
                     HimalayaRowDivider()
-                    smartEndpointSection(isDisabled: isAnyJobActive, isDark: isDark)
+                    ExternalSmartEndpointSectionView(
+                        viewModel: viewModel,
+                        l10n: l10n,
+                        isDisabled: isAnyJobActive,
+                        isDark: isDark,
+                        validationPulse: validationPulse,
+                        channelSelectionPulse: channelSelectionPulse
+                    )
                 }
 
                 HimalayaRowDivider()
@@ -177,23 +181,35 @@ public struct ProxyHubExternalCard: View {
                 useTwoColumns = true
             }
         }
-        .onChange(of: validationPulse) { _, _ in
-            guard viewModel.routingMode == .externalProxy else { return }
-            let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText)
-            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-                isSmartEndpointInvalid = !ok
-            }
-        }
-        .onDisappear {
-            smartEndpointCommitTask?.cancel()
-            smartEndpointCommitTask = nil
-        }
     }
 
-    // MARK: - Smart Single-Line Endpoint Row (350ms Coyote Debounce + 1-Line Echo)
+    private nonisolated static func isChannelActive(_ channel: DiscoveredProxyChannel, config: ProxyConfig) -> Bool {
+        switch channel.kind {
+        case .externalProxy(let host, let port, _, _, _, _, _):
+            return config.routingMode == .externalProxy
+                && config.normalizedHost == host
+                && config.effectiveSocksPort == port
+        case .transparentTUN, .transparentGateway:
+            return config.routingMode == .direct
+        }
+    }
+}
 
-    @ViewBuilder
-    private func smartEndpointSection(isDisabled: Bool, isDark: Bool) -> some View {
+// MARK: - Isolated Smart Single-Line Endpoint Row (350ms Coyote Debounce + 1-Line Echo)
+
+private struct ExternalSmartEndpointSectionView: View {
+    @Bindable var viewModel: ProxyHubViewModel
+    let l10n: L10n
+    let isDisabled: Bool
+    let isDark: Bool
+    let validationPulse: Int
+    let channelSelectionPulse: Int
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isSmartEndpointInvalid = false
+    @State private var smartEndpointCommitTask: Task<Void, Never>? = nil
+
+    var body: some View {
         let report = viewModel.probeState.displayReport
         let isProtocolWarning = !isSmartEndpointInvalid && (report.map { !$0.isHealthy } ?? false)
         let echo = resolvedEndpointStatusEcho(isDark: isDark)
@@ -230,23 +246,41 @@ public struct ProxyHubExternalCard: View {
             .padding(.horizontal, 4)
             .padding(.bottom, 8)
         }
+        .onChange(of: channelSelectionPulse) { _, _ in
+            smartEndpointCommitTask?.cancel()
+            smartEndpointCommitTask = nil
+            isSmartEndpointInvalid = false
+        }
+        .onChange(of: validationPulse) { _, _ in
+            guard viewModel.routingMode == .externalProxy else { return }
+            smartEndpointCommitTask?.cancel()
+            smartEndpointCommitTask = nil
+            let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText, probeDelayMs: 0)
+            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
+                isSmartEndpointInvalid = !ok
+            }
+        }
+        .onDisappear {
+            smartEndpointCommitTask?.cancel()
+            smartEndpointCommitTask = nil
+        }
     }
 
     private func scheduleSmartEndpointCommit(_ raw: String) {
         smartEndpointCommitTask?.cancel()
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        let committedEndpoint = "\(viewModel.config.normalizedHost):\(viewModel.config.effectiveSocksPort)"
+        let committedEndpoint = ProxyHubViewModel.formatSmartEndpoint(for: viewModel.config)
         if trimmed == committedEndpoint && !isSmartEndpointInvalid {
             return
         }
         smartEndpointCommitTask = Task { @MainActor in
             do {
-                try await Task.sleep(for: .milliseconds(350))
+                try await Task.sleep(for: .milliseconds(ProxyHubViewModel.fieldEditDebounceMs))
             } catch {
                 return
             }
             guard !Task.isCancelled else { return }
-            let ok = viewModel.commitSmartEndpoint(raw)
+            let ok = viewModel.commitSmartEndpoint(raw, probeDelayMs: 0)
             withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
                 isSmartEndpointInvalid = !ok
             }
@@ -256,7 +290,7 @@ public struct ProxyHubExternalCard: View {
     private func commitSmartEndpointNow(runTest: Bool) {
         smartEndpointCommitTask?.cancel()
         smartEndpointCommitTask = nil
-        let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText)
+        let ok = viewModel.commitSmartEndpoint(viewModel.smartEndpointText, probeDelayMs: 0)
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
             isSmartEndpointInvalid = !ok
         }
@@ -292,17 +326,6 @@ public struct ProxyHubExternalCard: View {
             return (HimalayaColor.statusAmber(isDark), HimalayaColor.textSecondary(isDark), "\(modeText) · \(l10n.statusProbing)")
         }
         return (HimalayaColor.textTertiary(isDark), HimalayaColor.textTertiary(isDark), "\(modeText) · \(l10n.statusPendingProbe)")
-    }
-
-    private nonisolated static func isChannelActive(_ channel: DiscoveredProxyChannel, config: ProxyConfig) -> Bool {
-        switch channel.kind {
-        case .externalProxy(let host, let port, _, _, _, _, _):
-            return config.routingMode == .externalProxy
-                && config.normalizedHost == host
-                && config.effectiveSocksPort == port
-        case .transparentTUN, .transparentGateway:
-            return config.routingMode == .direct
-        }
     }
 }
 
@@ -574,10 +597,14 @@ private struct ExternalPortSectionView: View {
                     .disabled(isDisabled)
                     .accessibilityLabel(l10n.portLabel)
                     .onChange(of: viewModel.mixedPortText) { _, newVal in
-                        viewModel.commitMixedPort(newVal)
+                        viewModel.scheduleMixedPortCommit(newVal)
                     }
                     .onSubmit {
+                        viewModel.flushPendingPortCommit(probeDelayMs: 0)
                         viewModel.testProxy(l10n: l10n)
+                    }
+                    .onDisappear {
+                        viewModel.flushPendingPortCommit(probeDelayMs: 0)
                     }
             }
         } else if viewModel.portMode == .socks5Only {
@@ -592,12 +619,16 @@ private struct ExternalPortSectionView: View {
                 isProtocolWarning: socksWarning,
                 isDisabled: isDisabled,
                 onCommit: { newVal in
-                    viewModel.commitSocksOnlyPort(newVal)
+                    viewModel.scheduleSocksOnlyPortCommit(newVal)
                 },
                 onSubmit: {
+                    viewModel.flushPendingPortCommit(probeDelayMs: 0)
                     viewModel.testProxy(l10n: l10n)
                 }
             )
+            .onDisappear {
+                viewModel.flushPendingPortCommit(probeDelayMs: 0)
+            }
         } else {
             let socksWarning = viewModel.isSocksPortValid
                 && (report.map { $0.httpOnlyDetected || $0.authRequired || !$0.socksReachable } ?? false)
@@ -610,9 +641,10 @@ private struct ExternalPortSectionView: View {
                 isProtocolWarning: socksWarning,
                 isDisabled: isDisabled,
                 onCommit: { newVal in
-                    viewModel.commitSplitPort(socks: newVal)
+                    viewModel.scheduleSplitPortCommit(socks: newVal)
                 },
                 onSubmit: {
+                    viewModel.flushPendingPortCommit(probeDelayMs: 0)
                     viewModel.testProxy(l10n: l10n)
                 }
             )
@@ -628,9 +660,10 @@ private struct ExternalPortSectionView: View {
                 isProtocolWarning: httpWarning,
                 isDisabled: isDisabled,
                 onCommit: { newVal in
-                    viewModel.commitSplitPort(http: newVal)
+                    viewModel.scheduleSplitPortCommit(http: newVal)
                 },
                 onSubmit: {
+                    viewModel.flushPendingPortCommit(probeDelayMs: 0)
                     viewModel.testProxy(l10n: l10n)
                 }
             )
@@ -646,12 +679,16 @@ private struct ExternalPortSectionView: View {
                 isProtocolWarning: httpsWarning,
                 isDisabled: isDisabled,
                 onCommit: { newVal in
-                    viewModel.commitSplitPort(https: newVal)
+                    viewModel.scheduleSplitPortCommit(https: newVal)
                 },
                 onSubmit: {
+                    viewModel.flushPendingPortCommit(probeDelayMs: 0)
                     viewModel.testProxy(l10n: l10n)
                 }
             )
+            .onDisappear {
+                viewModel.flushPendingPortCommit(probeDelayMs: 0)
+            }
         }
     }
 }
@@ -710,7 +747,10 @@ private struct ExternalNoProxyRowView: View {
                     viewModel.commitNoProxy(viewModel.noProxyText, normalizeFieldText: true)
                 }
                 .onChange(of: viewModel.noProxyText) { _, newVal in
-                    viewModel.commitNoProxy(newVal, normalizeFieldText: false)
+                    viewModel.scheduleNoProxyCommit(newVal)
+                }
+                .onDisappear {
+                    viewModel.flushPendingNoProxyCommit(normalizeFieldText: false)
                 }
         }
         .padding(.horizontal, 4)

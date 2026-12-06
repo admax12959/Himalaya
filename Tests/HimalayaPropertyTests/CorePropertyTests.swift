@@ -587,6 +587,362 @@ struct CorePropertyTests {
         #expect(ipv4OnlyMatcher.matches(host: "::ffff:127.0.0.1"))
     }
 
+    @Test("NoProxyMatcher hostResolverExcludePatterns: CIDR precision, IPv6 brackets, hostname wildcards, anti-injection & ReDoS/stress bounds")
+    func noProxyMatcherHostResolverExcludesAndEvaluateRouteProperties() {
+        // 1. Default NO_PROXY covers LAN/loopback targets cleanly without over-widening 172.16.0.0/12
+        let defaultMatcher = NoProxyMatcher(raw: ProxyConfig.defaultNoProxy)
+        let defaultExcludes = defaultMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1")
+        #expect(defaultExcludes.first == "127.0.0.1")
+        #expect(defaultExcludes.contains("localhost"))
+        #expect(defaultExcludes.contains("::1"))
+        #expect(defaultExcludes.contains("[::1]"))
+        #expect(defaultExcludes.contains("127.*"))
+        #expect(defaultExcludes.contains("10.*"))
+        #expect(defaultExcludes.contains("192.168.*"))
+        #expect(defaultExcludes.contains("169.254.*"))
+        #expect(defaultExcludes.contains("*.local"))
+        #expect(!defaultExcludes.contains("172.*"), "MUST NEVER over-widen 172.16.0.0/12 to 172.*")
+        #expect(!defaultExcludes.contains("*"))
+
+        // Deduplication invariant: every pattern appears at most once
+        #expect(Set(defaultExcludes).count == defaultExcludes.count)
+
+        // Exact 172.16.0.0/12 expansion: 172.16.* .. 172.31.* (16 entries)
+        let rfc1918ClassB = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1", noProxy: "172.16.0.0/12")
+        let expected172 = (16...31).map { "172.\($0).*" }
+        #expect(rfc1918ClassB == ["127.0.0.1"] + expected172)
+
+        // Exhaustive second-octet boundary check for 172.0..255 against 172.16.0.0/12 excludes
+        for secondOctet in 0...255 {
+            let host = "172.\(secondOctet).10.5"
+            let matched = expected172.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: host) }
+            #expect(matched == (16...31).contains(secondOctet), "Boundary mismatch for \(host)")
+        }
+        #expect(!defaultExcludes.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: "172.15.255.255") })
+        #expect(!defaultExcludes.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: "172.32.0.0") })
+        #expect(!defaultExcludes.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: "172.217.160.14") })
+        #expect(!defaultExcludes.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: "192.169.0.1") })
+
+        // Specific user LAN host 192.168.202.104 + 10.x + 169.254.x + *.local + ::1
+        let lanVerdict = defaultMatcher.evaluateRoute(host: "192.168.202.104", proxyHost: "127.0.0.1")
+        #expect(lanVerdict == NoProxyRouteVerdict(
+            normalizedHost: "192.168.202.104",
+            matchedBypassRule: "192.168.0.0/16",
+            matchedResolverExcludePattern: "192.168.*"
+        ))
+        #expect(lanVerdict?.isDirect == true)
+
+        let urlLanVerdict = defaultMatcher.evaluateRoute(host: "http://192.168.202.104:8080/status", proxyHost: "127.0.0.1")
+        #expect(urlLanVerdict?.normalizedHost == "192.168.202.104")
+        #expect(urlLanVerdict?.isDirect == true)
+        #expect(urlLanVerdict?.matchedResolverExcludePattern == "192.168.*")
+
+        let googleIPVerdict = defaultMatcher.evaluateRoute(host: "172.217.160.14", proxyHost: "127.0.0.1")
+        #expect(googleIPVerdict == NoProxyRouteVerdict(
+            normalizedHost: "172.217.160.14",
+            matchedBypassRule: nil,
+            matchedResolverExcludePattern: nil
+        ))
+        #expect(googleIPVerdict?.isDirect == false)
+
+        let googleDomainVerdict = defaultMatcher.evaluateRoute(host: "www.googleapis.com", proxyHost: "127.0.0.1")
+        #expect(googleDomainVerdict?.isDirect == false)
+        #expect(googleDomainVerdict?.matchedResolverExcludePattern == nil)
+
+        #expect(defaultMatcher.evaluateRoute(host: "10.42.0.9", proxyHost: "127.0.0.1")?.matchedResolverExcludePattern == "10.*")
+        #expect(defaultMatcher.evaluateRoute(host: "169.254.169.254", proxyHost: "127.0.0.1")?.matchedResolverExcludePattern == "169.254.*")
+        #expect(defaultMatcher.evaluateRoute(host: "my-mac.local", proxyHost: "127.0.0.1")?.matchedResolverExcludePattern == "*.local")
+        #expect(defaultMatcher.evaluateRoute(host: "[::1]:7897", proxyHost: "127.0.0.1")?.matchedResolverExcludePattern == "::1")
+        #expect(defaultMatcher.evaluateRoute(host: "   ", proxyHost: "127.0.0.1") == nil)
+        #expect(defaultMatcher.evaluateRoute(host: "", proxyHost: "127.0.0.1") == nil)
+
+        // 2. Non-octet-aligned bounded CIDRs (/22, /27, /30, /32) vs skipped oversized/malformed CIDRs (/25, /18, /10, /7, /0, /33, /-1, /abc, overflow)
+        let cidr22 = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1", noProxy: "192.168.200.0/22")
+        #expect(cidr22 == ["127.0.0.1", "192.168.200.*", "192.168.201.*", "192.168.202.*", "192.168.203.*"])
+        #expect(cidr22.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: "192.168.202.104") })
+        #expect(!cidr22.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: "192.168.199.255") })
+        #expect(!cidr22.contains { NoProxyMatcher.matchesHostResolverPattern($0, host: "192.168.204.0") })
+
+        let cidr27 = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1", noProxy: "192.168.1.32/27")
+        #expect(cidr27.count == 33) // proxyHost + 32 exact IPs
+        #expect(cidr27.contains("192.168.1.32"))
+        #expect(cidr27.contains("192.168.1.63"))
+        #expect(!cidr27.contains("192.168.1.31"))
+        #expect(!cidr27.contains("192.168.1.64"))
+
+        let cidr32 = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1", noProxy: "192.168.202.104/32,192.168.202.105:8080")
+        #expect(cidr32 == ["127.0.0.1", "192.168.202.104", "192.168.202.105"])
+
+        let skippedCIDRs = [
+            "192.168.1.0/25",
+            "192.168.1.0/26",
+            "192.168.0.0/17",
+            "192.168.0.0/18",
+            "100.64.0.0/10",
+            "10.0.0.0/9",
+            "10.0.0.0/7",
+            "0.0.0.0/0",
+            "192.168.1.0/33",
+            "192.168.1.0/-1",
+            "192.168.1.0/abc",
+            "192.168.1.0/+24",
+            "192.168.1.0/99999999999999999999999",
+            "999.999.999.999",
+            "[fd00::]/8",
+            "::/0",
+            "[::]/0",
+            "::1/129",
+            "::1/-1",
+            "::1/abc"
+        ]
+        for badOrOversized in skippedCIDRs {
+            let out = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1", noProxy: badOrOversized)
+            #expect(out == ["127.0.0.1"], "Expected \(badOrOversized) to be skipped, got \(out)")
+        }
+
+        // /25 bypass verdict truthfully reports matchedBypassRule with nil matchedResolverExcludePattern
+        let slash25Matcher = NoProxyMatcher(raw: "192.168.1.0/25")
+        let slash25Verdict = slash25Matcher.evaluateRoute(host: "192.168.1.10", proxyHost: "127.0.0.1")
+        #expect(slash25Verdict?.isDirect == true)
+        #expect(slash25Verdict?.matchedBypassRule == "192.168.1.0/25")
+        #expect(slash25Verdict?.matchedResolverExcludePattern == nil)
+
+        // 3. Hostname, wildcard, port-stripping, trailing-dot, and IPv6 literal normalization
+        let hostExcludes = NoProxyMatcher.hostResolverExcludePatterns(
+            proxyHost: "[::1]",
+            noProxy: "localhost,localhost:3000,*.local,.corp.internal,corp.internal:8080,corp.internal.,[0:0:0:0:0:0:0:1]/128,[fe80::1]:8443"
+        )
+        #expect(hostExcludes == [
+            "::1",
+            "[::1]",
+            "localhost",
+            "*.local",
+            "corp.internal",
+            "*.corp.internal",
+            "fe80::1",
+            "[fe80::1]"
+        ])
+        #expect(NoProxyMatcher.matchesHostResolverPattern("*.local", host: "MY-HOST.LOCAL"))
+        #expect(!NoProxyMatcher.matchesHostResolverPattern("*.local", host: "local"))
+        #expect(NoProxyMatcher.matchesHostResolverPattern("corp.internal", host: "CORP.INTERNAL"))
+        #expect(NoProxyMatcher.matchesHostResolverPattern("*.corp.internal", host: "api.corp.internal"))
+        #expect(!NoProxyMatcher.matchesHostResolverPattern("*.corp.internal", host: "evilcorp.internal"))
+        #expect(NoProxyMatcher.matchesHostResolverPattern("a?c.local", host: "abc.local"))
+        #expect(!NoProxyMatcher.matchesHostResolverPattern("a?c.local", host: "abbc.local"))
+
+        // 4. Anti-injection & protected-host fail-closed sanitization
+        let hostileNoProxy = [
+            "*",
+            "?",
+            "**",
+            "*.*",
+            "*.?",
+            "MAP * 127.0.0.1",
+            "EXCLUDE *",
+            "corp.internal:8080 MAP * 1.2.3.4",
+            "foo.local\tMAP * 1.2.3.4",
+            "foo.local\nMAP * 1.2.3.4",
+            "foo.local\rMAP * 1.2.3.4",
+            "foo.local\0MAP",
+            "foo.local\u{00A0}bar",
+            "googleapis.com",
+            ".googleapis.com",
+            "*.googleapis.com",
+            "gstatic.com",
+            "*.gstatic.com",
+            "google.com",
+            "*.google.com",
+            "antigravity.google",
+            "*.google",
+            ".google",
+            "google",
+            "*.com",
+            ".com",
+            "com",
+            "safe.internal"
+        ].joined(separator: ",")
+        let sanitized = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1", noProxy: hostileNoProxy)
+        #expect(sanitized == ["127.0.0.1", "safe.internal", "*.safe.internal"])
+
+        // 5. ReDoS star-bomb immunity: iterative two-pointer glob must complete in bounded linear-like time
+        let starBombClock = ContinuousClock.now
+        let starBombPattern = String(repeating: "***a", count: 40) + "***b"
+        let starBombHost = String(repeating: "a", count: 400)
+        #expect(!NoProxyMatcher.matchesHostResolverPattern(starBombPattern, host: starBombHost))
+        #expect(NoProxyMatcher.matchesHostResolverPattern(starBombPattern, host: starBombHost + "b"))
+        let starBombElapsed = starBombClock.duration(to: ContinuousClock.now)
+        #expect(starBombElapsed < .milliseconds(250), "matchesHostResolverPattern took too long on star-bomb: \(starBombElapsed)")
+
+        // 6. Huge NO_PROXY stress test: bounded by maxHostResolverExcludePatterns (512) with zero overflow/crash
+        let hugeEntries = (0..<2000).map { idx in
+            idx % 5 == 0 ? "192.168.\(idx % 256).0/24" : "svc\(idx).corp.internal"
+        }
+        let hugeExcludes = NoProxyMatcher.hostResolverExcludePatterns(
+            proxyHost: "127.0.0.1",
+            noProxy: hugeEntries.joined(separator: ",")
+        )
+        #expect(hugeExcludes.count <= NoProxyMatcher.maxHostResolverExcludePatterns)
+        #expect(hugeExcludes.first == "127.0.0.1")
+        #expect(Set(hugeExcludes).count == hugeExcludes.count)
+
+        // 7. SplitMix64 randomized fuzzing (1,000 cases): every emitted pattern obeys all security invariants
+        var rng = SplitMix64(seed: 0xD15_E7C1_2026)
+        let adversarialTokens = [
+            "192.168.0.0/16", "172.16.0.0/12", "10.0.0.0/8", "169.254.0.0/16",
+            "192.168.200.0/22", "192.168.1.0/25", "10.0.0.0/7", "0.0.0.0/0",
+            "::1", "[::1]/128", "[fd00::]/8", "::/0", "*.local", ".corp.internal",
+            "localhost", "*", "?", "MAP * 1.2.3.4", "foo\nbar", "foo\0bar",
+            "googleapis.com", "*.googleapis.com", "*.com", "192.168.1.0/99999999999"
+        ]
+        var totalPatternsChecked = 0
+        for _ in 0..<1000 {
+            let count = rng.nextInt(in: 1...8)
+            let rawRules = (0..<count).map { _ in rng.pick(from: adversarialTokens) }.joined(separator: ",")
+            let proxyHost = rng.nextBool() ? "127.0.0.1" : "::1"
+            let excludes = NoProxyMatcher.hostResolverExcludePatterns(proxyHost: proxyHost, noProxy: rawRules)
+            #expect(!excludes.isEmpty)
+            #expect(excludes.first == proxyHost)
+            #expect(excludes.count <= NoProxyMatcher.maxHostResolverExcludePatterns)
+            #expect(Set(excludes).count == excludes.count)
+            for pat in excludes {
+                totalPatternsChecked += 1
+                #expect(!pat.isEmpty && pat != "*" && pat != "?")
+                #expect(!pat.contains(",") && !pat.contains(";"))
+                #expect(!pat.unicodeScalars.contains(where: { $0.properties.isWhitespace || $0.value < 0x20 || $0.value == 0x7F }))
+                for protectedHost in AntigravityLaunchOverrides.protectedNoProxyHosts {
+                    #expect(!NoProxyMatcher.matchesHostResolverPattern(pat, host: protectedHost))
+                    #expect(!NoProxyMatcher.matchesHostResolverPattern(pat, host: "www.\(protectedHost)"))
+                }
+            }
+        }
+        #expect(totalPatternsChecked > 2000)
+
+        // 8. matchingRules(for:) returns exact offending rules without reconstructing NoProxyMatcher
+        let conflictMatcher = NoProxyMatcher(raw: "localhost,192.168.0.0/16,.googleapis.com,*.google.com")
+        #expect(conflictMatcher.matchingRules(for: "www.googleapis.com") == [".googleapis.com"])
+        #expect(conflictMatcher.matchingRules(for: "accounts.google.com") == ["*.google.com"])
+        #expect(conflictMatcher.matchingRules(for: "192.168.202.104") == ["192.168.0.0/16"])
+        #expect(conflictMatcher.matchingRules(for: "example.org").isEmpty)
+        #expect(NoProxyMatcher.maxHostResolverExcludePatterns == 256)
+
+        // 9. Non-zero-host `/0` catch-all CIDRs & >253-byte RFC 1035 hostnames fail closed
+        for catchAll in ["1.2.3.4/0", "fe80::/0", "::1/0", "[fe80::1]/0"] {
+            let m = NoProxyMatcher(raw: "localhost,\(catchAll)")
+            #expect(m.hasCatchAllCIDR, "Expected hasCatchAllCIDR for \(catchAll)")
+            #expect(m.firstCatchAllCIDRRule == catchAll)
+            #expect(m.hostResolverExcludePatterns(proxyHost: "127.0.0.1") == ["127.0.0.1", "localhost"])
+        }
+        let oversizedHost = String(repeating: "a", count: 250) + ".local"
+        #expect(oversizedHost.utf8.count > 253)
+        #expect(
+            NoProxyMatcher.hostResolverExcludePatterns(proxyHost: "127.0.0.1", noProxy: oversizedHost) == ["127.0.0.1"],
+            "RFC 1035 >253-byte hostnames must be rejected"
+        )
+
+        // 10. Chromium ProxyBypassRules glob wildcards (`*.*`, `**`, `?`, `*google*`, `*.google.*`, `googleapis.*`, `google?.com`)
+        //     compile as globs for matches(host:)/matchingRules(for:) AND flag firstDisallowedWildcardRule fail-closed
+        #expect(NoProxyMatcher(raw: "localhost,*.*").matches(host: "googleapis.com"))
+        #expect(NoProxyMatcher(raw: "localhost,*.*").matches(host: "google.com"))
+        #expect(NoProxyMatcher(raw: "localhost,**").matches(host: "antigravity.google"))
+        #expect(NoProxyMatcher(raw: "localhost,*google*").matches(host: "googleapis.com"))
+        #expect(NoProxyMatcher(raw: "localhost,*.google.*").matches(host: "www.google.com"))
+        #expect(NoProxyMatcher(raw: "localhost,googleapis.*").matches(host: "googleapis.com"))
+        #expect(NoProxyMatcher(raw: "localhost,google?.com").matches(host: "google1.com"))
+        #expect(NoProxyMatcher(raw: "localhost,googl?.com").matches(host: "google.com"))
+
+        for globRule in ["*.*", "**", "?", "*google*", "*.google.*", "googleapis.*", "google?.com"] {
+            let m = NoProxyMatcher(raw: "localhost,\(globRule)")
+            #expect(
+                m.hasWildcardAll || m.firstDisallowedWildcardRule == globRule,
+                "Expected disallowed wildcard detection for \(globRule)"
+            )
+            #expect(m.hostResolverExcludePatterns(proxyHost: "127.0.0.1") == ["127.0.0.1", "localhost"])
+        }
+
+        // Control chars & internal whitespace tokens flag hasForbiddenControlScalars / firstMalformedRule
+        #expect(NoProxyMatcher(raw: "localhost,foo\u{001B}bar").hasForbiddenControlScalars)
+        #expect(NoProxyMatcher(raw: "localhost,foo\u{000B}bar").hasForbiddenControlScalars)
+        #expect(NoProxyMatcher(raw: "localhost,127.0.0.1 , MAP * 192.0.2.9").firstMalformedRule == "MAP * 192.0.2.9")
+        // Clean spaces around commas remain valid
+        let spacedClean = NoProxyMatcher(raw: "localhost, 127.0.0.1, *.local")
+        #expect(!spacedClean.hasForbiddenControlScalars)
+        #expect(spacedClean.firstMalformedRule == nil)
+        #expect(spacedClean.firstDisallowedWildcardRule == nil)
+    }
+
+    @Test("NoProxyMatcher performance benchmark: 10,000 matches + 10,000 evaluateRoute + 10,000 star-bomb glob lookups")
+    func noProxyMatcherPerformanceBenchmark() {
+        let matcher = NoProxyMatcher(raw: ProxyConfig.defaultNoProxy + ",.corp.internal,[fd00::]/8")
+        let probeHosts = [
+            "192.168.202.104",
+            "172.20.15.9",
+            "172.217.160.14",
+            "10.10.0.1",
+            "169.254.169.254",
+            "my-mac.local",
+            "api.corp.internal",
+            "www.googleapis.com",
+            "::1",
+            "fd12::1"
+        ]
+
+        // 1. 10,000 pre-compiled matches(host:) lookups
+        let tMatchesStart = ContinuousClock.now
+        var directMatchCount = 0
+        var proxyMatchCount = 0
+        for i in 0..<10_000 {
+            if matcher.matches(host: probeHosts[i % probeHosts.count]) {
+                directMatchCount += 1
+            } else {
+                proxyMatchCount += 1
+            }
+        }
+        let matchesElapsed = tMatchesStart.duration(to: ContinuousClock.now)
+        #expect(directMatchCount == 8_000)
+        #expect(proxyMatchCount == 2_000)
+        #expect(matchesElapsed < .milliseconds(500), "10,000 matches(host:) exceeded budget: \(matchesElapsed)")
+
+        // 2. 10,000 pre-compiled evaluateRoute(host:proxyHost:) lookups
+        let tEvalStart = ContinuousClock.now
+        var evalDirectCount = 0
+        var evalExcludeCount = 0
+        for i in 0..<10_000 {
+            if let verdict = matcher.evaluateRoute(host: probeHosts[i % probeHosts.count], proxyHost: "127.0.0.1") {
+                if verdict.isDirect { evalDirectCount += 1 }
+                if verdict.matchedResolverExcludePattern != nil { evalExcludeCount += 1 }
+            }
+        }
+        let evalElapsed = tEvalStart.duration(to: ContinuousClock.now)
+        #expect(evalDirectCount == 8_000)
+        #expect(evalExcludeCount == 7_000) // fd12::1 is /8 IPv6 CIDR (direct bypass, no over-wide resolver exclude)
+        #expect(evalElapsed < .milliseconds(500), "10,000 evaluateRoute lookups exceeded budget: \(evalElapsed)")
+
+        // 3. 10,000 adversarial star-bomb glob lookups
+        let bombPattern = "***a***b***c***d***e"
+        let bombMissHost = "aaaaaaaaaaaaaaaaaaaaabbbbbbbbbbbbbbbbbbbbbcccccccccccccccccccccddddddddddddddddddddd"
+        let bombHitHost = bombMissHost + "e"
+        let tGlobStart = ContinuousClock.now
+        var globHits = 0
+        var globMisses = 0
+        for i in 0..<10_000 {
+            let host = (i & 1 == 0) ? bombMissHost : bombHitHost
+            if NoProxyMatcher.matchesHostResolverPattern(bombPattern, host: host) {
+                globHits += 1
+            } else {
+                globMisses += 1
+            }
+        }
+        let globElapsed = tGlobStart.duration(to: ContinuousClock.now)
+        #expect(globHits == 5_000)
+        #expect(globMisses == 5_000)
+        #expect(globElapsed < .milliseconds(500), "10,000 star-bomb glob lookups exceeded budget: \(globElapsed)")
+
+        fputs(
+            "[NoProxyMatcherBench] 10k matches=\(matchesElapsed), 10k evaluateRoute=\(evalElapsed), 10k star-bomb glob=\(globElapsed)\n",
+            stderr
+        )
+    }
+
     // MARK: - CircularLogBuffer & v2 AppLogCategory Migration
 
     @Test("CircularLogBuffer capacity bound, FIFO overwrite, filtering, .diagnostics category & v1 category fallback (1,200 cases)")

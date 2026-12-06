@@ -517,7 +517,7 @@ struct InfraContractTests {
             mixedPlan.arguments == [
                 "--proxy-server=socks5://127.0.0.1:7897",
                 "--proxy-bypass-list=localhost;127.0.0.1;::1;*.local",
-                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1 , EXCLUDE [::1] , EXCLUDE *.local",
                 "--disable-quic",
                 "--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
             ]
@@ -549,7 +549,7 @@ struct InfraContractTests {
             splitPlan.arguments == [
                 "--proxy-server=socks5://127.0.0.1:1080",
                 "--proxy-bypass-list=localhost;127.0.0.1",
-                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"
+                "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost"
             ]
         )
         #expect(!splitPlan.arguments.contains("--disable-quic"))
@@ -1574,8 +1574,17 @@ struct InfraContractTests {
         // 2. SOCKS5-only mode injects socks5h + --host-resolver-rules and omits/strips HTTP_PROXY + NODE_USE_ENV_PROXY
         let socksOnlyCfg = ProxyConfig(portMode: .socks5Only, host: "127.0.0.1", socksPort: 1080, blockUDP: true)
         let socksOnlyPlan = try engine.prepareLaunchPlan(sourceAppURL: fakeApp, config: socksOnlyCfg)
+        let expectedSocksResolver = DirectOriginalEngine.buildHostResolverRules(for: socksOnlyCfg)
         #expect(socksOnlyPlan.arguments.contains("--proxy-server=socks5://127.0.0.1:1080"))
-        #expect(socksOnlyPlan.arguments.contains("--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1"))
+        #expect(socksOnlyPlan.arguments.contains("--host-resolver-rules=\(expectedSocksResolver)"))
+        #expect(DirectOriginalEngine.isValidHostResolverRules(expectedSocksResolver, proxyHost: socksOnlyCfg.normalizedHost))
+        #expect(expectedSocksResolver.hasPrefix("MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , "))
+        #expect(expectedSocksResolver.contains("EXCLUDE 192.168.*"))
+        #expect(expectedSocksResolver.contains("EXCLUDE 172.16.*"))
+        #expect(expectedSocksResolver.contains("EXCLUDE 172.31.*"))
+        let socksDirectives = expectedSocksResolver.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        #expect(!socksDirectives.contains("EXCLUDE 172.*"))
+        #expect(!socksDirectives.contains("EXCLUDE *"))
         #expect(socksOnlyPlan.environment["ALL_PROXY"] == "socks5h://127.0.0.1:1080")
         #expect(socksOnlyPlan.environment["HTTP_PROXY"] == nil)
         #expect(socksOnlyPlan.environment["HTTPS_PROXY"] == nil)
@@ -2257,5 +2266,185 @@ struct InfraContractTests {
             }
         )
         #expect(pinnedTerminalResolved == fakeTerminalURL.standardizedFileURL, ".terminal must stay pinned to com.apple.Terminal")
+    }
+
+    @Test("34. DirectOriginalEngine.buildHostResolverRules, isValidHostResolverRules fail-closed checks, Probe 4 & ProxySentinelProbeService")
+    func hostResolverRulesBuilderAndFailClosedPolicyChecks() async throws {
+        let dir = try makeTempDir("host-resolver-policy")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. DirectOriginalEngine.buildHostResolverRules produces exact, sanitized EXCLUDE list for defaultNoProxy + custom rules
+        let customNoProxy = ProxyConfig.defaultNoProxy + ",.corp.internal,192.0.2.42"
+        let cfg = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 7897,
+            noProxy: customNoProxy,
+            blockUDP: true
+        )
+        let builtRules = DirectOriginalEngine.buildHostResolverRules(for: cfg)
+        #expect(builtRules == DirectOriginalEngine.buildHostResolverRules(proxyHost: "127.0.0.1", noProxy: customNoProxy))
+        #expect(DirectOriginalEngine.isValidHostResolverRules(builtRules, proxyHost: "127.0.0.1"))
+        #expect(builtRules.hasPrefix("MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , "))
+        #expect(builtRules.contains("EXCLUDE 192.168.*"))
+        #expect(builtRules.contains("EXCLUDE 10.*"))
+        #expect(builtRules.contains("EXCLUDE 169.254.*"))
+        for octet in 16...31 {
+            #expect(builtRules.contains("EXCLUDE 172.\(octet).*"))
+        }
+        let builtDirectives = builtRules.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        #expect(!builtDirectives.contains("EXCLUDE 172.*"))
+        #expect(builtDirectives.contains("EXCLUDE ::1"))
+        #expect(builtDirectives.contains("EXCLUDE [::1]"))
+        #expect(builtDirectives.contains("EXCLUDE *.local"))
+        #expect(builtDirectives.contains("EXCLUDE corp.internal"))
+        #expect(builtDirectives.contains("EXCLUDE *.corp.internal"))
+        #expect(builtDirectives.contains("EXCLUDE 192.0.2.42"))
+        #expect(!builtDirectives.contains("EXCLUDE *"))
+
+        // IPv6 proxy host places canonical unbracketed IPv6 first, followed by bracketed form
+        let v6Rules = DirectOriginalEngine.buildHostResolverRules(proxyHost: "[::1]", noProxy: "localhost,::1")
+        #expect(v6Rules == "MAP * ~NOTFOUND , EXCLUDE ::1 , EXCLUDE [::1] , EXCLUDE localhost")
+        #expect(DirectOriginalEngine.isValidHostResolverRules(v6Rules, proxyHost: "::1"))
+
+        // Injection payloads passed directly to buildHostResolverRules are stripped fail-closed
+        let hostileRules = DirectOriginalEngine.buildHostResolverRules(
+            proxyHost: "127.0.0.1",
+            noProxy: "localhost,*,?,MAP * 192.0.2.1,foo.local\nMAP * 192.0.2.2,*.googleapis.com,*.com,safe.internal"
+        )
+        #expect(hostileRules == "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE safe.internal , EXCLUDE *.safe.internal")
+        #expect(DirectOriginalEngine.isValidHostResolverRules(hostileRules, proxyHost: "127.0.0.1"))
+
+        // 2. isValidHostResolverRules MUST fail closed on missing, malformed, wildcard, smuggled, or protected rules
+        let invalidResolverValues = [
+            "",
+            "MAP * ~NOTFOUND",
+            "EXCLUDE 127.0.0.1",
+            "MAP * 127.0.0.1 , EXCLUDE 127.0.0.1",
+            "MAP * ~NOTFOUND , EXCLUDE 192.0.2.1",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE *",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE ?",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE **",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE *.*",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , MAP * 192.0.2.9",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE googleapis.com",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE *.googleapis.com",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE *.gstatic.com",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE *.com",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE foo bar",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE foo\u{00A0}bar",
+            "MAP * ~NOTFOUND , \u{00A0}EXCLUDE 127.0.0.1",
+            "MAP * ~NOTFOUND , \u{3000}EXCLUDE 127.0.0.1",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1\nMAP * 192.0.2.9",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1;EXCLUDE *",
+            "MAP * ~NOTFOUND , EXCLUDE 127.0.0.1evil"
+        ]
+        for badRule in invalidResolverValues {
+            #expect(
+                !DirectOriginalEngine.isValidHostResolverRules(badRule, proxyHost: "127.0.0.1"),
+                "Expected isValidHostResolverRules to reject '\(badRule)'"
+            )
+        }
+
+        // 3. NetworkDiagnosticsService Probe 4 passes with defaultNoProxy + .corp.internal and fails closed on hostile NO_PROXY
+        let logCenter = makeSandboxLogCenter(in: dir)
+        let conflictDetector = makeSandboxConflictDetector(in: dir)
+        let diagService = NetworkDiagnosticsService(
+            conflictDetector: conflictDetector,
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 8, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "cloudflare.com" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.77\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let okOut = try await diagService.runDiagnostics(context: NetworkDiagnosticsContext(config: cfg))
+        let okProbe4 = okOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue]
+        #expect(okProbe4.severity == .pass)
+        #expect(okProbe4.summary == "4 / 4")
+
+        for forbiddenNoProxy in [
+            "localhost,*",
+            "localhost,**",
+            "localhost,*.*",
+            "localhost,?",
+            "localhost,*google*",
+            "localhost,*.google.*",
+            "localhost,googleapis.*",
+            "localhost,google?.com",
+            "localhost,0.0.0.0/0",
+            "localhost,192.0.2.1/0",
+            "localhost,::/0",
+            "localhost,[::]/0",
+            "localhost,fe80::/0",
+            "localhost,*.googleapis.com",
+            "localhost,foo\nMAP * 192.0.2.9",
+            "localhost,foo\0bar",
+            "localhost,foo\u{001B}bar",
+            "localhost,foo\u{000B}bar",
+            "localhost,127.0.0.1 , MAP * 192.0.2.9"
+        ] {
+            var badCfg = cfg
+            badCfg.noProxy = forbiddenNoProxy
+            #expect(throws: DirectOriginalEngineError.self) {
+                _ = try DirectOriginalEngine.buildLaunchParameters(config: badCfg)
+            }
+            let badOut = try await diagService.runDiagnostics(context: NetworkDiagnosticsContext(config: badCfg))
+            let badProbe4 = badOut.rows[DiagnosticProbeID.dnsAndProtocolPolicy.rawValue]
+            #expect(badProbe4.severity == .fail, "Expected Probe 4 fail-closed for NO_PROXY=\(forbiddenNoProxy)")
+            #expect(badProbe4.blockReason == .policyViolation)
+        }
+
+        // 4. ProxySentinelProbeService policy check passes 4/4 with expanded host-resolver-rules and fails closed on invalid NO_PROXY
+        let sentinel = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 5, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { request, _, _, _, _ in
+                if request.url?.host == "ipinfo.io" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.88","country":"US","city":"San Jose","org":"AS15169 Example"}"#.utf8))
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.88\nloc=US\ncolo=SJC\n".utf8))
+            },
+            headerTransport: { _, _, _, _ in
+                HTTPByteResponse(statusCode: 204, etag: nil, data: Data())
+            },
+            interfacesInspector: {
+                LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: [], hasGlobalIPv6: false)
+            },
+            systemProxyProvider: { nil },
+            logCenter: logCenter
+        )
+        let okSweep = try await sentinel.runConcurrentSweep(
+            config: cfg,
+            targets: [],
+            onLocalHealthCompleted: { _ in },
+            onTargetCompleted: { _ in },
+            onEgressCompleted: { _ in },
+            onRouteCompleted: { _ in },
+            onPolicyCompleted: { _, _ in }
+        )
+        #expect(okSweep.policy.passedCount == 4)
+        #expect(okSweep.policy.totalCount == 4)
+        #expect(okSweep.policy.issues.isEmpty)
+
+        var badSentinelCfg = cfg
+        badSentinelCfg.noProxy = "localhost,*"
+        let badSweep = try await sentinel.runConcurrentSweep(
+            config: badSentinelCfg,
+            targets: [],
+            onLocalHealthCompleted: { _ in },
+            onTargetCompleted: { _ in },
+            onEgressCompleted: { _ in },
+            onRouteCompleted: { _ in },
+            onPolicyCompleted: { _, _ in }
+        )
+        #expect(badSweep.policy.passedCount == 0)
+        #expect(!badSweep.policy.issues.isEmpty)
     }
 }
