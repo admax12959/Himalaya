@@ -6,23 +6,32 @@ import SwiftUI
 
 /// Native AppKit menu bar controller (`NSStatusItem` + lazily mounted `NSPopover`) with live Sentinel alerting.
 ///
-/// Visual alerting policy (Zero Emoji, Zero Vacuous Green, Zero Inline Probing Icons):
-/// - `.healthy` / `.neutral`: Quiet monochrome template Himalaya mountain icon (`squareLength`).
-/// - `.warning`: Template mountain icon + crisp amber alert dot (`squareLength`).
-/// - `.critical`: Template mountain icon + red alert dot + compact localized status label (`variableLength`).
+/// Engineering invariants:
+/// - **Explicit Lifecycle FSM (`StatusBarPopoverLifecycleMachine`)**: Eliminates status-button
+///   double-bounce flicker on `.transient` dismissal and guards against stale `popoverDidClose` races.
+/// - **Zero Redundant Redraws (`StatusBarAppearanceKey` + 4-entry badge cache)**: Deduplicates
+///   `NSStatusItem` mutations and caches rendered 18×18pt badged `NSImage` assets across callbacks.
+/// - **Live Appearance Sync**: Observes menu bar `effectiveAppearance` KVO and app appearance/language
+///   updates so both the status icon and open popover stay strictly synchronized.
+/// - **Zero-Cost Closed Popover**: Releases `popover?.contentViewController = nil` immediately on close.
 @MainActor
 final class StatusBarController: NSObject, NSPopoverDelegate {
     private let preferencesController: AppPreferencesController
     private let proxyHubViewModel: ProxyHubViewModel
     private let proxySentinelViewModel: ProxySentinelViewModel
     private let antigravityViewModel: AntigravityViewModel
-    private let onOpenMainWindow: () -> Void
-    private let onOpenProxyConfig: () -> Void
+    private let onOpenMainWindow: @MainActor @Sendable () -> Void
+    private let onOpenProxyConfig: @MainActor @Sendable () -> Void
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
-    private var outsideClickMonitor: Any?
+    private var outsideClickMonitor: GlobalMouseMonitorHandle?
+    private var buttonAppearanceObservation: NSKeyValueObservation?
+    private var lifecycleMachine = StatusBarPopoverLifecycleMachine()
     private var lastAppliedAlertSnapshot: ProxySentinelAlertSnapshot = .initial
+    private var lastAppliedAppearanceKey: StatusBarAppearanceKey?
+
+    private static var badgedImageCache: [StatusBarBadgeCacheKey: NSImage] = [:]
 
     private static let cachedTemplateImage: NSImage = {
         let pointSize = NSSize(width: 18, height: 18)
@@ -61,8 +70,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         proxyHubViewModel: ProxyHubViewModel,
         proxySentinelViewModel: ProxySentinelViewModel,
         antigravityViewModel: AntigravityViewModel,
-        onOpenMainWindow: @escaping () -> Void,
-        onOpenProxyConfig: @escaping () -> Void = {}
+        onOpenMainWindow: @escaping @MainActor @Sendable () -> Void,
+        onOpenProxyConfig: @escaping @MainActor @Sendable () -> Void = {}
     ) {
         self.preferencesController = preferencesController
         self.proxyHubViewModel = proxyHubViewModel
@@ -78,7 +87,11 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             ensureStatusItem()
             updateAlertAppearance(proxySentinelViewModel.alertSnapshot)
         } else {
-            closePopover()
+            let effects = lifecycleMachine.transition(.visibilityDisabled)
+            applyLifecycleEffects(effects)
+            buttonAppearanceObservation?.invalidate()
+            buttonAppearanceObservation = nil
+            lastAppliedAppearanceKey = nil
             if let item = statusItem {
                 NSStatusBar.system.removeStatusItem(item)
                 statusItem = nil
@@ -86,9 +99,25 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
 
+    func handlePreferencesPresentationChanged() {
+        syncPopoverAppearance()
+        updateAlertAppearance(lastAppliedAlertSnapshot)
+    }
+
     func updateAlertAppearance(_ snapshot: ProxySentinelAlertSnapshot) {
         lastAppliedAlertSnapshot = snapshot
         guard let item = statusItem, let button = item.button else { return }
+
+        let isDarkBar = Self.isDarkMenuBar(for: button)
+        let newKey = StatusBarAppearanceKey(
+            severity: snapshot.severity,
+            primaryCause: snapshot.primaryCause,
+            shortTag: snapshot.menuBarShortTag,
+            isDarkMenuBar: isDarkBar,
+            language: preferencesController.language
+        )
+        guard newKey != lastAppliedAppearanceKey else { return }
+        lastAppliedAppearanceKey = newKey
 
         let l10n = preferencesController.l10n
         switch snapshot.severity {
@@ -102,9 +131,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
         case .warning:
             item.length = NSStatusItem.squareLength
-            button.image = Self.makeBadgedMenuBarImage(
-                dotColor: NSColor(red: 0.94, green: 0.65, blue: 0.12, alpha: 1.0),
-                isDarkBar: Self.isDarkMenuBar(for: button)
+            button.image = Self.cachedBadgedMenuBarImage(
+                key: StatusBarBadgeCacheKey(tone: .warning, isDarkMenuBar: isDarkBar)
             )
             button.title = ""
             button.attributedTitle = NSAttributedString(string: "")
@@ -122,9 +150,8 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             }
             let redColor = NSColor(red: 0.92, green: 0.28, blue: 0.28, alpha: 1.0)
             item.length = NSStatusItem.variableLength
-            button.image = Self.makeBadgedMenuBarImage(
-                dotColor: redColor,
-                isDarkBar: Self.isDarkMenuBar(for: button)
+            button.image = Self.cachedBadgedMenuBarImage(
+                key: StatusBarBadgeCacheKey(tone: .critical, isDarkMenuBar: isDarkBar)
             )
             button.imagePosition = .imageLeading
             button.attributedTitle = NSAttributedString(
@@ -142,12 +169,192 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         }
     }
 
+    func closePopover() {
+        let effects = lifecycleMachine.transition(.programmaticCloseRequested)
+        applyLifecycleEffects(effects)
+        // Defensive fallback if popover remained shown outside FSM tracking.
+        if let popover, popover.isShown {
+            removeOutsideClickMonitor()
+            popover.performClose(nil)
+            popover.contentViewController = nil
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        let closedID = lifecycleMachine.activeOpenID ?? 0
+        let effects = lifecycleMachine.transition(.popoverDidClose(openID: closedID, nowMs: Self.monotonicNowMs()))
+        applyLifecycleEffects(effects)
+        if preferencesController.isIOEnabled {
+            AppLogCenter.shared.debug(
+                category: .app,
+                source: "StatusBarController",
+                "Menu bar popover closed"
+            )
+        }
+    }
+
+    // MARK: - Status Item Setup & Appearance KVO
+
+    private func ensureStatusItem() {
+        guard statusItem == nil else { return }
+        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        if let button = item.button {
+            button.image = Self.cachedTemplateImage
+            button.imagePosition = .imageOnly
+            button.toolTip = "Himalaya"
+            button.target = self
+            button.action = #selector(togglePopover(_:))
+            button.sendAction(on: [.leftMouseUp])
+
+            buttonAppearanceObservation = button.observe(\.effectiveAppearance, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.updateAlertAppearance(self.lastAppliedAlertSnapshot)
+                }
+            }
+        }
+        statusItem = item
+        lastAppliedAppearanceKey = nil
+    }
+
+    @objc private func togglePopover(_ sender: AnyObject?) {
+        let effects = lifecycleMachine.transition(.statusButtonClicked(nowMs: Self.monotonicNowMs()))
+        applyLifecycleEffects(effects)
+    }
+
+    // MARK: - Lifecycle Effect Execution
+
+    private func applyLifecycleEffects(_ effects: [StatusBarPopoverLifecycleMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .openPopover:
+                if let button = statusItem?.button {
+                    presentPopover(relativeTo: button)
+                }
+            case .closePopover:
+                removeOutsideClickMonitor()
+                if let popover, popover.isShown {
+                    popover.performClose(nil)
+                }
+            case .releaseHostingTree:
+                removeOutsideClickMonitor()
+                // Immediately release SwiftUI hosting tree so closed popover incurs zero DisplayLink or Observation cost.
+                popover?.contentViewController = nil
+            }
+        }
+    }
+
+    private func presentPopover(relativeTo button: NSStatusBarButton) {
+        let activePopover: NSPopover
+        if let existing = popover {
+            activePopover = existing
+        } else {
+            let created = NSPopover()
+            created.behavior = .transient
+            created.animates = true
+            created.hasFullSizeContent = true
+            created.delegate = self
+            popover = created
+            activePopover = created
+        }
+
+        let rootView = MenuBarPopoverContainerView(
+            preferencesController: preferencesController,
+            proxyHubViewModel: proxyHubViewModel,
+            proxySentinelViewModel: proxySentinelViewModel,
+            antigravityViewModel: antigravityViewModel,
+            onOpenMainWindow: { [weak self] in
+                self?.closePopover()
+                self?.onOpenMainWindow()
+            },
+            onOpenProxyConfig: { [weak self] in
+                self?.closePopover()
+                self?.onOpenProxyConfig()
+            }
+        )
+        let hostingController = NSHostingController(rootView: rootView)
+        hostingController.sizingOptions = .preferredContentSize
+
+        activePopover.contentViewController = hostingController
+        syncPopoverAppearance()
+        activePopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        installOutsideClickMonitor()
+        if preferencesController.isIOEnabled {
+            AppLogCenter.shared.debug(
+                category: .app,
+                source: "StatusBarController",
+                "Menu bar popover opened"
+            )
+        }
+    }
+
+    private func syncPopoverAppearance() {
+        guard let activePopover = popover else { return }
+        switch preferencesController.appearance {
+        case .system:
+            activePopover.appearance = nil
+        case .light:
+            activePopover.appearance = NSAppearance(named: .aqua)
+        case .dark:
+            activePopover.appearance = NSAppearance(named: .darkAqua)
+        }
+    }
+
+    private func installOutsideClickMonitor() {
+        removeOutsideClickMonitor()
+        let token = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            let mouseLocation = NSEvent.mouseLocation
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Avoid racing with clicking the status bar button itself (handled by leftMouseUp).
+                if let button = self.statusItem?.button,
+                   let buttonWindow = button.window
+                {
+                    let buttonRectInWindow = button.convert(button.bounds, to: nil)
+                    let buttonScreenFrame = buttonWindow.convertToScreen(buttonRectInWindow)
+                    if buttonScreenFrame.contains(mouseLocation) {
+                        return
+                    }
+                }
+                let effects = self.lifecycleMachine.transition(.outsideClicked(nowMs: Self.monotonicNowMs()))
+                self.applyLifecycleEffects(effects)
+            }
+        }
+        if let token {
+            outsideClickMonitor = GlobalMouseMonitorHandle(token: token)
+        }
+    }
+
+    private func removeOutsideClickMonitor() {
+        outsideClickMonitor?.invalidate()
+        outsideClickMonitor = nil
+    }
+
+    // MARK: - Cached Badged Icon Rendering & Monotonic Clock
+
     private static func isDarkMenuBar(for button: NSStatusBarButton) -> Bool {
         let match = button.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
         return match == .darkAqua
     }
 
-    /// Renders a crisp 18x18pt status icon with an upper-right semantic status dot.
+    private static func cachedBadgedMenuBarImage(key: StatusBarBadgeCacheKey) -> NSImage {
+        if let cached = badgedImageCache[key] {
+            return cached
+        }
+        let dotColor: NSColor = switch key.tone {
+        case .warning:
+            NSColor(red: 0.94, green: 0.65, blue: 0.12, alpha: 1.0)
+        case .critical:
+            NSColor(red: 0.92, green: 0.28, blue: 0.28, alpha: 1.0)
+        }
+        let image = makeBadgedMenuBarImage(dotColor: dotColor, isDarkBar: key.isDarkMenuBar)
+        badgedImageCache[key] = image
+        return image
+    }
+
+    /// Renders a crisp 18×18pt status icon with an upper-right semantic status dot.
     private static func makeBadgedMenuBarImage(dotColor: NSColor, isDarkBar: Bool) -> NSImage {
         let size = NSSize(width: 18, height: 18)
         let image = NSImage(size: size, flipped: false) { rect in
@@ -168,632 +375,29 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         return image
     }
 
-    func closePopover() {
-        removeOutsideClickMonitor()
-        if let popover, popover.isShown {
-            popover.performClose(nil)
-        }
-        // Immediately release SwiftUI hosting tree so closed popover incurs zero DisplayLink or Observation cost.
-        popover?.contentViewController = nil
-    }
-
-    func popoverDidClose(_ notification: Notification) {
-        removeOutsideClickMonitor()
-        popover?.contentViewController = nil
-        if preferencesController.isIOEnabled {
-            AppLogCenter.shared.debug(
-                category: .app,
-                source: "StatusBarController",
-                "Menu bar popover closed"
-            )
-        }
-    }
-
-    private func ensureStatusItem() {
-        guard statusItem == nil else { return }
-        let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
-        if let button = item.button {
-            button.image = Self.cachedTemplateImage
-            button.imagePosition = .imageOnly
-            button.toolTip = "Himalaya"
-            button.target = self
-            button.action = #selector(togglePopover(_:))
-            button.sendAction(on: [.leftMouseUp])
-        }
-        statusItem = item
-    }
-
-    @objc private func togglePopover(_ sender: AnyObject?) {
-        if popover?.isShown == true {
-            closePopover()
-            return
-        }
-        guard let button = statusItem?.button else { return }
-        showPopover(relativeTo: button)
-    }
-
-    private func showPopover(relativeTo button: NSStatusBarButton) {
-        let activePopover: NSPopover
-        if let existing = popover {
-            activePopover = existing
-        } else {
-            let created = NSPopover()
-            created.behavior = .transient
-            created.animates = true
-            created.delegate = self
-            popover = created
-            activePopover = created
-        }
-
-        let rootView = MenuBarPopoverView(
-            preferencesController: preferencesController,
-            proxyHubViewModel: proxyHubViewModel,
-            proxySentinelViewModel: proxySentinelViewModel,
-            antigravityViewModel: antigravityViewModel,
-            onOpenMainWindow: { [weak self] in
-                self?.closePopover()
-                self?.onOpenMainWindow()
-            },
-            onOpenProxyConfig: { [weak self] in
-                self?.closePopover()
-                self?.onOpenProxyConfig()
-            }
-        )
-        let hostingController = NSHostingController(rootView: rootView)
-        hostingController.sizingOptions = .preferredContentSize
-
-        switch preferencesController.appearance {
-        case .system:
-            activePopover.appearance = nil
-        case .light:
-            activePopover.appearance = NSAppearance(named: .aqua)
-        case .dark:
-            activePopover.appearance = NSAppearance(named: .darkAqua)
-        }
-
-        activePopover.contentViewController = hostingController
-        activePopover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        installOutsideClickMonitor()
-        if preferencesController.isIOEnabled {
-            AppLogCenter.shared.debug(
-                category: .app,
-                source: "StatusBarController",
-                "Menu bar popover opened"
-            )
-        }
-    }
-
-    private func installOutsideClickMonitor() {
-        removeOutsideClickMonitor()
-        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
-            matching: [.leftMouseDown, .rightMouseDown]
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.closePopover()
-            }
-        }
-    }
-
-    private func removeOutsideClickMonitor() {
-        if let monitor = outsideClickMonitor {
-            NSEvent.removeMonitor(monitor)
-            outsideClickMonitor = nil
-        }
+    private static func monotonicNowMs() -> UInt64 {
+        DispatchTime.now().uptimeNanoseconds / 1_000_000
     }
 }
 
-private struct MenuBarPopoverView: View {
-    @Bindable var preferencesController: AppPreferencesController
-    @Bindable var proxyHubViewModel: ProxyHubViewModel
-    @Bindable var proxySentinelViewModel: ProxySentinelViewModel
-    @Bindable var antigravityViewModel: AntigravityViewModel
-    let onOpenMainWindow: () -> Void
-    let onOpenProxyConfig: () -> Void
+/// RAII wrapper ensuring `NSEvent` global monitors are always removed on explicit invalidation or deallocation.
+private final class GlobalMouseMonitorHandle {
+    private var token: Any?
 
-    @Environment(\.colorScheme) private var systemScheme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var probeRevealPhase: ProbingRevealPhase = .hidden
+    init(token: Any) {
+        self.token = token
+    }
 
-    var body: some View {
-        let effectiveScheme: ColorScheme = switch preferencesController.appearance {
-        case .system: systemScheme
-        case .light: .light
-        case .dark: .dark
-        }
-        let isDark = effectiveScheme == .dark
-        let l10n = preferencesController.l10n
-        let directLaunchSummary = Self.directLaunchPresentation(for: antigravityViewModel, l10n: l10n)
-        let alertSnap = proxySentinelViewModel.alertSnapshot
-        let activeError = antigravityViewModel.lastLaunchErrorMessage ?? proxyHubViewModel.activeErrorMessage
-        let isGateActive = antigravityViewModel.launchGateMachine.isBusy
-        let isLaunching = antigravityViewModel.processState.isLaunching
-        let isRunning = antigravityViewModel.processState.isRunning
-        let activeSweepRunID = proxySentinelViewModel.activeSweepRunID
-        let showProbeCancelLabel = probeRevealPhase.isRevealed(for: activeSweepRunID)
-        let egressLabel: String = {
-            if let egress = proxySentinelViewModel.lastEgress, let country = egress.countryCode {
-                return "\(country) · \(egress.maskedIP)"
-            }
-            return proxyHubViewModel.endpointDisplayString()
-        }()
-
-        VStack(alignment: .leading, spacing: 10) {
-            // Header: Brand mark + wordmark + static Egress pill (zero inline spinner)
-            HStack(spacing: 8) {
-                HimalayaPeakMark(style: .micro, size: 18)
-                HimalayaWordmark(fontSize: 14)
-                Spacer(minLength: 6)
-                HimalayaBadge(
-                    egressLabel,
-                    tone: Self.badgeTone(for: alertSnap.severity),
-                    leading: .dot(Self.dotTone(for: alertSnap.severity)),
-                    isLoading: false,
-                    monospaced: true
-                )
-            }
-
-            // Sentinel Alert Banner (when warning or critical)
-            if let cause = alertSnap.primaryCause,
-               (alertSnap.severity == .critical || alertSnap.severity == .warning)
-            {
-                let isCritical = alertSnap.severity == .critical
-                let bannerTint = isCritical ? HimalayaColor.statusRed(isDark) : HimalayaColor.statusAmber(isDark)
-                let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-
-                HStack(spacing: 8) {
-                    HimalayaIcon("exclamationmark.triangle.fill", size: 12)
-                        .foregroundStyle(bannerTint)
-                        .accessibilityHidden(true)
-                    Text(l10n.sentinelAlertBannerTitle(for: cause))
-                        .font(.system(size: 11.5, weight: .semibold))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .lineLimit(2)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
-                .padding(.horizontal, 10)
-                .padding(.vertical, 8)
-                .background(bannerTint.opacity(isDark ? 0.16 : 0.10), in: shape)
-                .overlay(shape.strokeBorder(bannerTint.opacity(0.42), lineWidth: 1))
-            }
-
-            HimalayaRowDivider()
-
-            // Compact 2x2 Dynamic Enabled Targets Grid (first 4 enabled targets, zero inline probing icons)
-            let topTargets = Array(proxySentinelViewModel.enabledTargets.prefix(4))
-            if !topTargets.isEmpty {
-                VStack(spacing: 6) {
-                    HStack(spacing: 6) {
-                        menuBarTargetCell(topTargets[0], l10n: l10n, isDark: isDark)
-                        if topTargets.count > 1 {
-                            menuBarTargetCell(topTargets[1], l10n: l10n, isDark: isDark)
-                        }
-                    }
-                    if topTargets.count > 2 {
-                        HStack(spacing: 6) {
-                            menuBarTargetCell(topTargets[2], l10n: l10n, isDark: isDark)
-                            if topTargets.count > 3 {
-                                menuBarTargetCell(topTargets[3], l10n: l10n, isDark: isDark)
-                            }
-                        }
-                    }
-                }
-            }
-
-            // Single-line Honest IPv6 + Timezone + Direct Launch Summary
-            VStack(alignment: .leading, spacing: 6) {
-                HStack(spacing: 8) {
-                    Text(verbatim: Self.ipv6CompactLabel(proxySentinelViewModel.leakTruthState.ipv6, l10n: l10n))
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(Self.ipv6CompactColor(proxySentinelViewModel.leakTruthState.ipv6, isDark: isDark))
-                        .lineLimit(1)
-                    Spacer(minLength: 6)
-                    Text(verbatim: Self.timezoneCompactLabel(proxySentinelViewModel.timezoneReport, l10n: l10n))
-                        .font(.system(size: 11, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                        .lineLimit(1)
-                }
-
-                MenuBarStatusRow(
-                    label: l10n.menuBarAntigravityTitle,
-                    value: directLaunchSummary.label,
-                    badgeTone: directLaunchSummary.tone,
-                    dotTone: directLaunchSummary.dotTone,
-                    monospaced: directLaunchSummary.monospaced,
-                    isDark: isDark
-                )
-            }
-
-            if let activeError, !activeError.isEmpty {
-                let isRetrying = antigravityViewModel.lastLaunchErrorMessage != nil
-                    ? (antigravityViewModel.isBusy || isRunning)
-                    : proxySentinelViewModel.isSweeping
-                HimalayaErrorCardView(
-                    summary: activeError,
-                    copyHelpText: l10n.copyError,
-                    retryTitle: l10n.retry,
-                    isRetrying: isRetrying,
-                    onRetry: {
-                        if antigravityViewModel.lastLaunchErrorMessage != nil {
-                            antigravityViewModel.toggleLaunch(l10n: l10n)
-                        } else {
-                            proxySentinelViewModel.toggleSweep(l10n: l10n)
-                        }
-                    }
-                )
-            }
-
-            HimalayaRowDivider()
-
-            // Primary quick action row: Width-Locked Probe/Cancel + Launch/Cancel Antigravity
-            HStack(spacing: 8) {
-                MenuBarProbeActionButton(
-                    testLabel: l10n.menuBarTestProxy,
-                    cancelLabel: l10n.cancel,
-                    confirmedLabel: l10n.sentinelSweepCompletedShort,
-                    isProbing: proxySentinelViewModel.isSweeping,
-                    isCancelingMode: showProbeCancelLabel,
-                    isConfirmed: proxySentinelViewModel.confirmBadge == .sweep && !proxySentinelViewModel.isSweeping,
-                    isDisabled: false
-                ) {
-                    proxySentinelViewModel.toggleSweep(l10n: l10n)
-                }
-
-                if isGateActive {
-                    HimalayaDestructiveButton(
-                        l10n.cancelLaunchAntigravity,
-                        systemImage: "xmark",
-                        prominence: .subtle,
-                        fullWidth: true
-                    ) {
-                        antigravityViewModel.cancelLaunch()
-                    }
-                } else {
-                    let primaryTitle = isRunning
-                        ? l10n.agRunning
-                        : (isLaunching ? l10n.agLaunching : l10n.launchAntigravity)
-                    let primaryIcon = isRunning ? "checkmark" : "play.fill"
-                    let primaryDisabled = antigravityViewModel.discoveredApps.isEmpty
-                        || antigravityViewModel.isRunningDiagnostics
-                        || isRunning
-                        || isLaunching
-                        || antigravityViewModel.isInstallingHomebrew
-
-                    HimalayaPrimaryButton(
-                        primaryTitle,
-                        systemImage: primaryIcon,
-                        size: .standard,
-                        isLoading: isLaunching,
-                        isDisabled: primaryDisabled,
-                        fullWidth: true
-                    ) {
-                        antigravityViewModel.toggleLaunch(l10n: l10n)
-                    }
-                }
-            }
-
-            HStack(spacing: 8) {
-                HimalayaSecondaryButton(
-                    l10n.sentinelConfigureProxy,
-                    systemImage: "slider.horizontal.3",
-                    fullWidth: true
-                ) {
-                    onOpenProxyConfig()
-                }
-                HimalayaSecondaryButton(
-                    l10n.openHimalaya,
-                    systemImage: "macwindow",
-                    fullWidth: true
-                ) {
-                    onOpenMainWindow()
-                }
-                HimalayaIconButton(
-                    systemImage: "power",
-                    helpText: l10n.quitHimalaya
-                ) {
-                    NSApp.terminate(nil)
-                }
-            }
-        }
-        .padding(14)
-        .frame(width: 344)
-        .preferredColorScheme(preferencesController.preferredColorScheme)
-        .environment(
-            \.himalayaTheme,
-            HimalayaTheme(
-                palette: preferencesController.palette,
-                colorScheme: effectiveScheme
-            )
-        )
-        .task(id: activeSweepRunID) {
-            await updateProbeRevealPhase(for: activeSweepRunID)
+    func invalidate() {
+        if let token {
+            NSEvent.removeMonitor(token)
+            self.token = nil
         }
     }
 
-    @ViewBuilder
-    private func menuBarTargetCell(_ target: ProbeTarget, l10n: L10n, isDark: Bool) -> some View {
-        let sample = proxySentinelViewModel.latestSampleByTargetID[target.id]
-        let isProbing = proxySentinelViewModel.isProbingTarget(target.id)
-        let dotColor: Color = switch sample?.status {
-        case .ok: HimalayaColor.statusGreen(isDark)
-        case .highLatency: HimalayaColor.statusAmber(isDark)
-        case .restricted, .unreachable: HimalayaColor.statusRed(isDark)
-        case .none: HimalayaColor.textTertiary(isDark)
+    deinit {
+        if let token {
+            NSEvent.removeMonitor(token)
         }
-        let valueText: String = {
-            guard let sample else { return "—" }
-            switch sample.status {
-            case .ok, .highLatency:
-                return sample.latencyMs.map { "\($0) ms" } ?? "— ms"
-            case .restricted:
-                return l10n.sentinelStatusRestricted
-            case .unreachable:
-                return l10n.sentinelStatusUnreachable
-            }
-        }()
-
-        HStack(spacing: 6) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6.5, height: 6.5)
-
-            Text(verbatim: target.name)
-                .font(.system(size: 11.5, weight: .medium))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 4)
-
-            Text(verbatim: valueText)
-                .font(.system(size: 11, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(sample?.status == .ok || sample == nil ? HimalayaColor.textSecondary(isDark) : dotColor)
-                .opacity(isProbing ? 0.42 : 1.0)
-                .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isProbing)
-                .lineLimit(1)
-        }
-        .padding(.horizontal, 8)
-        .frame(height: 28)
-        .frame(maxWidth: .infinity)
-        .background(
-            HimalayaColor.segmentedTrack(isDark),
-            in: RoundedRectangle(cornerRadius: 7, style: .continuous)
-        )
-    }
-
-    private func updateProbeRevealPhase(for taskID: UInt64) async {
-        guard taskID != 0 else {
-            probeRevealPhase = .hidden
-            return
-        }
-        probeRevealPhase = .waiting(taskID: taskID)
-        do {
-            try await Task.sleep(for: .milliseconds(150))
-        } catch {
-            return
-        }
-        if !Task.isCancelled && proxySentinelViewModel.activeSweepRunID == taskID {
-            probeRevealPhase = .revealed(taskID: taskID)
-        }
-    }
-
-    private static func ipv6CompactLabel(_ status: IPv6LeakStatus, l10n: L10n) -> String {
-        "IPv6: \(l10n.sentinelLeakIPv6StatusTitle(status))"
-    }
-
-    private static func ipv6CompactColor(_ status: IPv6LeakStatus, isDark: Bool) -> Color {
-        switch status {
-        case .leaked:
-            return HimalayaColor.statusRed(isDark)
-        case .localInterfaceExposed, .inconclusive:
-            return HimalayaColor.statusAmber(isDark)
-        case .verifiedClean:
-            return HimalayaColor.statusGreen(isDark)
-        case .untested, .passiveNoLocalIPv6, .unavailable:
-            return HimalayaColor.textSecondary(isDark)
-        }
-    }
-
-    private static func timezoneCompactLabel(_ tz: TimezoneAlignmentReport, l10n: L10n) -> String {
-        switch tz.status {
-        case .untested: return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneUntested)"
-        case .unavailable: return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneUnavailable)"
-        case .aligned: return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneAligned)"
-        case .mismatched(let h): return "\(l10n.sentinelTimezoneTileTitle): \(l10n.sentinelTimezoneDeltaBadge(hours: h))"
-        }
-    }
-
-    private static func badgeTone(for severity: ProxySentinelSeverity) -> HimalayaBadgeTone {
-        switch severity {
-        case .healthy: return .green
-        case .warning: return .amber
-        case .critical: return .red
-        case .neutral: return .neutral
-        }
-    }
-
-    private static func dotTone(for severity: ProxySentinelSeverity) -> StatusDotTone {
-        switch severity {
-        case .healthy: return .green
-        case .warning: return .amber
-        case .critical: return .red
-        case .neutral: return .neutral
-        }
-    }
-
-    private static func directLaunchPresentation(
-        for viewModel: AntigravityViewModel,
-        l10n: L10n
-    ) -> (label: String, tone: HimalayaBadgeTone, dotTone: StatusDotTone, monospaced: Bool) {
-        if viewModel.discoveredApps.isEmpty {
-            return (l10n.menuBarAntigravityNotInstalled, .amber, .amber, false)
-        }
-        switch viewModel.processState {
-        case .running(let pid):
-            return (l10n.menuBarAntigravityRunning(pid: pid), .green, .green, true)
-        case .launching:
-            return (l10n.menuBarAntigravityLaunching, .accent, .neutral, false)
-        case .notRunning:
-            return (l10n.menuBarAntigravityNotRunning, .neutral, .neutral, false)
-        }
-    }
-}
-
-private struct MenuBarStatusRow: View {
-    let label: String
-    let value: String
-    let badgeTone: HimalayaBadgeTone
-    let dotTone: StatusDotTone
-    var isLoading: Bool = false
-    let monospaced: Bool
-    let isDark: Bool
-
-    var body: some View {
-        HStack(spacing: 8) {
-            Text(label)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                .lineLimit(1)
-
-            Spacer(minLength: 6)
-
-            HimalayaBadge(
-                value,
-                tone: badgeTone,
-                leading: .dot(dotTone),
-                isLoading: isLoading,
-                monospaced: monospaced
-            )
-        }
-        .frame(minHeight: 26)
-    }
-}
-
-/// Width-locked 34pt menu bar Test / Cancel / Confirmed button aligned with `SentinelSweepActionButton`.
-/// Never disabled while sweeping so clicking immediately cancels.
-private struct MenuBarProbeActionButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let testLabel: String
-    let cancelLabel: String
-    let confirmedLabel: String
-    let isProbing: Bool
-    let isCancelingMode: Bool
-    let isConfirmed: Bool
-    let isDisabled: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
-
-    var body: some View {
-        let isDark = colorScheme == .dark
-        let increasedContrast = colorSchemeContrast == .increased
-        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
-        let green = HimalayaColor.statusGreen(isDark)
-        let red = HimalayaColor.statusRed(isDark)
-        let effectiveHovered = isHovered && !isDisabled
-        let iconName = isCancelingMode ? "xmark" : "bolt"
-        let liveLabel: String = if isCancelingMode {
-            cancelLabel
-        } else if isConfirmed && !isProbing {
-            confirmedLabel
-        } else {
-            testLabel
-        }
-        let textColor: Color = if isCancelingMode {
-            red
-        } else if isConfirmed && !isProbing {
-            green
-        } else {
-            HimalayaColor.textPrimary(isDark)
-        }
-
-        Button(action: triggerAction) {
-            HStack(spacing: 0) {
-                LeadingIndicatorSlot(
-                    idleContent: .symbol(
-                        name: iconName,
-                        size: 12,
-                        color: isCancelingMode ? red : HimalayaColor.textSecondary(isDark)
-                    ),
-                    isLoading: isProbing && !isCancelingMode,
-                    isConfirmed: isConfirmed && !isProbing && !isCancelingMode,
-                    checkmarkSize: 12,
-                    checkmarkColor: green,
-                    spinnerTint: HimalayaColor.textSecondary(isDark),
-                    trailingSpacing: 6
-                )
-
-                ZStack {
-                    Text(testLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(cancelLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(confirmedLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(liveLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(textColor)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
-            }
-            .padding(.horizontal, 12)
-            .frame(height: HimalayaControlHeight.standard)
-            .background(
-                isCancelingMode
-                    ? red.opacity(effectiveHovered ? (isDark ? 0.22 : 0.15) : (isDark ? 0.14 : 0.09))
-                    : (effectiveHovered
-                        ? HimalayaColor.controlSurfaceHover(isDark)
-                        : HimalayaColor.controlSurface(isDark)),
-                in: shape
-            )
-            .overlay(
-                ZStack {
-                    shape.strokeBorder(
-                        isCancelingMode
-                            ? red.opacity(0.36)
-                            : (isConfirmed && !isProbing
-                                ? green.opacity(0.65)
-                                : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)),
-                        lineWidth: 1
-                    )
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
-            )
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .disabled(isDisabled)
-        .opacity(isDisabled ? HimalayaOpacity.disabled : 1.0)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
-        .onHover { hovering in
-            guard !isDisabled else {
-                isHovered = false
-                return
-            }
-            isHovered = hovering
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
-    }
-
-    private func triggerAction() {
-        HimalayaHaptics.tap()
-        action()
     }
 }
