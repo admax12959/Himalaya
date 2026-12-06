@@ -2384,7 +2384,7 @@ struct ViewModelBehaviorTests {
                 conversationID: "sub-1",
                 stepIndex: 1,
                 timestamp: anchor.addingTimeInterval(-1_800),
-                rawModelID: "claude-opus-4-6-thinking",
+                rawModelID: "claude-opus-4-6-high",
                 displayLabel: "Claude Opus 4.6",
                 inputTokens: 30_000,
                 outputTokens: 3_500,
@@ -2394,6 +2394,7 @@ struct ViewModelBehaviorTests {
             )
         ]
 
+        let snapshotTurns = turns
         let vm = UsageViewModel(
             enableIO: true,
             collector: AntigravityUsageCollector(roots: [], cacheFileURL: nil),
@@ -2401,7 +2402,7 @@ struct ViewModelBehaviorTests {
             overrideReferenceDate: anchor,
             collectOverride: { _ in
                 UsageCollectionResult(
-                    turns: turns,
+                    turns: snapshotTurns,
                     scannedDatabases: 1,
                     scannedTranscripts: 0,
                     skippedBusyDatabases: 0,
@@ -2556,6 +2557,7 @@ struct ViewModelBehaviorTests {
             )
         ]
 
+        let snapshotTurns = turns
         let vm = UsageViewModel(
             enableIO: true,
             collector: AntigravityUsageCollector(roots: [], cacheFileURL: nil),
@@ -2563,7 +2565,7 @@ struct ViewModelBehaviorTests {
             overrideReferenceDate: anchor,
             collectOverride: { _ in
                 UsageCollectionResult(
-                    turns: turns,
+                    turns: snapshotTurns,
                     scannedDatabases: 1,
                     scannedTranscripts: 0,
                     skippedBusyDatabases: 0,
@@ -3217,5 +3219,582 @@ struct ViewModelBehaviorTests {
                 #expect(!trimmed.contains("NSDecimalNumber("), "\(file.lastPathComponent) must not allocate NSDecimalNumber")
             }
         }
+    }
+
+    // MARK: - 11. Step 2.D Hardening: Cache Isolation, Debounced Search, Multi-Dim Scope, Custom Date, Hitstop, B9 & 25k Stress
+
+    private func makeLocalDate(
+        year: Int,
+        month: Int,
+        day: Int,
+        hour: Int,
+        minute: Int = 0,
+        calendar: Calendar = .current
+    ) throws -> Date {
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.timeZone = calendar.timeZone
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        comps.hour = hour
+        comps.minute = minute
+        comps.second = 0
+        return try #require(calendar.date(from: comps))
+    }
+
+    @MainActor
+    @Test("Equal-size disjoint custom date ranges isolate RowSnapshot, TrendSeries, PresetSnapshot, RequestQuery caches and activeTimeWindowSelection")
+    func usageCustomDateEqualCountCacheIsolation() async throws {
+        let cal = Calendar.current
+        let anchor = try makeLocalDate(year: 2026, month: 12, day: 10, hour: 18, calendar: cal)
+        let dayA1 = try makeLocalDate(year: 2026, month: 12, day: 1, hour: 10, calendar: cal)
+        let dayA2 = try makeLocalDate(year: 2026, month: 12, day: 1, hour: 11, calendar: cal)
+        let dayB1 = try makeLocalDate(year: 2026, month: 12, day: 3, hour: 14, calendar: cal)
+        let dayB2 = try makeLocalDate(year: 2026, month: 12, day: 3, hour: 15, calendar: cal)
+        let todayTurn = try makeLocalDate(year: 2026, month: 12, day: 10, hour: 12, calendar: cal)
+
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "sess-day-a",
+                stepIndex: 1,
+                timestamp: dayA1,
+                rawModelID: "claude-opus-4-6",
+                displayLabel: "Claude Opus 4.6",
+                inputTokens: 10_000,
+                outputTokens: 20_000,
+                cacheReadTokens: 0,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "sess-day-a",
+                stepIndex: 2,
+                timestamp: dayA2,
+                rawModelID: "claude-opus-4-6",
+                displayLabel: "Claude Opus 4.6",
+                inputTokens: 12_000,
+                outputTokens: 18_000,
+                cacheReadTokens: 0,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "sess-day-b",
+                stepIndex: 1,
+                timestamp: dayB1,
+                rawModelID: "gemini-2.5-pro",
+                displayLabel: "Gemini 2.5 Pro",
+                inputTokens: 2_000,
+                outputTokens: 500,
+                cacheReadTokens: 0,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "sess-day-b",
+                stepIndex: 2,
+                timestamp: dayB2,
+                rawModelID: "gemini-2.5-pro",
+                displayLabel: "Gemini 2.5 Pro",
+                inputTokens: 3_000,
+                outputTokens: 600,
+                cacheReadTokens: 0,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "sess-today",
+                stepIndex: 1,
+                timestamp: todayTurn,
+                rawModelID: "claude-sonnet-4-6",
+                displayLabel: "Claude Sonnet 4.6",
+                inputTokens: 5_000,
+                outputTokens: 1_500,
+                cacheReadTokens: 0,
+                clientSurface: .antigravity
+            )
+        ]
+
+        let vm = UsageViewModel(enableIO: false, overrideReferenceDate: anchor)
+        vm.loadSyntheticTurnsForSmoke(turns, collectedAt: anchor)
+        vm.selectActiveTab(.requests)
+        vm.selectRequestSortKey(.costDescending)
+        let l10n = L10n(.en)
+
+        let customA = try #require(UsageCustomDateRange(startDay: "2026-12-01", endDay: "2026-12-01"))
+        let customB = try #require(UsageCustomDateRange(startDay: "2026-12-03", endDay: "2026-12-03"))
+
+        vm.selectCustomDateRange(customA)
+        #expect(vm.timeWindowSelection == .custom(customA))
+        #expect(vm.snapshot.totalRequests == 2)
+        let costA = vm.heroMetrics.totalCostUSD
+        let rowsA = vm.rowSnapshots(l10n: l10n)
+        let trendA = vm.trendChartSeries(l10n: l10n)
+        let reqsA = vm.filteredRequests
+        #expect(rowsA.map(\.id) == ["claude-opus-4-6"])
+        #expect(trendA.isHourly == true)
+        #expect(trendA.points.first?.id.hasPrefix("2026-12-01T") == true)
+        #expect(reqsA.count == 2)
+        #expect(reqsA.allSatisfy { $0.turnKey.conversationID == "sess-day-a" })
+
+        // Verify lookupRequestInActiveWindow succeeds when lowerBound > 0
+        let firstKeyA = try #require(reqsA.first?.turnKey)
+        vm.pushRequestDetail(firstKeyA)
+        #expect(vm.inspectedRequest?.turnKey == firstKeyA)
+        vm.popDetail()
+
+        // Switch to equal-count disjoint custom range B
+        vm.selectCustomDateRange(customB)
+        #expect(vm.timeWindowSelection == .custom(customB))
+        #expect(vm.snapshot.totalRequests == 2)
+        let costB = vm.heroMetrics.totalCostUSD
+        let rowsB = vm.rowSnapshots(l10n: l10n)
+        let trendB = vm.trendChartSeries(l10n: l10n)
+        let reqsB = vm.filteredRequests
+        #expect(costA > costB)
+        #expect(rowsB.map(\.id) == ["gemini-2.5-pro"])
+        #expect(trendB.points.first?.id.hasPrefix("2026-12-03T") == true)
+        #expect(reqsB.count == 2)
+        #expect(reqsB.allSatisfy { $0.turnKey.conversationID == "sess-day-b" })
+
+        let firstKeyB = try #require(reqsB.first?.turnKey)
+        vm.pushRequestDetail(firstKeyB)
+        #expect(vm.inspectedRequest?.turnKey == firstKeyB)
+        vm.popDetail()
+
+        // Switch back to A -> cached hits MUST remain strictly isolated to A
+        vm.selectCustomDateRange(customA)
+        #expect(vm.heroMetrics.totalCostUSD == costA)
+        #expect(vm.rowSnapshots(l10n: l10n).map(\.id) == ["claude-opus-4-6"])
+        #expect(vm.trendChartSeries(l10n: l10n).points.first?.id.hasPrefix("2026-12-01T") == true)
+        #expect(vm.filteredRequests.allSatisfy { $0.turnKey.conversationID == "sess-day-a" })
+
+        // Switch between .today and .last24h even when both wrap the exact same 1-request prefix
+        vm.selectPresetRange(.today)
+        let todayTrend = vm.trendChartSeries(l10n: l10n)
+        #expect(todayTrend.points.first?.id == "2026-12-10T00")
+        vm.selectPresetRange(.last24h)
+        let rollingTrend = vm.trendChartSeries(l10n: l10n)
+        #expect(rollingTrend.points.first?.id != "2026-12-10T00")
+    }
+
+    @MainActor
+    @Test("UsageDebouncedSearchMachine linearizes rapid query updates, drops stale generations, and cancels cleanly on clear")
+    func usageDebouncedSearchLinearizationAndClearCancellation() async throws {
+        let anchor = try makeLocalDate(year: 2026, month: 12, day: 10, hour: 15)
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "alpha-root-conv",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-300),
+                rawModelID: "claude-opus-4-6",
+                displayLabel: "Claude Opus 4.6",
+                inputTokens: 4_000,
+                outputTokens: 600,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "beta-root-conv",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-600),
+                rawModelID: "gemini-2.5-pro",
+                displayLabel: "Gemini 2.5 Pro",
+                inputTokens: 4_000,
+                outputTokens: 600,
+                clientSurface: .antigravity
+            )
+        ]
+
+        let vm = UsageViewModel(enableIO: false, overrideReferenceDate: anchor)
+        vm.loadSyntheticTurnsForSmoke(turns, collectedAt: anchor)
+        vm.selectPresetRange(.all)
+        vm.selectActiveTab(.requests)
+        #expect(vm.filteredRequests.count == 2)
+
+        // Rapid burst: q1 -> q2; stale generation from q1 must never overwrite q2
+        vm.updateRequestSearchQuery("alpha")
+        let gen1 = try #require(vm.searchMachine.activeGeneration)
+        try await Task.sleep(for: .milliseconds(25))
+        vm.updateRequestSearchQuery("gemini")
+        let gen2 = try #require(vm.searchMachine.activeGeneration)
+        #expect(gen2 > gen1)
+
+        // Manually inject stale debounceFired(gen1) directly into FSM to prove generation immunity
+        var staleMachine = vm.searchMachine
+        let staleEffects = staleMachine.transition(.debounceFired(generation: gen1))
+        #expect(staleEffects == [.none])
+
+        let appliedQ2 = await waitUntil(timeoutMs: 2_000) {
+            vm.appliedSearchQuery == "gemini"
+        }
+        #expect(appliedQ2)
+        #expect(vm.filteredRequests.count == 1)
+        #expect(vm.filteredRequests.first?.turnKey.conversationID == "beta-root-conv")
+
+        // Type q3 then immediately clear before 150ms fires -> must stay .idle with all rows restored
+        vm.updateRequestSearchQuery("alpha")
+        #expect(vm.isSearchPending == true)
+        try await Task.sleep(for: .milliseconds(25))
+        vm.clearRequestSearch()
+        #expect(vm.searchMachine.phase == .idle)
+        #expect(vm.appliedSearchQuery.isEmpty)
+        #expect(vm.filteredRequests.count == 2)
+
+        try await Task.sleep(for: .milliseconds(220))
+        #expect(vm.searchMachine.phase == .idle)
+        #expect(vm.appliedSearchQuery.isEmpty)
+        #expect(vm.filteredRequests.count == 2)
+
+        // Immediate submit bypasses 150ms debounce
+        vm.submitRequestSearchImmediately("alpha-root-conv")
+        #expect(vm.appliedSearchQuery == "alpha-root-conv")
+        #expect(vm.filteredRequests.count == 1)
+        #expect(vm.filteredRequests.first?.turnKey.conversationID == "alpha-root-conv")
+    }
+
+    @MainActor
+    @Test("Multi-dimensional scope filters, mutual exclusions, C3 cross-window heatmap drill, resetAllFilters, and layered handleEscape")
+    func usageMultiDimScopeMutexC3DrillAndEscapeLayering() async throws {
+        let cal = Calendar.current
+        let anchor = try makeLocalDate(year: 2026, month: 12, day: 25, hour: 14, calendar: cal)
+        let oldDay = try makeLocalDate(year: 2026, month: 12, day: 2, hour: 10, calendar: cal)
+        let todayDay = try makeLocalDate(year: 2026, month: 12, day: 25, hour: 13, calendar: cal)
+
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "old-hist-conv",
+                stepIndex: 1,
+                timestamp: oldDay,
+                rawModelID: "claude-opus-4-6-high",
+                displayLabel: "Claude Opus 4.6",
+                inputTokens: 250_000,
+                outputTokens: 2_000,
+                thinkingTokens: 1_500,
+                cacheReadTokens: 0,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "old-hist-conv",
+                stepIndex: 2,
+                timestamp: oldDay.addingTimeInterval(600),
+                rawModelID: "gemini-2.5-pro",
+                displayLabel: "Gemini 2.5 Pro",
+                inputTokens: 2_000,
+                outputTokens: 500,
+                cacheReadTokens: 8_000,
+                clientSurface: .antigravityCLI
+            ),
+            RawUsageTurn(
+                conversationID: "today-conv",
+                stepIndex: 1,
+                timestamp: todayDay,
+                rawModelID: "gemini-2.5-pro",
+                displayLabel: "Gemini 2.5 Pro",
+                inputTokens: 3_000,
+                outputTokens: 500,
+                cacheReadTokens: 9_000,
+                clientSurface: .antigravityCLI
+            )
+        ]
+
+        let vm = UsageViewModel(enableIO: false, overrideReferenceDate: anchor)
+        vm.loadSyntheticTurnsForSmoke(turns, collectedAt: anchor)
+        vm.selectPresetRange(.days7)
+        vm.selectActiveTab(.overview)
+        #expect(vm.snapshot.totalRequests == 1)
+
+        // 1. Focus today bucket -> C6 focusedHeroMetrics keeps single-bucket scalar focus
+        vm.toggleFocusedBucket("2026-12-25")
+        #expect(vm.focusedBucketID == "2026-12-25")
+        #expect(vm.focusedHeroMetrics.totalRequests == 1)
+
+        // 2. C3 Scheme A cross-window calendar drill on 2026-12-02 (outside .days7)
+        // Must clear focusedBucketID, atomically switch window to single day, switch tab to .requests, and survive reconcileSnapshot!
+        vm.drillIntoHeatmapCell(.calendarDay(dayKey: "2026-12-02"))
+        #expect(vm.focusedBucketID == nil)
+        #expect(vm.timeWindowSelection == .custom(try #require(UsageCustomDateRange.singleDay("2026-12-02"))))
+        #expect(vm.heatmapDrillFilter == .calendarDay(dayKey: "2026-12-02"))
+        #expect(vm.activeTab == .requests)
+        #expect(vm.filteredRequests.count == 2)
+
+        vm.returnFromHeatmapDrill()
+        #expect(vm.heatmapDrillState == .none)
+        #expect(vm.activeTab == .overview)
+
+        // 3. C3 Scheme A cross-window 7x12 weekdayHourPair drill while in .days7 (0 matches in active 7d window -> switches to .all!)
+        vm.selectPresetRange(.days7)
+        let oldWeekday = (cal.component(.weekday, from: oldDay) + 5) % 7
+        let oldHourPair = (cal.component(.hour, from: oldDay) / 2) * 2
+        vm.drillIntoHeatmapCell(.weekdayHourPair(weekday: oldWeekday, hourPairStart: oldHourPair))
+        #expect(vm.timeWindowSelection == .preset(.all))
+        #expect(vm.heatmapDrillFilter == .weekdayHourPair(weekday: oldWeekday, hourPairStart: oldHourPair))
+        #expect(vm.filteredRequests.count == 2)
+
+        // 4. Attribution 3-way mutex + Diagnostic combination
+        vm.selectRequestAttributionFilter(.effortTier(.high))
+        #expect(vm.requestAttributionFilter == .effortTier(.high))
+        vm.selectRequestAttributionFilter(.clientSurface(.antigravity))
+        #expect(vm.requestAttributionFilter == .clientSurface(.antigravity))
+        vm.selectRequestDiagnosticFilter(.longContext)
+        #expect(vm.filteredRequests.count == 1)
+        #expect(vm.filteredRequests.first?.turnKey.conversationID == "old-hist-conv")
+
+        let l10n = L10n(.en)
+        let chips = vm.activeScopeChips(l10n: l10n)
+        #expect(chips.count == 3)
+
+        // 5. Layered Escape: pops detail first, then peels one scope layer per Esc press
+        let reqKey = try #require(vm.filteredRequests.first?.turnKey)
+        vm.pushRequestDetail(reqKey)
+        #expect(vm.detailRoute.isRoot == false)
+        #expect(vm.handleEscape() == true)
+        #expect(vm.detailRoute.isRoot == true)
+        #expect(vm.hasActiveRequestFilters == true)
+        #expect(vm.handleEscape() == true) // clears heatmapDrillState
+        #expect(vm.heatmapDrillState == .none)
+        #expect(vm.handleEscape() == true) // clears requestAttributionFilter
+        #expect(vm.requestAttributionFilter == nil)
+        #expect(vm.handleEscape() == true) // clears requestDiagnosticFilter
+        #expect(vm.hasActiveRequestFilters == false)
+        #expect(vm.activeScopeChips(l10n: l10n).isEmpty)
+        #expect(vm.handleEscape() == false)
+
+        // 6. resetAllFilters clears everything atomically
+        vm.selectRequestDiagnosticFilter(.lowCache)
+        vm.selectRequestModelFilter("claude-opus-4-6")
+        vm.resetAllFilters()
+        #expect(vm.hasActiveRequestFilters == false)
+        #expect(vm.filteredRequests.count == 3)
+    }
+
+    @MainActor
+    @Test("UsageCustomDateDraftMachine pessimistic validation blocks invalid/future dates and rolls back on cancel")
+    func usageCustomDateDraftValidationAndRollback() throws {
+        let anchor = try makeLocalDate(year: 2026, month: 12, day: 10, hour: 12)
+        let vm = UsageViewModel(enableIO: false, overrideReferenceDate: anchor)
+        vm.selectPresetRange(.days7)
+
+        vm.openCustomDateDraft()
+        #expect(vm.customDateDraftMachine.isOpen == true)
+
+        // start > end rejected cleanly
+        vm.updateCustomDateStart("2026-12-09")
+        vm.updateCustomDateEnd("2026-12-05")
+        #expect(vm.commitCustomDateDraft() == false)
+        #expect(vm.timeWindowSelection == .preset(.days7))
+        if case .editing(_, _, let validation) = vm.customDateDraft {
+            #expect(validation == .invalidStartAfterEnd)
+        } else {
+            Issue.record("Expected editing draft with .invalidStartAfterEnd")
+        }
+
+        // end > today rejected cleanly
+        vm.updateCustomDateStart("2026-12-05")
+        vm.updateCustomDateEnd("2099-01-01")
+        #expect(vm.commitCustomDateDraft() == false)
+        #expect(vm.timeWindowSelection == .preset(.days7))
+        if case .editing(_, _, let validation) = vm.customDateDraft {
+            #expect(validation == .invalidFutureDate)
+        } else {
+            Issue.record("Expected editing draft with .invalidFutureDate")
+        }
+
+        // Cancel rolls back draft and closes without modifying active time window
+        vm.cancelCustomDateDraft()
+        #expect(vm.customDateDraftMachine.isOpen == false)
+        #expect(vm.timeWindowSelection == .preset(.days7))
+
+        // Quick range commits valid range atomically
+        vm.openCustomDateDraft()
+        let quickOK = vm.applyQuickCustomDateRange(startDay: "2026-12-01", endDay: "2026-12-03")
+        #expect(quickOK == true)
+        #expect(vm.customDateDraftMachine.isOpen == false)
+        let expectedRange = try #require(UsageCustomDateRange(startDay: "2026-12-01", endDay: "2026-12-03"))
+        #expect(vm.timeWindowSelection == .custom(expectedRange))
+    }
+
+    @MainActor
+    @Test("UsageHitstopConfirmationMachine 900ms generation immunity prevents stale timer from clearing newer confirmation")
+    func usageHitstop900msGenerationImmunity() async throws {
+        let vm = UsageViewModel(enableIO: false, overrideReferenceDate: Date(timeIntervalSince1970: 1_796_200_000))
+
+        vm.triggerCopyConfirmation(.copySessionID)
+        let gen1 = try #require(vm.hitstopMachine.activeGeneration)
+        #expect(vm.isCopyConfirmed(.copySessionID) == true)
+
+        try await Task.sleep(for: .milliseconds(350))
+        vm.triggerCopyConfirmation(.copyRequestJSON)
+        let gen2 = try #require(vm.hitstopMachine.activeGeneration)
+        #expect(gen2 > gen1)
+        #expect(vm.isCopyConfirmed(.copySessionID) == false)
+        #expect(vm.isCopyConfirmed(.copyRequestJSON) == true)
+
+        // At ~950ms total, timer 1's window has elapsed, yet timer 2 still has ~300ms remaining -> MUST remain confirmed
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(vm.isCopyConfirmed(.copyRequestJSON) == true)
+        #expect(vm.hitstopMachine.activeGeneration == gen2)
+
+        // Wait for timer 2 to settle back to .idle
+        let settled = await waitUntil(timeoutMs: 1_500) {
+            !vm.hitstopMachine.isConfirmed
+        }
+        #expect(settled)
+        #expect(vm.isCopyConfirmed(.copyRequestJSON) == false)
+    }
+
+    @MainActor
+    @Test("8-entry returnTab restoration and B9 Card 5 native speed/ttft passthrough vs fail-closed JSONL nil")
+    func usageEntryReturnTabRestorationAndB9SpeedPassThrough() throws {
+        let anchor = try makeLocalDate(year: 2026, month: 12, day: 10, hour: 16)
+        let metadata: [String: UsageConversationMetadata] = [
+            "root-b9": UsageConversationMetadata(
+                conversationID: "root-b9",
+                title: "B9 Timing Session",
+                workspaceURI: "file:///workspace/Himalaya",
+                parentConversationID: nil,
+                nestingDepth: 0,
+                clientSurface: .antigravity
+            )
+        ]
+        let turns: [RawUsageTurn] = [
+            RawUsageTurn(
+                conversationID: "root-b9",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-120),
+                rawModelID: "claude-opus-4-6",
+                displayLabel: "Claude Opus 4.6",
+                inputTokens: 5_000,
+                outputTokens: 80,
+                ttftMs: 420,
+                streamingMs: 1_000,
+                hasNativeTiming: true,
+                source: .sqliteProtobuf,
+                clientSurface: .antigravity
+            ),
+            RawUsageTurn(
+                conversationID: "root-b9",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-60),
+                rawModelID: "claude-opus-4-6",
+                displayLabel: "Claude Opus 4.6",
+                inputTokens: 6_000,
+                outputTokens: 120,
+                hasNativeTiming: false,
+                source: .transcriptJSONL,
+                clientSurface: .antigravityCLI
+            )
+        ]
+
+        let vm = UsageViewModel(enableIO: false, overrideReferenceDate: anchor)
+        vm.loadSyntheticTurnsForSmoke(turns, conversationMetadata: metadata, collectedAt: anchor)
+        let l10n = L10n(.en)
+
+        // Entry from .overview -> session detail -> pop restores .overview
+        vm.selectActiveTab(.overview)
+        vm.pushSessionDetail("root-b9")
+        #expect(vm.detailRoute.returnTab == .overview)
+
+        let detailSnap = try #require(vm.sessionDetailViewSnapshot(l10n: l10n))
+        let nativeStep = try #require(detailSnap.topSteps.first(where: { $0.stepIndex == 1 }))
+        let jsonlStep = try #require(detailSnap.topSteps.first(where: { $0.stepIndex == 2 }))
+        #expect(nativeStep.primaryTokensPerSecond != nil)
+        #expect(nativeStep.ttftMs == 420)
+        #expect(nativeStep.primarySpeedText != "—")
+        #expect(nativeStep.ttftText == UsageViewModel.formatExactSeconds(420))
+        #expect(jsonlStep.primaryTokensPerSecond == nil)
+        #expect(jsonlStep.ttftMs == nil)
+        #expect(jsonlStep.primarySpeedText == "—")
+        #expect(jsonlStep.ttftText == "—")
+
+        vm.popDetail()
+        #expect(vm.detailRoute.isRoot)
+        #expect(vm.activeTab == .overview)
+
+        // Entry via attribution drill -> .requests -> pushRequestDetail -> pop restores .requests
+        vm.drillIntoAttributionRequests(.modelFamily("claude-opus-4-6"))
+        #expect(vm.activeTab == .requests)
+        let targetKey = try #require(vm.filteredRequests.first?.turnKey)
+        vm.pushRequestDetail(targetKey)
+        #expect(vm.detailRoute.returnTab == .requests)
+        vm.popDetail()
+        #expect(vm.activeTab == .requests)
+    }
+
+    @MainActor
+    @Test("25,000-request concurrency stress test linearizes window switches, diagnostic filters, and attribution filters without stale state")
+    func usage25kConcurrencyStressLinearization() async throws {
+        let anchor = try makeLocalDate(year: 2026, month: 12, day: 20, hour: 18)
+        let models = [
+            "claude-opus-4-6-thinking",
+            "claude-sonnet-4-6",
+            "gemini-2.5-pro",
+            "gpt-4.1"
+        ]
+        var turns: [RawUsageTurn] = []
+        turns.reserveCapacity(25_000)
+        for idx in 0..<25_000 {
+            let secondsAgo = TimeInterval(idx % (14 * 86_400))
+            let isLowCache = (idx % 5 == 0)
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "stress-conv-\(idx % 250)",
+                    stepIndex: (idx / 250) + 1,
+                    timestamp: anchor.addingTimeInterval(-secondsAgo),
+                    rawModelID: models[idx % models.count],
+                    displayLabel: nil,
+                    inputTokens: isLowCache ? 4_000 : 1_000,
+                    outputTokens: 300,
+                    thinkingTokens: (idx % 3 == 0) ? 450 : nil,
+                    cacheReadTokens: isLowCache ? 500 : 8_000,
+                    clientSurface: .antigravity
+                )
+            )
+        }
+
+        let snapshotTurns = turns
+        let vm = UsageViewModel(
+            enableIO: true,
+            collector: AntigravityUsageCollector(roots: [], cacheFileURL: nil),
+            pricingService: ModelPricingService(cacheDirectory: nil),
+            overrideReferenceDate: anchor,
+            collectOverride: { _ in
+                UsageCollectionResult(
+                    turns: snapshotTurns,
+                    scannedDatabases: 1,
+                    scannedTranscripts: 0,
+                    skippedBusyDatabases: 0,
+                    cacheHits: 0,
+                    collectedAt: anchor,
+                    contentRevision: 99,
+                    conversationMetadata: [:]
+                )
+            }
+        )
+        vm.selectActiveTab(.requests)
+        vm.manualRescan()
+
+        let initialReady = await waitUntil(timeoutMs: 8_000) {
+            vm.snapshot.totalRequests > 0 && !vm.hasPendingAsyncWorkForSmoke && vm.requestQueryState == .synchronized
+        }
+        #expect(initialReady)
+
+        // Rapid burst of concurrent window + diagnostic + attribution switches
+        let customMid = try #require(UsageCustomDateRange(startDay: "2026-12-10", endDay: "2026-12-12"))
+        vm.selectTimeWindow(.preset(.last24h))
+        vm.selectRequestDiagnosticFilter(.longContext)
+        vm.selectTimeWindow(.custom(customMid))
+        vm.selectRequestAttributionFilter(.modelFamily("claude-opus-4-6"))
+        vm.selectTimeWindow(.preset(.all))
+        vm.selectRequestDiagnosticFilter(.lowCache)
+        vm.selectRequestAttributionFilter(nil)
+
+        let settled = await waitUntil(timeoutMs: 8_000) {
+            !vm.hasPendingAsyncWorkForSmoke
+                && vm.requestQueryState == .synchronized
+                && vm.snapshot.totalRequests == 25_000
+        }
+        #expect(settled)
+        #expect(vm.timeWindowSelection == .preset(.all))
+        #expect(vm.requestDiagnosticFilter == .lowCache)
+        #expect(vm.requestAttributionFilter == nil)
+        #expect(vm.filteredRequests.count == 5_000)
+        #expect(vm.filteredRequests.allSatisfy { UsageDiagnosticThresholds.isLowCache(cacheHitRate: $0.cacheHitRate) })
     }
 }

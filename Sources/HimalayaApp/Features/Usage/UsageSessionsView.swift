@@ -19,7 +19,7 @@ internal struct UsageSessionsTabContentView: View {
         let viewSnapshot = viewModel.sessionsViewSnapshot(l10n: l10n, maxInlineSubagents: Self.maxInlineSubagents)
         let summary = viewSnapshot.summary
         let rows = viewSnapshot.rows
-        let compact = rowLayout.isCompact
+        let compact = rowLayout != .regular
         let hasWorkspaceFilter = viewModel.workspaceFilterState.isFiltered
         let isBucketFocused = viewModel.focusedBucketID != nil
         let hasActiveFilters = hasWorkspaceFilter || isBucketFocused || viewModel.hasActiveScopeFilters
@@ -126,15 +126,18 @@ internal struct UsageSessionsTabContentView: View {
                     .padding(.horizontal, 4)
                     .padding(.vertical, 4)
                     .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-                    .onGeometryChange(for: CGFloat.self) { proxy in
-                        proxy.size.width
-                    } action: { width in
-                        guard width > 0 else { return }
-                        let nextLayout = UsageCompactRowLayoutMachine.next(from: rowLayout, width: Double(width))
-                        if rowLayout != nextLayout {
-                            rowLayout = nextLayout
-                        }
-                    }
+                    .background(
+                        Color.clear
+                            .onGeometryChange(for: CGFloat.self) { proxy in
+                                proxy.size.width
+                            } action: { width in
+                                guard width > 0 else { return }
+                                let nextLayout = UsageCompactRowLayoutMachine.next(from: rowLayout, width: Double(width))
+                                if rowLayout != nextLayout {
+                                    rowLayout = nextLayout
+                                }
+                            }
+                    )
                 }
             }
         }

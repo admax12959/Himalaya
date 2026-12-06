@@ -779,6 +779,7 @@ internal struct UsageQuietTimeRangeStrip: View {
 
     @State private var activePopover: UsageHeaderPopover = .none
     @State private var barLayout: UsageControlBarLayoutMachine = .unmeasured
+    @State private var narrowLayout: UsageHeroGridLayoutMachine = .unmeasured
 
     private var customRangeButtonTitle: String {
         if let custom = viewModel.customDateRange {
@@ -794,76 +795,134 @@ internal struct UsageQuietTimeRangeStrip: View {
         let selectedPreset = viewModel.selectedPresetSelection
         let isCustomActive = viewModel.customDateRange != nil
         let isCompactChips = barLayout.isTwoRows
+        let isWrappedRange = narrowLayout.isTwoByTwo
         let chips = viewModel.activeScopeChips(l10n: l10n)
         let chipPadding: CGFloat = isCompactChips ? 6 : 9
 
-        VStack(alignment: .leading, spacing: 6) {
-            HStack(spacing: 4) {
-                UsageQuietPresetButton(
-                    title: l10n.usageRangePresetLabel(.today),
-                    isSelected: selectedPreset == .today,
-                    horizontalPadding: chipPadding,
-                    isDark: isDark,
-                    action: { viewModel.selectPresetRange(.today) }
-                )
-                UsageQuietPresetButton(
-                    title: l10n.usageRangePresetLabel(.last24h),
-                    isSelected: selectedPreset == .last24h,
-                    horizontalPadding: chipPadding,
-                    isDark: isDark,
-                    action: { viewModel.selectPresetRange(.last24h) }
-                )
-                UsageQuietPresetButton(
-                    title: l10n.usageRangePresetLabel(.days7),
-                    isSelected: selectedPreset == .days7,
-                    horizontalPadding: chipPadding,
-                    isDark: isDark,
-                    action: { viewModel.selectPresetRange(.days7) }
-                )
-                UsageQuietPresetButton(
-                    title: l10n.usageRangePresetLabel(.days14),
-                    isSelected: selectedPreset == .days14,
-                    horizontalPadding: chipPadding,
-                    isDark: isDark,
-                    action: { viewModel.selectPresetRange(.days14) }
-                )
-                UsageQuietPresetButton(
-                    title: l10n.usageRangePresetLabel(.days30),
-                    isSelected: selectedPreset == .days30,
-                    horizontalPadding: chipPadding,
-                    isDark: isDark,
-                    action: { viewModel.selectPresetRange(.days30) }
-                )
-                UsageQuietPresetButton(
-                    title: l10n.usageRangePresetLabel(.all),
-                    isSelected: selectedPreset == .all,
-                    horizontalPadding: chipPadding,
-                    isDark: isDark,
-                    action: { viewModel.selectPresetRange(.all) }
-                )
-
-                UsageCustomRangeTriggerButton(
-                    title: customRangeButtonTitle,
-                    isSelected: isCustomActive || activePopover == .customDate,
-                    horizontalPadding: chipPadding,
-                    accent: theme.accent,
-                    isDark: isDark,
-                    helpText: l10n.usageCustomDatePopoverTitle,
-                    action: {
-                        if activePopover == .customDate {
-                            viewModel.cancelCustomDateDraft()
-                            activePopover = .none
-                        } else {
-                            viewModel.openCustomDateDraft()
-                            activePopover = .customDate
-                        }
-                    }
-                )
-                .popover(isPresented: $activePopover.isCustomDatePresented, arrowEdge: .bottom) {
-                    UsageCustomDatePopoverCard(viewModel: viewModel, l10n: l10n)
+        let customTriggerButton = UsageCustomRangeTriggerButton(
+            title: customRangeButtonTitle,
+            isSelected: isCustomActive || activePopover == .customDate,
+            horizontalPadding: chipPadding,
+            accent: theme.accent,
+            isDark: isDark,
+            helpText: l10n.usageCustomDatePopoverTitle,
+            action: {
+                if activePopover == .customDate {
+                    viewModel.cancelCustomDateDraft()
+                    activePopover = .none
+                } else {
+                    viewModel.openCustomDateDraft()
+                    activePopover = .customDate
                 }
+            }
+        )
+        .popover(isPresented: $activePopover.isCustomDatePresented, arrowEdge: .bottom) {
+            UsageCustomDatePopoverCard(viewModel: viewModel, l10n: l10n)
+        }
 
-                Spacer(minLength: 0)
+        VStack(alignment: .leading, spacing: 6) {
+            if isWrappedRange {
+                VStack(alignment: .leading, spacing: 4) {
+                    HStack(spacing: 4) {
+                        UsageQuietPresetButton(
+                            title: l10n.usageRangePresetLabel(.today),
+                            isSelected: selectedPreset == .today,
+                            horizontalPadding: chipPadding,
+                            isDark: isDark,
+                            action: { viewModel.selectPresetRange(.today) }
+                        )
+                        UsageQuietPresetButton(
+                            title: l10n.usageRangePresetLabel(.last24h),
+                            isSelected: selectedPreset == .last24h,
+                            horizontalPadding: chipPadding,
+                            isDark: isDark,
+                            action: { viewModel.selectPresetRange(.last24h) }
+                        )
+                        UsageQuietPresetButton(
+                            title: l10n.usageRangePresetLabel(.days7),
+                            isSelected: selectedPreset == .days7,
+                            horizontalPadding: chipPadding,
+                            isDark: isDark,
+                            action: { viewModel.selectPresetRange(.days7) }
+                        )
+                        UsageQuietPresetButton(
+                            title: l10n.usageRangePresetLabel(.days14),
+                            isSelected: selectedPreset == .days14,
+                            horizontalPadding: chipPadding,
+                            isDark: isDark,
+                            action: { viewModel.selectPresetRange(.days14) }
+                        )
+                        UsageQuietPresetButton(
+                            title: l10n.usageRangePresetLabel(.days30),
+                            isSelected: selectedPreset == .days30,
+                            horizontalPadding: chipPadding,
+                            isDark: isDark,
+                            action: { viewModel.selectPresetRange(.days30) }
+                        )
+                        Spacer(minLength: 0)
+                    }
+
+                    HStack(spacing: 4) {
+                        UsageQuietPresetButton(
+                            title: l10n.usageRangePresetLabel(.all),
+                            isSelected: selectedPreset == .all,
+                            horizontalPadding: chipPadding,
+                            isDark: isDark,
+                            action: { viewModel.selectPresetRange(.all) }
+                        )
+                        customTriggerButton
+                        Spacer(minLength: 0)
+                    }
+                }
+            } else {
+                HStack(spacing: 4) {
+                    UsageQuietPresetButton(
+                        title: l10n.usageRangePresetLabel(.today),
+                        isSelected: selectedPreset == .today,
+                        horizontalPadding: chipPadding,
+                        isDark: isDark,
+                        action: { viewModel.selectPresetRange(.today) }
+                    )
+                    UsageQuietPresetButton(
+                        title: l10n.usageRangePresetLabel(.last24h),
+                        isSelected: selectedPreset == .last24h,
+                        horizontalPadding: chipPadding,
+                        isDark: isDark,
+                        action: { viewModel.selectPresetRange(.last24h) }
+                    )
+                    UsageQuietPresetButton(
+                        title: l10n.usageRangePresetLabel(.days7),
+                        isSelected: selectedPreset == .days7,
+                        horizontalPadding: chipPadding,
+                        isDark: isDark,
+                        action: { viewModel.selectPresetRange(.days7) }
+                    )
+                    UsageQuietPresetButton(
+                        title: l10n.usageRangePresetLabel(.days14),
+                        isSelected: selectedPreset == .days14,
+                        horizontalPadding: chipPadding,
+                        isDark: isDark,
+                        action: { viewModel.selectPresetRange(.days14) }
+                    )
+                    UsageQuietPresetButton(
+                        title: l10n.usageRangePresetLabel(.days30),
+                        isSelected: selectedPreset == .days30,
+                        horizontalPadding: chipPadding,
+                        isDark: isDark,
+                        action: { viewModel.selectPresetRange(.days30) }
+                    )
+                    UsageQuietPresetButton(
+                        title: l10n.usageRangePresetLabel(.all),
+                        isSelected: selectedPreset == .all,
+                        horizontalPadding: chipPadding,
+                        isDark: isDark,
+                        action: { viewModel.selectPresetRange(.all) }
+                    )
+
+                    customTriggerButton
+
+                    Spacer(minLength: 0)
+                }
             }
 
             if !chips.isEmpty {
@@ -881,17 +940,24 @@ internal struct UsageQuietTimeRangeStrip: View {
                 )
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: chips.count)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            guard width > 0 else { return }
-            let next = UsageControlBarLayoutMachine.next(from: barLayout, width: Double(width))
-            if barLayout != next {
-                barLayout = next
-            }
-        }
+        .background(
+            Color.clear
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { width in
+                    guard width > 0 else { return }
+                    let next = UsageControlBarLayoutMachine.next(from: barLayout, width: Double(width))
+                    if barLayout != next {
+                        barLayout = next
+                    }
+                    let nextNarrow = UsageHeroGridLayoutMachine.next(from: narrowLayout, width: Double(width))
+                    if narrowLayout != nextNarrow {
+                        narrowLayout = nextNarrow
+                    }
+                }
+        )
         .onChange(of: viewModel.customDateDraft) { _, newDraft in
             if !newDraft.isOpen && activePopover == .customDate {
                 activePopover = .none

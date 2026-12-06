@@ -1907,10 +1907,12 @@ internal struct UsageRequestToolbarView: View {
     let isDark: Bool
 
     @State private var toolbarLayout: UsageTabToolbarLayoutMachine = .unmeasured
+    @State private var filterWrapLayout: UsageHeroGridLayoutMachine = .unmeasured
 
     var body: some View {
         let selectedFilter = viewModel.requestDiagnosticFilter
         let drillState = viewModel.heatmapDrillState
+        let isFilterWrapped = filterWrapLayout.isTwoByTwo
         let selectFilter: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void = { filter in
             viewModel.selectRequestDiagnosticFilter(filter)
         }
@@ -1918,25 +1920,48 @@ internal struct UsageRequestToolbarView: View {
         ZStack(alignment: .leading) {
             if toolbarLayout.isTwoRows {
                 VStack(alignment: .leading, spacing: 8) {
-                    HStack(spacing: 8) {
-                        if case .active(let filter, let returnTab) = drillState {
-                            UsageHeatmapDrillReturnButton(
-                                title: l10n.usageDetailBackButtonLabel(returnTab),
-                                helpText: l10n.usageHeatmapDrillChipLabel(filter),
-                                isDark: isDark
-                            ) {
-                                viewModel.returnFromHeatmapDrill()
+                    if isFilterWrapped {
+                        VStack(alignment: .leading, spacing: 6) {
+                            if case .active(let filter, let returnTab) = drillState {
+                                UsageHeatmapDrillReturnButton(
+                                    title: l10n.usageDetailBackButtonLabel(returnTab),
+                                    helpText: l10n.usageHeatmapDrillChipLabel(filter),
+                                    isDark: isDark
+                                ) {
+                                    viewModel.returnFromHeatmapDrill()
+                                }
                             }
+
+                            UsageRequestDiagnosticFilterStripView(
+                                selectedFilter: selectedFilter,
+                                isWrapped: true,
+                                l10n: l10n,
+                                isDark: isDark,
+                                onSelect: selectFilter
+                            )
                         }
+                    } else {
+                        HStack(spacing: 8) {
+                            if case .active(let filter, let returnTab) = drillState {
+                                UsageHeatmapDrillReturnButton(
+                                    title: l10n.usageDetailBackButtonLabel(returnTab),
+                                    helpText: l10n.usageHeatmapDrillChipLabel(filter),
+                                    isDark: isDark
+                                ) {
+                                    viewModel.returnFromHeatmapDrill()
+                                }
+                            }
 
-                        UsageRequestDiagnosticFilterStripView(
-                            selectedFilter: selectedFilter,
-                            l10n: l10n,
-                            isDark: isDark,
-                            onSelect: selectFilter
-                        )
+                            UsageRequestDiagnosticFilterStripView(
+                                selectedFilter: selectedFilter,
+                                isWrapped: false,
+                                l10n: l10n,
+                                isDark: isDark,
+                                onSelect: selectFilter
+                            )
 
-                        Spacer(minLength: 0)
+                            Spacer(minLength: 0)
+                        }
                     }
 
                     UsageRequestDebouncedSearchField(
@@ -1944,7 +1969,7 @@ internal struct UsageRequestToolbarView: View {
                         l10n: l10n,
                         isDark: isDark
                     )
-                    .frame(minWidth: 160, maxWidth: .infinity)
+                    .frame(minWidth: 0, maxWidth: .infinity)
                 }
             } else {
                 HStack(spacing: 8) {
@@ -1960,6 +1985,7 @@ internal struct UsageRequestToolbarView: View {
 
                     UsageRequestDiagnosticFilterStripView(
                         selectedFilter: selectedFilter,
+                        isWrapped: false,
                         l10n: l10n,
                         isDark: isDark,
                         onSelect: selectFilter
@@ -1972,7 +1998,7 @@ internal struct UsageRequestToolbarView: View {
                         l10n: l10n,
                         isDark: isDark
                     )
-                    .frame(minWidth: 180, maxWidth: 248)
+                    .frame(minWidth: 160, maxWidth: 248)
                 }
             }
         }
@@ -1986,6 +2012,10 @@ internal struct UsageRequestToolbarView: View {
                     let next = UsageTabToolbarLayoutMachine.next(from: toolbarLayout, width: Double(width))
                     if toolbarLayout != next {
                         toolbarLayout = next
+                    }
+                    let nextWrap = UsageHeroGridLayoutMachine.next(from: filterWrapLayout, width: Double(width))
+                    if filterWrapLayout != nextWrap {
+                        filterWrapLayout = nextWrap
                     }
                 }
         )
@@ -2002,6 +2032,7 @@ private struct UsageRequestDiagnosticFilterOption: Identifiable, Sendable, Equat
 
 private struct UsageRequestDiagnosticFilterStripView: View {
     let selectedFilter: UsageRequestDiagnosticFilter
+    let isWrapped: Bool
     let l10n: L10n
     let isDark: Bool
     let onSelect: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void
@@ -2019,27 +2050,68 @@ private struct UsageRequestDiagnosticFilterStripView: View {
             )
         }
 
-        HStack(spacing: 2) {
-            ForEach(options) { @Sendable option in
-                UsageRequestDiagnosticFilterOptionButton(
-                    filter: option.filter,
-                    title: option.title,
-                    helpText: option.helpText,
-                    isSelected: selectedFilter == option.filter,
-                    isDark: isDark,
-                    onSelect: onSelect
-                )
+        if isWrapped {
+            let firstRow = Array(options.prefix(3))
+            let secondRow = Array(options.dropFirst(3))
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 2) {
+                    ForEach(firstRow) { @Sendable option in
+                        UsageRequestDiagnosticFilterOptionButton(
+                            filter: option.filter,
+                            title: option.title,
+                            helpText: option.helpText,
+                            isSelected: selectedFilter == option.filter,
+                            isDark: isDark,
+                            onSelect: onSelect
+                        )
+                    }
+                }
+                if !secondRow.isEmpty {
+                    HStack(spacing: 2) {
+                        ForEach(secondRow) { @Sendable option in
+                            UsageRequestDiagnosticFilterOptionButton(
+                                filter: option.filter,
+                                title: option.title,
+                                helpText: option.helpText,
+                                isSelected: selectedFilter == option.filter,
+                                isDark: isDark,
+                                onSelect: onSelect
+                            )
+                        }
+                    }
+                }
             }
-        }
-        .padding(2)
-        .frame(height: HimalayaControlHeight.standard)
-        .background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
-        .overlay(
-            trackShape.strokeBorder(
-                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
-                lineWidth: 1
+            .padding(2)
+            .background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
+            .overlay(
+                trackShape.strokeBorder(
+                    HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                    lineWidth: 1
+                )
             )
-        )
+        } else {
+            HStack(spacing: 2) {
+                ForEach(options) { @Sendable option in
+                    UsageRequestDiagnosticFilterOptionButton(
+                        filter: option.filter,
+                        title: option.title,
+                        helpText: option.helpText,
+                        isSelected: selectedFilter == option.filter,
+                        isDark: isDark,
+                        onSelect: onSelect
+                    )
+                }
+            }
+            .padding(2)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
+            .overlay(
+                trackShape.strokeBorder(
+                    HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                    lineWidth: 1
+                )
+            )
+        }
     }
 }
 

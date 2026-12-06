@@ -96,12 +96,6 @@ public enum UsageActivationState: Sendable, Equatable {
     case active
 }
 
-// Bridge for Track 2A/2B/2C (remove in Step 2.D once UsageModuleView drops legacy hero breakdown)
-public enum UsageTokenBreakdownState: Sendable, Equatable {
-    case collapsed
-    case expanded
-}
-
 public enum UsageScopeFilterChipKind: Sendable, Equatable, Hashable {
     case focusedBucket(id: String)
     case heatmapDrill(UsageHeatmapDrillFilter)
@@ -2017,12 +2011,11 @@ public final class UsageViewModel {
         customDateDraftMachine.state
     }
 
-    // Bridge for Track 2A/2B/2C & GUISmokeRunner
+    // Compatibility projections for GUISmokeRunner & existing contract tests
     public var selectedRangePreset: UsageRangePreset {
         navigationMachine.selectedRangePreset ?? UsageRangePreset.from(navigationMachine.equivalentTimeRange)
     }
 
-    // Bridge for Track 2A/2B/2C
     public var selectedTimeRange: UsageTimeRange {
         get { navigationMachine.equivalentTimeRange }
         set {
@@ -2077,8 +2070,6 @@ public final class UsageViewModel {
     }
 
     public var activeOverviewMetric: UsageOverviewMetric = .tokens
-    // Bridge for Track 2A/2B/2C (remove in Step 2.D once UsageModuleView drops legacy hero breakdown)
-    public var tokenBreakdownState: UsageTokenBreakdownState = .collapsed
     public var trendChartStyle: UsageTrendChartStyle = .bar
     public var visibleRequestColumns: Set<UsageRequestColumnID> = UsageRequestColumnID.defaultVisibleSet
 
@@ -3134,6 +3125,8 @@ public final class UsageViewModel {
     public func resetAllFilters() {
         let hadScope = navigationMachine.hasActiveScopeFilters
         let hadBucket = navigationMachine.focusedBucketID != nil
+        let hadSearch = !searchMachine.isIdle
+        let hadLegacy = (selectedRequestModelFilter != nil) || (requestTimingFilter != .all)
         navigationMachine.transition(.resetAllFilters)
         selectedRequestModelFilter = nil
         requestTimingFilter = .all
@@ -3141,7 +3134,7 @@ public final class UsageViewModel {
         if hadBucket {
             bumpRowDataRevision()
         }
-        if hadScope || hasActiveRequestFilters {
+        if hadScope || hadSearch || hadLegacy {
             refreshFilteredRequests(resetScroll: true)
         }
     }
@@ -3244,10 +3237,6 @@ public final class UsageViewModel {
     public func selectOverviewMetric(_ metric: UsageOverviewMetric) {
         guard activeOverviewMetric != metric else { return }
         activeOverviewMetric = metric
-    }
-
-    public func toggleTokenBreakdown() {
-        tokenBreakdownState = (tokenBreakdownState == .expanded) ? .collapsed : .expanded
     }
 
     public func selectTrendChartStyle(_ style: UsageTrendChartStyle) {

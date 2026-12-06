@@ -106,6 +106,31 @@ public enum HimalayaHeaderDensity: Sendable, Equatable {
     }
 }
 
+private enum HimalayaCenterSlotPlacement: Equatable, Sendable {
+    case unmeasured
+    case secondRow
+    case inline
+
+    static let inlineBreakpoint: CGFloat = 740
+    static let hysteresisHalfBand: CGFloat = HimalayaPageMetrics.headerDensityHysteresis / 2.0
+
+    var isInline: Bool {
+        self == .inline
+    }
+
+    static func classify(contentWidth: CGFloat, current: HimalayaCenterSlotPlacement) -> HimalayaCenterSlotPlacement {
+        guard contentWidth.isFinite, contentWidth > 0 else { return current }
+        switch current {
+        case .unmeasured:
+            return contentWidth >= inlineBreakpoint ? .inline : .secondRow
+        case .inline:
+            return contentWidth < (inlineBreakpoint - hysteresisHalfBand) ? .secondRow : .inline
+        case .secondRow:
+            return contentWidth >= (inlineBreakpoint + hysteresisHalfBand) ? .inline : .secondRow
+        }
+    }
+}
+
 // MARK: - Unified Page Scaffold (One-Way Dependency: Never Imports HimalayaApp)
 
 /// Authoritative page shell shared by all 5 workspace modules.
@@ -152,6 +177,7 @@ public struct HimalayaPageScaffold<
 
     @State private var headerDensity: HimalayaHeaderDensity = .inline
     @State private var hasMeasuredHeaderWidth = false
+    @State private var centerSlotPlacement: HimalayaCenterSlotPlacement = .unmeasured
     @State private var showScrollSeparator = false
 
     public init(
@@ -222,13 +248,13 @@ public struct HimalayaPageScaffold<
 
                 if hasPinnedSubheader {
                     pinnedSubheader
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
                 }
             }
             .padding(.horizontal, HimalayaPageMetrics.horizontalPadding)
             .padding(.top, HimalayaPageMetrics.topPadding)
             .padding(.bottom, headerBottomPadding)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
             .overlay(alignment: .bottom) {
                 Rectangle()
                     .fill(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast))
@@ -276,7 +302,35 @@ public struct HimalayaPageScaffold<
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
             }
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            Color.clear
+                .onGeometryChange(for: CGFloat.self) { proxy in
+                    proxy.size.width
+                } action: { outerWidth in
+                    let width = max(0, outerWidth - HimalayaPageMetrics.horizontalPadding * 2)
+                    guard width > 0 else { return }
+                    let nextDensity: HimalayaHeaderDensity
+                    if hasMeasuredHeaderWidth {
+                        nextDensity = HimalayaHeaderDensity.classify(contentWidth: width, current: headerDensity)
+                    } else {
+                        hasMeasuredHeaderWidth = true
+                        nextDensity = HimalayaHeaderDensity.classify(contentWidth: width)
+                    }
+                    if headerDensity != nextDensity {
+                        headerDensity = nextDensity
+                    }
+                    if hasCenterSlot {
+                        let nextPlacement = HimalayaCenterSlotPlacement.classify(
+                            contentWidth: width,
+                            current: centerSlotPlacement
+                        )
+                        if centerSlotPlacement != nextPlacement {
+                            centerSlotPlacement = nextPlacement
+                        }
+                    }
+                }
+        )
         .onChange(of: moduleKey) { _, _ in
             if showScrollSeparator {
                 showScrollSeparator = false
@@ -287,6 +341,8 @@ public struct HimalayaPageScaffold<
     private var pageHeader: some View {
         let isDark = colorScheme == .dark
         let showStackedActionRow = headerDensity == .stacked && hasActionSlots
+        let showInlineCenterSlot = hasCenterSlot && headerDensity == .inline && centerSlotPlacement.isInline
+        let showSecondRowCenterSlot = hasCenterSlot && !showInlineCenterSlot
 
         return VStack(alignment: .leading, spacing: 6) {
             HStack(spacing: 8) {
@@ -315,7 +371,7 @@ public struct HimalayaPageScaffold<
                 Spacer(minLength: 8)
 
                 if headerDensity == .inline {
-                    if hasCenterSlot {
+                    if showInlineCenterSlot {
                         centerSlot
                             .layoutPriority(1)
                         Spacer(minLength: 8)
@@ -327,15 +383,15 @@ public struct HimalayaPageScaffold<
                     statusSlot
                 }
             }
-            .frame(maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
+            .frame(minWidth: 0, maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
 
-            if headerDensity != .inline && hasCenterSlot {
+            if showSecondRowCenterSlot {
                 HStack(spacing: 0) {
                     Spacer(minLength: 0)
                     centerSlot
                     Spacer(minLength: 0)
                 }
-                .frame(maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
             }
 
             if showStackedActionRow {
@@ -360,25 +416,10 @@ public struct HimalayaPageScaffold<
                         primarySlot
                     }
                 }
-                .frame(maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
+                .frame(minWidth: 0, maxWidth: .infinity, minHeight: HimalayaHitTarget.minimum, alignment: .leading)
             }
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .onGeometryChange(for: CGFloat.self) { proxy in
-            proxy.size.width
-        } action: { width in
-            guard width > 0 else { return }
-            let nextDensity: HimalayaHeaderDensity
-            if hasMeasuredHeaderWidth {
-                nextDensity = HimalayaHeaderDensity.classify(contentWidth: width, current: headerDensity)
-            } else {
-                hasMeasuredHeaderWidth = true
-                nextDensity = HimalayaHeaderDensity.classify(contentWidth: width)
-            }
-            if headerDensity != nextDensity {
-                headerDensity = nextDensity
-            }
-        }
+        .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
     }
 
     private var inlineTrailingCluster: some View {

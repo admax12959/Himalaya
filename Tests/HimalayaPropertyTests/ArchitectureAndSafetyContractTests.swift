@@ -319,6 +319,39 @@ struct ArchitectureAndSafetyContractTests {
         #expect(tlaSource.contains("CombinedInit =="), "Missing CombinedInit == in specs/HimalayaMachines.tla")
         #expect(tlaSource.contains("CombinedNext =="), "Missing CombinedNext == in specs/HimalayaMachines.tla")
         #expect(tlaSource.contains("CombinedSpec =="), "Missing CombinedSpec == in specs/HimalayaMachines.tla")
+
+        // Verify Usage explicit UI & interaction total FSMs stay synced between HimalayaCore and UsageUIFSMFormalTests
+        let implicitTlaSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("specs/HimalayaImplicitMachines.tla"),
+            encoding: .utf8
+        )
+        #expect(
+            !implicitTlaSource.contains("=> TRUE"),
+            "Anti-vacuous-truth guard: specs/HimalayaImplicitMachines.tla must never contain vacuous `=> TRUE` tautologies"
+        )
+        let usageFormalSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Tests/HimalayaFormalTests/UsageUIFSMFormalTests.swift"),
+            encoding: .utf8
+        )
+        let usageUIMachines = [
+            "UsageNavigationMachine",
+            "UsageScatterInteractionMachine",
+            "UsageExploreGridLayoutMachine",
+            "UsageCustomDateDraftMachine",
+            "UsageDebouncedSearchMachine",
+            "UsageHitstopConfirmationMachine",
+            "UsageExportMachine"
+        ]
+        for machineName in usageUIMachines {
+            #expect(
+                coreSources.contains("enum \(machineName)") || coreSources.contains("struct \(machineName)"),
+                "Missing explicit Usage UI FSM \(machineName) in HimalayaCore"
+            )
+            #expect(
+                usageFormalSource.contains(machineName),
+                "Missing exhaustive BFS formal verification for \(machineName) in UsageUIFSMFormalTests.swift"
+            )
+        }
     }
 
     // MARK: - 4. CFNetwork & SOCKS5h Anti-Bypass Static Invariants
@@ -981,13 +1014,45 @@ struct ArchitectureAndSafetyContractTests {
             }
         }
 
-        // Verify UsageModuleView wires both liveness cancel hooks
+        // Verify Usage liveness cancel hooks are wired in BOTH UsageModuleView (overflow menu) and UsageRootHeaderControls (primary buttons),
+        // and custom date TextFields declare .accessibilityLabel(
         let usageViewSource = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage/UsageModuleView.swift"),
             encoding: .utf8
         )
+        let usageHeaderControlsSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage/UsageRootHeaderControls.swift"),
+            encoding: .utf8
+        )
         #expect(usageViewSource.contains("viewModel.cancelActiveScan()"), "UsageModuleView must wire viewModel.cancelActiveScan()")
         #expect(usageViewSource.contains("viewModel.cancelActivePricingRefresh()"), "UsageModuleView must wire viewModel.cancelActivePricingRefresh()")
+        #expect(usageViewSource.contains("UsageHeaderScanActionButton("), "UsageModuleView must mount UsageHeaderScanActionButton")
+        #expect(usageViewSource.contains("UsagePricingStatusPopoverTrigger("), "UsageModuleView must mount UsagePricingStatusPopoverTrigger")
+        #expect(usageHeaderControlsSource.contains("viewModel.cancelActiveScan()"), "UsageRootHeaderControls must wire viewModel.cancelActiveScan()")
+        #expect(usageHeaderControlsSource.contains("viewModel.cancelActivePricingRefresh()"), "UsageRootHeaderControls must wire viewModel.cancelActivePricingRefresh()")
+
+        let headerRange = NSRange(usageHeaderControlsSource.startIndex..<usageHeaderControlsSource.endIndex, in: usageHeaderControlsSource)
+        let usageDateMatches = textFieldRegex.matches(in: usageHeaderControlsSource, range: headerRange)
+        var usageDateTextFieldCount = 0
+        for (idx, match) in usageDateMatches.enumerated() {
+            guard let matchRange = Range(match.range, in: usageHeaderControlsSource) else { continue }
+            usageDateTextFieldCount += 1
+            let maxWindowEnd = usageHeaderControlsSource.index(matchRange.upperBound, offsetBy: 1200, limitedBy: usageHeaderControlsSource.endIndex)
+                ?? usageHeaderControlsSource.endIndex
+            let nextMatchStart: String.Index = if idx + 1 < usageDateMatches.count,
+                let nextRange = Range(usageDateMatches[idx + 1].range, in: usageHeaderControlsSource) {
+                nextRange.lowerBound
+            } else {
+                usageHeaderControlsSource.endIndex
+            }
+            let windowEnd = min(maxWindowEnd, nextMatchStart)
+            let modifierWindow = String(usageHeaderControlsSource[matchRange.lowerBound..<windowEnd])
+            if !modifierWindow.contains(".accessibilityLabel(") {
+                let lineNo = usageHeaderControlsSource[..<matchRange.lowerBound].filter { $0 == "\n" }.count + 1
+                violations.append("UsageRootHeaderControls.swift:\(lineNo): TextField missing .accessibilityLabel(")
+            }
+        }
+        #expect(usageDateTextFieldCount == 2, "Anti-vacuous-truth guard: expected 2 custom-date TextField controls in UsageRootHeaderControls.swift (found \(usageDateTextFieldCount))")
 
         #expect(iconOnlyStructsScanned >= 8, "Anti-vacuous-truth guard: expected >= 8 icon-only button structs across HimalayaApp & HimalayaDesign (found \(iconOnlyStructsScanned))")
         #expect(iconButtonCallSitesScanned >= 10, "Anti-vacuous-truth guard: expected >= 10 HimalayaIconButton call sites (found \(iconButtonCallSitesScanned))")

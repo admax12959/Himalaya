@@ -2,6 +2,7 @@ import AppKit
 import Foundation
 import SwiftUI
 import Testing
+import HimalayaCore
 import HimalayaDesign
 
 @Suite("Design System Height Ladder, DisplayLink Safety & Visual/Hit-Target Separation Contracts")
@@ -963,54 +964,162 @@ struct DesignSystemContractTests {
     @Test("Usage module enforces HimalayaPageScaffold, DisplayLink safety, strict modifier ordering, and zero raw patterns")
     func verifyUsageModuleDesignContract() throws {
         let usageDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage")
-        let viewSource = try String(contentsOf: usageDir.appendingPathComponent("UsageModuleView.swift"), encoding: .utf8)
-        let vmSource = try String(contentsOf: usageDir.appendingPathComponent("UsageViewModel.swift"), encoding: .utf8)
+        let usageFiles = try swiftFiles(in: usageDir)
+        let usageFilesByName = Dictionary(uniqueKeysWithValues: usageFiles.map { ($0.lastPathComponent, $0) })
 
-        // Synchronized v2 architecture contracts (4 updated anchors)
+        let expectedUsageFiles = [
+            "UsageModuleView.swift",
+            "UsageRootHeaderControls.swift",
+            "UsageOverviewHeroSection.swift",
+            "UsageExploreAttributionGridView.swift",
+            "UsageTrendChartView.swift",
+            "UsageCostAnatomyView.swift",
+            "UsageScatterPlotView.swift",
+            "UsageActivityHeatmapView.swift",
+            "UsageWorkspacesView.swift",
+            "UsageSessionsView.swift",
+            "UsageRequestTableView.swift",
+            "UsageSessionDetailPageView.swift",
+            "UsageRequestDetailSheet.swift",
+            "UsageViewModel.swift"
+        ]
+        #expect(usageFiles.count >= expectedUsageFiles.count, "Anti-false-green: expected >= \(expectedUsageFiles.count) Usage Swift files")
+        for expected in expectedUsageFiles {
+            #expect(usageFilesByName[expected] != nil, "Missing expected modular Usage file: \(expected)")
+        }
+
+        var usageSources: [String: String] = [:]
+        let rawScrollViewPattern = try NSRegularExpression(pattern: #"(?<![A-Za-z0-9_])ScrollView\s*[({]"#)
+        let viewThatFitsPattern = try NSRegularExpression(pattern: #"\bViewThatFits\b"#)
+        var nonisolatedShapeWitnesses = 0
+        var sendableForEachWitnesses = 0
+
+        for (name, fileURL) in usageFilesByName {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            #expect(!source.isEmpty, "Anti-false-green: \(name) must be non-empty")
+            usageSources[name] = source
+
+            let codeLines = nonCommentLines(in: source)
+            let codeOnly = codeLines.map(\.text).joined(separator: "\n")
+
+            // Global DisplayLink, zero-ICU, and design invariants across EVERY Usage file
+            #expect(!codeOnly.contains("Canvas {"), "\(name) must not use Canvas { (DisplayLink SIGTRAP hazard)")
+            #expect(!codeOnly.contains("Canvas("), "\(name) must not use Canvas( (DisplayLink SIGTRAP hazard)")
+            #expect(!codeOnly.contains("Group {"), "\(name) must avoid redundant Group wrappers")
+            #expect(!codeOnly.contains(".brightness("), "\(name) must never use .brightness(")
+            #expect(!codeOnly.contains("Binding("), "\(name) must never construct inline Binding(get:set:)")
+            #expect(!codeOnly.contains("NumberFormatter"), "\(name) must use pure-Swift zero-ICU formatting without NumberFormatter")
+            #expect(!codeOnly.contains("DateFormatter"), "\(name) must use pure-Swift zero-ICU date formatting without DateFormatter")
+            #expect(!codeOnly.contains("isCompactHeroMode"), "\(name) must eliminate legacy 250pt CLS isCompactHeroMode")
+            #expect(!codeOnly.contains("UsageTokenBreakdownState"), "\(name) must not retain legacy UsageTokenBreakdownState")
+
+            for (lineNumber, line) in codeLines {
+                let nsRange = NSRange(line.startIndex..<line.endIndex, in: line)
+                #expect(
+                    rawScrollViewPattern.firstMatch(in: line, range: nsRange) == nil,
+                    "\(name):\(lineNumber) must use HimalayaScrollView instead of raw ScrollView"
+                )
+                #expect(
+                    viewThatFitsPattern.firstMatch(in: line, range: nsRange) == nil,
+                    "\(name):\(lineNumber) must use deterministic .onGeometryChange instead of ViewThatFits"
+                )
+            }
+
+            if codeOnly.contains("nonisolated func path(in") {
+                nonisolatedShapeWitnesses += 1
+            }
+            if codeOnly.contains("{ @Sendable") {
+                sendableForEachWitnesses += 1
+            }
+        }
+        #expect(nonisolatedShapeWitnesses >= 5, "Anti-false-green: expected >= 5 Usage chart/anatomy files with nonisolated Shape.path(in:)")
+        #expect(sendableForEachWitnesses >= 8, "Anti-false-green: expected >= 8 Usage UI files with @Sendable ForEach closures")
+
+        let viewSource = try #require(usageSources["UsageModuleView.swift"])
+        let headerControlsSource = try #require(usageSources["UsageRootHeaderControls.swift"])
+        let overviewHeroSource = try #require(usageSources["UsageOverviewHeroSection.swift"])
+        let exploreGridSource = try #require(usageSources["UsageExploreAttributionGridView.swift"])
+        let scatterSource = try #require(usageSources["UsageScatterPlotView.swift"])
+        let heatmapSource = try #require(usageSources["UsageActivityHeatmapView.swift"])
+        let workspacesSource = try #require(usageSources["UsageWorkspacesView.swift"])
+        let sessionsSource = try #require(usageSources["UsageSessionsView.swift"])
+        let reqTableSource = try #require(usageSources["UsageRequestTableView.swift"])
+        let sessionDetailSource = try #require(usageSources["UsageSessionDetailPageView.swift"])
+        let reqSheetSource = try #require(usageSources["UsageRequestDetailSheet.swift"])
+        let vmSource = try #require(usageSources["UsageViewModel.swift"])
+
+        // Synchronized Atelier architecture contracts across UsageModuleView & split header controls
         #expect(viewSource.contains("HimalayaPageScaffold("), "UsageModuleView must adopt HimalayaPageScaffold")
         #expect(viewSource.contains("WorkspaceModuleIconView(moduleID: .usage"), "UsageModuleView must render unified WorkspaceModuleIconView")
-        #expect(viewSource.contains("HimalayaHelpPopoverTrigger("), "UsageModuleView must use unified HimalayaHelpPopoverTrigger")
+        #expect(headerControlsSource.contains("HimalayaHelpPopoverTrigger("), "UsageRootHeaderControls must use unified HimalayaHelpPopoverTrigger")
+        #expect(viewSource.contains("UsageHeaderMethodologyHelpTrigger("), "UsageModuleView must mount UsageHeaderMethodologyHelpTrigger")
+        #expect(viewSource.contains("HimalayaPermissionGuideView("), "UsageModuleView must preserve FDA permission guide")
         #expect(viewSource.contains("HimalayaErrorCardView("), "UsageModuleView must use standard HimalayaErrorCardView")
+        #expect(headerControlsSource.contains("HimalayaScrollView(.horizontal, indicators: .hidden)"), "UsageRootHeaderControls active scope chips strip must use HimalayaScrollView")
+        #expect(headerControlsSource.contains("ProbingRevealPhase"), "UsageHeaderCancelableButton must gate async spinner with ProbingRevealPhase")
+        #expect(headerControlsSource.contains("LeadingIndicatorSlot("), "UsageRootHeaderControls must use fixed 14pt LeadingIndicatorSlot")
+        #expect(headerControlsSource.contains("viewModel.cancelActiveScan()"), "UsageRootHeaderControls must wire viewModel.cancelActiveScan()")
+        #expect(headerControlsSource.contains("viewModel.cancelActivePricingRefresh()"), "UsageRootHeaderControls must wire viewModel.cancelActivePricingRefresh()")
+        #expect(headerControlsSource.contains("viewModel.customDateDraft"), "UsageRootHeaderControls must bind custom date popover to UsageCustomDateDraftMachine")
 
-        #expect(!viewSource.contains("Canvas {"))
-        #expect(!viewSource.contains("Canvas("))
-        #expect(!viewSource.contains("Group {"))
-        #expect(!viewSource.contains(".brightness("))
-        #expect(!viewSource.contains("Binding("))
-        #expect(viewSource.contains("ForEach(rows) { @Sendable"))
-
-        let rowBlock = try #require(structBlock(named: "private struct UsageModelRowView", in: viewSource))
-        #expect(rowBlock.contains("nonisolated init("), "UsageModelRowView must declare nonisolated init for DisplayLink safety")
-
-        let interactiveTargets = [
-            "private struct UsageSortHeaderButton",
-            "private struct UsageModelCostDisclosureTrigger"
+        // DisplayLink nonisolated init & LazyVStack virtualization across split attribution/session rows
+        let nonisolatedRowTargets: [(file: String, marker: String)] = [
+            ("UsageWorkspacesView.swift", "private struct UsageAttributionCompactRowView"),
+            ("UsageWorkspacesView.swift", "private struct UsageWorkspaceRowView"),
+            ("UsageSessionsView.swift", "private struct UsageSessionTreeNodeView"),
+            ("UsageSessionDetailPageView.swift", "private struct UsageSessionTopStepRowView")
         ]
-        for marker in interactiveTargets {
-            let block = try #require(structBlock(named: marker, in: viewSource))
+        for target in nonisolatedRowTargets {
+            let src = try #require(usageSources[target.file])
+            let block = try #require(structBlock(named: target.marker, in: src), "Missing \(target.marker) in \(target.file)")
+            #expect(block.contains("nonisolated init("), "\(target.marker) in \(target.file) must declare nonisolated init for DisplayLink safety")
+        }
+
+        // Strict 34pt -> .background -> .overlay -> 44pt modifier ordering + focus ring pairing on split interactive controls
+        let interactiveTargets: [(file: String, marker: String)] = [
+            ("UsageRootHeaderControls.swift", "internal struct UsagePricingStatusPopoverTrigger"),
+            ("UsageRootHeaderControls.swift", "internal struct UsageHeaderCancelableButton"),
+            ("UsageModuleView.swift", "private struct UsageSessionSortMenuButton"),
+            ("UsageRequestTableView.swift", "private struct UsageHeatmapDrillReturnButton")
+        ]
+        for target in interactiveTargets {
+            let src = try #require(usageSources[target.file])
+            let block = try #require(structBlock(named: target.marker, in: src), "Missing \(target.marker) in \(target.file)")
             let fh = try #require(block.range(of: "height: HimalayaControlHeight.standard")?.lowerBound)
             let bg = try #require(block.range(of: ".background(")?.lowerBound)
             let ov = try #require(block.range(of: ".overlay(")?.lowerBound)
             let ht = try #require(block.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
-            #expect(fh < bg, "\(marker): 34pt visual height MUST precede .background")
-            #expect(bg < ov, "\(marker): .background MUST precede .overlay")
-            #expect(ov < ht, "\(marker): 44pt hit target MUST follow .overlay")
-            #expect(block.contains(".focusEffectDisabled()"), "\(marker): must disable default focus ring")
+            #expect(fh < bg, "\(target.marker): 34pt visual height MUST precede .background")
+            #expect(bg < ov, "\(target.marker): .background MUST precede .overlay")
+            #expect(ov < ht, "\(target.marker): 44pt hit target MUST follow .overlay")
+            #expect(block.contains(".focusEffectDisabled()"), "\(target.marker): must disable default focus ring")
+            #expect(block.contains("HimalayaFocusRing("), "\(target.marker): must pair with HimalayaFocusRing")
         }
 
         // ViewModel must drive lifecycles through explicit state machines (no loose isLoading/hasError/isReady flags)
-        #expect(vmSource.contains("UsageTelemetryMachine"))
-        #expect(vmSource.contains("PricingCatalogMachine"))
+        let requiredVMMachines = [
+            "UsageTelemetryMachine",
+            "PricingCatalogMachine",
+            "UsageNavigationMachine",
+            "UsageExportMachine",
+            "UsageCustomDateDraftMachine",
+            "UsageDebouncedSearchMachine",
+            "UsageHitstopConfirmationMachine"
+        ]
+        for machine in requiredVMMachines {
+            #expect(vmSource.contains(machine), "UsageViewModel must wire explicit \(machine)")
+        }
         #expect(!vmSource.contains("var isLoading"))
         #expect(!vmSource.contains("var hasError"))
         #expect(!vmSource.contains("var isReady"))
 
-        // Performance contracts: zero NumberFormatter allocations, memoized row snapshots, narrow @Observable scope, and LazyVStack virtualization
-        #expect(!vmSource.contains("NumberFormatter"), "UsageViewModel must use pure-Swift zero-ICU formatting without NumberFormatter allocations")
-        #expect(!viewSource.contains("NumberFormatter"), "UsageModuleView must not allocate NumberFormatter")
+        // Performance & window-isolation cache contracts
         #expect(vmSource.contains("@ObservationIgnored private var rowSnapshotCache"), "UsageViewModel must memoize row snapshots in an @ObservationIgnored cache")
         #expect(vmSource.contains("public private(set) var rowDataRevision: UInt64"), "UsageViewModel must expose a narrow rowDataRevision tracker")
         #expect(vmSource.contains("public func rowSnapshots(l10n: L10n) -> [UsageModelRowSnapshot]"))
+        for cacheStruct in ["struct RowSnapshotCacheKey", "struct RequestQueryCacheKey", "struct PresetSnapshotCacheEntry", "struct TrendSeriesCacheEntry"] {
+            #expect(vmSource.contains(cacheStruct), "UsageViewModel must preserve window-keyed cache guard `\(cacheStruct)`")
+        }
 
         let rootBlock = try #require(structBlock(named: "public struct UsageModuleView", in: viewSource))
         let forbiddenRootReads = [
@@ -1032,30 +1141,52 @@ struct DesignSystemContractTests {
         }
         #expect(rootBlock.contains("HimalayaPageScaffold("))
         #expect(rootBlock.contains("WorkspaceModuleIconView(moduleID: .usage"))
-        #expect(rootBlock.contains("UsageMethodologyHelpTrigger("))
-        #expect(rootBlock.contains("UsageHeroMetricStripSection("))
-        #expect(rootBlock.contains("UsageModelsTableContainerView("))
+        #expect(rootBlock.contains("UsageQuietTimeRangeStrip("))
+        #expect(rootBlock.contains(".headerCenter {\n            UsageHeaderTabSwitcher("))
+        #expect(rootBlock.contains(".headerStatus {\n            UsageHeaderMethodologyHelpTrigger(l10n: l10n)"))
+        #expect(rootBlock.contains(".headerUtilities {\n            UsagePricingStatusPopoverTrigger("))
+        #expect(rootBlock.contains("UsageActiveTabBodyContainerView("))
         #expect(rootBlock.contains("UsageScanErrorCardContainerView("))
+        #expect(rootBlock.contains("viewModel.handleEscape()"))
+        #expect(rootBlock.contains("viewModel.handleTabShortcut("))
 
-        let tableBlock = try #require(structBlock(named: "private struct UsageModelsTableSectionView", in: viewSource))
-        #expect(tableBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageModelsTableSectionView must virtualize model rows with LazyVStack")
+        // Overview, Explore/Attribution 820pt±7pt grid, Virtualized Attribution/Sessions, and Zero-Loss 5-Card Details
+        #expect(viewSource.contains("UsageOverviewHeroSection("))
+        #expect(viewSource.contains("UsageTrendChartView("))
+        #expect(viewSource.contains("UsageExploreAttributionGridView("))
+        #expect(viewSource.contains("UsageSessionsTabContentView("))
+        #expect(viewSource.contains("UsageRequestsTabContentView("))
+        #expect(overviewHeroSource.contains("UsageCostSpectrumInlineView("), "UsageOverviewHeroSection must inline 4-bucket cost spectrum")
+        #expect(overviewHeroSource.contains("UsageCostAnatomyLegendLayoutMachine"), "UsageOverviewHeroSection 4-habit rail must use hysteresis layout FSM")
+        #expect(exploreGridSource.contains("UsageExploreGridLayoutMachine"), "UsageExploreAttributionGridView must drive 820pt±7pt UsageExploreGridLayoutMachine")
+        #expect(!scatterSource.contains("UsageCostAnatomyBlockView"), "UsageScatterPlotView must eliminate duplicate bottom cost anatomy block")
+        #expect(scatterSource.contains("UsageScatterOutlierReason"), "UsageScatterPlotView must color outliers strictly from UsageScatterOutlierReason")
+        #expect(heatmapSource.contains("drillIntoHeatmapCell("), "UsageActivityHeatmapView must wire C3 cell drill-down")
 
-        // Per-request virtualization, zero-horizontal-scroll dual-mode layout, detail sheet, and refresh interval contracts
-        let reqTableSource = try String(contentsOf: usageDir.appendingPathComponent("UsageRequestTableView.swift"), encoding: .utf8)
-        let reqSheetSource = try String(contentsOf: usageDir.appendingPathComponent("UsageRequestDetailSheet.swift"), encoding: .utf8)
+        let attributionPanelBlock = try #require(structBlock(named: "internal struct UsageAttributionPanelContentView", in: workspacesSource))
+        #expect(attributionPanelBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageAttributionPanelContentView must virtualize rows with LazyVStack")
+        #expect(attributionPanelBlock.contains("ForEach(rows) { @Sendable"), "UsageAttributionPanelContentView must use @Sendable ForEach")
+
+        let sessionsTabBlock = try #require(structBlock(named: "internal struct UsageSessionsTabContentView", in: sessionsSource))
+        #expect(sessionsTabBlock.contains("LazyVStack(alignment: .leading, spacing: 0)"), "UsageSessionsTabContentView must virtualize session tree with LazyVStack")
+        #expect(sessionsTabBlock.contains("ForEach(rows) { @Sendable"), "UsageSessionsTabContentView must use @Sendable ForEach")
+
+        // Per-request virtualization, zero-horizontal-scroll dual-mode layout, B8 toolbar, zero-loss detail pages, and refresh interval contracts
         #expect(reqTableSource.contains("NSTableView"), "UsageRequestTableView must virtualize per-request rows with AppKit NSTableView")
         #expect(reqTableSource.contains("usesAutomaticRowHeights = false"), "UsageRequestTableView must enforce fixed row height")
         #expect(reqTableSource.contains("hasHorizontalScroller = false"), "UsageRequestTableView must disable horizontal scrolling")
         #expect(reqTableSource.contains("enum UsageRequestTableLayoutMode"), "UsageRequestTableView must use explicit UsageRequestTableLayoutMode enum")
         #expect(reqTableSource.contains("HimalayaOverlayScroller.enforce("), "UsageRequestTableView must enforce overlay scrollers")
         #expect(!reqTableSource.contains("NSHostingView"), "UsageRequestTableView cells must stay pure AppKit without NSHostingView")
-        #expect(!reqTableSource.contains("NumberFormatter") && !reqTableSource.contains("DateFormatter"))
+        #expect(reqTableSource.contains("internal struct UsageRequestToolbarView"), "UsageRequestTableView must expose B8 diagnostic filter & debounced search toolbar")
+        #expect(reqTableSource.contains("viewModel.isSearchPending"), "UsageRequestToolbarView must gate search indicator via isSearchPending")
+        #expect(sessionDetailSource.contains("usageSessionDetailStepSpeedFirstTokenValue("), "UsageSessionDetailPageView Card 5 must expose B9 speed & TTFT")
+        #expect(sessionDetailSource.contains("triggerCopyConfirmation("), "UsageSessionDetailPageView must route copy confirmation through 900ms Hitstop FSM")
         #expect(reqSheetSource.contains("HimalayaSheetChrome("), "UsageRequestDetailSheet must use unified HimalayaSheetChrome")
-        #expect(!reqSheetSource.contains("NumberFormatter") && !reqSheetSource.contains("DateFormatter"))
-        #expect(!vmSource.contains("DateFormatter"), "UsageViewModel must use pure-Swift zero-ICU date formatting")
+        #expect(reqSheetSource.contains("cacheWrite1hUSD"), "UsageRequestDetailSheet must preserve conditional 1h cache write cost row for conservation")
+        #expect(reqSheetSource.contains("triggerCopyConfirmation("), "UsageRequestDetailSheet must route copy confirmation through 900ms Hitstop FSM")
         #expect(!viewSource.contains("UsageRefreshIntervalMenuView"), "UsageModuleView must not inline persistent refresh interval controls; configure in Settings")
         #expect(viewSource.contains("widthPolicy: .workbench"), "UsageModuleView must use .workbench full-width policy")
-        #expect(viewSource.contains(".headerStatus {\n            UsageMethodologyHelpTrigger(l10n: l10n)"), "UsageModuleView must keep UsageMethodologyHelpTrigger visible in .compact via .headerStatus")
         #expect(!viewSource.contains("systemImage: \"gearshape\""), "UsageModuleView must not duplicate the sidebar Settings shortcut in its page header")
 
         // Settings hosts persistent Data & Logs preferences; Logs keeps a card-free pinned filter bar without duplicate Settings gear
@@ -1077,20 +1208,17 @@ struct DesignSystemContractTests {
         #expect(dataAndLogsCardBlock.contains("HimalayaMenuButton("), "Settings Card 03 must use bounded HimalayaMenuButton for Usage auto-refresh to prevent 640pt narrow-window collision")
         #expect(dataAndLogsCardBlock.contains("$preferencesController.logLevel"), "Settings Card 03 must own global log output level")
 
-        let extraInteractiveTargets = [
-            "private struct UsageModelFilterMenuPill",
-            "private struct UsageTimedOnlyToggleButton"
+        let toolbarInteractiveTargets = [
+            "private struct UsageRequestDiagnosticFilterOptionButton",
+            "private struct UsageRequestSearchClearButton"
         ]
-        for marker in extraInteractiveTargets {
-            let block = try #require(structBlock(named: marker, in: viewSource))
-            let fh = try #require(block.range(of: "height: HimalayaControlHeight.standard")?.lowerBound)
-            let bg = try #require(block.range(of: ".background(")?.lowerBound)
-            let ov = try #require(block.range(of: ".overlay(")?.lowerBound)
-            let ht = try #require(block.range(of: "minHeight: HimalayaHitTarget.minimum")?.lowerBound)
-            #expect(fh < bg, "\(marker): 34pt visual height MUST precede .background")
-            #expect(bg < ov, "\(marker): .background MUST precede .overlay")
-            #expect(ov < ht, "\(marker): 44pt hit target MUST follow .overlay")
+        for marker in toolbarInteractiveTargets {
+            let block = try #require(structBlock(named: marker, in: reqTableSource))
+            #expect(block.contains("minHeight: HimalayaHitTarget.minimum"), "\(marker): must enforce 44pt invisible hit target")
             #expect(block.contains(".focusEffectDisabled()"), "\(marker): must disable default focus ring")
+            #expect(block.contains("HimalayaFocusRing("), "\(marker): must pair with HimalayaFocusRing")
+            #expect(block.contains(".help("), "\(marker): must expose tooltip")
+            #expect(block.contains(".accessibilityLabel("), "\(marker): must expose accessibilityLabel")
         }
     }
 
@@ -1954,5 +2082,113 @@ struct DesignSystemContractTests {
             }
         }
         #expect(emojiViolations.isEmpty, "LeakSecurityUIMachine.swift must contain zero emoji: \(emojiViolations.joined(separator: ", "))")
+    }
+
+    @Test("Usage Atelier contract: zero Emoji across Usage sources & L10n, focus-ring pairing, and explicit hysteresis/draft/debounce/hitstop FSM invariants")
+    func verifyUsageAtelierZeroEmojiAndExplicitUIMachinesContract() throws {
+        // 1. Zero Emoji across all Usage Swift files (Core + Infra + App) and L10n Usage section (anti-false-green)
+        let usageCoreFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaCore/Usage", isDirectory: true))
+        let usageInfraFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaInfra/Usage", isDirectory: true))
+        let usageAppFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage", isDirectory: true))
+        let allUsageFiles = usageCoreFiles + usageInfraFiles + usageAppFiles
+        #expect(allUsageFiles.count >= 28, "Anti-false-green: expected >= 28 Usage Swift files across Core/Infra/App, got \(allUsageFiles.count)")
+
+        var emojiViolations: [String] = []
+        for fileURL in allUsageFiles {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            for (index, line) in source.components(separatedBy: .newlines).enumerated() {
+                for scalar in line.unicodeScalars where isForbiddenEmojiScalar(scalar) {
+                    emojiViolations.append("\(fileURL.lastPathComponent):\(index + 1) U+\(String(scalar.value, radix: 16, uppercase: true))")
+                }
+            }
+        }
+
+        let l10nURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Localization/L10n.swift")
+        let l10nSource = try String(contentsOf: l10nURL, encoding: .utf8)
+        let startMarker = "// MARK: - Usage & Dynamic Pricing"
+        let endMarker = "// MARK: - Proxy Sentinel Monitor & Leak Guard"
+        let startRange = try #require(l10nSource.range(of: startMarker), "Anti-false-green: L10n.swift must contain Usage start marker")
+        let endRange = try #require(l10nSource.range(of: endMarker), "Anti-false-green: L10n.swift must contain Proxy Sentinel marker following Usage")
+        #expect(startRange.lowerBound < endRange.lowerBound)
+        let usageL10nSlice = String(l10nSource[startRange.lowerBound..<endRange.lowerBound])
+        #expect(usageL10nSlice.count > 80_000, "Anti-false-green: L10n Usage section must be non-empty")
+
+        for (index, line) in usageL10nSlice.components(separatedBy: .newlines).enumerated() {
+            for scalar in line.unicodeScalars where isForbiddenEmojiScalar(scalar) {
+                emojiViolations.append("L10n.swift(usage+\(index + 1)) U+\(String(scalar.value, radix: 16, uppercase: true))")
+            }
+        }
+        #expect(emojiViolations.isEmpty, "Usage Atelier zero-Emoji contract violated: \(emojiViolations.prefix(10).joined(separator: ", "))")
+
+        // 2. Usage UI custom controls focus-ring pairing (anti-false-green witness counts)
+        var usageFocusDisabledFiles = 0
+        var usageFocusDisabledTotal = 0
+        var focusViolations: [String] = []
+        for fileURL in usageAppFiles {
+            let source = try String(contentsOf: fileURL, encoding: .utf8)
+            let codeOnly = nonCommentLines(in: source).map(\.text).joined(separator: "\n")
+            let disabledCount = codeOnly.components(separatedBy: ".focusEffectDisabled()").count - 1
+            guard disabledCount > 0 else { continue }
+            usageFocusDisabledFiles += 1
+            usageFocusDisabledTotal += disabledCount
+            let ringCount = codeOnly.components(separatedBy: "HimalayaFocusRing(").count - 1
+            if ringCount < disabledCount {
+                focusViolations.append("\(fileURL.lastPathComponent): \(disabledCount) .focusEffectDisabled() vs \(ringCount) HimalayaFocusRing(")
+            }
+        }
+        #expect(usageFocusDisabledFiles >= 7, "Anti-false-green: expected >= 7 Usage UI files with custom focusable controls, got \(usageFocusDisabledFiles)")
+        #expect(usageFocusDisabledTotal >= 20, "Anti-false-green: expected >= 20 focusEffectDisabled sites across Usage UI, got \(usageFocusDisabledTotal)")
+        #expect(focusViolations.isEmpty, "Usage focus-ring pairing violated: \(focusViolations.joined(separator: "; "))")
+
+        // 3. Direct runtime contract checks on UsageExploreGridLayoutMachine, UsageCustomDateDraftMachine,
+        //    UsageDebouncedSearchMachine, and UsageHitstopConfirmationMachine
+        #expect(UsageExploreGridLayoutMachine.breakpoint == 820.0)
+        #expect(UsageExploreGridLayoutMachine.hysteresisHalfBand == 7.0)
+        #expect(UsageExploreGridLayoutMachine.unmeasured.isSingleColumn)
+        #expect(!UsageExploreGridLayoutMachine.unmeasured.isTwoColumn)
+        #expect(UsageExploreGridLayoutMachine.next(from: .unmeasured, width: 820) == .twoColumn)
+        #expect(UsageExploreGridLayoutMachine.next(from: .unmeasured, width: 819) == .singleColumn)
+        #expect(UsageExploreGridLayoutMachine.next(from: .twoColumn, width: 813) == .twoColumn)
+        #expect(UsageExploreGridLayoutMachine.next(from: .twoColumn, width: 812) == .singleColumn)
+        #expect(UsageExploreGridLayoutMachine.next(from: .singleColumn, width: 826) == .singleColumn)
+        #expect(UsageExploreGridLayoutMachine.next(from: .singleColumn, width: 827) == .twoColumn)
+
+        var draft = UsageCustomDateDraftMachine()
+        _ = draft.transition(.open(seedStartDay: "2026-12-01", seedEndDay: "2026-12-05", maxDay: "2026-12-06"))
+        #expect(draft.canCommit)
+        _ = draft.transition(.updateStartDay("2026-12-06", maxDay: "2026-12-06"))
+        #expect(!draft.canCommit)
+        #expect(draft.validation == .invalidStartAfterEnd)
+        #expect(draft.transition(.commit(maxDay: "2026-12-06")) == [.none])
+        _ = draft.transition(.updateStartDay("2026-12-01", maxDay: "2026-12-06"))
+        _ = draft.transition(.updateEndDay("2026-12-09", maxDay: "2026-12-06"))
+        #expect(!draft.canCommit)
+        #expect(draft.validation == .invalidFutureDate)
+        #expect(draft.transition(.commit(maxDay: "2026-12-06")) == [.none])
+        _ = draft.transition(.cancel)
+        #expect(!draft.isOpen)
+
+        #expect(UsageDebouncedSearchMachine.debounceMs == 150)
+        var search = UsageDebouncedSearchMachine()
+        let searchE1 = search.transition(.queryChanged("opus"))
+        #expect(searchE1 == [.scheduleDebounce(query: "opus", generation: 1, delayMs: 150)])
+        let searchE2 = search.transition(.queryChanged("gemini"))
+        #expect(searchE2 == [.cancelDebounce, .scheduleDebounce(query: "gemini", generation: 2, delayMs: 150)])
+        #expect(search.transition(.debounceFired(generation: 1)) == [.none])
+        #expect(search.transition(.clear) == [.cancelDebounce, .clearAppliedQuery])
+        #expect(search.isIdle)
+
+        #expect(UsageHitstopConfirmationMachine.hitstopDurationMs == 900)
+        #expect(UsageHitstopTarget.allCases.count == 8)
+        var hitstop = UsageHitstopConfirmationMachine()
+        _ = hitstop.transition(.trigger(.copySessionID))
+        let firstGen = try #require(hitstop.phase.activeGeneration)
+        _ = hitstop.transition(.trigger(.copyRequestJSON))
+        let secondGen = try #require(hitstop.phase.activeGeneration)
+        #expect(secondGen > firstGen)
+        _ = hitstop.transition(.timerFired(generation: firstGen))
+        #expect(hitstop.phase.isConfirmed(.copyRequestJSON))
+        _ = hitstop.transition(.timerFired(generation: secondGen))
+        #expect(hitstop.phase == .idle)
     }
 }
