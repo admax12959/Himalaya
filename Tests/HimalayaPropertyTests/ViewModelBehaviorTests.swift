@@ -698,17 +698,24 @@ struct ViewModelBehaviorTests {
         let initialCount = logsVM.entryCount
 
         // Emit a burst of 15 entries synchronously
+        let burstStart = ContinuousClock.now
         for i in 0..<15 {
             center.info(category: .proxy, source: "ThrottleTest", "Burst event #\(i)")
         }
 
-        // Immediately after burst (well under 100ms), throttled snapshot should not yet reflect all 15
+        // Immediately after synchronous burst (0ms), throttled snapshot must NOT synchronously flush all 15
+        #expect(logsVM.entryCount == initialCount, "100ms throttle must not synchronously flush during rapid burst")
+
+        // Yield briefly; only assert pre-window suppression if @MainActor resumed genuinely before the 100ms window
         try? await Task.sleep(for: .milliseconds(25))
+        let elapsedBeforeCheck = ContinuousClock.now - burstStart
         let earlyCount = logsVM.entryCount
-        #expect(earlyCount == initialCount, "100ms throttle should coalesce rapid bursts before flushing (earlyCount=\(earlyCount))")
+        if elapsedBeforeCheck < .milliseconds(85) {
+            #expect(earlyCount == initialCount, "100ms throttle should coalesce rapid bursts before flushing (earlyCount=\(earlyCount))")
+        }
 
         // After > 100ms throttle window, all 15 entries arrive in one coalesced refresh
-        let converged = await waitUntil(timeoutMs: 1_000) {
+        let converged = await waitUntil(timeoutMs: 2_000) {
             logsVM.entryCount == initialCount + 15
         }
         #expect(converged, "All 15 burst entries should appear after the 100ms throttle window")
@@ -1697,7 +1704,7 @@ struct ViewModelBehaviorTests {
 
     @Test("RouteMapView Scheme C offscreen renders Light & Dark across trans-Pacific, extreme 5-hop, regional, and detour topologies with ConcentricCard context")
     @MainActor
-    func routeMapViewOffscreenRenderContract() throws {
+    func routeMapViewOffscreenRenderContract() async throws {
         _ = NSApplication.shared
         let l10n = L10n(.zhHans)
 
@@ -1954,11 +1961,12 @@ struct ViewModelBehaviorTests {
             window.appearance = hosting.appearance
             window.contentView = hosting
             hosting.layoutSubtreeIfNeeded()
-            // Pump one layout pass so onGeometryChange settles autoFitCamera before capture
-            RunLoop.main.run(until: Date().addingTimeInterval(0.06))
+            // Yield MainActor asynchronously so onGeometryChange settles without starving concurrent @MainActor tests
+            try? await Task.sleep(for: .milliseconds(30))
             hosting.layoutSubtreeIfNeeded()
 
-            let scale = 2
+            let isExportingPreview = (previewDirPath?.isEmpty == false)
+            let scale = isExportingPreview ? 2 : 1
             let rep = try #require(
                 NSBitmapImageRep(
                     bitmapDataPlanes: nil,
@@ -1984,16 +1992,20 @@ struct ViewModelBehaviorTests {
             window.contentView = nil
             window.orderOut(nil)
 
-            // Anti-false-green: verify rendered bitmap has distinct colors across ocean, land tint, dot matrix, arc & HUD
+            // Anti-false-green: direct raw RGBA8 pointer sampling (zero ObjC colorAt allocations)
+            let rawPtr = try #require(rep.bitmapData)
+            let bytesPerRow = rep.bytesPerRow
+            let stepX = 45 * scale
+            let stepY = 30 * scale
+            let margin = 30 * scale
             var distinctSamples = Set<UInt32>()
-            for gx in stride(from: 60, to: rep.pixelsWide - 60, by: 90) {
-                for gy in stride(from: 60, to: rep.pixelsHigh - 60, by: 60) {
-                    if let c = rep.colorAt(x: gx, y: gy)?.usingColorSpace(.deviceRGB) {
-                        let key = (UInt32(c.redComponent * 31) << 10)
-                            | (UInt32(c.greenComponent * 31) << 5)
-                            | UInt32(c.blueComponent * 31)
-                        distinctSamples.insert(key)
-                    }
+            for gx in stride(from: margin, to: rep.pixelsWide - margin, by: stepX) {
+                for gy in stride(from: margin, to: rep.pixelsHigh - margin, by: stepY) {
+                    let offset = gy * bytesPerRow + gx * 4
+                    let r = UInt32(rawPtr[offset] >> 3)
+                    let g = UInt32(rawPtr[offset + 1] >> 3)
+                    let b = UInt32(rawPtr[offset + 2] >> 3)
+                    distinctSamples.insert((r << 10) | (g << 5) | b)
                 }
             }
             #expect(distinctSamples.count >= 4, "Scenario \(scenario.name) rendered too few distinct colors: \(distinctSamples.count)")
@@ -2005,12 +2017,13 @@ struct ViewModelBehaviorTests {
                     .appendingPathComponent(scenario.name)
                 try png.write(to: dest, options: .atomic)
             }
+            await Task.yield()
         }
     }
 
     @Test("RouteMapView dot-matrix snapshot (Spec §3.4 #7): Light & Dark across 1x/2.8x/5x zooms render visible land dots with non-zero contrast")
     @MainActor
-    func routeMapDotMatrixSnapshotContract() throws {
+    func routeMapDotMatrixSnapshotContract() async throws {
         _ = NSApplication.shared
         let l10n = L10n(.zhHans)
 
@@ -2063,7 +2076,7 @@ struct ViewModelBehaviorTests {
                 window.appearance = hosting.appearance
                 window.contentView = hosting
                 hosting.layoutSubtreeIfNeeded()
-                RunLoop.main.run(until: Date().addingTimeInterval(0.05))
+                try? await Task.sleep(for: .milliseconds(25))
                 hosting.layoutSubtreeIfNeeded()
 
                 let scale = 2
@@ -2091,34 +2104,44 @@ struct ViewModelBehaviorTests {
                 window.contentView = nil
                 window.orderOut(nil)
 
-                // Scan central map region at 2px resolution to confirm BOTH land tint pixels AND dot pixels rendered (anti-drop proof)
+                // Fast raw RGBA8 pointer scan (<1ms per frame; never starves @MainActor timers on 3-vCPU CI)
+                let rawPtr = try #require(rep.bitmapData)
+                let bytesPerRow = rep.bytesPerRow
+                let dotRByte = Int(expectedDotR * 255.0)
+                let dotGByte = Int(expectedDotG * 255.0)
+                let dotBByte = Int(expectedDotB * 255.0)
+                let tintRByte = Int(landTintR * 255.0)
+                let tintGByte = Int(landTintG * 255.0)
+                let tintBByte = Int(landTintB * 255.0)
                 var landTintHits = 0
                 var dotContrastHits = 0
-                for px in stride(from: 120, to: rep.pixelsWide - 120, by: 2) {
-                    for py in stride(from: 140, to: rep.pixelsHigh - 100, by: 2) {
-                        guard let c = rep.colorAt(x: px, y: py)?.usingColorSpace(.deviceRGB) else { continue }
-                        let r = Double(c.redComponent)
-                        let g = Double(c.greenComponent)
-                        let b = Double(c.blueComponent)
-                        let dTint = abs(r - landTintR) + abs(g - landTintG) + abs(b - landTintB)
-                        let dDot = abs(r - expectedDotR) + abs(g - expectedDotG) + abs(b - expectedDotB)
-                        if dTint < 0.08 {
+                for py in stride(from: 140, to: rep.pixelsHigh - 100, by: 2) {
+                    let rowBase = py * bytesPerRow
+                    for px in stride(from: 120, to: rep.pixelsWide - 120, by: 2) {
+                        let offset = rowBase + px * 4
+                        let r = Int(rawPtr[offset])
+                        let g = Int(rawPtr[offset + 1])
+                        let b = Int(rawPtr[offset + 2])
+                        let dTint = abs(r - tintRByte) + abs(g - tintGByte) + abs(b - tintBByte)
+                        let dDot = abs(r - dotRByte) + abs(g - dotGByte) + abs(b - dotBByte)
+                        if dTint < 22 {
                             landTintHits += 1
                         }
-                        if dDot < 0.14 {
+                        if dDot < 36 {
                             dotContrastHits += 1
                         }
                     }
                 }
                 #expect(landTintHits > 50, "Expected visible land tint pixels for \(isDark ? "dark" : "light") \(tierName), got \(landTintHits)")
                 #expect(dotContrastHits > 20, "Dot-matrix near-zero segments dropped for \(isDark ? "dark" : "light") \(tierName): got \(dotContrastHits) dot hits")
+                await Task.yield()
             }
         }
     }
 
     @Test("RouteMapView boundary topologies offscreen stability: 0/1/ultra-close/7-hop/antimeridian/NaN/narrow-640pt/4-accents")
     @MainActor
-    func routeMapBoundaryTopologiesOffscreenStability() throws {
+    func routeMapBoundaryTopologiesOffscreenStability() async throws {
         _ = NSApplication.shared
         let l10n = L10n(.en)
 
@@ -2187,7 +2210,7 @@ struct ViewModelBehaviorTests {
             window.appearance = hosting.appearance
             window.contentView = hosting
             hosting.layoutSubtreeIfNeeded()
-            RunLoop.main.run(until: Date().addingTimeInterval(0.03))
+            try? await Task.sleep(for: .milliseconds(20))
             hosting.layoutSubtreeIfNeeded()
 
             let rep = try #require(
@@ -2214,6 +2237,7 @@ struct ViewModelBehaviorTests {
             window.contentView = nil
             window.orderOut(nil)
             #expect(rep.pixelsWide == Int(size.width) && rep.pixelsHigh == Int(size.height), "Boundary \(c.name) failed render")
+            await Task.yield()
         }
     }
 
