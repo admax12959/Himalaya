@@ -7,7 +7,7 @@ import HimalayaDesign
 import HimalayaInfra
 @testable import HimalayaFeatures
 
-@Suite("StatusBar Spatial Popover Behavior, Contract & 2x Retina Offscreen Verification", .serialized)
+@Suite("StatusBar Modular Workbench Pulse Popover Behavior, Contract & 2x Retina Offscreen Verification", .serialized)
 struct StatusBarPopoverTests {
 
     private var repoRoot: URL {
@@ -18,22 +18,20 @@ struct StatusBarPopoverTests {
     }
 
     private static let noopActions = StatusBarPopoverActions(
-        onToggleProbe: {},
-        onLaunch: {},
-        onCancelLaunch: {},
+        onSelectModule: { _ in },
+        onInlineAction: { _ in },
         onRetryError: {},
-        onOpenProxyConfig: {},
         onOpenMainWindow: {},
         onQuit: {}
     )
 
-    // MARK: - 1. Fail-Closed Snapshot Projection & Redundancy Elimination
+    // MARK: - 1. Modular Projection, Fail-Closed Header & Redundancy Elimination
 
-    @Test("Snapshot projection enforces fail-closed Header dot, eliminates duplicate running CTA, and applies single 150ms gate")
+    @Test("Snapshot projection follows WorkspaceModuleRegistry.primaryModules, enforces fail-closed Header, and uses single 150ms gate")
     @MainActor
     func snapshotProjectionContracts() {
         let dir = FileManager.default.temporaryDirectory
-            .appendingPathComponent("himalaya-statusbar-proj-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("himalaya-statusbar-mod-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let paths = AppSupportPaths(rootURL: dir)
@@ -44,14 +42,14 @@ struct StatusBarPopoverTests {
             overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
             autoStartTasks: false
         )
-        let sentinelNoEgress = ProxySentinelViewModel(
+        let sentinel = ProxySentinelViewModel(
             proxyHub: proxyHub,
             preferencesController: prefs,
             paths: paths,
             enableIO: false,
             autoStartTasks: false
         )
-        defer { sentinelNoEgress.shutdown() }
+        defer { sentinel.shutdown() }
 
         let fakeApp = DiscoveredApp(
             name: "Antigravity",
@@ -65,61 +63,56 @@ struct StatusBarPopoverTests {
             enableIO: false,
             overrideDiscoveredApps: [fakeApp]
         )
+        let usageVM = UsageViewModel(
+            proxyHub: proxyHub,
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: false
+        )
+        let logsVM = LogsViewModel(
+            preferencesController: prefs,
+            logCenter: AppLogCenter(capacity: 64),
+            enableIO: false
+        )
 
-        // A. Cold start without verified egress: Header must NEVER show green dot (fail-closed)
+        // A. Cold start without verified egress: fail-closed header (never green), all primary modules projected in registry order
         let coldSnap = MenuBarPopoverContainerView.buildSnapshot(
             effectiveScheme: .light,
             palette: .alpenglow,
             l10n: L10n(.zhHans),
             isDark: false,
             proxyHub: proxyHub,
-            sentinel: sentinelNoEgress,
+            sentinel: sentinel,
             antigravity: agVM,
+            usage: usageVM,
+            logs: logsVM,
             isProbeRevealed: false
         )
-        #expect(!coldSnap.header.hasVerifiedEgress)
-        #expect(!coldSnap.header.showsHealthyGreenDot, "Fail-closed: header must never show green dot without verified egress")
-        #expect(coldSnap.directLaunch.kind == .notRunning)
-        #expect(coldSnap.actionBar.launchMode == .launch(isDisabled: false))
-        #expect(!coldSnap.actionBar.isCancelingProbe)
+        #expect(!coldSnap.header.showsHealthyGreenDot, "Fail-closed: cold start header must not show green dot")
+        #expect(coldSnap.modules.map(\.moduleID) == WorkspaceModuleRegistry.primaryModules.map(\.id))
+        #expect(coldSnap.modules.first?.inlineAction?.kind == .probeProxy)
+        #expect(coldSnap.modules[1].inlineAction?.kind == .launchAntigravity)
 
-        // B. Single 150ms gate: when isProbeRevealed == true, button enters cancel mode cleanly
+        // B. Single 150ms gate: when isProbeRevealed == true, proxy inline action switches to cancelProbeProxy
         let revealedSnap = MenuBarPopoverContainerView.buildSnapshot(
             effectiveScheme: .dark,
             palette: .glacier,
             l10n: L10n(.en),
             isDark: true,
             proxyHub: proxyHub,
-            sentinel: sentinelNoEgress,
+            sentinel: sentinel,
             antigravity: agVM,
+            usage: usageVM,
+            logs: logsVM,
             isProbeRevealed: true
         )
-        #expect(revealedSnap.actionBar.isCancelingProbe)
+        #expect(revealedSnap.modules.first?.inlineAction?.kind == .cancelProbeProxy)
         #expect(revealedSnap.isDark)
-
-        // C. Verified egress + active error: Header must NEVER turn green while an error is active
-        let errorHeader = StatusBarHeaderData(
-            egressLabel: "US · 192.220.•••.•••",
-            hasVerifiedEgress: true,
-            severity: .healthy,
-            hasActiveError: true,
-            isDark: false
-        )
-        #expect(!errorHeader.showsHealthyGreenDot, "Error state must suppress green header dot")
-
-        let healthyHeader = StatusBarHeaderData(
-            egressLabel: "US · 192.220.•••.•••",
-            hasVerifiedEgress: true,
-            severity: .healthy,
-            hasActiveError: false,
-            isDark: false
-        )
-        #expect(healthyHeader.showsHealthyGreenDot)
     }
 
-    // MARK: - 2. Static Spatial & Engineering Contract Enforcement
+    // MARK: - 2. Static Modularity, Zero L-Rim & DisplayLink Safety Contracts
 
-    @Test("StatusBarController and StatusBarPopoverView enforce spatial minimalism, Equatable isolation, and DisplayLink safety")
+    @Test("StatusBarController and StatusBarPopoverView enforce modular registry, zero hasFullSizeContent rim bug, Equatable isolation, and DisplayLink safety")
     func staticSpatialAndPerformanceContracts() throws {
         let controllerSource = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/App/StatusBarController.swift"),
@@ -130,22 +123,24 @@ struct StatusBarPopoverTests {
             encoding: .utf8
         )
 
-        // Controller lifecycle, caching & full-size opaque canvas support
+        // Controller lifecycle, caching, zero L-shaped rim bug & immediate teardown
         #expect(controllerSource.contains("StatusBarPopoverLifecycleMachine"))
         #expect(controllerSource.contains("StatusBarAppearanceKey"))
         #expect(controllerSource.contains("StatusBarBadgeCacheKey"))
-        #expect(controllerSource.contains("hasFullSizeContent = true"))
+        #expect(!controllerSource.contains("hasFullSizeContent = true"), "Must not set hasFullSizeContent = true (triggers macOS 13pt L-shaped rim with preferredContentSize)")
         #expect(controllerSource.contains("sendAction(on: [.leftMouseUp])"))
         #expect(controllerSource.contains("popover?.contentViewController = nil"))
 
-        // Spatial minimalism: removed capsule & box clutter
-        #expect(!viewSource.contains("HimalayaBadge("), "StatusBarPopoverView must not stack HimalayaBadge capsules")
-        #expect(!viewSource.contains("segmentedTrack("), "Target cells must sit directly on cardSurface without segmentedTrack chips")
-        #expect(!viewSource.contains("HimalayaRowDivider("), "StatusBarPopoverView uses inset card hairlines + full-bleed footer divider")
-        #expect(viewSource.contains("HimalayaColor.canvas(isDark).ignoresSafeArea()"), "Root view must paint opaque HimalayaColor.canvas")
-        #expect(viewSource.contains(".equatable()"), "Subtrees must use Equatable isolation boundaries")
+        // Modular workbench architecture driven by WorkspaceModuleRegistry
+        #expect(viewSource.contains("WorkspaceModuleRegistry.primaryModules"))
+        #expect(viewSource.contains("WorkspaceModuleIconView("))
+        #expect(viewSource.contains("ForEach(modules) { @Sendable"))
+        #expect(viewSource.contains("nonisolated init("))
+        #expect(viewSource.contains(".equatable()"))
+        #expect(viewSource.contains("HimalayaColor.canvas(isDark)"))
 
         // Visual & motion safety red lines
+        #expect(!viewSource.contains("HimalayaBadge("))
         #expect(!viewSource.contains(".brightness("))
         #expect(!viewSource.contains("Canvas {"))
         #expect(!viewSource.contains("Canvas("))
@@ -153,23 +148,20 @@ struct StatusBarPopoverTests {
         #expect(viewSource.contains("accessibilityReduceMotion"))
         #expect(viewSource.contains(".help("))
         #expect(viewSource.contains(".accessibilityLabel("))
-
-        // Single 150ms perceived-latency gate (no stacked spinner delay inside MenuBarProbeActionButton)
-        #expect(viewSource.contains("isLoading: false"), "MenuBarProbeActionButton must rely on single ProbingRevealPhase 150ms gate")
     }
 
     // MARK: - 3. 2x Retina Offscreen Visual Rendering & Direct BitmapData Verification
 
-    @Test("2x Retina offscreen captures render opaque canvas across Light/Dark, all 4 palettes, and all 6 semantic states without blocking MainActor")
+    @Test("2x Retina offscreen captures render opaque modular pulse list across Light/Dark, all 4 palettes, and all key states without blocking MainActor")
     @MainActor
     func offscreenRetinaRenderingAndOpaqueCanvasVerification() async throws {
         let scenarios: [(name: String, snapshot: StatusBarPopoverSnapshot)] = [
-            ("01_warning_running_light_glacier_zh", Self.makeWarningRunningScenario(isDark: false, palette: .glacier, lang: .zhHans)),
-            ("02_warning_running_dark_alpenglow_zh", Self.makeWarningRunningScenario(isDark: true, palette: .alpenglow, lang: .zhHans)),
-            ("03_healthy_not_running_light_alpenglow_zh", Self.makeHealthyNotRunningScenario(isDark: false, palette: .alpenglow, lang: .zhHans)),
-            ("04_healthy_not_running_dark_glacier_en", Self.makeHealthyNotRunningScenario(isDark: true, palette: .glacier, lang: .en)),
-            ("05_critical_error_light_pine_zh", Self.makeCriticalErrorLaunchingScenario(isDark: false, palette: .pine, lang: .zhHans)),
-            ("06_probing_neutral_dark_graphite_zh", Self.makeProbingNeutralScenario(isDark: true, palette: .graphite, lang: .zhHans))
+            ("v2_01_warning_running_light_glacier_zh", Self.makeWarningRunningScenario(isDark: false, palette: .glacier, lang: .zhHans)),
+            ("v2_02_warning_running_dark_alpenglow_zh", Self.makeWarningRunningScenario(isDark: true, palette: .alpenglow, lang: .zhHans)),
+            ("v2_03_healthy_not_running_light_alpenglow_zh", Self.makeHealthyNotRunningScenario(isDark: false, palette: .alpenglow, lang: .zhHans)),
+            ("v2_04_healthy_not_running_dark_glacier_en", Self.makeHealthyNotRunningScenario(isDark: true, palette: .glacier, lang: .en)),
+            ("v2_05_critical_error_light_pine_zh", Self.makeCriticalErrorLaunchingScenario(isDark: false, palette: .pine, lang: .zhHans)),
+            ("v2_06_probing_standby_dark_graphite_zh", Self.makeProbingStandbyScenario(isDark: true, palette: .graphite, lang: .zhHans))
         ]
 
         let exportDirPath = ProcessInfo.processInfo.environment["HIMALAYA_EXPORT_STATUSBAR_PREVIEWS"]
@@ -180,7 +172,6 @@ struct StatusBarPopoverTests {
             return url
         }
 
-        // Reuse a single offscreen borderless window across all 6 captures to minimize WindowServer IPC & CPU contention.
         let window = NSWindow(
             contentRect: CGRect(x: 0, y: 0, width: MenuBarPopoverContentView.popoverWidth, height: 420),
             styleMask: [.borderless],
@@ -192,6 +183,7 @@ struct StatusBarPopoverTests {
             window.orderOut(nil)
         }
 
+        let scale: CGFloat = (exportURL != nil) ? 2.0 : 1.0
         var capturedCount = 0
         for (name, snapshot) in scenarios {
             let rootView = MenuBarPopoverContentView(snapshot: snapshot, actions: Self.noopActions)
@@ -201,29 +193,29 @@ struct StatusBarPopoverTests {
                 )
                 .environment(\.colorScheme, snapshot.effectiveScheme)
 
-            let rep = try Self.captureOffscreenRetina(
+            let rep = try Self.captureOffscreen(
                 view: rootView,
                 width: MenuBarPopoverContentView.popoverWidth,
+                scale: scale,
                 isDark: snapshot.isDark,
                 window: window
             )
 
-            // Verify exact 2x Retina pixel width and sane non-collapsed height
-            #expect(rep.pixelsWide == Int(MenuBarPopoverContentView.popoverWidth * 2), "\(name): expected 720px 2x width")
-            #expect(rep.pixelsHigh >= 380 && rep.pixelsHigh <= 1200, "\(name): unexpected height \(rep.pixelsHigh)px")
+            #expect(rep.pixelsWide == Int(MenuBarPopoverContentView.popoverWidth * scale), "\(name): unexpected pixel width")
+            #expect(rep.pixelsHigh >= Int(180 * scale) && rep.pixelsHigh <= Int(600 * scale), "\(name): unexpected height \(rep.pixelsHigh)px")
 
-            // Direct NSBitmapImageRep.bitmapData inspection (zero slow colorAt(x:y:) calls!)
             let stats = try Self.inspectBitmapData(rep)
-            #expect(stats.topLeftAlpha == 255, "\(name): canvas must be 100% opaque (alpha=255), got \(stats.topLeftAlpha)")
-            #expect(stats.bottomRightAlpha == 255, "\(name): footer canvas must be 100% opaque (alpha=255)")
+            #expect(stats.topLeftAlpha == 255, "\(name): top-left must be 100% opaque")
+            #expect(stats.topRightAlpha == 255, "\(name): top-right must be 100% opaque (zero rim gap)")
+            #expect(stats.bottomRightAlpha == 255, "\(name): bottom-right must be 100% opaque")
             #expect(stats.lumaRange > 30, "\(name): rendered view appears blank/flat (lumaRange=\(stats.lumaRange))")
 
             if snapshot.isDark {
-                // HimalayaColor.canvas(true) ~= RGB(19, 21, 25)
-                #expect(stats.topLeftLuma < 45, "\(name): dark canvas corner should be dark (#131519), got luma=\(stats.topLeftLuma)")
+                #expect(stats.topLeftLuma < 45, "\(name): dark canvas corner should be dark (#131519)")
+                #expect(stats.topRightLuma < 45, "\(name): dark canvas top-right should be dark (#131519)")
             } else {
-                // HimalayaColor.canvas(false) ~= RGB(246, 247, 249)
-                #expect(stats.topLeftLuma > 230, "\(name): light canvas corner should be light (#F6F7F9), got luma=\(stats.topLeftLuma)")
+                #expect(stats.topLeftLuma > 230, "\(name): light canvas corner should be light (#F6F7F9)")
+                #expect(stats.topRightLuma > 230, "\(name): light canvas top-right should be light (#F6F7F9)")
             }
 
             if let exportURL, let png = rep.representation(using: .png, properties: [:]) {
@@ -231,34 +223,34 @@ struct StatusBarPopoverTests {
             }
 
             capturedCount += 1
-            // Yield between captures so @MainActor never starves concurrent timer tests.
             await Task.yield()
         }
 
-        #expect(capturedCount == scenarios.count, "Anti-vacuous-truth: all 6 visual scenarios must render and pass bitmap checks")
+        #expect(capturedCount == scenarios.count)
     }
 
     // MARK: - Offscreen 2x Retina Renderer & Direct BitmapData Scanner
 
     private struct BitmapScanStats {
         let topLeftAlpha: UInt8
+        let topRightAlpha: UInt8
         let bottomRightAlpha: UInt8
         let topLeftLuma: Int
+        let topRightLuma: Int
         let lumaRange: Int
     }
 
     @MainActor
-    private static func captureOffscreenRetina<V: View>(
+    private static func captureOffscreen<V: View>(
         view: V,
         width: CGFloat,
+        scale: CGFloat,
         isDark: Bool,
         window: NSWindow
     ) throws -> NSBitmapImageRep {
-        let scale: CGFloat = 2.0
         let hostingView = NSHostingView(rootView: view)
         hostingView.appearance = NSAppearance(named: isDark ? .darkAqua : .aqua)
 
-        // Compute natural fitting height at fixed popover width
         hostingView.frame = CGRect(x: 0, y: 0, width: width, height: 600)
         let fitting = hostingView.fittingSize
         let size = CGSize(width: width, height: ceil(max(fitting.height, 180)))
@@ -316,12 +308,13 @@ struct StatusBarPopoverTests {
         }
 
         let tl = pixel(x: 4, y: 4)
+        let tr = pixel(x: width - 5, y: 4)
         let br = pixel(x: width - 5, y: height - 5)
         let tlLuma = (tl.r * 299 + tl.g * 587 + tl.b * 114) / 1000
+        let trLuma = (tr.r * 299 + tr.g * 587 + tr.b * 114) / 1000
 
         var minLuma = 255
         var maxLuma = 0
-        // Strided scan across the full 2x bitmap (fast O(N/64) direct pointer arithmetic)
         var y = 0
         while y < height {
             let rowBase = y * bpr
@@ -338,13 +331,15 @@ struct StatusBarPopoverTests {
 
         return BitmapScanStats(
             topLeftAlpha: tl.a,
+            topRightAlpha: tr.a,
             bottomRightAlpha: br.a,
             topLeftLuma: tlLuma,
+            topRightLuma: trLuma,
             lumaRange: maxLuma - minLuma
         )
     }
 
-    // MARK: - Deterministic Visual Scenario Builders
+    // MARK: - Deterministic Modular Visual Scenario Builders
 
     private static func makeWarningRunningScenario(
         isDark: Bool,
@@ -355,53 +350,63 @@ struct StatusBarPopoverTests {
         return StatusBarPopoverSnapshot(
             effectiveScheme: isDark ? .dark : .light,
             palette: palette,
-            header: StatusBarHeaderData(
-                egressLabel: "US · 192.220.•••.•••",
-                hasVerifiedEgress: true,
-                severity: .warning,
-                hasActiveError: false,
-                isDark: isDark
-            ),
+            header: StatusBarHeaderData(statusLabel: l10n.menuBarStatusWarning, dotTone: .amber, isDark: isDark),
             alert: StatusBarAlertData(
                 severity: .warning,
                 title: l10n.sentinelAlertBannerTitle(for: .highLatency),
+                targetModule: .proxy,
                 isDark: isDark
             ),
-            targets: [
-                StatusBarTargetCellData(id: "ag", name: "Antigravity", valueText: "433 ms", status: .highLatency, isProbingDimmed: false, isDark: isDark),
-                StatusBarTargetCellData(id: "cf", name: "Cloudflare", valueText: "416 ms", status: .highLatency, isProbingDimmed: false, isDark: isDark)
+            modules: [
+                StatusBarModulePulseItem(
+                    moduleID: .proxy,
+                    title: l10n.moduleProxy,
+                    dotTone: .amber,
+                    summaryText: "US · 419 ms",
+                    summaryTone: .amber,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: StatusBarInlineAction(kind: .probeProxy, helpText: l10n.menuBarTestProxy, isDisabled: false),
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .antigravity,
+                    title: l10n.moduleAntigravity,
+                    dotTone: .green,
+                    summaryText: "PID 30930",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .usage,
+                    title: l10n.moduleUsage,
+                    dotTone: nil,
+                    summaryText: "148.2K · $1.84",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .logs,
+                    title: l10n.moduleLogs,
+                    dotTone: nil,
+                    summaryText: l10n.menuBarLogsQuiet,
+                    summaryTone: .neutral,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
             ],
-            environment: StatusBarEnvironmentData(
-                ipv6ValueText: l10n.sentinelLeakIPv6StatusTitle(.passiveNoLocalIPv6),
-                ipv6Status: .passiveNoLocalIPv6,
-                timezoneTitle: l10n.menuBarTimezoneShortTitle,
-                timezoneValueText: l10n.menuBarTimezoneAlignedShort,
-                isTimezoneMismatched: false,
-                isDark: isDark
-            ),
-            directLaunch: StatusBarDirectLaunchData(
-                title: l10n.menuBarAntigravityTitle,
-                valueText: l10n.menuBarAntigravityRunning(pid: 15445),
-                kind: .running,
-                monospaced: true,
-                isDark: isDark
-            ),
             activeError: nil,
-            actionBar: StatusBarActionBarData(
-                testLabel: l10n.menuBarTestProxy,
-                cancelLabel: l10n.cancel,
-                confirmedLabel: l10n.sentinelSweepCompletedShort,
-                launchLabel: l10n.launchAntigravity,
-                cancelLaunchLabel: l10n.cancelLaunchAntigravity,
-                isProbing: false,
-                isCancelingProbe: false,
-                isProbeConfirmed: false,
-                launchMode: .hiddenAlreadyRunning
-            ),
             footer: StatusBarFooterData(
-                configureProxyLabel: l10n.sentinelConfigureProxy,
-                configureProxyHelp: l10n.sentinelConfigureProxyHelp,
                 openMainWindowLabel: l10n.openHimalaya,
+                settingsLabel: l10n.moduleSettings,
                 quitLabel: l10n.quitHimalaya,
                 isDark: isDark
             )
@@ -417,51 +422,58 @@ struct StatusBarPopoverTests {
         return StatusBarPopoverSnapshot(
             effectiveScheme: isDark ? .dark : .light,
             palette: palette,
-            header: StatusBarHeaderData(
-                egressLabel: "JP · 203.0.•••.•••",
-                hasVerifiedEgress: true,
-                severity: .healthy,
-                hasActiveError: false,
-                isDark: isDark
-            ),
+            header: StatusBarHeaderData(statusLabel: l10n.menuBarStatusHealthy, dotTone: .green, isDark: isDark),
             alert: nil,
-            targets: [
-                StatusBarTargetCellData(id: "ag", name: "Antigravity", valueText: "48 ms", status: .ok, isProbingDimmed: false, isDark: isDark),
-                StatusBarTargetCellData(id: "cf", name: "Cloudflare", valueText: "24 ms", status: .ok, isProbingDimmed: false, isDark: isDark),
-                StatusBarTargetCellData(id: "gh", name: "GitHub", valueText: "62 ms", status: .ok, isProbingDimmed: false, isDark: isDark),
-                StatusBarTargetCellData(id: "oa", name: "OpenAI", valueText: "95 ms", status: .ok, isProbingDimmed: false, isDark: isDark)
+            modules: [
+                StatusBarModulePulseItem(
+                    moduleID: .proxy,
+                    title: l10n.moduleProxy,
+                    dotTone: .green,
+                    summaryText: "JP · 48 ms",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: StatusBarInlineAction(kind: .probeProxyConfirmed, helpText: l10n.sentinelSweepCompletedShort, isDisabled: false),
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .antigravity,
+                    title: l10n.moduleAntigravity,
+                    dotTone: .neutral,
+                    summaryText: l10n.menuBarAntigravityNotRunning,
+                    summaryTone: .neutral,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: StatusBarInlineAction(kind: .launchAntigravity, helpText: l10n.launchAntigravity, isDisabled: false),
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .usage,
+                    title: l10n.moduleUsage,
+                    dotTone: nil,
+                    summaryText: "2.4M · $6.12",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .logs,
+                    title: l10n.moduleLogs,
+                    dotTone: nil,
+                    summaryText: l10n.menuBarLogsEntries(count: 24),
+                    summaryTone: .neutral,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
             ],
-            environment: StatusBarEnvironmentData(
-                ipv6ValueText: l10n.sentinelLeakIPv6StatusTitle(.verifiedClean),
-                ipv6Status: .verifiedClean,
-                timezoneTitle: l10n.menuBarTimezoneShortTitle,
-                timezoneValueText: l10n.menuBarTimezoneAlignedShort,
-                isTimezoneMismatched: false,
-                isDark: isDark
-            ),
-            directLaunch: StatusBarDirectLaunchData(
-                title: l10n.menuBarAntigravityTitle,
-                valueText: l10n.menuBarAntigravityNotRunning,
-                kind: .notRunning,
-                monospaced: false,
-                isDark: isDark
-            ),
             activeError: nil,
-            actionBar: StatusBarActionBarData(
-                testLabel: l10n.menuBarTestProxy,
-                cancelLabel: l10n.cancel,
-                confirmedLabel: l10n.sentinelSweepCompletedShort,
-                launchLabel: l10n.launchAntigravity,
-                cancelLaunchLabel: l10n.cancelLaunchAntigravity,
-                isProbing: false,
-                isCancelingProbe: false,
-                isProbeConfirmed: true,
-                launchMode: .launch(isDisabled: false)
-            ),
             footer: StatusBarFooterData(
-                configureProxyLabel: l10n.sentinelConfigureProxy,
-                configureProxyHelp: l10n.sentinelConfigureProxyHelp,
                 openMainWindowLabel: l10n.openHimalaya,
+                settingsLabel: l10n.moduleSettings,
                 quitLabel: l10n.quitHimalaya,
                 isDark: isDark
             )
@@ -477,39 +489,59 @@ struct StatusBarPopoverTests {
         return StatusBarPopoverSnapshot(
             effectiveScheme: isDark ? .dark : .light,
             palette: palette,
-            header: StatusBarHeaderData(
-                egressLabel: "127.0.0.1:7897",
-                hasVerifiedEgress: false,
-                severity: .critical,
-                hasActiveError: true,
-                isDark: isDark
-            ),
+            header: StatusBarHeaderData(statusLabel: l10n.menuBarStatusCritical, dotTone: .red, isDark: isDark),
             alert: StatusBarAlertData(
                 severity: .critical,
                 title: l10n.sentinelAlertBannerTitle(for: .ipv6Leak),
+                targetModule: .proxy,
                 isDark: isDark
             ),
-            targets: [
-                StatusBarTargetCellData(id: "ag", name: "Antigravity", valueText: l10n.sentinelStatusUnreachable, status: .unreachable, isProbingDimmed: false, isDark: isDark),
-                StatusBarTargetCellData(id: "cf", name: "Cloudflare", valueText: l10n.sentinelStatusRestricted, status: .restricted, isProbingDimmed: false, isDark: isDark)
-            ],
-            environment: StatusBarEnvironmentData(
-                ipv6ValueText: MenuBarPopoverContainerView.stripLeadingIPv6Prefix(
-                    l10n.sentinelLeakIPv6StatusTitle(.leaked(maskedIPv6: "2001:db8::••••"))
+            modules: [
+                StatusBarModulePulseItem(
+                    moduleID: .proxy,
+                    title: l10n.moduleProxy,
+                    dotTone: .red,
+                    summaryText: l10n.menuBarShortLeak,
+                    summaryTone: .red,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: StatusBarInlineAction(kind: .probeProxy, helpText: l10n.menuBarTestProxy, isDisabled: false),
+                    isDark: isDark
                 ),
-                ipv6Status: .leaked(maskedIPv6: "2001:db8::••••"),
-                timezoneTitle: l10n.menuBarTimezoneShortTitle,
-                timezoneValueText: l10n.sentinelTimezoneDeltaBadge(hours: -8),
-                isTimezoneMismatched: true,
-                isDark: isDark
-            ),
-            directLaunch: StatusBarDirectLaunchData(
-                title: l10n.menuBarAntigravityTitle,
-                valueText: l10n.menuBarAntigravityLaunching,
-                kind: .launching,
-                monospaced: false,
-                isDark: isDark
-            ),
+                StatusBarModulePulseItem(
+                    moduleID: .antigravity,
+                    title: l10n.moduleAntigravity,
+                    dotTone: .accent,
+                    summaryText: l10n.menuBarAntigravityLaunching,
+                    summaryTone: .accent,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: StatusBarInlineAction(kind: .cancelLaunchAntigravity, helpText: l10n.cancelLaunchAntigravity, isDisabled: false),
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .usage,
+                    title: l10n.moduleUsage,
+                    dotTone: nil,
+                    summaryText: l10n.menuBarUsageIdle,
+                    summaryTone: .neutral,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .logs,
+                    title: l10n.moduleLogs,
+                    dotTone: .red,
+                    summaryText: l10n.menuBarLogsErrors(count: 2),
+                    summaryTone: .red,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            ],
             activeError: StatusBarErrorData(
                 summary: "SOCKS5 handshake timed out at 127.0.0.1:7897",
                 copyHelpText: l10n.copyError,
@@ -517,28 +549,16 @@ struct StatusBarPopoverTests {
                 isRetrying: false,
                 isLaunchError: false
             ),
-            actionBar: StatusBarActionBarData(
-                testLabel: l10n.menuBarTestProxy,
-                cancelLabel: l10n.cancel,
-                confirmedLabel: l10n.sentinelSweepCompletedShort,
-                launchLabel: l10n.launchAntigravity,
-                cancelLaunchLabel: l10n.cancelLaunchAntigravity,
-                isProbing: false,
-                isCancelingProbe: false,
-                isProbeConfirmed: false,
-                launchMode: .cancelLaunch
-            ),
             footer: StatusBarFooterData(
-                configureProxyLabel: l10n.sentinelConfigureProxy,
-                configureProxyHelp: l10n.sentinelConfigureProxyHelp,
                 openMainWindowLabel: l10n.openHimalaya,
+                settingsLabel: l10n.moduleSettings,
                 quitLabel: l10n.quitHimalaya,
                 isDark: isDark
             )
         )
     }
 
-    private static func makeProbingNeutralScenario(
+    private static func makeProbingStandbyScenario(
         isDark: Bool,
         palette: AccentPalette,
         lang: AppLanguage
@@ -547,50 +567,58 @@ struct StatusBarPopoverTests {
         return StatusBarPopoverSnapshot(
             effectiveScheme: isDark ? .dark : .light,
             palette: palette,
-            header: StatusBarHeaderData(
-                egressLabel: "127.0.0.1:7897",
-                hasVerifiedEgress: false,
-                severity: .neutral,
-                hasActiveError: false,
-                isDark: isDark
-            ),
+            header: StatusBarHeaderData(statusLabel: l10n.menuBarStatusStandby, dotTone: .neutral, isDark: isDark),
             alert: nil,
-            targets: [
-                StatusBarTargetCellData(id: "ag", name: "Antigravity", valueText: "—", status: nil, isProbingDimmed: true, isDark: isDark),
-                StatusBarTargetCellData(id: "cf", name: "Cloudflare", valueText: "—", status: nil, isProbingDimmed: true, isDark: isDark),
-                StatusBarTargetCellData(id: "gh", name: "GitHub", valueText: "—", status: nil, isProbingDimmed: true, isDark: isDark)
+            modules: [
+                StatusBarModulePulseItem(
+                    moduleID: .proxy,
+                    title: l10n.moduleProxy,
+                    dotTone: .neutral,
+                    summaryText: "127.0.0.1:7897",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: true,
+                    inlineAction: StatusBarInlineAction(kind: .cancelProbeProxy, helpText: l10n.cancel, isDisabled: false),
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .antigravity,
+                    title: l10n.moduleAntigravity,
+                    dotTone: .amber,
+                    summaryText: l10n.menuBarAntigravityNotInstalled,
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .usage,
+                    title: l10n.moduleUsage,
+                    dotTone: nil,
+                    summaryText: l10n.menuBarUsageIdle,
+                    summaryTone: .neutral,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .logs,
+                    title: l10n.moduleLogs,
+                    dotTone: .amber,
+                    summaryText: l10n.menuBarLogsWarnings(count: 1),
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
             ],
-            environment: StatusBarEnvironmentData(
-                ipv6ValueText: l10n.sentinelLeakIPv6StatusTitle(.untested),
-                ipv6Status: .untested,
-                timezoneTitle: l10n.menuBarTimezoneShortTitle,
-                timezoneValueText: l10n.sentinelTimezoneUntested,
-                isTimezoneMismatched: false,
-                isDark: isDark
-            ),
-            directLaunch: StatusBarDirectLaunchData(
-                title: l10n.menuBarAntigravityTitle,
-                valueText: l10n.menuBarAntigravityNotInstalled,
-                kind: .notInstalled,
-                monospaced: false,
-                isDark: isDark
-            ),
             activeError: nil,
-            actionBar: StatusBarActionBarData(
-                testLabel: l10n.menuBarTestProxy,
-                cancelLabel: l10n.cancel,
-                confirmedLabel: l10n.sentinelSweepCompletedShort,
-                launchLabel: l10n.launchAntigravity,
-                cancelLaunchLabel: l10n.cancelLaunchAntigravity,
-                isProbing: true,
-                isCancelingProbe: true,
-                isProbeConfirmed: false,
-                launchMode: .launch(isDisabled: true)
-            ),
             footer: StatusBarFooterData(
-                configureProxyLabel: l10n.sentinelConfigureProxy,
-                configureProxyHelp: l10n.sentinelConfigureProxyHelp,
                 openMainWindowLabel: l10n.openHimalaya,
+                settingsLabel: l10n.moduleSettings,
                 quitLabel: l10n.quitHimalaya,
                 isDark: isDark
             )

@@ -11,8 +11,9 @@ import SwiftUI
 ///   double-bounce flicker on `.transient` dismissal and guards against stale `popoverDidClose` races.
 /// - **Zero Redundant Redraws (`StatusBarAppearanceKey` + 4-entry badge cache)**: Deduplicates
 ///   `NSStatusItem` mutations and caches rendered 18×18pt badged `NSImage` assets across callbacks.
-/// - **Live Appearance Sync**: Observes menu bar `effectiveAppearance` KVO and app appearance/language
-///   updates so both the status icon and open popover stay strictly synchronized.
+/// - **Zero 13pt L-Shaped Rim**: Keeps `hasFullSizeContent = false` (avoiding the macOS 14+
+///   `hasFullSizeContent + preferredContentSize` arrow-inset over-expansion bug) and synchronizes
+///   the hosting layer's opaque background color with `HimalayaColor.canvas(isDark)`.
 /// - **Zero-Cost Closed Popover**: Releases `popover?.contentViewController = nil` immediately on close.
 @MainActor
 final class StatusBarController: NSObject, NSPopoverDelegate {
@@ -20,8 +21,10 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let proxyHubViewModel: ProxyHubViewModel
     private let proxySentinelViewModel: ProxySentinelViewModel
     private let antigravityViewModel: AntigravityViewModel
+    private let usageViewModel: UsageViewModel
+    private let logsViewModel: LogsViewModel
     private let onOpenMainWindow: @MainActor @Sendable () -> Void
-    private let onOpenProxyConfig: @MainActor @Sendable () -> Void
+    private let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
 
     private var statusItem: NSStatusItem?
     private var popover: NSPopover?
@@ -70,15 +73,19 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         proxyHubViewModel: ProxyHubViewModel,
         proxySentinelViewModel: ProxySentinelViewModel,
         antigravityViewModel: AntigravityViewModel,
+        usageViewModel: UsageViewModel,
+        logsViewModel: LogsViewModel,
         onOpenMainWindow: @escaping @MainActor @Sendable () -> Void,
-        onOpenProxyConfig: @escaping @MainActor @Sendable () -> Void = {}
+        onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void
     ) {
         self.preferencesController = preferencesController
         self.proxyHubViewModel = proxyHubViewModel
         self.proxySentinelViewModel = proxySentinelViewModel
         self.antigravityViewModel = antigravityViewModel
+        self.usageViewModel = usageViewModel
+        self.logsViewModel = logsViewModel
         self.onOpenMainWindow = onOpenMainWindow
-        self.onOpenProxyConfig = onOpenProxyConfig
+        self.onSelectModule = onSelectModule
         super.init()
     }
 
@@ -172,7 +179,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     func closePopover() {
         let effects = lifecycleMachine.transition(.programmaticCloseRequested)
         applyLifecycleEffects(effects)
-        // Defensive fallback if popover remained shown outside FSM tracking.
         if let popover, popover.isShown {
             removeOutsideClickMonitor()
             popover.performClose(nil)
@@ -252,7 +258,6 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             let created = NSPopover()
             created.behavior = .transient
             created.animates = true
-            created.hasFullSizeContent = true
             created.delegate = self
             popover = created
             activePopover = created
@@ -263,17 +268,20 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             proxyHubViewModel: proxyHubViewModel,
             proxySentinelViewModel: proxySentinelViewModel,
             antigravityViewModel: antigravityViewModel,
+            usageViewModel: usageViewModel,
+            logsViewModel: logsViewModel,
+            onSelectModule: { [weak self] moduleID in
+                self?.closePopover()
+                self?.onSelectModule(moduleID)
+            },
             onOpenMainWindow: { [weak self] in
                 self?.closePopover()
                 self?.onOpenMainWindow()
-            },
-            onOpenProxyConfig: { [weak self] in
-                self?.closePopover()
-                self?.onOpenProxyConfig()
             }
         )
         let hostingController = NSHostingController(rootView: rootView)
         hostingController.sizingOptions = .preferredContentSize
+        hostingController.view.wantsLayer = true
 
         activePopover.contentViewController = hostingController
         syncPopoverAppearance()
@@ -290,13 +298,22 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
 
     private func syncPopoverAppearance() {
         guard let activePopover = popover else { return }
+        let isDark: Bool
         switch preferencesController.appearance {
         case .system:
             activePopover.appearance = nil
+            let effective = NSApp?.effectiveAppearance.bestMatch(from: [.darkAqua, .aqua])
+            isDark = (effective == .darkAqua)
         case .light:
             activePopover.appearance = NSAppearance(named: .aqua)
+            isDark = false
         case .dark:
             activePopover.appearance = NSAppearance(named: .darkAqua)
+            isDark = true
+        }
+        if let hostView = activePopover.contentViewController?.view {
+            hostView.wantsLayer = true
+            hostView.layer?.backgroundColor = NSColor(HimalayaColor.canvas(isDark)).cgColor
         }
     }
 

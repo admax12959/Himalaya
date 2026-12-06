@@ -1802,6 +1802,15 @@ struct DesignSystemContractTests {
                 "ProxyHubModuleView must not declare a global primarySlot CTA (found: \(tail))"
             )
         }
+
+        // AntigravityModuleView must also use widthPolicy: .workbench so Hero Stage aligns with top-right Params button
+        let agURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift")
+        let agSource = try String(contentsOf: agURL, encoding: .utf8)
+        let agCode = nonCommentLines(in: agSource).map(\.text).joined(separator: "\n")
+        #expect(
+            agCode.contains("widthPolicy: .workbench"),
+            "AntigravityModuleView must use widthPolicy: .workbench so hero stage aligns with header right rail"
+        )
     }
 
     @Test("Leak Security Open Sanctuary contract: zero 62/38 bento, zero Canvas/brightness/subpixel offset, Equatable boundaries, LeadingIndicatorSlot, Coyote popover, HimalayaSheetChrome, a11y, reduceMotion, and single CTA")

@@ -107,6 +107,42 @@ public struct L10n: Sendable, Equatable {
     public var menuBarTestingProxy: String { t(en: "Testing…", zhHans: "测速中…", zhHant: "測速中…", ja: "確認中…", de: "Prüfe…") }
     public var menuBarTimezoneShortTitle: String { t(en: "Timezone", zhHans: "时区", zhHant: "時區", ja: "時差", de: "Zeitzone") }
     public var menuBarTimezoneAlignedShort: String { t(en: "Aligned", zhHans: "一致", zhHant: "一致", ja: "一致", de: "Gleich") }
+    public var menuBarStatusHealthy: String { t(en: "Healthy", zhHans: "运行正常", zhHant: "運作正常", ja: "正常", de: "Bereit") }
+    public var menuBarStatusWarning: String { t(en: "Attention", zhHans: "存在提醒", zhHant: "存在提醒", ja: "注意", de: "Hinweis") }
+    public var menuBarStatusCritical: String { t(en: "Action needed", zhHans: "需要处理", zhHant: "需要處理", ja: "要対応", de: "Handlungsbedarf") }
+    public var menuBarStatusStandby: String { t(en: "Standby", zhHans: "待检测", zhHant: "待檢測", ja: "待機中", de: "Standby") }
+    public var menuBarUsageIdle: String { t(en: "No data", zhHans: "暂无记录", zhHant: "尚無記錄", ja: "記録なし", de: "Keine Daten") }
+    public var menuBarLogsQuiet: String { t(en: "Quiet", zhHans: "无异常", zhHant: "無異常", ja: "異常なし", de: "Ruhig") }
+
+    public func menuBarLogsErrors(count: Int) -> String {
+        t(
+            en: count == 1 ? "1 error" : "\(count) errors",
+            zhHans: "\(count) 条错误",
+            zhHant: "\(count) 筆錯誤",
+            ja: "エラー \(count) 件",
+            de: "\(count) Fehler"
+        )
+    }
+
+    public func menuBarLogsWarnings(count: Int) -> String {
+        t(
+            en: count == 1 ? "1 warning" : "\(count) warnings",
+            zhHans: "\(count) 条警告",
+            zhHant: "\(count) 筆警告",
+            ja: "警告 \(count) 件",
+            de: count == 1 ? "1 Warnung" : "\(count) Warnungen"
+        )
+    }
+
+    public func menuBarLogsEntries(count: Int) -> String {
+        t(
+            en: count == 1 ? "1 entry" : "\(count) entries",
+            zhHans: "\(count) 条记录",
+            zhHant: "\(count) 筆記錄",
+            ja: "\(count) 件",
+            de: count == 1 ? "1 Eintrag" : "\(count) Einträge"
+        )
+    }
 
     public func menuBarAntigravityRunning(pid: Int32) -> String {
         t(

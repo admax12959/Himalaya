@@ -1,58 +1,64 @@
 import AppKit
 import HimalayaCore
 import HimalayaDesign
+import HimalayaInfra
 import SwiftUI
 
-// MARK: - Immutable Equatable Snapshot Projections (Zero-Waste Observation Isolation)
+// MARK: - Extensible Modular Workbench Pulse Snapshot (Zero-Waste Observation Isolation)
+
+internal enum StatusBarPulseTone: Equatable, Sendable {
+    case neutral
+    case green
+    case amber
+    case red
+    case accent
+}
+
+internal enum StatusBarInlineActionKind: Equatable, Sendable {
+    case probeProxy
+    case cancelProbeProxy
+    case probeProxyConfirmed
+    case launchAntigravity
+    case cancelLaunchAntigravity
+}
+
+internal struct StatusBarInlineAction: Equatable, Sendable {
+    let kind: StatusBarInlineActionKind
+    let helpText: String
+    let isDisabled: Bool
+}
+
+/// Uniform summary row projected from `WorkspaceModuleRegistry.primaryModules`.
+/// Any future module added to `WorkspaceModuleRegistry` plugs into this exact row contract
+/// without redesigning or crowding the menu bar popover.
+internal struct StatusBarModulePulseItem: Equatable, Sendable, Identifiable {
+    let moduleID: WorkspaceModuleID
+    let title: String
+    let dotTone: StatusBarPulseTone?
+    let summaryText: String
+    let summaryTone: StatusBarPulseTone
+    let monospaced: Bool
+    let isDimmed: Bool
+    let inlineAction: StatusBarInlineAction?
+    let isDark: Bool
+
+    var id: WorkspaceModuleID { moduleID }
+}
 
 internal struct StatusBarHeaderData: Equatable, Sendable {
-    let egressLabel: String
-    let hasVerifiedEgress: Bool
-    let severity: ProxySentinelSeverity
-    let hasActiveError: Bool
+    let statusLabel: String
+    let dotTone: StatusBarPulseTone
     let isDark: Bool
 
     var showsHealthyGreenDot: Bool {
-        severity == .healthy && hasVerifiedEgress && !hasActiveError
+        dotTone == .green
     }
 }
 
 internal struct StatusBarAlertData: Equatable, Sendable {
     let severity: ProxySentinelSeverity
     let title: String
-    let isDark: Bool
-}
-
-internal struct StatusBarTargetCellData: Equatable, Sendable, Identifiable {
-    let id: String
-    let name: String
-    let valueText: String
-    let status: ProbeTargetStatus?
-    let isProbingDimmed: Bool
-    let isDark: Bool
-}
-
-internal struct StatusBarEnvironmentData: Equatable, Sendable {
-    let ipv6ValueText: String
-    let ipv6Status: IPv6LeakStatus
-    let timezoneTitle: String
-    let timezoneValueText: String
-    let isTimezoneMismatched: Bool
-    let isDark: Bool
-}
-
-internal enum StatusBarDirectLaunchVisualKind: Equatable, Sendable {
-    case running
-    case launching
-    case notInstalled
-    case notRunning
-}
-
-internal struct StatusBarDirectLaunchData: Equatable, Sendable {
-    let title: String
-    let valueText: String
-    let kind: StatusBarDirectLaunchVisualKind
-    let monospaced: Bool
+    let targetModule: WorkspaceModuleID
     let isDark: Bool
 }
 
@@ -64,31 +70,9 @@ internal struct StatusBarErrorData: Equatable, Sendable {
     let isLaunchError: Bool
 }
 
-internal enum StatusBarActionLaunchMode: Equatable, Sendable {
-    /// Antigravity is already running: hide launch button and let Probe span full width.
-    case hiddenAlreadyRunning
-    /// Launch gate or process startup in-flight: show subtle destructive Cancel Launch CTA.
-    case cancelLaunch
-    /// Antigravity not running: show accent Launch Antigravity CTA.
-    case launch(isDisabled: Bool)
-}
-
-internal struct StatusBarActionBarData: Equatable, Sendable {
-    let testLabel: String
-    let cancelLabel: String
-    let confirmedLabel: String
-    let launchLabel: String
-    let cancelLaunchLabel: String
-    let isProbing: Bool
-    let isCancelingProbe: Bool
-    let isProbeConfirmed: Bool
-    let launchMode: StatusBarActionLaunchMode
-}
-
 internal struct StatusBarFooterData: Equatable, Sendable {
-    let configureProxyLabel: String
-    let configureProxyHelp: String
     let openMainWindowLabel: String
+    let settingsLabel: String
     let quitLabel: String
     let isDark: Bool
 }
@@ -98,35 +82,32 @@ internal struct StatusBarPopoverSnapshot: Equatable, Sendable {
     let palette: AccentPalette
     let header: StatusBarHeaderData
     let alert: StatusBarAlertData?
-    let targets: [StatusBarTargetCellData]
-    let environment: StatusBarEnvironmentData
-    let directLaunch: StatusBarDirectLaunchData
+    let modules: [StatusBarModulePulseItem]
     let activeError: StatusBarErrorData?
-    let actionBar: StatusBarActionBarData
     let footer: StatusBarFooterData
 
     var isDark: Bool { effectiveScheme == .dark }
 }
 
 internal struct StatusBarPopoverActions: Sendable {
-    let onToggleProbe: @MainActor @Sendable () -> Void
-    let onLaunch: @MainActor @Sendable () -> Void
-    let onCancelLaunch: @MainActor @Sendable () -> Void
+    let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
+    let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
     let onRetryError: @MainActor @Sendable () -> Void
-    let onOpenProxyConfig: @MainActor @Sendable () -> Void
     let onOpenMainWindow: @MainActor @Sendable () -> Void
     let onQuit: @MainActor @Sendable () -> Void
 }
 
-// MARK: - Thin Observable Adapter (Reads Minimal Fields Only)
+// MARK: - Thin Observable Adapter (Reads Minimal In-Memory Fields Only, Zero Disk I/O)
 
 internal struct MenuBarPopoverContainerView: View {
     @Bindable var preferencesController: AppPreferencesController
     @Bindable var proxyHubViewModel: ProxyHubViewModel
     @Bindable var proxySentinelViewModel: ProxySentinelViewModel
     @Bindable var antigravityViewModel: AntigravityViewModel
+    @Bindable var usageViewModel: UsageViewModel
+    @Bindable var logsViewModel: LogsViewModel
+    let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
     let onOpenMainWindow: @MainActor @Sendable () -> Void
-    let onOpenProxyConfig: @MainActor @Sendable () -> Void
 
     @Environment(\.colorScheme) private var systemScheme
     @State private var probeRevealPhase: ProbingRevealPhase = .hidden
@@ -150,19 +131,23 @@ internal struct MenuBarPopoverContainerView: View {
             proxyHub: proxyHubViewModel,
             sentinel: proxySentinelViewModel,
             antigravity: antigravityViewModel,
+            usage: usageViewModel,
+            logs: logsViewModel,
             isProbeRevealed: isProbeRevealed
         )
 
         let isLaunchError = snapshot.activeError?.isLaunchError ?? false
         let actions = StatusBarPopoverActions(
-            onToggleProbe: { [proxySentinelViewModel, l10n] in
-                proxySentinelViewModel.toggleSweep(l10n: l10n)
-            },
-            onLaunch: { [antigravityViewModel, l10n] in
-                antigravityViewModel.toggleLaunch(l10n: l10n)
-            },
-            onCancelLaunch: { [antigravityViewModel] in
-                antigravityViewModel.cancelLaunch()
+            onSelectModule: onSelectModule,
+            onInlineAction: { [proxySentinelViewModel, antigravityViewModel, l10n] kind in
+                switch kind {
+                case .probeProxy, .cancelProbeProxy, .probeProxyConfirmed:
+                    proxySentinelViewModel.toggleSweep(l10n: l10n)
+                case .launchAntigravity:
+                    antigravityViewModel.toggleLaunch(l10n: l10n)
+                case .cancelLaunchAntigravity:
+                    antigravityViewModel.cancelLaunch()
+                }
             },
             onRetryError: { [antigravityViewModel, proxySentinelViewModel, l10n] in
                 if isLaunchError {
@@ -171,7 +156,6 @@ internal struct MenuBarPopoverContainerView: View {
                     proxySentinelViewModel.toggleSweep(l10n: l10n)
                 }
             },
-            onOpenProxyConfig: onOpenProxyConfig,
             onOpenMainWindow: onOpenMainWindow,
             onQuit: {
                 NSApp.terminate(nil)
@@ -216,28 +200,45 @@ internal struct MenuBarPopoverContainerView: View {
         proxyHub: ProxyHubViewModel,
         sentinel: ProxySentinelViewModel,
         antigravity: AntigravityViewModel,
+        usage: UsageViewModel,
+        logs: LogsViewModel,
         isProbeRevealed: Bool
     ) -> StatusBarPopoverSnapshot {
         let alertSnap = sentinel.alertSnapshot
         let launchError = antigravity.lastLaunchErrorMessage
         let activeErrorMessage = launchError ?? proxyHub.activeErrorMessage
         let hasActiveError = (activeErrorMessage?.isEmpty == false)
+        let hasVerifiedEgress = sentinel.lastEgress != nil
 
-        let lastEgress = sentinel.lastEgress
-        let egressLabel: String = {
-            if let egress = lastEgress, let country = egress.countryCode {
-                return "\(country) · \(egress.maskedIP)"
+        // Fail-closed global header posture: only .green when healthy + verified egress + zero active errors
+        let header: StatusBarHeaderData = {
+            if hasActiveError || alertSnap.severity == .critical {
+                return StatusBarHeaderData(
+                    statusLabel: l10n.menuBarStatusCritical,
+                    dotTone: .red,
+                    isDark: isDark
+                )
             }
-            return proxyHub.endpointDisplayString()
+            if alertSnap.severity == .warning {
+                return StatusBarHeaderData(
+                    statusLabel: l10n.menuBarStatusWarning,
+                    dotTone: .amber,
+                    isDark: isDark
+                )
+            }
+            if alertSnap.severity == .healthy && hasVerifiedEgress {
+                return StatusBarHeaderData(
+                    statusLabel: l10n.menuBarStatusHealthy,
+                    dotTone: .green,
+                    isDark: isDark
+                )
+            }
+            return StatusBarHeaderData(
+                statusLabel: l10n.menuBarStatusStandby,
+                dotTone: .neutral,
+                isDark: isDark
+            )
         }()
-
-        let header = StatusBarHeaderData(
-            egressLabel: egressLabel,
-            hasVerifiedEgress: lastEgress != nil,
-            severity: alertSnap.severity,
-            hasActiveError: hasActiveError,
-            isDark: isDark
-        )
 
         let alert: StatusBarAlertData? = {
             guard let cause = alertSnap.primaryCause,
@@ -248,119 +249,64 @@ internal struct MenuBarPopoverContainerView: View {
             return StatusBarAlertData(
                 severity: alertSnap.severity,
                 title: l10n.sentinelAlertBannerTitle(for: cause),
+                targetModule: .proxy,
                 isDark: isDark
             )
         }()
 
-        let targets: [StatusBarTargetCellData] = sentinel.enabledTargets.prefix(4).map { target in
-            let sample = sentinel.latestSampleByTargetID[target.id]
-            let valueText: String = {
-                guard let sample else { return "—" }
-                switch sample.status {
-                case .ok, .highLatency:
-                    return sample.latencyMs.map { HimalayaLatencyCapsule.formatLatencyMs($0) } ?? "—"
-                case .restricted:
-                    return l10n.sentinelStatusRestricted
-                case .unreachable:
-                    return l10n.sentinelStatusUnreachable
-                }
-            }()
-            let isProbing = sentinel.isProbingTarget(target.id)
-            return StatusBarTargetCellData(
-                id: target.id,
-                name: target.name,
-                valueText: valueText,
-                status: sample?.status,
-                isProbingDimmed: isProbing && isProbeRevealed,
-                isDark: isDark
-            )
+        let modules: [StatusBarModulePulseItem] = WorkspaceModuleRegistry.primaryModules.map { descriptor in
+            switch descriptor.id {
+            case .proxy:
+                return buildProxyRow(
+                    title: descriptor.title(l10n: l10n),
+                    proxyHub: proxyHub,
+                    sentinel: sentinel,
+                    alertSnap: alertSnap,
+                    isProbeRevealed: isProbeRevealed,
+                    l10n: l10n,
+                    isDark: isDark
+                )
+            case .antigravity:
+                return buildAntigravityRow(
+                    title: descriptor.title(l10n: l10n),
+                    antigravity: antigravity,
+                    l10n: l10n,
+                    isDark: isDark
+                )
+            case .usage:
+                return buildUsageRow(
+                    title: descriptor.title(l10n: l10n),
+                    usage: usage,
+                    l10n: l10n,
+                    isDark: isDark
+                )
+            case .logs:
+                return buildLogsRow(
+                    title: descriptor.title(l10n: l10n),
+                    logs: logs,
+                    l10n: l10n,
+                    isDark: isDark
+                )
+            case .settings:
+                return StatusBarModulePulseItem(
+                    moduleID: .settings,
+                    title: descriptor.title(l10n: l10n),
+                    dotTone: nil,
+                    summaryText: "",
+                    summaryTone: .neutral,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            }
         }
-
-        let ipv6Status = sentinel.leakTruthState.ipv6
-        let tzReport = sentinel.timezoneReport
-        let tzValueText: String
-        let tzMismatched: Bool
-        switch tzReport.status {
-        case .untested:
-            tzValueText = l10n.sentinelTimezoneUntested
-            tzMismatched = false
-        case .unavailable:
-            tzValueText = l10n.sentinelTimezoneUnavailable
-            tzMismatched = false
-        case .aligned:
-            tzValueText = l10n.menuBarTimezoneAlignedShort
-            tzMismatched = false
-        case .mismatched(let hours):
-            tzValueText = l10n.sentinelTimezoneDeltaBadge(hours: hours)
-            tzMismatched = true
-        }
-
-        let environment = StatusBarEnvironmentData(
-            ipv6ValueText: Self.stripLeadingIPv6Prefix(l10n.sentinelLeakIPv6StatusTitle(ipv6Status)),
-            ipv6Status: ipv6Status,
-            timezoneTitle: l10n.menuBarTimezoneShortTitle,
-            timezoneValueText: tzValueText,
-            isTimezoneMismatched: tzMismatched,
-            isDark: isDark
-        )
-
-        let isGateActive = antigravity.launchGateMachine.isBusy
-        let isLaunching = antigravity.processState.isLaunching
-        let isRunning = antigravity.processState.isRunning
-        let hasInstalledApp = !antigravity.discoveredApps.isEmpty
-
-        let directLaunch: StatusBarDirectLaunchData = {
-            if !hasInstalledApp {
-                return StatusBarDirectLaunchData(
-                    title: l10n.menuBarAntigravityTitle,
-                    valueText: l10n.menuBarAntigravityNotInstalled,
-                    kind: .notInstalled,
-                    monospaced: false,
-                    isDark: isDark
-                )
-            }
-            if isGateActive || isLaunching {
-                return StatusBarDirectLaunchData(
-                    title: l10n.menuBarAntigravityTitle,
-                    valueText: l10n.menuBarAntigravityLaunching,
-                    kind: .launching,
-                    monospaced: false,
-                    isDark: isDark
-                )
-            }
-            switch antigravity.processState {
-            case .running(let pid):
-                return StatusBarDirectLaunchData(
-                    title: l10n.menuBarAntigravityTitle,
-                    valueText: l10n.menuBarAntigravityRunning(pid: pid),
-                    kind: .running,
-                    monospaced: true,
-                    isDark: isDark
-                )
-            case .launching:
-                return StatusBarDirectLaunchData(
-                    title: l10n.menuBarAntigravityTitle,
-                    valueText: l10n.menuBarAntigravityLaunching,
-                    kind: .launching,
-                    monospaced: false,
-                    isDark: isDark
-                )
-            case .notRunning:
-                return StatusBarDirectLaunchData(
-                    title: l10n.menuBarAntigravityTitle,
-                    valueText: l10n.menuBarAntigravityNotRunning,
-                    kind: .notRunning,
-                    monospaced: false,
-                    isDark: isDark
-                )
-            }
-        }()
 
         let activeError: StatusBarErrorData? = {
             guard let activeErrorMessage, !activeErrorMessage.isEmpty else { return nil }
             let isLaunchErr = (launchError != nil)
             let isRetrying = isLaunchErr
-                ? (antigravity.isBusy || isRunning)
+                ? (antigravity.isBusy || antigravity.processState.isRunning)
                 : sentinel.isSweeping
             return StatusBarErrorData(
                 summary: activeErrorMessage,
@@ -371,35 +317,9 @@ internal struct MenuBarPopoverContainerView: View {
             )
         }()
 
-        let launchMode: StatusBarActionLaunchMode = {
-            if isGateActive || isLaunching {
-                return .cancelLaunch
-            }
-            if isRunning {
-                return .hiddenAlreadyRunning
-            }
-            let disabled = !hasInstalledApp
-                || antigravity.isRunningDiagnostics
-                || antigravity.isInstallingHomebrew
-            return .launch(isDisabled: disabled)
-        }()
-
-        let actionBar = StatusBarActionBarData(
-            testLabel: l10n.menuBarTestProxy,
-            cancelLabel: l10n.cancel,
-            confirmedLabel: l10n.sentinelSweepCompletedShort,
-            launchLabel: l10n.launchAntigravity,
-            cancelLaunchLabel: l10n.cancelLaunchAntigravity,
-            isProbing: sentinel.isSweeping,
-            isCancelingProbe: isProbeRevealed,
-            isProbeConfirmed: sentinel.confirmBadge == .sweep && !sentinel.isSweeping,
-            launchMode: launchMode
-        )
-
         let footer = StatusBarFooterData(
-            configureProxyLabel: l10n.sentinelConfigureProxy,
-            configureProxyHelp: l10n.sentinelConfigureProxyHelp,
             openMainWindowLabel: l10n.openHimalaya,
+            settingsLabel: l10n.moduleSettings,
             quitLabel: l10n.quitHimalaya,
             isDark: isDark
         )
@@ -409,30 +329,311 @@ internal struct MenuBarPopoverContainerView: View {
             palette: palette,
             header: header,
             alert: alert,
-            targets: targets,
-            environment: environment,
-            directLaunch: directLaunch,
+            modules: modules,
             activeError: activeError,
-            actionBar: actionBar,
             footer: footer
         )
     }
 
-    /// Removes a redundant leading `"IPv6"` prefix when rendering next to the dedicated `"IPv6"` key label.
-    nonisolated static func stripLeadingIPv6Prefix(_ text: String) -> String {
-        guard text.hasPrefix("IPv6") else { return text }
-        var remainder = text.dropFirst(4)
-        while let first = remainder.first, first == " " || first == "-" || first == ":" {
-            remainder = remainder.dropFirst()
+    // MARK: - Per-Module Pulse Summary Builders
+
+    private static func buildProxyRow(
+        title: String,
+        proxyHub: ProxyHubViewModel,
+        sentinel: ProxySentinelViewModel,
+        alertSnap: ProxySentinelAlertSnapshot,
+        isProbeRevealed: Bool,
+        l10n: L10n,
+        isDark: Bool
+    ) -> StatusBarModulePulseItem {
+        let dotTone: StatusBarPulseTone = switch alertSnap.severity {
+        case .healthy where sentinel.lastEgress != nil: .green
+        case .warning: .amber
+        case .critical: .red
+        case .healthy, .neutral: .neutral
         }
-        return remainder.isEmpty ? text : String(remainder)
+
+        // Concise 1-line pulse: Country + primary latency (e.g. "US · 419 ms") or honest status fallback
+        let primaryLatencyMs: Int? = {
+            for target in sentinel.enabledTargets {
+                if let sample = sentinel.latestSampleByTargetID[target.id],
+                   let ms = sample.latencyMs
+                {
+                    return ms
+                }
+            }
+            return sentinel.lastEgress?.latencyMs
+        }()
+
+        let summaryText: String
+        let summaryTone: StatusBarPulseTone
+        let monospaced: Bool
+        if alertSnap.severity == .critical {
+            switch alertSnap.menuBarShortTag {
+            case .leak:
+                summaryText = l10n.menuBarShortLeak
+            case .offline, .none:
+                summaryText = l10n.menuBarShortOffline
+            }
+            summaryTone = .red
+            monospaced = false
+        } else if let egress = sentinel.lastEgress, let country = egress.countryCode {
+            if let ms = primaryLatencyMs {
+                summaryText = "\(country) · \(HimalayaLatencyCapsule.formatLatencyMs(ms))"
+            } else {
+                summaryText = "\(country) · \(egress.maskedIP)"
+            }
+            summaryTone = alertSnap.severity == .warning ? .amber : .neutral
+            monospaced = true
+        } else {
+            summaryText = proxyHub.endpointDisplayString()
+            summaryTone = .neutral
+            monospaced = true
+        }
+
+        let isConfirmed = (sentinel.confirmBadge == .sweep && !sentinel.isSweeping)
+        let action: StatusBarInlineAction
+        if isProbeRevealed {
+            action = StatusBarInlineAction(
+                kind: .cancelProbeProxy,
+                helpText: l10n.cancel,
+                isDisabled: false
+            )
+        } else if isConfirmed {
+            action = StatusBarInlineAction(
+                kind: .probeProxyConfirmed,
+                helpText: l10n.sentinelSweepCompletedShort,
+                isDisabled: false
+            )
+        } else {
+            action = StatusBarInlineAction(
+                kind: .probeProxy,
+                helpText: l10n.menuBarTestProxy,
+                isDisabled: false
+            )
+        }
+
+        return StatusBarModulePulseItem(
+            moduleID: .proxy,
+            title: title,
+            dotTone: dotTone,
+            summaryText: summaryText,
+            summaryTone: summaryTone,
+            monospaced: monospaced,
+            isDimmed: sentinel.isSweeping && isProbeRevealed,
+            inlineAction: action,
+            isDark: isDark
+        )
+    }
+
+    private static func buildAntigravityRow(
+        title: String,
+        antigravity: AntigravityViewModel,
+        l10n: L10n,
+        isDark: Bool
+    ) -> StatusBarModulePulseItem {
+        let hasInstalledApp = !antigravity.discoveredApps.isEmpty
+        let isGateActive = antigravity.launchGateMachine.isBusy
+        let isLaunching = antigravity.processState.isLaunching
+
+        if !hasInstalledApp {
+            return StatusBarModulePulseItem(
+                moduleID: .antigravity,
+                title: title,
+                dotTone: .amber,
+                summaryText: l10n.menuBarAntigravityNotInstalled,
+                summaryTone: .amber,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
+
+        if isGateActive || isLaunching {
+            return StatusBarModulePulseItem(
+                moduleID: .antigravity,
+                title: title,
+                dotTone: .accent,
+                summaryText: l10n.menuBarAntigravityLaunching,
+                summaryTone: .accent,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: StatusBarInlineAction(
+                    kind: .cancelLaunchAntigravity,
+                    helpText: l10n.cancelLaunchAntigravity,
+                    isDisabled: false
+                ),
+                isDark: isDark
+            )
+        }
+
+        switch antigravity.processState {
+        case .running(let pid):
+            return StatusBarModulePulseItem(
+                moduleID: .antigravity,
+                title: title,
+                dotTone: .green,
+                summaryText: "PID \(pid)",
+                summaryTone: .neutral,
+                monospaced: true,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .launching:
+            return StatusBarModulePulseItem(
+                moduleID: .antigravity,
+                title: title,
+                dotTone: .accent,
+                summaryText: l10n.menuBarAntigravityLaunching,
+                summaryTone: .accent,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: StatusBarInlineAction(
+                    kind: .cancelLaunchAntigravity,
+                    helpText: l10n.cancelLaunchAntigravity,
+                    isDisabled: false
+                ),
+                isDark: isDark
+            )
+        case .notRunning:
+            let launchDisabled = antigravity.isRunningDiagnostics || antigravity.isInstallingHomebrew
+            return StatusBarModulePulseItem(
+                moduleID: .antigravity,
+                title: title,
+                dotTone: .neutral,
+                summaryText: l10n.menuBarAntigravityNotRunning,
+                summaryTone: .neutral,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: StatusBarInlineAction(
+                    kind: .launchAntigravity,
+                    helpText: l10n.launchAntigravity,
+                    isDisabled: launchDisabled
+                ),
+                isDark: isDark
+            )
+        }
+    }
+
+    private static func buildUsageRow(
+        title: String,
+        usage: UsageViewModel,
+        l10n: L10n,
+        isDark: Bool
+    ) -> StatusBarModulePulseItem {
+        let snap = usage.snapshot
+        guard !snap.isEmpty else {
+            return StatusBarModulePulseItem(
+                moduleID: .usage,
+                title: title,
+                dotTone: nil,
+                summaryText: l10n.menuBarUsageIdle,
+                summaryTone: .neutral,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
+
+        let tokens = UsageViewModel.formatCCSwitchTokens(snap.totalTokens)
+        let summaryText: String = if snap.pricedRequests > 0 {
+            "\(tokens) · \(UsageViewModel.formatCostUSD(snap.totalCostUSD))"
+        } else {
+            tokens
+        }
+        return StatusBarModulePulseItem(
+            moduleID: .usage,
+            title: title,
+            dotTone: nil,
+            summaryText: summaryText,
+            summaryTone: .neutral,
+            monospaced: true,
+            isDimmed: false,
+            inlineAction: nil,
+            isDark: isDark
+        )
+    }
+
+    private static func buildLogsRow(
+        title: String,
+        logs: LogsViewModel,
+        l10n: L10n,
+        isDark: Bool
+    ) -> StatusBarModulePulseItem {
+        let entries = logs.snapshot.entries
+        var errorCount = 0
+        var warnCount = 0
+        for entry in entries {
+            switch entry.level {
+            case .error:
+                errorCount += 1
+            case .warning:
+                warnCount += 1
+            case .info, .debug:
+                break
+            }
+        }
+
+        if errorCount > 0 {
+            return StatusBarModulePulseItem(
+                moduleID: .logs,
+                title: title,
+                dotTone: .red,
+                summaryText: l10n.menuBarLogsErrors(count: errorCount),
+                summaryTone: .red,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
+        if warnCount > 0 {
+            return StatusBarModulePulseItem(
+                moduleID: .logs,
+                title: title,
+                dotTone: .amber,
+                summaryText: l10n.menuBarLogsWarnings(count: warnCount),
+                summaryTone: .amber,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
+        if !entries.isEmpty {
+            return StatusBarModulePulseItem(
+                moduleID: .logs,
+                title: title,
+                dotTone: nil,
+                summaryText: l10n.menuBarLogsEntries(count: entries.count),
+                summaryTone: .neutral,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
+        return StatusBarModulePulseItem(
+            moduleID: .logs,
+            title: title,
+            dotTone: nil,
+            summaryText: l10n.menuBarLogsQuiet,
+            summaryTone: .neutral,
+            monospaced: false,
+            isDimmed: false,
+            inlineAction: nil,
+            isDark: isDark
+        )
     }
 }
 
-// MARK: - Pure Spatial Popover Root View (ViewModel-Free, Offscreen-Testable)
+// MARK: - Pure Modular Workbench Pulse Popover Root View (ViewModel-Free, Offscreen-Testable)
 
 internal struct MenuBarPopoverContentView: View, Equatable {
-    static let popoverWidth: CGFloat = 360
+    static let popoverWidth: CGFloat = 344
 
     let snapshot: StatusBarPopoverSnapshot
     let actions: StatusBarPopoverActions
@@ -450,30 +651,32 @@ internal struct MenuBarPopoverContentView: View, Equatable {
 
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 0) {
-                // Tier 1 · Header + Conditional Borderless Alert Strip
+                // Zone 1 · Minimal Brand & Global Health Header + Conditional Clickable Alert Strip
                 VStack(alignment: .leading, spacing: HimalayaSpacing.sm) {
                     StatusBarHeaderView(data: snapshot.header)
                         .equatable()
 
                     if let alert = snapshot.alert {
-                        StatusBarAlertBannerView(data: alert)
-                            .equatable()
-                            .transition(.opacity)
+                        StatusBarAlertBannerView(data: alert) {
+                            actions.onSelectModule(alert.targetModule)
+                        }
+                        .equatable()
+                        .transition(.opacity)
                     }
                 }
                 .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: hasAlert)
 
-                // Tier 2 · Single Quiet Sanctuary Status Card
-                StatusBarSanctuaryCardView(
-                    targets: snapshot.targets,
-                    environment: snapshot.environment,
-                    directLaunch: snapshot.directLaunch,
-                    isDark: isDark
+                // Zone 2 · Single Quiet Sanctuary Modular Workbench Pulse List
+                StatusBarModulePulseCardView(
+                    modules: snapshot.modules,
+                    isDark: isDark,
+                    onSelectModule: actions.onSelectModule,
+                    onInlineAction: actions.onInlineAction
                 )
                 .equatable()
-                .padding(.top, HimalayaSpacing.lg)
+                .padding(.top, 14)
 
-                // Tier 2.5 · Temporary Error Card (Only When Active)
+                // Zone 2.5 · Temporary Error Card (Only When Active)
                 if let error = snapshot.activeError {
                     HimalayaErrorCardView(
                         summary: error.summary,
@@ -485,56 +688,41 @@ internal struct MenuBarPopoverContentView: View, Equatable {
                     .transition(.opacity)
                     .padding(.top, HimalayaSpacing.md)
                 }
-
-                // Tier 3 · Primary Action Row (34pt visual inside 44pt hit target -> 11 + 5 = 16pt optical gap)
-                StatusBarActionRowView(
-                    data: snapshot.actionBar,
-                    onToggleProbe: actions.onToggleProbe,
-                    onLaunch: actions.onLaunch,
-                    onCancelLaunch: actions.onCancelLaunch
-                )
-                .equatable()
-                .padding(.top, 11)
             }
             .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: hasError)
             .padding(.top, HimalayaSpacing.lg)
             .padding(.horizontal, HimalayaSpacing.lg)
-            .padding(.bottom, 11)
+            .padding(.bottom, 14)
 
-            // Tier 4 · Full-Bleed Utility Footer (1px full-width shellDivider + borderless 44pt actions)
+            // Zone 3 · Full-Bleed Module-Agnostic Utility Footer
             StatusBarUtilityFooterView(
                 data: snapshot.footer,
-                onOpenProxyConfig: actions.onOpenProxyConfig,
                 onOpenMainWindow: actions.onOpenMainWindow,
+                onOpenSettings: { actions.onSelectModule(.settings) },
                 onQuit: actions.onQuit
             )
             .equatable()
             .padding(.bottom, HimalayaSpacing.xxs)
         }
         .frame(width: Self.popoverWidth)
-        .background(HimalayaColor.canvas(isDark).ignoresSafeArea())
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(HimalayaColor.canvas(isDark))
     }
 }
 
-// MARK: - Tier 1: Borderless Header
+// MARK: - Zone 1: Minimal Brand & Global Posture Header
 
 private struct StatusBarHeaderView: View, Equatable {
     let data: StatusBarHeaderData
 
+    @Environment(\.himalayaTheme) private var theme
+
+    nonisolated static func == (lhs: StatusBarHeaderView, rhs: StatusBarHeaderView) -> Bool {
+        lhs.data == rhs.data
+    }
+
     var body: some View {
-        let dotColor: Color = {
-            if data.showsHealthyGreenDot {
-                return HimalayaColor.statusGreen(data.isDark)
-            }
-            switch data.severity {
-            case .warning:
-                return HimalayaColor.statusAmber(data.isDark)
-            case .critical:
-                return HimalayaColor.statusRed(data.isDark)
-            case .healthy, .neutral:
-                return HimalayaColor.textTertiary(data.isDark)
-            }
-        }()
+        let dotColor = resolvedToneColor(data.dotTone, isDark: data.isDark, accent: theme.accent)
 
         HStack(spacing: HimalayaSpacing.sm) {
             HimalayaPeakMark(style: .micro, size: 18)
@@ -550,12 +738,10 @@ private struct StatusBarHeaderView: View, Equatable {
                     .frame(width: 6, height: 6)
                     .accessibilityHidden(true)
 
-                Text(verbatim: data.egressLabel)
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
+                Text(data.statusLabel)
+                    .font(.system(size: 11.5, weight: .medium))
                     .foregroundStyle(HimalayaColor.textSecondary(data.isDark))
                     .lineLimit(1)
-                    .truncationMode(.middle)
             }
             .accessibilityElement(children: .combine)
         }
@@ -563,10 +749,20 @@ private struct StatusBarHeaderView: View, Equatable {
     }
 }
 
-// MARK: - Tier 1.5: Borderless Conditional Alert Strip
+// MARK: - Zone 1.5: Borderless Clickable Alert Strip
 
 private struct StatusBarAlertBannerView: View, Equatable {
     let data: StatusBarAlertData
+    let onTap: @MainActor @Sendable () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    nonisolated static func == (lhs: StatusBarAlertBannerView, rhs: StatusBarAlertBannerView) -> Bool {
+        lhs.data == rhs.data
+    }
 
     var body: some View {
         let isCritical = data.severity == .critical
@@ -574,70 +770,83 @@ private struct StatusBarAlertBannerView: View, Equatable {
             ? HimalayaColor.statusRed(data.isDark)
             : HimalayaColor.statusAmber(data.isDark)
         let shape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let baseOpacity = data.isDark ? 0.14 : 0.08
+        let hoverOpacity = data.isDark ? 0.20 : 0.13
 
-        HStack(alignment: .center, spacing: HimalayaSpacing.sm) {
-            HimalayaIcon("exclamationmark.triangle.fill", size: 12)
-                .foregroundStyle(tint)
-                .accessibilityHidden(true)
+        Button(action: triggerTap) {
+            HStack(alignment: .center, spacing: HimalayaSpacing.sm) {
+                HimalayaIcon("exclamationmark.triangle.fill", size: 12)
+                    .foregroundStyle(tint)
+                    .accessibilityHidden(true)
 
-            Text(data.title)
-                .font(.system(size: 12, weight: .semibold))
-                .foregroundStyle(HimalayaColor.textPrimary(data.isDark))
-                .lineLimit(2)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: .infinity, alignment: .leading)
+                Text(data.title)
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textPrimary(data.isDark))
+                    .lineLimit(2)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                HimalayaIcon("chevron.right", size: 10)
+                    .foregroundStyle(tint.opacity(0.75))
+                    .accessibilityHidden(true)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 8)
+            .background(tint.opacity(isHovered ? hoverOpacity : baseOpacity), in: shape)
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+            .contentShape(Rectangle())
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .background(tint.opacity(data.isDark ? 0.14 : 0.08), in: shape)
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
         .accessibilityElement(children: .combine)
+    }
+
+    private func triggerTap() {
+        HimalayaHaptics.tap()
+        onTap()
     }
 }
 
-// MARK: - Tier 2: Single Quiet Sanctuary Status Card
+// MARK: - Zone 2: Extensible Quiet Sanctuary Module Pulse List Card
 
-private struct StatusBarSanctuaryCardView: View, Equatable {
-    let targets: [StatusBarTargetCellData]
-    let environment: StatusBarEnvironmentData
-    let directLaunch: StatusBarDirectLaunchData
+private struct StatusBarModulePulseCardView: View, Equatable {
+    let modules: [StatusBarModulePulseItem]
     let isDark: Bool
+    let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
+    let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
 
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
-    nonisolated static func == (lhs: StatusBarSanctuaryCardView, rhs: StatusBarSanctuaryCardView) -> Bool {
-        lhs.targets == rhs.targets
-            && lhs.environment == rhs.environment
-            && lhs.directLaunch == rhs.directLaunch
-            && lhs.isDark == rhs.isDark
+    nonisolated static func == (lhs: StatusBarModulePulseCardView, rhs: StatusBarModulePulseCardView) -> Bool {
+        lhs.modules == rhs.modules && lhs.isDark == rhs.isDark
     }
 
     var body: some View {
         let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let lastID = modules.last?.id
+        let selectHandler = onSelectModule
+        let inlineHandler = onInlineAction
 
-        VStack(alignment: .leading, spacing: 0) {
-            if !targets.isEmpty {
-                StatusBarTargetGridView(targets: targets)
-                    .equatable()
-                    .padding(.horizontal, HimalayaSpacing.md)
-                    .padding(.vertical, HimalayaSpacing.sm)
-
-                insetHairline
+        VStack(spacing: 0) {
+            ForEach(modules) { @Sendable item in
+                StatusBarModulePulseRowView(
+                    item: item,
+                    showsBottomDivider: item.id != lastID,
+                    onSelect: selectHandler,
+                    onInlineAction: inlineHandler
+                )
+                .equatable()
             }
-
-            StatusBarEnvironmentRowView(data: environment)
-                .equatable()
-                .padding(.horizontal, HimalayaSpacing.md)
-                .padding(.vertical, 9)
-
-            insetHairline
-
-            StatusBarDirectLaunchRowView(data: directLaunch)
-                .equatable()
-                .padding(.horizontal, HimalayaSpacing.md)
-                .padding(.vertical, HimalayaSpacing.xs)
         }
         .background(HimalayaColor.cardSurface(isDark), in: shape)
+        .clipShape(shape)
         .overlay(
             shape.strokeBorder(
                 HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
@@ -645,416 +854,238 @@ private struct StatusBarSanctuaryCardView: View, Equatable {
             )
         )
     }
-
-    private var insetHairline: some View {
-        Rectangle()
-            .fill(HimalayaColor.shellDivider(isDark))
-            .frame(height: 1)
-            .padding(.horizontal, HimalayaSpacing.md)
-            .accessibilityHidden(true)
-    }
 }
 
-private struct StatusBarTargetGridView: View, Equatable {
-    let targets: [StatusBarTargetCellData]
-
-    var body: some View {
-        VStack(spacing: 2) {
-            if !targets.isEmpty {
-                HStack(spacing: 14) {
-                    StatusBarTargetCellView(cell: targets[0])
-                        .equatable()
-                    if targets.count > 1 {
-                        StatusBarTargetCellView(cell: targets[1])
-                            .equatable()
-                    } else {
-                        Color.clear
-                            .frame(maxWidth: .infinity, maxHeight: 28)
-                            .accessibilityHidden(true)
-                    }
-                }
-            }
-
-            if targets.count > 2 {
-                HStack(spacing: 14) {
-                    StatusBarTargetCellView(cell: targets[2])
-                        .equatable()
-                    if targets.count > 3 {
-                        StatusBarTargetCellView(cell: targets[3])
-                            .equatable()
-                    } else {
-                        Color.clear
-                            .frame(maxWidth: .infinity, maxHeight: 28)
-                            .accessibilityHidden(true)
-                    }
-                }
-            }
-        }
-    }
-}
-
-private struct StatusBarTargetCellView: View, Equatable {
-    let cell: StatusBarTargetCellData
-
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    nonisolated static func == (lhs: StatusBarTargetCellView, rhs: StatusBarTargetCellView) -> Bool {
-        lhs.cell == rhs.cell
-    }
-
-    var body: some View {
-        let dotColor: Color = switch cell.status {
-        case .ok:
-            HimalayaColor.statusGreen(cell.isDark)
-        case .highLatency:
-            HimalayaColor.statusAmber(cell.isDark)
-        case .restricted, .unreachable:
-            HimalayaColor.statusRed(cell.isDark)
-        case .none:
-            HimalayaColor.textTertiary(cell.isDark)
-        }
-
-        let valueColor: Color = switch cell.status {
-        case .ok, .none:
-            HimalayaColor.textSecondary(cell.isDark)
-        case .highLatency:
-            HimalayaColor.statusAmber(cell.isDark)
-        case .restricted, .unreachable:
-            HimalayaColor.statusRed(cell.isDark)
-        }
-
-        HStack(spacing: 5) {
-            Circle()
-                .fill(dotColor)
-                .frame(width: 6, height: 6)
-                .accessibilityHidden(true)
-
-            Text(verbatim: cell.name)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(HimalayaColor.textPrimary(cell.isDark))
-                .lineLimit(1)
-                .truncationMode(.tail)
-
-            Spacer(minLength: 4)
-
-            Text(verbatim: cell.valueText)
-                .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                .monospacedDigit()
-                .foregroundStyle(valueColor)
-                .frame(minWidth: 46, alignment: .trailing)
-                .fixedSize(horizontal: true, vertical: false)
-                .opacity(cell.isProbingDimmed ? 0.42 : 1.0)
-                .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: cell.isProbingDimmed)
-                .lineLimit(1)
-        }
-        .frame(height: 28)
-        .frame(maxWidth: .infinity)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-private struct StatusBarEnvironmentRowView: View, Equatable {
-    let data: StatusBarEnvironmentData
-
-    var body: some View {
-        let ipv6Color: Color = switch data.ipv6Status {
-        case .leaked:
-            HimalayaColor.statusRed(data.isDark)
-        case .localInterfaceExposed, .inconclusive:
-            HimalayaColor.statusAmber(data.isDark)
-        case .verifiedClean:
-            HimalayaColor.statusGreen(data.isDark)
-        case .untested, .passiveNoLocalIPv6, .unavailable:
-            HimalayaColor.textSecondary(data.isDark)
-        }
-
-        let tzColor: Color = data.isTimezoneMismatched
-            ? HimalayaColor.statusAmber(data.isDark)
-            : HimalayaColor.textSecondary(data.isDark)
-
-        HStack(spacing: HimalayaSpacing.sm) {
-            HStack(spacing: 4) {
-                Text(verbatim: "IPv6")
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(HimalayaColor.textTertiary(data.isDark))
-                    .fixedSize(horizontal: true, vertical: false)
-
-                Text(verbatim: data.ipv6ValueText)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(ipv6Color)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-            }
-            .accessibilityElement(children: .combine)
-
-            Spacer(minLength: HimalayaSpacing.sm)
-
-            HStack(spacing: 4) {
-                Text(verbatim: data.timezoneTitle)
-                    .font(.system(size: 11, weight: .regular))
-                    .foregroundStyle(HimalayaColor.textTertiary(data.isDark))
-                    .fixedSize(horizontal: true, vertical: false)
-
-                Text(verbatim: data.timezoneValueText)
-                    .font(.system(size: 11, weight: .regular))
-                    .monospacedDigit()
-                    .foregroundStyle(tzColor)
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
-            }
-            .accessibilityElement(children: .combine)
-        }
-    }
-}
-
-private struct StatusBarDirectLaunchRowView: View, Equatable {
-    let data: StatusBarDirectLaunchData
+/// Single extensible 46pt module pulse row (DisplayLink-safe `nonisolated init`).
+private struct StatusBarModulePulseRowView: View, Equatable {
+    let item: StatusBarModulePulseItem
+    let showsBottomDivider: Bool
+    let onSelect: @MainActor @Sendable (WorkspaceModuleID) -> Void
+    let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
 
     @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isRowHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
 
-    nonisolated static func == (lhs: StatusBarDirectLaunchRowView, rhs: StatusBarDirectLaunchRowView) -> Bool {
-        lhs.data == rhs.data
+    nonisolated init(
+        item: StatusBarModulePulseItem,
+        showsBottomDivider: Bool,
+        onSelect: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void,
+        onInlineAction: @escaping @MainActor @Sendable (StatusBarInlineActionKind) -> Void
+    ) {
+        self.item = item
+        self.showsBottomDivider = showsBottomDivider
+        self.onSelect = onSelect
+        self.onInlineAction = onInlineAction
+    }
+
+    nonisolated static func == (lhs: StatusBarModulePulseRowView, rhs: StatusBarModulePulseRowView) -> Bool {
+        lhs.item == rhs.item && lhs.showsBottomDivider == rhs.showsBottomDivider
     }
 
     var body: some View {
-        let dotColor: Color = switch data.kind {
-        case .running:
-            HimalayaColor.statusGreen(data.isDark)
-        case .launching:
+        let isDark = item.isDark
+        let summaryColor: Color = switch item.summaryTone {
+        case .neutral:
+            HimalayaColor.textSecondary(isDark)
+        case .green:
+            HimalayaColor.statusGreen(isDark)
+        case .amber:
+            HimalayaColor.statusAmber(isDark)
+        case .red:
+            HimalayaColor.statusRed(isDark)
+        case .accent:
             theme.accent
-        case .notInstalled:
-            HimalayaColor.statusAmber(data.isDark)
-        case .notRunning:
-            HimalayaColor.textTertiary(data.isDark)
         }
 
-        let valueColor: Color = switch data.kind {
-        case .running:
-            HimalayaColor.textPrimary(data.isDark)
-        case .launching:
-            theme.accent
-        case .notInstalled, .notRunning:
-            HimalayaColor.textSecondary(data.isDark)
-        }
-
-        HStack(spacing: HimalayaSpacing.sm) {
-            Text(data.title)
-                .font(.system(size: 12, weight: .medium))
-                .foregroundStyle(HimalayaColor.textSecondary(data.isDark))
-                .lineLimit(1)
-
-            Spacer(minLength: HimalayaSpacing.sm)
-
+        VStack(spacing: 0) {
             HStack(spacing: 6) {
-                Circle()
-                    .fill(dotColor)
-                    .frame(width: 6, height: 6)
-                    .accessibilityHidden(true)
+                // Clickable module navigation body
+                Button(action: triggerSelect) {
+                    HStack(spacing: 10) {
+                        WorkspaceModuleIconView(moduleID: item.moduleID, size: 16, isSelected: false)
+                            .equatable()
 
-                if data.monospaced {
-                    Text(verbatim: data.valueText)
-                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                        .monospacedDigit()
-                        .foregroundStyle(valueColor)
-                        .lineLimit(1)
+                        Text(item.title)
+                            .font(.system(size: 13, weight: .medium))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
+
+                        Spacer(minLength: 8)
+
+                        HStack(spacing: 5) {
+                            if let dotTone = item.dotTone {
+                                Circle()
+                                    .fill(resolvedToneColor(dotTone, isDark: isDark, accent: theme.accent))
+                                    .frame(width: 6, height: 6)
+                                    .accessibilityHidden(true)
+                            }
+
+                            if item.monospaced {
+                                Text(verbatim: item.summaryText)
+                                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                                    .monospacedDigit()
+                                    .foregroundStyle(summaryColor)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            } else {
+                                Text(item.summaryText)
+                                    .font(.system(size: 12, weight: .medium))
+                                    .monospacedDigit()
+                                    .foregroundStyle(summaryColor)
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                            }
+                        }
+                        .opacity(item.isDimmed ? 0.42 : 1.0)
+                        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: item.isDimmed)
+                    }
+                    .frame(maxWidth: .infinity, minHeight: 46, alignment: .leading)
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .focusEffectDisabled()
+                .focused($isFocused)
+                .accessibilityLabel("\(item.title), \(item.summaryText)")
+                .onChange(of: isFocused) { _, focused in
+                    isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+                }
+
+                // Right spine: uniform 28pt slot (either micro-action button or quiet navigation chevron)
+                if let action = item.inlineAction {
+                    StatusBarInlineActionButton(
+                        action: action,
+                        isDark: isDark,
+                        onTrigger: { onInlineAction(action.kind) }
+                    )
                 } else {
-                    Text(data.valueText)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .monospacedDigit()
-                        .foregroundStyle(valueColor)
-                        .lineLimit(1)
+                    HimalayaIcon("chevron.right", size: 10)
+                        .foregroundStyle(
+                            isRowHovered
+                                ? HimalayaColor.textSecondary(isDark)
+                                : HimalayaColor.textTertiary(isDark)
+                        )
+                        .frame(width: 34, height: 28)
+                        .allowsHitTesting(false)
+                        .accessibilityHidden(true)
                 }
             }
-        }
-        .frame(height: 28)
-        .accessibilityElement(children: .combine)
-    }
-}
-
-// MARK: - Tier 3: Primary Action Row (Zero Redundant Disabled Running CTA)
-
-private struct StatusBarActionRowView: View, Equatable {
-    let data: StatusBarActionBarData
-    let onToggleProbe: @MainActor @Sendable () -> Void
-    let onLaunch: @MainActor @Sendable () -> Void
-    let onCancelLaunch: @MainActor @Sendable () -> Void
-
-    nonisolated static func == (lhs: StatusBarActionRowView, rhs: StatusBarActionRowView) -> Bool {
-        lhs.data == rhs.data
-    }
-
-    var body: some View {
-        let isSingleFullWidth = (data.launchMode == .hiddenAlreadyRunning)
-
-        HStack(spacing: HimalayaSpacing.sm) {
-            MenuBarProbeActionButton(
-                testLabel: data.testLabel,
-                cancelLabel: data.cancelLabel,
-                confirmedLabel: data.confirmedLabel,
-                isProbing: data.isProbing,
-                isCancelingMode: data.isCancelingProbe,
-                isConfirmed: data.isProbeConfirmed,
-                fullWidth: isSingleFullWidth,
-                action: onToggleProbe
+            .padding(.leading, 12)
+            .padding(.trailing, 8)
+            .frame(height: 46)
+            .background(isRowHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear)
+            .overlay(
+                HimalayaFocusRing(
+                    shape: RoundedRectangle(cornerRadius: 8, style: .continuous),
+                    isVisible: isKeyboardFocused
+                )
+                .padding(2)
             )
+            .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isRowHovered)
+            .onHover { isRowHovered = $0 }
 
-            switch data.launchMode {
-            case .hiddenAlreadyRunning:
-                EmptyView()
-
-            case .cancelLaunch:
-                HimalayaDestructiveButton(
-                    data.cancelLaunchLabel,
-                    systemImage: "xmark",
-                    prominence: .subtle,
-                    fullWidth: true,
-                    action: onCancelLaunch
-                )
-
-            case .launch(let isDisabled):
-                HimalayaPrimaryButton(
-                    data.launchLabel,
-                    systemImage: "play.fill",
-                    size: .standard,
-                    isLoading: false,
-                    isDisabled: isDisabled,
-                    fullWidth: true,
-                    action: onLaunch
-                )
+            if showsBottomDivider {
+                Rectangle()
+                    .fill(HimalayaColor.shellDivider(isDark))
+                    .frame(height: 1)
+                    .padding(.leading, 38)
+                    .padding(.trailing, 12)
+                    .accessibilityHidden(true)
             }
         }
     }
+
+    private func triggerSelect() {
+        HimalayaHaptics.tap()
+        onSelect(item.moduleID)
+    }
 }
 
-/// Width-locked 34pt menu bar Test / Cancel / Confirmed button with a single 150ms gate
-/// (`isCancelingMode` driven by `ProbingRevealPhase` — never stacked with `LeadingIndicatorSlot` spinner delay).
-/// Never disabled while sweeping so clicking immediately cancels.
-private struct MenuBarProbeActionButton: View {
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+private struct StatusBarInlineActionButton: View {
+    let action: StatusBarInlineAction
+    let isDark: Bool
+    let onTrigger: @MainActor @Sendable () -> Void
+
+    @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let testLabel: String
-    let cancelLabel: String
-    let confirmedLabel: String
-    let isProbing: Bool
-    let isCancelingMode: Bool
-    let isConfirmed: Bool
-    let fullWidth: Bool
-    let action: () -> Void
-
     @State private var isHovered = false
     @State private var isKeyboardFocused = false
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        let isDark = colorScheme == .dark
-        let increasedContrast = colorSchemeContrast == .increased
-        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
         let green = HimalayaColor.statusGreen(isDark)
         let red = HimalayaColor.statusRed(isDark)
-        let iconName = isCancelingMode ? "xmark" : "bolt"
-        let liveLabel: String = if isCancelingMode {
-            cancelLabel
-        } else if isConfirmed && !isProbing {
-            confirmedLabel
-        } else {
-            testLabel
-        }
-        let textColor: Color = if isCancelingMode {
-            red
-        } else if isConfirmed && !isProbing {
-            green
-        } else {
-            HimalayaColor.textPrimary(isDark)
-        }
+        let effectiveHovered = isHovered && !action.isDisabled
 
-        Button(action: triggerAction) {
-            HStack(spacing: 0) {
-                LeadingIndicatorSlot(
-                    idleContent: .symbol(
-                        name: iconName,
-                        size: 12,
-                        color: isCancelingMode ? red : HimalayaColor.textSecondary(isDark)
-                    ),
-                    isLoading: false,
-                    isConfirmed: isConfirmed && !isProbing && !isCancelingMode,
-                    checkmarkSize: 12,
-                    checkmarkColor: green,
-                    spinnerTint: HimalayaColor.textSecondary(isDark),
-                    trailingSpacing: 6
+        let (symbolName, fgColor, bgColor): (String, Color, Color) = {
+            switch action.kind {
+            case .probeProxy:
+                return (
+                    "bolt",
+                    effectiveHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark),
+                    effectiveHovered ? HimalayaColor.selectedNeutral(isDark) : HimalayaColor.hoverNeutral(isDark)
                 )
-
-                ZStack {
-                    Text(testLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(cancelLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(confirmedLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .fixedSize(horizontal: true, vertical: false)
-                        .hidden()
-                    Text(liveLabel)
-                        .font(.system(size: 13, weight: .medium))
-                        .foregroundStyle(textColor)
-                        .fixedSize(horizontal: true, vertical: false)
-                }
+            case .cancelProbeProxy, .cancelLaunchAntigravity:
+                return (
+                    "xmark",
+                    red,
+                    red.opacity(effectiveHovered ? (isDark ? 0.24 : 0.16) : (isDark ? 0.15 : 0.10))
+                )
+            case .probeProxyConfirmed:
+                return (
+                    "checkmark",
+                    green,
+                    green.opacity(isDark ? 0.16 : 0.11)
+                )
+            case .launchAntigravity:
+                return (
+                    "play.fill",
+                    theme.accent,
+                    theme.accent.opacity(effectiveHovered ? (isDark ? 0.24 : 0.17) : (isDark ? 0.15 : 0.11))
+                )
             }
-            .padding(.horizontal, 12)
-            .frame(minWidth: fullWidth ? nil : 96, maxWidth: fullWidth ? .infinity : nil)
-            .frame(height: HimalayaControlHeight.standard)
-            .background(
-                isCancelingMode
-                    ? red.opacity(isHovered ? (isDark ? 0.22 : 0.15) : (isDark ? 0.14 : 0.09))
-                    : (isHovered
-                        ? HimalayaColor.controlSurfaceHover(isDark)
-                        : HimalayaColor.controlSurface(isDark)),
-                in: shape
-            )
-            .overlay(
-                ZStack {
-                    shape.strokeBorder(
-                        isCancelingMode
-                            ? red.opacity(0.36)
-                            : (isConfirmed && !isProbing
-                                ? green.opacity(0.65)
-                                : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)),
-                        lineWidth: 1
-                    )
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
-            )
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .contentShape(Rectangle())
+        }()
+
+        Button(action: trigger) {
+            HimalayaIcon(symbolName, size: 11.5)
+                .foregroundStyle(fgColor)
+                .frame(width: 28, height: 28)
+                .background(bgColor, in: shape)
+                .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+                .frame(width: 34, height: 44)
+                .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
         .focusEffectDisabled()
         .focused($isFocused)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .disabled(action.isDisabled)
+        .opacity(action.isDisabled ? HimalayaOpacity.disabled : 1.0)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
+        .help(action.helpText)
+        .accessibilityLabel(action.helpText)
         .onHover { hovering in
-            isHovered = hovering
+            isHovered = hovering && !action.isDisabled
         }
         .onChange(of: isFocused) { _, focused in
             isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 
-    private func triggerAction() {
+    private func trigger() {
         HimalayaHaptics.tap()
-        action()
+        onTrigger()
     }
 }
 
-// MARK: - Tier 4: Full-Bleed Borderless Utility Footer
+// MARK: - Zone 3: Full-Bleed Module-Agnostic Utility Footer
 
 private struct StatusBarUtilityFooterView: View, Equatable {
     let data: StatusBarFooterData
-    let onOpenProxyConfig: @MainActor @Sendable () -> Void
     let onOpenMainWindow: @MainActor @Sendable () -> Void
+    let onOpenSettings: @MainActor @Sendable () -> Void
     let onQuit: @MainActor @Sendable () -> Void
 
     nonisolated static func == (lhs: StatusBarUtilityFooterView, rhs: StatusBarUtilityFooterView) -> Bool {
@@ -1070,14 +1101,6 @@ private struct StatusBarUtilityFooterView: View, Equatable {
 
             HStack(spacing: HimalayaSpacing.xxs) {
                 MenuBarFooterActionButton(
-                    title: data.configureProxyLabel,
-                    systemImage: "slider.horizontal.3",
-                    helpText: data.configureProxyHelp,
-                    isDark: data.isDark,
-                    action: onOpenProxyConfig
-                )
-
-                MenuBarFooterActionButton(
                     title: data.openMainWindowLabel,
                     systemImage: "macwindow",
                     helpText: data.openMainWindowLabel,
@@ -1088,8 +1111,17 @@ private struct StatusBarUtilityFooterView: View, Equatable {
                 Spacer(minLength: HimalayaSpacing.xxs)
 
                 MenuBarFooterIconButton(
+                    systemImage: "gearshape",
+                    helpText: data.settingsLabel,
+                    isDestructiveHover: false,
+                    isDark: data.isDark,
+                    action: onOpenSettings
+                )
+
+                MenuBarFooterIconButton(
                     systemImage: "power",
                     helpText: data.quitLabel,
+                    isDestructiveHover: true,
                     isDark: data.isDark,
                     action: onQuit
                 )
@@ -1168,6 +1200,7 @@ private struct MenuBarFooterIconButton: View {
 
     let systemImage: String
     let helpText: String
+    let isDestructiveHover: Bool
     let isDark: Bool
     let action: () -> Void
 
@@ -1177,9 +1210,11 @@ private struct MenuBarFooterIconButton: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
-        let iconColor = isHovered
-            ? HimalayaColor.statusRed(isDark)
-            : HimalayaColor.textSecondary(isDark)
+        let iconColor: Color = if isHovered {
+            isDestructiveHover ? HimalayaColor.statusRed(isDark) : HimalayaColor.textPrimary(isDark)
+        } else {
+            HimalayaColor.textSecondary(isDark)
+        }
 
         Button(action: triggerAction) {
             HimalayaIcon(systemImage, size: 12.5)
@@ -1192,7 +1227,7 @@ private struct MenuBarFooterIconButton: View {
                 .overlay(
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
                 )
-                .frame(minWidth: HimalayaHitTarget.minimum, minHeight: HimalayaHitTarget.minimum)
+                .frame(minWidth: 38, minHeight: HimalayaHitTarget.minimum)
                 .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())
@@ -1212,5 +1247,22 @@ private struct MenuBarFooterIconButton: View {
     private func triggerAction() {
         HimalayaHaptics.tap()
         action()
+    }
+}
+
+// MARK: - Shared Tone Color Helper
+
+private func resolvedToneColor(_ tone: StatusBarPulseTone, isDark: Bool, accent: Color) -> Color {
+    switch tone {
+    case .neutral:
+        return HimalayaColor.textTertiary(isDark)
+    case .green:
+        return HimalayaColor.statusGreen(isDark)
+    case .amber:
+        return HimalayaColor.statusAmber(isDark)
+    case .red:
+        return HimalayaColor.statusRed(isDark)
+    case .accent:
+        return accent
     }
 }
