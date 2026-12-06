@@ -64,7 +64,11 @@ extension ProxyHubViewModel {
         handleExternalConfigCommitted()
     }
 
-    public func commitSocksOnlyPort(_ raw: String) {
+    public func commitSocksOnlyPort(
+        _ raw: String,
+        probeDelayMs: Int = ProxyHubViewModel.configCommitDebounceMs
+    ) {
+        cancelPendingPortCommit()
         let digits = raw.filter(\.isNumber)
         if digits != socksPortText { socksPortText = digits }
         guard let port = Int(digits), (1...65535).contains(port) else {
@@ -80,7 +84,25 @@ extension ProxyHubViewModel {
         updated.socksPort = port
         updated.preset = .custom
         config = updated
-        handleExternalConfigCommitted()
+        handleExternalConfigCommitted(delayMs: probeDelayMs)
+    }
+
+    public func scheduleSocksOnlyPortCommit(
+        _ raw: String,
+        delayMs: Int = ProxyHubViewModel.fieldEditDebounceMs
+    ) {
+        let digits = raw.filter(\.isNumber)
+        if digits != socksPortText { socksPortText = digits }
+        guard let port = Int(digits), (1...65535).contains(port) else {
+            cancelPendingPortCommit()
+            markProbeStale()
+            return
+        }
+        if config.socksPort == port {
+            commitSocksOnlyPort(digits)
+            return
+        }
+        scheduleDebouncedPortCommit(kind: .socks5Only, delayMs: delayMs)
     }
 
     /// Handles edits to the Address field.
@@ -148,7 +170,11 @@ extension ProxyHubViewModel {
         handleExternalConfigCommitted()
     }
 
-    public func commitMixedPort(_ raw: String) {
+    public func commitMixedPort(
+        _ raw: String,
+        probeDelayMs: Int = ProxyHubViewModel.configCommitDebounceMs
+    ) {
+        cancelPendingPortCommit()
         let digits = raw.filter(\.isNumber)
         if digits != mixedPortText { mixedPortText = digits }
         guard let port = Int(digits), (1...65535).contains(port) else {
@@ -170,10 +196,37 @@ extension ProxyHubViewModel {
         updated.httpsPort = port
         updated.preset = ProxyPreset.detectPreset(portMode: .mixed, socksPort: port, httpPort: port)
         config = updated
-        handleExternalConfigCommitted()
+        handleExternalConfigCommitted(delayMs: probeDelayMs)
     }
 
-    public func commitSplitPort(socks: String? = nil, http: String? = nil, https: String? = nil) {
+    public func scheduleMixedPortCommit(
+        _ raw: String,
+        delayMs: Int = ProxyHubViewModel.fieldEditDebounceMs
+    ) {
+        let digits = raw.filter(\.isNumber)
+        if digits != mixedPortText { mixedPortText = digits }
+        guard let port = Int(digits), (1...65535).contains(port) else {
+            cancelPendingPortCommit()
+            markProbeStale()
+            return
+        }
+        if config.mixedPort == port &&
+            config.socksPort == port &&
+            config.httpPort == port &&
+            config.httpsPort == port {
+            commitMixedPort(digits)
+            return
+        }
+        scheduleDebouncedPortCommit(kind: .mixed, delayMs: delayMs)
+    }
+
+    public func commitSplitPort(
+        socks: String? = nil,
+        http: String? = nil,
+        https: String? = nil,
+        probeDelayMs: Int = ProxyHubViewModel.configCommitDebounceMs
+    ) {
+        cancelPendingPortCommit()
         if let socks {
             let digits = socks.filter(\.isNumber)
             if digits != socksPortText { socksPortText = digits }
@@ -216,15 +269,53 @@ extension ProxyHubViewModel {
             httpPort: parsedHttp
         )
         config = updated
-        handleExternalConfigCommitted()
+        handleExternalConfigCommitted(delayMs: probeDelayMs)
+    }
+
+    public func scheduleSplitPortCommit(
+        socks: String? = nil,
+        http: String? = nil,
+        https: String? = nil,
+        delayMs: Int = ProxyHubViewModel.fieldEditDebounceMs
+    ) {
+        if let socks {
+            let digits = socks.filter(\.isNumber)
+            if digits != socksPortText { socksPortText = digits }
+        }
+        if let http {
+            let digits = http.filter(\.isNumber)
+            if digits != httpPortText { httpPortText = digits }
+        }
+        if let https {
+            let digits = https.filter(\.isNumber)
+            if digits != httpsPortText { httpsPortText = digits }
+        }
+
+        let trimmedSocks = socksPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHttp = httpPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let trimmedHttps = httpsPortText.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        guard let parsedSocks = Int(trimmedSocks), (1...65535).contains(parsedSocks),
+              let parsedHttp = Int(trimmedHttp), (1...65535).contains(parsedHttp),
+              let parsedHttps = Int(trimmedHttps), (1...65535).contains(parsedHttps) else {
+            cancelPendingPortCommit()
+            markProbeStale()
+            return
+        }
+
+        if config.socksPort == parsedSocks &&
+            config.httpPort == parsedHttp &&
+            config.httpsPort == parsedHttps {
+            commitSplitPort()
+            return
+        }
+
+        scheduleDebouncedPortCommit(kind: .split, delayMs: delayMs)
     }
 
     public func commitNoProxy(_ raw: String, normalizeFieldText: Bool = true) {
-        let normalized = raw
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: ",")
+        cancelPendingNoProxyCommit()
+        let normalized = Self.normalizeNoProxyList(raw)
         if normalizeFieldText && normalized != noProxyText {
             noProxyText = normalized
         }
@@ -236,16 +327,140 @@ extension ProxyHubViewModel {
         logApp(.info, category: .proxy, "Updated NO_PROXY rules (\(normalized.isEmpty ? "empty" : normalized))")
     }
 
+    public func scheduleNoProxyCommit(
+        _ raw: String,
+        delayMs: Int = ProxyHubViewModel.fieldEditDebounceMs
+    ) {
+        cancelPendingNoProxyCommit()
+        let normalized = Self.normalizeNoProxyList(raw)
+        guard config.noProxy != normalized else { return }
+        noProxyCommitDebounceGeneration &+= 1
+        let expectedGen = noProxyCommitDebounceGeneration
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.noProxyCommitDebounceGeneration == expectedGen {
+                    self.noProxyCommitDebounceTask = nil
+                    self.registerManagedTask(nil as Task<Void, Never>?, for: .noProxyCommitDebounce)
+                }
+            }
+            if delayMs > 0 {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.noProxyCommitDebounceGeneration == expectedGen else { return }
+            self.commitNoProxy(self.noProxyText, normalizeFieldText: false)
+        }
+        noProxyCommitDebounceTask = task
+        registerManagedTask(task, for: .noProxyCommitDebounce)
+    }
+
+    public func flushPendingPortCommit(probeDelayMs: Int = 0) {
+        guard let kind = pendingPortCommitKind else { return }
+        cancelPendingPortCommit()
+        switch kind {
+        case .mixed:
+            commitMixedPort(mixedPortText, probeDelayMs: probeDelayMs)
+        case .socks5Only:
+            commitSocksOnlyPort(socksPortText, probeDelayMs: probeDelayMs)
+        case .split:
+            commitSplitPort(probeDelayMs: probeDelayMs)
+        }
+    }
+
+    public func flushPendingNoProxyCommit(normalizeFieldText: Bool = false) {
+        guard noProxyCommitDebounceTask != nil else { return }
+        cancelPendingNoProxyCommit()
+        commitNoProxy(noProxyText, normalizeFieldText: normalizeFieldText)
+    }
+
+    func cancelPendingFieldCommits() {
+        cancelPendingPortCommit()
+        cancelPendingNoProxyCommit()
+    }
+
+    private func cancelPendingPortCommit() {
+        portCommitDebounceGeneration &+= 1
+        portCommitDebounceTask?.cancel()
+        portCommitDebounceTask = nil
+        pendingPortCommitKind = nil
+        registerManagedTask(nil as Task<Void, Never>?, for: .portCommitDebounce)
+    }
+
+    private func cancelPendingNoProxyCommit() {
+        noProxyCommitDebounceGeneration &+= 1
+        noProxyCommitDebounceTask?.cancel()
+        noProxyCommitDebounceTask = nil
+        registerManagedTask(nil as Task<Void, Never>?, for: .noProxyCommitDebounce)
+    }
+
+    private func scheduleDebouncedPortCommit(kind: PendingPortCommitKind, delayMs: Int) {
+        portCommitDebounceTask?.cancel()
+        portCommitDebounceGeneration &+= 1
+        let expectedGen = portCommitDebounceGeneration
+        pendingPortCommitKind = kind
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.portCommitDebounceGeneration == expectedGen {
+                    self.portCommitDebounceTask = nil
+                    self.pendingPortCommitKind = nil
+                    self.registerManagedTask(nil as Task<Void, Never>?, for: .portCommitDebounce)
+                }
+            }
+            if delayMs > 0 {
+                do {
+                    try await Task.sleep(for: .milliseconds(delayMs))
+                } catch {
+                    return
+                }
+            }
+            guard !Task.isCancelled, let self, self.portCommitDebounceGeneration == expectedGen else { return }
+            switch kind {
+            case .mixed:
+                self.commitMixedPort(self.mixedPortText, probeDelayMs: 0)
+            case .socks5Only:
+                self.commitSocksOnlyPort(self.socksPortText, probeDelayMs: 0)
+            case .split:
+                self.commitSplitPort(probeDelayMs: 0)
+            }
+        }
+        portCommitDebounceTask = task
+        registerManagedTask(task, for: .portCommitDebounce)
+    }
+
+    private static func normalizeNoProxyList(_ raw: String) -> String {
+        raw
+            .split(separator: ",")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+            .joined(separator: ",")
+    }
+
     public func importFromSystemProxy(l10n: L10n) {
         guard beginWorkflowJob(.readingSystemProxy) else { return }
         externalDiscoveryTask?.cancel()
+        externalDiscoveryGeneration &+= 1
+        if externalDiscoveryGeneration == 0 {
+            externalDiscoveryGeneration = 1
+        }
+        let generation = externalDiscoveryGeneration
+        let reader = systemProxyReader
         logApp(.info, category: .proxy, "Reading macOS system proxy configuration")
-        externalDiscoveryTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.externalDiscoveryTask = nil }
-            let snapshot = SystemProxyReader.readCurrent()
-            guard !Task.isCancelled else {
-                if self.workflowState.activeJob == .readingSystemProxy {
+            defer {
+                if self.externalDiscoveryGeneration == generation {
+                    self.externalDiscoveryTask = nil
+                    self.registerManagedTask(nil as Task<Void, Never>?, for: .externalDiscovery)
+                }
+            }
+            let snapshot = await Self.runDetachedCancellable(priority: .userInitiated) {
+                reader()
+            }
+            guard !Task.isCancelled, self.externalDiscoveryGeneration == generation else {
+                if self.externalDiscoveryGeneration == generation && self.workflowState.activeJob == .readingSystemProxy {
                     self.finishWorkflowJob(banner: nil)
                 }
                 return
@@ -297,8 +512,8 @@ extension ProxyHubViewModel {
                 self.syncTextFieldsFromConfig()
                 self.markProbeStale()
                 let report = await self.probeAndAwait(reason: .configCommitted, l10n: l10n)
-                guard !Task.isCancelled else {
-                    if self.workflowState.activeJob == .readingSystemProxy {
+                guard !Task.isCancelled, self.externalDiscoveryGeneration == generation else {
+                    if self.externalDiscoveryGeneration == generation && self.workflowState.activeJob == .readingSystemProxy {
                         self.finishWorkflowJob(banner: nil)
                     }
                     return
@@ -321,19 +536,31 @@ extension ProxyHubViewModel {
                 self.finishWorkflowJob(banner: .externalError(l10n.noSystemProxyFound))
             }
         }
+        externalDiscoveryTask = task
+        registerManagedTask(task, for: .externalDiscovery)
     }
 
     public func runAutoScan(l10n: L10n) {
         guard beginWorkflowJob(.scanningExternal) else { return }
         externalDiscoveryTask?.cancel()
+        externalDiscoveryGeneration &+= 1
+        if externalDiscoveryGeneration == 0 {
+            externalDiscoveryGeneration = 1
+        }
+        let generation = externalDiscoveryGeneration
         candidatePickerState = .closed
         logApp(.info, category: .proxy, "Scanning local ports for active SOCKS5 proxies")
-        externalDiscoveryTask = Task { [weak self] in
+        let task = Task { [weak self] in
             guard let self else { return }
-            defer { self.externalDiscoveryTask = nil }
+            defer {
+                if self.externalDiscoveryGeneration == generation {
+                    self.externalDiscoveryTask = nil
+                    self.registerManagedTask(nil as Task<Void, Never>?, for: .externalDiscovery)
+                }
+            }
             let found = await ProxyAutoDetector.scan()
-            guard !Task.isCancelled else {
-                if self.workflowState.activeJob == .scanningExternal {
+            guard !Task.isCancelled, self.externalDiscoveryGeneration == generation else {
+                if self.externalDiscoveryGeneration == generation && self.workflowState.activeJob == .scanningExternal {
                     self.finishWorkflowJob(banner: nil)
                 }
                 return
@@ -352,6 +579,8 @@ extension ProxyHubViewModel {
                 self.finishWorkflowJob(banner: nil)
             }
         }
+        externalDiscoveryTask = task
+        registerManagedTask(task, for: .externalDiscovery)
     }
 
     public func applyDetectedCandidate(_ candidate: DetectedProxyCandidate) {
@@ -388,16 +617,24 @@ extension ProxyHubViewModel {
             channelScanGeneration = 1
         }
         let generation = channelScanGeneration
+        let reader = systemProxyReader
         isScanningChannels = true
 
-        channelScanTask = Task { [weak self] in
+        let task = Task { [weak self] in
+            defer {
+                if let self, self.channelScanGeneration == generation {
+                    self.isScanningChannels = false
+                    self.channelScanTask = nil
+                    self.registerManagedTask(nil as Task<Void, Never>?, for: .channelScan)
+                }
+            }
             async let scannedCandidates = ProxyAutoDetector.scan()
-            async let systemProxySnapshot = Task.detached(priority: .userInitiated) {
-                SystemProxyReader.readCurrent()
-            }.value
-            async let localInterfaces = Task.detached(priority: .userInitiated) {
+            async let systemProxySnapshot = Self.runDetachedCancellable(priority: .userInitiated) {
+                reader()
+            }
+            async let localInterfaces = Self.runDetachedCancellable(priority: .userInitiated) {
                 ProxySentinelProbeService.inspectLocalInterfaces()
-            }.value
+            }
 
             let candidates = await scannedCandidates
             let systemProxy = await systemProxySnapshot
@@ -508,9 +745,9 @@ extension ProxyHubViewModel {
             }
 
             self.discoveredChannels = channels
-            self.isScanningChannels = false
-            self.channelScanTask = nil
         }
+        channelScanTask = task
+        registerManagedTask(task, for: .channelScan)
     }
 
     public func applyDiscoveredChannel(_ channel: DiscoveredProxyChannel) {
@@ -555,7 +792,11 @@ extension ProxyHubViewModel {
     }
 
     @discardableResult
-    public func commitSmartEndpoint(_ raw: String) -> Bool {
+    public func commitSmartEndpoint(
+        _ raw: String,
+        probeDelayMs: Int = ProxyHubViewModel.configCommitDebounceMs
+    ) -> Bool {
+        flushPendingNoProxyCommit(normalizeFieldText: false)
         guard let parsed = ProxyURLParser.parse(raw),
               Self.isValidHostText(parsed.host),
               (1...65535).contains(parsed.port)
@@ -595,7 +836,7 @@ extension ProxyHubViewModel {
             confirmCurrentConfig()
             syncTextFieldsFromConfig()
             if probeState.isStale || probeState == .unprobed {
-                handleExternalConfigCommitted()
+                handleExternalConfigCommitted(delayMs: probeDelayMs)
             }
             return true
         }
@@ -609,7 +850,7 @@ extension ProxyHubViewModel {
             category: .proxy,
             "Committed smart proxy endpoint \(parsed.host):\(parsed.port) (mode=\(targetPortMode.rawValue))"
         )
-        handleExternalConfigCommitted()
+        handleExternalConfigCommitted(delayMs: probeDelayMs)
         return true
     }
 }

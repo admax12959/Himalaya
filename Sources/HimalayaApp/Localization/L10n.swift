@@ -765,10 +765,56 @@ public struct L10n: Sendable, Equatable {
     // Editable Launch Parameters Sheet
     public var agParamsButton: String { t(en: "Params", zhHans: "参数", zhHant: "參數", ja: "パラメータ", de: "Parameter") }
     public var agParamsButtonHelp: String { t(en: "Edit Antigravity App & CLI launch parameters", zhHans: "编辑 Antigravity App 与 CLI 启动参数", zhHant: "編輯 Antigravity App 與 CLI 啟動參數", ja: "Antigravity App・CLI の起動パラメータを編集", de: "Startparameter für Antigravity App & CLI bearbeiten") }
-    public var agParamsSheetTitle: String { t(en: "Launch Parameters", zhHans: "启动参数", zhHant: "啟動參數", ja: "起動パラメータ", de: "Startparameter") }
+    public var agParamsSheetTitle: String { t(en: "Routing & Launch", zhHans: "分流与启动", zhHant: "分流與啟動", ja: "ルーティングと起動", de: "Routing & Start") }
     public var agParamsTabBasic: String { t(en: "Basic", zhHans: "基础", zhHant: "基礎", ja: "基本", de: "Basis") }
     public var agParamsTabFlags: String { t(en: "Flags & Env", zhHans: "标志与环境", zhHant: "旗標與環境", ja: "引数と環境", de: "Flags & Env") }
     public var agParamsTabPreview: String { t(en: "Effective Command", zhHans: "生效命令", zhHant: "生效指令", ja: "実行コマンド", de: "Befehlsvorschau") }
+    public var agParamsTabRouting: String { t(en: "Routing", zhHans: "分流", zhHant: "分流", ja: "ルーティング", de: "Routing") }
+    public var agParamsTabRuntime: String { t(en: "Launch", zhHans: "启动", zhHant: "啟動", ja: "起動", de: "Start") }
+    public var agParamsTabCommand: String { t(en: "Commands", zhHans: "命令", zhHant: "指令", ja: "コマンド", de: "Befehle") }
+    public var agParamsEndpointDirect: String { t(en: "Direct / Transparent Gateway", zhHans: "直连 / 透明网关", zhHant: "直連 / 透明閘道", ja: "直接接続 / 透過ゲートウェイ", de: "Direkt / Transparenter Gateway") }
+    public var agParamsStrategyLanTitle: String { t(en: "LAN Direct", zhHans: "内网直连", zhHant: "內網直連", ja: "LAN 直接接続", de: "LAN direkt") }
+    public var agParamsStrategyLanCaption: String { t(en: "Local LAN · public DNS stays proxied", zhHans: "局域网走本机 · 公网防 DNS 泄漏", zhHant: "區域網路走本機 · 公網防 DNS 洩漏", ja: "ローカルは直接・外部 DNS 漏洩を防止", de: "LAN lokal · öffentliches DNS über Proxy") }
+    public var agParamsStrategyProxyTitle: String { t(en: "Proxy Routed", zhHans: "交代理分流", zhHant: "交代理分流", ja: "プロキシ制御", de: "Über Proxy") }
+    public var agParamsStrategyProxyCaption: String { t(en: "Loopback only · proxy handles LAN rules", zhHans: "仅回环直连 · 内网由代理规则接管", zhHant: "僅迴環直連 · 內網由代理規則接管", ja: "ループバックのみ・LAN はプロキシ側で制御", de: "Nur Loopback · Proxy steuert LAN") }
+    public var agParamsBypassListLabel: String { t(en: "Bypass Rules", zhHans: "直连名单", zhHant: "直連名單", ja: "直接接続リスト", de: "Direkt-Liste") }
+    public var agParamsEditRawText: String { t(en: "Edit Text", zhHans: "文本编辑", zhHant: "文字編輯", ja: "テキスト編集", de: "Text bearbeiten") }
+    public var agParamsViewChips: String { t(en: "Tag View", zhHans: "标签视图", zhHant: "標籤檢視", ja: "タグ表示", de: "Tag-Ansicht") }
+    public var agParamsDoneEditing: String { t(en: "Done", zhHans: "完成编辑", zhHant: "完成編輯", ja: "編集完了", de: "Fertig") }
+    public var agParamsAddRulePlaceholder: String { t(en: "Add CIDR or domain, e.g. 192.168.0.0/16, *.corp.local", zhHans: "输入网段或域名后回车，如 192.168.0.0/16、*.corp.local", zhHant: "輸入網段或網域後按 Enter，如 192.168.0.0/16、*.corp.local", ja: "CIDR・ドメインを入力（例: 192.168.0.0/16, *.corp.local）", de: "CIDR oder Domain, z. B. 192.168.0.0/16, *.corp.local") }
+    public var agParamsEmptyRulesHint: String { t(en: "Empty list falls back to LAN defaults on save.", zhHans: "名单为空时，保存将自动回退至默认内网直连规则。", zhHant: "名單為空時，儲存將自動回退至預設內網直連規則。", ja: "空の場合、保存時に既定の LAN ルールへ戻ります。", de: "Bei leerer Liste wird beim Speichern der LAN-Standard verwendet.") }
+    public var agParamsRestoreLanPreset: String { t(en: "Restore LAN defaults", zhHans: "恢复默认名单", zhHant: "恢復預設名單", ja: "既定リストを復元", de: "Standard wiederherstellen") }
+    public var agParamsProbeInputLabel: String { t(en: "Route test host", zhHans: "验证目标地址", zhHant: "驗證目標位址", ja: "経路検証ホスト", de: "Zielhost testen") }
+    public var agParamsProbeEmptyPrompt: String { t(en: "Enter host to verify route", zhHans: "输入地址即时验证", zhHant: "輸入位址即時驗證", ja: "ホストを入力して経路確認", de: "Host zur Prüfung eingeben") }
+    public var agParamsProbeDirectMode: String { t(en: "Local direct · direct mode", zhHans: "本机直连 · 直连模式", zhHant: "本機直連 · 直連模式", ja: "ローカル直結 · 直接モード", de: "Lokal direkt · Direktmodus") }
+    public var agParamsProbeDirectUnexcluded: String { t(en: "Local direct · DNS not excluded", zhHans: "本机直连 · 未放行解析", zhHant: "本機直連 · 未放行解析", ja: "ローカル直結 · DNS未除外", de: "Lokal direkt · DNS nicht ausgenommen") }
+    public var agParamsSyncedExcludesHelp: String { t(en: "Inspect synchronized --host-resolver-rules in Commands", zhHans: "前往命令页查看自动联动的 --host-resolver-rules", zhHant: "前往指令頁檢視自動聯動的 --host-resolver-rules", ja: "コマンドタブで --host-resolver-rules を確認", de: "Synchronisierte --host-resolver-rules im Befehle-Tab ansehen") }
+    public var agParamsAdvancedOverridesTitle: String { t(en: "Advanced Flags & Environment", zhHans: "高级参数与环境变量", zhHant: "進階參數與環境變數", ja: "詳細フラグと環境変数", de: "Erweiterte Flags & Umgebung") }
+    public var agParamsResolverSyncNotice: String { t(en: "--proxy-bypass-list and --host-resolver-rules stay synchronized from the same bypass list; public domains resolve remotely via MAP * ~NOTFOUND while private CIDRs expand accurately.", zhHans: "--proxy-bypass-list 与 --host-resolver-rules 由同一份直连名单自动联动生成，公网默认走 MAP * ~NOTFOUND 远端解析，内网网段精确展开。", zhHant: "--proxy-bypass-list 與 --host-resolver-rules 由同一份直連名單自動聯動產生，公網預設走 MAP * ~NOTFOUND 遠端解析，內網網段精確展開。", ja: "--proxy-bypass-list と --host-resolver-rules は同一リストから自動連動され、外部ドメインは MAP * ~NOTFOUND でリモート解決されます。", de: "--proxy-bypass-list und --host-resolver-rules werden aus derselben Direkt-Liste erzeugt; öffentliche Domains nutzen MAP * ~NOTFOUND.") }
+    public func agParamsRemoveRuleHelp(_ rule: String) -> String {
+        t(en: "Remove \(rule)", zhHans: "移除 \(rule)", zhHant: "移除 \(rule)", ja: "\(rule) を削除", de: "\(rule) entfernen")
+    }
+    public func agParamsRuleInvalidChars(_ rule: String) -> String {
+        t(en: "Invalid characters in rule: \(rule)", zhHans: "规则包含非法字符：\(rule)", zhHant: "規則包含非法字元：\(rule)", ja: "無効な文字が含まれています：\(rule)", de: "Ungültige Zeichen in Regel: \(rule)")
+    }
+    public func agParamsRuleWildcardBlocked(_ rule: String) -> String {
+        t(en: "Protected policy: broad wildcard or protected domain blocked (\(rule))", zhHans: "受保护策略：禁止添加全网通配或受保护顶级域（\(rule)）", zhHant: "受保護策略：禁止新增全網萬用字元或受保護頂級域（\(rule)）", ja: "保護ポリシー：広域ワイルドカードは追加できません（\(rule)）", de: "Schutzrichtlinie: globaler Platzhalter blockiert (\(rule))")
+    }
+    public func agParamsProbeDirectExcluded(_ pattern: String) -> String {
+        t(en: "Local direct · exclude \(pattern)", zhHans: "本机直连 · 放行 \(pattern)", zhHant: "本機直連 · 放行 \(pattern)", ja: "ローカル直結 · 除外 \(pattern)", de: "Lokal direkt · Ausnahme \(pattern)")
+    }
+    public func agParamsProbeProxied(_ port: Int) -> String {
+        t(en: "SOCKS5 :\(port) · remote DNS", zhHans: "SOCKS5 :\(port) · 远端解析", zhHant: "SOCKS5 :\(port) · 遠端解析", ja: "SOCKS5 :\(port) · リモートDNS", de: "SOCKS5 :\(port) · Remote-DNS")
+    }
+    public func agParamsSyncedExcludesLink(_ count: Int) -> String {
+        t(en: "\(count) DNS excludes", zhHans: "已联动 \(count) 项解析放行", zhHant: "已聯動 \(count) 項解析放行", ja: "DNS除外 \(count)件", de: "\(count) DNS-Ausnahmen")
+    }
+    public func agParamsAdvancedOverridesCount(_ count: Int) -> String {
+        t(en: "\(count) active", zhHans: "已配置 \(count) 项", zhHant: "已設定 \(count) 項", ja: "\(count)件設定済み", de: "\(count) aktiv")
+    }
+    public func agParamsMoreRulesOverflow(_ count: Int) -> String {
+        t(en: "+\(count) more · Edit Text", zhHans: "其余 \(count) 项 · 文本编辑", zhHant: "其餘 \(count) 項 · 文字編輯", ja: "他 \(count)件 · テキスト編集", de: "+\(count) weitere · Text")
+    }
     public var agParamsModifiedBadge: String { t(en: "Modified", zhHans: "已修改", zhHant: "已修改", ja: "変更あり", de: "Geändert") }
     public var agParamsResetDefaults: String { t(en: "Reset Defaults", zhHans: "恢复默认", zhHant: "恢復預設", ja: "初期値に戻す", de: "Zurücksetzen") }
     public var agParamsResetToast: String { t(en: "Antigravity launch parameters reset to defaults", zhHans: "已恢复 Antigravity 默认启动参数", zhHant: "已恢復 Antigravity 預設啟動參數", ja: "起動パラメータを初期値に戻しました", de: "Startparameter auf Standard zurückgesetzt") }

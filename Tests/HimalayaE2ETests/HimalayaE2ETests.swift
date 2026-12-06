@@ -789,7 +789,7 @@ struct HimalayaE2ETests {
             argsA == [
                 "ARG:--proxy-server=socks5://127.0.0.1:7897",
                 "ARG:--proxy-bypass-list=localhost;127.0.0.1;::1;*.local",
-                "ARG:--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1",
+                "ARG:--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1 , EXCLUDE localhost , EXCLUDE ::1 , EXCLUDE [::1] , EXCLUDE *.local",
                 "ARG:--disable-quic",
                 "ARG:--force-webrtc-ip-handling-policy=disable_non_proxied_udp"
             ]
@@ -832,7 +832,7 @@ struct HimalayaE2ETests {
             argsB == [
                 "ARG:--proxy-server=socks5://[::1]:1080",
                 "ARG:--proxy-bypass-list=localhost;::1",
-                "ARG:--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE ::1"
+                "ARG:--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE ::1 , EXCLUDE [::1] , EXCLUDE localhost"
             ]
         )
         #expect(linesB.contains("ENV:ALL_PROXY=socks5h://[::1]:1080"))
@@ -844,6 +844,48 @@ struct HimalayaE2ETests {
         #expect(linesB.contains("ENV:NO_PROXY=\(noProxyB)"))
         #expect(linesB.contains("ENV:no_proxy=\(noProxyB)"))
         #expect(linesB.contains("ENV:NODE_USE_ENV_PROXY=1"))
+
+        // Case C: Default LAN NO_PROXY + custom .corp.internal emits complete safe EXCLUDE rules to child process
+        let noProxyC = ProxyConfig.defaultNoProxy + ",.corp.internal"
+        let cfgC = ProxyConfig(
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 7897,
+            socksPort: 7897,
+            httpPort: 7897,
+            httpsPort: 7897,
+            noProxy: noProxyC,
+            blockUDP: true
+        )
+        let planC = try engine.prepareLaunchPlan(sourceAppURL: mockAppURL, config: cfgC)
+        let dumpFileC = tempRoot.appendingPathComponent("dump-c.txt")
+        var launchEnvC = planC.environment
+        launchEnvC["MOCK_DUMP_FILE"] = dumpFileC.path
+
+        let (rcC, _, errC) = await runProcess(planC.executableURL, args: planC.arguments, env: launchEnvC)
+        #expect(rcC == 0, "DirectOriginalEngine Case C launch failed: \(errC)")
+
+        let linesC = try String(contentsOf: dumpFileC, encoding: .utf8)
+            .split(separator: "\n", omittingEmptySubsequences: true)
+            .map(String.init)
+        let expectedRulesC = DirectOriginalEngine.buildHostResolverRules(for: cfgC)
+        #expect(linesC.contains("ARG:--host-resolver-rules=\(expectedRulesC)"))
+        #expect(DirectOriginalEngine.isValidHostResolverRules(expectedRulesC, proxyHost: "127.0.0.1"))
+        #expect(expectedRulesC.contains("EXCLUDE 192.168.*"))
+        #expect(expectedRulesC.contains("EXCLUDE 10.*"))
+        #expect(expectedRulesC.contains("EXCLUDE 169.254.*"))
+        #expect(expectedRulesC.contains("EXCLUDE 172.16.*"))
+        #expect(expectedRulesC.contains("EXCLUDE 172.31.*"))
+        #expect(expectedRulesC.contains("EXCLUDE corp.internal"))
+        #expect(expectedRulesC.contains("EXCLUDE *.corp.internal"))
+        let directivesC = expectedRulesC.split(separator: ",").map { $0.trimmingCharacters(in: .whitespaces) }
+        #expect(!directivesC.contains("EXCLUDE 172.*"))
+        #expect(!directivesC.contains("EXCLUDE *"))
+        let lanHost = ["192", "168", "202", "104"].joined(separator: ".")
+        let googleIP = ["172", "217", "160", "14"].joined(separator: ".")
+        let matcherC = NoProxyMatcher(raw: noProxyC)
+        #expect(matcherC.evaluateRoute(host: lanHost, proxyHost: "127.0.0.1")?.matchedResolverExcludePattern == "192.168.*")
+        #expect(matcherC.evaluateRoute(host: googleIP, proxyHost: "127.0.0.1")?.matchedResolverExcludePattern == nil)
 
         // Verify 100% immutability of every file in MockTarget.app (zero copy, zero modification, zero re-signing)
         let hashesAfter = try sha256TreeSnapshot(of: mockAppURL)

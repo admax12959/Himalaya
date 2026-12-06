@@ -865,10 +865,12 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
 
         async let proxyEgressTask: ProxyEgressProbeOutput? = {
             if let knownProxyEgress { return knownProxyEgress }
-            if let egress = try await probeEgressIdentity(route: route) {
+            async let ipInfoFetch = probeEgressIdentity(route: route)
+            async let cfFetch = probeCloudflareEdgeTrace(route: route)
+            if let egress = try await ipInfoFetch {
                 return egress
             }
-            if let (cfTrace, cfMs) = try await probeCloudflareEdgeTrace(route: route) {
+            if let (cfTrace, cfMs) = try await cfFetch {
                 let fallbackIdentity = ProxyEgressIdentity(
                     maskedIP: NetworkDiagnosticsService.maskEgressIP(cfTrace.ip),
                     countryCode: cfTrace.countryCode,
@@ -1906,9 +1908,18 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
         var passed = 0
         var issues: [String] = []
 
+        let matcher = NoProxyMatcher(raw: config.noProxy)
         let allProxy = params.environment["ALL_PROXY"] ?? ""
-        let expectedResolver = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE \(config.normalizedHost)"
-        if allProxy.hasPrefix("socks5h://") && params.arguments.contains(expectedResolver) && localHealth.socksReachable {
+        let expectedResolverValue = DirectOriginalEngine.buildHostResolverRules(
+            proxyHost: config.normalizedHost,
+            matcher: matcher
+        )
+        let expectedResolverArg = "--host-resolver-rules=\(expectedResolverValue)"
+        let matchingResolverArgs = params.arguments.filter { $0.hasPrefix("--host-resolver-rules=") }
+        let resolverRuleValid = matchingResolverArgs.count == 1
+            && matchingResolverArgs[0] == expectedResolverArg
+            && DirectOriginalEngine.isValidHostResolverRules(expectedResolverValue, proxyHost: config.normalizedHost)
+        if allProxy.hasPrefix("socks5h://") && resolverRuleValid && localHealth.socksReachable {
             passed += 1
         } else {
             issues.append("SOCKS5h remote DNS isolation incomplete")
@@ -1923,10 +1934,9 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
             issues.append("QUIC/WebRTC UDP leak block disabled")
         }
 
-        let matcher = NoProxyMatcher(raw: config.noProxy)
         let criticalHosts = ["googleapis.com", "gstatic.com", "google.com", "antigravity.google", "api.openai.com", "api.anthropic.com"]
         let leakedHosts = criticalHosts.filter { matcher.matches(host: $0) }
-        if !matcher.rules.contains("*") && leakedHosts.isEmpty {
+        if DirectOriginalEngine.firstProtectedNoProxyViolation(matcher: matcher) == nil && leakedHosts.isEmpty {
             passed += 1
         } else {
             issues.append("NO_PROXY bypasses protected domains")

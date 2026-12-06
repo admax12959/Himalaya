@@ -1220,8 +1220,17 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         let allProxyUpper = launchEnvironment["ALL_PROXY"] ?? ""
         let allProxyLower = launchEnvironment["all_proxy"] ?? ""
         let hasSocks5hEnv = allProxyUpper.hasPrefix("socks5h://") && allProxyLower.hasPrefix("socks5h://")
-        let expectedResolverRule = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE \(config.normalizedHost)"
-        let hasHostResolverRule = (context.target == .cli) || launchArguments.contains(expectedResolverRule)
+        let expectedResolverValue = DirectOriginalEngine.buildHostResolverRules(
+            proxyHost: config.normalizedHost,
+            matcher: matcher
+        )
+        let expectedResolverRule = "--host-resolver-rules=\(expectedResolverValue)"
+        let matchingResolverArgs = launchArguments.filter { $0.hasPrefix("--host-resolver-rules=") }
+        let hasHostResolverRule: Bool = (context.target == .cli) || (
+            matchingResolverArgs.count == 1
+                && matchingResolverArgs[0] == expectedResolverRule
+                && DirectOriginalEngine.isValidHostResolverRules(expectedResolverValue, proxyHost: config.normalizedHost)
+        )
         let subcheck1OK = hasSocks5hEnv && hasHostResolverRule
 
         // Sub-check 2: blockUDP enabled & Chromium QUIC/WebRTC UDP leak-prevention flags present (App only; CLI is HTTP/SOCKS env)
@@ -1576,23 +1585,37 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
 
     private static func findOffendingNoProxyRules(matcher: NoProxyMatcher) -> [String] {
         var conflicts: [String] = []
-        if matcher.rules.contains("*") {
+        if matcher.hasForbiddenControlScalars {
+            conflicts.append("NO_PROXY contains forbidden control or non-ASCII whitespace characters")
+        }
+        if let malformed = matcher.firstMalformedRule {
+            conflicts.append("malformed NO_PROXY token '\(malformed)' contains whitespace or control characters")
+        }
+        if matcher.hasWildcardAll {
             conflicts.append("wildcard '*' bypasses all domains")
+        }
+        if let catchAllCIDR = matcher.firstCatchAllCIDRRule {
+            conflicts.append("catch-all CIDR '\(catchAllCIDR)' bypasses all IPs")
+        }
+        if let disallowedWildcard = matcher.firstDisallowedWildcardRule {
+            conflicts.append("disallowed glob wildcard '\(disallowedWildcard)' bypasses proxy policy")
         }
         for rule in matcher.rules {
             let lower = rule.lowercased()
-            if lower == "0.0.0.0/0" || lower == "::/0" {
-                conflicts.append("catch-all CIDR '\(rule)' bypasses all IPs")
-            } else if lower == "*.google" || lower == ".google" || lower == "google" {
+            if lower == "*.google" || lower == ".google" || lower == "google" {
                 conflicts.append("broad TLD rule '\(rule)' bypasses *.google domains")
             }
         }
-        for host in protectedNoProxyHosts where matcher.matches(host: host) {
-            let matchingRules = matcher.rules.filter { rule in
-                rule != "*" && NoProxyMatcher(raw: rule).matches(host: host)
+        for host in protectedNoProxyHosts {
+            let matchesApex = matcher.matches(host: host)
+            let matchesSub = matcher.matches(host: "www.\(host)")
+            guard matchesApex || matchesSub else { continue }
+            var matchingRules = matcher.matchingRules(for: host).filter { $0 != "*" }
+            if matchingRules.isEmpty {
+                matchingRules = matcher.matchingRules(for: "www.\(host)").filter { $0 != "*" }
             }
             if matchingRules.isEmpty {
-                if !matcher.rules.contains("*") {
+                if !matcher.hasWildcardAll {
                     conflicts.append("\(host) matched NO_PROXY")
                 }
             } else {
