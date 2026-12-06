@@ -5,6 +5,7 @@ import HimalayaCore
 import HimalayaDesign
 import HimalayaInfra
 import os
+import UniformTypeIdentifiers
 
 // MARK: - Explicit ViewModel Lifecycle & Feedback State Enums (Zero Loose Booleans)
 
@@ -407,11 +408,12 @@ public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
     }
 }
 
-/// Compact scalar projection for the 4-metric hero strip so SwiftUI never diffs or retains
+/// Compact scalar projection for the 4-metric hero strip & FinOps ledger so SwiftUI never diffs or retains
 /// `UsageAggregateSnapshot.requests` (up to 100k+ records) when evaluating hero strip updates.
 public struct UsageHeroMetricSnapshot: Sendable, Equatable {
     public let totalCostUSD: Decimal
     public let totalRequests: Int
+    public let pricedRequests: Int
     public let unpricedRequests: Int
     public let totalTokens: Int64
     public let totalInputTokens: Int64
@@ -422,14 +424,28 @@ public struct UsageHeroMetricSnapshot: Sendable, Equatable {
     public let weightedDecodeTokensPerSecond: Double?
     public let weightedEstimatedTokensPerSecond: Double?
     public let medianTTFTMs: Double?
+    public let finOps: UsageFinOpsSummary
+    public let sessionCount: Int
+    public let pricingCoverage: UsagePricingCoverageState
+    public let metadataAvailability: UsageMetadataAvailability
 
     public var hasUnpricedTurns: Bool {
         unpricedRequests > 0
     }
 
+    public var hasPricedData: Bool {
+        pricingCoverage.hasPricedData
+    }
+
+    public var hasConversationMetadata: Bool {
+        if case .available = metadataAvailability { return true }
+        return false
+    }
+
     public nonisolated init(from snapshot: UsageAggregateSnapshot) {
         self.totalCostUSD = snapshot.totalCostUSD
         self.totalRequests = snapshot.totalRequests
+        self.pricedRequests = snapshot.pricedRequests
         self.unpricedRequests = snapshot.unpricedRequests
         self.totalTokens = snapshot.totalTokens
         self.totalInputTokens = snapshot.totalInputTokens
@@ -440,6 +456,807 @@ public struct UsageHeroMetricSnapshot: Sendable, Equatable {
         self.weightedDecodeTokensPerSecond = snapshot.weightedDecodeTokensPerSecond
         self.weightedEstimatedTokensPerSecond = snapshot.weightedEstimatedTokensPerSecond
         self.medianTTFTMs = snapshot.medianTTFTMs
+        self.finOps = snapshot.finOps
+        self.sessionCount = snapshot.sessionTrees.count
+        self.pricingCoverage = snapshot.pricingCoverage
+        self.metadataAvailability = snapshot.metadataAvailability
+    }
+}
+
+// MARK: - Usage P1 Precomputed Immutable Row Snapshots (Zero Formatting / Zero NSDecimalNumber in SwiftUI Body)
+
+public enum UsageSignedValueTone: Sendable, Equatable, Hashable {
+    case positive
+    case negative
+    case neutral
+    case unavailable
+}
+
+public struct UsageWorkspaceRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let workspaceID: String
+    public let displayTitle: String
+    public let canonicalPath: String?
+    public let isUnassigned: Bool
+    public let sessionCountText: String
+    public let costText: String
+    public let sharePctText: String
+    public let clampedShare: Double
+    public let savingsText: String
+    public let savingsTone: UsageSignedValueTone
+    public let showTopDivider: Bool
+
+    public nonisolated init(
+        workspaceID: String,
+        displayTitle: String,
+        canonicalPath: String?,
+        isUnassigned: Bool,
+        sessionCountText: String,
+        costText: String,
+        sharePctText: String,
+        clampedShare: Double,
+        savingsText: String,
+        savingsTone: UsageSignedValueTone,
+        showTopDivider: Bool
+    ) {
+        self.id = workspaceID
+        self.workspaceID = workspaceID
+        self.displayTitle = displayTitle
+        self.canonicalPath = canonicalPath
+        self.isUnassigned = isUnassigned
+        self.sessionCountText = sessionCountText
+        self.costText = costText
+        self.sharePctText = sharePctText
+        self.clampedShare = clampedShare
+        self.savingsText = savingsText
+        self.savingsTone = savingsTone
+        self.showTopDivider = showTopDivider
+    }
+}
+
+public struct UsageSubagentRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let agentName: String
+    public let clampedIndentLevel: Int
+    public let requestCountText: String
+    public let totalTokensText: String
+    public let costText: String
+    public let costShareFraction: Double
+
+    public nonisolated init(
+        id: String,
+        agentName: String,
+        clampedIndentLevel: Int,
+        requestCountText: String,
+        totalTokensText: String,
+        costText: String,
+        costShareFraction: Double
+    ) {
+        self.id = id
+        self.agentName = agentName
+        self.clampedIndentLevel = clampedIndentLevel
+        self.requestCountText = requestCountText
+        self.totalTokensText = totalTokensText
+        self.costText = costText
+        self.costShareFraction = costShareFraction
+    }
+}
+
+public struct UsageSessionRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let rootConversationID: String
+    public let title: String
+    public let subtitle: String
+    public let longContextRequestCount: Int
+    public let longContextHelpText: String?
+    public let canExpand: Bool
+    public let requestCountText: String
+    public let totalTokensText: String
+    public let costText: String
+    public let amplificationText: String
+    public let hasAmplification: Bool
+    public let showTopDivider: Bool
+    public let inlineSubagents: [UsageSubagentRowSnapshot]
+    public let viewAllSubagentsLabel: String?
+
+    public nonisolated init(
+        rootConversationID: String,
+        title: String,
+        subtitle: String,
+        longContextRequestCount: Int,
+        longContextHelpText: String?,
+        canExpand: Bool,
+        requestCountText: String,
+        totalTokensText: String,
+        costText: String,
+        amplificationText: String,
+        hasAmplification: Bool,
+        showTopDivider: Bool,
+        inlineSubagents: [UsageSubagentRowSnapshot],
+        viewAllSubagentsLabel: String?
+    ) {
+        self.id = rootConversationID
+        self.rootConversationID = rootConversationID
+        self.title = title
+        self.subtitle = subtitle
+        self.longContextRequestCount = longContextRequestCount
+        self.longContextHelpText = longContextHelpText
+        self.canExpand = canExpand
+        self.requestCountText = requestCountText
+        self.totalTokensText = totalTokensText
+        self.costText = costText
+        self.amplificationText = amplificationText
+        self.hasAmplification = hasAmplification
+        self.showTopDivider = showTopDivider
+        self.inlineSubagents = inlineSubagents
+        self.viewAllSubagentsLabel = viewAllSubagentsLabel
+    }
+}
+
+public struct UsageSessionsViewSnapshot: Sendable, Equatable {
+    public let summary: UsageSessionsSummarySnapshot
+    public let rows: [UsageSessionRowSnapshot]
+
+    public nonisolated init(summary: UsageSessionsSummarySnapshot, rows: [UsageSessionRowSnapshot]) {
+        self.summary = summary
+        self.rows = rows
+    }
+}
+
+// MARK: - Usage P2 Precomputed Immutable Row & Activity Heatmap Snapshots
+
+public struct UsageEffortRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let tier: UsageEffortTier
+    public let displayTitle: String
+    public let requestCountText: String
+    public let costText: String
+    public let sharePctText: String
+    public let clampedShare: Double
+    public let thinkingShareText: String
+    public let savingsText: String
+    public let savingsTone: UsageSignedValueTone
+    public let helpText: String
+    public let showTopDivider: Bool
+
+    public nonisolated init(
+        tier: UsageEffortTier,
+        displayTitle: String,
+        requestCountText: String,
+        costText: String,
+        sharePctText: String,
+        clampedShare: Double,
+        thinkingShareText: String,
+        savingsText: String,
+        savingsTone: UsageSignedValueTone,
+        helpText: String,
+        showTopDivider: Bool
+    ) {
+        self.id = tier.rawValue
+        self.tier = tier
+        self.displayTitle = displayTitle
+        self.requestCountText = requestCountText
+        self.costText = costText
+        self.sharePctText = sharePctText
+        self.clampedShare = clampedShare
+        self.thinkingShareText = thinkingShareText
+        self.savingsText = savingsText
+        self.savingsTone = savingsTone
+        self.helpText = helpText
+        self.showTopDivider = showTopDivider
+    }
+}
+
+public struct UsageClientSurfaceRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let surface: UsageClientSurface
+    public let displayTitle: String
+    public let isUnknown: Bool
+    public let requestCountText: String
+    public let costText: String
+    public let sharePctText: String
+    public let clampedShare: Double
+    public let savingsText: String
+    public let savingsTone: UsageSignedValueTone
+    public let helpText: String
+    public let showTopDivider: Bool
+
+    public nonisolated init(
+        surface: UsageClientSurface,
+        displayTitle: String,
+        isUnknown: Bool,
+        requestCountText: String,
+        costText: String,
+        sharePctText: String,
+        clampedShare: Double,
+        savingsText: String,
+        savingsTone: UsageSignedValueTone,
+        helpText: String,
+        showTopDivider: Bool
+    ) {
+        self.id = surface.rawValue
+        self.surface = surface
+        self.displayTitle = displayTitle
+        self.isUnknown = isUnknown
+        self.requestCountText = requestCountText
+        self.costText = costText
+        self.sharePctText = sharePctText
+        self.clampedShare = clampedShare
+        self.savingsText = savingsText
+        self.savingsTone = savingsTone
+        self.helpText = helpText
+        self.showTopDivider = showTopDivider
+    }
+}
+
+/// Grid coordinate `(col, row)` for zero-`ForEach` nonisolated 5-layer heatmap `Shape` rendering.
+public struct UsageHeatmapGridCoord: Sendable, Equatable, Hashable {
+    public let col: Int
+    public let row: Int
+
+    public nonisolated init(col: Int, row: Int) {
+        self.col = col
+        self.row = row
+    }
+}
+
+public struct UsageActivityCellReadout: Sendable, Equatable {
+    public let id: String
+    public let col: Int
+    public let row: Int
+    public let primaryTitle: String
+    public let detailLine: String
+    public let copySummary: String
+    public let isActive: Bool
+    public let isOutsideWindow: Bool
+
+    public nonisolated init(
+        id: String,
+        col: Int,
+        row: Int,
+        primaryTitle: String,
+        detailLine: String,
+        copySummary: String,
+        isActive: Bool,
+        isOutsideWindow: Bool
+    ) {
+        self.id = id
+        self.col = col
+        self.row = row
+        self.primaryTitle = primaryTitle
+        self.detailLine = detailLine
+        self.copySummary = copySummary
+        self.isActive = isActive
+        self.isOutsideWindow = isOutsideWindow
+    }
+}
+
+/// Pre-bucketed 5-layer geometry + O(1) lookup tables for BOTH `7×24` Weekday×Hour and `24-Week` Calendar heatmaps.
+public struct UsageActivityHeatmapViewSnapshot: Sendable, Equatable {
+    public static let matrixColumnCount: Int = 24
+    public static let calendarWeekCount: Int = 24
+    public static let weekdayRowCount: Int = 7
+
+    // 7x24 matrix (cols=24 hours 0...23, rows=7 weekdays Mon=0...Sun=6)
+    public let matrixOutside: [UsageHeatmapGridCoord]
+    public let matrixEmpty: [UsageHeatmapGridCoord]
+    public let matrixBucket1: [UsageHeatmapGridCoord]
+    public let matrixBucket2: [UsageHeatmapGridCoord]
+    public let matrixBucket3: [UsageHeatmapGridCoord]
+    public let matrixBucket4: [UsageHeatmapGridCoord]
+    public let matrixReadoutsByID: [String: UsageActivityCellReadout]
+    public let matrixReadoutGrid: [UsageActivityCellReadout?] // 7 * 24 = 168 O(1) index `[row * 24 + col]`
+    public let matrixActiveCount: Int
+    public let matrixSummaryText: String?
+
+    // 24-week calendar (cols=24 weeks 0...23, rows=7 weekdays Mon=0...Sun=6)
+    public let calendarOutside: [UsageHeatmapGridCoord]
+    public let calendarEmpty: [UsageHeatmapGridCoord]
+    public let calendarBucket1: [UsageHeatmapGridCoord]
+    public let calendarBucket2: [UsageHeatmapGridCoord]
+    public let calendarBucket3: [UsageHeatmapGridCoord]
+    public let calendarBucket4: [UsageHeatmapGridCoord]
+    public let calendarReadoutsByID: [String: UsageActivityCellReadout]
+    public let calendarReadoutGrid: [UsageActivityCellReadout?] // 24 * 7 = 168 O(1) index `[col * 7 + row]`
+    public let calendarActiveDays: Int
+    public let calendarSummaryText: String
+    public let calendarStartLabel: String
+    public let calendarMidLabel: String
+    public let calendarEndLabel: String
+
+    // Rolling 5h local burn rate
+    public let burnRateState: UsageBurnRateState
+    public let hasPricedData: Bool
+    public let hasAnyTimestampedData: Bool
+
+    public nonisolated func readout(for mode: UsageActivityViewMode, id: String) -> UsageActivityCellReadout? {
+        switch mode {
+        case .weekdayHour: return matrixReadoutsByID[id]
+        case .calendar24Weeks: return calendarReadoutsByID[id]
+        }
+    }
+
+    /// O(1) direct arithmetic lookup from grid `(col, row)` with zero linear scan.
+    public nonisolated func cell(for mode: UsageActivityViewMode, col: Int, row: Int) -> UsageActivityCellReadout? {
+        switch mode {
+        case .weekdayHour:
+            guard row >= 0, row < Self.weekdayRowCount, col >= 0, col < Self.matrixColumnCount else { return nil }
+            let idx = row * Self.matrixColumnCount + col
+            return idx < matrixReadoutGrid.count ? matrixReadoutGrid[idx] : nil
+        case .calendar24Weeks:
+            guard col >= 0, col < Self.calendarWeekCount, row >= 0, row < Self.weekdayRowCount else { return nil }
+            let idx = col * Self.weekdayRowCount + row
+            return idx < calendarReadoutGrid.count ? calendarReadoutGrid[idx] : nil
+        }
+    }
+}
+
+public struct UsageSessionsSummarySnapshot: Sendable, Equatable {
+    public let sessionCount: Int
+    public let totalSubagentCount: Int
+    public let subagentCostShare: Double
+    public let medianAmplificationRatio: Double?
+    public let hasConversationMetadata: Bool
+
+    public nonisolated init(
+        sessionCount: Int,
+        totalSubagentCount: Int,
+        subagentCostShare: Double,
+        medianAmplificationRatio: Double?,
+        hasConversationMetadata: Bool
+    ) {
+        self.sessionCount = sessionCount
+        self.totalSubagentCount = totalSubagentCount
+        self.subagentCostShare = subagentCostShare
+        self.medianAmplificationRatio = medianAmplificationRatio
+        self.hasConversationMetadata = hasConversationMetadata
+    }
+}
+
+public enum UsageScatterDotLayer: Sendable, Equatable {
+    case normal
+    case amberOutlier
+    case redOutlier
+}
+
+public struct UsageScatterDotGeometry: Sendable, Equatable {
+    public let nx: CGFloat
+    public let ny: CGFloat
+    public let diameter: CGFloat
+
+    public nonisolated init(nx: CGFloat, ny: CGFloat, diameter: CGFloat) {
+        self.nx = nx
+        self.ny = ny
+        self.diameter = diameter
+    }
+}
+
+public struct UsageScatterAxisTick: Identifiable, Sendable, Equatable {
+    public let id: Int
+    public let power10: Int
+    public let t: CGFloat
+    public let label: String
+
+    public nonisolated init(power10: Int, t: CGFloat, label: String) {
+        self.id = power10
+        self.power10 = power10
+        self.t = t
+        self.label = label
+    }
+}
+
+public struct UsageScatterIsoCostLine: Identifiable, Sendable, Equatable {
+    public let id: Double
+    public let ratePerMillion: Double
+    public let label: String
+    public let nx1: CGFloat
+    public let ny1: CGFloat
+    public let nx2: CGFloat
+    public let ny2: CGFloat
+    public let exitsTop: Bool
+
+    public nonisolated init(
+        ratePerMillion: Double,
+        label: String,
+        nx1: CGFloat,
+        ny1: CGFloat,
+        nx2: CGFloat,
+        ny2: CGFloat,
+        exitsTop: Bool
+    ) {
+        self.id = ratePerMillion
+        self.ratePerMillion = ratePerMillion
+        self.label = label
+        self.nx1 = nx1
+        self.ny1 = ny1
+        self.nx2 = nx2
+        self.ny2 = ny2
+        self.exitsTop = exitsTop
+    }
+}
+
+public struct UsageScatterRenderedPoint: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let point: UsageScatterPoint
+    public let nx: CGFloat
+    public let ny: CGFloat
+    public let diameter: CGFloat
+    public let layer: UsageScatterDotLayer
+
+    public nonisolated init(
+        point: UsageScatterPoint,
+        nx: CGFloat,
+        ny: CGFloat,
+        diameter: CGFloat,
+        layer: UsageScatterDotLayer
+    ) {
+        self.id = point.id
+        self.point = point
+        self.nx = nx
+        self.ny = ny
+        self.diameter = diameter
+        self.layer = layer
+    }
+}
+
+/// Precomputed double-log (`log10`) scatter plot geometry, iso-cost reference lines, 3-layer dot arrays,
+/// and X-sorted binary-search hit index cached by `(rowDataRevision, granularity)` on `UsageViewModel`.
+public struct UsageScatterPlotModel: Sendable, Equatable {
+    public nonisolated static let maxRequestPoints: Int = 2_000
+    public nonisolated static let isoCostRatesPerMillion: [Double] = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
+    public nonisolated static let maxIsoCostLines: Int = 4
+
+    public let granularity: UsageScatterGranularity
+    public let rawTotalCount: Int
+    public let plottedCount: Int
+    public let unpricedOrZeroOmittedCount: Int
+    public let isTruncated: Bool
+    public let xMinLog: Double
+    public let xMaxLog: Double
+    public let yMinLog: Double
+    public let yMaxLog: Double
+    public let xTicks: [UsageScatterAxisTick]
+    public let yTicks: [UsageScatterAxisTick]
+    public let isoCostLines: [UsageScatterIsoCostLine]
+    public let pointsSortedByX: [UsageScatterRenderedPoint]
+    public let normalDots: [UsageScatterDotGeometry]
+    public let amberDots: [UsageScatterDotGeometry]
+    public let redDots: [UsageScatterDotGeometry]
+    public let hasRedOutliers: Bool
+    public let hasAmberOutliers: Bool
+
+    public nonisolated var isEmpty: Bool {
+        pointsSortedByX.isEmpty
+    }
+
+    public nonisolated func point(forID id: String) -> UsageScatterRenderedPoint? {
+        pointsSortedByX.first { $0.id == id }
+    }
+
+    /// O(log N) binary-search nearest-neighbor lookup in pixel coordinates with hysteresis
+    /// (acquire radius `max(12, r + 6)`; keep current until cursor > 20pt away or another point is ≥3pt closer).
+    public nonisolated func nearestPoint(
+        to location: CGPoint,
+        in size: CGSize,
+        currentHoveredID: String?
+    ) -> UsageScatterRenderedPoint? {
+        let count = pointsSortedByX.count
+        guard count > 0,
+              location.x.isFinite, location.y.isFinite,
+              size.width.isFinite, size.height.isFinite,
+              size.width > 1, size.height > 1 else {
+            return nil
+        }
+
+        let inset: CGFloat = 10
+        let plotW = max(1, size.width - inset * 2)
+        let plotH = max(1, size.height - inset * 2)
+
+        func pixelCenter(for item: UsageScatterRenderedPoint) -> CGPoint {
+            let px = round(inset + item.nx * plotW)
+            let py = round(inset + (1.0 - item.ny) * plotH)
+            return CGPoint(x: px, y: py)
+        }
+
+        var currentMatch: (item: UsageScatterRenderedPoint, dist: CGFloat)? = nil
+        if let currentHoveredID, let currentItem = point(forID: currentHoveredID) {
+            let c = pixelCenter(for: currentItem)
+            let dist = hypot(location.x - c.x, location.y - c.y)
+            if dist <= 20.0 {
+                currentMatch = (currentItem, dist)
+            }
+        }
+
+        // Binary search window: max possible acquire radius is max(12, 7 + 6) = 13pt, use 22pt margin.
+        let searchMarginPx: CGFloat = 22.0
+        let minNX = max(0.0, (location.x - searchMarginPx - inset) / plotW)
+        let maxNX = min(1.0, (location.x + searchMarginPx - inset) / plotW)
+
+        var lo = 0
+        var hi = count
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2
+            if pointsSortedByX[mid].nx < minNX {
+                lo = mid + 1
+            } else {
+                hi = mid
+            }
+        }
+
+        var best: (item: UsageScatterRenderedPoint, dist: CGFloat)? = nil
+        var idx = lo
+        while idx < count {
+            let candidate = pointsSortedByX[idx]
+            if candidate.nx > maxNX { break }
+            let c = pixelCenter(for: candidate)
+            let dist = hypot(location.x - c.x, location.y - c.y)
+            let acquireRadius = max(12.0, candidate.diameter * 0.5 + 6.0)
+            if dist <= acquireRadius {
+                if let existing = best {
+                    if dist < existing.dist {
+                        best = (candidate, dist)
+                    }
+                } else {
+                    best = (candidate, dist)
+                }
+            }
+            idx += 1
+        }
+
+        if let current = currentMatch {
+            if let candidate = best,
+               candidate.item.id != current.item.id,
+               candidate.dist + 3.0 < current.dist {
+                return candidate.item
+            }
+            return current.item
+        }
+
+        return best?.item
+    }
+
+    public nonisolated static func build(
+        from snapshot: UsageAggregateSnapshot,
+        granularity: UsageScatterGranularity
+    ) -> UsageScatterPlotModel {
+        let rawPoints: [UsageScatterPoint]
+        let rawValidCount: Int
+        let omittedCount: Int
+
+        switch granularity {
+        case .session:
+            let allSessions = snapshot.sessionScatterPoints
+            let valid = allSessions.filter { $0.totalTokens > 0 && $0.totalCostUSD.isFinite && $0.totalCostUSD > 0 }
+            rawValidCount = valid.count
+            omittedCount = max(0, allSessions.count - valid.count)
+            rawPoints = valid
+
+        case .request:
+            let allValid = snapshot.scatterPoints(granularity: .request, limit: nil)
+                .filter { $0.totalTokens > 0 && $0.totalCostUSD.isFinite && $0.totalCostUSD > 0 }
+            rawValidCount = allValid.count
+            omittedCount = max(0, snapshot.requests.count - allValid.count)
+            if allValid.count > maxRequestPoints {
+                // Keep ALL outliers, then fill remaining budget with most recent normal requests.
+                let outliers = allValid.filter(\.isOutlier).sorted { lhs, rhs in
+                    if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
+                    return lhs.id < rhs.id
+                }
+                if outliers.count >= maxRequestPoints {
+                    rawPoints = Array(outliers.prefix(maxRequestPoints))
+                } else {
+                    let budget = maxRequestPoints - outliers.count
+                    let normals = allValid.filter { !$0.isOutlier }.sorted { lhs, rhs in
+                        let lt = lhs.timestamp?.timeIntervalSince1970 ?? -.infinity
+                        let rt = rhs.timestamp?.timeIntervalSince1970 ?? -.infinity
+                        if lt != rt { return lt > rt }
+                        return lhs.id < rhs.id
+                    }
+                    var combined: [UsageScatterPoint] = []
+                    combined.reserveCapacity(maxRequestPoints)
+                    combined.append(contentsOf: outliers)
+                    combined.append(contentsOf: normals.prefix(budget))
+                    rawPoints = combined
+                }
+            } else {
+                rawPoints = allValid
+            }
+        }
+
+        guard !rawPoints.isEmpty else {
+            return UsageScatterPlotModel(
+                granularity: granularity,
+                rawTotalCount: rawValidCount,
+                plottedCount: 0,
+                unpricedOrZeroOmittedCount: omittedCount,
+                isTruncated: false,
+                xMinLog: 3,
+                xMaxLog: 5,
+                yMinLog: -2,
+                yMaxLog: 0,
+                xTicks: [],
+                yTicks: [],
+                isoCostLines: [],
+                pointsSortedByX: [],
+                normalDots: [],
+                amberDots: [],
+                redDots: [],
+                hasRedOutliers: false,
+                hasAmberOutliers: false
+            )
+        }
+
+        var minLogX = Double.infinity
+        var maxLogX = -Double.infinity
+        var minLogY = Double.infinity
+        var maxLogY = -Double.infinity
+        var maxReqCount = 1
+
+        for pt in rawPoints {
+            let lx = log10(Double(pt.totalTokens))
+            let ly = log10(pt.totalCostUSD)
+            if lx < minLogX { minLogX = lx }
+            if lx > maxLogX { maxLogX = lx }
+            if ly < minLogY { minLogY = ly }
+            if ly > maxLogY { maxLogY = ly }
+            if pt.requestCount > maxReqCount { maxReqCount = pt.requestCount }
+        }
+
+        var xMin = floor(minLogX)
+        var xMax = ceil(maxLogX)
+        if xMax - xMin < 2.0 {
+            let needed = 2.0 - (xMax - xMin)
+            let leftPad = floor(needed / 2.0)
+            let rightPad = needed - leftPad
+            xMin -= leftPad
+            xMax += rightPad
+        }
+
+        var yMin = floor(minLogY)
+        var yMax = ceil(maxLogY)
+        if yMax - yMin < 2.0 {
+            let needed = 2.0 - (yMax - yMin)
+            let bottomPad = floor(needed / 2.0)
+            let topPad = needed - bottomPad
+            yMin -= bottomPad
+            yMax += topPad
+        }
+
+        let xSpan = max(1.0, xMax - xMin)
+        let ySpan = max(1.0, yMax - yMin)
+
+        let xTicks: [UsageScatterAxisTick] = (Int(xMin)...Int(xMax)).map { p in
+            UsageScatterAxisTick(
+                power10: p,
+                t: CGFloat((Double(p) - xMin) / xSpan),
+                label: UsageViewModel.formatLogTokenTick(p)
+            )
+        }
+        let yTicks: [UsageScatterAxisTick] = (Int(yMin)...Int(yMax)).map { p in
+            UsageScatterAxisTick(
+                power10: p,
+                t: CGFloat((Double(p) - yMin) / ySpan),
+                label: UsageViewModel.formatLogDollarTick(p)
+            )
+        }
+
+        // Iso-cost lines: y = x + log10(rate) - 6, clipped to [xMin, xMax] x [yMin, yMax], max 4 lines.
+        var intersectingLines: [UsageScatterIsoCostLine] = []
+        for rate in isoCostRatesPerMillion {
+            let c = log10(rate) - 6.0
+            let tStart = max(xMin, yMin - c)
+            let tEnd = min(xMax, yMax - c)
+            guard tEnd - tStart > 0.18 else { continue }
+            let x1 = tStart
+            let y1 = tStart + c
+            let x2 = tEnd
+            let y2 = tEnd + c
+            let nx1 = CGFloat(min(max((x1 - xMin) / xSpan, 0.0), 1.0))
+            let ny1 = CGFloat(min(max((y1 - yMin) / ySpan, 0.0), 1.0))
+            let nx2 = CGFloat(min(max((x2 - xMin) / xSpan, 0.0), 1.0))
+            let ny2 = CGFloat(min(max((y2 - yMin) / ySpan, 0.0), 1.0))
+            let exitsTop = abs(y2 - yMax) < 1e-6
+            let label = UsageViewModel.formatIsoCostLabel(rate)
+            intersectingLines.append(
+                UsageScatterIsoCostLine(
+                    ratePerMillion: rate,
+                    label: label,
+                    nx1: nx1,
+                    ny1: ny1,
+                    nx2: nx2,
+                    ny2: ny2,
+                    exitsTop: exitsTop
+                )
+            )
+        }
+
+        let selectedIsoLines: [UsageScatterIsoCostLine]
+        if intersectingLines.count <= maxIsoCostLines {
+            selectedIsoLines = intersectingLines
+        } else {
+            var picked: [UsageScatterIsoCostLine] = []
+            picked.reserveCapacity(maxIsoCostLines)
+            let lastIdx = intersectingLines.count - 1
+            for step in 0..<maxIsoCostLines {
+                let idx = Int((Double(step) * Double(lastIdx) / Double(maxIsoCostLines - 1)).rounded())
+                let line = intersectingLines[idx]
+                if picked.last?.id != line.id {
+                    picked.append(line)
+                }
+            }
+            selectedIsoLines = picked
+        }
+
+        let maxReqDouble = Double(max(1, maxReqCount))
+        var rendered: [UsageScatterRenderedPoint] = []
+        rendered.reserveCapacity(rawPoints.count)
+        var normalDots: [UsageScatterDotGeometry] = []
+        var amberDots: [UsageScatterDotGeometry] = []
+        var redDots: [UsageScatterDotGeometry] = []
+
+        for pt in rawPoints {
+            let lx = log10(Double(pt.totalTokens))
+            let ly = log10(pt.totalCostUSD)
+            let nx = CGFloat(min(max((lx - xMin) / xSpan, 0.0), 1.0))
+            let ny = CGFloat(min(max((ly - yMin) / ySpan, 0.0), 1.0))
+            let diameter: CGFloat = switch granularity {
+            case .session:
+                min(14.0, max(5.0, CGFloat(5.0 + 9.0 * sqrt(Double(max(1, pt.requestCount)) / maxReqDouble))))
+            case .request:
+                5.0
+            }
+            let layer: UsageScatterDotLayer
+            if pt.isOutlier {
+                if pt.usedAboveThreshold || pt.outlierReason == .longContextSurcharge {
+                    layer = .redOutlier
+                } else {
+                    layer = .amberOutlier
+                }
+            } else {
+                layer = .normal
+            }
+            let dot = UsageScatterDotGeometry(nx: nx, ny: ny, diameter: diameter)
+            switch layer {
+            case .normal: normalDots.append(dot)
+            case .amberOutlier: amberDots.append(dot)
+            case .redOutlier: redDots.append(dot)
+            }
+            rendered.append(
+                UsageScatterRenderedPoint(
+                    point: pt,
+                    nx: nx,
+                    ny: ny,
+                    diameter: diameter,
+                    layer: layer
+                )
+            )
+        }
+
+        rendered.sort { lhs, rhs in
+            if lhs.nx != rhs.nx { return lhs.nx < rhs.nx }
+            return lhs.id < rhs.id
+        }
+
+        return UsageScatterPlotModel(
+            granularity: granularity,
+            rawTotalCount: rawValidCount,
+            plottedCount: rendered.count,
+            unpricedOrZeroOmittedCount: omittedCount,
+            isTruncated: granularity == .request && rawValidCount > rendered.count,
+            xMinLog: xMin,
+            xMaxLog: xMax,
+            yMinLog: yMin,
+            yMaxLog: yMax,
+            xTicks: xTicks,
+            yTicks: yTicks,
+            isoCostLines: selectedIsoLines,
+            pointsSortedByX: rendered,
+            normalDots: normalDots,
+            amberDots: amberDots,
+            redDots: redDots,
+            hasRedOutliers: !redDots.isEmpty,
+            hasAmberOutliers: !amberDots.isEmpty
+        )
     }
 }
 
@@ -502,13 +1319,73 @@ public final class UsageViewModel {
     public private(set) var lastPricingErrorMessage: String?
     public private(set) var lastCollectionResult: UsageCollectionResult?
 
-    public var activeTab: UsageViewTab = .models {
-        didSet {
-            guard activeTab != oldValue else { return }
-            if activeTab == .requests, case .deferred(let resetScroll) = requestQueryState {
+    /// Explicit total FSM owning active tab, attribution lens, activity heatmap lens, workspace filter,
+    /// session sort, expanded session tree IDs, and mutually-exclusive sheet inspection target.
+    public private(set) var navigationMachine: UsageNavigationMachine = UsageNavigationMachine()
+
+    /// Explicit total single-flight export FSM with monotonic generation immunity.
+    public private(set) var exportMachine: UsageExportMachine = UsageExportMachine()
+
+    public var isExporting: Bool {
+        exportMachine.isRunning
+    }
+
+    public var activeTab: UsageViewTab {
+        get { navigationMachine.activeTab }
+        set {
+            let oldValue = navigationMachine.activeTab
+            guard newValue != oldValue else { return }
+            navigationMachine.transition(.selectTab(newValue))
+            if newValue == .requests, case .deferred(let resetScroll) = requestQueryState {
                 refreshFilteredRequests(resetScroll: resetScroll, clearStaleOnAsyncStart: true)
             }
         }
+    }
+
+    public var attributionLens: UsageAttributionLens {
+        get { navigationMachine.attributionLens }
+        set {
+            guard navigationMachine.attributionLens != newValue else { return }
+            navigationMachine.transition(.selectAttributionLens(newValue))
+        }
+    }
+
+    public var activityViewMode: UsageActivityViewMode {
+        get { navigationMachine.activityViewMode }
+        set {
+            guard navigationMachine.activityViewMode != newValue else { return }
+            navigationMachine.transition(.selectActivityViewMode(newValue))
+        }
+    }
+
+    public var scatterGranularity: UsageScatterGranularity = .session
+
+    public var sessionSortKey: UsageSessionSortKey {
+        get { navigationMachine.sessionSort }
+        set {
+            guard navigationMachine.sessionSort != newValue else { return }
+            navigationMachine.transition(.selectSessionSort(newValue))
+        }
+    }
+
+    public var workspaceFilterState: UsageWorkspaceFilterState {
+        navigationMachine.workspaceFilter
+    }
+
+    public var selectedWorkspaceFilterID: String? {
+        get { navigationMachine.workspaceFilter.workspaceID }
+        set {
+            if let id = newValue {
+                let name = resolvedWorkspaceDisplayName(for: id)
+                navigationMachine.transition(.drillIntoWorkspace(id: id, displayName: name))
+            } else {
+                navigationMachine.transition(.clearWorkspaceFilter)
+            }
+        }
+    }
+
+    public var expandedSessionIDs: Set<String> {
+        navigationMachine.expandedSessionIDs
     }
 
     public private(set) var selectedRangePreset: UsageRangePreset = .days7
@@ -560,7 +1437,41 @@ public final class UsageViewModel {
     }
 
     public var selectedRequestKey: TurnKey? = nil
-    public var inspectedRequestKey: TurnKey? = nil
+
+    /// Single mutually-exclusive sheet inspection target backed by `UsageNavigationMachine`.
+    /// Simultaneous session + request sheets are compile-time and runtime impossible.
+    public var inspectionTarget: UsageInspectionTarget? {
+        get { navigationMachine.inspectionTarget }
+        set {
+            if let target = newValue {
+                navigationMachine.transition(.openInspection(target))
+            } else {
+                navigationMachine.transition(.dismissInspection)
+            }
+        }
+    }
+
+    public var inspectedRequestKey: TurnKey? {
+        get { navigationMachine.inspectionTarget?.requestKey }
+        set {
+            if let key = newValue {
+                navigationMachine.transition(.openInspection(.request(turnKey: key)))
+            } else if case .request = navigationMachine.inspectionTarget {
+                navigationMachine.transition(.dismissInspection)
+            }
+        }
+    }
+
+    public var inspectedSessionID: String? {
+        get { navigationMachine.inspectionTarget?.sessionID }
+        set {
+            if let id = newValue {
+                navigationMachine.transition(.openInspection(.session(rootConversationID: id)))
+            } else if case .session = navigationMachine.inspectionTarget {
+                navigationMachine.transition(.dismissInspection)
+            }
+        }
+    }
 
     public var refreshInterval: UsageRefreshInterval {
         didSet {
@@ -649,6 +1560,7 @@ public final class UsageViewModel {
 
     @ObservationIgnored private var suppressSelectedTimeRangeSync: Bool = false
     @ObservationIgnored private var rawTurns: [RawUsageTurn] = []
+    @ObservationIgnored private var rawConversationMetadata: [String: UsageConversationMetadata] = [:]
     @ObservationIgnored private var rawTurnsGeneration: UInt64 = 0
     @ObservationIgnored private var catalogGeneration: UInt64 = 0
     @ObservationIgnored private var lastHandledContentRevision: UInt64?
@@ -660,7 +1572,19 @@ public final class UsageViewModel {
     @ObservationIgnored private var inFlightReslice: InFlightReslice?
     @ObservationIgnored private var overrideRequestByKey: [TurnKey: UsageRequestRecord] = [:]
     @ObservationIgnored private var rowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageModelRowSnapshot])?
+    @ObservationIgnored private var workspaceRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageWorkspaceRowSnapshot])?
+    @ObservationIgnored private var effortRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageEffortRowSnapshot])?
+    @ObservationIgnored private var clientSurfaceRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageClientSurfaceRowSnapshot])?
+    @ObservationIgnored private var activityHeatmapSnapshotCache: (revision: UInt64, language: ResolvedLanguage, snapshot: UsageActivityHeatmapViewSnapshot)?
+    @ObservationIgnored private var sessionViewSnapshotCache: (
+        revision: UInt64,
+        workspaceFilter: UsageWorkspaceFilterState,
+        sortKey: UsageSessionSortKey,
+        language: ResolvedLanguage,
+        viewSnapshot: UsageSessionsViewSnapshot
+    )?
     @ObservationIgnored private var trendSeriesCache: TrendSeriesCacheEntry?
+    @ObservationIgnored private var scatterPlotCache: (revision: UInt64, granularity: UsageScatterGranularity, model: UsageScatterPlotModel)?
     @ObservationIgnored private var rowSnapshotsByKey: [RowSnapshotCacheKey: [UsageModelRowSnapshot]] = [:]
     @ObservationIgnored private var resolvedPricingCache: [ResolvedPricingCacheKey: ResolvedModelPricing?] = [:]
     @ObservationIgnored private var requestQueryCache: [RequestQueryCacheKey: [UsageRequestRecord]] = [:]
@@ -686,6 +1610,7 @@ public final class UsageViewModel {
         case requestFilter
         case confirmation
         case backoff
+        case export
     }
 
     @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
@@ -761,7 +1686,7 @@ public final class UsageViewModel {
             let presence: SnapshotPresence = overrideSnapshot.isEmpty ? .empty : .populated
             self.selectedTimeRange = overrideSnapshot.timeRange
             self.selectedRangePreset = UsageRangePreset.from(overrideSnapshot.timeRange)
-            self.activeTab = .requests
+            self.navigationMachine = UsageNavigationMachine(activeTab: .overview)
             self.snapshot = overrideSnapshot
             self.heroMetrics = UsageHeroMetricSnapshot(from: overrideSnapshot)
             self.hasRequestsInWindow = !overrideSnapshot.requests.isEmpty
@@ -787,7 +1712,7 @@ public final class UsageViewModel {
             let initialRange: UsageTimeRange = initialPreset.equivalentTimeRange
             self.selectedRangePreset = initialPreset
             self.selectedTimeRange = initialRange
-            self.activeTab = isLiveAppContext ? .requests : .models
+            self.navigationMachine = UsageNavigationMachine(activeTab: .overview)
             let empty = UsageAggregateSnapshot.empty(timeRange: initialRange)
             self.snapshot = empty
             self.heroMetrics = UsageHeroMetricSnapshot(from: empty)
@@ -1176,11 +2101,824 @@ public final class UsageViewModel {
 
     public func inspectRequest(_ key: TurnKey) {
         selectedRequestKey = key
-        inspectedRequestKey = key
+        navigationMachine.transition(.openInspection(.request(turnKey: key)))
     }
 
     public func dismissRequestDetail() {
-        inspectedRequestKey = nil
+        if case .request = navigationMachine.inspectionTarget {
+            navigationMachine.transition(.dismissInspection)
+        }
+    }
+
+    // MARK: - Sessions, Workspaces & Scatter Plot Inspection (Zero Implicit State FSM + Cached Snapshots)
+
+    public var inspectedSession: UsageSessionTreeSummary? {
+        guard let sessionID = navigationMachine.inspectionTarget?.sessionID else { return nil }
+        return snapshot.sessionTrees.first { $0.rootConversationID == sessionID }
+    }
+
+    public func inspectSession(_ rootConversationID: String) {
+        navigationMachine.transition(.openInspection(.session(rootConversationID: rootConversationID)))
+    }
+
+    public func dismissSessionDetail() {
+        if case .session = navigationMachine.inspectionTarget {
+            navigationMachine.transition(.dismissInspection)
+        }
+    }
+
+    public func dismissInspection() {
+        navigationMachine.transition(.dismissInspection)
+    }
+
+    public func toggleSessionExpanded(_ rootConversationID: String) {
+        navigationMachine.transition(.toggleSessionExpanded(rootConversationID: rootConversationID))
+    }
+
+    public func copySessionID(_ sessionID: String, l10n: L10n) {
+        copyToPasteboard(sessionID)
+        _ = HimalayaToastCenter.shared.show(l10n.usageSessionSheetIDCopied, tone: .success)
+    }
+
+    public func copySessionSummary(_ session: UsageSessionTreeSummary, l10n: L10n) {
+        let cost = heroMetrics.hasPricedData ? Self.formatCostUSD(session.totalCostUSD) : "—"
+        let rootCost = heroMetrics.hasPricedData ? Self.formatCostUSD(session.rootCostUSD) : "—"
+        let subCost = heroMetrics.hasPricedData ? Self.formatCostUSD(session.subagentCostUSD) : "—"
+        let amp = (heroMetrics.hasConversationMetadata && session.subagentCount > 0)
+            ? Self.formatAmplification(session.subagentAmplificationRatio)
+            : "—"
+        let hit = Self.formatCCSwitchHitRate(session.cacheHitRate)
+        let lines: [String] = [
+            "Session: \(session.title) (\(session.rootConversationID))",
+            "Project: \(session.workspacePath ?? l10n.usageWorkspaceUnassigned) | Model: \(session.primaryModelName) | Client: \(l10n.usageClientSurfaceLabel(session.clientSurface))",
+            "Cost: \(cost) (Main \(rootCost) / Subagents \(subCost), Amp \(amp))",
+            "Requests: \(session.requestCount) | Tokens: \(Self.formatCCSwitchTokens(session.totalTokens)) | Max Prompt: \(Self.formatCompactTokens(session.maxPromptTokens)) | Cache Hit: \(hit)"
+        ]
+        copyToPasteboard(lines.joined(separator: "\n"))
+        _ = HimalayaToastCenter.shared.show(l10n.usageSessionSheetSummaryCopied, tone: .success)
+    }
+
+    public func copySessionStepSummary(_ step: UsageSessionStepPoint, l10n: L10n) {
+        let role = step.isSubagent
+            ? (step.agentName ?? l10n.usageSessionSheetSubagentCost)
+            : l10n.usageSessionSheetMainAgentLabel
+        let cost = heroMetrics.hasPricedData ? Self.formatCostUSD(step.costUSD) : "—"
+        let hit = Self.formatWholePercent(step.cacheHitRate)
+        let tier = step.usedAboveThreshold ? " [>200K]" : ""
+        let text = "#\(step.stepIndex) [\(role)] Prompt \(Self.formatCompactTokens(step.totalPromptTokens)) · Out \(Self.formatCompactTokens(step.outputTokens)) · \(cost) · Cache \(hit) · \(step.modelDisplayName)\(tier)"
+        copyToPasteboard(text)
+        _ = HimalayaToastCenter.shared.show(l10n.usageSessionSheetStepCopied, tone: .success)
+    }
+
+    public func selectAttributionLens(_ lens: UsageAttributionLens) {
+        guard navigationMachine.attributionLens != lens else { return }
+        navigationMachine.transition(.selectAttributionLens(lens))
+    }
+
+    public func selectActivityViewMode(_ mode: UsageActivityViewMode) {
+        guard navigationMachine.activityViewMode != mode else { return }
+        navigationMachine.transition(.selectActivityViewMode(mode))
+    }
+
+    public func copyActivityCellSummary(_ summary: String, l10n: L10n) {
+        copyToPasteboard(summary)
+        _ = HimalayaToastCenter.shared.show(l10n.usageActivityCellCopied, tone: .success)
+    }
+
+    // MARK: - Structured CSV / JSON Export (Off-MainActor + AtomicFileStore + UsageExportMachine)
+
+    /// Opens an `NSSavePanel` and exports the active Usage snapshot off-main-actor via `UsageExporter` + `AtomicFileStore`.
+    public func promptAndExportUsageData(
+        scope: UsageExportScope,
+        format: UsageExportFormat,
+        l10n: L10n
+    ) {
+        guard !exportMachine.isRunning else { return }
+
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        panel.isExtensionHidden = false
+        panel.nameFieldStringValue = Self.suggestedExportFilename(
+            scope: scope,
+            format: format,
+            timeRange: snapshot.timeRange,
+            referenceDate: effectiveReferenceDate
+        )
+        panel.allowedContentTypes = format == .csv ? [.commaSeparatedText] : [.json]
+
+        guard panel.runModal() == .OK, let destinationURL = panel.url else {
+            return
+        }
+        exportUsageData(scope: scope, format: format, to: destinationURL, l10n: l10n)
+    }
+
+    /// Runs `UsageExporter.export(...)` off-`@MainActor` and writes atomically via `AtomicFileStore`.
+    /// Guarded by `UsageExportMachine` single-flight + monotonic generation immunity.
+    /// Returns `true` when accepted and launched, or `false` when rejected by single-flight guard.
+    @discardableResult
+    public func exportUsageData(
+        scope: UsageExportScope,
+        format: UsageExportFormat,
+        to destinationURL: URL,
+        l10n: L10n,
+        toastCenter: HimalayaToastCenter = .shared
+    ) -> Bool {
+        let effects = exportMachine.transition(.start(scope: scope, format: format))
+        var activeGen: UInt64?
+        for effect in effects {
+            if case .beginExport(let gen, _, _) = effect {
+                activeGen = gen
+            }
+        }
+        guard let generation = activeGen else { return false }
+
+        let activeSnapshot = snapshot
+        let exportTask = Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                let doc = try UsageExporter.export(
+                    snapshot: activeSnapshot,
+                    scope: scope,
+                    format: format
+                )
+                guard !Task.isCancelled else {
+                    await MainActor.run { [weak self] in
+                        _ = self?.exportMachine.transition(.cancel(generation: generation))
+                        self?.setManagedTask(nil, for: .export)
+                    }
+                    return
+                }
+                try AtomicFileStore.writeAtomically(doc.data, to: destinationURL, permissions: 0o644)
+                let filename = destinationURL.lastPathComponent
+                let rowCount = doc.rowCount
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    guard self.exportMachine.phase.activeGeneration == generation else { return }
+                    _ = self.exportMachine.transition(.finish(generation: generation))
+                    self.setManagedTask(nil, for: .export)
+                    _ = toastCenter.show(
+                        l10n.usageExportSuccessToast(filename: filename, rows: rowCount),
+                        tone: .success
+                    )
+                }
+            } catch {
+                let detail = error.localizedDescription
+                await MainActor.run { [weak self] in
+                    guard let self else { return }
+                    guard self.exportMachine.phase.activeGeneration == generation else { return }
+                    _ = self.exportMachine.transition(.fail(generation: generation))
+                    self.setManagedTask(nil, for: .export)
+                    _ = toastCenter.show(
+                        l10n.usageExportFailureToast(detail),
+                        tone: .error
+                    )
+                }
+            }
+        }
+        setManagedTask(exportTask, for: .export)
+        return true
+    }
+
+    public func cancelActiveExport() {
+        guard let gen = exportMachine.phase.activeGeneration else { return }
+        _ = exportMachine.transition(.cancel(generation: gen))
+        setManagedTask(nil, for: .export)
+    }
+
+    public nonisolated static func suggestedExportFilename(
+        scope: UsageExportScope,
+        format: UsageExportFormat,
+        timeRange: UsageTimeRange,
+        referenceDate: Date
+    ) -> String {
+        let rangeSlug: String = switch timeRange {
+        case .day24h: "24h"
+        case .days7: "7d"
+        case .days30: "30d"
+        case .all: "all"
+        }
+        let dateStamp = formatCompactUTCDateStamp(referenceDate)
+        return "himalaya-usage-\(scope.rawValue)-\(rangeSlug)-\(dateStamp).\(format.fileExtension)"
+    }
+
+    private nonisolated static func formatCompactUTCDateStamp(_ date: Date) -> String {
+        let floored = floor(date.timeIntervalSince1970)
+        guard floored.isFinite, floored >= minSafePosixEpochSeconds, floored <= maxSafePosixEpochSeconds else {
+            return "export"
+        }
+        var t = time_t(floored)
+        var utc = tm()
+        gmtime_r(&t, &utc)
+        let y = Int(utc.tm_year) + 1900
+        let m = Int(utc.tm_mon) + 1
+        let d = Int(utc.tm_mday)
+        let mStr = m < 10 ? "0\(m)" : "\(m)"
+        let dStr = d < 10 ? "0\(d)" : "\(d)"
+        return "\(y)\(mStr)\(dStr)"
+    }
+
+    /// Memoized immutable Effort Tier row snapshots cached by `(rowDataRevision, l10n.lang)`.
+    public func effortRowSnapshots(l10n: L10n) -> [UsageEffortRowSnapshot] {
+        if let cached = effortRowSnapshotCache,
+           cached.revision == rowDataRevision,
+           cached.language == l10n.lang {
+            return cached.rows
+        }
+        let hasPriced = heroMetrics.hasPricedData
+        let rows: [UsageEffortRowSnapshot] = snapshot.effortTiers.enumerated().map { index, item in
+            let rowPriced = hasPriced && item.hasPricedTurns
+            let costText = rowPriced ? Self.formatCostUSD(item.estimatedCostUSD) : "—"
+            let sharePctText = rowPriced ? Self.formatWholePercent(item.costShare) : Self.formatWholePercent(item.tokenShare)
+            let effectiveShare = rowPriced ? item.costShare : item.tokenShare
+            let thinkingText = Self.formatWholePercent(item.thinkingShareOfOutput)
+            let savingsText = Self.formatSignedCostUSD(
+                item.cacheNetSavingsUSD,
+                hasPricedData: rowPriced,
+                includeNegativeSign: true
+            )
+            let tone: UsageSignedValueTone = {
+                guard rowPriced else { return .unavailable }
+                if item.cacheNetSavingsUSD > .zero { return .positive }
+                if item.cacheNetSavingsUSD < .zero { return .negative }
+                return .neutral
+            }()
+            let avgTokens = item.requestCount > 0 ? item.totalTokens / Int64(item.requestCount) : 0
+            let reqText = Self.formatExactInteger(Int64(item.requestCount))
+            let helpText = l10n.usageEffortRowHelp(
+                requests: reqText,
+                avgTokens: Self.formatCompactTokens(avgTokens),
+                thinkingPct: thinkingText
+            )
+            return UsageEffortRowSnapshot(
+                tier: item.tier,
+                displayTitle: l10n.usageEffortTierLabel(item.tier),
+                requestCountText: reqText,
+                costText: costText,
+                sharePctText: sharePctText,
+                clampedShare: min(max(effectiveShare, 0.0), 1.0),
+                thinkingShareText: thinkingText,
+                savingsText: savingsText,
+                savingsTone: tone,
+                helpText: helpText,
+                showTopDivider: index > 0
+            )
+        }
+        effortRowSnapshotCache = (revision: rowDataRevision, language: l10n.lang, rows: rows)
+        return rows
+    }
+
+    /// Memoized immutable Client Surface row snapshots cached by `(rowDataRevision, l10n.lang)`.
+    public func clientSurfaceRowSnapshots(l10n: L10n) -> [UsageClientSurfaceRowSnapshot] {
+        if let cached = clientSurfaceRowSnapshotCache,
+           cached.revision == rowDataRevision,
+           cached.language == l10n.lang {
+            return cached.rows
+        }
+        let hasPriced = heroMetrics.hasPricedData
+        let rows: [UsageClientSurfaceRowSnapshot] = snapshot.clientSurfaces.enumerated().map { index, item in
+            let rowPriced = hasPriced && item.hasPricedTurns
+            let costText = rowPriced ? Self.formatCostUSD(item.estimatedCostUSD) : "—"
+            let costShareText = rowPriced ? Self.formatWholePercent(item.costShare) : "—"
+            let tokenShareText = Self.formatWholePercent(item.tokenShare)
+            let sharePctText = rowPriced ? costShareText : tokenShareText
+            let effectiveShare = rowPriced ? item.costShare : item.tokenShare
+            let savingsText = Self.formatSignedCostUSD(
+                item.cacheNetSavingsUSD,
+                hasPricedData: rowPriced,
+                includeNegativeSign: true
+            )
+            let tone: UsageSignedValueTone = {
+                guard rowPriced else { return .unavailable }
+                if item.cacheNetSavingsUSD > .zero { return .positive }
+                if item.cacheNetSavingsUSD < .zero { return .negative }
+                return .neutral
+            }()
+            let reqText = Self.formatExactInteger(Int64(item.requestCount))
+            let helpText = l10n.usageClientRowHelp(
+                requests: reqText,
+                tokenShare: tokenShareText,
+                costShare: costShareText
+            )
+            return UsageClientSurfaceRowSnapshot(
+                surface: item.surface,
+                displayTitle: l10n.usageClientSurfaceLabel(item.surface),
+                isUnknown: item.surface == .unknown,
+                requestCountText: reqText,
+                costText: costText,
+                sharePctText: sharePctText,
+                clampedShare: min(max(effectiveShare, 0.0), 1.0),
+                savingsText: savingsText,
+                savingsTone: tone,
+                helpText: helpText,
+                showTopDivider: index > 0
+            )
+        }
+        clientSurfaceRowSnapshotCache = (revision: rowDataRevision, language: l10n.lang, rows: rows)
+        return rows
+    }
+
+    /// Pre-bucketed immutable Activity Rhythm snapshot (5-layer `Shape` coords + O(1) lookup grids)
+    /// cached by `(rowDataRevision, l10n.lang)`.
+    public func activityHeatmapSnapshot(l10n: L10n) -> UsageActivityHeatmapViewSnapshot {
+        if let cached = activityHeatmapSnapshotCache,
+           cached.revision == rowDataRevision,
+           cached.language == l10n.lang {
+            return cached.snapshot
+        }
+
+        let hasPriced = heroMetrics.hasPricedData
+        let matrix = snapshot.activityMatrix
+        let calendar = snapshot.calendarHeatmap
+
+        var mOutside: [UsageHeatmapGridCoord] = []
+        var mEmpty: [UsageHeatmapGridCoord] = []
+        var mB1: [UsageHeatmapGridCoord] = []
+        var mB2: [UsageHeatmapGridCoord] = []
+        var mB3: [UsageHeatmapGridCoord] = []
+        var mB4: [UsageHeatmapGridCoord] = []
+        var mReadoutsByID: [String: UsageActivityCellReadout] = [:]
+        mReadoutsByID.reserveCapacity(168)
+        var mGrid = Array<UsageActivityCellReadout?>(repeating: nil, count: 168)
+
+        let maxMatrixTokens = max(Int64(1), matrix.maxCellTokens)
+        var peakMatrixTitle: String? = nil
+
+        for cell in matrix.cells {
+            let coord = UsageHeatmapGridCoord(col: cell.hour, row: cell.weekdayIndex)
+            let isOutside: Bool
+            let isActive: Bool
+            switch cell.state {
+            case .outsideWindow:
+                mOutside.append(coord)
+                isOutside = true
+                isActive = false
+            case .empty:
+                mEmpty.append(coord)
+                isOutside = false
+                isActive = false
+            case .active(let bucket):
+                isOutside = false
+                isActive = true
+                switch bucket {
+                case 1: mB1.append(coord)
+                case 2: mB2.append(coord)
+                case 3: mB3.append(coord)
+                default: mB4.append(coord)
+                }
+            }
+
+            let hStart = cell.hour < 10 ? "0\(cell.hour):00" : "\(cell.hour):00"
+            let nextH = (cell.hour + 1) % 24
+            let hEnd = nextH < 10 ? "0\(nextH):00" : "\(nextH):00"
+            let weekdayName = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
+            let title = "\(weekdayName) \(hStart)–\(hEnd)"
+            if cell.id == matrix.peakCellID {
+                peakMatrixTitle = "\(weekdayName) \(hStart)"
+            }
+
+            let detail: String
+            if isOutside {
+                detail = l10n.usageActivityOutsideWindowNote
+            } else if !isActive {
+                detail = l10n.usageActivityNoRequestsInSlot
+            } else {
+                let tok = Self.formatCompactTokens(cell.totalTokens)
+                let cost = hasPriced ? Self.formatCostUSD(cell.estimatedCostUSD) : "—"
+                let reqs = "\(Self.formatExactInteger(Int64(cell.requestCount))) \(l10n.usageRequestsShort)"
+                let peakShare = Double(cell.totalTokens) / Double(maxMatrixTokens)
+                let peakPct = l10n.usageActivityShareOfPeak(Self.formatWholePercent(peakShare))
+                detail = "\(tok) tok · \(cost) · \(reqs) · \(peakPct)"
+            }
+
+            let readout = UsageActivityCellReadout(
+                id: cell.id,
+                col: cell.hour,
+                row: cell.weekdayIndex,
+                primaryTitle: title,
+                detailLine: detail,
+                copySummary: "\(title) — \(detail)",
+                isActive: isActive,
+                isOutsideWindow: isOutside
+            )
+            mReadoutsByID[cell.id] = readout
+            if cell.weekdayIndex >= 0, cell.weekdayIndex < 7, cell.hour >= 0, cell.hour < 24 {
+                mGrid[cell.weekdayIndex * 24 + cell.hour] = readout
+            }
+        }
+
+        let matrixSummary: String? = peakMatrixTitle.map { peak in
+            l10n.usageActivityMatrixSummary(activeCells: matrix.activeCellCount, peakLabel: peak)
+        }
+
+        let calendarWeekCount = UsageActivityHeatmapViewSnapshot.calendarWeekCount
+        let calendarGridSize = calendarWeekCount * UsageActivityHeatmapViewSnapshot.weekdayRowCount
+        var cOutside: [UsageHeatmapGridCoord] = []
+        var cEmpty: [UsageHeatmapGridCoord] = []
+        var cB1: [UsageHeatmapGridCoord] = []
+        var cB2: [UsageHeatmapGridCoord] = []
+        var cB3: [UsageHeatmapGridCoord] = []
+        var cB4: [UsageHeatmapGridCoord] = []
+        var cReadoutsByID: [String: UsageActivityCellReadout] = [:]
+        cReadoutsByID.reserveCapacity(calendarGridSize)
+        var cGrid = Array<UsageActivityCellReadout?>(repeating: nil, count: calendarGridSize)
+
+        let maxCalTokens = max(Int64(1), calendar.maxDayTokens)
+
+        for cell in calendar.cells {
+            let coord = UsageHeatmapGridCoord(col: cell.weekIndex, row: cell.weekdayIndex)
+            let isOutside: Bool
+            let isActive: Bool
+            switch cell.state {
+            case .outsideWindow:
+                cOutside.append(coord)
+                isOutside = true
+                isActive = false
+            case .empty:
+                cEmpty.append(coord)
+                isOutside = false
+                isActive = false
+            case .active(let bucket):
+                isOutside = false
+                isActive = true
+                switch bucket {
+                case 1: cB1.append(coord)
+                case 2: cB2.append(coord)
+                case 3: cB3.append(coord)
+                default: cB4.append(coord)
+                }
+            }
+
+            let weekdayName = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
+            let title = "\(cell.id) · \(weekdayName)"
+            let detail: String
+            if isOutside {
+                detail = l10n.usageActivityOutsideWindowNote
+            } else if !isActive {
+                detail = l10n.usageActivityNoRequestsInSlot
+            } else {
+                let tok = Self.formatCompactTokens(cell.totalTokens)
+                let cost = hasPriced ? Self.formatCostUSD(cell.estimatedCostUSD) : "—"
+                let reqs = "\(Self.formatExactInteger(Int64(cell.requestCount))) \(l10n.usageRequestsShort)"
+                let peakShare = Double(cell.totalTokens) / Double(maxCalTokens)
+                let peakPct = l10n.usageActivityShareOfPeak(Self.formatWholePercent(peakShare))
+                detail = "\(tok) tok · \(cost) · \(reqs) · \(peakPct)"
+            }
+
+            let readout = UsageActivityCellReadout(
+                id: cell.id,
+                col: cell.weekIndex,
+                row: cell.weekdayIndex,
+                primaryTitle: title,
+                detailLine: detail,
+                copySummary: "\(title) — \(detail)",
+                isActive: isActive,
+                isOutsideWindow: isOutside
+            )
+            cReadoutsByID[cell.id] = readout
+            if cell.weekIndex >= 0, cell.weekIndex < calendarWeekCount, cell.weekdayIndex >= 0, cell.weekdayIndex < 7 {
+                cGrid[cell.weekIndex * 7 + cell.weekdayIndex] = readout
+            }
+        }
+
+        let startLabel = calendar.cells.first.map { String($0.id.dropFirst(5)) } ?? ""
+        let midIndex = calendar.cells.count / 2
+        let midLabel = calendar.cells.indices.contains(midIndex) ? String(calendar.cells[midIndex].id.dropFirst(5)) : ""
+        let endLabel = (calendar.referenceDayID ?? calendar.cells.last?.id).map { String($0.dropFirst(5)) } ?? ""
+        let calendarSummary = l10n.usageActivityCalendarSummary(
+            activeDays: calendar.activeDayCount,
+            streak: calendar.currentStreakDays,
+            longest: calendar.longestStreakDays
+        )
+
+        let built = UsageActivityHeatmapViewSnapshot(
+            matrixOutside: mOutside,
+            matrixEmpty: mEmpty,
+            matrixBucket1: mB1,
+            matrixBucket2: mB2,
+            matrixBucket3: mB3,
+            matrixBucket4: mB4,
+            matrixReadoutsByID: mReadoutsByID,
+            matrixReadoutGrid: mGrid,
+            matrixActiveCount: matrix.activeCellCount,
+            matrixSummaryText: matrixSummary,
+            calendarOutside: cOutside,
+            calendarEmpty: cEmpty,
+            calendarBucket1: cB1,
+            calendarBucket2: cB2,
+            calendarBucket3: cB3,
+            calendarBucket4: cB4,
+            calendarReadoutsByID: cReadoutsByID,
+            calendarReadoutGrid: cGrid,
+            calendarActiveDays: calendar.activeDayCount,
+            calendarSummaryText: calendarSummary,
+            calendarStartLabel: startLabel,
+            calendarMidLabel: midLabel,
+            calendarEndLabel: endLabel,
+            burnRateState: snapshot.rolling5hBurnRate,
+            hasPricedData: hasPriced,
+            hasAnyTimestampedData: matrix.timestampedTurnCount > 0 || calendar.activeDayCount > 0
+        )
+        activityHeatmapSnapshotCache = (revision: rowDataRevision, language: l10n.lang, snapshot: built)
+        return built
+    }
+
+    public func selectScatterGranularity(_ granularity: UsageScatterGranularity) {
+        guard scatterGranularity != granularity else { return }
+        scatterGranularity = granularity
+    }
+
+    public func selectSessionSortKey(_ key: UsageSessionSortKey) {
+        guard navigationMachine.sessionSort != key else { return }
+        navigationMachine.transition(.selectSessionSort(key))
+    }
+
+    public func inspectWorkspaceSessions(_ workspaceID: String) {
+        let name = resolvedWorkspaceDisplayName(for: workspaceID)
+        navigationMachine.transition(.drillIntoWorkspace(id: workspaceID, displayName: name))
+    }
+
+    public func clearWorkspaceFilter() {
+        navigationMachine.transition(.clearWorkspaceFilter)
+    }
+
+    private func resolvedWorkspaceDisplayName(for workspaceID: String) -> String {
+        snapshot.workspaces.first(where: { $0.workspaceID == workspaceID })?.displayName ?? workspaceID
+    }
+
+    public func selectedWorkspaceFilterDisplayName(l10n: L10n) -> String? {
+        guard case .workspace(let workspaceID, let fallbackName) = navigationMachine.workspaceFilter else {
+            return nil
+        }
+        if let ws = snapshot.workspaces.first(where: { $0.workspaceID == workspaceID }) {
+            return ws.isUnassigned ? l10n.usageWorkspaceUnassigned : ws.displayName
+        }
+        return fallbackName
+    }
+
+    public func inspectScatterPoint(_ point: UsageScatterPoint) {
+        switch point.granularity {
+        case .session:
+            if !point.conversationID.isEmpty {
+                inspectSession(point.conversationID)
+            }
+        case .request:
+            if !point.conversationID.isEmpty, let stepIndex = point.stepIndex {
+                inspectRequest(TurnKey(conversationID: point.conversationID, stepIndex: stepIndex))
+            }
+        }
+    }
+
+    public func scatterPlotModel(granularity: UsageScatterGranularity? = nil) -> UsageScatterPlotModel {
+        let targetGranularity = granularity ?? scatterGranularity
+        if let cached = scatterPlotCache,
+           cached.revision == rowDataRevision,
+           cached.granularity == targetGranularity {
+            return cached.model
+        }
+        let built = UsageScatterPlotModel.build(from: snapshot, granularity: targetGranularity)
+        scatterPlotCache = (revision: rowDataRevision, granularity: targetGranularity, model: built)
+        return built
+    }
+
+    /// Pure-Swift zero-`NSDecimalNumber` Decimal -> Double conversion used only inside cached snapshot builders.
+    public nonisolated static func decimalToDouble(_ value: Decimal) -> Double {
+        guard !value.isNaN else { return 0.0 }
+        var copy = value
+        return Double(NSDecimalString(&copy, nil)) ?? 0.0
+    }
+
+    /// Memoized immutable workspace row snapshots cached by `(rowDataRevision, l10n.lang)`.
+    public func workspaceRowSnapshots(l10n: L10n) -> [UsageWorkspaceRowSnapshot] {
+        if let cached = workspaceRowSnapshotCache,
+           cached.revision == rowDataRevision,
+           cached.language == l10n.lang {
+            return cached.rows
+        }
+        let hasPriced = heroMetrics.hasPricedData
+        let rows: [UsageWorkspaceRowSnapshot] = snapshot.workspaces.enumerated().map { index, ws in
+            let title = ws.isUnassigned ? l10n.usageWorkspaceUnassigned : ws.displayName
+            let costText = hasPriced ? Self.formatCostUSD(ws.totalCostUSD) : "—"
+            let sharePctText = hasPriced ? Self.formatWholePercent(ws.costShare) : "—"
+            let savingsText = Self.formatSignedCostUSD(
+                ws.cacheNetSavingsUSD,
+                hasPricedData: hasPriced,
+                includeNegativeSign: true
+            )
+            let tone: UsageSignedValueTone = {
+                guard hasPriced else { return .unavailable }
+                if ws.cacheNetSavingsUSD > .zero { return .positive }
+                if ws.cacheNetSavingsUSD < .zero { return .negative }
+                return .neutral
+            }()
+            return UsageWorkspaceRowSnapshot(
+                workspaceID: ws.workspaceID,
+                displayTitle: title,
+                canonicalPath: ws.canonicalPath,
+                isUnassigned: ws.isUnassigned,
+                sessionCountText: Self.formatExactInteger(Int64(ws.sessionCount)),
+                costText: costText,
+                sharePctText: sharePctText,
+                clampedShare: min(max(ws.costShare, 0.0), 1.0),
+                savingsText: savingsText,
+                savingsTone: tone,
+                showTopDivider: index > 0
+            )
+        }
+        workspaceRowSnapshotCache = (revision: rowDataRevision, language: l10n.lang, rows: rows)
+        return rows
+    }
+
+    /// Memoized immutable session summary + pre-formatted row snapshots cached by
+    /// `(rowDataRevision, workspaceFilter, sessionSort, l10n.lang)` for O(1) Sessions scrolling.
+    public func sessionsViewSnapshot(l10n: L10n, maxInlineSubagents: Int = 6) -> UsageSessionsViewSnapshot {
+        let filter = navigationMachine.workspaceFilter
+        let sort = navigationMachine.sessionSort
+        if let cached = sessionViewSnapshotCache,
+           cached.revision == rowDataRevision,
+           cached.workspaceFilter == filter,
+           cached.sortKey == sort,
+           cached.language == l10n.lang {
+            return cached.viewSnapshot
+        }
+
+        let sessions = filteredAndSortedSessions()
+        let summary = computeSessionsSummary(from: sessions)
+        let hasPriced = heroMetrics.hasPricedData
+        let hasMetadata = summary.hasConversationMetadata
+        let refDate = effectiveReferenceDate
+
+        let rows: [UsageSessionRowSnapshot] = sessions.enumerated().map { index, session in
+            let canExpand = hasMetadata && !session.subagents.isEmpty
+            let costText = hasPriced ? Self.formatCostUSD(session.totalCostUSD) : "—"
+            let ampText: String = {
+                guard hasMetadata, session.subagentCount > 0 else { return "—" }
+                return Self.formatAmplification(session.subagentAmplificationRatio)
+            }()
+            let wsLabel = session.workspacePath == nil ? l10n.usageWorkspaceUnassigned : session.workspaceName
+            let relTime = Self.formatRelativeSessionTime(
+                session.lastActivityAt ?? session.startedAt,
+                referenceDate: refDate,
+                l10n: l10n
+            )
+            var parts: [String] = [wsLabel, session.primaryModelName]
+            if canExpand {
+                parts.append(l10n.usageSessionSubagentCount(session.subagentCount))
+            }
+            parts.append(relTime)
+            let subtitle = parts.joined(separator: " · ")
+
+            let sortedSubagents = Self.buildSubagentRowSnapshots(
+                from: session,
+                hasPricedData: hasPriced,
+                limit: maxInlineSubagents
+            )
+            let moreLabel: String? = (canExpand && session.subagents.count > maxInlineSubagents)
+                ? l10n.usageSessionViewAllSubagents(session.subagents.count)
+                : nil
+
+            return UsageSessionRowSnapshot(
+                rootConversationID: session.rootConversationID,
+                title: session.title,
+                subtitle: subtitle,
+                longContextRequestCount: session.longContextRequestCount,
+                longContextHelpText: session.longContextRequestCount > 0
+                    ? l10n.usageSessionLongContextHelp(session.longContextRequestCount)
+                    : nil,
+                canExpand: canExpand,
+                requestCountText: Self.formatExactInteger(Int64(session.requestCount)),
+                totalTokensText: Self.formatCCSwitchTokens(session.totalTokens),
+                costText: costText,
+                amplificationText: ampText,
+                hasAmplification: ampText != "—",
+                showTopDivider: index > 0,
+                inlineSubagents: canExpand ? sortedSubagents : [],
+                viewAllSubagentsLabel: moreLabel
+            )
+        }
+
+        let built = UsageSessionsViewSnapshot(summary: summary, rows: rows)
+        sessionViewSnapshotCache = (
+            revision: rowDataRevision,
+            workspaceFilter: filter,
+            sortKey: sort,
+            language: l10n.lang,
+            viewSnapshot: built
+        )
+        return built
+    }
+
+    public nonisolated static func buildSubagentRowSnapshots(
+        from session: UsageSessionTreeSummary,
+        hasPricedData: Bool,
+        limit: Int? = nil
+    ) -> [UsageSubagentRowSnapshot] {
+        guard !session.subagents.isEmpty else { return [] }
+        let parentCost = decimalToDouble(session.totalCostUSD)
+        let sorted = session.subagents.sorted { lhs, rhs in
+            if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
+            if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+            return lhs.conversationID < rhs.conversationID
+        }
+        let slice = limit.map { Array(sorted.prefix($0)) } ?? sorted
+        return slice.map { sub in
+            let subCost = decimalToDouble(sub.totalCostUSD)
+            let share: Double = (hasPricedData && parentCost > 0)
+                ? min(max(subCost / parentCost, 0.0), 1.0)
+                : 0.0
+            return UsageSubagentRowSnapshot(
+                id: sub.conversationID,
+                agentName: sub.agentName,
+                clampedIndentLevel: min(max(0, sub.nestingDepth - 1), 1),
+                requestCountText: formatExactInteger(Int64(sub.requestCount)),
+                totalTokensText: formatCCSwitchTokens(sub.totalTokens),
+                costText: hasPricedData ? formatCostUSD(sub.totalCostUSD) : "—",
+                costShareFraction: share
+            )
+        }
+    }
+
+    public func filteredAndSortedSessions() -> [UsageSessionTreeSummary] {
+        let base: [UsageSessionTreeSummary]
+        if case .workspace(let workspaceFilterID, _) = navigationMachine.workspaceFilter {
+            let matchedWorkspace = snapshot.workspaces.first { $0.workspaceID == workspaceFilterID }
+            base = snapshot.sessionTrees.filter { session in
+                if let ws = matchedWorkspace {
+                    if ws.isUnassigned {
+                        return session.workspacePath == nil
+                    }
+                    if let wsPath = ws.canonicalPath, let sPath = session.workspacePath {
+                        return sPath == wsPath
+                    }
+                    return session.workspaceName == ws.displayName
+                }
+                return session.workspacePath == workspaceFilterID || session.workspaceName == workspaceFilterID
+            }
+        } else {
+            base = snapshot.sessionTrees
+        }
+
+        let sort = navigationMachine.sessionSort
+        return base.sorted { lhs, rhs in
+            switch sort {
+            case .costDescending:
+                if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
+                if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+                return lhs.rootConversationID < rhs.rootConversationID
+            case .recentDescending:
+                let lt = (lhs.lastActivityAt ?? lhs.startedAt)?.timeIntervalSince1970 ?? -.infinity
+                let rt = (rhs.lastActivityAt ?? rhs.startedAt)?.timeIntervalSince1970 ?? -.infinity
+                if lt != rt { return lt > rt }
+                return lhs.rootConversationID < rhs.rootConversationID
+            case .amplificationDescending:
+                let la = lhs.subagentAmplificationRatio ?? -1.0
+                let ra = rhs.subagentAmplificationRatio ?? -1.0
+                if la != ra { return la > ra }
+                if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
+                return lhs.rootConversationID < rhs.rootConversationID
+            case .tokensDescending:
+                if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+                return lhs.rootConversationID < rhs.rootConversationID
+            }
+        }
+    }
+
+    public func sessionsSummaryMetrics() -> UsageSessionsSummarySnapshot {
+        computeSessionsSummary(from: filteredAndSortedSessions())
+    }
+
+    private func computeSessionsSummary(from sessions: [UsageSessionTreeSummary]) -> UsageSessionsSummarySnapshot {
+        let totalCost = sessions.reduce(Decimal(0)) { $0 + $1.totalCostUSD }
+        let subagentCost = sessions.reduce(Decimal(0)) { $0 + $1.subagentCostUSD }
+        let totalSubagents = sessions.reduce(0) { $0 + $1.subagentCount }
+        let totalCostDouble = Self.decimalToDouble(totalCost)
+        let subagentShare: Double = totalCostDouble > 0
+            ? Self.decimalToDouble(subagentCost) / totalCostDouble
+            : 0.0
+
+        let ratios = sessions
+            .filter { $0.subagentCount > 0 }
+            .compactMap(\.subagentAmplificationRatio)
+            .filter { $0.isFinite && $0 > 0 }
+            .sorted()
+
+        let medianAmp: Double?
+        if ratios.isEmpty {
+            medianAmp = nil
+        } else {
+            let mid = ratios.count / 2
+            if ratios.count % 2 == 1 {
+                medianAmp = ratios[mid]
+            } else {
+                medianAmp = (ratios[mid - 1] + ratios[mid]) / 2.0
+            }
+        }
+
+        return UsageSessionsSummarySnapshot(
+            sessionCount: sessions.count,
+            totalSubagentCount: totalSubagents,
+            subagentCostShare: min(max(subagentShare, 0.0), 1.0),
+            medianAmplificationRatio: medianAmp,
+            hasConversationMetadata: snapshot.hasConversationMetadata
+        )
     }
 
     public func copyRequestSummary(_ record: UsageRequestRecord, l10n: L10n) {
@@ -1319,7 +3057,7 @@ public final class UsageViewModel {
         }
     }
 
-    private nonisolated static func formatShortClockTime(_ date: Date) -> String {
+    public nonisolated static func formatShortClockTime(_ date: Date) -> String {
         let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
         let hour = comps.hour ?? 0
         let minute = comps.minute ?? 0
@@ -2231,6 +3969,134 @@ public final class UsageViewModel {
         return stepped < 0.5 ? 0.0 : min(stepped, 0.95)
     }
 
+    // MARK: - Usage P1 FinOps, Scatter & Session Formatters (Pure Swift, Zero ICU)
+
+    /// Formats a signed USD amount for FinOps & workspace columns.
+    /// Fails closed to `"—"` when `hasPricedData == false` or `value` is `nil`/NaN.
+    public nonisolated static func formatSignedCostUSD(
+        _ value: Decimal?,
+        hasPricedData: Bool,
+        includeNegativeSign: Bool = true
+    ) -> String {
+        guard hasPricedData, let value, !value.isNaN else {
+            return "—"
+        }
+        if value == .zero {
+            return "$0"
+        }
+        let isNegative = value < .zero
+        let magnitude = isNegative ? -value : value
+        let formattedMag = formatCostUSD(magnitude)
+        if isNegative && includeNegativeSign {
+            return "-\(formattedMag)"
+        }
+        return formattedMag
+    }
+
+    /// Formats a non-negative USD cost that shows `"$0"` when zero and `"—"` when unpriced.
+    public nonisolated static func formatCompactDollarOrZero(_ value: Decimal, hasPricedData: Bool) -> String {
+        guard hasPricedData, !value.isNaN else {
+            return "—"
+        }
+        if value <= .zero {
+            return "$0"
+        }
+        return formatCostUSD(value)
+    }
+
+    /// Formats a session subagent amplification ratio (`2.4×`), or `"—"` when unavailable.
+    public nonisolated static func formatAmplification(_ ratio: Double?) -> String {
+        guard let ratio, ratio.isFinite, ratio > 0 else {
+            return "—"
+        }
+        return formatPositiveFixedDecimal(ratio, fractionDigits: 1, suffix: "×")
+    }
+
+    /// Formats a ratio `0.0...1.0` as an integer percentage (`31%`, `6%`), or `"—"` when nil.
+    public nonisolated static func formatWholePercent(_ ratio: Double?) -> String {
+        guard let ratio, ratio.isFinite else {
+            return "—"
+        }
+        let pct = Int64(min(max(ratio * 100.0, 0.0), 100.0).rounded(.toNearestOrEven))
+        return "\(pct)%"
+    }
+
+    /// Formats a decade power of 10 token tick (`10K`, `100K`, `1M`, `10M`).
+    public nonisolated static func formatLogTokenTick(_ power10: Int) -> String {
+        switch power10 {
+        case ..<0: return "0"
+        case 0: return "1"
+        case 1: return "10"
+        case 2: return "100"
+        case 3: return "1K"
+        case 4: return "10K"
+        case 5: return "100K"
+        case 6: return "1M"
+        case 7: return "10M"
+        case 8: return "100M"
+        case 9: return "1B"
+        default: return "10^\(power10)"
+        }
+    }
+
+    /// Formats a decade power of 10 USD tick (`$0.001`, `$0.01`, `$0.1`, `$1`, `$10`).
+    public nonisolated static func formatLogDollarTick(_ power10: Int) -> String {
+        switch power10 {
+        case -4: return "$0.0001"
+        case -3: return "$0.001"
+        case -2: return "$0.01"
+        case -1: return "$0.1"
+        case 0: return "$1"
+        case 1: return "$10"
+        case 2: return "$100"
+        case 3: return "$1K"
+        case 4: return "$10K"
+        default:
+            if power10 < -4 { return "<$0.0001" }
+            return "$10^\(power10)"
+        }
+    }
+
+    /// Formats an iso-cost reference label such as `"$0.1/1M"`, `"$3/1M"`, `"$100/1M"`.
+    public nonisolated static func formatIsoCostLabel(_ ratePerMillion: Double) -> String {
+        if ratePerMillion < 1.0 {
+            return "$" + formatPositiveFixedDecimal(ratePerMillion, fractionDigits: 1, suffix: "/1M")
+        }
+        let rounded = Int64(ratePerMillion.rounded(.toNearestOrEven))
+        return "$\(rounded)/1M"
+    }
+
+    /// Formats a blended $/1M rate for the scatter readout bar (`$2.84/1M`).
+    public nonisolated static func formatBlendedRatePerMillion(_ usdPerMillion: Double?) -> String {
+        guard let rate = usdPerMillion, rate.isFinite, rate >= 0 else {
+            return "—"
+        }
+        if rate == 0 { return "$0/1M" }
+        if rate < 0.1 {
+            return "$" + formatPositiveFixedDecimal(rate, fractionDigits: 2, suffix: "/1M")
+        }
+        if rate < 10.0 {
+            return "$" + formatPositiveFixedDecimal(rate, fractionDigits: 2, suffix: "/1M")
+        }
+        return "$" + formatPositiveFixedDecimal(rate, fractionDigits: 1, suffix: "/1M")
+    }
+
+    /// Formats relative session recency (`2 小时前` / `2h ago`) without ICU formatters.
+    public nonisolated static func formatRelativeSessionTime(
+        _ date: Date?,
+        referenceDate: Date,
+        l10n: L10n
+    ) -> String {
+        guard let date else { return "—" }
+        let delta = max(0, referenceDate.timeIntervalSince(date))
+        let minutes = Int(delta / 60)
+        if minutes < 1 { return l10n.usageRelativeJustNow }
+        if minutes < 60 { return l10n.usageRelativeMinutesAgo(minutes) }
+        let hours = minutes / 60
+        if hours < 24 { return l10n.usageRelativeHoursAgo(hours) }
+        return l10n.usageRelativeDaysAgo(hours / 24)
+    }
+
     /// Pure-Swift zero-ObjC / zero-ICU positive fixed-decimal formatter (1 or 2 fractional digits).
     /// Matches POSIX `printf` `.toNearestOrEven` rounding with inline SmallString storage.
     private nonisolated static func formatPositiveFixedDecimal(
@@ -2763,7 +4629,9 @@ public final class UsageViewModel {
         // Evaluate turn content equality INDEPENDENTLY of `preparedIndex?.key == currentKey`
         // so an overlapping 100%-cache-hit auto-refresh or manual click NEVER cancels and restarts
         // an already running background index rebuild (eliminating the 5s refresh livelock).
+        let metadataUnchanged = (result.conversationMetadata == rawConversationMetadata)
         let contentUnchanged: Bool = {
+            guard metadataUnchanged else { return false }
             if let rev = result.contentRevision,
                let lastRev = lastHandledContentRevision,
                rev == lastRev,
@@ -2815,8 +4683,11 @@ public final class UsageViewModel {
             }
         } else {
             let oldTurns = rawTurns
+            let oldMetadata = rawConversationMetadata
             rawTurns = result.turns
+            rawConversationMetadata = result.conversationMetadata
             releaseInBackground(oldTurns)
+            releaseInBackground(oldMetadata)
             lastHandledContentRevision = result.contentRevision
             rawTurnsGeneration &+= 1
             presetSnapshotCache.removeAll(keepingCapacity: true)
@@ -3185,12 +5056,17 @@ public final class UsageViewModel {
         }
 
         let turns = rawTurns
+        let metadata = rawConversationMetadata
         let activeCatalog = catalog
         let cacheKey = currentPreparedCacheKey
         let referenceDate = now ?? effectiveReferenceDate
 
         if turns.isEmpty {
-            let empty = UsageAggregateSnapshot.empty(timeRange: selectedTimeRange, generatedAt: referenceDate)
+            let empty = UsageAggregateSnapshot.empty(
+                timeRange: selectedTimeRange,
+                generatedAt: referenceDate,
+                hasConversationMetadata: !metadata.isEmpty
+            )
             replacePreparedIndex(with: nil)
             replacePrecomputedRanges(with: nil)
             clearDerivedDataCaches()
@@ -3217,7 +5093,8 @@ public final class UsageViewModel {
                 let index = UsageAggregator.prepareIndex(
                     turns: turns,
                     catalog: activeCatalog,
-                    assumeDeduplicated: true
+                    assumeDeduplicated: true,
+                    conversationMetadata: metadata
                 )
                 guard !Task.isCancelled else { return }
                 let bundle = index.aggregateAllRanges(now: referenceDate)
@@ -3328,7 +5205,8 @@ public final class UsageViewModel {
         let index = UsageAggregator.prepareIndex(
             turns: turns,
             catalog: activeCatalog,
-            assumeDeduplicated: true
+            assumeDeduplicated: true,
+            conversationMetadata: metadata
         )
         let bundle = index.aggregateAllRanges(now: referenceDate)
         let optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
@@ -3524,7 +5402,11 @@ public final class UsageViewModel {
 
     /// Smoke/test helper for exercising real `UsageViewModel` ingestion & time-range switching
     /// with deterministic synthetic turn sets without touching host disk paths.
-    internal func loadSyntheticTurnsForSmoke(_ turns: [RawUsageTurn], collectedAt: Date) {
+    internal func loadSyntheticTurnsForSmoke(
+        _ turns: [RawUsageTurn],
+        conversationMetadata: [String: UsageConversationMetadata] = [:],
+        collectedAt: Date
+    ) {
         let deduped = UsageAggregator.deduplicateTurns(turns)
         let nextRev: UInt64 = (lastHandledContentRevision ?? 0) &+ 1
         handleScanSucceeded(
@@ -3535,7 +5417,8 @@ public final class UsageViewModel {
                 skippedBusyDatabases: 0,
                 cacheHits: 0,
                 collectedAt: collectedAt,
-                contentRevision: nextRev
+                contentRevision: nextRev,
+                conversationMetadata: conversationMetadata
             )
         )
     }
@@ -3550,7 +5433,8 @@ public final class UsageViewModel {
                 skippedBusyDatabases: 0,
                 cacheHits: 1,
                 collectedAt: collectedAt,
-                contentRevision: lastHandledContentRevision
+                contentRevision: lastHandledContentRevision,
+                conversationMetadata: rawConversationMetadata
             )
         )
     }
@@ -3589,7 +5473,13 @@ public final class UsageViewModel {
 
     private func clearDerivedDataCaches() {
         rowSnapshotCache = nil
+        workspaceRowSnapshotCache = nil
+        effortRowSnapshotCache = nil
+        clientSurfaceRowSnapshotCache = nil
+        activityHeatmapSnapshotCache = nil
+        sessionViewSnapshotCache = nil
         trendSeriesCache = nil
+        scatterPlotCache = nil
         presetSnapshotCache.removeAll(keepingCapacity: true)
         rowSnapshotsByKey.removeAll(keepingCapacity: true)
         if !requestQueryCache.isEmpty {
@@ -3804,9 +5694,9 @@ public final class UsageViewModel {
             return
         }
 
-        // Fast path 3: when viewing the Models tab in live interactive mode (`enableIO == true`), defer
+        // Fast path 3: when viewing the Overview or Sessions tab in live interactive mode (`enableIO == true`), defer
         // uncached filter/sort work until the user opens the Requests tab so 24H/7D/30D/All clicks stay O(1).
-        if enableIO && activeTab == .models {
+        if enableIO && activeTab != .requests {
             let mergedReset: Bool = if case .deferred(let existingReset) = requestQueryState {
                 existingReset || resetScroll
             } else {
@@ -3906,9 +5796,30 @@ public final class UsageViewModel {
     }
 
     private func reconcileRequestSelections() {
-        if let inspected = inspectedRequestKey, lookupRequestInActiveWindow(for: inspected) == nil {
-            inspectedRequestKey = nil
+        let validWorkspaceIDs = Set(snapshot.workspaces.map(\.workspaceID))
+        let validSessionIDs = Set(snapshot.sessionTrees.map(\.rootConversationID))
+        var workspaceNames: [String: String] = [:]
+        workspaceNames.reserveCapacity(snapshot.workspaces.count)
+        for ws in snapshot.workspaces {
+            workspaceNames[ws.workspaceID] = ws.displayName
         }
+        let validRequestKeys: Set<TurnKey>
+        if case .request(let inspectedKey) = navigationMachine.inspectionTarget,
+           lookupRequestInActiveWindow(for: inspectedKey) != nil {
+            validRequestKeys = [inspectedKey]
+        } else {
+            validRequestKeys = []
+        }
+
+        navigationMachine.transition(
+            .reconcileSnapshot(
+                validWorkspaceIDs: validWorkspaceIDs,
+                validSessionIDs: validSessionIDs,
+                validRequestKeys: validRequestKeys,
+                workspaceDisplayNames: workspaceNames
+            )
+        )
+
         if let selected = selectedRequestKey {
             guard let record = lookupRequestInActiveWindow(for: selected),
                   matchesActiveRequestFilters(record) else {
@@ -3978,7 +5889,13 @@ public final class UsageViewModel {
     private func bumpRowDataRevision() {
         rowDataRevision &+= 1
         rowSnapshotCache = nil
+        workspaceRowSnapshotCache = nil
+        effortRowSnapshotCache = nil
+        clientSurfaceRowSnapshotCache = nil
+        activityHeatmapSnapshotCache = nil
+        sessionViewSnapshotCache = nil
         trendSeriesCache = nil
+        scatterPlotCache = nil
     }
 
     /// Pre-computes all formatted strings, fractions, tones, and hover-detail snapshots on `@MainActor`

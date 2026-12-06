@@ -15,6 +15,8 @@ public struct UsageCollectionResult: Sendable, Equatable {
     /// Monotonic revision emitted by `AntigravityUsageCollector`; identical across 100% cache-hit scans
     /// so downstream consumers can skip O(N) array equality checks on `@MainActor`.
     public let contentRevision: UInt64?
+    /// Read-only conversation metadata loaded and deduplicated from `<root>/conversation_summaries.db`.
+    public let conversationMetadata: [String: UsageConversationMetadata]
 
     public init(
         turns: [RawUsageTurn],
@@ -23,7 +25,8 @@ public struct UsageCollectionResult: Sendable, Equatable {
         skippedBusyDatabases: Int,
         cacheHits: Int,
         collectedAt: Date,
-        contentRevision: UInt64? = nil
+        contentRevision: UInt64? = nil,
+        conversationMetadata: [String: UsageConversationMetadata] = [:]
     ) {
         self.turns = turns
         self.scannedDatabases = scannedDatabases
@@ -32,6 +35,7 @@ public struct UsageCollectionResult: Sendable, Equatable {
         self.cacheHits = cacheHits
         self.collectedAt = collectedAt
         self.contentRevision = contentRevision
+        self.conversationMetadata = conversationMetadata
     }
 }
 
@@ -88,7 +92,7 @@ public enum AntigravityUsageCollectorError: LocalizedError, Sendable, Equatable 
 /// fingerprint `(dbInode, dbMtimeNs, dbSize, walMtimeNs, walSize)` for DBs and `(inode, mtimeNs, size)`
 /// for JSONL transcripts.
 public actor AntigravityUsageCollector {
-    public static let cacheSchemaVersion: Int = 2
+    public static let cacheSchemaVersion: Int = 3
     public static let maxDatabaseBudgetBytes: Int64 = 256 * 1024 * 1024
     public static let maxTranscriptBudgetBytes: Int64 = 256 * 1024 * 1024
     public static let maxBlobSizeBytes: Int = ProtobufWireReader.maxBlobSize
@@ -110,8 +114,10 @@ public actor AntigravityUsageCollector {
     private struct DeduplicatedSnapshotCache {
         let liveDBKeys: Set<String>
         let liveTranscriptKeys: Set<String>
+        let liveSummaryDBKeys: Set<String>
         let revision: UInt64
         let turns: [RawUsageTurn]
+        let conversationMetadata: [String: UsageConversationMetadata]
     }
 
     private var inMemoryCache: UsageDiskCache?
@@ -160,6 +166,7 @@ public actor AntigravityUsageCollector {
 
         var discoveredDBs: [DiscoveredDatabase] = []
         var discoveredTranscripts: [DiscoveredTranscript] = []
+        var discoveredSummaryDBs: [DiscoveredSummaryDB] = []
         var permissionDeniedPath: String?
 
         for root in roots {
@@ -170,6 +177,9 @@ public actor AntigravityUsageCollector {
             }
             discoveredDBs.append(contentsOf: rootDiscovery.databases)
             discoveredTranscripts.append(contentsOf: rootDiscovery.transcripts)
+            if let summaryDB = rootDiscovery.summaryDatabase {
+                discoveredSummaryDBs.append(summaryDB)
+            }
         }
 
         if discoveredDBs.isEmpty, discoveredTranscripts.isEmpty, let deniedPath = permissionDeniedPath {
@@ -178,12 +188,15 @@ public actor AntigravityUsageCollector {
 
         discoveredDBs.sort { $0.url.path < $1.url.path }
         discoveredTranscripts.sort { $0.url.path < $1.url.path }
+        discoveredSummaryDBs.sort { $0.url.path < $1.url.path }
 
         var scannedDatabases = 0
         var scannedTranscripts = 0
         var skippedBusyDatabases = 0
+        var skippedBusySummaryDBs = 0
         var cacheHits = 0
         var turnsContentChanged = false
+        var summariesContentChanged = false
 
         var liveDBKeys: Set<String> = []
         liveDBKeys.reserveCapacity(discoveredDBs.count)
@@ -208,6 +221,7 @@ public actor AntigravityUsageCollector {
             let readOutcome = readDatabaseTurns(
                 at: db.url,
                 conversationID: db.conversationID,
+                clientSurface: db.clientSurface,
                 preflight: preflight
             )
 
@@ -269,7 +283,11 @@ public actor AntigravityUsageCollector {
                 continue
             }
 
-            switch readTranscriptTurnsStreaming(at: transcript.url, conversationID: transcript.conversationID) {
+            switch readTranscriptTurnsStreaming(
+                at: transcript.url,
+                conversationID: transcript.conversationID,
+                clientSurface: transcript.clientSurface
+            ) {
             case .success(let turns, let actualFingerprint):
                 scannedTranscripts += 1
                 let previousTurns = cache.transcripts[pathKey]?.turns
@@ -289,6 +307,72 @@ public actor AntigravityUsageCollector {
                 )
                 if let cached = cache.transcripts[pathKey] {
                     collectedTurns.append(contentsOf: cached.turns)
+                }
+            }
+        }
+
+        // MARK: Path C — Read-Only Conversation Summaries Metadata (`<root>/conversation_summaries.db`)
+        var liveSummaryDBKeys: Set<String> = []
+        liveSummaryDBKeys.reserveCapacity(discoveredSummaryDBs.count)
+        var collectedSummaryRows: [CachedSummaryRow] = []
+
+        for summaryDB in discoveredSummaryDBs {
+            try Task.checkCancellation()
+            guard let preflight = preflightDatabase(at: summaryDB.url) else {
+                continue
+            }
+            let pathKey = summaryDB.url.standardizedFileURL.path
+            liveSummaryDBKeys.insert(pathKey)
+
+            if let cached = cache.conversationSummaries[pathKey], cached.fingerprint == preflight.fingerprint {
+                cacheHits += 1
+                collectedSummaryRows.append(contentsOf: cached.rows)
+                continue
+            }
+
+            let summaryOutcome = readConversationSummaries(
+                at: summaryDB.url,
+                scanRootSurface: summaryDB.clientSurface,
+                preflight: preflight
+            )
+            switch summaryOutcome {
+            case .success(let rows, let finalFingerprint):
+                let previousRows = cache.conversationSummaries[pathKey]?.rows
+                if previousRows != rows {
+                    summariesContentChanged = true
+                }
+                cache.conversationSummaries[pathKey] = CachedSummaryDBEntry(
+                    fingerprint: finalFingerprint,
+                    rows: rows
+                )
+                cacheDirty = true
+                collectedSummaryRows.append(contentsOf: rows)
+
+            case .foreign(let finalFingerprint):
+                if let prev = cache.conversationSummaries[pathKey], !prev.rows.isEmpty {
+                    summariesContentChanged = true
+                }
+                cache.conversationSummaries[pathKey] = CachedSummaryDBEntry(
+                    fingerprint: finalFingerprint,
+                    rows: []
+                )
+                cacheDirty = true
+
+            case .busy:
+                skippedBusySummaryDBs += 1
+                Self.logger.warning(
+                    "Skipped busy conversation_summaries.db at \(summaryDB.url.path, privacy: .private); preserving cached metadata"
+                )
+                if let cached = cache.conversationSummaries[pathKey] {
+                    collectedSummaryRows.append(contentsOf: cached.rows)
+                }
+
+            case .unreadable(let reason):
+                Self.logger.warning(
+                    "Failed reading conversation_summaries.db at \(summaryDB.url.path, privacy: .private): \(reason, privacy: .public)"
+                )
+                if let cached = cache.conversationSummaries[pathKey] {
+                    collectedSummaryRows.append(contentsOf: cached.rows)
                 }
             }
         }
@@ -316,6 +400,16 @@ public actor AntigravityUsageCollector {
                 }
                 cacheDirty = true
             }
+
+            let staleSummaryKeys = cache.conversationSummaries.keys.filter { !liveSummaryDBKeys.contains($0) }
+            if !staleSummaryKeys.isEmpty {
+                for key in staleSummaryKeys {
+                    if let removed = cache.conversationSummaries.removeValue(forKey: key), !removed.rows.isEmpty {
+                        summariesContentChanged = true
+                    }
+                }
+                cacheDirty = true
+            }
         } else {
             Self.logger.warning(
                 "Skipping incremental cache pruning due to permission-denied path \(permissionDeniedPath ?? "", privacy: .private)"
@@ -328,13 +422,16 @@ public actor AntigravityUsageCollector {
         }
 
         let canReuseDeduplicatedSnapshot = !turnsContentChanged
+            && !summariesContentChanged
             && skippedBusyDatabases == 0
+            && skippedBusySummaryDBs == 0
             && permissionDeniedPath == nil
 
         if canReuseDeduplicatedSnapshot,
            let cachedSnap = lastDeduplicatedSnapshot,
            cachedSnap.liveDBKeys == liveDBKeys,
-           cachedSnap.liveTranscriptKeys == liveTranscriptKeys {
+           cachedSnap.liveTranscriptKeys == liveTranscriptKeys,
+           cachedSnap.liveSummaryDBKeys == liveSummaryDBKeys {
             return UsageCollectionResult(
                 turns: cachedSnap.turns,
                 scannedDatabases: scannedDatabases,
@@ -342,22 +439,29 @@ public actor AntigravityUsageCollector {
                 skippedBusyDatabases: skippedBusyDatabases,
                 cacheHits: cacheHits,
                 collectedAt: now,
-                contentRevision: cachedSnap.revision
+                contentRevision: cachedSnap.revision,
+                conversationMetadata: cachedSnap.conversationMetadata
             )
         }
 
         let deduplicated = UsageAggregator.deduplicateTurns(collectedTurns)
+        let deduplicatedMetadata = Self.deduplicateConversationSummaries(
+            collectedSummaryRows,
+            turns: deduplicated
+        )
         contentRevisionCounter &+= 1
         if contentRevisionCounter == 0 {
             contentRevisionCounter = 1
         }
         let nextRevision = contentRevisionCounter
-        if permissionDeniedPath == nil && skippedBusyDatabases == 0 {
+        if permissionDeniedPath == nil && skippedBusyDatabases == 0 && skippedBusySummaryDBs == 0 {
             lastDeduplicatedSnapshot = DeduplicatedSnapshotCache(
                 liveDBKeys: liveDBKeys,
                 liveTranscriptKeys: liveTranscriptKeys,
+                liveSummaryDBKeys: liveSummaryDBKeys,
                 revision: nextRevision,
-                turns: deduplicated
+                turns: deduplicated,
+                conversationMetadata: deduplicatedMetadata
             )
         } else {
             lastDeduplicatedSnapshot = nil
@@ -370,7 +474,8 @@ public actor AntigravityUsageCollector {
             skippedBusyDatabases: skippedBusyDatabases,
             cacheHits: cacheHits,
             collectedAt: now,
-            contentRevision: nextRevision
+            contentRevision: nextRevision,
+            conversationMetadata: deduplicatedMetadata
         )
     }
 
@@ -405,17 +510,25 @@ public actor AntigravityUsageCollector {
     private struct DiscoveredDatabase: Sendable {
         let url: URL
         let conversationID: String
+        let clientSurface: UsageClientSurface
     }
 
     private struct DiscoveredTranscript: Sendable {
         let url: URL
         let conversationID: String
+        let clientSurface: UsageClientSurface
+    }
+
+    private struct DiscoveredSummaryDB: Sendable {
+        let url: URL
+        let clientSurface: UsageClientSurface
     }
 
     private struct RootDiscoveryResult: Sendable {
         var permissionDeniedPath: String?
         var databases: [DiscoveredDatabase] = []
         var transcripts: [DiscoveredTranscript] = []
+        var summaryDatabase: DiscoveredSummaryDB?
 
         mutating func recordPermissionDenied(_ path: String) {
             if permissionDeniedPath == nil {
@@ -469,6 +582,7 @@ public actor AntigravityUsageCollector {
 
     private func discoverSources(in root: URL) -> RootDiscoveryResult {
         var result = RootDiscoveryResult()
+        let rootSurface = UsageClientSurface.fromRootName(root.lastPathComponent)
 
         do {
             try AtomicFileStore.rejectIfSymlink(at: root)
@@ -495,6 +609,19 @@ public actor AntigravityUsageCollector {
             return result
         }
 
+        // 0. Discover optional <root>/conversation_summaries.db (graceful non-fatal skip if absent/symlink/non-regular)
+        let summaryDBURL = root.appendingPathComponent("conversation_summaries.db", isDirectory: false)
+        switch Self.lstatPath(summaryDBURL.path) {
+        case .regular:
+            result.summaryDatabase = DiscoveredSummaryDB(url: summaryDBURL, clientSurface: rootSurface)
+        case .rejectedSymlink, .rejectedNonRegular:
+            Self.logger.warning("Rejected symlink/non-regular conversation_summaries.db at \(summaryDBURL.path, privacy: .private)")
+        case .missing, .directory:
+            break
+        case .error(let code):
+            Self.logger.warning("lstat failed on conversation_summaries.db at \(summaryDBURL.path, privacy: .private): errno=\(code, privacy: .public)")
+        }
+
         // 1. Discover <root>/conversations/*.db
         let conversationsDir = root.appendingPathComponent("conversations", isDirectory: true)
         switch Self.lstatPath(conversationsDir.path) {
@@ -512,7 +639,9 @@ public actor AntigravityUsageCollector {
                     }
                     let conversationID = entry.deletingPathExtension().lastPathComponent
                     guard !conversationID.isEmpty else { continue }
-                    result.databases.append(DiscoveredDatabase(url: entry, conversationID: conversationID))
+                    result.databases.append(
+                        DiscoveredDatabase(url: entry, conversationID: conversationID, clientSurface: rootSurface)
+                    )
                 }
             } catch {
                 if Self.isPermissionDeniedError(error) {
@@ -581,7 +710,9 @@ public actor AntigravityUsageCollector {
                     let fullStat = Self.lstatPath(fullURL.path)
                     switch fullStat {
                     case .regular:
-                        result.transcripts.append(DiscoveredTranscript(url: fullURL, conversationID: convID))
+                        result.transcripts.append(
+                            DiscoveredTranscript(url: fullURL, conversationID: convID, clientSurface: rootSurface)
+                        )
                     case .rejectedSymlink, .rejectedNonRegular:
                         Self.logger.warning(
                             "Rejected non-regular/symlink transcript_full.jsonl for \(convID, privacy: .private)"
@@ -592,7 +723,9 @@ public actor AntigravityUsageCollector {
                         let compactURL = logsDir.appendingPathComponent("transcript.jsonl", isDirectory: false)
                         switch Self.lstatPath(compactURL.path) {
                         case .regular:
-                            result.transcripts.append(DiscoveredTranscript(url: compactURL, conversationID: convID))
+                            result.transcripts.append(
+                                DiscoveredTranscript(url: compactURL, conversationID: convID, clientSurface: rootSurface)
+                            )
                         case .rejectedSymlink, .rejectedNonRegular:
                             Self.logger.warning(
                                 "Rejected non-regular/symlink transcript.jsonl for \(convID, privacy: .private)"
@@ -864,6 +997,7 @@ public actor AntigravityUsageCollector {
     private func readDatabaseTurns(
         at dbURL: URL,
         conversationID: String,
+        clientSurface: UsageClientSurface,
         preflight: DatabasePreflight
     ) -> DatabaseReadOutcome {
         if preflight.isIdleWithoutSidecars {
@@ -881,7 +1015,7 @@ public actor AntigravityUsageCollector {
             if after == before {
                 switch immutableOutcome {
                 case .snapshot(let raw):
-                    let turns = decodeSQLiteSnapshot(raw, conversationID: conversationID)
+                    let turns = decodeSQLiteSnapshot(raw, conversationID: conversationID, clientSurface: clientSurface)
                     return .success(turns: turns, fingerprint: preflight.fingerprint)
                 case .foreign:
                     return .foreign(fingerprint: preflight.fingerprint)
@@ -903,6 +1037,7 @@ public actor AntigravityUsageCollector {
             return readDatabaseNormalReadOnly(
                 at: dbURL,
                 conversationID: conversationID,
+                clientSurface: clientSurface,
                 fingerprint: refreshedPreflight.fingerprint
             )
         }
@@ -911,6 +1046,7 @@ public actor AntigravityUsageCollector {
         return readDatabaseNormalReadOnly(
             at: dbURL,
             conversationID: conversationID,
+            clientSurface: clientSurface,
             fingerprint: preflight.fingerprint
         )
     }
@@ -918,12 +1054,13 @@ public actor AntigravityUsageCollector {
     private func readDatabaseNormalReadOnly(
         at dbURL: URL,
         conversationID: String,
+        clientSurface: UsageClientSurface,
         fingerprint: DatabaseFingerprint
     ) -> DatabaseReadOutcome {
         switch copyOutSQLiteBlobs(at: dbURL, immutable: false) {
         case .snapshot(let raw):
             // SQLite handle is already closed; decode all Protobuf blobs strictly outside any SQLite lock.
-            let turns = decodeSQLiteSnapshot(raw, conversationID: conversationID)
+            let turns = decodeSQLiteSnapshot(raw, conversationID: conversationID, clientSurface: clientSurface)
             return .success(turns: turns, fingerprint: fingerprint)
         case .foreign:
             return .foreign(fingerprint: fingerprint)
@@ -1218,7 +1355,8 @@ public actor AntigravityUsageCollector {
 
     private func decodeSQLiteSnapshot(
         _ snapshot: RawSQLiteSnapshot,
-        conversationID: String
+        conversationID: String,
+        clientSurface: UsageClientSurface
     ) -> [RawUsageTurn] {
         var turns: [RawUsageTurn] = []
         turns.reserveCapacity(snapshot.steps.count)
@@ -1314,7 +1452,8 @@ public actor AntigravityUsageCollector {
                 hasNativeTiming: hasNativeTiming,
                 hasExplicitCacheFields: hasExplicitCacheFields,
                 source: .sqliteProtobuf,
-                responseID: decodedGenMeta?.responseId
+                responseID: decodedGenMeta?.responseId,
+                clientSurface: clientSurface
             )
 
             guard !turn.isEmptyUsage else {
@@ -1338,6 +1477,441 @@ public actor AntigravityUsageCollector {
         return "SQLite(\(code))"
     }
 
+    // MARK: - Path C: Read-Only Conversation Summaries Metadata (`conversation_summaries.db`)
+
+    private enum SummaryCopyOutOutcome {
+        case rows([CachedSummaryRow])
+        case foreign
+        case busy
+        case error(String)
+    }
+
+    private enum SummaryReadOutcome {
+        case success(rows: [CachedSummaryRow], fingerprint: DatabaseFingerprint)
+        case foreign(fingerprint: DatabaseFingerprint)
+        case busy
+        case unreadable(String)
+    }
+
+    private func readConversationSummaries(
+        at dbURL: URL,
+        scanRootSurface: UsageClientSurface,
+        preflight: DatabasePreflight
+    ) -> SummaryReadOutcome {
+        if preflight.isIdleWithoutSidecars {
+            let before = IdleVerificationSnapshot(
+                dbInode: preflight.dbStat.inode,
+                dbMtimeNs: preflight.dbStat.mtimeNs,
+                dbSize: preflight.dbStat.size,
+                walExists: false,
+                shmExists: false
+            )
+            let immutableOutcome = copyOutConversationSummaries(
+                at: dbURL,
+                scanRootSurface: scanRootSurface,
+                immutable: true
+            )
+            let after = captureIdleVerification(at: dbURL)
+
+            if after == before {
+                switch immutableOutcome {
+                case .rows(let rows):
+                    return .success(rows: rows, fingerprint: preflight.fingerprint)
+                case .foreign:
+                    return .foreign(fingerprint: preflight.fingerprint)
+                case .busy:
+                    return .busy
+                case .error(let detail):
+                    return .unreadable(detail)
+                }
+            }
+
+            Self.logger.info(
+                "Idle conversation_summaries.db changed during immutable read; retrying via normal read-only mode"
+            )
+            guard let refreshedPreflight = preflightDatabase(at: dbURL) else {
+                return .unreadable("conversation_summaries.db disappeared or failed safety check during retry")
+            }
+            return readConversationSummariesNormalReadOnly(
+                at: dbURL,
+                scanRootSurface: scanRootSurface,
+                fingerprint: refreshedPreflight.fingerprint
+            )
+        }
+
+        return readConversationSummariesNormalReadOnly(
+            at: dbURL,
+            scanRootSurface: scanRootSurface,
+            fingerprint: preflight.fingerprint
+        )
+    }
+
+    private func readConversationSummariesNormalReadOnly(
+        at dbURL: URL,
+        scanRootSurface: UsageClientSurface,
+        fingerprint: DatabaseFingerprint
+    ) -> SummaryReadOutcome {
+        switch copyOutConversationSummaries(at: dbURL, scanRootSurface: scanRootSurface, immutable: false) {
+        case .rows(let rows):
+            return .success(rows: rows, fingerprint: fingerprint)
+        case .foreign:
+            return .foreign(fingerprint: fingerprint)
+        case .busy:
+            return .busy
+        case .error(let detail):
+            return .unreadable(detail)
+        }
+    }
+
+    private func copyOutConversationSummaries(
+        at dbURL: URL,
+        scanRootSurface: UsageClientSurface,
+        immutable: Bool
+    ) -> SummaryCopyOutOutcome {
+        var db: OpaquePointer?
+        let openStatus: Int32
+        if immutable {
+            let uri = Self.makeImmutableReadOnlyURI(forPath: dbURL.path)
+            openStatus = sqlite3_open_v2(
+                uri,
+                &db,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX,
+                nil
+            )
+        } else {
+            openStatus = sqlite3_open_v2(
+                dbURL.path,
+                &db,
+                SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX,
+                nil
+            )
+        }
+
+        guard openStatus == SQLITE_OK, let handle = db else {
+            let detail = db.flatMap { sqlite3_errmsg($0) }.map { String(cString: $0) } ?? "sqlite_open_v2(\(openStatus))"
+            if let db {
+                _ = sqlite3_close_v2(db)
+            }
+            if Self.isBusyOrLocked(openStatus) {
+                return .busy
+            }
+            return .error(detail)
+        }
+
+        defer {
+            _ = sqlite3_close_v2(handle)
+        }
+
+        if !immutable {
+            _ = sqlite3_busy_timeout(handle, Self.sqliteBusyTimeoutMs)
+        }
+
+        let sqlLengthLimit = Int32(min(Self.maxBlobSizeBytes + 4096, Int(Int32.max)))
+        _ = sqlite3_limit(handle, SQLITE_LIMIT_LENGTH, sqlLengthLimit)
+
+        let beginStatus = sqlite3_exec(handle, "BEGIN DEFERRED", nil, nil, nil)
+        guard beginStatus == SQLITE_OK else {
+            if Self.isBusyOrLocked(beginStatus) {
+                return .busy
+            }
+            return .error(Self.sqliteErrorString(handle, code: beginStatus))
+        }
+        defer {
+            _ = sqlite3_exec(handle, "ROLLBACK", nil, nil, nil)
+        }
+
+        let schemaOutcome = inspectTableColumns(handle, tableName: "conversation_summaries")
+        let columns: Set<String>
+        switch schemaOutcome {
+        case .columns(let cols):
+            columns = cols
+        case .busy:
+            return .busy
+        case .error(let msg):
+            return .error(msg)
+        }
+
+        guard columns.contains("conversation_id") else {
+            return .foreign
+        }
+
+        let titleExpr = columns.contains("title") ? "title" : "NULL"
+        let workspaceExpr = columns.contains("workspace_uris") ? "workspace_uris" : "NULL"
+        let parentExpr = columns.contains("parent_conversation_id") ? "parent_conversation_id" : "NULL"
+        let depthExpr = columns.contains("nesting_depth") ? "nesting_depth" : "0"
+        let agentExpr = columns.contains("agent_name") ? "agent_name" : "NULL"
+        let modifiedExpr = columns.contains("last_modified_time") ? "CAST(last_modified_time AS TEXT)" : "NULL"
+        let appDataDirExpr = columns.contains("app_data_dir") ? "app_data_dir" : "NULL"
+
+        // Explicitly select only populated semantic columns (ignoring empty `source`, `group_id`, `battle_id`).
+        let sql = """
+        SELECT conversation_id, \(titleExpr), \(workspaceExpr), \(parentExpr), \(depthExpr), \(agentExpr), \(modifiedExpr), \(appDataDirExpr)
+        FROM main.conversation_summaries
+        WHERE conversation_id IS NOT NULL
+        """
+
+        var stmt: OpaquePointer?
+        defer {
+            if let stmt {
+                _ = sqlite3_finalize(stmt)
+            }
+        }
+        let prepStatus = sqlite3_prepare_v2(handle, sql, -1, &stmt, nil)
+        guard prepStatus == SQLITE_OK, let active = stmt else {
+            if Self.isBusyOrLocked(prepStatus) {
+                return .busy
+            }
+            return .error(Self.sqliteErrorString(handle, code: prepStatus))
+        }
+
+        var rows: [CachedSummaryRow] = []
+        while true {
+            let rc = sqlite3_step(active)
+            if rc == SQLITE_DONE {
+                break
+            }
+            if rc != SQLITE_ROW {
+                if Self.isBusyOrLocked(rc) {
+                    return .busy
+                }
+                return .error(Self.sqliteErrorString(handle, code: rc))
+            }
+
+            guard let convID = Self.readSQLiteTextColumn(active, index: 0) else {
+                continue
+            }
+            let title = Self.readSQLiteTextColumn(active, index: 1)
+            let workspaceURIsRaw = Self.readSQLiteTextColumn(active, index: 2)
+            let workspaceURI = Self.parsePreferredWorkspaceURI(from: workspaceURIsRaw)
+            let parentID = Self.readSQLiteTextColumn(active, index: 3)
+            let nestingDepth: Int = {
+                switch sqlite3_column_type(active, 4) {
+                case SQLITE_INTEGER:
+                    return min(64, max(0, Int(clamping: sqlite3_column_int64(active, 4))))
+                case SQLITE_TEXT:
+                    if let txt = Self.readSQLiteTextColumn(active, index: 4), let parsed = Int(txt) {
+                        return min(64, max(0, parsed))
+                    }
+                    return 0
+                default:
+                    return 0
+                }
+            }()
+            let agentName = Self.readSQLiteTextColumn(active, index: 5)
+            let lastModifiedTime = Self.readSQLiteTextColumn(active, index: 6)
+            let appDataDir = Self.readSQLiteTextColumn(active, index: 7)
+
+            let metadata = UsageConversationMetadata(
+                conversationID: convID,
+                title: title,
+                workspaceURI: workspaceURI,
+                parentConversationID: parentID,
+                nestingDepth: nestingDepth,
+                agentName: agentName,
+                clientSurface: scanRootSurface
+            )
+            rows.append(
+                CachedSummaryRow(
+                    metadata: metadata,
+                    scanRootSurface: scanRootSurface,
+                    appDataDir: appDataDir,
+                    lastModifiedTime: lastModifiedTime
+                )
+            )
+        }
+
+        rows.sort { $0.metadata.conversationID < $1.metadata.conversationID }
+        return .rows(rows)
+    }
+
+    private static func readSQLiteTextColumn(_ stmt: OpaquePointer, index: Int32) -> String? {
+        let colType = sqlite3_column_type(stmt, index)
+        guard colType != SQLITE_NULL else { return nil }
+        guard let ptr = sqlite3_column_text(stmt, index) else { return nil }
+        let byteLen = Int(sqlite3_column_bytes(stmt, index))
+        guard byteLen > 0, byteLen <= maxBlobSizeBytes else { return nil }
+        return trimmedNonEmpty(String(cString: ptr))
+    }
+
+    internal static func parsePreferredWorkspaceURI(from raw: String?) -> String? {
+        guard let trimmed = trimmedNonEmpty(raw) else { return nil }
+        if trimmed.hasPrefix("[") {
+            guard let data = trimmed.data(using: .utf8),
+                  let jsonArray = try? JSONSerialization.jsonObject(with: data) as? [Any] else {
+                return nil
+            }
+            var firstValid: String?
+            for item in jsonArray {
+                guard let candidate = item as? String,
+                      let clean = trimmedNonEmpty(candidate) else { continue }
+                let lower = clean.lowercased()
+                guard lower.hasPrefix("file://") || clean.hasPrefix("/") else { continue }
+                if firstValid == nil {
+                    firstValid = clean
+                }
+                if let normalized = UsageAggregator.normalizeWorkspaceURI(clean),
+                   !normalized.isTemporaryWorktree {
+                    return clean
+                }
+            }
+            return firstValid
+        }
+        let lower = trimmed.lowercased()
+        guard lower.hasPrefix("file://") || trimmed.hasPrefix("/") else {
+            return nil
+        }
+        return trimmed
+    }
+
+    /// Deduplicates conversation summary rows across scan roots (e.g., `antigravity` and `antigravity-cli`),
+    /// preferring rows matching the turn's actual source root and richer metadata (non-empty title,
+    /// parent, non-worktree workspace, agent name), while merging missing fields cleanly.
+    private static func deduplicateConversationSummaries(
+        _ rows: [CachedSummaryRow],
+        turns: [RawUsageTurn]
+    ) -> [String: UsageConversationMetadata] {
+        guard !rows.isEmpty else { return [:] }
+
+        var turnSurfaceVotes: [String: [UsageClientSurface: Int]] = [:]
+        for turn in turns {
+            if let surface = turn.clientSurface, surface != .unknown {
+                turnSurfaceVotes[turn.conversationID, default: [:]][surface, default: 0] += 1
+            }
+        }
+        var turnSurfaceByConvID: [String: UsageClientSurface] = [:]
+        turnSurfaceByConvID.reserveCapacity(turnSurfaceVotes.count)
+        for (convID, votes) in turnSurfaceVotes {
+            if let best = votes.min(by: { lhs, rhs in
+                if lhs.value != rhs.value { return lhs.value > rhs.value }
+                return lhs.key.rawValue < rhs.key.rawValue
+            })?.key {
+                turnSurfaceByConvID[convID] = best
+            }
+        }
+
+        var grouped: [String: [CachedSummaryRow]] = [:]
+        grouped.reserveCapacity(rows.count)
+        for row in rows {
+            grouped[row.metadata.conversationID, default: []].append(row)
+        }
+
+        var result: [String: UsageConversationMetadata] = [:]
+        result.reserveCapacity(grouped.count)
+
+        for (convID, candidates) in grouped {
+            let turnSurface = turnSurfaceByConvID[convID]
+            let ranked = candidates.sorted { lhs, rhs in
+                shouldPreferSummaryRow(lhs, over: rhs, turnSurface: turnSurface)
+            }
+            guard let winner = ranked.first else { continue }
+
+            var title = winner.metadata.title
+            var workspaceURI = winner.metadata.workspaceURI
+            var workspaceIsWorktree = workspaceURI.flatMap { UsageAggregator.normalizeWorkspaceURI($0)?.isTemporaryWorktree } ?? false
+            var parentID = winner.metadata.parentConversationID
+            var nestingDepth = winner.metadata.nestingDepth
+            var agentName = winner.metadata.agentName
+
+            for other in ranked.dropFirst() {
+                if title == nil, let candidateTitle = other.metadata.title {
+                    title = candidateTitle
+                }
+                if let candidateWS = other.metadata.workspaceURI {
+                    let candWorktree = UsageAggregator.normalizeWorkspaceURI(candidateWS)?.isTemporaryWorktree ?? false
+                    if workspaceURI == nil || (workspaceIsWorktree && !candWorktree) {
+                        workspaceURI = candidateWS
+                        workspaceIsWorktree = candWorktree
+                    }
+                }
+                if parentID == nil, let candidateParent = other.metadata.parentConversationID {
+                    parentID = candidateParent
+                    if nestingDepth == 0 {
+                        nestingDepth = other.metadata.nestingDepth
+                    }
+                }
+                if agentName == nil, let candidateAgent = other.metadata.agentName {
+                    agentName = candidateAgent
+                }
+                if nestingDepth == 0 && other.metadata.nestingDepth > 0 {
+                    nestingDepth = other.metadata.nestingDepth
+                }
+            }
+
+            let appDataDirSurface = UsageClientSurface.fromRootName(winner.appDataDir)
+            let resolvedSurface: UsageClientSurface
+            if let turnSurface, turnSurface != .unknown {
+                resolvedSurface = turnSurface
+            } else if appDataDirSurface != .unknown {
+                resolvedSurface = appDataDirSurface
+            } else {
+                resolvedSurface = winner.scanRootSurface
+            }
+
+            result[convID] = UsageConversationMetadata(
+                conversationID: convID,
+                title: title,
+                workspaceURI: workspaceURI,
+                parentConversationID: parentID,
+                nestingDepth: nestingDepth,
+                agentName: agentName,
+                clientSurface: resolvedSurface
+            )
+        }
+
+        return result
+    }
+
+    private static func summaryRowRichnessScore(_ row: CachedSummaryRow) -> Int {
+        var score = 0
+        if row.metadata.title != nil { score += 2 }
+        if row.metadata.parentConversationID != nil { score += 2 }
+        if let ws = row.metadata.workspaceURI {
+            let isWorktree = UsageAggregator.normalizeWorkspaceURI(ws)?.isTemporaryWorktree ?? false
+            score += isWorktree ? 1 : 2
+        }
+        if row.metadata.agentName != nil { score += 1 }
+        return score
+    }
+
+    private static func shouldPreferSummaryRow(
+        _ lhs: CachedSummaryRow,
+        over rhs: CachedSummaryRow,
+        turnSurface: UsageClientSurface?
+    ) -> Bool {
+        if let turnSurface, turnSurface != .unknown {
+            let lhsMatchesTurnRoot = (lhs.scanRootSurface == turnSurface)
+            let rhsMatchesTurnRoot = (rhs.scanRootSurface == turnSurface)
+            if lhsMatchesTurnRoot != rhsMatchesTurnRoot {
+                return lhsMatchesTurnRoot
+            }
+        }
+
+        let lhsRichness = summaryRowRichnessScore(lhs)
+        let rhsRichness = summaryRowRichnessScore(rhs)
+        if lhsRichness != rhsRichness {
+            return lhsRichness > rhsRichness
+        }
+
+        let lhsNative = (UsageClientSurface.fromRootName(lhs.appDataDir) == lhs.scanRootSurface)
+        let rhsNative = (UsageClientSurface.fromRootName(rhs.appDataDir) == rhs.scanRootSurface)
+        if lhsNative != rhsNative {
+            return lhsNative
+        }
+
+        switch (lhs.lastModifiedTime, rhs.lastModifiedTime) {
+        case (.some(let l), .some(let r)) where l != r:
+            return l > r
+        case (.some, .none):
+            return true
+        case (.none, .some):
+            return false
+        default:
+            break
+        }
+
+        return lhs.scanRootSurface.rawValue < rhs.scanRootSurface.rawValue
+    }
+
     // MARK: - Path B: JSONL 64 KiB Streaming Pre-Filter
 
     private enum TranscriptReadOutcome {
@@ -1347,7 +1921,8 @@ public actor AntigravityUsageCollector {
 
     private func readTranscriptTurnsStreaming(
         at url: URL,
-        conversationID: String
+        conversationID: String,
+        clientSurface: UsageClientSurface
     ) -> TranscriptReadOutcome {
         do {
             try AtomicFileStore.rejectIfSymlink(at: url)
@@ -1463,7 +2038,8 @@ public actor AntigravityUsageCollector {
                 hasNativeTiming: false,
                 hasExplicitCacheFields: dto.hasExplicitCacheFields,
                 source: .transcriptJSONL,
-                responseID: nil
+                responseID: nil,
+                clientSurface: clientSurface
             )
             guard !turn.isEmptyUsage else {
                 return
@@ -1555,7 +2131,8 @@ public actor AntigravityUsageCollector {
                             hasNativeTiming: turn.hasNativeTiming,
                             hasExplicitCacheFields: turn.hasExplicitCacheFields,
                             source: turn.source,
-                            responseID: turn.responseID
+                            responseID: turn.responseID,
+                            clientSurface: turn.clientSurface
                         )
                     )
                 } else {
@@ -1733,16 +2310,30 @@ public actor AntigravityUsageCollector {
         let turns: [RawUsageTurn]
     }
 
+    private struct CachedSummaryRow: Codable, Equatable, Sendable {
+        let metadata: UsageConversationMetadata
+        let scanRootSurface: UsageClientSurface
+        let appDataDir: String?
+        let lastModifiedTime: String?
+    }
+
+    private struct CachedSummaryDBEntry: Codable, Equatable, Sendable {
+        let fingerprint: DatabaseFingerprint
+        let rows: [CachedSummaryRow]
+    }
+
     private struct UsageDiskCache: Codable, Equatable, Sendable {
         let schemaVersion: Int
         var databases: [String: CachedDatabaseEntry]
         var transcripts: [String: CachedTranscriptEntry]
+        var conversationSummaries: [String: CachedSummaryDBEntry]
 
         static var empty: UsageDiskCache {
             UsageDiskCache(
                 schemaVersion: AntigravityUsageCollector.cacheSchemaVersion,
                 databases: [:],
-                transcripts: [:]
+                transcripts: [:],
+                conversationSummaries: [:]
             )
         }
     }

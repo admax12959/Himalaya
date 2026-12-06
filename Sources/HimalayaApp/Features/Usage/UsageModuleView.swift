@@ -25,6 +25,7 @@ public struct UsageModuleView: View {
 
     public var body: some View {
         let isRequestsTab = viewModel.activeTab == .requests
+        let isCompactHeroMode = viewModel.activeTab != .overview
 
         HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.usage.rawValue,
@@ -42,7 +43,7 @@ public struct UsageModuleView: View {
                 UsageHeroMetricStripSection(
                     viewModel: viewModel,
                     l10n: l10n,
-                    isCompactRequestMode: isRequestsTab,
+                    isCompactRequestMode: isCompactHeroMode,
                     isRequestTrendExpanded: $isRequestTrendExpanded
                 )
 
@@ -74,8 +75,8 @@ public struct UsageModuleView: View {
                 l10n: l10n
             )
         }
-        .sheet(item: $viewModel.inspectedRequestKey) { _ in
-            UsageRequestDetailSheetHost(viewModel: viewModel, l10n: l10n)
+        .sheet(item: $viewModel.inspectionTarget) { target in
+            UsageInspectionSheetHost(target: target, viewModel: viewModel, l10n: l10n)
         }
         .onAppear {
             viewModel.setWindowActive(controlActiveState != .inactive)
@@ -90,26 +91,78 @@ public struct UsageModuleView: View {
     }
 }
 
-private struct UsageRequestDetailSheetHost: View {
+private struct UsageInspectionSheetHost: View {
+    let target: UsageInspectionTarget
     let viewModel: UsageViewModel
     let l10n: L10n
 
     var body: some View {
-        if let record = viewModel.inspectedRequest {
-            UsageRequestDetailSheet(
-                record: record,
-                l10n: l10n,
-                onCopyField: { value, toast in
-                    viewModel.copyRequestField(value, toastMessage: toast)
-                },
-                onCopyJSON: { rec in
-                    viewModel.copyRequestJSON(rec, l10n: l10n)
-                },
-                onClose: {
-                    viewModel.dismissRequestDetail()
-                }
-            )
+        switch target {
+        case .session:
+            if let session = viewModel.inspectedSession {
+                UsageSessionDetailSheet(
+                    session: session,
+                    hasPricedData: viewModel.heroMetrics.hasPricedData,
+                    hasConversationMetadata: viewModel.heroMetrics.hasConversationMetadata,
+                    l10n: l10n,
+                    onCopySessionID: { id in
+                        viewModel.copySessionID(id, l10n: l10n)
+                    },
+                    onCopySummary: { sess in
+                        viewModel.copySessionSummary(sess, l10n: l10n)
+                    },
+                    onCopyStepSummary: { step in
+                        viewModel.copySessionStepSummary(step, l10n: l10n)
+                    },
+                    onClose: {
+                        viewModel.dismissInspection()
+                    }
+                )
+            }
+
+        case .request:
+            if let record = viewModel.inspectedRequest {
+                UsageRequestDetailSheet(
+                    record: record,
+                    l10n: l10n,
+                    onCopyField: { value, toast in
+                        viewModel.copyRequestField(value, toastMessage: toast)
+                    },
+                    onCopyJSON: { rec in
+                        viewModel.copyRequestJSON(rec, l10n: l10n)
+                    },
+                    onClose: {
+                        viewModel.dismissInspection()
+                    }
+                )
+            }
         }
+    }
+}
+
+private struct UsageExportMenuItems: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    var body: some View {
+        let reqCount = UsageViewModel.formatExactInteger(Int64(viewModel.heroMetrics.totalRequests))
+        let sessionCount = UsageViewModel.formatExactInteger(Int64(viewModel.heroMetrics.sessionCount))
+        let isExporting = viewModel.isExporting
+
+        Button(l10n.usageExportRequestsCSVWithCount(reqCount)) {
+            viewModel.promptAndExportUsageData(scope: .requests, format: .csv, l10n: l10n)
+        }
+        .disabled(isExporting)
+
+        Button(l10n.usageExportSessionsCSVWithCount(sessionCount)) {
+            viewModel.promptAndExportUsageData(scope: .sessions, format: .csv, l10n: l10n)
+        }
+        .disabled(isExporting)
+
+        Button(l10n.usageExportSnapshotJSON) {
+            viewModel.promptAndExportUsageData(scope: .summary, format: .json, l10n: l10n)
+        }
+        .disabled(isExporting)
     }
 }
 
@@ -127,6 +180,10 @@ private struct UsageHeaderOverflowMenuContent: View {
                 viewModel.manualRescan()
             }
         }
+
+        Divider()
+
+        UsageExportMenuItems(viewModel: viewModel, l10n: l10n)
     }
 }
 
@@ -171,16 +228,26 @@ private struct UsageHeaderRescanButtonView: View {
     let l10n: L10n
 
     var body: some View {
-        UsageCancelableActionButton(
-            idleLabel: l10n.rescan,
-            idleSymbol: "arrow.clockwise",
-            cancelLabel: l10n.cancel,
-            isRunning: viewModel.isScanning,
-            isConfirmed: viewModel.isScanConfirmed,
-            onTrigger: { viewModel.manualRescan() },
-            onCancel: { viewModel.cancelActiveScan() }
-        )
-        .fixedSize(horizontal: true, vertical: false)
+        HStack(spacing: 8) {
+            UsageCancelableActionButton(
+                idleLabel: l10n.rescan,
+                idleSymbol: "arrow.clockwise",
+                cancelLabel: l10n.cancel,
+                isRunning: viewModel.isScanning,
+                isConfirmed: viewModel.isScanConfirmed,
+                onTrigger: { viewModel.manualRescan() },
+                onCancel: { viewModel.cancelActiveScan() }
+            )
+            .fixedSize(horizontal: true, vertical: false)
+
+            HimalayaIconMenuButton(
+                systemImage: "square.and.arrow.up",
+                helpText: l10n.usageExportMenuHelp,
+                isDisabled: viewModel.isExporting
+            ) {
+                UsageExportMenuItems(viewModel: viewModel, l10n: l10n)
+            }
+        }
     }
 }
 
@@ -770,6 +837,7 @@ private struct UsageHeroMetricStripView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var gridLayout: UsageHeroGridLayout = .fourColumns
+    @State private var finOpsLayout: UsageFinOpsLedgerLayoutMachine = .unmeasured
     @State private var hasMeasuredWidth = false
 
     var body: some View {
@@ -799,6 +867,16 @@ private struct UsageHeroMetricStripView: View {
 
                     // 4 Clickable Hero Metric Tiles (degrades to 2x2 grid under < 440pt with hysteresis)
                     heroMetricGrid(isDark: isDark, cacheValueColor: cacheValueColor)
+
+                    // Overview-only FinOps 3-item ledger row (#4 §2: single semantic color rule, <560pt 3-row stack)
+                    if !isCompactRequestMode {
+                        UsageFinOpsLedgerRow(
+                            metrics: metrics,
+                            isStacked: finOpsLayout.isStacked,
+                            l10n: l10n,
+                            isDark: isDark
+                        )
+                    }
 
                     // Centered expandable 4-column token breakdown drawer toggle (CC Switch style)
                     ZStack {
@@ -837,15 +915,19 @@ private struct UsageHeroMetricStripView: View {
                 proxy.size.width
             } action: { width in
                 guard width > 0 else { return }
-                let next: UsageHeroGridLayout
+                let nextGrid: UsageHeroGridLayout
                 if hasMeasuredWidth {
-                    next = UsageHeroGridLayout.classify(width: width, current: gridLayout)
+                    nextGrid = UsageHeroGridLayout.classify(width: width, current: gridLayout)
                 } else {
                     hasMeasuredWidth = true
-                    next = UsageHeroGridLayout.classify(width: width)
+                    nextGrid = UsageHeroGridLayout.classify(width: width)
                 }
-                if gridLayout != next {
-                    gridLayout = next
+                if gridLayout != nextGrid {
+                    gridLayout = nextGrid
+                }
+                let nextFinOps = UsageFinOpsLedgerLayoutMachine.next(from: finOpsLayout, width: Double(width))
+                if finOpsLayout != nextFinOps {
+                    finOpsLayout = nextFinOps
                 }
             }
         }
@@ -996,28 +1078,39 @@ private struct UsageHeroMetricStripView: View {
 
     @ViewBuilder
     private func tokenBreakdownGrid(isDark: Bool) -> some View {
+        let hasPriced = metrics.hasPricedData
+        let finOps = metrics.finOps
+
         let freshCell = UsageTokenBreakdownCell(
             label: l10n.usageTokenBreakdownFreshInput,
             compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalInputTokens),
             exactValue: UsageViewModel.formatExactInteger(metrics.totalInputTokens),
+            usdValue: UsageViewModel.formatCompactDollarOrZero(finOps.freshInputUSD, hasPricedData: hasPriced),
+            exactUSDValue: hasPriced ? UsageViewModel.formatDetailedCostUSD(finOps.freshInputUSD) : "—",
             isDark: isDark
         )
         let outputCell = UsageTokenBreakdownCell(
             label: l10n.usageTokenBreakdownOutput,
             compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalOutputTokens),
             exactValue: UsageViewModel.formatExactInteger(metrics.totalOutputTokens),
+            usdValue: UsageViewModel.formatCompactDollarOrZero(finOps.outputUSD, hasPricedData: hasPriced),
+            exactUSDValue: hasPriced ? UsageViewModel.formatDetailedCostUSD(finOps.outputUSD) : "—",
             isDark: isDark
         )
         let cacheWriteCell = UsageTokenBreakdownCell(
             label: l10n.usageTokenBreakdownCacheWrite,
             compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalCacheWriteTokens),
             exactValue: UsageViewModel.formatExactInteger(metrics.totalCacheWriteTokens),
+            usdValue: UsageViewModel.formatCompactDollarOrZero(finOps.cacheWriteUSD, hasPricedData: hasPriced),
+            exactUSDValue: hasPriced ? UsageViewModel.formatDetailedCostUSD(finOps.cacheWriteUSD) : "—",
             isDark: isDark
         )
         let cacheReadCell = UsageTokenBreakdownCell(
             label: l10n.usageTokenBreakdownCacheRead,
             compactValue: UsageViewModel.formatCCSwitchTokens(metrics.totalCacheReadTokens),
             exactValue: UsageViewModel.formatExactInteger(metrics.totalCacheReadTokens),
+            usdValue: UsageViewModel.formatCompactDollarOrZero(finOps.cacheReadUSD, hasPricedData: hasPriced),
+            exactUSDValue: hasPriced ? UsageViewModel.formatDetailedCostUSD(finOps.cacheReadUSD) : "—",
             isDark: isDark
         )
 
@@ -1206,10 +1299,240 @@ private struct UsageTokenBreakdownToggleButton: View {
     }
 }
 
+private struct UsageFinOpsLedgerRow: View {
+    let metrics: UsageHeroMetricSnapshot
+    let isStacked: Bool
+    let l10n: L10n
+    let isDark: Bool
+
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let finOps = metrics.finOps
+        let hasPriced = metrics.hasPricedData
+
+        // Item 1: Cache Net Savings / Loss (the ONLY semantic-colored figure in this row per #4 §2)
+        let isCacheLoss = hasPriced && finOps.cacheNetSavingsUSD < .zero
+        let cacheLabel = isCacheLoss ? l10n.usageFinOpsCacheNetLoss : l10n.usageFinOpsCacheNetSavings
+        let cacheValue = UsageViewModel.formatSignedCostUSD(
+            finOps.cacheNetSavingsUSD,
+            hasPricedData: hasPriced,
+            includeNegativeSign: false
+        )
+        let cacheColor: Color = {
+            guard hasPriced else { return HimalayaColor.textTertiary(isDark) }
+            if finOps.cacheNetSavingsUSD > .zero {
+                return HimalayaColor.statusGreen(isDark)
+            }
+            if finOps.cacheNetSavingsUSD < .zero {
+                return HimalayaColor.statusRed(isDark)
+            }
+            return HimalayaColor.textTertiary(isDark)
+        }()
+
+        // Item 2: Long-Context Surcharge (+ % reqs qualifier when > 0)
+        let surchargeValue = UsageViewModel.formatCompactDollarOrZero(
+            finOps.longContextSurchargeUSD,
+            hasPricedData: hasPriced
+        )
+        let surchargeColor: Color = (hasPriced && finOps.longContextSurchargeUSD > .zero)
+            ? HimalayaColor.textPrimary(isDark)
+            : HimalayaColor.textTertiary(isDark)
+        let surchargeQualifier: String? = (hasPriced && finOps.longContextRequestCount > 0)
+            ? "· \(l10n.usageFinOpsLongContextShare(UsageViewModel.formatWholePercent(finOps.longContextRequestShare)))"
+            : nil
+
+        // Item 3: Thinking / Output share (nil -> "—" with explanatory .help)
+        let thinkingValue = UsageViewModel.formatWholePercent(finOps.thinkingShareOfOutput)
+        let thinkingColor: Color = finOps.thinkingShareOfOutput != nil
+            ? HimalayaColor.textPrimary(isDark)
+            : HimalayaColor.textTertiary(isDark)
+
+        // Actionable .help tooltips so every FinOps figure guides concrete cost action
+        let actualPromptUSD = finOps.freshInputUSD + finOps.cacheReadUSD + finOps.cacheWriteUSD
+        let baselinePromptUSD = actualPromptUSD + finOps.cacheNetSavingsUSD
+        let cacheActionHelp: String = hasPriced
+            ? l10n.usageFinOpsCacheBreakdownHelp(
+                baseline: UsageViewModel.formatCostUSD(max(0, baselinePromptUSD)),
+                actual: UsageViewModel.formatCostUSD(max(0, actualPromptUSD)),
+                fresh: UsageViewModel.formatCompactDollarOrZero(finOps.freshInputUSD, hasPricedData: true),
+                read: UsageViewModel.formatCompactDollarOrZero(finOps.cacheReadUSD, hasPricedData: true),
+                write: UsageViewModel.formatCompactDollarOrZero(finOps.cacheWriteUSD, hasPricedData: true)
+            )
+            : l10n.usageFinOpsHelpCacheFormula
+        let surchargeActionHelp: String = (hasPriced && finOps.longContextRequestCount > 0)
+            ? l10n.usageFinOpsLongContextActionHelp(
+                count: finOps.longContextRequestCount,
+                surcharge: surchargeValue
+            )
+            : l10n.usageFinOpsHelpLongContextFormula
+        let thinkingActionHelp: String = finOps.thinkingShareOfOutput != nil
+            ? l10n.usageFinOpsThinkingReportedHelp(
+                thinking: UsageViewModel.formatCCSwitchTokens(finOps.thinkingTokens),
+                output: UsageViewModel.formatCCSwitchTokens(metrics.totalOutputTokens)
+            )
+            : l10n.usageFinOpsThinkingUnreportedHelp
+
+        let helpTrigger = HimalayaHelpPopoverTrigger(
+            accessibilityLabel: l10n.usageFinOpsHelpTitle,
+            helpText: l10n.usageFinOpsHelpTitle,
+            arrowEdge: .bottom,
+            preferDarkPopover: true
+        ) {
+            UsageFinOpsHelpPopoverCard(l10n: l10n, accent: theme.accent)
+        }
+
+        if isStacked {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 4) {
+                    Text(cacheLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    helpTrigger
+                    Spacer(minLength: 8)
+                    Text(verbatim: cacheValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(cacheColor)
+                }
+                .frame(height: 22)
+                .help(cacheActionHelp)
+
+                HStack(spacing: 6) {
+                    Text(l10n.usageFinOpsLongContextSurcharge)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    Spacer(minLength: 8)
+                    Text(verbatim: surchargeValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(surchargeColor)
+                    if let qualifier = surchargeQualifier {
+                        Text(verbatim: qualifier)
+                            .font(.system(size: 11, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    }
+                }
+                .frame(height: 22)
+                .help(surchargeActionHelp)
+
+                HStack(spacing: 8) {
+                    Text(l10n.usageFinOpsThinkingShare)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    Spacer(minLength: 8)
+                    Text(verbatim: thinkingValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(thinkingColor)
+                }
+                .frame(height: 22)
+                .help(thinkingActionHelp)
+            }
+            .padding(.leading, 9)
+            .padding(.trailing, 4)
+        } else {
+            HStack(spacing: 24) {
+                HStack(spacing: 6) {
+                    Text(cacheLabel)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                    Text(verbatim: cacheValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(cacheColor)
+                        .lineLimit(1)
+                }
+                .help(cacheActionHelp)
+
+                HStack(spacing: 6) {
+                    Text(l10n.usageFinOpsLongContextSurcharge)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                    Text(verbatim: surchargeValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(surchargeColor)
+                        .lineLimit(1)
+                    if let qualifier = surchargeQualifier {
+                        Text(verbatim: qualifier)
+                            .font(.system(size: 11, weight: .regular))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                            .lineLimit(1)
+                    }
+                }
+                .help(surchargeActionHelp)
+
+                HStack(spacing: 6) {
+                    Text(l10n.usageFinOpsThinkingShare)
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                    Text(verbatim: thinkingValue)
+                        .font(.system(size: 12.5, weight: .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(thinkingColor)
+                        .lineLimit(1)
+                }
+                .help(thinkingActionHelp)
+
+                Spacer(minLength: 4)
+
+                helpTrigger
+            }
+            .padding(.leading, 9)
+            .frame(minHeight: 24)
+        }
+    }
+}
+
+private struct UsageFinOpsHelpPopoverCard: View {
+    let l10n: L10n
+    let accent: Color
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Circle()
+                    .fill(accent)
+                    .frame(width: 7, height: 7)
+                Text(l10n.usageFinOpsHelpTitle)
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .foregroundStyle(Color.white)
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                UsageMethodologyItem(
+                    title: l10n.usageFinOpsCacheNetSavings,
+                    detail: l10n.usageFinOpsHelpCacheFormula
+                )
+                UsageMethodologyItem(
+                    title: l10n.usageFinOpsLongContextSurcharge,
+                    detail: l10n.usageFinOpsHelpLongContextFormula
+                )
+                UsageMethodologyItem(
+                    title: l10n.usageFinOpsThinkingShare,
+                    detail: l10n.usageFinOpsHelpThinkingFormula
+                )
+            }
+        }
+        .padding(14)
+        .frame(width: 284)
+        .background(Color(red: 0.085, green: 0.095, blue: 0.120))
+        .preferredColorScheme(.dark)
+    }
+}
+
 private struct UsageTokenBreakdownCell: View {
     let label: String
     let compactValue: String
     let exactValue: String
+    let usdValue: String
+    let exactUSDValue: String
     let isDark: Bool
 
     var body: some View {
@@ -1224,11 +1547,16 @@ private struct UsageTokenBreakdownCell: View {
                 .foregroundStyle(HimalayaColor.textPrimary(isDark))
                 .lineLimit(1)
                 .minimumScaleFactor(0.72)
+            Text(verbatim: usdValue)
+                .font(.system(size: 10.5, weight: .regular))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
         }
         .padding(.horizontal, 12)
         .padding(.vertical, 6)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .help("\(label): \(exactValue)")
+        .help("\(label): \(exactValue) (\(exactUSDValue))")
     }
 }
 
@@ -1261,9 +1589,7 @@ private enum UsageTableColumns {
     static let spacing: CGFloat = 6
 }
 
-/// Narrowly scoped `@Observable` container for the models & per-request tabs:
-/// Tracks ONLY `activeTab`, shielding the `Models | Requests` segmented control from
-/// 24H / 7D / 30D / All range switches, row updates, spinner, confirmation, and pricing updates.
+/// Narrowly scoped `@Observable` container for the 3-tab Usage workspace (`概览 | 会话 (N) | 请求 (N)`).
 private struct UsageModelsTableContainerView: View {
     @Bindable var viewModel: UsageViewModel
     let l10n: L10n
@@ -1272,29 +1598,35 @@ private struct UsageModelsTableContainerView: View {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.controlActiveState) private var controlActiveState
 
-    @State private var toolbarLayout: UsageToolbarRowLayout = .singleRow
-    @State private var hasMeasuredToolbarWidth = false
+    @State private var toolbarLayout: UsageTabToolbarLayoutMachine = .unmeasured
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let isRequestsTab = viewModel.activeTab == .requests
-        let reqCount = viewModel.heroMetrics.totalRequests
-        let modelCount = viewModel.availableRequestModels.count
+        let activeTab = viewModel.activeTab
+        let isRequestsTab = activeTab == .requests
+        let isSessionsTab = activeTab == .sessions
+        let reqCount = UsageViewModel.formatExactInteger(Int64(viewModel.heroMetrics.totalRequests))
+        let sessionCount = UsageViewModel.formatExactInteger(Int64(viewModel.heroMetrics.sessionCount))
         let tabOptions: [HimalayaSegmentedOption<UsageViewTab>] = [
-            HimalayaSegmentedOption(.requests, title: "\(l10n.usageTabRequestLogsTitle) (\(reqCount))"),
-            HimalayaSegmentedOption(.models, title: "\(l10n.usageTabModelsShortTitle) (\(modelCount))")
+            HimalayaSegmentedOption(.overview, title: l10n.usageTabOverviewTitle),
+            HimalayaSegmentedOption(.sessions, title: "\(l10n.usageTabSessionsTitle) (\(sessionCount))"),
+            HimalayaSegmentedOption(.requests, title: "\(l10n.usageTabRequestsShortTitle) (\(reqCount))")
         ]
 
-        VStack(alignment: .leading, spacing: HimalayaPageMetrics.toolbarSpacing) {
+        VStack(alignment: .leading, spacing: 10) {
             ZStack(alignment: .leading) {
-                if toolbarLayout == .twoRows && isRequestsTab {
+                if toolbarLayout.isTwoRows && (isRequestsTab || isSessionsTab) {
                     VStack(alignment: .leading, spacing: 8) {
                         HimalayaSegmentedControl(
                             options: tabOptions,
                             selection: $viewModel.activeTab
                         )
 
-                        UsageRequestsFilterClusterView(viewModel: viewModel, l10n: l10n)
+                        if isRequestsTab {
+                            UsageRequestsFilterClusterView(viewModel: viewModel, l10n: l10n)
+                        } else if isSessionsTab {
+                            UsageSessionsControlsClusterView(viewModel: viewModel, l10n: l10n)
+                        }
                     }
                 } else {
                     HStack(spacing: 8) {
@@ -1307,28 +1639,50 @@ private struct UsageModelsTableContainerView: View {
 
                         if isRequestsTab {
                             UsageRequestsFilterClusterView(viewModel: viewModel, l10n: l10n)
+                        } else if isSessionsTab {
+                            UsageSessionsControlsClusterView(viewModel: viewModel, l10n: l10n)
                         }
                     }
                 }
             }
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .onGeometryChange(for: CGFloat.self) { proxy in
-                proxy.size.width
-            } action: { width in
-                guard width > 0 else { return }
-                let next: UsageToolbarRowLayout
-                if hasMeasuredToolbarWidth {
-                    next = UsageToolbarRowLayout.classify(width: width, current: toolbarLayout)
-                } else {
-                    hasMeasuredToolbarWidth = true
-                    next = UsageToolbarRowLayout.classify(width: width)
-                }
-                if toolbarLayout != next {
-                    toolbarLayout = next
-                }
-            }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
+            .background(
+                Color.clear
+                    .onGeometryChange(for: CGFloat.self) { proxy in
+                        proxy.size.width
+                    } action: { width in
+                        guard width > 0 else { return }
+                        let next = UsageTabToolbarLayoutMachine.next(from: toolbarLayout, width: Double(width))
+                        if toolbarLayout != next {
+                            toolbarLayout = next
+                        }
+                    }
+            )
 
-            if isRequestsTab {
+            switch activeTab {
+            case .overview:
+                VStack(alignment: .leading, spacing: HimalayaSpacing.xxl) {
+                    UsageScatterPlotSectionView(viewModel: viewModel, l10n: l10n)
+                    UsageActivityHeatmapSectionView(viewModel: viewModel, l10n: l10n)
+                    UsageAttributionSectionView(viewModel: viewModel, l10n: l10n, isDark: isDark)
+                }
+                .transaction(value: viewModel.activeTab) { transaction in
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
+                }
+
+            case .sessions:
+                UsageSessionsTabContentView(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    isDark: isDark
+                )
+                .transaction(value: viewModel.activeTab) { transaction in
+                    transaction.animation = nil
+                    transaction.disablesAnimations = true
+                }
+
+            case .requests:
                 UsageRequestsCardContentView(
                     viewModel: viewModel,
                     l10n: l10n,
@@ -1337,16 +1691,6 @@ private struct UsageModelsTableContainerView: View {
                     isWindowActive: controlActiveState != .inactive
                 )
                 .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                .transaction(value: viewModel.activeTab) { transaction in
-                    transaction.animation = nil
-                    transaction.disablesAnimations = true
-                }
-            } else {
-                UsageModelsCardContentView(
-                    viewModel: viewModel,
-                    l10n: l10n,
-                    isDark: isDark
-                )
                 .transaction(value: viewModel.activeTab) { transaction in
                     transaction.animation = nil
                     transaction.disablesAnimations = true
@@ -1361,40 +1705,270 @@ private struct UsageModelsTableContainerView: View {
     }
 }
 
-private struct UsageModelsCardContentView: View {
-    let viewModel: UsageViewModel
+/// Overview Card 3: "归属" with [项目 | 模型 | 档位 | 客户端] optimistic lens switch (#4 §5 + P2).
+private struct UsageAttributionSectionView: View {
+    @Bindable var viewModel: UsageViewModel
     let l10n: L10n
     let isDark: Bool
 
     var body: some View {
-        let rows = viewModel.rowSnapshots(l10n: l10n)
-        ConcentricCard {
-            if rows.isEmpty {
-                UsageModelsEmptyStateView(
-                    viewModel: viewModel,
-                    l10n: l10n,
-                    isDark: isDark
-                )
-                .transition(.identity)
-            } else {
-                UsageModelsTableSectionView(
-                    rows: rows,
-                    activeSortKey: viewModel.sortKey,
-                    l10n: l10n,
-                    isDark: isDark,
-                    onSelectSort: { key in
-                        viewModel.selectSortKey(key)
-                    },
-                    onInspectModelRequests: { familyID in
-                        viewModel.inspectRequests(forModelFamilyID: familyID)
+        let lensOptions: [HimalayaSegmentedOption<UsageAttributionLens>] = [
+            HimalayaSegmentedOption(.workspaces, title: l10n.usageAttributionLensWorkspaces),
+            HimalayaSegmentedOption(.models, title: l10n.usageAttributionLensModels),
+            HimalayaSegmentedOption(.effortTiers, title: l10n.usageAttributionLensEffortTiers),
+            HimalayaSegmentedOption(.clientSurfaces, title: l10n.usageAttributionLensClientSurfaces)
+        ]
+
+        VStack(alignment: .leading, spacing: 0) {
+            HimalayaSectionHeader(l10n.usageSectionAttribution)
+
+            ConcentricCard {
+                VStack(alignment: .leading, spacing: 12) {
+                    HStack(spacing: 8) {
+                        HimalayaSegmentedControl(
+                            options: lensOptions,
+                            selection: $viewModel.attributionLens
+                        )
+                        .transaction { transaction in
+                            transaction.animation = nil
+                            transaction.disablesAnimations = true
+                        }
+                        Spacer(minLength: 0)
                     }
-                )
-                .transition(.identity)
+
+                    switch viewModel.attributionLens {
+                    case .workspaces:
+                        UsageWorkspacesTableSectionView(
+                            rows: viewModel.workspaceRowSnapshots(l10n: l10n),
+                            hasPricedData: viewModel.heroMetrics.hasPricedData,
+                            l10n: l10n,
+                            isDark: isDark,
+                            onSelectWorkspace: { workspaceID in
+                                viewModel.inspectWorkspaceSessions(workspaceID)
+                            }
+                        )
+                        .transition(.identity)
+
+                    case .models:
+                        let rows = viewModel.rowSnapshots(l10n: l10n)
+                        if rows.isEmpty {
+                            UsageModelsEmptyStateView(
+                                viewModel: viewModel,
+                                l10n: l10n,
+                                isDark: isDark
+                            )
+                            .transition(.identity)
+                        } else {
+                            UsageModelsTableSectionView(
+                                rows: rows,
+                                activeSortKey: viewModel.sortKey,
+                                l10n: l10n,
+                                isDark: isDark,
+                                onSelectSort: { key in
+                                    viewModel.selectSortKey(key)
+                                },
+                                onInspectModelRequests: { familyID in
+                                    viewModel.inspectRequests(forModelFamilyID: familyID)
+                                }
+                            )
+                            .transition(.identity)
+                        }
+
+                    case .effortTiers:
+                        UsageEffortTiersTableSectionView(
+                            rows: viewModel.effortRowSnapshots(l10n: l10n),
+                            hasPricedData: viewModel.heroMetrics.hasPricedData,
+                            l10n: l10n,
+                            isDark: isDark
+                        )
+                        .transition(.identity)
+
+                    case .clientSurfaces:
+                        UsageClientSurfacesTableSectionView(
+                            rows: viewModel.clientSurfaceRowSnapshots(l10n: l10n),
+                            hasPricedData: viewModel.heroMetrics.hasPricedData,
+                            l10n: l10n,
+                            isDark: isDark
+                        )
+                        .transition(.identity)
+                    }
+                }
+                .padding(.horizontal, 4)
+                .padding(.vertical, 4)
+            }
+            .transaction(value: viewModel.attributionLens) { transaction in
+                transaction.animation = nil
+                transaction.disablesAnimations = true
+            }
+            .transaction(value: viewModel.rowDataRevision) { transaction in
+                transaction.animation = nil
+                transaction.disablesAnimations = true
             }
         }
-        .transaction(value: viewModel.rowDataRevision) { transaction in
-            transaction.animation = nil
-            transaction.disablesAnimations = true
+    }
+}
+
+/// Sessions tab right-hand contextual controls: optional active Workspace filter pill + Sort Menu (#4 §1, §5).
+private struct UsageSessionsControlsClusterView: View {
+    let viewModel: UsageViewModel
+    let l10n: L10n
+
+    var body: some View {
+        HStack(spacing: 6) {
+            if let wsName = viewModel.selectedWorkspaceFilterDisplayName(l10n: l10n) {
+                UsageWorkspaceActiveFilterPill(
+                    title: wsName,
+                    clearHelpText: l10n.usageWorkspaceFilterClearHelp,
+                    onClear: { viewModel.clearWorkspaceFilter() }
+                )
+            }
+
+            UsageSessionSortMenuButton(
+                activeSortKey: viewModel.sessionSortKey,
+                l10n: l10n,
+                onSelectSort: { key in
+                    viewModel.selectSessionSortKey(key)
+                }
+            )
+        }
+    }
+}
+
+private struct UsageWorkspaceActiveFilterPill: View {
+    let title: String
+    let clearHelpText: String
+    let onClear: @MainActor () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+
+        HStack(spacing: 4) {
+            Text(verbatim: title)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(theme.accent)
+                .lineLimit(1)
+                .truncationMode(.tail)
+                .padding(.leading, 10)
+
+            UsageFilterInlineClearButton(
+                iconColor: theme.accent,
+                helpText: clearHelpText,
+                action: onClear
+            )
+            .padding(.trailing, 2)
+        }
+        .frame(height: HimalayaControlHeight.standard)
+        .background(theme.accent.opacity(isDark ? 0.18 : 0.12), in: shape)
+        .overlay(
+            shape.strokeBorder(
+                theme.accent.opacity(increasedContrast ? 0.65 : (isDark ? 0.45 : 0.38)),
+                lineWidth: 1
+            )
+        )
+        .frame(maxWidth: 196)
+    }
+}
+
+private struct UsageSessionSortMenuButton: View {
+    let activeSortKey: UsageSessionSortKey
+    let l10n: L10n
+    let onSelectSort: @MainActor @Sendable (UsageSessionSortKey) -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered: Bool = false
+    @State private var isKeyboardFocused: Bool = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+        let options = UsageSessionSortKey.allCases
+        let currentTitle = l10n.usageSessionSortOption(activeSortKey)
+
+        Menu {
+            ForEach(options) { @Sendable option in
+                UsageSessionSortMenuItem(
+                    label: l10n.usageSessionSortOption(option),
+                    isSelected: option == activeSortKey,
+                    onSelect: { onSelectSort(option) }
+                )
+            }
+        } label: {
+            HStack(spacing: 5) {
+                HimalayaIcon("arrow.up.arrow.down", size: 11)
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .accessibilityHidden(true)
+                Text(verbatim: currentTitle)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: true, vertical: false)
+            }
+            .padding(.horizontal, 10)
+            .frame(height: HimalayaControlHeight.standard)
+            .background(
+                isHovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark),
+                in: shape
+            )
+            .overlay(
+                ZStack {
+                    shape.strokeBorder(
+                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
+                        lineWidth: 1
+                    )
+                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
+                }
+            )
+            .frame(minHeight: HimalayaHitTarget.minimum)
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.button)
+        .menuIndicator(.hidden)
+        .buttonStyle(HimalayaPressButtonStyle())
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .help(l10n.usageSessionSortMenuLabel)
+        .accessibilityLabel("\(l10n.usageSessionSortMenuLabel): \(currentTitle)")
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
+        }
+    }
+}
+
+private struct UsageSessionSortMenuItem: View {
+    let label: String
+    let isSelected: Bool
+    let onSelect: @MainActor @Sendable () -> Void
+
+    nonisolated init(
+        label: String,
+        isSelected: Bool,
+        onSelect: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.label = label
+        self.isSelected = isSelected
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        Button {
+            onSelect()
+        } label: {
+            if isSelected {
+                Label(label, systemImage: "checkmark")
+            } else {
+                Text(verbatim: label)
+            }
         }
     }
 }
@@ -1477,7 +2051,7 @@ private struct UsageRequestsFilterClusterView: View {
                     )
                 }
             }
-            .frame(minWidth: 112, maxWidth: 196)
+            .frame(minWidth: 96, maxWidth: 184)
 
             UsageTimedOnlyToggleButton(
                 title: l10n.usageFilterTimedOnly,

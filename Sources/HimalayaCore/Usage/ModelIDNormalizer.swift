@@ -772,4 +772,98 @@ public enum ModelIDNormalizer {
         }
         return true
     }
+
+    // MARK: - Effort Tier Extraction (Priority 2)
+
+    /// Extracts an explicit effort tier from `rawModelID` (primary) or `displayLabel` (fallback).
+    /// Never fabricates effort when absent — models without an effort suffix or picker tag map to `.standard`.
+    public static func extractEffortTier(
+        rawModelID: String,
+        displayLabel: String? = nil
+    ) -> UsageEffortTier {
+        if let fromRaw = detectExplicitEffortTier(in: rawModelID) {
+            return fromRaw
+        }
+        if let label = displayLabel, let fromLabel = detectExplicitEffortTier(in: label) {
+            return fromLabel
+        }
+        return .standard
+    }
+
+    private static func detectExplicitEffortTier(in input: String) -> UsageEffortTier? {
+        let trimmed = input.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return nil }
+        let lowered = trimmed.lowercased()
+
+        // 1. Parenthesized picker tags (checked longest-first so "(extra high)" beats "(high)")
+        if lowered.contains("(extra high)")
+            || lowered.contains("(extra-high)")
+            || lowered.contains("(xhigh)")
+            || lowered.contains("(超高)")
+            || lowered.contains("(极高)") {
+            return .xhigh
+        }
+        if lowered.contains("(extra low)")
+            || lowered.contains("(extra-low)")
+            || lowered.contains("(minimal)")
+            || lowered.contains("(low)")
+            || lowered.contains("(极低)")
+            || lowered.contains("(低)") {
+            return .low
+        }
+        if lowered.contains("(high)") || lowered.contains("(高)") {
+            return .high
+        }
+        if lowered.contains("(medium)") || lowered.contains("(med)") || lowered.contains("(中)") {
+            return .medium
+        }
+
+        // 2. Hyphen/underscore/whitespace-delimited tokens (checked longest/compound-first)
+        let normalized = lowered
+            .replacingOccurrences(of: "_", with: "-")
+            .replacingOccurrences(of: " ", with: "-")
+            .replacingOccurrences(of: "(", with: "-")
+            .replacingOccurrences(of: ")", with: "-")
+
+        let tokens = normalized.split(separator: "-").map(String.init)
+        guard !tokens.isEmpty else { return nil }
+
+        // Check compound 2-token sequences first (`extra-high`, `extra-low`)
+        if tokens.count >= 2 {
+            for idx in 0..<(tokens.count - 1) {
+                if tokens[idx] == "extra" && tokens[idx + 1] == "high" {
+                    return .xhigh
+                }
+                if tokens[idx] == "extra" && tokens[idx + 1] == "low" {
+                    return .low
+                }
+            }
+        }
+
+        // Check single explicit effort tokens
+        for token in tokens {
+            switch token {
+            case "xhigh", "extrahigh":
+                return .xhigh
+            case "minimal", "extralow":
+                return .low
+            default:
+                continue
+            }
+        }
+        for token in tokens {
+            switch token {
+            case "high":
+                return .high
+            case "medium":
+                return .medium
+            case "low":
+                return .low
+            default:
+                continue
+            }
+        }
+
+        return nil
+    }
 }
