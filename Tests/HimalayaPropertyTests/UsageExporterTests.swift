@@ -179,6 +179,15 @@ struct UsageExporterTests {
         #expect(summaryObj["activityMatrix"] != nil)
         #expect(summaryObj["calendarHeatmap"] != nil)
         #expect(summaryObj["rolling5hBurnRate"] != nil)
+        #expect(summaryObj["weightedDecodeTokensPerSecond"] != nil)
+        #expect(summaryObj["weightedE2ETokensPerSecond"] != nil)
+        #expect(summaryObj["medianTTFTMs"] != nil)
+
+        // Requests CSV includes H-PATE v2 columns (`e2e_tok_per_sec`, `speed_measurement_kind`, `speed_exclusion_reason`)
+        let reqCSVDoc = UsageExporter.exportRequestsCSV(snapshot: smoke)
+        let reqCSV = try #require(String(data: reqCSVDoc.data, encoding: .utf8))
+        #expect(reqCSV.contains(",decode_tok_per_sec,e2e_tok_per_sec,speed_measurement_kind,speed_exclusion_reason,source,response_id\r\n"))
+        #expect(reqCSV.contains(",exactDecode,"))
 
         let reqDoc = try UsageExporter.export(snapshot: smoke, scope: .requests, format: .json)
         let reqObj = try #require(try JSONSerialization.jsonObject(with: reqDoc.data) as? [String: Any])

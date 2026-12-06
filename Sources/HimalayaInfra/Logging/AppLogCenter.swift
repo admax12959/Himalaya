@@ -188,6 +188,8 @@ public final class AppLogCenter: Sendable {
     public let paths: AppSupportPaths
     public let capacity: Int
     public let maxDiskBytes: Int
+    public let highWaterLines: Int
+    public let highWaterDiskBytes: Int
     public let enableDiskPersistence: Bool
 
     private struct CoreState: Sendable {
@@ -201,6 +203,8 @@ public final class AppLogCenter: Sendable {
     private struct DiskState: Sendable {
         var retainedLines: [Data] = []
         var totalBytes: Int = 0
+        var compactionCount: UInt64 = 0
+        var directAppendCount: UInt64 = 0
     }
 
     /// Reused JSONEncoder exclusively owned and invoked on the serial `persistenceQueue`.
@@ -249,6 +253,8 @@ public final class AppLogCenter: Sendable {
         self.paths = paths
         self.capacity = clampedCapacity
         self.maxDiskBytes = clampedMaxBytes
+        self.highWaterLines = clampedCapacity + max(1, clampedCapacity / 4)
+        self.highWaterDiskBytes = clampedMaxBytes + max(1024, clampedMaxBytes / 4)
         self.enableDiskPersistence = enableDiskPersistence
         self.persistenceQueue = FIFOPersistenceQueue(label: "dev.himalaya.logging.fifo")
         self.persistenceEncoder = SerialJSONLineEncoder()
@@ -350,6 +356,8 @@ public final class AppLogCenter: Sendable {
             let pathsRef = paths
             let maxLines = capacity
             let maxBytes = maxDiskBytes
+            let highLines = highWaterLines
+            let highBytes = highWaterDiskBytes
             let diskBox = diskState
             let encoderBox = persistenceEncoder
 
@@ -363,6 +371,8 @@ public final class AppLogCenter: Sendable {
                     paths: pathsRef,
                     maxLines: maxLines,
                     maxDiskBytes: maxBytes,
+                    highWaterLines: highLines,
+                    highWaterBytes: highBytes,
                     diskState: diskBox
                 )
             }
@@ -461,6 +471,16 @@ public final class AppLogCenter: Sendable {
         await persistenceQueue.flush()
     }
 
+    /// Number of full-file atomic compaction rewrites performed by the disk persistence queue.
+    public var diskCompactionCount: UInt64 {
+        diskState.withLock { $0.compactionCount }
+    }
+
+    /// Number of O(1) direct `O_APPEND` single-line writes performed by the disk persistence queue.
+    public var diskDirectAppendCount: UInt64 {
+        diskState.withLock { $0.directAppendCount }
+    }
+
     // MARK: - Internal Forwarding & JSONL Persistence
 
     private func forwardToOSLogger(_ entry: AppLogEntry) {
@@ -545,12 +565,15 @@ public final class AppLogCenter: Sendable {
             internalLogger.warning("Skipped \(skippedCorruptLines) corrupted line(s) while loading persisted app log")
         }
 
-        var retained = decodedPairs
-        var totalBytes = retained.reduce(0) { $0 + $1.lineData.count }
-        while !retained.isEmpty && (retained.count > capacity || totalBytes > maxDiskBytes) {
-            let dropped = retained.removeFirst()
-            totalBytes -= dropped.lineData.count
+        var totalBytes = decodedPairs.reduce(0) { $0 + $1.lineData.count }
+        var dropCount = 0
+        var remainingCount = decodedPairs.count
+        while dropCount < decodedPairs.count && (remainingCount > capacity || totalBytes > maxDiskBytes) {
+            totalBytes -= decodedPairs[dropCount].lineData.count
+            remainingCount -= 1
+            dropCount += 1
         }
+        let retained = dropCount > 0 ? Array(decodedPairs[dropCount...]) : decodedPairs
 
         return LoadedDiskLog(
             entries: retained.map(\.entry),
@@ -565,6 +588,8 @@ public final class AppLogCenter: Sendable {
         paths: AppSupportPaths,
         maxLines: Int,
         maxDiskBytes: Int,
+        highWaterLines: Int,
+        highWaterBytes: Int,
         diskState: OSAllocatedUnfairLock<DiskState>
     ) {
         enum WriteAction {
@@ -572,24 +597,36 @@ public final class AppLogCenter: Sendable {
             case rewriteAll(Data)
         }
 
+        let fileExists = access(url.path, F_OK) == 0
+
         let action: WriteAction = diskState.withLock { disk in
             let projectedLines = disk.retainedLines.count + 1
             let projectedBytes = disk.totalBytes + lineData.count
-            let fileExists = FileManager.default.fileExists(atPath: url.path)
 
-            if fileExists && projectedLines <= maxLines && projectedBytes <= maxDiskBytes {
+            if fileExists && projectedLines <= highWaterLines && projectedBytes <= highWaterBytes {
                 disk.retainedLines.append(lineData)
                 disk.totalBytes = projectedBytes
+                disk.directAppendCount &+= 1
                 return .appendSingle(lineData)
             }
 
             disk.retainedLines.append(lineData)
             disk.totalBytes = projectedBytes
 
-            while !disk.retainedLines.isEmpty && (disk.retainedLines.count > maxLines || disk.totalBytes > maxDiskBytes) {
-                let evicted = disk.retainedLines.removeFirst()
-                disk.totalBytes -= evicted.count
+            // Single-pass index scan + one slice replacement (zero O(N²) removeFirst() loops).
+            var dropCount = 0
+            var remainingCount = disk.retainedLines.count
+            var remainingBytes = disk.totalBytes
+            while dropCount < disk.retainedLines.count && (remainingCount > maxLines || remainingBytes > maxDiskBytes) {
+                remainingBytes -= disk.retainedLines[dropCount].count
+                remainingCount -= 1
+                dropCount += 1
             }
+            if dropCount > 0 {
+                disk.retainedLines = Array(disk.retainedLines[dropCount...])
+                disk.totalBytes = remainingBytes
+            }
+            disk.compactionCount &+= 1
 
             var combined = Data()
             combined.reserveCapacity(disk.totalBytes)
@@ -607,6 +644,7 @@ public final class AppLogCenter: Sendable {
             case .appendSingle(let line):
                 if !appendLineDirect(line, to: url) {
                     let fullPayload = diskState.withLock { disk -> Data in
+                        disk.compactionCount &+= 1
                         var combined = Data()
                         combined.reserveCapacity(disk.totalBytes)
                         for item in disk.retainedLines {

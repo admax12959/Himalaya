@@ -343,9 +343,8 @@ public struct LaunchArgumentsSheet: View {
     @State private var activeTab: LaunchParametersTab = .routing
     @State private var draft: LaunchParametersDraft
     @State private var compiledNoProxy: NoProxyCompiledState
-    @State private var isRawNoProxyMode: Bool = false
+    @State private var noProxyEditorMachine: NoProxyEditorMachine = NoProxyEditorMachine()
     @State private var rawNoProxyText: String
-    @State private var isRawNoProxySyncPending: Bool = false
     @State private var rawNoProxyDebounceTask: Task<Void, Never>?
     @State private var ruleInputResetToken: UInt64 = 0
     @State private var isAdvancedOverridesExpanded: Bool = false
@@ -429,9 +428,10 @@ public struct LaunchArgumentsSheet: View {
         let overrideIssues = draft.toLaunchOverrides().validationIssues()
         let hasRoutingError = compiledNoProxy.hasBlockingError
         let hasRuntimeError = !overrideIssues.isEmpty
-        let isDirty = draft != initialDraft || isRawNoProxySyncPending
+        let hasUnsyncedRawText = noProxyEditorMachine.isRawMode && rawNoProxyText != draft.noProxy
+        let isDirty = draft != initialDraft || noProxyEditorMachine.isPendingSync || hasUnsyncedRawText
         let isEditable = onSave != nil
-        let hasBlockingIssues = hasRoutingError || hasRuntimeError || isRawNoProxySyncPending
+        let hasBlockingIssues = hasRoutingError || hasRuntimeError
 
         HimalayaSheetChrome(
             title: l10n.agParamsSheetTitle,
@@ -448,10 +448,9 @@ public struct LaunchArgumentsSheet: View {
                         systemImage: "arrow.counterclockwise",
                         prominence: .subtle
                     ) {
-                        cancelRawNoProxyDebounce()
                         draft = .defaults
-                        updateCompiledNoProxy(ProxyConfig.defaultNoProxy, syncRawText: true)
-                        isRawNoProxyMode = false
+                        updateCompiledNoProxy(ProxyConfig.defaultNoProxy, syncRawText: false)
+                        applyNoProxyEditorEffects(noProxyEditorMachine.transition(.resetToDefaults))
                         ruleInputResetToken &+= 1
                         onResetDefaults?()
                     }
@@ -463,13 +462,7 @@ public struct LaunchArgumentsSheet: View {
                         l10n.save,
                         isDisabled: hasBlockingIssues || !isDirty
                     ) {
-                        onSave(
-                            draft.selectedSourceAppPath,
-                            draft.blockUDP,
-                            draft.noProxy,
-                            draft.toLaunchOverrides()
-                        )
-                        onClose()
+                        handleSaveRequested(onSave: onSave)
                     }
                 }
             }
@@ -522,7 +515,7 @@ public struct LaunchArgumentsSheet: View {
             }
         }
         .onDisappear {
-            cancelRawNoProxyDebounce()
+            applyNoProxyEditorEffects(noProxyEditorMachine.transition(.disappear))
         }
     }
 
@@ -639,7 +632,7 @@ public struct LaunchArgumentsSheet: View {
 
                     if isEditable {
                         QuietTextActionButton(
-                            title: isRawNoProxyMode ? l10n.agParamsViewChips : l10n.agParamsEditRawText,
+                            title: noProxyEditorMachine.isRawMode ? l10n.agParamsViewChips : l10n.agParamsEditRawText,
                             isAccent: false,
                             isDark: isDark
                         ) {
@@ -648,7 +641,7 @@ public struct LaunchArgumentsSheet: View {
                     }
                 }
 
-                if !isRawNoProxyMode {
+                if !noProxyEditorMachine.isRawMode {
                     VStack(alignment: .leading, spacing: 16) {
                         BypassRulesCloudView(
                             chipItems: compiledNoProxy.chipItems,
@@ -942,40 +935,107 @@ public struct LaunchArgumentsSheet: View {
         }
     }
 
-    // MARK: - Routing State Transitions (Single Compile per Mutation + Debounced Raw Text)
+    // MARK: - Routing State Transitions (NoProxyEditorMachine: Single Compile + Monotonic Debounce)
 
     private func cancelRawNoProxyDebounce() {
         rawNoProxyDebounceTask?.cancel()
         rawNoProxyDebounceTask = nil
-        isRawNoProxySyncPending = false
     }
 
-    private func flushRawNoProxyIfPending() {
-        guard isRawNoProxySyncPending else { return }
-        cancelRawNoProxyDebounce()
-        draft.noProxy = rawNoProxyText
-        updateCompiledNoProxy(rawNoProxyText, syncRawText: false)
-    }
+    private func applyNoProxyEditorEffects(
+        _ effects: [NoProxyEditorMachine.Effect],
+        onSave: (@MainActor (String?, Bool, String, AntigravityLaunchOverrides) -> Void)? = nil
+    ) {
+        for effect in effects {
+            switch effect {
+            case .cancelDebounce:
+                cancelRawNoProxyDebounce()
 
-    private func scheduleRawNoProxySync(_ updated: String) {
-        rawNoProxyDebounceTask?.cancel()
-        isRawNoProxySyncPending = true
-        rawNoProxyDebounceTask = Task { @MainActor in
-            do {
-                try await Task.sleep(for: .milliseconds(150))
-            } catch {
-                return
+            case .scheduleDebounce(let generation):
+                rawNoProxyDebounceTask = Task { @MainActor in
+                    do {
+                        try await Task.sleep(for: .milliseconds(NoProxyEditorMachine.debounceMs))
+                    } catch {
+                        return
+                    }
+                    guard !Task.isCancelled else { return }
+                    rawNoProxyDebounceTask = nil
+                    applyNoProxyEditorEffects(
+                        noProxyEditorMachine.transition(.debounceFired(generation: generation))
+                    )
+                }
+
+            case .syncRawFromDraft:
+                if rawNoProxyText != draft.noProxy {
+                    rawNoProxyText = draft.noProxy
+                }
+
+            case .flushRawToDraftAndCompile:
+                if rawNoProxyText != draft.noProxy || rawNoProxyText != compiledNoProxy.rawNoProxy {
+                    draft.noProxy = rawNoProxyText
+                    updateCompiledNoProxy(rawNoProxyText, syncRawText: false)
+                }
+
+            case .normalizeAndCommitToChips:
+                let tokens = deduplicatedTokens(from: compiledNoProxy.isRawEmpty ? [] : compiledNoProxy.matcher.rules)
+                let normalized = tokens.joined(separator: ",")
+                if normalized != draft.noProxy {
+                    draft.noProxy = normalized
+                    updateCompiledNoProxy(normalized, syncRawText: true)
+                } else if rawNoProxyText != normalized {
+                    rawNoProxyText = normalized
+                }
+
+            case .proceedSave:
+                if let onSave {
+                    onSave(
+                        draft.selectedSourceAppPath,
+                        draft.blockUDP,
+                        draft.noProxy,
+                        draft.toLaunchOverrides()
+                    )
+                    onClose()
+                }
             }
-            guard !Task.isCancelled else { return }
-            draft.noProxy = updated
-            updateCompiledNoProxy(updated, syncRawText: false)
-            isRawNoProxySyncPending = false
-            rawNoProxyDebounceTask = nil
         }
     }
 
+    private func flushRawNoProxyIfPending() {
+        applyNoProxyEditorEffects(noProxyEditorMachine.transition(.flushRequested))
+    }
+
+    private func scheduleRawNoProxySync(_ updated: String) {
+        guard noProxyEditorMachine.isRawMode else { return }
+        if !noProxyEditorMachine.isPendingSync && updated == draft.noProxy && updated == compiledNoProxy.rawNoProxy {
+            return
+        }
+        applyNoProxyEditorEffects(noProxyEditorMachine.transition(.rawTextEdited))
+    }
+
+    private func handleSaveRequested(
+        onSave: @escaping @MainActor (String?, Bool, String, AntigravityLaunchOverrides) -> Void
+    ) {
+        // Synchronously evaluate raw NO_PROXY edits before saving so no valid edit is dropped
+        // and no invalid raw text can slip past the fail-closed gate during the 150ms debounce window.
+        let effectiveCompiled: NoProxyCompiledState
+        if noProxyEditorMachine.isRawMode && rawNoProxyText != compiledNoProxy.rawNoProxy {
+            effectiveCompiled = NoProxyCompiledState.compile(
+                raw: rawNoProxyText,
+                proxyHost: baseConfig.normalizedHost,
+                l10n: l10n
+            )
+        } else {
+            effectiveCompiled = compiledNoProxy
+        }
+        let hasBlockingAfterFlush = effectiveCompiled.hasBlockingError || !draft.toLaunchOverrides().validationIssues().isEmpty
+        applyNoProxyEditorEffects(
+            noProxyEditorMachine.transition(.saveRequested(hasBlockingErrorAfterFlush: hasBlockingAfterFlush)),
+            onSave: onSave
+        )
+    }
+
     private func updateCompiledNoProxy(_ raw: String, syncRawText: Bool) {
-        if syncRawText {
+        if syncRawText && rawNoProxyText != raw {
             rawNoProxyText = raw
         }
         guard raw != compiledNoProxy.rawNoProxy else { return }
@@ -987,26 +1047,24 @@ public struct LaunchArgumentsSheet: View {
     }
 
     private func applyRoutingPreset(_ preset: RoutingStrategyPreset) {
-        cancelRawNoProxyDebounce()
         HimalayaHaptics.snap()
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
             draft.noProxy = preset.rawNoProxy
-            updateCompiledNoProxy(preset.rawNoProxy, syncRawText: true)
+            updateCompiledNoProxy(preset.rawNoProxy, syncRawText: false)
+            applyNoProxyEditorEffects(noProxyEditorMachine.transition(.applyExternalMutation))
             ruleInputResetToken &+= 1
         }
     }
 
     private func enterRawNoProxyMode() {
-        cancelRawNoProxyDebounce()
         HimalayaHaptics.tap()
-        rawNoProxyText = draft.noProxy
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-            isRawNoProxyMode = true
+            applyNoProxyEditorEffects(noProxyEditorMachine.transition(.enterRawMode))
         }
     }
 
     private func toggleRawNoProxyMode() {
-        if isRawNoProxyMode {
+        if noProxyEditorMachine.isRawMode {
             HimalayaHaptics.tap()
             finishRawNoProxyEditing()
         } else {
@@ -1015,22 +1073,22 @@ public struct LaunchArgumentsSheet: View {
     }
 
     private func finishRawNoProxyEditing() {
-        cancelRawNoProxyDebounce()
-        if rawNoProxyText != draft.noProxy || rawNoProxyText != compiledNoProxy.rawNoProxy {
-            draft.noProxy = rawNoProxyText
-            updateCompiledNoProxy(rawNoProxyText, syncRawText: false)
-        }
-        guard !compiledNoProxy.hasBlockingError else { return }
-        let tokens = deduplicatedTokens(from: compiledNoProxy.isRawEmpty ? [] : compiledNoProxy.matcher.rules)
-        let normalized = tokens.joined(separator: ",")
-        if normalized != draft.noProxy {
-            draft.noProxy = normalized
-            updateCompiledNoProxy(normalized, syncRawText: true)
+        let effectiveCompiled: NoProxyCompiledState
+        if rawNoProxyText != compiledNoProxy.rawNoProxy {
+            effectiveCompiled = NoProxyCompiledState.compile(
+                raw: rawNoProxyText,
+                proxyHost: baseConfig.normalizedHost,
+                l10n: l10n
+            )
         } else {
-            rawNoProxyText = normalized
+            effectiveCompiled = compiledNoProxy
         }
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-            isRawNoProxyMode = false
+            applyNoProxyEditorEffects(
+                noProxyEditorMachine.transition(
+                    .exitRawModeRequested(hasBlockingErrorAfterFlush: effectiveCompiled.hasBlockingError)
+                )
+            )
         }
     }
 

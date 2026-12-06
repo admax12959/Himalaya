@@ -905,10 +905,26 @@ struct DesignSystemContractTests {
         #expect(chartSource.contains("SentinelChartHoverOverlayLayer"), "ProxyLatencyTrendChartView must render crosshair inside dedicated hover overlay")
         #expect(chartSource.contains("rightAnnotationGutterWidth"), "ProxyLatencyTrendChartView must reserve dedicated right gutter so P95 label never collides with curve")
         #expect(aiCardSource.contains("sentinel.connectivitySnapshot"), "ProxyAIServicesCardView must read equality-guarded connectivitySnapshot")
-        #expect(aiCardSource.contains("RidgelineHeroStageView"), "ProxyAIServicesCardView must render Ridgeline Open Sanctuary Hero")
+        #expect(aiCardSource.contains("RidgelineHeroStageView"), "ProxyAIServicesCardView must render Ridgeline Hero")
         #expect(aiCardSource.contains("LazyVStack("), "ProxyAIServicesCardView must virtualize node ledger rows with LazyVStack")
         #expect(aiCardSource.contains("HimalayaHelpPopoverTrigger("), "ProxyAIServicesCardView must use HimalayaHelpPopoverTrigger for progressive disclosure")
         #expect(aiCardSource.contains(".equatable()"), "ProxyAIServicesCardView must apply .equatable() on isolated Ridgeline subtrees")
+        let aiCardCode = nonCommentLines(in: aiCardSource).map(\.text).joined(separator: "\n")
+        let aiCardRootBlock = try #require(
+            structBlock(named: "internal struct ProxyAIServicesCardView", in: aiCardSource),
+            "Anti-false-green: ProxyAIServicesCardView struct must exist"
+        )
+        #expect(
+            aiCardRootBlock.contains("ConcentricCard {"),
+            "ProxyAIServicesCardView must wrap Hero + Latency Trend Chart together inside a unified ConcentricCard"
+        )
+        #expect(
+            aiCardCode.components(separatedBy: "ConcentricCard {").count - 1 == 2,
+            "ProxyAIServicesCardView must have strictly 2 ConcentricCards (Hero+Chart card + Node Ledger card)"
+        )
+        #expect(!aiCardCode.contains("hasMeasuredWidth"), "ProxyAIServicesCardView must use explicit RidgelineLayoutTier.unmeasured instead of implicit hasMeasuredWidth bool")
+        #expect(aiCardCode.contains("case unmeasured"), "RidgelineLayoutTier must include explicit .unmeasured case")
+        #expect(aiCardRootBlock.contains(".onDisappear") && aiCardRootBlock.contains("confirmTasks.removeAll()"), "ProxyAIServicesCardView must cancel and clean up confirmTasks on disappear")
 
         // Gate single-flight fallback & stale-debounce recovery invariants
         let vmSource = try String(contentsOf: proxyDir.appendingPathComponent("ProxyHubViewModel.swift"), encoding: .utf8)
@@ -1821,7 +1837,7 @@ struct DesignSystemContractTests {
         )
     }
 
-    @Test("Leak Security Open Sanctuary contract: zero 62/38 bento, zero Canvas/brightness/subpixel offset, Equatable boundaries, LeadingIndicatorSlot, Coyote popover, HimalayaSheetChrome, a11y, reduceMotion, and single CTA")
+    @Test("Leak Security Unified ConcentricCard contract: single card wrapping Hero+Ledger, zero floating footer, explicit layout enum, zero Canvas/brightness/subpixel offset, Equatable boundaries, LeadingIndicatorSlot, Coyote popover, HimalayaSheetChrome, a11y, reduceMotion, and single CTA")
     func verifyLeakSecurityOpenSanctuaryContract() throws {
         let proxyDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Proxy", isDirectory: true)
         let leakURL = proxyDir.appendingPathComponent("ProxyLeakSentinelCardView.swift")
@@ -1839,14 +1855,22 @@ struct DesignSystemContractTests {
 
         let leakCode = nonCommentLines(in: leakSource).map(\.text).joined(separator: "\n")
 
-        // 1. Zero legacy 62/38 bento split & zero duplicate inline test button
-        #expect(!leakCode.contains("split6238"), "Open Sanctuary must not retain legacy 62/38 split bento")
-        #expect(!leakCode.contains("LeakWorkbenchLayoutTier"), "Open Sanctuary must use core LeakSecurityLayoutTier instead of legacy split tier")
-        #expect(!leakCode.contains("rightInspectorColumn"), "Open Sanctuary must remove legacy 38% right inspector column")
-        #expect(!leakCode.contains("InlineTestNowButton"), "Open Sanctuary must not duplicate inline run-now CTA on ledger rows")
-        #expect(!leakCode.contains("sentinelLeakRunNowInline"), "Open Sanctuary must not render duplicate inline run-now CTA")
-        #expect(!leakCode.contains("ConcentricCard"), "Open Sanctuary Tier 1/2 must not re-box the Sanctuary in legacy ConcentricCard")
-        #expect(!leakCode.contains("HimalayaBadge("), "Open Sanctuary ledger must avoid pill-badge soup")
+        // 1. Unified ConcentricCard (Hero + Ledger together), zero floating bottom footer, zero 62/38 bento, zero duplicate inline test button
+        #expect(!leakCode.contains("split6238"), "Leak Security must not retain legacy 62/38 split bento")
+        #expect(!leakCode.contains("LeakWorkbenchLayoutTier"), "Leak Security must use core LeakSecurityLayoutTier instead of legacy split tier")
+        #expect(!leakCode.contains("rightInspectorColumn"), "Leak Security must remove legacy 38% right inspector column")
+        #expect(!leakCode.contains("InlineTestNowButton"), "Leak Security must not duplicate inline run-now CTA on ledger rows")
+        #expect(!leakCode.contains("sentinelLeakRunNowInline"), "Leak Security must not render duplicate inline run-now CTA")
+        #expect(!leakCode.contains("HimalayaBadge("), "Leak Security ledger must avoid pill-badge soup")
+        #expect(!leakCode.contains("LeakWhisperFooterView"), "Leak Security must remove naked floating bottom LeakWhisperFooterView strip")
+        #expect(!leakCode.contains("LeakWhisperFooterData"), "Leak Security must remove LeakWhisperFooterData")
+        #expect(leakCode.contains("SanctuaryDiagnosticsLinkButton"), "Leak Security must surface quiet diagnostics link trigger inside Hero action bar")
+        #expect(
+            leakCode.components(separatedBy: "ConcentricCard {").count - 1 == 1,
+            "Leak Security must wrap Hero + 4 Quiet Ledger rows together inside strictly ONE unified ConcentricCard"
+        )
+        #expect(!leakCode.contains("hasMeasuredWidth"), "Leak Security must use explicit LeakSecurityLayoutState enum instead of implicit hasMeasuredWidth bool")
+        #expect(leakCode.contains("LeakSecurityLayoutState"), "Leak Security must use explicit LeakSecurityLayoutState enum")
 
         // 2. Single deduplicated primary CTA in ProxyHubModuleView (.leakAudit subheader returns EmptyView)
         let subheaderBlock = try #require(
@@ -1884,33 +1908,43 @@ struct DesignSystemContractTests {
             structBlock(named: "internal struct ProxyLeakSentinelCardView", in: leakSource),
             "Anti-false-green: ProxyLeakSentinelCardView struct must exist"
         )
+        #expect(rootBlock.contains("ConcentricCard {"), "Root view must wrap Tier 1 Hero and Tier 2 Ledger inside ONE unified ConcentricCard")
+        #expect(rootBlock.contains("HimalayaRowDivider()"), "Root view must separate Tier 1 Hero and Tier 2 Ledger with a clean hairline divider")
         #expect(rootBlock.contains("sentinel.leakSecuritySnapshot"), "Root view must project exclusively from sentinel.leakSecuritySnapshot")
         #expect(!rootBlock.contains("metricsByTargetID"), "Root view must not observe unrelated Connectivity metricsByTargetID")
         #expect(!rootBlock.contains("routeReport"), "Root view must not observe unrelated Route Path routeReport")
         #expect(rootBlock.contains(".equatable()"), "Root view must apply .equatable() boundaries to subviews")
         #expect(leakCode.contains("private struct LeakSanctuaryHeaderView: View, Equatable"))
-        #expect(leakCode.contains("private struct LeakQuietLedgerCardView: View, Equatable"))
-        #expect(leakCode.contains("private struct LeakWhisperFooterView: View, Equatable"))
+        #expect(leakCode.contains("private struct LeakQuietLedgerSectionView: View, Equatable"))
         #expect(leakCode.contains("private struct LeakDiagnosticsSheetView: View, Equatable"))
         #expect(leakCode.contains("private struct LeakDiagnosticsEventRowView: View, Equatable"))
-        #expect(leakCode.contains("LeakSecurityLayoutTier.classify("), "Must use LeakSecurityLayoutTier ±7pt hysteresis")
+        #expect(uiMachineSource.contains("public enum LeakSecurityLayoutState"), "LeakSecurityUIMachine must define explicit LeakSecurityLayoutState enum")
+        #expect(uiMachineSource.contains("LeakSecurityLayoutTier.classify("), "LeakSecurityLayoutState must delegate to LeakSecurityLayoutTier ±7pt hysteresis")
         #expect(hubSource.contains("sentinel.syncLeakSecuritySnapshot()"), "ProxyHubModuleView must refresh leakSecuritySnapshot on probeState/config updates")
 
         // 5. LeadingIndicatorSlot, Coyote-time Help Popover (PopoverHoverPhase), HimalayaSheetChrome, Reduce Motion
-        #expect(leakCode.contains("LeadingIndicatorSlot("), "Open Sanctuary must use LeadingIndicatorSlot for fixed-slot confirmation/spinner")
-        #expect(leakCode.contains("HimalayaHelpPopoverTrigger("), "Open Sanctuary must use HimalayaHelpPopoverTrigger")
+        #expect(leakCode.contains("LeadingIndicatorSlot("), "Leak Security must use LeadingIndicatorSlot for fixed-slot confirmation/spinner")
+        #expect(leakCode.contains("HimalayaHelpPopoverTrigger("), "Leak Security must use HimalayaHelpPopoverTrigger")
         #expect(explainerSource.contains("PopoverHoverPhase"), "HimalayaHelpPopoverTrigger must be backed by PopoverHoverPhase coyote time")
         #expect(leakCode.contains("HimalayaSheetChrome("), "Diagnostics sheet must adopt HimalayaSheetChrome")
-        #expect(leakCode.contains("accessibilityReduceMotion"), "Open Sanctuary must honor accessibilityReduceMotion")
-        #expect(leakCode.contains("HimalayaHaptics"), "Open Sanctuary interactions must trigger HimalayaHaptics")
+        #expect(leakCode.contains("accessibilityReduceMotion"), "Leak Security must honor accessibilityReduceMotion")
+        #expect(leakCode.contains("HimalayaHaptics"), "Leak Security interactions must trigger HimalayaHaptics")
 
-        // 6. Icon-only buttons must expose BOTH .help and .accessibilityLabel
+        // 6. Icon-only buttons & inline diagnostics link must expose BOTH .help and .accessibilityLabel
         let iconBtnBlock = try #require(
             structBlock(named: "private struct SanctuaryGhostIconButton", in: leakSource),
             "Anti-false-green: SanctuaryGhostIconButton must exist"
         )
         #expect(iconBtnBlock.contains(".help("), "SanctuaryGhostIconButton must set .help(...)")
         #expect(iconBtnBlock.contains(".accessibilityLabel("), "SanctuaryGhostIconButton must set .accessibilityLabel(...)")
+
+        let diagLinkBlock = try #require(
+            structBlock(named: "private struct SanctuaryDiagnosticsLinkButton", in: leakSource),
+            "Anti-false-green: SanctuaryDiagnosticsLinkButton must exist"
+        )
+        #expect(diagLinkBlock.contains(".help("), "SanctuaryDiagnosticsLinkButton must set .help(...)")
+        #expect(diagLinkBlock.contains(".accessibilityLabel("), "SanctuaryDiagnosticsLinkButton must set .accessibilityLabel(...)")
+        #expect(diagLinkBlock.contains("HimalayaFocusRing("), "SanctuaryDiagnosticsLinkButton must pair focusEffectDisabled with HimalayaFocusRing")
 
         // 7. Zero emoji scalars in LeakSecurityUIMachine.swift as well
         var emojiViolations: [String] = []

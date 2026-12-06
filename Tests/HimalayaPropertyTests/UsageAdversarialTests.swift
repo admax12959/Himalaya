@@ -402,6 +402,33 @@ struct UsageAdversarialTests {
                         + direct.finOps.cacheReadUSD
                         + direct.finOps.cacheWriteUSD == direct.totalCostUSD
                 )
+                #expect(direct.costAnatomy.totalCostUSD == direct.totalCostUSD)
+                #expect(
+                    direct.costAnatomy.freshInputCostUSD
+                        + direct.costAnatomy.cacheReadCostUSD
+                        + direct.costAnatomy.cacheWriteCostUSD
+                        + direct.costAnatomy.outputCostUSD == direct.totalCostUSD
+                )
+                #expect(direct.costAnatomy.freshInputTokens == direct.totalInputTokens)
+                #expect(direct.costAnatomy.cacheReadTokens == direct.totalCacheReadTokens)
+                #expect(direct.costAnatomy.cacheWriteTokens == direct.totalCacheWriteTokens)
+                #expect(direct.costAnatomy.outputTokens == direct.totalOutputTokens)
+                #expect(direct.costAnatomy.thinkingTokens == direct.totalThinkingTokens)
+                for session in direct.sessionTrees {
+                    #expect(session.costAnatomy.totalCostUSD == session.totalCostUSD)
+                    #expect(
+                        session.costAnatomy.freshInputCostUSD
+                            + session.costAnatomy.cacheReadCostUSD
+                            + session.costAnatomy.cacheWriteCostUSD
+                            + session.costAnatomy.outputCostUSD == session.totalCostUSD
+                    )
+                    #expect(session.freshInputTokens == session.costAnatomy.freshInputTokens)
+                    #expect(session.cacheWriteTokens == session.costAnatomy.cacheWriteTokens)
+                    #expect(session.thinkingTokens == session.totalThinkingTokens)
+                    #expect(session.modelBreakdown.reduce(0) { $0 + $1.requestCount } == session.requestCount)
+                    #expect(session.modelBreakdown.reduce(Int64(0)) { $0 + $1.totalTokens } == session.totalTokens)
+                    #expect(session.modelBreakdown.reduce(Decimal.zero) { $0 + $1.estimatedCostUSD } == session.totalCostUSD)
+                }
                 for pt in direct.sessionScatterPoints {
                     #expect(pt.totalCostUSD.isFinite && pt.totalCostUSD >= 0)
                     if let rate = pt.blendedUSDPerMillionTokens { #expect(rate.isFinite && rate >= 0) }
@@ -517,6 +544,18 @@ struct UsageAdversarialTests {
                 + all.finOps.cacheReadUSD
                 + all.finOps.cacheWriteUSD == all.totalCostUSD
         )
+        #expect(all.costAnatomy.totalCostUSD == all.totalCostUSD)
+        #expect(
+            all.costAnatomy.freshInputCostUSD
+                + all.costAnatomy.cacheReadCostUSD
+                + all.costAnatomy.cacheWriteCostUSD
+                + all.costAnatomy.outputCostUSD == all.totalCostUSD
+        )
+        #expect(all.sessionTrees.reduce(Decimal.zero) { $0 + $1.costAnatomy.totalCostUSD } == all.totalCostUSD)
+        for session in all.sessionTrees {
+            #expect(session.costAnatomy.totalCostUSD == session.totalCostUSD)
+            #expect(session.modelBreakdown.reduce(Decimal.zero) { $0 + $1.estimatedCostUSD } == session.totalCostUSD)
+        }
 
         // Zero NaN/Inf across scatter & ratios
         for pt in all.sessionScatterPoints {
@@ -652,13 +691,13 @@ struct UsageAdversarialTests {
         )
         #expect(snap.finOps.cacheNetSavingsUSD < 0)
 
-        // 1. Strict RFC 4180 parse of Requests CSV (32 columns per row)
+        // 1. Strict RFC 4180 parse of Requests CSV (35 columns per row with H-PATE v2 speed columns)
         let reqDoc = try UsageExporter.export(snapshot: snap, scope: .requests, format: .csv)
         let reqRows = try Self.parseRFC4180CSV(reqDoc.data)
         #expect(reqRows.count == snap.requests.count + 1)
-        let reqTextCols = [0, 3, 4, 5, 6, 7, 8, 30, 31]
+        let reqTextCols = [0, 3, 4, 5, 6, 7, 8, 31, 32, 33, 34]
         for (rIdx, row) in reqRows.enumerated() {
-            #expect(row.count == 32, "Requests CSV row \(rIdx) expected 32 cols, got \(row.count)")
+            #expect(row.count == 35, "Requests CSV row \(rIdx) expected 35 cols, got \(row.count)")
             if rIdx > 0 {
                 for col in reqTextCols {
                     #expect(!Self.isActiveSpreadsheetFormula(row[col]), "Active formula leaked in requests row \(rIdx) col \(col): \(row[col].prefix(40))")

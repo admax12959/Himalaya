@@ -41,8 +41,16 @@ public enum UsageSessionSortKey: String, Sendable, Equatable, Hashable, Codable,
     public var id: String { rawValue }
 }
 
-/// Mutually exclusive inspection sheet target for the Usage workspace.
-/// Simultaneous session + request sheet presentation is compile-time impossible.
+/// Top-steps ranking lens inside the full-width in-page Session Detail view.
+public enum UsageSessionTopStepSort: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case costDescending
+    case promptDescending
+
+    public var id: String { rawValue }
+}
+
+/// Mutually exclusive inspection target projection for backward compatibility.
+/// Simultaneous session + request inspection is compile-time impossible.
 public enum UsageInspectionTarget: Sendable, Equatable, Hashable, Identifiable {
     case session(rootConversationID: String)
     case request(turnKey: TurnKey)
@@ -67,6 +75,74 @@ public enum UsageInspectionTarget: Sendable, Equatable, Hashable, Identifiable {
     }
 }
 
+/// Explicit total in-page push navigation route for the Usage workspace (zero modal popups).
+/// Single-row top-step expansion (`expandedStepID`) and actor filter (`selectedActorID`) are
+/// structurally scoped to `.sessionDetail` so dangling or multi-row state is compile-time impossible.
+public enum UsageDetailRoute: Sendable, Equatable, Hashable {
+    case root
+    case sessionDetail(
+        rootConversationID: String,
+        returnTab: UsageViewTab,
+        selectedActorID: String?,
+        topStepsSort: UsageSessionTopStepSort,
+        expandedStepID: String?
+    )
+    case requestDetail(
+        turnKey: TurnKey,
+        returnTab: UsageViewTab
+    )
+
+    public var isRoot: Bool {
+        if case .root = self { return true }
+        return false
+    }
+
+    public var sessionID: String? {
+        if case .sessionDetail(let rootID, _, _, _, _) = self { return rootID }
+        return nil
+    }
+
+    public var requestKey: TurnKey? {
+        if case .requestDetail(let key, _) = self { return key }
+        return nil
+    }
+
+    public var returnTab: UsageViewTab? {
+        switch self {
+        case .root:
+            return nil
+        case .sessionDetail(_, let tab, _, _, _), .requestDetail(_, let tab):
+            return tab
+        }
+    }
+
+    public var selectedActorID: String? {
+        if case .sessionDetail(_, _, let actorID, _, _) = self { return actorID }
+        return nil
+    }
+
+    public var topStepsSort: UsageSessionTopStepSort {
+        if case .sessionDetail(_, _, _, let sort, _) = self { return sort }
+        return .costDescending
+    }
+
+    public var expandedStepID: String? {
+        if case .sessionDetail(_, _, _, _, let stepID) = self { return stepID }
+        return nil
+    }
+
+    public var inspectionTarget: UsageInspectionTarget? {
+        switch self {
+        case .root:
+            return nil
+        case .sessionDetail(let rootID, _, _, _, _):
+            return .session(rootConversationID: rootID)
+        case .requestDetail(let key, _):
+            return .request(turnKey: key)
+        }
+    }
+}
+
 /// Explicit workspace filter state for the Usage Sessions tab (zero loose optional ID/name pairs).
 public enum UsageWorkspaceFilterState: Sendable, Equatable, Hashable {
     case all
@@ -88,7 +164,7 @@ public enum UsageWorkspaceFilterState: Sendable, Equatable, Hashable {
 }
 
 /// Pure total finite state machine owning all Usage workspace navigation, filtering,
-/// tree expansion, and mutually-exclusive sheet inspection state.
+/// tree expansion, and in-page push detail navigation (zero modal popups).
 public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
     public enum Event: Sendable, Equatable, Hashable {
         case selectTab(UsageViewTab)
@@ -98,12 +174,20 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
         case clearWorkspaceFilter
         case selectSessionSort(UsageSessionSortKey)
         case toggleSessionExpanded(rootConversationID: String)
+        case pushSessionDetail(rootConversationID: String)
+        case pushRequestDetail(turnKey: TurnKey)
+        case popDetail
+        case selectDetailActorFilter(String?)
+        case selectDetailTopStepSort(UsageSessionTopStepSort)
+        case toggleDetailExpandedStep(String)
         case openInspection(UsageInspectionTarget)
         case dismissInspection
         case reconcileSnapshot(
             validWorkspaceIDs: Set<String>,
             validSessionIDs: Set<String>,
             validRequestKeys: Set<TurnKey>,
+            validDetailActorIDs: Set<String> = [],
+            validDetailStepIDs: Set<String> = [],
             workspaceDisplayNames: [String: String] = [:]
         )
     }
@@ -113,8 +197,13 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
     public private(set) var activityViewMode: UsageActivityViewMode
     public private(set) var workspaceFilter: UsageWorkspaceFilterState
     public private(set) var sessionSort: UsageSessionSortKey
-    public private(set) var inspectionTarget: UsageInspectionTarget?
+    public private(set) var detailRoute: UsageDetailRoute
     public private(set) var expandedSessionIDs: Set<String>
+
+    /// Pure projection of `detailRoute` for legacy callers/assertions.
+    public var inspectionTarget: UsageInspectionTarget? {
+        detailRoute.inspectionTarget
+    }
 
     public init(
         activeTab: UsageViewTab = .overview,
@@ -122,7 +211,7 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
         activityViewMode: UsageActivityViewMode = .weekdayHour,
         workspaceFilter: UsageWorkspaceFilterState = .all,
         sessionSort: UsageSessionSortKey = .costDescending,
-        inspectionTarget: UsageInspectionTarget? = nil,
+        detailRoute: UsageDetailRoute = .root,
         expandedSessionIDs: Set<String> = []
     ) {
         self.activeTab = activeTab
@@ -130,8 +219,42 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
         self.activityViewMode = activityViewMode
         self.workspaceFilter = workspaceFilter
         self.sessionSort = sessionSort
-        self.inspectionTarget = inspectionTarget
+        self.detailRoute = detailRoute
         self.expandedSessionIDs = expandedSessionIDs
+    }
+
+    public init(
+        activeTab: UsageViewTab = .overview,
+        attributionLens: UsageAttributionLens = .workspaces,
+        activityViewMode: UsageActivityViewMode = .weekdayHour,
+        workspaceFilter: UsageWorkspaceFilterState = .all,
+        sessionSort: UsageSessionSortKey = .costDescending,
+        inspectionTarget: UsageInspectionTarget?,
+        expandedSessionIDs: Set<String> = []
+    ) {
+        let route: UsageDetailRoute = switch inspectionTarget {
+        case .none:
+            .root
+        case .session(let rootID):
+            .sessionDetail(
+                rootConversationID: rootID,
+                returnTab: activeTab,
+                selectedActorID: nil,
+                topStepsSort: .costDescending,
+                expandedStepID: nil
+            )
+        case .request(let key):
+            .requestDetail(turnKey: key, returnTab: activeTab)
+        }
+        self.init(
+            activeTab: activeTab,
+            attributionLens: attributionLens,
+            activityViewMode: activityViewMode,
+            workspaceFilter: workspaceFilter,
+            sessionSort: sessionSort,
+            detailRoute: route,
+            expandedSessionIDs: expandedSessionIDs
+        )
     }
 
     public mutating func transition(_ event: Event) {
@@ -143,6 +266,7 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
         switch event {
         case .selectTab(let tab):
             next.activeTab = tab
+            next.detailRoute = .root
 
         case .selectAttributionLens(let lens):
             next.attributionLens = lens
@@ -153,6 +277,7 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
         case .drillIntoWorkspace(let id, let displayName):
             next.workspaceFilter = .workspace(id: id, displayName: displayName)
             next.activeTab = .sessions
+            next.detailRoute = .root
 
         case .clearWorkspaceFilter:
             next.workspaceFilter = .all
@@ -167,16 +292,78 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
                 next.expandedSessionIDs.insert(rootID)
             }
 
+        case .pushSessionDetail(let rootID):
+            let returnTab = state.detailRoute.returnTab ?? state.activeTab
+            next.detailRoute = .sessionDetail(
+                rootConversationID: rootID,
+                returnTab: returnTab,
+                selectedActorID: nil,
+                topStepsSort: .costDescending,
+                expandedStepID: nil
+            )
+
+        case .pushRequestDetail(let key):
+            let returnTab = state.detailRoute.returnTab ?? state.activeTab
+            next.detailRoute = .requestDetail(turnKey: key, returnTab: returnTab)
+
+        case .popDetail:
+            if let returnTab = state.detailRoute.returnTab {
+                next.activeTab = returnTab
+            }
+            next.detailRoute = .root
+
+        case .selectDetailActorFilter(let actorID):
+            if case .sessionDetail(let rootID, let returnTab, let currentActor, let sort, let expandedStep) = state.detailRoute {
+                let nextExpanded = (currentActor == actorID) ? expandedStep : nil
+                next.detailRoute = .sessionDetail(
+                    rootConversationID: rootID,
+                    returnTab: returnTab,
+                    selectedActorID: actorID,
+                    topStepsSort: sort,
+                    expandedStepID: nextExpanded
+                )
+            }
+
+        case .selectDetailTopStepSort(let sort):
+            if case .sessionDetail(let rootID, let returnTab, let actorID, _, let expandedStep) = state.detailRoute {
+                next.detailRoute = .sessionDetail(
+                    rootConversationID: rootID,
+                    returnTab: returnTab,
+                    selectedActorID: actorID,
+                    topStepsSort: sort,
+                    expandedStepID: expandedStep
+                )
+            }
+
+        case .toggleDetailExpandedStep(let stepID):
+            if case .sessionDetail(let rootID, let returnTab, let actorID, let sort, let currentExpanded) = state.detailRoute {
+                let nextExpanded: String? = (currentExpanded == stepID) ? nil : stepID
+                next.detailRoute = .sessionDetail(
+                    rootConversationID: rootID,
+                    returnTab: returnTab,
+                    selectedActorID: actorID,
+                    topStepsSort: sort,
+                    expandedStepID: nextExpanded
+                )
+            }
+
         case .openInspection(let target):
-            next.inspectionTarget = target
+            switch target {
+            case .session(let rootID):
+                return Self.next(from: state, on: .pushSessionDetail(rootConversationID: rootID))
+            case .request(let key):
+                return Self.next(from: state, on: .pushRequestDetail(turnKey: key))
+            }
 
         case .dismissInspection:
-            next.inspectionTarget = nil
+            return Self.next(from: state, on: .popDetail)
 
         case .reconcileSnapshot(
             let validWorkspaceIDs,
             let validSessionIDs,
             let validRequestKeys,
+            let validDetailActorIDs,
+            let validDetailStepIDs,
             let workspaceDisplayNames
         ):
             if case .workspace(let id, let existingName) = next.workspaceFilter {
@@ -187,16 +374,38 @@ public struct UsageNavigationMachine: Sendable, Equatable, Hashable {
                 }
             }
 
-            if let target = next.inspectionTarget {
-                switch target {
-                case .session(let rootID):
-                    if !validSessionIDs.contains(rootID) {
-                        next.inspectionTarget = nil
+            switch next.detailRoute {
+            case .root:
+                break
+
+            case .sessionDetail(let rootID, let returnTab, let actorID, let sort, let expandedStep):
+                if !validSessionIDs.contains(rootID) {
+                    next.activeTab = returnTab
+                    next.detailRoute = .root
+                } else {
+                    let reconciledActor: String? = if let actorID, validDetailActorIDs.contains(actorID) {
+                        actorID
+                    } else {
+                        nil
                     }
-                case .request(let key):
-                    if !validRequestKeys.contains(key) {
-                        next.inspectionTarget = nil
+                    let reconciledStep: String? = if let expandedStep, validDetailStepIDs.contains(expandedStep) {
+                        expandedStep
+                    } else {
+                        nil
                     }
+                    next.detailRoute = .sessionDetail(
+                        rootConversationID: rootID,
+                        returnTab: returnTab,
+                        selectedActorID: reconciledActor,
+                        topStepsSort: sort,
+                        expandedStepID: reconciledStep
+                    )
+                }
+
+            case .requestDetail(let key, let returnTab):
+                if !validRequestKeys.contains(key) {
+                    next.activeTab = returnTab
+                    next.detailRoute = .root
                 }
             }
 
@@ -486,6 +695,96 @@ public enum UsageCompactRowLayoutMachine: Sendable, Equatable, Hashable {
             return width < (breakpoint - hysteresisHalfBand) ? .compact : .regular
         case .compact:
             return width >= (breakpoint + hysteresisHalfBand) ? .regular : .compact
+        }
+    }
+}
+
+/// Explicit 3-state hysteresis layout FSM for the 4-bucket Cost Anatomy legend (`>=700pt` 4 columns, `<700pt` 2×2 grid).
+public enum UsageCostAnatomyLegendLayoutMachine: Sendable, Equatable, Hashable {
+    case unmeasured
+    case twoByTwo
+    case fourColumns
+
+    public static let breakpoint: Double = 700.0
+    public static let hysteresisHalfBand: Double = 7.0
+
+    public var isFourColumns: Bool {
+        self == .fourColumns
+    }
+
+    public mutating func transition(width: Double) {
+        self = Self.next(from: self, width: width)
+    }
+
+    public static func next(from state: UsageCostAnatomyLegendLayoutMachine, width: Double) -> UsageCostAnatomyLegendLayoutMachine {
+        guard width.isFinite, width > 0 else { return state }
+        switch state {
+        case .unmeasured:
+            return width < breakpoint ? .twoByTwo : .fourColumns
+        case .fourColumns:
+            return width < (breakpoint - hysteresisHalfBand) ? .twoByTwo : .fourColumns
+        case .twoByTwo:
+            return width >= (breakpoint + hysteresisHalfBand) ? .fourColumns : .twoByTwo
+        }
+    }
+}
+
+/// Explicit 3-state hysteresis layout FSM for the Hero 4-tile grid (`<440pt` 2×2 vs `>=440pt` 4 columns).
+public enum UsageHeroGridLayoutMachine: Sendable, Equatable, Hashable {
+    case unmeasured
+    case twoByTwo
+    case fourColumns
+
+    public static let breakpoint: Double = 440.0
+    public static let hysteresisHalfBand: Double = 7.0
+
+    public var isTwoByTwo: Bool {
+        self == .twoByTwo
+    }
+
+    public mutating func transition(width: Double) {
+        self = Self.next(from: self, width: width)
+    }
+
+    public static func next(from state: UsageHeroGridLayoutMachine, width: Double) -> UsageHeroGridLayoutMachine {
+        guard width.isFinite, width > 0 else { return state }
+        switch state {
+        case .unmeasured:
+            return width < breakpoint ? .twoByTwo : .fourColumns
+        case .fourColumns:
+            return width < (breakpoint - hysteresisHalfBand) ? .twoByTwo : .fourColumns
+        case .twoByTwo:
+            return width >= (breakpoint + hysteresisHalfBand) ? .fourColumns : .twoByTwo
+        }
+    }
+}
+
+/// Explicit 3-state hysteresis layout FSM for the top Usage time-range + pricing control bar (`<560pt` 2 rows vs `>=560pt` 1 row).
+public enum UsageControlBarLayoutMachine: Sendable, Equatable, Hashable {
+    case unmeasured
+    case twoRows
+    case singleRow
+
+    public static let breakpoint: Double = 560.0
+    public static let hysteresisHalfBand: Double = 7.0
+
+    public var isTwoRows: Bool {
+        self == .twoRows
+    }
+
+    public mutating func transition(width: Double) {
+        self = Self.next(from: self, width: width)
+    }
+
+    public static func next(from state: UsageControlBarLayoutMachine, width: Double) -> UsageControlBarLayoutMachine {
+        guard width.isFinite, width > 0 else { return state }
+        switch state {
+        case .unmeasured:
+            return width < breakpoint ? .twoRows : .singleRow
+        case .singleRow:
+            return width < (breakpoint - hysteresisHalfBand) ? .twoRows : .singleRow
+        case .twoRows:
+            return width >= (breakpoint + hysteresisHalfBand) ? .singleRow : .twoRows
         }
     }
 }

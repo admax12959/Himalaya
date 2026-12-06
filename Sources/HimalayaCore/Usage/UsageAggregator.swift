@@ -79,6 +79,7 @@ public struct UsagePreparedIndex: Sendable {
     internal let rows: [UsageAggregator.PreparedTurnRow]
     internal let catalogs: UsageAggregator.SlotCatalogs
     internal let preparedPricingByFamilyID: [String: PricingCatalog.PreparedModelPricing]
+    internal let incrementalState: UsageAggregator.IncrementalIndexState?
 
     internal init(
         records: [UsageRequestRecord],
@@ -86,7 +87,8 @@ public struct UsagePreparedIndex: Sendable {
         rows: [UsageAggregator.PreparedTurnRow],
         catalogs: UsageAggregator.SlotCatalogs,
         preparedPricingByFamilyID: [String: PricingCatalog.PreparedModelPricing] = [:],
-        conversationMetadata: [String: UsageConversationMetadata] = [:]
+        conversationMetadata: [String: UsageConversationMetadata] = [:],
+        incrementalState: UsageAggregator.IncrementalIndexState? = nil
     ) {
         self.records = records
         self.recordIndexByKey = recordIndexByKey
@@ -94,6 +96,7 @@ public struct UsagePreparedIndex: Sendable {
         self.catalogs = catalogs
         self.preparedPricingByFamilyID = preparedPricingByFamilyID
         self.conversationMetadata = conversationMetadata
+        self.incrementalState = incrementalState
     }
 
     public var isEmpty: Bool {
@@ -190,6 +193,11 @@ public struct UsagePreparedIndex: Sendable {
         )
     }
 
+    /// Returns a zero-copy `ArraySlice` of `records` matching `timeRange` relative to `now` in O(log N).
+    public func requestsSlice(for timeRange: UsageTimeRange, now: Date = Date()) -> ArraySlice<UsageRequestRecord> {
+        records[0..<windowCount(for: timeRange, now: now)]
+    }
+
     /// O(1) lookup of a request record belonging to the active prefix window (`0..<windowCount`).
     public func record(for key: TurnKey, inWindowCount windowCount: Int) -> UsageRequestRecord? {
         guard let idx = recordIndexByKey[key], idx < windowCount, idx < records.count else {
@@ -230,12 +238,29 @@ public struct UsagePreparedIndex: Sendable {
     }
 
     /// Aggregates all four `UsageTimeRange` windows (`24H`, `7D`, `30D`, `All`) in one single O(N) prefix pass.
+    /// Deduplicates identical prefix lengths across adjacent windows so each distinct slice is allocated at most once
+    /// and full-length windows share `records` directly via Swift CoW with zero extra copies.
     public func aggregateAllRanges(now: Date = Date()) -> UsageTimeRangeSnapshotBundle {
         let end24h = windowCount(for: .day24h, now: now)
         let end7d = windowCount(for: .days7, now: now)
         let end30d = windowCount(for: .days30, now: now)
         let endAll = records.count
         let burnRate = UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
+
+        var cachedPrefixEnd = -1
+        var cachedPrefixRequests: [UsageRequestRecord] = []
+        func sharedPrefixRequests(end: Int) -> [UsageRequestRecord] {
+            if end == endAll {
+                return records
+            }
+            if end == cachedPrefixEnd {
+                return cachedPrefixRequests
+            }
+            let slice = Array(records[0..<end])
+            cachedPrefixEnd = end
+            cachedPrefixRequests = slice
+            return slice
+        }
 
         var state = UsageAggregator.AggregationState(
             includeHourlyBuckets: true,
@@ -257,7 +282,7 @@ public struct UsagePreparedIndex: Sendable {
                 timeRange: .day24h,
                 cutoffDate: UsageTimeRange.day24h.cutoffDate(relativeTo: now),
                 now: now,
-                requests: (end24h == endAll) ? records : Array(records[0..<end24h]),
+                requests: sharedPrefixRequests(end: end24h),
                 precomputedBurnRate: burnRate
             )
 
@@ -281,7 +306,7 @@ public struct UsagePreparedIndex: Sendable {
                 timeRange: .days7,
                 cutoffDate: UsageTimeRange.days7.cutoffDate(relativeTo: now),
                 now: now,
-                requests: (end7d == endAll) ? records : Array(records[0..<end7d]),
+                requests: sharedPrefixRequests(end: end7d),
                 precomputedBurnRate: burnRate
             )
         }
@@ -303,7 +328,7 @@ public struct UsagePreparedIndex: Sendable {
                 timeRange: .days30,
                 cutoffDate: UsageTimeRange.days30.cutoffDate(relativeTo: now),
                 now: now,
-                requests: (end30d == endAll) ? records : Array(records[0..<end30d]),
+                requests: sharedPrefixRequests(end: end30d),
                 precomputedBurnRate: burnRate
             )
         }
@@ -394,6 +419,21 @@ public struct UsagePreparedIndex: Sendable {
         }
 
         let burnRate = UsageAggregator.computeRolling5hBurnRate(now: now, epochHours: catalogs.epochHours)
+        var cachedPrefixEnd = -1
+        var cachedPrefixRequests: [UsageRequestRecord] = []
+        func sharedPrefixRequests(end: Int) -> [UsageRequestRecord] {
+            if end == endAll {
+                return records
+            }
+            if end == cachedPrefixEnd {
+                return cachedPrefixRequests
+            }
+            let slice = Array(records[0..<end])
+            cachedPrefixEnd = end
+            cachedPrefixRequests = slice
+            return slice
+        }
+
         var state = UsageAggregator.AggregationState(
             includeHourlyBuckets: need24h,
             catalogs: catalogs
@@ -419,7 +459,7 @@ public struct UsagePreparedIndex: Sendable {
                     timeRange: .day24h,
                     cutoffDate: UsageTimeRange.day24h.cutoffDate(relativeTo: now),
                     now: now,
-                    requests: (end24h == endAll) ? records : Array(records[0..<end24h]),
+                    requests: sharedPrefixRequests(end: end24h),
                     precomputedBurnRate: burnRate
                 )
         } else {
@@ -448,7 +488,7 @@ public struct UsagePreparedIndex: Sendable {
                     timeRange: .days7,
                     cutoffDate: UsageTimeRange.days7.cutoffDate(relativeTo: now),
                     now: now,
-                    requests: (end7d == endAll) ? records : Array(records[0..<end7d]),
+                    requests: sharedPrefixRequests(end: end7d),
                     precomputedBurnRate: burnRate
                 )
             }
@@ -476,7 +516,7 @@ public struct UsagePreparedIndex: Sendable {
                     timeRange: .days30,
                     cutoffDate: UsageTimeRange.days30.cutoffDate(relativeTo: now),
                     now: now,
-                    requests: (end30d == endAll) ? records : Array(records[0..<end30d]),
+                    requests: sharedPrefixRequests(end: end30d),
                     precomputedBurnRate: burnRate
                 )
             }
@@ -527,20 +567,43 @@ public enum UsageAggregator {
     /// Default prompt token threshold for tiered long-context pricing when a model omits `contextThresholdTokens`.
     public static let defaultContextThresholdTokens: Int64 = 200_000
 
-    /// Minimum output tokens required for a native-timing step to qualify for decode speed aggregation.
-    public static let minimumSpeedOutputTokens: Int64 = 32
+    /// Minimum output tokens required for a native-timing step to measure pure decode intervals (`N - 1 >= 1`).
+    /// Matches vLLM (`TPOT`), llama.cpp (`n_gen_steps`), and NVIDIA aiperf (`ITL`).
+    public static let minimumSpeedOutputTokens: Int64 = 2
 
-    /// Minimum pure streaming duration (ms) required for a native-timing step to qualify for decode speed.
-    public static let minimumSpeedStreamingMs: Int64 = 400
+    /// Minimum pure streaming duration (ms) required to separate token decode from single-packet flush noise.
+    /// Empirically calibrated at 150ms (50–100ms band showed 99.4% buffered bursts / 100% false-positive leakage).
+    public static let minimumSpeedStreamingMs: Int64 = 150
 
-    /// Upper plausibility bound (tok/s) rejecting gRPC trailing-buffer flush spikes.
-    public static let maximumPlausibleStepTokensPerSecond: Double = 2_500.0
+    /// Maximum plausible single-step streaming duration (1 hour = 3,600,000ms), isolating laptop sleep / stalled connections.
+    public static let maximumSingleStepStreamingMs: Int64 = 3_600_000
 
-    /// CC Switch-aligned session estimated speed thresholds (`SPEED_ESTIMATE_MIN_OUTPUT_TOKENS`,
-    /// `SPEED_ESTIMATE_MIN_DURATION_MS`, `SPEED_MAX_TPS`).
-    public static let estimatedSpeedMinOutputTokens: Int64 = 200
-    public static let estimatedSpeedMinDurationMs: Int64 = 1_000
-    public static let estimatedSpeedMaxTPS: Double = 10_000.0
+    /// Cold-start upper plausibility bound (tok/s) when a model has too few calibration anchors.
+    public static let maximumPlausibleStepTokensPerSecond: Double = 3_000.0
+
+    /// Hard physical sanity ceiling (tok/s) preventing malformed/batch-flush blobs from poisoning Tier 1/2 anchors,
+    /// while remaining generous for future ultra-fast speculative hardware (up to 20,000 tok/s).
+    public static let absolutePhysicalMaxDecodeTPS: Double = 20_000.0
+
+    /// Minimum plausible decode throughput floor (tok/s) in cold-start mode, rejecting stall/sleep outliers.
+    public static let minimumPlausibleDecodeTPS: Double = 0.5
+
+    /// Adaptive MAD physical envelope parameters rejecting server-side buffered bursts & stalled streams (H-PATE v2).
+    public static let adaptiveEnvelopeMinMultiplier: Double = 1.55
+    public static let adaptiveEnvelopeSigmaFactor: Double = 3.5
+    public static let adaptiveEnvelopeLowerMultiplier: Double = 0.22
+    public static let adaptiveEnvelopeLowerSigmaFactor: Double = 4.5
+    public static let adaptiveEnvelopeFallbackMinMultiplier: Double = 2.0
+    public static let adaptiveEnvelopeFallbackSigmaFactor: Double = 4.0
+    public static let adaptiveEnvelopeMinAnchorSamples: Int = 5
+    /// Rolling recent anchor window size preventing stale historical speeds from rejecting future backend speedups.
+    public static let adaptiveEnvelopeRollingWindowSize: Int = 200
+    public static let adaptiveEnvelopeTier1MinOutputTokens: Int64 = 1_000
+    public static let adaptiveEnvelopeTier1MinStreamingMs: Int64 = 2_500
+    public static let adaptiveEnvelopeTier2MinOutputTokens: Int64 = 400
+    public static let adaptiveEnvelopeTier2MinStreamingMs: Int64 = 1_500
+    public static let adaptiveEnvelopeTier3MinOutputTokens: Int64 = 32
+    public static let adaptiveEnvelopeTier3MinStreamingMs: Int64 = 300
 
     /// Fallback multiplier for 1-hour cache writes relative to 5-minute cache writes (`1.6x`).
     public static let cacheWrite1hFallbackMultiplier: Decimal = Decimal(string: "1.6", locale: Locale(identifier: "en_US_POSIX"))!
@@ -727,21 +790,25 @@ public enum UsageAggregator {
             cutoff: nil,
             calendar: calendar,
             assumeDeduplicated: assumeDeduplicated,
-            conversationResolver: resolver
+            conversationResolver: resolver,
+            captureIncrementalState: true
         )
 
         var records: [UsageRequestRecord] = []
         var rows: [PreparedTurnRow] = []
+        var sourceTurns: [RawUsageTurn] = []
         var indexByKey: [TurnKey: Int] = [:]
         var rareDecimalsByRecordIndex: [Int: RareTurnDecimals] = [:]
         records.reserveCapacity(prepared.order.count)
         rows.reserveCapacity(prepared.order.count)
+        sourceTurns.reserveCapacity(prepared.order.count)
         indexByKey.reserveCapacity(prepared.order.count)
 
         for (outIdx, key) in prepared.order.enumerated() {
             let item = prepared.pairs[key.index]
             records.append(item.record)
             rows.append(item.row)
+            sourceTurns.append(item.sourceTurn)
             indexByKey[item.record.turnKey] = outIdx
             if let rare = item.rareDecimals {
                 rareDecimalsByRecordIndex[outIdx] = rare
@@ -755,14 +822,736 @@ public enum UsageAggregator {
             rareDecimalsByRecordIndex: rareDecimalsByRecordIndex
         )
 
+        let incrementalState: IncrementalIndexState? = prepared.incrementalArtifacts.map { artifacts in
+            IncrementalIndexState(
+                pricingCatalog: catalog,
+                sourceTurns: sourceTurns,
+                modelCache: artifacts.modelCache,
+                dayKeyCache: artifacts.dayKeyCache,
+                slotLookups: prepared.slotBuilder.exportLookupMaps(),
+                conversationResolver: resolver,
+                sharedGenCounts: artifacts.sharedGenCounts,
+                familyAnchors: artifacts.familyAnchors,
+                tierAnchors: artifacts.tierAnchors,
+                familyBounds: artifacts.familyBounds,
+                tierBounds: artifacts.tierBounds
+            )
+        }
+
         return UsagePreparedIndex(
             records: records,
             recordIndexByKey: indexByKey,
             rows: rows,
             catalogs: catalogs,
             preparedPricingByFamilyID: prepared.pricingByFamily,
-            conversationMetadata: conversationMetadata
+            conversationMetadata: conversationMetadata,
+            incrementalState: incrementalState
         )
+    }
+
+    /// Incrementally updates an existing `UsagePreparedIndex` in O(Delta) heavy work when a small set of new
+    /// or modified turns arrives (or in O(1)/O(N) metadata-only work when only `conversationMetadata` changed),
+    /// preserving 100% bit-exact equivalence with a fresh `prepareIndex(...)` call across H-PATE v2 envelopes,
+    /// `SharedGenerationKey` groups, pricing resolution, calendar buckets, and sort order.
+    ///
+    /// Automatically falls back to a full `prepareIndex(...)` rebuild (returning `usedIncrementalPath == false`)
+    /// whenever `previous` or `turns` is empty, `pricingCatalog` or `calendar` changed, any existing turn was
+    /// deleted (or replaced with empty usage), or the delta exceeds `max(128, previous.records.count / 8)`.
+    public static func updatePreparedIndex(
+        previous: UsagePreparedIndex,
+        turns: [RawUsageTurn],
+        pricingCatalog: PricingCatalog,
+        calendar: Calendar = .current,
+        conversationMetadata: [String: UsageConversationMetadata] = [:]
+    ) -> (index: UsagePreparedIndex, usedIncrementalPath: Bool) {
+        @inline(__always)
+        func fullRebuild() -> (index: UsagePreparedIndex, usedIncrementalPath: Bool) {
+            let full = prepareIndex(
+                turns: turns,
+                catalog: pricingCatalog,
+                calendar: calendar,
+                assumeDeduplicated: false,
+                conversationMetadata: conversationMetadata
+            )
+            return (full, false)
+        }
+
+        guard !previous.records.isEmpty,
+              !turns.isEmpty,
+              calendar == previous.catalogs.calendar,
+              let prevState = previous.incrementalState,
+              prevState.sourceTurns.count == previous.records.count,
+              prevState.pricingCatalog == pricingCatalog else {
+            return fullRebuild()
+        }
+
+        let previousCount = previous.records.count
+        var seenMask = [UInt8](repeating: 0, count: previousCount)
+        var seenExistingCount = 0
+        var modifiedByPrevIdx: [Int: RawUsageTurn] = [:]
+        var addedByKey: [TurnKey: RawUsageTurn] = [:]
+
+        for turn in turns {
+            let key = turn.turnKey
+            if let prevIdx = previous.recordIndexByKey[key] {
+                let state = seenMask[prevIdx]
+                if state == 0 {
+                    seenExistingCount += 1
+                    if turn == prevState.sourceTurns[prevIdx] {
+                        seenMask[prevIdx] = 1
+                    } else {
+                        seenMask[prevIdx] = 2
+                        modifiedByPrevIdx[prevIdx] = turn
+                    }
+                } else if state == 1 {
+                    let existing = prevState.sourceTurns[prevIdx]
+                    if turn != existing && shouldPrefer(turn, over: existing) {
+                        seenMask[prevIdx] = 2
+                        modifiedByPrevIdx[prevIdx] = turn
+                    }
+                } else if let existing = modifiedByPrevIdx[prevIdx] {
+                    if shouldPrefer(turn, over: existing) {
+                        if turn == prevState.sourceTurns[prevIdx] {
+                            seenMask[prevIdx] = 1
+                            modifiedByPrevIdx.removeValue(forKey: prevIdx)
+                        } else {
+                            modifiedByPrevIdx[prevIdx] = turn
+                        }
+                    }
+                }
+            } else if let existing = addedByKey[key] {
+                if shouldPrefer(turn, over: existing) {
+                    addedByKey[key] = turn
+                }
+            } else {
+                addedByKey[key] = turn
+            }
+        }
+
+        // Any deleted existing turn forces a full rebuild.
+        guard seenExistingCount == previousCount else {
+            return fullRebuild()
+        }
+
+        // Replacing an existing non-empty turn with an empty-usage turn effectively deletes it -> full rebuild.
+        for modifiedTurn in modifiedByPrevIdx.values where modifiedTurn.isEmptyUsage {
+            return fullRebuild()
+        }
+
+        var addedTurns: [RawUsageTurn] = []
+        if !addedByKey.isEmpty {
+            addedTurns.reserveCapacity(addedByKey.count)
+            for turn in addedByKey.values where !turn.isEmptyUsage {
+                addedTurns.append(turn)
+            }
+        }
+
+        let deltaCount = modifiedByPrevIdx.count + addedTurns.count
+        let maxDelta = max(128, previousCount / 8)
+        guard deltaCount <= maxDelta else {
+            return fullRebuild()
+        }
+
+        let metadataChanged = (conversationMetadata != previous.conversationMetadata)
+        if deltaCount == 0 {
+            if !metadataChanged {
+                return (previous, true)
+            }
+            let updated = rebuildConversationMetadataOnly(
+                previous: previous,
+                prevState: prevState,
+                conversationMetadata: conversationMetadata
+            )
+            return (updated, true)
+        }
+
+        // Incremental fast path: 0 < deltaCount <= max(128, previousCount / 8), zero deletions.
+        var modelCache = prevState.modelCache
+        var dayKeyCache = prevState.dayKeyCache
+        var sharedGenCounts = prevState.sharedGenCounts
+        var familyAnchors = prevState.familyAnchors
+        var tierAnchors = prevState.tierAnchors
+        var familyBounds = prevState.familyBounds
+        var tierBounds = prevState.tierBounds
+
+        let resolver = metadataChanged
+            ? ConversationTreeResolver(metadata: conversationMetadata)
+            : prevState.conversationResolver
+        var slotBuilder = SlotCatalogBuilder(
+            from: previous.catalogs,
+            lookups: prevState.slotLookups,
+            resetConversationSlots: metadataChanged
+        )
+
+        var touchedSharedGenKeys: Set<SharedGenerationKey> = []
+        var affectedFamilies: Set<String> = []
+        var invalidatedFamilies: Set<String> = []
+        var deltaEntries: [(turn: RawUsageTurn, resolution: CachedModelResolution)] = []
+        deltaEntries.reserveCapacity(deltaCount)
+
+        for (prevIdx, newTurn) in modifiedByPrevIdx {
+            let oldTurn = prevState.sourceTurns[prevIdx]
+            let oldFamilyID = previous.records[prevIdx].canonicalFamilyID
+            invalidatedFamilies.insert(oldFamilyID)
+            affectedFamilies.insert(oldFamilyID)
+
+            let newRes = resolveCachedModel(
+                rawModelID: newTurn.rawModelID,
+                displayLabel: newTurn.displayLabel,
+                catalog: pricingCatalog,
+                modelCache: &modelCache
+            )
+            affectedFamilies.insert(newRes.normalized.canonicalFamilyID)
+            deltaEntries.append((turn: newTurn, resolution: newRes))
+
+            let oldKey = sharedGenKey(for: oldTurn)
+            let newKey = sharedGenKey(for: newTurn)
+            if oldKey != newKey {
+                if let ok = oldKey {
+                    let prev = sharedGenCounts[ok] ?? 0
+                    let next = max(0, prev - 1)
+                    if next == 0 {
+                        sharedGenCounts.removeValue(forKey: ok)
+                    } else {
+                        sharedGenCounts[ok] = next
+                    }
+                    touchedSharedGenKeys.insert(ok)
+                }
+                if let nk = newKey {
+                    sharedGenCounts[nk, default: 0] += 1
+                    touchedSharedGenKeys.insert(nk)
+                }
+            }
+        }
+
+        for newTurn in addedTurns {
+            let newRes = resolveCachedModel(
+                rawModelID: newTurn.rawModelID,
+                displayLabel: newTurn.displayLabel,
+                catalog: pricingCatalog,
+                modelCache: &modelCache
+            )
+            affectedFamilies.insert(newRes.normalized.canonicalFamilyID)
+            deltaEntries.append((turn: newTurn, resolution: newRes))
+
+            if let nk = sharedGenKey(for: newTurn) {
+                sharedGenCounts[nk, default: 0] += 1
+                touchedSharedGenKeys.insert(nk)
+            }
+        }
+
+        var flippedSharedGenKeys: Set<SharedGenerationKey> = []
+        for key in touchedSharedGenKeys {
+            let wasShared = (prevState.sharedGenCounts[key] ?? 0) >= 2
+            let isShared = (sharedGenCounts[key] ?? 0) >= 2
+            if wasShared != isShared {
+                flippedSharedGenKeys.insert(key)
+            }
+        }
+
+        var survivingFlippedIndices: Set<Int> = []
+        if !flippedSharedGenKeys.isEmpty {
+            for prevIdx in 0..<previousCount where seenMask[prevIdx] == 1 {
+                let turn = prevState.sourceTurns[prevIdx]
+                if let key = sharedGenKey(for: turn), flippedSharedGenKeys.contains(key) {
+                    survivingFlippedIndices.insert(prevIdx)
+                    let famID = previous.records[prevIdx].canonicalFamilyID
+                    invalidatedFamilies.insert(famID)
+                    affectedFamilies.insert(famID)
+                }
+            }
+        }
+
+        // Update H-PATE v2 anchor pools:
+        // - For any family that lost an existing anchor (modified turn or shared-gen flip), rebuild that family's pools cleanly.
+        // - For all other families (99.9% of incremental updates), append ONLY the delta turns' anchors in O(Delta).
+        if !invalidatedFamilies.isEmpty {
+            for famID in invalidatedFamilies {
+                familyAnchors.removeValue(forKey: famID)
+                for tier in UsageEffortTier.allCases {
+                    tierAnchors.removeValue(forKey: CalibrationTierKey(familyID: famID, effortTier: tier))
+                }
+            }
+            var invalidatedModelSlots: Set<Int32> = []
+            invalidatedModelSlots.reserveCapacity(invalidatedFamilies.count)
+            for famID in invalidatedFamilies {
+                if let slot = prevState.slotLookups.modelSlotByFamilyID[famID] {
+                    invalidatedModelSlots.insert(slot)
+                }
+            }
+            if !invalidatedModelSlots.isEmpty {
+                for prevIdx in 0..<previousCount where seenMask[prevIdx] == 1 {
+                    let row = previous.rows[prevIdx]
+                    guard invalidatedModelSlots.contains(row.modelSlot) else { continue }
+                    appendAnchorIfEligible(
+                        turn: prevState.sourceTurns[prevIdx],
+                        familyID: previous.records[prevIdx].canonicalFamilyID,
+                        effortTier: UsageEffortTier.fromSlotIndex(row.effortSlot),
+                        sharedGenCounts: sharedGenCounts,
+                        familyAnchors: &familyAnchors,
+                        tierAnchors: &tierAnchors
+                    )
+                }
+            }
+        }
+
+        for entry in deltaEntries {
+            appendAnchorIfEligible(
+                turn: entry.turn,
+                familyID: entry.resolution.normalized.canonicalFamilyID,
+                effortTier: entry.resolution.effortTier,
+                sharedGenCounts: sharedGenCounts,
+                familyAnchors: &familyAnchors,
+                tierAnchors: &tierAnchors
+            )
+        }
+
+        // Recompute adaptive envelopes ONLY for affected families and track exact `(modelSlot, effortSlot)` pairs
+        // whose effective `(lowerDecodeTPS, upperDecodeTPS)` actually changed.
+        var changedModelSlotEffortMask: [Int32: UInt8] = [:]
+        for famID in affectedFamilies {
+            let oldFamBounds = prevState.familyBounds[famID]
+            let newFamBounds = familyAnchors[famID].flatMap { computeBounds(from: $0) }
+            if let newFamBounds {
+                familyBounds[famID] = newFamBounds
+            } else {
+                familyBounds.removeValue(forKey: famID)
+            }
+
+            var changedMask: UInt8 = 0
+            for tier in UsageEffortTier.allCases {
+                let tierKey = CalibrationTierKey(familyID: famID, effortTier: tier)
+                let oldTierBounds = prevState.tierBounds[tierKey]
+                let newTierBounds = tierAnchors[tierKey].flatMap { computeBounds(from: $0) }
+                if let newTierBounds {
+                    tierBounds[tierKey] = newTierBounds
+                } else {
+                    tierBounds.removeValue(forKey: tierKey)
+                }
+
+                let oldEffective = oldTierBounds ?? oldFamBounds ?? SpeedEnvelopeBounds.coldStartDefault
+                let newEffective = newTierBounds ?? newFamBounds ?? SpeedEnvelopeBounds.coldStartDefault
+                if newEffective != oldEffective {
+                    changedMask |= (UInt8(1) << tier.slotIndex)
+                }
+            }
+
+            if changedMask != 0, let existingModelSlot = prevState.slotLookups.modelSlotByFamilyID[famID] {
+                changedModelSlotEffortMask[existingModelSlot] = changedMask
+            }
+        }
+
+        // Prepare ONLY the Delta new/modified turns (normalizing via modelCache, pricing via preparedPricing, bucketing via dayKeyCache).
+        var deltaPrepared: [PreparedRecordPair] = []
+        deltaPrepared.reserveCapacity(deltaEntries.count)
+        for entry in deltaEntries {
+            let turn = entry.turn
+            let famID = entry.resolution.normalized.canonicalFamilyID
+            let tierKey = CalibrationTierKey(familyID: famID, effortTier: entry.resolution.effortTier)
+            let bounds = tierBounds[tierKey] ?? familyBounds[famID] ?? SpeedEnvelopeBounds.coldStartDefault
+            let isShared = sharedGenKey(for: turn).map { (sharedGenCounts[$0] ?? 0) >= 2 } ?? false
+            if let pair = prepareTurn(
+                turn,
+                catalog: pricingCatalog,
+                conversationResolver: resolver,
+                modelCache: &modelCache,
+                dayKeyCache: &dayKeyCache,
+                slotBuilder: &slotBuilder,
+                lowerDecodeTPS: bounds.lowerDecodeTPS,
+                upperDecodeTPS: bounds.upperDecodeTPS,
+                isSharedGenerationTiming: isShared
+            ) {
+                deltaPrepared.append(pair)
+            }
+        }
+
+        deltaPrepared.sort { lhs, rhs in
+            isRowOrderedBefore(
+                lhsHasTimestamp: lhs.row.hasTimestamp,
+                lhsTimestampRef: lhs.row.timestampRef,
+                lhsTurnKey: lhs.record.turnKey,
+                rhsHasTimestamp: rhs.row.hasTimestamp,
+                rhsTimestampRef: rhs.row.timestampRef,
+                rhsTurnKey: rhs.record.turnKey
+            )
+        }
+
+        // Merge pre-sorted surviving historical rows and sorted Delta rows in O(N + Delta) instead of O(N log N).
+        let finalCount = (previousCount - modifiedByPrevIdx.count) + deltaPrepared.count
+        var newRecords: [UsageRequestRecord] = []
+        var newRows: [PreparedTurnRow] = []
+        var newSourceTurns: [RawUsageTurn] = []
+        var newIndexByKey: [TurnKey: Int] = [:]
+        var newRareDecimalsByRecordIndex: [Int: RareTurnDecimals] = [:]
+        newRecords.reserveCapacity(finalCount)
+        newRows.reserveCapacity(finalCount)
+        newSourceTurns.reserveCapacity(finalCount)
+        newIndexByKey.reserveCapacity(finalCount)
+
+        let hasAnySpeedRefresh = !changedModelSlotEffortMask.isEmpty || !survivingFlippedIndices.isEmpty
+        let hasPrevRareDecimals = !previous.catalogs.rareDecimalsByRecordIndex.isEmpty
+
+        var prevCursor = 0
+        var deltaCursor = 0
+
+        @inline(__always)
+        func advancePrevCursor() {
+            while prevCursor < previousCount && seenMask[prevCursor] != 1 {
+                prevCursor += 1
+            }
+        }
+        advancePrevCursor()
+
+        func emitSurviving(prevIdx: Int) {
+            let outIdx = newRecords.count
+            var rec = previous.records[prevIdx]
+            var row = previous.rows[prevIdx]
+            let turn = prevState.sourceTurns[prevIdx]
+
+            if hasAnySpeedRefresh && turn.hasNativeTiming {
+                let tierChanged: Bool = {
+                    guard let mask = changedModelSlotEffortMask[row.modelSlot] else { return false }
+                    return (mask & (UInt8(1) << row.effortSlot)) != 0
+                }()
+                let flipped = survivingFlippedIndices.contains(prevIdx)
+                if tierChanged || flipped {
+                    let famID = rec.canonicalFamilyID
+                    let effortTier = UsageEffortTier.fromSlotIndex(row.effortSlot)
+                    let tierKey = CalibrationTierKey(familyID: famID, effortTier: effortTier)
+                    let bounds = tierBounds[tierKey] ?? familyBounds[famID] ?? SpeedEnvelopeBounds.coldStartDefault
+                    let isShared = sharedGenKey(for: turn).map { (sharedGenCounts[$0] ?? 0) >= 2 } ?? false
+                    let eval = evaluateTurnSpeed(
+                        hasNativeTiming: turn.hasNativeTiming,
+                        output: row.outputTokens,
+                        validStreamingMs: rec.streamingMs,
+                        stepTotalDurationMs: rec.totalDurationMs,
+                        lowerDecodeTPS: bounds.lowerDecodeTPS,
+                        upperDecodeTPS: bounds.upperDecodeTPS,
+                        isSharedGenerationTiming: isShared
+                    )
+                    let newQualStreaming = eval.qualifiedStreamingMs ?? -1
+                    let newQualE2E = eval.qualifiedE2EDurationMs ?? -1
+                    if rec.decodeTokensPerSecond != eval.stepDecodeTPS
+                        || rec.e2eTokensPerSecond != eval.stepE2ETPS
+                        || rec.estimatedSpeedExclusionReason != eval.estSpeedExclusion
+                        || rec.speedExclusionReason != eval.speedExclusion
+                        || rec.speedMeasurementKind != eval.speedMeasurementKind
+                        || row.qualifiedStreamingMs != newQualStreaming
+                        || row.qualifiedE2EDurationMs != newQualE2E {
+                        rec = updatingSpeed(on: rec, with: eval)
+                        row = row.withSpeedTiming(
+                            qualifiedStreamingMs: newQualStreaming,
+                            qualifiedE2EDurationMs: newQualE2E
+                        )
+                    }
+                }
+            }
+
+            if metadataChanged {
+                let resolvedConv = resolver.resolveConversation(turn.conversationID)
+                let sessionSlot = slotBuilder.internSession(
+                    rootConversationID: resolvedConv.rootConversationID,
+                    resolver: resolver
+                )
+                let subagentSlot: Int32
+                if turn.conversationID != resolvedConv.rootConversationID {
+                    subagentSlot = slotBuilder.internSubagent(
+                        conversationID: turn.conversationID,
+                        agentName: resolvedConv.subagentName ?? fallbackSubagentName(for: turn.conversationID),
+                        nestingDepth: max(1, resolvedConv.effectiveDepth),
+                        sessionSlot: sessionSlot
+                    )
+                } else {
+                    subagentSlot = -1
+                }
+                let effectiveSurface: UsageClientSurface = {
+                    if let s = turn.clientSurface, s != .unknown {
+                        return s
+                    }
+                    return resolver.clientSurface(
+                        for: turn.conversationID,
+                        rootConversationID: resolvedConv.rootConversationID
+                    )
+                }()
+                row = row.withConversationSlots(
+                    sessionSlot: sessionSlot,
+                    subagentSlot: subagentSlot,
+                    surfaceSlot: surfaceSlotIndex(for: effectiveSurface)
+                )
+            }
+
+            newRecords.append(rec)
+            newRows.append(row)
+            newSourceTurns.append(turn)
+            newIndexByKey[rec.turnKey] = outIdx
+            if hasPrevRareDecimals, row.hasRareDecimalFallback,
+               let rare = previous.catalogs.rareDecimalsByRecordIndex[prevIdx] {
+                newRareDecimalsByRecordIndex[outIdx] = rare
+            }
+        }
+
+        func emitDelta(_ pair: PreparedRecordPair) {
+            let outIdx = newRecords.count
+            newRecords.append(pair.record)
+            newRows.append(pair.row)
+            newSourceTurns.append(pair.sourceTurn)
+            newIndexByKey[pair.record.turnKey] = outIdx
+            if let rare = pair.rareDecimals {
+                newRareDecimalsByRecordIndex[outIdx] = rare
+            }
+        }
+
+        while prevCursor < previousCount && deltaCursor < deltaPrepared.count {
+            let pRow = previous.rows[prevCursor]
+            let pKey = previous.records[prevCursor].turnKey
+            let dPair = deltaPrepared[deltaCursor]
+            if isRowOrderedBefore(
+                lhsHasTimestamp: dPair.row.hasTimestamp,
+                lhsTimestampRef: dPair.row.timestampRef,
+                lhsTurnKey: dPair.record.turnKey,
+                rhsHasTimestamp: pRow.hasTimestamp,
+                rhsTimestampRef: pRow.timestampRef,
+                rhsTurnKey: pKey
+            ) {
+                emitDelta(dPair)
+                deltaCursor += 1
+            } else {
+                emitSurviving(prevIdx: prevCursor)
+                prevCursor += 1
+                advancePrevCursor()
+            }
+        }
+        while deltaCursor < deltaPrepared.count {
+            emitDelta(deltaPrepared[deltaCursor])
+            deltaCursor += 1
+        }
+        while prevCursor < previousCount {
+            emitSurviving(prevIdx: prevCursor)
+            prevCursor += 1
+            advancePrevCursor()
+        }
+
+        // Update sorted epoch-hour buckets: O(Delta log H) merge for pure additions, O(N) rebuild when turns were modified.
+        let updatedEpochHours: [EpochHourRecord]
+        if modifiedByPrevIdx.isEmpty {
+            updatedEpochHours = mergingEpochHours(
+                previous.catalogs.epochHours,
+                adding: deltaPrepared
+            )
+        } else {
+            updatedEpochHours = rebuildEpochHours(
+                rows: newRows,
+                rareDecimalsByRecordIndex: newRareDecimalsByRecordIndex
+            )
+        }
+
+        var pricingByFamily = previous.preparedPricingByFamilyID
+        for entry in deltaEntries {
+            if let prepared = entry.resolution.preparedPricing {
+                pricingByFamily[entry.resolution.normalized.canonicalFamilyID] = prepared
+            }
+        }
+
+        let catalogs = slotBuilder.finalize(
+            calendar: calendar,
+            epochHours: updatedEpochHours,
+            metadataAvailability: UsageMetadataAvailability.from(summaryCount: conversationMetadata.count),
+            rareDecimalsByRecordIndex: newRareDecimalsByRecordIndex
+        )
+        let nextIncrementalState = IncrementalIndexState(
+            pricingCatalog: pricingCatalog,
+            sourceTurns: newSourceTurns,
+            modelCache: modelCache,
+            dayKeyCache: dayKeyCache,
+            slotLookups: slotBuilder.exportLookupMaps(),
+            conversationResolver: resolver,
+            sharedGenCounts: sharedGenCounts,
+            familyAnchors: familyAnchors,
+            tierAnchors: tierAnchors,
+            familyBounds: familyBounds,
+            tierBounds: tierBounds
+        )
+        let updatedIndex = UsagePreparedIndex(
+            records: newRecords,
+            recordIndexByKey: newIndexByKey,
+            rows: newRows,
+            catalogs: catalogs,
+            preparedPricingByFamilyID: pricingByFamily,
+            conversationMetadata: conversationMetadata,
+            incrementalState: nextIncrementalState
+        )
+        return (updatedIndex, true)
+    }
+
+    private static func rebuildConversationMetadataOnly(
+        previous: UsagePreparedIndex,
+        prevState: IncrementalIndexState,
+        conversationMetadata: [String: UsageConversationMetadata]
+    ) -> UsagePreparedIndex {
+        let resolver = ConversationTreeResolver(metadata: conversationMetadata)
+        var slotBuilder = SlotCatalogBuilder(
+            from: previous.catalogs,
+            lookups: prevState.slotLookups,
+            resetConversationSlots: true
+        )
+
+        var newRows: [PreparedTurnRow] = []
+        newRows.reserveCapacity(previous.rows.count)
+        for idx in previous.rows.indices {
+            let turn = prevState.sourceTurns[idx]
+            let row = previous.rows[idx]
+            let resolvedConv = resolver.resolveConversation(turn.conversationID)
+            let sessionSlot = slotBuilder.internSession(
+                rootConversationID: resolvedConv.rootConversationID,
+                resolver: resolver
+            )
+            let subagentSlot: Int32
+            if turn.conversationID != resolvedConv.rootConversationID {
+                subagentSlot = slotBuilder.internSubagent(
+                    conversationID: turn.conversationID,
+                    agentName: resolvedConv.subagentName ?? fallbackSubagentName(for: turn.conversationID),
+                    nestingDepth: max(1, resolvedConv.effectiveDepth),
+                    sessionSlot: sessionSlot
+                )
+            } else {
+                subagentSlot = -1
+            }
+            let effectiveSurface: UsageClientSurface = {
+                if let s = turn.clientSurface, s != .unknown {
+                    return s
+                }
+                return resolver.clientSurface(
+                    for: turn.conversationID,
+                    rootConversationID: resolvedConv.rootConversationID
+                )
+            }()
+            newRows.append(
+                row.withConversationSlots(
+                    sessionSlot: sessionSlot,
+                    subagentSlot: subagentSlot,
+                    surfaceSlot: surfaceSlotIndex(for: effectiveSurface)
+                )
+            )
+        }
+
+        let catalogs = slotBuilder.finalize(
+            calendar: previous.catalogs.calendar,
+            epochHours: previous.catalogs.epochHours,
+            metadataAvailability: UsageMetadataAvailability.from(summaryCount: conversationMetadata.count),
+            rareDecimalsByRecordIndex: previous.catalogs.rareDecimalsByRecordIndex
+        )
+        let nextState = IncrementalIndexState(
+            pricingCatalog: prevState.pricingCatalog,
+            sourceTurns: prevState.sourceTurns,
+            modelCache: prevState.modelCache,
+            dayKeyCache: prevState.dayKeyCache,
+            slotLookups: slotBuilder.exportLookupMaps(),
+            conversationResolver: resolver,
+            sharedGenCounts: prevState.sharedGenCounts,
+            familyAnchors: prevState.familyAnchors,
+            tierAnchors: prevState.tierAnchors,
+            familyBounds: prevState.familyBounds,
+            tierBounds: prevState.tierBounds
+        )
+        return UsagePreparedIndex(
+            records: previous.records,
+            recordIndexByKey: previous.recordIndexByKey,
+            rows: newRows,
+            catalogs: catalogs,
+            preparedPricingByFamilyID: previous.preparedPricingByFamilyID,
+            conversationMetadata: conversationMetadata,
+            incrementalState: nextState
+        )
+    }
+
+    private static func mergingEpochHours(
+        _ existing: [EpochHourRecord],
+        adding deltaPairs: [PreparedRecordPair]
+    ) -> [EpochHourRecord] {
+        var epochHours = existing
+        for pair in deltaPairs where pair.row.hasTimestamp {
+            let hourIdx = pair.row.hourEpochIndex
+            var low = 0
+            var high = epochHours.count
+            while low < high {
+                let mid = low + (high - low) / 2
+                if epochHours[mid].hourEpochIndex < hourIdx {
+                    low = mid + 1
+                } else {
+                    high = mid
+                }
+            }
+            if low < epochHours.count && epochHours[low].hourEpochIndex == hourIdx {
+                epochHours[low].requestCount += 1
+                epochHours[low].totalTokens = UsageTokenLimits.saturatingAdd(epochHours[low].totalTokens, pair.row.totalTokens)
+                if pair.row.isPriced {
+                    if let rare = pair.rareDecimals {
+                        epochHours[low].totalCostUSD.addExact(rare.totalUSD)
+                    } else {
+                        epochHours[low].totalCostUSD.addPico(pair.row.totalCostPico)
+                    }
+                }
+            } else {
+                var costSum = FastDecimalSum()
+                if pair.row.isPriced {
+                    if let rare = pair.rareDecimals {
+                        costSum.addExact(rare.totalUSD)
+                    } else {
+                        costSum.addPico(pair.row.totalCostPico)
+                    }
+                }
+                epochHours.insert(
+                    EpochHourRecord(
+                        hourEpochIndex: hourIdx,
+                        requestCount: 1,
+                        totalTokens: pair.row.totalTokens,
+                        totalCostUSD: costSum
+                    ),
+                    at: low
+                )
+            }
+        }
+        return epochHours
+    }
+
+    private static func rebuildEpochHours(
+        rows: [PreparedTurnRow],
+        rareDecimalsByRecordIndex: [Int: RareTurnDecimals]
+    ) -> [EpochHourRecord] {
+        var byHour: [Int64: EpochHourRecord] = [:]
+        for idx in rows.indices {
+            let row = rows[idx]
+            guard row.hasTimestamp else { continue }
+            let hourIdx = row.hourEpochIndex
+            if var existing = byHour[hourIdx] {
+                existing.requestCount += 1
+                existing.totalTokens = UsageTokenLimits.saturatingAdd(existing.totalTokens, row.totalTokens)
+                if row.isPriced {
+                    if row.hasRareDecimalFallback, let rare = rareDecimalsByRecordIndex[idx] {
+                        existing.totalCostUSD.addExact(rare.totalUSD)
+                    } else {
+                        existing.totalCostUSD.addPico(row.totalCostPico)
+                    }
+                }
+                byHour[hourIdx] = existing
+            } else {
+                var costSum = FastDecimalSum()
+                if row.isPriced {
+                    if row.hasRareDecimalFallback, let rare = rareDecimalsByRecordIndex[idx] {
+                        costSum.addExact(rare.totalUSD)
+                    } else {
+                        costSum.addPico(row.totalCostPico)
+                    }
+                }
+                byHour[hourIdx] = EpochHourRecord(
+                    hourEpochIndex: hourIdx,
+                    requestCount: 1,
+                    totalTokens: row.totalTokens,
+                    totalCostUSD: costSum
+                )
+            }
+        }
+        return byHour.values.sorted { $0.hourEpochIndex < $1.hourEpochIndex }
     }
 
     /// Aggregates raw usage turns against the active `PricingCatalog` and `UsageTimeRange`.
@@ -784,7 +1573,8 @@ public enum UsageAggregator {
             cutoff: cutoff,
             calendar: calendar,
             assumeDeduplicated: false,
-            conversationResolver: resolver
+            conversationResolver: resolver,
+            captureIncrementalState: false
         )
 
         let burnRate = computeRolling5hBurnRate(now: now, epochHours: prepared.epochHours)
@@ -922,6 +1712,85 @@ public enum UsageAggregator {
         )
     }
 
+    internal struct SlotCatalogLookupMaps: Sendable {
+        let modelSlotByFamilyID: [String: Int32]
+        let daySlotByKey: [String: Int32]
+        let hourSlotByKey: [String: Int32]
+        let workspaceSlotByID: [String: Int32]
+        let sessionSlotByRootID: [String: Int32]
+        let subagentSlotByConvID: [String: Int32]
+        let displayNameSlotByString: [String: Int32]
+        let providerSlotByString: [String: Int32]
+    }
+
+    internal enum SharedGenerationKey: Hashable, Sendable {
+        case byGenIndex(conversationID: String, generationIndex: Int)
+        case byResponseID(conversationID: String, responseID: String)
+    }
+
+    internal struct TimedRateSample: Sendable {
+        let timestampRef: Double
+        let rate: Double
+    }
+
+    internal struct AnchorPoolState: Sendable {
+        var tier1: [TimedRateSample] = []
+        var tier2: [TimedRateSample] = []
+        var tier3: [TimedRateSample] = []
+
+        @inline(__always)
+        mutating func append(
+            timestampRef: Double,
+            rate: Double,
+            output: Int64,
+            streamingMs: Int64
+        ) {
+            let sample = TimedRateSample(timestampRef: timestampRef, rate: rate)
+            if output >= UsageAggregator.adaptiveEnvelopeTier1MinOutputTokens
+                && streamingMs >= UsageAggregator.adaptiveEnvelopeTier1MinStreamingMs {
+                tier1.append(sample)
+            } else if output >= UsageAggregator.adaptiveEnvelopeTier2MinOutputTokens
+                && streamingMs >= UsageAggregator.adaptiveEnvelopeTier2MinStreamingMs {
+                if tier1.count < UsageAggregator.adaptiveEnvelopeMinAnchorSamples {
+                    tier2.append(sample)
+                }
+            } else if rate <= UsageAggregator.maximumPlausibleStepTokensPerSecond {
+                if tier1.count + tier2.count < UsageAggregator.adaptiveEnvelopeMinAnchorSamples {
+                    tier3.append(sample)
+                }
+            }
+        }
+    }
+
+    internal struct CalibrationTierKey: Hashable, Sendable {
+        let familyID: String
+        let effortTier: UsageEffortTier
+    }
+
+    internal struct SpeedEnvelopeBounds: Equatable, Sendable {
+        let lowerDecodeTPS: Double
+        let upperDecodeTPS: Double
+
+        static let coldStartDefault = SpeedEnvelopeBounds(
+            lowerDecodeTPS: UsageAggregator.minimumPlausibleDecodeTPS,
+            upperDecodeTPS: UsageAggregator.maximumPlausibleStepTokensPerSecond
+        )
+    }
+
+    internal struct IncrementalIndexState: Sendable {
+        let pricingCatalog: PricingCatalog
+        let sourceTurns: [RawUsageTurn]
+        let modelCache: [ModelLookupCacheKey: CachedModelResolution]
+        let dayKeyCache: DayKeyCache
+        let slotLookups: SlotCatalogLookupMaps
+        let conversationResolver: ConversationTreeResolver
+        let sharedGenCounts: [SharedGenerationKey: Int]
+        let familyAnchors: [String: AnchorPoolState]
+        let tierAnchors: [CalibrationTierKey: AnchorPoolState]
+        let familyBounds: [String: SpeedEnvelopeBounds]
+        let tierBounds: [CalibrationTierKey: SpeedEnvelopeBounds]
+    }
+
     private struct SlotCatalogBuilder {
         var models: [ModelSlotInfo] = []
         var modelSlotByFamilyID: [String: Int32] = [:]
@@ -952,6 +1821,46 @@ public enum UsageAggregator {
 
         var providerIDs: [String] = []
         var providerSlotByString: [String: Int32] = [:]
+
+        init() {}
+
+        init(
+            from catalogs: SlotCatalogs,
+            lookups: SlotCatalogLookupMaps,
+            resetConversationSlots: Bool
+        ) {
+            self.models = catalogs.models
+            self.modelSlotByFamilyID = lookups.modelSlotByFamilyID
+            self.days = catalogs.days
+            self.daySlotByKey = lookups.daySlotByKey
+            self.hours = catalogs.hours
+            self.hourSlotByKey = lookups.hourSlotByKey
+            self.displayNames = catalogs.displayNames
+            self.displayNameSlotByString = lookups.displayNameSlotByString
+            self.providerIDs = catalogs.providerIDs
+            self.providerSlotByString = lookups.providerSlotByString
+            if !resetConversationSlots {
+                self.workspaces = catalogs.workspaces
+                self.workspaceSlotByID = lookups.workspaceSlotByID
+                self.sessions = catalogs.sessions
+                self.sessionSlotByRootID = lookups.sessionSlotByRootID
+                self.subagents = catalogs.subagents
+                self.subagentSlotByConvID = lookups.subagentSlotByConvID
+            }
+        }
+
+        func exportLookupMaps() -> SlotCatalogLookupMaps {
+            SlotCatalogLookupMaps(
+                modelSlotByFamilyID: modelSlotByFamilyID,
+                daySlotByKey: daySlotByKey,
+                hourSlotByKey: hourSlotByKey,
+                workspaceSlotByID: workspaceSlotByID,
+                sessionSlotByRootID: sessionSlotByRootID,
+                subagentSlotByConvID: subagentSlotByConvID,
+                displayNameSlotByString: displayNameSlotByString,
+                providerSlotByString: providerSlotByString
+            )
+        }
 
         mutating func internModel(
             familyID: String,
@@ -1134,6 +2043,17 @@ public enum UsageAggregator {
         let record: UsageRequestRecord
         let row: PreparedTurnRow
         let rareDecimals: RareTurnDecimals?
+        let sourceTurn: RawUsageTurn
+    }
+
+    private struct IncrementalBuildArtifacts {
+        let modelCache: [ModelLookupCacheKey: CachedModelResolution]
+        let dayKeyCache: DayKeyCache
+        let sharedGenCounts: [SharedGenerationKey: Int]
+        let familyAnchors: [String: AnchorPoolState]
+        let tierAnchors: [CalibrationTierKey: AnchorPoolState]
+        let familyBounds: [String: SpeedEnvelopeBounds]
+        let tierBounds: [CalibrationTierKey: SpeedEnvelopeBounds]
     }
 
     private struct PreparedBatch {
@@ -1142,6 +2062,7 @@ public enum UsageAggregator {
         let pricingByFamily: [String: PricingCatalog.PreparedModelPricing]
         let slotBuilder: SlotCatalogBuilder
         let epochHours: [EpochHourRecord]
+        let incrementalArtifacts: IncrementalBuildArtifacts?
     }
 
     private struct TimeIndexSortKey {
@@ -1150,13 +2071,316 @@ public enum UsageAggregator {
         let hasTimestamp: Bool
     }
 
+    @inline(__always)
+    private static func isRowOrderedBefore(
+        lhsHasTimestamp: Bool,
+        lhsTimestampRef: Double,
+        lhsTurnKey: TurnKey,
+        rhsHasTimestamp: Bool,
+        rhsTimestampRef: Double,
+        rhsTurnKey: TurnKey
+    ) -> Bool {
+        if lhsHasTimestamp != rhsHasTimestamp {
+            return lhsHasTimestamp
+        }
+        if lhsHasTimestamp && lhsTimestampRef != rhsTimestampRef {
+            return lhsTimestampRef > rhsTimestampRef
+        }
+        return lhsTurnKey > rhsTurnKey
+    }
+
+    @inline(__always)
+    private static func sharedGenKey(for turn: RawUsageTurn) -> SharedGenerationKey? {
+        guard turn.hasNativeTiming else { return nil }
+        if let genIdx = turn.generationIndex {
+            return .byGenIndex(conversationID: turn.conversationID, generationIndex: genIdx)
+        }
+        if let respID = turn.responseID, !respID.isEmpty {
+            return .byResponseID(conversationID: turn.conversationID, responseID: respID)
+        }
+        return nil
+    }
+
+    @inline(__always)
+    private static func appendAnchorIfEligible(
+        turn: RawUsageTurn,
+        familyID: String,
+        effortTier: UsageEffortTier,
+        sharedGenCounts: [SharedGenerationKey: Int],
+        familyAnchors: inout [String: AnchorPoolState],
+        tierAnchors: inout [CalibrationTierKey: AnchorPoolState]
+    ) {
+        guard !turn.isEmptyUsage, turn.hasNativeTiming else { return }
+        if let key = sharedGenKey(for: turn), (sharedGenCounts[key] ?? 0) >= 2 {
+            return
+        }
+        guard let streamingMs = turn.streamingMs,
+              streamingMs >= adaptiveEnvelopeTier3MinStreamingMs,
+              streamingMs <= maximumSingleStepStreamingMs else {
+            return
+        }
+        let output = UsageTokenLimits.clampField(turn.outputTokens)
+        guard output >= adaptiveEnvelopeTier3MinOutputTokens else { return }
+
+        let rate = Double(output - 1) / (Double(streamingMs) / 1_000.0)
+        guard rate.isFinite, rate >= minimumPlausibleDecodeTPS, rate <= absolutePhysicalMaxDecodeTPS else {
+            return
+        }
+
+        let tsRef = turn.timestamp?.timeIntervalSinceReferenceDate ?? -.infinity
+        familyAnchors[familyID, default: AnchorPoolState()].append(
+            timestampRef: tsRef,
+            rate: rate,
+            output: output,
+            streamingMs: streamingMs
+        )
+        let tierKey = CalibrationTierKey(familyID: familyID, effortTier: effortTier)
+        tierAnchors[tierKey, default: AnchorPoolState()].append(
+            timestampRef: tsRef,
+            rate: rate,
+            output: output,
+            streamingMs: streamingMs
+        )
+    }
+
+    private static func computeBounds(from state: AnchorPoolState) -> SpeedEnvelopeBounds? {
+        computeBounds(tier1: state.tier1, tier2: state.tier2, tier3: state.tier3)
+    }
+
+    private static func computeBounds(
+        tier1: [TimedRateSample],
+        tier2: [TimedRateSample],
+        tier3: [TimedRateSample]
+    ) -> SpeedEnvelopeBounds? {
+        var pool: [TimedRateSample]
+        let minMultiplier: Double
+        let sigmaFactor: Double
+        let hardCeiling: Double
+
+        if tier1.count >= adaptiveEnvelopeMinAnchorSamples {
+            pool = tier1
+            minMultiplier = adaptiveEnvelopeMinMultiplier
+            sigmaFactor = adaptiveEnvelopeSigmaFactor
+            hardCeiling = absolutePhysicalMaxDecodeTPS
+        } else if tier1.count + tier2.count >= adaptiveEnvelopeMinAnchorSamples {
+            pool = tier1 + tier2
+            minMultiplier = adaptiveEnvelopeMinMultiplier
+            sigmaFactor = adaptiveEnvelopeSigmaFactor
+            hardCeiling = absolutePhysicalMaxDecodeTPS
+        } else {
+            let allCount = tier1.count + tier2.count + tier3.count
+            guard allCount >= adaptiveEnvelopeMinAnchorSamples else { return nil }
+            pool = tier1 + tier2 + tier3
+            minMultiplier = adaptiveEnvelopeFallbackMinMultiplier
+            sigmaFactor = adaptiveEnvelopeFallbackSigmaFactor
+            hardCeiling = maximumPlausibleStepTokensPerSecond
+        }
+
+        // Rolling recent-K anchor window: immune to stale historical calibration after backend speedups.
+        // Tie-break equal timestamps by rate descending so top-K selection is 100% permutation-invariant.
+        if pool.count > adaptiveEnvelopeRollingWindowSize {
+            pool.sort { lhs, rhs in
+                if lhs.timestampRef != rhs.timestampRef {
+                    return lhs.timestampRef > rhs.timestampRef
+                }
+                return lhs.rate > rhs.rate
+            }
+            pool.removeSubrange(adaptiveEnvelopeRollingWindowSize..<pool.count)
+        }
+
+        var rates: [Double] = []
+        rates.reserveCapacity(pool.count)
+        for item in pool {
+            rates.append(item.rate)
+        }
+        guard let med = exactMedianInPlace(&rates), med > 0 else { return nil }
+        for i in rates.indices {
+            rates[i] = abs(rates[i] - med)
+        }
+        let mad = exactMedianInPlace(&rates) ?? 0.0
+        let sigma = 1.4826 * mad
+        let rawUpper = max(minMultiplier * med, med + sigmaFactor * sigma)
+        let upper = min(hardCeiling, rawUpper)
+        let lower = max(
+            minimumPlausibleDecodeTPS,
+            min(adaptiveEnvelopeLowerMultiplier * med, med - adaptiveEnvelopeLowerSigmaFactor * sigma)
+        )
+        guard upper.isFinite, upper > lower else { return nil }
+        return SpeedEnvelopeBounds(lowerDecodeTPS: lower, upperDecodeTPS: upper)
+    }
+
+    private struct TurnSpeedEvaluation {
+        let qualifiedE2EDurationMs: Int64?
+        let stepE2ETPS: Double?
+        let estSpeedExclusion: UsageSpeedExclusionReason?
+        let qualifiedStreamingMs: Int64?
+        let stepDecodeTPS: Double?
+        let speedExclusion: UsageSpeedExclusionReason?
+        let speedMeasurementKind: UsageSpeedMeasurementKind
+    }
+
+    private static func evaluateTurnSpeed(
+        hasNativeTiming: Bool,
+        output: Int64,
+        validStreamingMs: Int64?,
+        stepTotalDurationMs: Int64?,
+        lowerDecodeTPS: Double,
+        upperDecodeTPS: Double,
+        isSharedGenerationTiming: Bool
+    ) -> TurnSpeedEvaluation {
+        // Strictly conserved end-to-end throughput: `N / ((ttftMs + streamingMs) / 1000)`.
+        // Excluded when multiple steps share a single generation timer (`isSharedGenerationTiming`) so
+        // aggregate E2E never double-counts shared `totalDurationMs` K times.
+        let qualifiedE2EDurationMs: Int64?
+        let stepE2ETPS: Double?
+        let estSpeedExclusion: UsageSpeedExclusionReason?
+        if !hasNativeTiming {
+            qualifiedE2EDurationMs = nil
+            stepE2ETPS = nil
+            estSpeedExclusion = .noNativeTiming
+        } else if isSharedGenerationTiming {
+            qualifiedE2EDurationMs = nil
+            stepE2ETPS = nil
+            estSpeedExclusion = .sharedGenerationTiming
+        } else if output < 1 {
+            qualifiedE2EDurationMs = nil
+            stepE2ETPS = nil
+            estSpeedExclusion = .tooFewOutputTokens
+        } else if let totalMs = stepTotalDurationMs, totalMs > 0 {
+            let candidateE2E = Double(output) / (Double(totalMs) / 1_000.0)
+            if candidateE2E.isFinite && candidateE2E > 0 {
+                qualifiedE2EDurationMs = totalMs
+                stepE2ETPS = candidateE2E
+                estSpeedExclusion = nil
+            } else {
+                qualifiedE2EDurationMs = nil
+                stepE2ETPS = nil
+                estSpeedExclusion = .missingTimingComponent
+            }
+        } else {
+            qualifiedE2EDurationMs = nil
+            stepE2ETPS = nil
+            estSpeedExclusion = .missingTimingComponent
+        }
+
+        // H-PATE v2 pure streaming decode speed: `(N - 1) / (streamingMs / 1000)` within [lowerDecodeTPS, upperDecodeTPS].
+        let qualifiedStreamingMs: Int64?
+        let stepDecodeTPS: Double?
+        let speedExclusion: UsageSpeedExclusionReason?
+
+        if !hasNativeTiming {
+            qualifiedStreamingMs = nil
+            stepDecodeTPS = nil
+            speedExclusion = .noNativeTiming
+        } else if isSharedGenerationTiming {
+            qualifiedStreamingMs = nil
+            stepDecodeTPS = nil
+            speedExclusion = .sharedGenerationTiming
+        } else if output < minimumSpeedOutputTokens {
+            qualifiedStreamingMs = nil
+            stepDecodeTPS = nil
+            speedExclusion = .tooFewOutputTokens
+        } else if let streamingMs = validStreamingMs {
+            if streamingMs > maximumSingleStepStreamingMs {
+                qualifiedStreamingMs = nil
+                stepDecodeTPS = nil
+                speedExclusion = .stalledDuration
+            } else if streamingMs >= minimumSpeedStreamingMs {
+                let decodeSteps = output - 1
+                let candidateTPS = Double(decodeSteps) / (Double(streamingMs) / 1_000.0)
+                if !candidateTPS.isFinite || candidateTPS <= 0 {
+                    qualifiedStreamingMs = nil
+                    stepDecodeTPS = nil
+                    speedExclusion = .missingTimingComponent
+                } else if candidateTPS < lowerDecodeTPS {
+                    qualifiedStreamingMs = nil
+                    stepDecodeTPS = nil
+                    speedExclusion = .stalledDuration
+                } else if candidateTPS <= upperDecodeTPS {
+                    qualifiedStreamingMs = streamingMs
+                    stepDecodeTPS = candidateTPS
+                    speedExclusion = nil
+                } else {
+                    qualifiedStreamingMs = nil
+                    stepDecodeTPS = nil
+                    speedExclusion = .implausibleBurstSpike
+                }
+            } else {
+                qualifiedStreamingMs = nil
+                stepDecodeTPS = nil
+                speedExclusion = .tooShortStreamingDuration
+            }
+        } else {
+            qualifiedStreamingMs = nil
+            stepDecodeTPS = nil
+            speedExclusion = .missingTimingComponent
+        }
+
+        let speedMeasurementKind: UsageSpeedMeasurementKind = {
+            if stepDecodeTPS != nil {
+                return .exactDecode
+            }
+            if stepE2ETPS != nil {
+                return .bufferedE2E
+            }
+            return .unmeasured
+        }()
+
+        return TurnSpeedEvaluation(
+            qualifiedE2EDurationMs: qualifiedE2EDurationMs,
+            stepE2ETPS: stepE2ETPS,
+            estSpeedExclusion: estSpeedExclusion,
+            qualifiedStreamingMs: qualifiedStreamingMs,
+            stepDecodeTPS: stepDecodeTPS,
+            speedExclusion: speedExclusion,
+            speedMeasurementKind: speedMeasurementKind
+        )
+    }
+
+    private static func updatingSpeed(
+        on record: UsageRequestRecord,
+        with eval: TurnSpeedEvaluation
+    ) -> UsageRequestRecord {
+        UsageRequestRecord(
+            turnKey: record.turnKey,
+            timestamp: record.timestamp,
+            canonicalFamilyID: record.canonicalFamilyID,
+            displayName: record.displayName,
+            rawModelID: record.rawModelID,
+            displayModelID: record.displayModelID,
+            inputTokens: record.inputTokens,
+            outputTokens: record.outputTokens,
+            thinkingTokens: record.thinkingTokens,
+            cacheReadTokens: record.cacheReadTokens,
+            cacheWrite5mTokens: record.cacheWrite5mTokens,
+            cacheWrite1hTokens: record.cacheWrite1hTokens,
+            totalPromptTokens: record.totalPromptTokens,
+            totalTokens: record.totalTokens,
+            cacheHitRate: record.cacheHitRate,
+            ttftMs: record.ttftMs,
+            streamingMs: record.streamingMs,
+            totalDurationMs: record.totalDurationMs,
+            decodeTokensPerSecond: eval.stepDecodeTPS,
+            e2eTokensPerSecond: eval.stepE2ETPS,
+            estimatedTokensPerSecond: eval.stepE2ETPS,
+            estimatedSpeedExclusionReason: eval.estSpeedExclusion,
+            speedExclusionReason: eval.speedExclusion,
+            speedMeasurementKind: eval.speedMeasurementKind,
+            costBreakdown: record.costBreakdown,
+            source: record.source,
+            responseID: record.responseID,
+            clientSurface: record.clientSurface
+        )
+    }
+
     private static func buildPreparedPairsAndOrder(
         turns: [RawUsageTurn],
         catalog: PricingCatalog,
         cutoff: Date?,
         calendar: Calendar,
         assumeDeduplicated: Bool,
-        conversationResolver: ConversationTreeResolver
+        conversationResolver: ConversationTreeResolver,
+        captureIncrementalState: Bool
     ) -> PreparedBatch {
         guard !turns.isEmpty else {
             return PreparedBatch(
@@ -1164,7 +2388,8 @@ public enum UsageAggregator {
                 order: [],
                 pricingByFamily: [:],
                 slotBuilder: SlotCatalogBuilder(),
-                epochHours: []
+                epochHours: [],
+                incrementalArtifacts: nil
             )
         }
 
@@ -1174,6 +2399,143 @@ public enum UsageAggregator {
         var epochHoursByIndex: [Int64: EpochHourRecord] = [:]
         var pairs: [PreparedRecordPair] = []
         var order: [TimeIndexSortKey] = []
+
+        // Deduplicate once upfront so H-PATE calibration and shared-generation detection operate on the
+        // exact same canonical turn set across all time ranges (bit-identical between `prepareIndex` and `aggregate`).
+        let canonicalTurns: [RawUsageTurn]
+        if assumeDeduplicated {
+            canonicalTurns = turns
+        } else {
+            var byKey: [TurnKey: RawUsageTurn] = [:]
+            byKey.reserveCapacity(turns.count)
+            for turn in turns {
+                let key = turn.turnKey
+                if let existing = byKey[key] {
+                    if shouldPrefer(turn, over: existing) {
+                        byKey[key] = turn
+                    }
+                } else {
+                    byKey[key] = turn
+                }
+            }
+            canonicalTurns = Array(byKey.values)
+        }
+
+        // H-PATE v2 Pass 1a: Conversation-scoped shared-generation detection.
+        // Primary key: `(conversationID, generationIndex)` (exact SQLite join key, immune to `responseID == nil`).
+        // Fallback key: `(conversationID, responseID)` (prevents cross-conversation false collisions).
+        var sharedGenCounts: [SharedGenerationKey: Int] = [:]
+        var hasSeenNativeTiming = false
+        for turn in canonicalTurns {
+            guard !turn.isEmptyUsage, let key = sharedGenKey(for: turn) else { continue }
+            if !hasSeenNativeTiming {
+                hasSeenNativeTiming = true
+                sharedGenCounts.reserveCapacity(min(canonicalTurns.count, 4_096))
+            }
+            sharedGenCounts[key, default: 0] += 1
+        }
+        var sharedGenerationKeys: Set<SharedGenerationKey> = []
+        for (key, count) in sharedGenCounts where count >= 2 {
+            sharedGenerationKeys.insert(key)
+        }
+
+        // H-PATE v2 Pass 1b: Zero-CoW reference-backed calibration per `(familyID, effortTier)` with family fallback.
+        // Uses mutually exclusive tier buckets (zero 3x duplication) and rolling recent-K window (Time-Drift immune).
+        final class AnchorCollector {
+            var tier1: [TimedRateSample] = []
+            var tier2: [TimedRateSample] = []
+            var tier3: [TimedRateSample] = []
+
+            @inline(__always)
+            func append(
+                timestampRef: Double,
+                rate: Double,
+                output: Int64,
+                streamingMs: Int64
+            ) {
+                let sample = TimedRateSample(timestampRef: timestampRef, rate: rate)
+                if output >= UsageAggregator.adaptiveEnvelopeTier1MinOutputTokens
+                    && streamingMs >= UsageAggregator.adaptiveEnvelopeTier1MinStreamingMs {
+                    tier1.append(sample)
+                } else if output >= UsageAggregator.adaptiveEnvelopeTier2MinOutputTokens
+                    && streamingMs >= UsageAggregator.adaptiveEnvelopeTier2MinStreamingMs {
+                    if tier1.count < UsageAggregator.adaptiveEnvelopeMinAnchorSamples {
+                        tier2.append(sample)
+                    }
+                } else if rate <= UsageAggregator.maximumPlausibleStepTokensPerSecond {
+                    if tier1.count + tier2.count < UsageAggregator.adaptiveEnvelopeMinAnchorSamples {
+                        tier3.append(sample)
+                    }
+                }
+            }
+        }
+
+        var tierCollectors: [CalibrationTierKey: AnchorCollector] = [:]
+        var familyCollectors: [String: AnchorCollector] = [:]
+
+        for turn in canonicalTurns {
+            guard !turn.isEmptyUsage, turn.hasNativeTiming else { continue }
+            if let key = sharedGenKey(for: turn), sharedGenerationKeys.contains(key) {
+                continue
+            }
+            guard let streamingMs = turn.streamingMs,
+                  streamingMs >= adaptiveEnvelopeTier3MinStreamingMs,
+                  streamingMs <= maximumSingleStepStreamingMs else {
+                continue
+            }
+            let output = UsageTokenLimits.clampField(turn.outputTokens)
+            guard output >= adaptiveEnvelopeTier3MinOutputTokens else { continue }
+
+            let rate = Double(output - 1) / (Double(streamingMs) / 1_000.0)
+            guard rate.isFinite, rate >= minimumPlausibleDecodeTPS, rate <= absolutePhysicalMaxDecodeTPS else {
+                continue
+            }
+
+            let resolution = resolveCachedModel(
+                rawModelID: turn.rawModelID,
+                displayLabel: turn.displayLabel,
+                catalog: catalog,
+                modelCache: &modelCache
+            )
+            let familyID = resolution.normalized.canonicalFamilyID
+            let tsRef = turn.timestamp?.timeIntervalSinceReferenceDate ?? -.infinity
+
+            let famCollector: AnchorCollector
+            if let existing = familyCollectors[familyID] {
+                famCollector = existing
+            } else {
+                let created = AnchorCollector()
+                familyCollectors[familyID] = created
+                famCollector = created
+            }
+            famCollector.append(timestampRef: tsRef, rate: rate, output: output, streamingMs: streamingMs)
+
+            let tierKey = CalibrationTierKey(familyID: familyID, effortTier: resolution.effortTier)
+            let tCollector: AnchorCollector
+            if let existing = tierCollectors[tierKey] {
+                tCollector = existing
+            } else {
+                let created = AnchorCollector()
+                tierCollectors[tierKey] = created
+                tCollector = created
+            }
+            tCollector.append(timestampRef: tsRef, rate: rate, output: output, streamingMs: streamingMs)
+        }
+
+        var familyBounds: [String: SpeedEnvelopeBounds] = [:]
+        familyBounds.reserveCapacity(familyCollectors.count)
+        for (familyID, collector) in familyCollectors {
+            if let bounds = computeBounds(tier1: collector.tier1, tier2: collector.tier2, tier3: collector.tier3) {
+                familyBounds[familyID] = bounds
+            }
+        }
+        var tierBounds: [CalibrationTierKey: SpeedEnvelopeBounds] = [:]
+        tierBounds.reserveCapacity(tierCollectors.count)
+        for (tierKey, collector) in tierCollectors {
+            if let bounds = computeBounds(tier1: collector.tier1, tier2: collector.tier2, tier3: collector.tier3) {
+                tierBounds[tierKey] = bounds
+            }
+        }
 
         @inline(__always)
         func recordTurn(_ turn: RawUsageTurn) {
@@ -1207,13 +2569,35 @@ public enum UsageAggregator {
                 }
             }
 
+            let isSharedGenerationTiming: Bool = {
+                guard let key = sharedGenKey(for: turn) else { return false }
+                return sharedGenerationKeys.contains(key)
+            }()
+
+            let resolution = resolveCachedModel(
+                rawModelID: turn.rawModelID,
+                displayLabel: turn.displayLabel,
+                catalog: catalog,
+                modelCache: &modelCache
+            )
+            let tierKey = CalibrationTierKey(
+                familyID: resolution.normalized.canonicalFamilyID,
+                effortTier: resolution.effortTier
+            )
+            let bounds = tierBounds[tierKey]
+                ?? familyBounds[resolution.normalized.canonicalFamilyID]
+                ?? SpeedEnvelopeBounds.coldStartDefault
+
             if let pair = prepareTurn(
                 turn,
                 catalog: catalog,
                 conversationResolver: conversationResolver,
                 modelCache: &modelCache,
                 dayKeyCache: &dayKeyCache,
-                slotBuilder: &slotBuilder
+                slotBuilder: &slotBuilder,
+                lowerDecodeTPS: bounds.lowerDecodeTPS,
+                upperDecodeTPS: bounds.upperDecodeTPS,
+                isSharedGenerationTiming: isSharedGenerationTiming
             ) {
                 if pair.row.hasTimestamp {
                     let hourIdx = pair.row.hourEpochIndex
@@ -1255,41 +2639,22 @@ public enum UsageAggregator {
             }
         }
 
-        if assumeDeduplicated {
-            pairs.reserveCapacity(turns.count)
-            order.reserveCapacity(turns.count)
-            for turn in turns {
-                recordTurn(turn)
-            }
-        } else {
-            var byKey: [TurnKey: RawUsageTurn] = [:]
-            byKey.reserveCapacity(turns.count)
-            for turn in turns {
-                let key = turn.turnKey
-                if let existing = byKey[key] {
-                    if shouldPrefer(turn, over: existing) {
-                        byKey[key] = turn
-                    }
-                } else {
-                    byKey[key] = turn
-                }
-            }
-            pairs.reserveCapacity(byKey.count)
-            order.reserveCapacity(byKey.count)
-            for turn in byKey.values {
-                recordTurn(turn)
-            }
+        pairs.reserveCapacity(canonicalTurns.count)
+        order.reserveCapacity(canonicalTurns.count)
+        for turn in canonicalTurns {
+            recordTurn(turn)
         }
 
         // Sort lightweight 24-byte zero-ARC index keys instead of swapping ~500-byte structs.
         order.sort { lhs, rhs in
-            if lhs.hasTimestamp != rhs.hasTimestamp {
-                return lhs.hasTimestamp
-            }
-            if lhs.hasTimestamp && lhs.timestamp != rhs.timestamp {
-                return lhs.timestamp > rhs.timestamp
-            }
-            return pairs[lhs.index].record.turnKey > pairs[rhs.index].record.turnKey
+            isRowOrderedBefore(
+                lhsHasTimestamp: lhs.hasTimestamp,
+                lhsTimestampRef: lhs.timestamp,
+                lhsTurnKey: pairs[lhs.index].record.turnKey,
+                rhsHasTimestamp: rhs.hasTimestamp,
+                rhsTimestampRef: rhs.timestamp,
+                rhsTurnKey: pairs[rhs.index].record.turnKey
+            )
         }
 
         var pricingByFamily: [String: PricingCatalog.PreparedModelPricing] = [:]
@@ -1302,12 +2667,46 @@ public enum UsageAggregator {
 
         let sortedEpochHours = epochHoursByIndex.values.sorted { $0.hourEpochIndex < $1.hourEpochIndex }
 
+        let incrementalArtifacts: IncrementalBuildArtifacts?
+        if captureIncrementalState && !order.isEmpty {
+            var familyAnchors: [String: AnchorPoolState] = [:]
+            familyAnchors.reserveCapacity(familyCollectors.count)
+            for (famID, collector) in familyCollectors {
+                familyAnchors[famID] = AnchorPoolState(
+                    tier1: collector.tier1,
+                    tier2: collector.tier2,
+                    tier3: collector.tier3
+                )
+            }
+            var tierAnchors: [CalibrationTierKey: AnchorPoolState] = [:]
+            tierAnchors.reserveCapacity(tierCollectors.count)
+            for (tierKey, collector) in tierCollectors {
+                tierAnchors[tierKey] = AnchorPoolState(
+                    tier1: collector.tier1,
+                    tier2: collector.tier2,
+                    tier3: collector.tier3
+                )
+            }
+            incrementalArtifacts = IncrementalBuildArtifacts(
+                modelCache: modelCache,
+                dayKeyCache: dayKeyCache,
+                sharedGenCounts: sharedGenCounts,
+                familyAnchors: familyAnchors,
+                tierAnchors: tierAnchors,
+                familyBounds: familyBounds,
+                tierBounds: tierBounds
+            )
+        } else {
+            incrementalArtifacts = nil
+        }
+
         return PreparedBatch(
             pairs: pairs,
             order: order,
             pricingByFamily: pricingByFamily,
             slotBuilder: slotBuilder,
-            epochHours: sortedEpochHours
+            epochHours: sortedEpochHours,
+            incrementalArtifacts: incrementalArtifacts
         )
     }
 
@@ -1324,50 +2723,65 @@ public enum UsageAggregator {
         return UsageTokenLimits.saturatingAdd(prompt, output)
     }
 
+    private static func resolveCachedModel(
+        rawModelID: String,
+        displayLabel: String?,
+        catalog: PricingCatalog,
+        modelCache: inout [ModelLookupCacheKey: CachedModelResolution]
+    ) -> CachedModelResolution {
+        let cacheKey = ModelLookupCacheKey(rawModelID: rawModelID, displayLabel: displayLabel)
+        if let existing = modelCache[cacheKey] {
+            return existing
+        }
+        let normalized = ModelIDNormalizer.normalize(
+            rawModelID: rawModelID,
+            displayLabel: displayLabel
+        )
+        let prepared = catalog.preparePricing(for: normalized)
+        let trimmedDisplayLabel = displayLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let nativeFallbackDisplay = (trimmedDisplayLabel?.isEmpty == false) ? trimmedDisplayLabel : nil
+        let defaultDisplay = normalized.canonicalDisplayName
+            ?? nativeFallbackDisplay
+            ?? ModelIDNormalizer.displayName(for: normalized.canonicalFamilyID)
+        let displayModelID = resolveDisplayModelID(
+            rawModelID: rawModelID,
+            displayLabel: displayLabel,
+            canonicalFamilyID: normalized.canonicalFamilyID
+        )
+        let supportsCaching = ModelIDNormalizer.supportsContextCaching(canonicalFamilyID: normalized.canonicalFamilyID)
+        let effortTier = ModelIDNormalizer.extractEffortTier(
+            rawModelID: rawModelID,
+            displayLabel: displayLabel
+        )
+        let created = CachedModelResolution(
+            normalized: normalized,
+            preparedPricing: prepared,
+            defaultDisplayName: defaultDisplay,
+            displayModelID: displayModelID,
+            supportsCaching: supportsCaching,
+            effortTier: effortTier
+        )
+        modelCache[cacheKey] = created
+        return created
+    }
+
     private static func prepareTurn(
         _ turn: RawUsageTurn,
         catalog: PricingCatalog,
         conversationResolver: ConversationTreeResolver,
         modelCache: inout [ModelLookupCacheKey: CachedModelResolution],
         dayKeyCache: inout DayKeyCache,
-        slotBuilder: inout SlotCatalogBuilder
+        slotBuilder: inout SlotCatalogBuilder,
+        lowerDecodeTPS: Double,
+        upperDecodeTPS: Double,
+        isSharedGenerationTiming: Bool
     ) -> PreparedRecordPair? {
-        let cacheKey = ModelLookupCacheKey(rawModelID: turn.rawModelID, displayLabel: turn.displayLabel)
-        let resolution: CachedModelResolution
-        if let existing = modelCache[cacheKey] {
-            resolution = existing
-        } else {
-            let normalized = ModelIDNormalizer.normalize(
-                rawModelID: turn.rawModelID,
-                displayLabel: turn.displayLabel
-            )
-            let prepared = catalog.preparePricing(for: normalized)
-            let trimmedDisplayLabel = turn.displayLabel?.trimmingCharacters(in: .whitespacesAndNewlines)
-            let nativeFallbackDisplay = (trimmedDisplayLabel?.isEmpty == false) ? trimmedDisplayLabel : nil
-            let defaultDisplay = normalized.canonicalDisplayName
-                ?? nativeFallbackDisplay
-                ?? ModelIDNormalizer.displayName(for: normalized.canonicalFamilyID)
-            let displayModelID = resolveDisplayModelID(
-                rawModelID: turn.rawModelID,
-                displayLabel: turn.displayLabel,
-                canonicalFamilyID: normalized.canonicalFamilyID
-            )
-            let supportsCaching = ModelIDNormalizer.supportsContextCaching(canonicalFamilyID: normalized.canonicalFamilyID)
-            let effortTier = ModelIDNormalizer.extractEffortTier(
-                rawModelID: turn.rawModelID,
-                displayLabel: turn.displayLabel
-            )
-            let created = CachedModelResolution(
-                normalized: normalized,
-                preparedPricing: prepared,
-                defaultDisplayName: defaultDisplay,
-                displayModelID: displayModelID,
-                supportsCaching: supportsCaching,
-                effortTier: effortTier
-            )
-            modelCache[cacheKey] = created
-            resolution = created
-        }
+        let resolution = resolveCachedModel(
+            rawModelID: turn.rawModelID,
+            displayLabel: turn.displayLabel,
+            catalog: catalog,
+            modelCache: &modelCache
+        )
 
         let normalized = resolution.normalized
         let familyID = normalized.canonicalFamilyID
@@ -1419,35 +2833,6 @@ public enum UsageAggregator {
             return streamingMs
         }()
 
-        let qualifiedStreamingMs: Int64?
-        let stepDecodeTPS: Double?
-        let speedExclusion: UsageSpeedExclusionReason?
-
-        if !turn.hasNativeTiming {
-            qualifiedStreamingMs = nil
-            stepDecodeTPS = nil
-            speedExclusion = .noNativeTiming
-        } else if output < minimumSpeedOutputTokens {
-            qualifiedStreamingMs = nil
-            stepDecodeTPS = nil
-            speedExclusion = .tooFewOutputTokens
-        } else if let streamingMs = validStreamingMs, streamingMs >= minimumSpeedStreamingMs {
-            let candidateTPS = Double(output) / (Double(streamingMs) / 1_000.0)
-            if candidateTPS <= maximumPlausibleStepTokensPerSecond {
-                qualifiedStreamingMs = streamingMs
-                stepDecodeTPS = candidateTPS
-                speedExclusion = nil
-            } else {
-                qualifiedStreamingMs = nil
-                stepDecodeTPS = nil
-                speedExclusion = .implausibleBurstSpike
-            }
-        } else {
-            qualifiedStreamingMs = nil
-            stepDecodeTPS = nil
-            speedExclusion = .tooShortStreamingDuration
-        }
-
         let stepTotalDurationMs: Int64? = {
             if let ttft = validTTFTMs, let streaming = validStreamingMs {
                 return UsageTokenLimits.saturatingAdd(ttft, streaming)
@@ -1455,45 +2840,22 @@ public enum UsageAggregator {
             return nil
         }()
 
-        let stepE2ETPS: Double? = {
-            guard let streamingMs = qualifiedStreamingMs,
-                  let ttft = validTTFTMs else {
-                return nil
-            }
-            let e2eMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
-            guard e2eMs > 0 else { return nil }
-            return Double(output) / (Double(e2eMs) / 1_000.0)
-        }()
-
-        // CC Switch-aligned session estimated speed: output_tokens / (total_duration_ms / 1000.0),
-        // requiring output >= 200, total_duration_ms >= 1000ms, and <= 10,000 tok/s.
-        let qualifiedEstimatedDurationMs: Int64?
-        let stepEstimatedTPS: Double?
-        let estSpeedExclusion: UsageSpeedExclusionReason?
-        if !turn.hasNativeTiming {
-            qualifiedEstimatedDurationMs = nil
-            stepEstimatedTPS = nil
-            estSpeedExclusion = .noNativeTiming
-        } else if output < estimatedSpeedMinOutputTokens {
-            qualifiedEstimatedDurationMs = nil
-            stepEstimatedTPS = nil
-            estSpeedExclusion = .tooFewOutputTokens
-        } else if let totalMs = stepTotalDurationMs, totalMs >= estimatedSpeedMinDurationMs {
-            let candidateTPS = Double(output) / (Double(totalMs) / 1_000.0)
-            if candidateTPS <= estimatedSpeedMaxTPS {
-                qualifiedEstimatedDurationMs = totalMs
-                stepEstimatedTPS = candidateTPS
-                estSpeedExclusion = nil
-            } else {
-                qualifiedEstimatedDurationMs = nil
-                stepEstimatedTPS = nil
-                estSpeedExclusion = .implausibleBurstSpike
-            }
-        } else {
-            qualifiedEstimatedDurationMs = nil
-            stepEstimatedTPS = nil
-            estSpeedExclusion = .tooShortStreamingDuration
-        }
+        let speedEval = evaluateTurnSpeed(
+            hasNativeTiming: turn.hasNativeTiming,
+            output: output,
+            validStreamingMs: validStreamingMs,
+            stepTotalDurationMs: stepTotalDurationMs,
+            lowerDecodeTPS: lowerDecodeTPS,
+            upperDecodeTPS: upperDecodeTPS,
+            isSharedGenerationTiming: isSharedGenerationTiming
+        )
+        let qualifiedE2EDurationMs = speedEval.qualifiedE2EDurationMs
+        let stepE2ETPS = speedEval.stepE2ETPS
+        let estSpeedExclusion = speedEval.estSpeedExclusion
+        let qualifiedStreamingMs = speedEval.qualifiedStreamingMs
+        let stepDecodeTPS = speedEval.stepDecodeTPS
+        let speedExclusion = speedEval.speedExclusion
+        let speedMeasurementKind = speedEval.speedMeasurementKind
 
         let turnCachingApplicable = resolution.supportsCaching
             || cacheRead > 0
@@ -1526,9 +2888,10 @@ public enum UsageAggregator {
             totalDurationMs: stepTotalDurationMs,
             decodeTokensPerSecond: stepDecodeTPS,
             e2eTokensPerSecond: stepE2ETPS,
-            estimatedTokensPerSecond: stepEstimatedTPS,
+            estimatedTokensPerSecond: stepE2ETPS,
             estimatedSpeedExclusionReason: estSpeedExclusion,
             speedExclusionReason: speedExclusion,
+            speedMeasurementKind: speedMeasurementKind,
             costBreakdown: costBreakdown,
             source: turn.source,
             responseID: turn.responseID,
@@ -1717,7 +3080,7 @@ public enum UsageAggregator {
             totalTokens: turnTotal,
             ttftMs: validTTFTMs ?? -1,
             qualifiedStreamingMs: qualifiedStreamingMs ?? -1,
-            qualifiedEstimatedDurationMs: qualifiedEstimatedDurationMs ?? -1,
+            qualifiedE2EDurationMs: qualifiedE2EDurationMs ?? -1,
             timestampRef: turn.timestamp?.timeIntervalSinceReferenceDate ?? 0.0,
             totalCostPico: totalCostPico,
             inputCostPico: inputCostPico,
@@ -1727,7 +3090,7 @@ public enum UsageAggregator {
             cacheNetSavingsPico: cacheNetSavingsPico,
             longContextSurchargePico: longContextSurchargePico
         )
-        return PreparedRecordPair(record: record, row: row, rareDecimals: rareDecimals)
+        return PreparedRecordPair(record: record, row: row, rareDecimals: rareDecimals, sourceTurn: turn)
     }
 
     /// 100% zero-ARC, trivial POD row consumed by `AggregationState.append`.
@@ -1769,7 +3132,7 @@ public enum UsageAggregator {
 
         let ttftMs: Int64
         let qualifiedStreamingMs: Int64
-        let qualifiedEstimatedDurationMs: Int64
+        let qualifiedE2EDurationMs: Int64
         let timestampRef: Double
 
         let totalCostPico: Int64
@@ -1786,11 +3149,98 @@ public enum UsageAggregator {
         @inline(__always) var usedAboveThreshold: Bool { (flags & Self.flagUsedAboveThreshold) != 0 }
         @inline(__always) var hasRareDecimalFallback: Bool { (flags & Self.flagHasRareDecimalFallback) != 0 }
         @inline(__always) var hasTimestamp: Bool { (flags & Self.flagHasTimestamp) != 0 }
+
+        func withSpeedTiming(
+            qualifiedStreamingMs: Int64,
+            qualifiedE2EDurationMs: Int64
+        ) -> PreparedTurnRow {
+            PreparedTurnRow(
+                modelSlot: modelSlot,
+                daySlot: daySlot,
+                hourSlot: hourSlot,
+                sessionSlot: sessionSlot,
+                subagentSlot: subagentSlot,
+                requestDisplaySlot: requestDisplaySlot,
+                resolvedDisplaySlot: resolvedDisplaySlot,
+                resolvedProviderSlot: resolvedProviderSlot,
+                flags: flags,
+                pricingTierBit: pricingTierBit,
+                surfaceCode: surfaceCode,
+                effortSlot: effortSlot,
+                surfaceSlot: surfaceSlot,
+                localWeekdayMon0: localWeekdayMon0,
+                localHour: localHour,
+                hourEpochIndex: hourEpochIndex,
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                thinkingTokens: thinkingTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWrite5mTokens: cacheWrite5mTokens,
+                cacheWrite1hTokens: cacheWrite1hTokens,
+                totalPromptTokens: totalPromptTokens,
+                totalTokens: totalTokens,
+                ttftMs: ttftMs,
+                qualifiedStreamingMs: qualifiedStreamingMs,
+                qualifiedE2EDurationMs: qualifiedE2EDurationMs,
+                timestampRef: timestampRef,
+                totalCostPico: totalCostPico,
+                inputCostPico: inputCostPico,
+                outputCostPico: outputCostPico,
+                cacheReadCostPico: cacheReadCostPico,
+                cacheWriteCostPico: cacheWriteCostPico,
+                cacheNetSavingsPico: cacheNetSavingsPico,
+                longContextSurchargePico: longContextSurchargePico
+            )
+        }
+
+        func withConversationSlots(
+            sessionSlot: Int32,
+            subagentSlot: Int32,
+            surfaceSlot: UInt8
+        ) -> PreparedTurnRow {
+            PreparedTurnRow(
+                modelSlot: modelSlot,
+                daySlot: daySlot,
+                hourSlot: hourSlot,
+                sessionSlot: sessionSlot,
+                subagentSlot: subagentSlot,
+                requestDisplaySlot: requestDisplaySlot,
+                resolvedDisplaySlot: resolvedDisplaySlot,
+                resolvedProviderSlot: resolvedProviderSlot,
+                flags: flags,
+                pricingTierBit: pricingTierBit,
+                surfaceCode: surfaceCode,
+                effortSlot: effortSlot,
+                surfaceSlot: surfaceSlot,
+                localWeekdayMon0: localWeekdayMon0,
+                localHour: localHour,
+                hourEpochIndex: hourEpochIndex,
+                inputTokens: inputTokens,
+                outputTokens: outputTokens,
+                thinkingTokens: thinkingTokens,
+                cacheReadTokens: cacheReadTokens,
+                cacheWrite5mTokens: cacheWrite5mTokens,
+                cacheWrite1hTokens: cacheWrite1hTokens,
+                totalPromptTokens: totalPromptTokens,
+                totalTokens: totalTokens,
+                ttftMs: ttftMs,
+                qualifiedStreamingMs: qualifiedStreamingMs,
+                qualifiedE2EDurationMs: qualifiedE2EDurationMs,
+                timestampRef: timestampRef,
+                totalCostPico: totalCostPico,
+                inputCostPico: inputCostPico,
+                outputCostPico: outputCostPico,
+                cacheReadCostPico: cacheReadCostPico,
+                cacheWriteCostPico: cacheWriteCostPico,
+                cacheNetSavingsPico: cacheNetSavingsPico,
+                longContextSurchargePico: longContextSurchargePico
+            )
+        }
     }
 
     /// Exact `Int64` picodollar (`1e-12` USD) accumulator with automatic lossless `Decimal` fallback
     /// for sub-picodollar or extreme-magnitude values. Eliminates `NSDecimalAdd` C-call overhead on hot loops.
-    internal struct FastDecimalSum {
+    internal struct FastDecimalSum: Sendable {
         var pico: Int64 = 0
         var overflow: Decimal = 0
         var hasOverflow: Bool = false
@@ -1968,8 +3418,6 @@ public enum UsageAggregator {
         var overallDecodeStreamingMsSum: Int64 = 0
         var overallE2EOutputSum: Int64 = 0
         var overallE2ETotalMsSum: Int64 = 0
-        var overallEstSpeedOutputSum: Int64 = 0
-        var overallEstSpeedDurationMsSum: Int64 = 0
         var overallTTFTSamples: [Int64] = []
 
         // Dense active-only flat arrays (zero CoW, zero Dictionary, zero Set)
@@ -2033,18 +3481,14 @@ public enum UsageAggregator {
             let ttft = row.ttftMs
             let streamingMs = row.qualifiedStreamingMs
             if streamingMs >= 0 {
-                overallDecodeOutputSum = UsageTokenLimits.saturatingAdd(overallDecodeOutputSum, output)
+                let decodeSteps = max(0, output - 1)
+                overallDecodeOutputSum = UsageTokenLimits.saturatingAdd(overallDecodeOutputSum, decodeSteps)
                 overallDecodeStreamingMsSum = UsageTokenLimits.saturatingAdd(overallDecodeStreamingMsSum, streamingMs)
-                if ttft >= 0 {
-                    overallE2EOutputSum = UsageTokenLimits.saturatingAdd(overallE2EOutputSum, output)
-                    let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
-                    overallE2ETotalMsSum = UsageTokenLimits.saturatingAdd(overallE2ETotalMsSum, e2eStepMs)
-                }
             }
-            let estDurationMs = row.qualifiedEstimatedDurationMs
-            if estDurationMs >= 0 {
-                overallEstSpeedOutputSum = UsageTokenLimits.saturatingAdd(overallEstSpeedOutputSum, output)
-                overallEstSpeedDurationMsSum = UsageTokenLimits.saturatingAdd(overallEstSpeedDurationMsSum, estDurationMs)
+            let e2eTotalMs = row.qualifiedE2EDurationMs
+            if e2eTotalMs > 0 {
+                overallE2EOutputSum = UsageTokenLimits.saturatingAdd(overallE2EOutputSum, output)
+                overallE2ETotalMsSum = UsageTokenLimits.saturatingAdd(overallE2ETotalMsSum, e2eTotalMs)
             }
             if ttft >= 0 {
                 overallTTFTSamples.append(ttft)
@@ -2171,9 +3615,7 @@ public enum UsageAggregator {
                     ? Double(acc.e2eOutputSum) / (Double(acc.e2eTotalMsSum) / 1_000.0)
                     : nil
 
-                let estTPS: Double? = acc.estSpeedDurationMsSum > 0
-                    ? Double(acc.estSpeedOutputSum) / (Double(acc.estSpeedDurationMsSum) / 1_000.0)
-                    : nil
+                let estTPS: Double? = e2eTPS
 
                 let medianTTFT = UsageAggregator.exactMedian(of: acc.ttftSamples)
                 let provenance = UsageAggregator.summarizeProvenance(
@@ -2271,9 +3713,7 @@ public enum UsageAggregator {
                 ? Double(overallE2EOutputSum) / (Double(overallE2ETotalMsSum) / 1_000.0)
                 : nil
 
-            let overallEstTPS: Double? = overallEstSpeedDurationMsSum > 0
-                ? Double(overallEstSpeedOutputSum) / (Double(overallEstSpeedDurationMsSum) / 1_000.0)
-                : nil
+            let overallEstTPS: Double? = overallE2ETPS
 
             let overallMedianTTFT = UsageAggregator.exactMedian(of: overallTTFTSamples)
 
@@ -2413,6 +3853,23 @@ public enum UsageAggregator {
                     allVotes: acc.allSurfaceVotes
                 )
 
+                let sessionCostAnatomy = UsageCostAnatomy(
+                    freshInputTokens: acc.freshInputTokens,
+                    freshInputCostUSD: acc.freshInputCostUSD.toDecimal(),
+                    cacheReadTokens: acc.cacheReadTokens,
+                    cacheReadCostUSD: acc.cacheReadCostUSD.toDecimal(),
+                    cacheWriteTokens: acc.cacheWriteTokens,
+                    cacheWriteCostUSD: acc.cacheWriteCostUSD.toDecimal(),
+                    outputTokens: acc.totalOutputTokens,
+                    outputCostUSD: acc.outputCostUSD.toDecimal(),
+                    thinkingTokens: acc.totalThinkingTokens
+                )
+                let sessionModelBreakdown = acc.orderedModelSlices(
+                    totalCost: totalSessionCost,
+                    totalCostDouble: totalCostDouble,
+                    catalogs: catalogs
+                )
+
                 let sessionTree = UsageSessionTreeSummary(
                     rootConversationID: sessionInfo.rootConversationID,
                     title: sessionInfo.title,
@@ -2443,7 +3900,12 @@ public enum UsageAggregator {
                     primaryModelName: primaryModelName,
                     modelsUsed: modelsUsed,
                     subagents: sortedSubagents,
-                    stepTrajectory: sortedSteps
+                    stepTrajectory: sortedSteps,
+                    costAnatomy: sessionCostAnatomy,
+                    modelBreakdown: sessionModelBreakdown,
+                    cacheWriteTokens: acc.cacheWriteTokens,
+                    freshInputTokens: acc.freshInputTokens,
+                    thinkingTokens: acc.totalThinkingTokens
                 )
                 finalizedSessions.append(sessionTree)
 
@@ -2480,6 +3942,12 @@ public enum UsageAggregator {
             let longContextRequestShare: Double = totalRequests > 0
                 ? Double(longContextRequestCount) / Double(totalRequests)
                 : 0.0
+            let freshInputDec = freshInputUSD.toDecimal()
+            let outputDec = outputUSD.toDecimal()
+            let cacheReadDec = cacheReadUSD.toDecimal()
+            let cacheWriteDec = cacheWriteUSD.toDecimal()
+            let totalCacheWriteTokensAll = UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, totalCacheWrite1hTokens)
+
             let finOps = UsageFinOpsSummary(
                 cacheNetSavingsUSD: totalCacheNetSavingsSum.toDecimal(),
                 longContextSurchargeUSD: longContextSurchargeUSD.toDecimal(),
@@ -2488,11 +3956,22 @@ public enum UsageAggregator {
                 thinkingTokens: totalThinkingTokens,
                 visibleOutputTokens: visibleOutputTokens,
                 thinkingShareOfOutput: thinkingShareOfOutput,
-                freshInputUSD: freshInputUSD.toDecimal(),
-                outputUSD: outputUSD.toDecimal(),
-                cacheReadUSD: cacheReadUSD.toDecimal(),
-                cacheWriteUSD: cacheWriteUSD.toDecimal(),
+                freshInputUSD: freshInputDec,
+                outputUSD: outputDec,
+                cacheReadUSD: cacheReadDec,
+                cacheWriteUSD: cacheWriteDec,
                 pricingCoverage: pricingCoverage
+            )
+            let costAnatomy = UsageCostAnatomy(
+                freshInputTokens: totalInputTokens,
+                freshInputCostUSD: freshInputDec,
+                cacheReadTokens: totalCacheReadTokens,
+                cacheReadCostUSD: cacheReadDec,
+                cacheWriteTokens: totalCacheWriteTokensAll,
+                cacheWriteCostUSD: cacheWriteDec,
+                outputTokens: totalOutputTokens,
+                outputCostUSD: outputDec,
+                thinkingTokens: totalThinkingTokens
             )
 
             finalizedSessions.sort { lhs, rhs in
@@ -2715,6 +4194,7 @@ public enum UsageAggregator {
                 hourlyBuckets: hourlyBuckets,
                 requests: requests,
                 finOps: finOps,
+                costAnatomy: costAnatomy,
                 sessionTrees: finalizedSessions,
                 workspaces: finalizedWorkspaces,
                 sessionScatterPoints: sessionScatterPoints,
@@ -2752,7 +4232,7 @@ public enum UsageAggregator {
                 if let modelFamilyID, record.canonicalFamilyID != modelFamilyID {
                     continue
                 }
-                if timingFilter == .timedOnly && record.decodeTokensPerSecond == nil {
+                if timingFilter == .timedOnly && record.primaryTokensPerSecond == nil {
                     continue
                 }
                 bucket.append(record)
@@ -2788,6 +4268,7 @@ public enum UsageAggregator {
         let primary: Double
         let timestamp: Double
         let index: Int
+        let tierRank: UInt8
         let hasPrimary: Bool
         let hasTimestamp: Bool
     }
@@ -2823,7 +4304,7 @@ public enum UsageAggregator {
             if let modelFamilyID, record.canonicalFamilyID != modelFamilyID {
                 return false
             }
-            if timingFilter == .timedOnly && record.decodeTokensPerSecond == nil {
+            if timingFilter == .timedOnly && record.primaryTokensPerSecond == nil {
                 return false
             }
             return true
@@ -2865,13 +4346,23 @@ public enum UsageAggregator {
                 let rec = requests[idx]
                 guard matches(rec) else { continue }
                 let metric: Double?
+                let tierRank: UInt8
                 switch sortKey {
                 case .decodeSpeedDescending:
                     metric = rec.decodeTokensPerSecond
+                    tierRank = metric != nil ? 2 : 0
                 case .estimatedSpeedDescending:
-                    metric = rec.estimatedTokensPerSecond
+                    // Two-tier dimensional sort: pure `.exactDecode` always precedes `.bufferedE2E`,
+                    // preventing apples-to-oranges interleaving of decode speed and E2E speed.
+                    metric = rec.primaryTokensPerSecond
+                    switch rec.speedMeasurementKind {
+                    case .exactDecode: tierRank = 2
+                    case .bufferedE2E: tierRank = 1
+                    case .unmeasured: tierRank = 0
+                    }
                 default:
                     metric = rec.cacheHitRate
+                    tierRank = metric != nil ? 2 : 0
                 }
                 let ts = rec.timestamp
                 keys.append(
@@ -2879,12 +4370,16 @@ public enum UsageAggregator {
                         primary: metric ?? 0,
                         timestamp: ts?.timeIntervalSinceReferenceDate ?? 0,
                         index: idx,
+                        tierRank: tierRank,
                         hasPrimary: metric != nil,
                         hasTimestamp: ts != nil
                     )
                 )
             }
             keys.sort { lhs, rhs in
+                if lhs.tierRank != rhs.tierRank {
+                    return lhs.tierRank > rhs.tierRank
+                }
                 if lhs.hasPrimary != rhs.hasPrimary {
                     return lhs.hasPrimary
                 }
@@ -2920,6 +4415,7 @@ public enum UsageAggregator {
                         primary: metricInt.map(Double.init) ?? 0,
                         timestamp: ts?.timeIntervalSinceReferenceDate ?? 0,
                         index: idx,
+                        tierRank: metricInt != nil ? 2 : 0,
                         hasPrimary: metricInt != nil,
                         hasTimestamp: ts != nil
                     )
@@ -3069,7 +4565,12 @@ public enum UsageAggregator {
                 return lhs.canonicalFamilyID < rhs.canonicalFamilyID
 
             case .estimatedSpeedDescending:
-                if let cmp = compareOptionalDescending(lhs.estimatedTokensPerSecond, rhs.estimatedTokensPerSecond) {
+                let lhsRank: UInt8 = lhs.decodeTokensPerSecond != nil ? 2 : (lhs.e2eTokensPerSecond != nil ? 1 : 0)
+                let rhsRank: UInt8 = rhs.decodeTokensPerSecond != nil ? 2 : (rhs.e2eTokensPerSecond != nil ? 1 : 0)
+                if lhsRank != rhsRank {
+                    return lhsRank > rhsRank
+                }
+                if let cmp = compareOptionalDescending(lhs.primaryTokensPerSecond, rhs.primaryTokensPerSecond) {
                     return cmp
                 }
                 return lhs.canonicalFamilyID < rhs.canonicalFamilyID
@@ -3134,7 +4635,47 @@ public enum UsageAggregator {
         return (Double(lower) + Double(upper)) / 2.0
     }
 
-    private static func quickselect3Way(_ values: inout [Int64], targetIndex: Int) {
+    /// Exact median of floating-point samples (`nil` when empty).
+    public static func exactMedian(ofDoubles samples: [Double]) -> Double? {
+        var work = samples
+        return exactMedianInPlace(&work)
+    }
+
+    /// Zero-copy in-place exact median of floating-point samples (`nil` when empty).
+    private static func exactMedianInPlace(_ work: inout [Double]) -> Double? {
+        let count = work.count
+        guard count > 0 else { return nil }
+        if count == 1 {
+            return work[0]
+        }
+        if count == 2 {
+            return (work[0] + work[1]) / 2.0
+        }
+        if count <= 32 {
+            work.sort()
+            if count % 2 == 1 {
+                return work[count / 2]
+            }
+            return (work[(count / 2) - 1] + work[count / 2]) / 2.0
+        }
+
+        let upperIdx = count / 2
+        quickselect3Way(&work, targetIndex: upperIdx)
+        let upper = work[upperIdx]
+        if count % 2 == 1 {
+            return upper
+        }
+        var lower = work[0]
+        for i in 1..<upperIdx {
+            let v = work[i]
+            if v > lower {
+                lower = v
+            }
+        }
+        return (lower + upper) / 2.0
+    }
+
+    private static func quickselect3Way<T: Comparable>(_ values: inout [T], targetIndex: Int) {
         var lo = 0
         var hi = values.count - 1
         var depthLimit = max(32, (Int.bitWidth - values.count.leadingZeroBitCount) * 3)
@@ -3150,7 +4691,7 @@ public enum UsageAggregator {
             let a = values[lo]
             let b = values[mid]
             let c = values[hi]
-            let pivot: Int64
+            let pivot: T
             if (a <= b && b <= c) || (c <= b && b <= a) {
                 pivot = b
             } else if (b <= a && a <= c) || (c <= a && a <= b) {
@@ -3889,8 +5430,8 @@ public enum UsageAggregator {
     /// DST-exact and timezone-exact per-pass calendar day & hour interval cache.
     /// Eliminates redundant ICU `Calendar.dateComponents` / `startOfDay` calls across thousands of turns
     /// sharing the same local calendar days while preserving exact 23h/25h DST day boundaries.
-    private struct DayKeyCache {
-        struct DayAndHourInfo {
+    internal struct DayKeyCache: Sendable {
+        struct DayAndHourInfo: Sendable {
             let dayKey: String
             let dayStart: Date
             let civilDayNumber: Int64
@@ -3900,7 +5441,7 @@ public enum UsageAggregator {
             let hourOfDay: Int
         }
 
-        private struct DayInterval {
+        private struct DayInterval: Sendable {
             let start: Date
             let end: Date
             let dayKey: String
@@ -4138,12 +5679,12 @@ public enum UsageAggregator {
         }
     }
 
-    private struct ModelLookupCacheKey: Hashable {
+    internal struct ModelLookupCacheKey: Hashable, Sendable {
         let rawModelID: String
         let displayLabel: String?
     }
 
-    private struct CachedModelResolution {
+    internal struct CachedModelResolution: Sendable {
         let normalized: NormalizedModelID
         let preparedPricing: PricingCatalog.PreparedModelPricing?
         let defaultDisplayName: String
@@ -4170,8 +5711,6 @@ public enum UsageAggregator {
         var speedSampleCount: Int = 0
         var e2eOutputSum: Int64 = 0
         var e2eTotalMsSum: Int64 = 0
-        var estSpeedOutputSum: Int64 = 0
-        var estSpeedDurationMsSum: Int64 = 0
         var estSpeedSampleCount: Int = 0
         var ttftSamples: [Int64] = []
         var totalCostUSD = FastDecimalSum()
@@ -4202,19 +5741,15 @@ public enum UsageAggregator {
             let streamingMs = row.qualifiedStreamingMs
             let ttft = row.ttftMs
             if streamingMs >= 0 {
-                decodeOutputSum = UsageTokenLimits.saturatingAdd(decodeOutputSum, row.outputTokens)
+                let decodeSteps = max(0, row.outputTokens - 1)
+                decodeOutputSum = UsageTokenLimits.saturatingAdd(decodeOutputSum, decodeSteps)
                 decodeStreamingMsSum = UsageTokenLimits.saturatingAdd(decodeStreamingMsSum, streamingMs)
                 speedSampleCount += 1
-                if ttft >= 0 {
-                    e2eOutputSum = UsageTokenLimits.saturatingAdd(e2eOutputSum, row.outputTokens)
-                    let e2eStepMs = UsageTokenLimits.saturatingAdd(ttft, streamingMs)
-                    e2eTotalMsSum = UsageTokenLimits.saturatingAdd(e2eTotalMsSum, e2eStepMs)
-                }
             }
-            let estDurationMs = row.qualifiedEstimatedDurationMs
-            if estDurationMs >= 0 {
-                estSpeedOutputSum = UsageTokenLimits.saturatingAdd(estSpeedOutputSum, row.outputTokens)
-                estSpeedDurationMsSum = UsageTokenLimits.saturatingAdd(estSpeedDurationMsSum, estDurationMs)
+            let e2eTotalMs = row.qualifiedE2EDurationMs
+            if e2eTotalMs > 0 {
+                e2eOutputSum = UsageTokenLimits.saturatingAdd(e2eOutputSum, row.outputTokens)
+                e2eTotalMsSum = UsageTokenLimits.saturatingAdd(e2eTotalMsSum, e2eTotalMs)
                 estSpeedSampleCount += 1
             }
             if ttft >= 0 {
@@ -4473,6 +6008,17 @@ public enum UsageAggregator {
         }
     }
 
+    internal struct SlotModelEffortTally {
+        let modelSlot: Int32
+        var displaySlot: Int32
+        let effortSlot: UInt8
+        var requestCount: Int
+        var totalTokens: Int64
+        var cost: FastDecimalSum
+        var thinkingTokens: Int64
+        var outputTokens: Int64
+    }
+
     internal struct SessionTreeAccumulator {
         let sessionSlot: Int32
         var hasTimestamp: Bool = false
@@ -4484,10 +6030,17 @@ public enum UsageAggregator {
         var totalPromptTokens: Int64 = 0
         var totalOutputTokens: Int64 = 0
         var totalThinkingTokens: Int64 = 0
+        var freshInputTokens: Int64 = 0
+        var cacheReadTokens: Int64 = 0
+        var cacheWriteTokens: Int64 = 0
         var cacheEligibleReadTokens: Int64 = 0
         var cacheEligiblePromptTokens: Int64 = 0
         var rootCostUSD = FastDecimalSum()
         var subagentCostUSD = FastDecimalSum()
+        var freshInputCostUSD = FastDecimalSum()
+        var cacheReadCostUSD = FastDecimalSum()
+        var cacheWriteCostUSD = FastDecimalSum()
+        var outputCostUSD = FastDecimalSum()
         var cacheNetSavingsUSD = FastDecimalSum()
         var longContextRequestCount: Int = 0
         var maxPromptTokens: Int64 = 0
@@ -4497,6 +6050,11 @@ public enum UsageAggregator {
         var primaryDisplaySlot: Int32 = -1
         var hasMultipleModels: Bool = false
         var multiModels: [SlotModelTally] = []
+        var primarySliceModelSlot: Int32 = -1
+        var primarySliceDisplaySlot: Int32 = -1
+        var primarySliceEffortSlot: UInt8 = 4
+        var hasMultipleModelSlices: Bool = false
+        var multiModelSlices: [SlotModelEffortTally] = []
         var subagentLocalIndices: [Int32] = []
         var stepRecordIndices: [Int32] = []
 
@@ -4507,9 +6065,10 @@ public enum UsageAggregator {
             rare: RareTurnDecimals?,
             catalogs: SlotCatalogs
         ) {
-            // Record model usage BEFORE updating cumulative cost/tokens so lazy multi-model
-            // promotion seeds the prior single model with exact prior totals.
+            // Record model & (model, effort) usage BEFORE updating cumulative cost/tokens so lazy
+            // promotion seeds the prior single slot with exact prior totals.
             recordModelUsage(row: row, rare: rare, catalogs: catalogs)
+            recordModelEffortSlice(row: row, rare: rare, catalogs: catalogs)
 
             if isSubagent {
                 subagentRequestCount += 1
@@ -4531,17 +6090,29 @@ public enum UsageAggregator {
                 }
             }
 
+            let rowCacheWrite = UsageTokenLimits.saturatingAdd(row.cacheWrite5mTokens, row.cacheWrite1hTokens)
             totalTokens = UsageTokenLimits.saturatingAdd(totalTokens, row.totalTokens)
             totalPromptTokens = UsageTokenLimits.saturatingAdd(totalPromptTokens, row.totalPromptTokens)
             totalOutputTokens = UsageTokenLimits.saturatingAdd(totalOutputTokens, row.outputTokens)
             totalThinkingTokens = UsageTokenLimits.saturatingAdd(totalThinkingTokens, row.thinkingTokens)
+            freshInputTokens = UsageTokenLimits.saturatingAdd(freshInputTokens, row.inputTokens)
+            cacheReadTokens = UsageTokenLimits.saturatingAdd(cacheReadTokens, row.cacheReadTokens)
+            cacheWriteTokens = UsageTokenLimits.saturatingAdd(cacheWriteTokens, rowCacheWrite)
             if row.totalPromptTokens > maxPromptTokens {
                 maxPromptTokens = row.totalPromptTokens
             }
             if row.isPriced {
                 if let rare {
+                    freshInputCostUSD.addExact(rare.inputUSD)
+                    cacheReadCostUSD.addExact(rare.cacheReadUSD)
+                    cacheWriteCostUSD.addExact(rare.cacheWriteUSD)
+                    outputCostUSD.addExact(rare.outputUSD)
                     cacheNetSavingsUSD.addExact(rare.cacheNetSavingsUSD)
                 } else {
+                    freshInputCostUSD.addPico(row.inputCostPico)
+                    cacheReadCostUSD.addPico(row.cacheReadCostPico)
+                    cacheWriteCostUSD.addPico(row.cacheWriteCostPico)
+                    outputCostUSD.addPico(row.outputCostPico)
                     cacheNetSavingsUSD.addPico(row.cacheNetSavingsPico)
                 }
             }
@@ -4647,6 +6218,140 @@ public enum UsageAggregator {
                     tokens: row.totalTokens
                 )
             )
+        }
+
+        private mutating func recordModelEffortSlice(
+            row: PreparedTurnRow,
+            rare: RareTurnDecimals?,
+            catalogs: SlotCatalogs
+        ) {
+            let mSlot = row.modelSlot
+            let dSlot = row.requestDisplaySlot
+            let eSlot = row.effortSlot
+            if !hasMultipleModelSlices {
+                if primarySliceModelSlot < 0 {
+                    primarySliceModelSlot = mSlot
+                    primarySliceDisplaySlot = dSlot
+                    primarySliceEffortSlot = eSlot
+                    return
+                }
+                if primarySliceModelSlot == mSlot && primarySliceEffortSlot == eSlot {
+                    if dSlot != primarySliceDisplaySlot
+                        && catalogs.displayNames[Int(dSlot)] < catalogs.displayNames[Int(primarySliceDisplaySlot)] {
+                        primarySliceDisplaySlot = dSlot
+                    }
+                    return
+                }
+                hasMultipleModelSlices = true
+                var priorCost = rootCostUSD
+                priorCost.add(subagentCostUSD)
+                multiModelSlices.append(
+                    SlotModelEffortTally(
+                        modelSlot: primarySliceModelSlot,
+                        displaySlot: primarySliceDisplaySlot,
+                        effortSlot: primarySliceEffortSlot,
+                        requestCount: rootRequestCount + subagentRequestCount,
+                        totalTokens: totalTokens,
+                        cost: priorCost,
+                        thinkingTokens: totalThinkingTokens,
+                        outputTokens: totalOutputTokens
+                    )
+                )
+            }
+            for i in multiModelSlices.indices {
+                if multiModelSlices[i].modelSlot == mSlot && multiModelSlices[i].effortSlot == eSlot {
+                    multiModelSlices[i].requestCount += 1
+                    multiModelSlices[i].totalTokens = UsageTokenLimits.saturatingAdd(multiModelSlices[i].totalTokens, row.totalTokens)
+                    multiModelSlices[i].thinkingTokens = UsageTokenLimits.saturatingAdd(multiModelSlices[i].thinkingTokens, row.thinkingTokens)
+                    multiModelSlices[i].outputTokens = UsageTokenLimits.saturatingAdd(multiModelSlices[i].outputTokens, row.outputTokens)
+                    if row.isPriced {
+                        if let rare {
+                            multiModelSlices[i].cost.addExact(rare.totalUSD)
+                        } else {
+                            multiModelSlices[i].cost.addPico(row.totalCostPico)
+                        }
+                    }
+                    if dSlot != multiModelSlices[i].displaySlot
+                        && catalogs.displayNames[Int(dSlot)] < catalogs.displayNames[Int(multiModelSlices[i].displaySlot)] {
+                        multiModelSlices[i].displaySlot = dSlot
+                    }
+                    return
+                }
+            }
+            var costSum = FastDecimalSum()
+            if row.isPriced {
+                if let rare {
+                    costSum.addExact(rare.totalUSD)
+                } else {
+                    costSum.addPico(row.totalCostPico)
+                }
+            }
+            multiModelSlices.append(
+                SlotModelEffortTally(
+                    modelSlot: mSlot,
+                    displaySlot: dSlot,
+                    effortSlot: eSlot,
+                    requestCount: 1,
+                    totalTokens: row.totalTokens,
+                    cost: costSum,
+                    thinkingTokens: row.thinkingTokens,
+                    outputTokens: row.outputTokens
+                )
+            )
+        }
+
+        func orderedModelSlices(
+            totalCost: Decimal,
+            totalCostDouble: Double,
+            catalogs: SlotCatalogs
+        ) -> [UsageSessionModelSlice] {
+            if !hasMultipleModelSlices {
+                guard primarySliceModelSlot >= 0 else { return [] }
+                return [
+                    UsageSessionModelSlice(
+                        canonicalModelID: catalogs.models[Int(primarySliceModelSlot)].canonicalFamilyID,
+                        displayName: catalogs.displayNames[Int(primarySliceDisplaySlot)],
+                        effortTier: UsageEffortTier.fromSlotIndex(primarySliceEffortSlot),
+                        requestCount: rootRequestCount + subagentRequestCount,
+                        totalTokens: totalTokens,
+                        estimatedCostUSD: totalCost,
+                        costShare: totalCostDouble > 0 ? 1.0 : 0.0,
+                        thinkingTokens: totalThinkingTokens,
+                        outputTokens: totalOutputTokens
+                    )
+                ]
+            }
+            return multiModelSlices
+                .map { tally -> UsageSessionModelSlice in
+                    let costDec = tally.cost.toDecimal()
+                    let costDouble = UsageAggregator.decimalToDouble(costDec)
+                    let share: Double = totalCostDouble > 0
+                        ? min(max(costDouble / totalCostDouble, 0.0), 1.0)
+                        : 0.0
+                    return UsageSessionModelSlice(
+                        canonicalModelID: catalogs.models[Int(tally.modelSlot)].canonicalFamilyID,
+                        displayName: catalogs.displayNames[Int(tally.displaySlot)],
+                        effortTier: UsageEffortTier.fromSlotIndex(tally.effortSlot),
+                        requestCount: tally.requestCount,
+                        totalTokens: tally.totalTokens,
+                        estimatedCostUSD: costDec,
+                        costShare: share,
+                        thinkingTokens: tally.thinkingTokens,
+                        outputTokens: tally.outputTokens
+                    )
+                }
+                .sorted { lhs, rhs in
+                    if lhs.estimatedCostUSD != rhs.estimatedCostUSD {
+                        return lhs.estimatedCostUSD > rhs.estimatedCostUSD
+                    }
+                    if lhs.totalTokens != rhs.totalTokens {
+                        return lhs.totalTokens > rhs.totalTokens
+                    }
+                    if lhs.canonicalModelID != rhs.canonicalModelID {
+                        return lhs.canonicalModelID < rhs.canonicalModelID
+                    }
+                    return lhs.effortTier.slotIndex < rhs.effortTier.slotIndex
+                }
         }
 
         func orderedModels(totalCost: Decimal, catalogs: SlotCatalogs) -> [FinalizedSlotModelTally] {

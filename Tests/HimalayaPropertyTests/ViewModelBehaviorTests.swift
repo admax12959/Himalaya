@@ -3080,4 +3080,142 @@ struct ViewModelBehaviorTests {
         #expect(!FileManager.default.fileExists(atPath: impossibleTarget.path))
         #expect(failToastCenter.visibleItems.contains { $0.tone == .error })
     }
+
+    @MainActor
+    @Test("Usage in-page push navigation, bi-directional actor filter sync, single-row top-step expand, Overview Cost Anatomy, and zero NSDecimalNumber")
+    func usageInPageDetailPushCostAnatomyAndZeroNSDecimalNumber() throws {
+        let sample = UsageAggregateSnapshot.smokeSample
+        let vm = UsageViewModel(
+            enableIO: false,
+            overrideSnapshot: sample,
+            overrideReferenceDate: sample.generatedAt
+        )
+        let l10n = L10n(.zhHans)
+
+        // 1. Overview Cost Anatomy snapshot (4 buckets, exact conservation & fail-closed unpriced behavior)
+        let overviewAnatomy = vm.overviewCostAnatomySnapshot(l10n: l10n)
+        #expect(overviewAnatomy.hasPricedData == true)
+        #expect(overviewAnatomy.totalTokens > 0)
+        #expect(overviewAnatomy.buckets.count == 4)
+        #expect(overviewAnatomy.buckets.map(\.kind) == [.outputAndThinking, .cacheWrite, .freshInput, .cacheRead])
+        let shareSum = overviewAnatomy.segmentShares.reduce(0.0, +)
+        #expect(abs(shareSum - 1.0) < 0.005, "4-bucket shares must sum to ~1.0 (got \(shareSum))")
+
+        let unpricedAnatomy = UsageViewModel.buildCostAnatomySnapshot(
+            from: sample.costAnatomy,
+            hasPricedData: false,
+            l10n: l10n
+        )
+        #expect(unpricedAnatomy.totalCostText == "—")
+        #expect(unpricedAnatomy.buckets.allSatisfy { $0.costText == "—" && $0.sharePctText == "—" && $0.share == 0.0 })
+
+        // 2. Attribution Top Driver snapshot points to highest-cost session & pushes directly from Overview
+        let topDriver = try #require(vm.attributionTopDriverSnapshot(l10n: l10n))
+        #expect(!topDriver.title.isEmpty)
+        vm.selectActiveTab(.overview)
+        vm.pushSessionDetail(topDriver.rootConversationID)
+        #expect(vm.detailRoute.sessionID == topDriver.rootConversationID)
+        #expect(vm.detailRoute.returnTab == .overview)
+        vm.popDetail()
+        #expect(vm.detailRoute.isRoot)
+        #expect(vm.activeTab == .overview)
+
+        // 3. Push Swarm session from Sessions tab, verify 5-card precomputed snapshot, actor filter sync & single-row step expand
+        vm.selectActiveTab(.sessions)
+        vm.pushSessionDetail("smoke-swarm-root")
+        let detailAll = try #require(vm.sessionDetailViewSnapshot(l10n: l10n))
+        #expect(detailAll.kpiItems.count == 6)
+        #expect(detailAll.costAnatomy.buckets.count == 4)
+        #expect(!detailAll.modelSlices.isEmpty)
+        #expect(detailAll.subagentRows.count >= 4)
+        #expect(detailAll.actorChips.count == detailAll.subagentRows.count + 2)
+        #expect(!detailAll.topSteps.isEmpty)
+
+        // Single-row inline step expansion
+        let stepA = try #require(detailAll.topSteps.first?.id)
+        let stepB = try #require(detailAll.topSteps.dropFirst().first?.id)
+        vm.toggleDetailExpandedStep(stepA)
+        #expect(vm.detailRoute.expandedStepID == stepA)
+        vm.toggleDetailExpandedStep(stepB)
+        #expect(vm.detailRoute.expandedStepID == stepB, "Expanding a second step must atomically collapse the first")
+        vm.toggleDetailExpandedStep(stepB)
+        #expect(vm.detailRoute.expandedStepID == nil)
+
+        // Bi-directional actor filter filters topSteps and clears any expanded step
+        let targetSubagent = try #require(detailAll.subagentRows.first)
+        vm.toggleDetailExpandedStep(stepA)
+        vm.selectDetailActorFilter(targetSubagent.conversationID)
+        #expect(vm.detailRoute.selectedActorID == targetSubagent.conversationID)
+        #expect(vm.detailRoute.expandedStepID == nil, "Changing actor filter must clear expandedStepID")
+        let detailFiltered = try #require(vm.sessionDetailViewSnapshot(l10n: l10n))
+        #expect(!detailFiltered.topSteps.isEmpty)
+        #expect(detailFiltered.topSteps.allSatisfy { $0.actorID == targetSubagent.conversationID })
+        #expect(detailFiltered.subagentRows.first(where: { $0.conversationID == targetSubagent.conversationID })?.isSelected == true)
+
+        // Top steps sort switcher
+        vm.selectDetailTopStepSort(.promptDescending)
+        #expect(vm.detailRoute.topStepsSort == .promptDescending)
+        let detailPromptSorted = try #require(vm.sessionDetailViewSnapshot(l10n: l10n))
+        if detailPromptSorted.topSteps.count >= 2 {
+            #expect(detailPromptSorted.topSteps[0].step.totalPromptTokens >= detailPromptSorted.topSteps[1].step.totalPromptTokens)
+        }
+
+        // Pop restores .sessions cleanly
+        vm.popDetail()
+        #expect(vm.detailRoute.isRoot)
+        #expect(vm.activeTab == .sessions)
+
+        // 4. In-page Request Detail push/pop from Requests tab
+        vm.selectActiveTab(.requests)
+        let firstReq = try #require(sample.requests.first)
+        vm.pushRequestDetail(firstReq.turnKey)
+        #expect(vm.detailRoute.requestKey == firstReq.turnKey)
+        #expect(vm.detailRoute.returnTab == .requests)
+        vm.popDetail()
+        #expect(vm.detailRoute.isRoot)
+        #expect(vm.activeTab == .requests)
+
+        // 5. Adversarial geometry torture on UsageCostAnatomySegmentShape
+        let badRects: [CGRect] = [
+            .zero,
+            CGRect(x: 0, y: 0, width: 1, height: 8),
+            CGRect(x: 0, y: 0, width: -20, height: 8),
+            CGRect(x: CGFloat.nan, y: 0, width: 200, height: 8),
+            CGRect(x: 0, y: 0, width: CGFloat.infinity, height: 8)
+        ]
+        for rect in badRects {
+            for idx in 0..<4 {
+                let p = UsageCostAnatomySegmentShape(
+                    shares: [0.5, 0.25, 0.15, 0.10],
+                    segmentIndex: idx,
+                    gap: 1.0,
+                    cornerRadius: 4.0
+                ).path(in: rect)
+                #expect(p.boundingRect.width.isFinite)
+                #expect(p.boundingRect.height.isFinite)
+            }
+        }
+
+        // 6. Static contract: zero .sheet( and zero hasMeasuredWidth in UsageModuleView.swift, zero NSDecimalNumber code in Features/Usage/
+        let repoRoot = URL(fileURLWithPath: #filePath)
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+            .deletingLastPathComponent()
+        let usageDir = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage")
+        let moduleSource = try String(contentsOf: usageDir.appendingPathComponent("UsageModuleView.swift"), encoding: .utf8)
+        #expect(!moduleSource.contains(".sheet("), "UsageModuleView must have zero modal .sheet popups")
+        #expect(!moduleSource.contains("hasMeasuredWidth"), "UsageModuleView must use explicit hysteresis layout FSMs with zero hasMeasuredWidth booleans")
+
+        let usageFiles = try FileManager.default.contentsOfDirectory(at: usageDir, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension == "swift" }
+        #expect(usageFiles.count >= 8)
+        for file in usageFiles {
+            let source = try String(contentsOf: file, encoding: .utf8)
+            for line in source.components(separatedBy: .newlines) {
+                let trimmed = line.trimmingCharacters(in: .whitespaces)
+                if trimmed.hasPrefix("//") || trimmed.hasPrefix("///") { continue }
+                #expect(!trimmed.contains("NSDecimalNumber("), "\(file.lastPathComponent) must not allocate NSDecimalNumber")
+            }
+        }
+    }
 }

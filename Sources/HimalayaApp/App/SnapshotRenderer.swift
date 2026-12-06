@@ -150,7 +150,7 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "usage-overview-light.png",
-            size: CGSize(width: 1080, height: 1680),
+            size: CGSize(width: 1080, height: 1880),
             colorScheme: .light,
             module: .usage,
             collapsed: false,
@@ -160,7 +160,7 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "usage-overview-dark.png",
-            size: CGSize(width: 1080, height: 1680),
+            size: CGSize(width: 1080, height: 1880),
             colorScheme: .dark,
             module: .usage,
             collapsed: false,
@@ -170,7 +170,7 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "usage-overview-calendar-light.png",
-            size: CGSize(width: 1080, height: 1780),
+            size: CGSize(width: 1080, height: 1920),
             colorScheme: .light,
             module: .usage,
             collapsed: false,
@@ -180,7 +180,7 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "usage-overview-clients-dark.png",
-            size: CGSize(width: 1080, height: 1680),
+            size: CGSize(width: 1080, height: 1880),
             colorScheme: .dark,
             module: .usage,
             collapsed: false,
@@ -190,7 +190,7 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "usage-overview-narrow-640.png",
-            size: CGSize(width: 640, height: 1420),
+            size: CGSize(width: 640, height: 1620),
             colorScheme: .light,
             module: .usage,
             collapsed: true,
@@ -214,7 +214,7 @@ public enum SnapshotRenderer {
         ),
         SnapshotSpec(
             filename: "usage-session-sheet-light.png",
-            size: CGSize(width: 600, height: 680),
+            size: CGSize(width: 1080, height: 1720),
             colorScheme: .light,
             module: .usage,
             collapsed: false,
@@ -299,46 +299,11 @@ public enum SnapshotRenderer {
         try FileManager.default.createDirectory(at: outputDir, withIntermediateDirectories: true)
 
         for spec in standardSpecs {
-            let pngData: Data
-            if let sheetSessionID = spec.usageSessionSheetID {
-                let sheetView = makeUsageSessionSheetSnapshotView(for: spec, sessionID: sheetSessionID)
-                pngData = try renderRetinaPNG(view: sheetView, size: spec.size, isDark: spec.colorScheme == .dark)
-            } else {
-                let view = makeSnapshotView(for: spec)
-                pngData = try renderRetinaPNG(view: view, size: spec.size, isDark: spec.colorScheme == .dark)
-            }
+            let view = makeSnapshotView(for: spec)
+            let pngData = try renderRetinaPNG(view: view, size: spec.size, isDark: spec.colorScheme == .dark)
             let destURL = outputDir.appendingPathComponent(spec.filename)
             try pngData.write(to: destURL, options: .atomic)
         }
-    }
-
-    private static func makeUsageSessionSheetSnapshotView(for spec: SnapshotSpec, sessionID: String) -> some View {
-        let prefs = AppPreferences(
-            appearance: spec.colorScheme == .dark ? .dark : .light,
-            palette: .alpenglow,
-            language: .zhHans,
-            autoCollapseSidebar: true,
-            menuBarEnabled: true,
-            launchAtLogin: false
-        )
-        let prefsCtrl = AppPreferencesController(enableDiskPersistence: false, overridePreferences: prefs)
-        let sample = UsageAggregateSnapshot.smokeSample
-        let session = sample.sessionTrees.first { $0.rootConversationID == sessionID } ?? sample.sessionTrees[0]
-        let theme = HimalayaTheme(palette: prefs.palette, colorScheme: spec.colorScheme)
-
-        return UsageSessionDetailSheet(
-            session: session,
-            hasPricedData: sample.pricedRequests > 0,
-            hasConversationMetadata: sample.hasConversationMetadata,
-            l10n: prefsCtrl.l10n,
-            onCopySessionID: { _ in },
-            onCopySummary: { _ in },
-            onCopyStepSummary: { _ in },
-            onClose: {}
-        )
-        .frame(width: spec.size.width, height: spec.size.height)
-        .environment(\.himalayaTheme, theme)
-        .environment(\.colorScheme, spec.colorScheme)
     }
 
     private static func makeSnapshotView(for spec: SnapshotSpec) -> some View {
@@ -428,6 +393,9 @@ public enum SnapshotRenderer {
         }
         if let activityMode = spec.usageActivityMode {
             usageVM.selectActivityViewMode(activityMode)
+        }
+        if let pushSessionID = spec.usageSessionSheetID {
+            usageVM.pushSessionDetail(pushSessionID)
         }
         let logsVM = LogsViewModel(
             preferencesController: prefsCtrl,

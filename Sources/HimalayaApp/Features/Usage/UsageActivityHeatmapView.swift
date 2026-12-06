@@ -521,64 +521,86 @@ private struct UsageActivityHeatmapCardBody: View {
         let b3 = mode == .weekdayHour ? snapshot.matrixBucket3 : snapshot.calendarBucket3
         let b4 = mode == .weekdayHour ? snapshot.matrixBucket4 : snapshot.calendarBucket4
         let cornerRadius: CGFloat = mode == .weekdayHour ? 2.5 : 3.0
-        let cardBG = HimalayaColor.cardSurface(isDark)
         let active = activeCell
+
+        let emptyFill = Color.primary.opacity(isDark ? 0.10 : 0.08)
+        let outsideStroke = Color.primary.opacity(isDark ? 0.12 : 0.10)
+        let activeOpacity1: Double = isDark ? 0.38 : 0.32
+        let activeOpacity2: Double = isDark ? 0.58 : 0.52
+        let activeOpacity3: Double = isDark ? 0.78 : 0.74
+        let activeOpacity4: Double = 1.0
+        let lightActiveBorder = Color.primary.opacity(0.06)
 
         let cellW = max(1, (gridSize.width - CGFloat(cols - 1) * gap) / CGFloat(cols))
         let cellH = max(1, (gridSize.height - CGFloat(rows - 1) * gap) / CGFloat(rows))
 
         return ZStack(alignment: .topLeading) {
-            // Layer 0a: Empty in-window cells (calm neutral track)
+            // Layer 0a: Empty in-window cells (crisp neutral fill)
             if !emptyCoords.isEmpty {
                 UsageHeatmapCellsShape(coords: emptyCoords, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
-                    .fill(HimalayaColor.segmentedTrack(isDark))
+                    .fill(emptyFill)
             }
 
-            // Layer 0b: Outside-window cells (faint outlined track so users distinguish out-of-range vs 0 activity)
+            // Layer 0b: Outside-window cells (no fill + crisp 1pt inset stroke)
             if !outsideCoords.isEmpty {
-                UsageHeatmapCellsShape(coords: outsideCoords, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
-                    .stroke(
-                        HimalayaColor.borderSubtle(isDark).opacity(isDark ? 0.45 : 0.65),
-                        style: StrokeStyle(lineWidth: 0.75, dash: [2, 2])
-                    )
+                UsageHeatmapCellsShape(
+                    coords: outsideCoords,
+                    cols: cols,
+                    rows: rows,
+                    gap: gap,
+                    cornerRadius: cornerRadius,
+                    inset: 0.5
+                )
+                .stroke(outsideStroke, style: StrokeStyle(lineWidth: 1.0))
             }
 
-            // Layers 1–4: Relative token intensity buckets (4 calm theme-accent steps)
+            // Layers 1–4: Relative token intensity buckets (Opus high-contrast ramp + Light 0.5pt border)
             if !b1.isEmpty {
                 UsageHeatmapCellsShape(coords: b1, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
-                    .fill(theme.accent.opacity(isDark ? 0.28 : 0.24))
+                    .fill(theme.accent.opacity(activeOpacity1))
+                if !isDark {
+                    UsageHeatmapCellsShape(coords: b1, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius, inset: 0.25)
+                        .stroke(lightActiveBorder, lineWidth: 0.5)
+                }
             }
             if !b2.isEmpty {
                 UsageHeatmapCellsShape(coords: b2, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
-                    .fill(theme.accent.opacity(isDark ? 0.50 : 0.46))
+                    .fill(theme.accent.opacity(activeOpacity2))
+                if !isDark {
+                    UsageHeatmapCellsShape(coords: b2, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius, inset: 0.25)
+                        .stroke(lightActiveBorder, lineWidth: 0.5)
+                }
             }
             if !b3.isEmpty {
                 UsageHeatmapCellsShape(coords: b3, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
-                    .fill(theme.accent.opacity(isDark ? 0.74 : 0.70))
+                    .fill(theme.accent.opacity(activeOpacity3))
+                if !isDark {
+                    UsageHeatmapCellsShape(coords: b3, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius, inset: 0.25)
+                        .stroke(lightActiveBorder, lineWidth: 0.5)
+                }
             }
             if !b4.isEmpty {
                 UsageHeatmapCellsShape(coords: b4, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius)
-                    .fill(theme.accent.opacity(0.95))
+                    .fill(theme.accent.opacity(activeOpacity4))
+                if !isDark {
+                    UsageHeatmapCellsShape(coords: b4, cols: cols, rows: rows, gap: gap, cornerRadius: cornerRadius, inset: 0.25)
+                        .stroke(lightActiveBorder, lineWidth: 0.5)
+                }
             }
 
-            // Active hover / pinned selection concentric focus ring
+            // Active hover / pinned selection crisp focus ring (1.5pt Color.primary.opacity(0.55))
             if gridSize.width > 0, let cell = active, cell.col >= 0, cell.col < cols, cell.row >= 0, cell.row < rows {
                 let x = round(CGFloat(cell.col) * (cellW + gap))
                 let y = round(CGFloat(cell.row) * (cellH + gap))
-                let w = max(2, round(cellW))
-                let h = max(2, round(cellH))
+                let w = max(2, floor(cellW))
+                let h = max(2, floor(cellH))
                 let cx = round(x + w * 0.5)
                 let cy = round(y + h * 0.5)
-                ZStack {
-                    RoundedRectangle(cornerRadius: cornerRadius + 1, style: .continuous)
-                        .strokeBorder(cardBG, lineWidth: 1.5)
-                        .frame(width: w + 2, height: h + 2)
-                    RoundedRectangle(cornerRadius: cornerRadius + 2, style: .continuous)
-                        .strokeBorder(theme.accent, lineWidth: 2)
-                        .frame(width: w + 5, height: h + 5)
-                }
-                .position(x: cx, y: cy)
-                .allowsHitTesting(false)
+                RoundedRectangle(cornerRadius: cornerRadius + 1, style: .continuous)
+                    .strokeBorder(Color.primary.opacity(0.55), lineWidth: 1.5)
+                    .frame(width: w + 3, height: h + 3)
+                    .position(x: cx, y: cy)
+                    .allowsHitTesting(false)
             }
         }
         .contentShape(Rectangle())
@@ -678,20 +700,12 @@ private struct UsageActivityHeatmapCardBody: View {
                     .foregroundStyle(HimalayaColor.textTertiary(isDark))
 
                 RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(HimalayaColor.segmentedTrack(isDark))
+                    .fill(Color.primary.opacity(isDark ? 0.10 : 0.08))
                     .frame(width: 9, height: 9)
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(theme.accent.opacity(isDark ? 0.28 : 0.24))
-                    .frame(width: 9, height: 9)
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(theme.accent.opacity(isDark ? 0.50 : 0.46))
-                    .frame(width: 9, height: 9)
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(theme.accent.opacity(isDark ? 0.74 : 0.70))
-                    .frame(width: 9, height: 9)
-                RoundedRectangle(cornerRadius: 2, style: .continuous)
-                    .fill(theme.accent.opacity(0.95))
-                    .frame(width: 9, height: 9)
+                legendActiveSwatch(opacity: isDark ? 0.38 : 0.32, isDark: isDark)
+                legendActiveSwatch(opacity: isDark ? 0.58 : 0.52, isDark: isDark)
+                legendActiveSwatch(opacity: isDark ? 0.78 : 0.74, isDark: isDark)
+                legendActiveSwatch(opacity: 1.0, isDark: isDark)
 
                 Text(l10n.usageActivityLegendMore)
                     .font(.system(size: 10, weight: .regular))
@@ -699,6 +713,16 @@ private struct UsageActivityHeatmapCardBody: View {
             }
             .fixedSize(horizontal: true, vertical: false)
         }
+    }
+
+    private func legendActiveSwatch(opacity: Double, isDark: Bool) -> some View {
+        let shape = RoundedRectangle(cornerRadius: 2, style: .continuous)
+        return shape
+            .fill(theme.accent.opacity(opacity))
+            .overlay(
+                shape.strokeBorder(Color.primary.opacity(isDark ? 0.0 : 0.06), lineWidth: 0.5)
+            )
+            .frame(width: 9, height: 9)
     }
 }
 
@@ -740,6 +764,23 @@ internal struct UsageHeatmapCellsShape: Shape {
     let rows: Int
     let gap: CGFloat
     let cornerRadius: CGFloat
+    let inset: CGFloat
+
+    nonisolated init(
+        coords: [UsageHeatmapGridCoord],
+        cols: Int,
+        rows: Int,
+        gap: CGFloat,
+        cornerRadius: CGFloat,
+        inset: CGFloat = 0
+    ) {
+        self.coords = coords
+        self.cols = cols
+        self.rows = rows
+        self.gap = gap
+        self.cornerRadius = cornerRadius
+        self.inset = inset
+    }
 
     nonisolated func path(in rect: CGRect) -> Path {
         var path = Path()
@@ -749,22 +790,29 @@ internal struct UsageHeatmapCellsShape: Shape {
               rect.width.isFinite, rect.height.isFinite,
               rect.width > 0, rect.height > 0,
               gap.isFinite, gap >= 0,
-              cornerRadius.isFinite, cornerRadius >= 0 else {
+              cornerRadius.isFinite, cornerRadius >= 0,
+              inset.isFinite, inset >= 0 else {
             return path
         }
         let cellW = max(1, (rect.width - CGFloat(cols - 1) * gap) / CGFloat(cols))
         let cellH = max(1, (rect.height - CGFloat(rows - 1) * gap) / CGFloat(rows))
         let roundedW = max(1, floor(cellW))
         let roundedH = max(1, floor(cellH))
-        let r = max(0, min(cornerRadius, roundedW * 0.4, roundedH * 0.4))
 
         for coord in coords {
             guard coord.col >= 0, coord.col < cols, coord.row >= 0, coord.row < rows else { continue }
             let x = round(rect.minX + CGFloat(coord.col) * (cellW + gap))
             let y = round(rect.minY + CGFloat(coord.row) * (cellH + gap))
             guard x.isFinite, y.isFinite else { continue }
+            let baseRect = CGRect(x: x, y: y, width: roundedW, height: roundedH)
+            let targetRect: CGRect = if inset > 0, baseRect.width > inset * 2, baseRect.height > inset * 2 {
+                baseRect.insetBy(dx: inset, dy: inset)
+            } else {
+                baseRect
+            }
+            let r = max(0, min(cornerRadius, targetRect.width * 0.4, targetRect.height * 0.4))
             path.addRoundedRect(
-                in: CGRect(x: x, y: y, width: roundedW, height: roundedH),
+                in: targetRect,
                 cornerSize: CGSize(width: r, height: r)
             )
         }

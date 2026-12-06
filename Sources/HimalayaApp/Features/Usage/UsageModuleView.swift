@@ -11,6 +11,7 @@ public struct UsageModuleView: View {
     public let onOpenSettings: (() -> Void)?
 
     @Environment(\.controlActiveState) private var controlActiveState
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var isRequestTrendExpanded = false
 
     public init(
@@ -24,10 +25,39 @@ public struct UsageModuleView: View {
     }
 
     public var body: some View {
+        let isDetailPresented = !viewModel.detailRoute.isRoot
+        let pushTransition: AnyTransition = reduceMotion
+            ? .opacity
+            : .move(edge: .trailing).combined(with: .opacity)
+
+        ZStack(alignment: .topLeading) {
+            if !isDetailPresented {
+                rootWorkspaceScaffold
+                    .transition(.opacity)
+            } else {
+                UsageDetailPushHostView(viewModel: viewModel, l10n: l10n)
+                    .transition(pushTransition)
+            }
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: isDetailPresented)
+        .onAppear {
+            viewModel.setWindowActive(controlActiveState != .inactive)
+            viewModel.setVisible(true)
+        }
+        .onDisappear {
+            viewModel.setVisible(false)
+        }
+        .onChange(of: controlActiveState) { _, newState in
+            viewModel.setWindowActive(newState != .inactive)
+        }
+    }
+
+    private var rootWorkspaceScaffold: some View {
         let isRequestsTab = viewModel.activeTab == .requests
         let isCompactHeroMode = viewModel.activeTab != .overview
 
-        HimalayaPageScaffold(
+        return HimalayaPageScaffold(
             moduleKey: WorkspaceModuleID.usage.rawValue,
             title: l10n.moduleUsage,
             layoutMode: isRequestsTab ? .fillViewport : .scrolling,
@@ -75,55 +105,58 @@ public struct UsageModuleView: View {
                 l10n: l10n
             )
         }
-        .sheet(item: $viewModel.inspectionTarget) { target in
-            UsageInspectionSheetHost(target: target, viewModel: viewModel, l10n: l10n)
-        }
-        .onAppear {
-            viewModel.setWindowActive(controlActiveState != .inactive)
-            viewModel.setVisible(true)
-        }
-        .onDisappear {
-            viewModel.setVisible(false)
-        }
-        .onChange(of: controlActiveState) { _, newState in
-            viewModel.setWindowActive(newState != .inactive)
-        }
     }
 }
 
-private struct UsageInspectionSheetHost: View {
-    let target: UsageInspectionTarget
+private struct UsageDetailPushHostView: View {
     let viewModel: UsageViewModel
     let l10n: L10n
 
     var body: some View {
-        switch target {
-        case .session:
-            if let session = viewModel.inspectedSession {
-                UsageSessionDetailSheet(
-                    session: session,
-                    hasPricedData: viewModel.heroMetrics.hasPricedData,
-                    hasConversationMetadata: viewModel.heroMetrics.hasConversationMetadata,
+        switch viewModel.detailRoute {
+        case .root:
+            EmptyView()
+
+        case .sessionDetail(_, let returnTab, _, _, let expandedStepID):
+            if let detailSnapshot = viewModel.sessionDetailViewSnapshot(l10n: l10n) {
+                UsageSessionDetailPageView(
+                    snapshot: detailSnapshot,
+                    returnTab: returnTab,
+                    expandedStepID: expandedStepID,
                     l10n: l10n,
+                    onPop: {
+                        viewModel.popDetail()
+                    },
+                    onSelectActor: { actorID in
+                        viewModel.selectDetailActorFilter(actorID)
+                    },
+                    onSelectTopStepSort: { sort in
+                        viewModel.selectDetailTopStepSort(sort)
+                    },
+                    onToggleExpandStep: { stepID in
+                        viewModel.toggleDetailExpandedStep(stepID)
+                    },
                     onCopySessionID: { id in
                         viewModel.copySessionID(id, l10n: l10n)
                     },
-                    onCopySummary: { sess in
-                        viewModel.copySessionSummary(sess, l10n: l10n)
+                    onCopySummary: {
+                        if let session = viewModel.inspectedSession {
+                            viewModel.copySessionSummary(session, l10n: l10n)
+                        }
                     },
                     onCopyStepSummary: { step in
                         viewModel.copySessionStepSummary(step, l10n: l10n)
-                    },
-                    onClose: {
-                        viewModel.dismissInspection()
                     }
                 )
+            } else {
+                EmptyView()
             }
 
-        case .request:
+        case .requestDetail(_, let returnTab):
             if let record = viewModel.inspectedRequest {
-                UsageRequestDetailSheet(
+                UsageRequestDetailPageView(
                     record: record,
+                    returnTab: returnTab,
                     l10n: l10n,
                     onCopyField: { value, toast in
                         viewModel.copyRequestField(value, toastMessage: toast)
@@ -131,10 +164,12 @@ private struct UsageInspectionSheetHost: View {
                     onCopyJSON: { rec in
                         viewModel.copyRequestJSON(rec, l10n: l10n)
                     },
-                    onClose: {
-                        viewModel.dismissInspection()
+                    onPop: {
+                        viewModel.popDetail()
                     }
                 )
+            } else {
+                EmptyView()
             }
         }
     }
@@ -396,63 +431,18 @@ private struct UsageMethodologyHelpTrigger: View {
     }
 }
 
-// MARK: - Responsive Threshold State Machines (Hysteresis-Guarded)
-
-private enum UsageToolbarRowLayout: Equatable, Sendable {
-    case singleRow
-    case twoRows
-
-    static let breakpoint: CGFloat = HimalayaPageMetrics.inlineBreakpoint
-    static let hysteresisHalfBand: CGFloat = HimalayaPageMetrics.headerDensityHysteresis / 2.0
-
-    static func classify(width: CGFloat) -> UsageToolbarRowLayout {
-        width < breakpoint ? .twoRows : .singleRow
-    }
-
-    static func classify(width: CGFloat, current: UsageToolbarRowLayout) -> UsageToolbarRowLayout {
-        switch current {
-        case .singleRow:
-            return width < (breakpoint - hysteresisHalfBand) ? .twoRows : .singleRow
-        case .twoRows:
-            return width >= (breakpoint + hysteresisHalfBand) ? .singleRow : .twoRows
-        }
-    }
-}
-
-private enum UsageHeroGridLayout: Equatable, Sendable {
-    case fourColumns
-    case twoByTwo
-
-    static let breakpoint: CGFloat = HimalayaPageMetrics.compactBreakpoint
-    static let hysteresisHalfBand: CGFloat = HimalayaPageMetrics.headerDensityHysteresis / 2.0
-
-    static func classify(width: CGFloat) -> UsageHeroGridLayout {
-        width < breakpoint ? .twoByTwo : .fourColumns
-    }
-
-    static func classify(width: CGFloat, current: UsageHeroGridLayout) -> UsageHeroGridLayout {
-        switch current {
-        case .fourColumns:
-            return width < (breakpoint - hysteresisHalfBand) ? .twoByTwo : .fourColumns
-        case .twoByTwo:
-            return width >= (breakpoint + hysteresisHalfBand) ? .fourColumns : .twoByTwo
-        }
-    }
-}
-
-// MARK: - Time Range & Pricing Control Strip
+// MARK: - Time Range & Pricing Control Strip (Explicit Hysteresis FSM, Zero Loose Booleans)
 
 private struct UsageControlBarSectionView: View {
     let viewModel: UsageViewModel
     let l10n: L10n
 
-    @State private var rowLayout: UsageToolbarRowLayout = .singleRow
-    @State private var hasMeasuredWidth = false
+    @State private var rowLayout: UsageControlBarLayoutMachine = .unmeasured
     @State private var isCompactChips = false
 
     var body: some View {
         ZStack(alignment: .leading) {
-            if rowLayout == .twoRows {
+            if rowLayout.isTwoRows {
                 VStack(alignment: .leading, spacing: 8) {
                     UsageRangePresetStripView(
                         selectedPreset: viewModel.selectedRangePreset,
@@ -487,13 +477,7 @@ private struct UsageControlBarSectionView: View {
             proxy.size.width
         } action: { width in
             guard width > 0 else { return }
-            let next: UsageToolbarRowLayout
-            if hasMeasuredWidth {
-                next = UsageToolbarRowLayout.classify(width: width, current: rowLayout)
-            } else {
-                hasMeasuredWidth = true
-                next = UsageToolbarRowLayout.classify(width: width)
-            }
+            let next = UsageControlBarLayoutMachine.next(from: rowLayout, width: Double(width))
             if rowLayout != next {
                 rowLayout = next
             }
@@ -836,9 +820,8 @@ private struct UsageHeroMetricStripView: View {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @State private var gridLayout: UsageHeroGridLayout = .fourColumns
+    @State private var gridLayout: UsageHeroGridLayoutMachine = .unmeasured
     @State private var finOpsLayout: UsageFinOpsLedgerLayoutMachine = .unmeasured
-    @State private var hasMeasuredWidth = false
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -915,13 +898,7 @@ private struct UsageHeroMetricStripView: View {
                 proxy.size.width
             } action: { width in
                 guard width > 0 else { return }
-                let nextGrid: UsageHeroGridLayout
-                if hasMeasuredWidth {
-                    nextGrid = UsageHeroGridLayout.classify(width: width, current: gridLayout)
-                } else {
-                    hasMeasuredWidth = true
-                    nextGrid = UsageHeroGridLayout.classify(width: width)
-                }
+                let nextGrid = UsageHeroGridLayoutMachine.next(from: gridLayout, width: Double(width))
                 if gridLayout != nextGrid {
                     gridLayout = nextGrid
                 }
@@ -1581,7 +1558,7 @@ private enum UsageTableColumns {
     static let compactHysteresisHalfBand: CGFloat = 7
     static let modelMinWidth: CGFloat = 140
     static let compactModelMinWidth: CGFloat = 104
-    static let speedWidth: CGFloat = 86
+    static let speedWidth: CGFloat = 94
     static let cacheWidth: CGFloat = 66
     static let tokensWidth: CGFloat = 100
     static let compactTokensWidth: CGFloat = 80
@@ -1736,6 +1713,16 @@ private struct UsageAttributionSectionView: View {
                         Spacer(minLength: 0)
                     }
 
+                    if let topDriver = viewModel.attributionTopDriverSnapshot(l10n: l10n) {
+                        UsageAttributionTopDriverRowView(
+                            driver: topDriver,
+                            l10n: l10n,
+                            isDark: isDark
+                        ) {
+                            viewModel.pushSessionDetail(topDriver.rootConversationID)
+                        }
+                    }
+
                     switch viewModel.attributionLens {
                     case .workspaces:
                         UsageWorkspacesTableSectionView(
@@ -1804,6 +1791,92 @@ private struct UsageAttributionSectionView: View {
                 transaction.animation = nil
                 transaction.disablesAnimations = true
             }
+        }
+    }
+}
+
+/// Single clickable top-session cost driver strip inside Overview Card 3 ("归属").
+/// Clicking pushes directly into the full-width in-page Session Detail view.
+private struct UsageAttributionTopDriverRowView: View {
+    let driver: UsageAttributionTopDriverSnapshot
+    let l10n: L10n
+    let isDark: Bool
+    let onOpen: @MainActor () -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+    @State private var isKeyboardFocused = false
+    @FocusState private var isFocused: Bool
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.cardInner, style: .continuous)
+        let metricsText: String = {
+            var base = driver.hasPricedData ? "\(driver.sharePctText) (\(driver.costText))" : driver.costText
+            if let subNote = driver.subagentShareNote {
+                base += " · \(subNote)"
+            }
+            return base
+        }()
+
+        Button {
+            HimalayaHaptics.tap()
+            onOpen()
+        } label: {
+            HStack(spacing: 6) {
+                Text(l10n.usageAttributionTopDriverPrefix)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                Text(verbatim: "·")
+                    .font(.system(size: 11))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+
+                Text(verbatim: driver.title)
+                    .font(.system(size: 12, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                    .layoutPriority(1)
+
+                Spacer(minLength: 8)
+
+                Text(verbatim: metricsText)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+
+                HimalayaIcon("chevron.right", size: 10)
+                    .foregroundStyle(
+                        isHovered
+                            ? HimalayaColor.textPrimary(isDark)
+                            : HimalayaColor.textTertiary(isDark)
+                    )
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 7)
+            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
+            .background(
+                isHovered
+                    ? HimalayaColor.hoverNeutral(isDark)
+                    : HimalayaColor.inputSurface(isDark),
+                in: shape
+            )
+            .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .focusEffectDisabled()
+        .focused($isFocused)
+        .help(l10n.usageAttributionTopDriverHelp)
+        .accessibilityLabel("\(l10n.usageAttributionTopDriverPrefix) \(driver.title), \(metricsText)")
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
+        .onHover { isHovered = $0 }
+        .onChange(of: isFocused) { _, focused in
+            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
@@ -2601,11 +2674,10 @@ private struct UsageModelsTableSectionView: View {
     let onSelectSort: @MainActor (UsageModelSortKey) -> Void
     let onInspectModelRequests: @MainActor @Sendable (String) -> Void
 
-    @State private var isCompactWidth = false
-    @State private var hasMeasuredWidth = false
+    @State private var rowLayout: UsageCompactRowLayoutMachine = .unmeasured
 
     var body: some View {
-        let compact = isCompactWidth
+        let compact = rowLayout.isCompact
         let drillDown = onInspectModelRequests
         let drillHelp = l10n.usageDrillDownRequestsHelp
 
@@ -2638,19 +2710,9 @@ private struct UsageModelsTableSectionView: View {
             proxy.size.width
         } action: { width in
             guard width > 0 else { return }
-            let nextCompact: Bool
-            if hasMeasuredWidth {
-                if isCompactWidth {
-                    nextCompact = width < (UsageTableColumns.compactThreshold + UsageTableColumns.compactHysteresisHalfBand)
-                } else {
-                    nextCompact = width < (UsageTableColumns.compactThreshold - UsageTableColumns.compactHysteresisHalfBand)
-                }
-            } else {
-                hasMeasuredWidth = true
-                nextCompact = width < UsageTableColumns.compactThreshold
-            }
-            if isCompactWidth != nextCompact {
-                isCompactWidth = nextCompact
+            let nextLayout = UsageCompactRowLayoutMachine.next(from: rowLayout, width: Double(width))
+            if rowLayout != nextLayout {
+                rowLayout = nextLayout
             }
         }
     }
@@ -2854,13 +2916,18 @@ private struct UsageModelRowView: View, Equatable {
                 )
 
                 if !isCompactWidth {
-                    // Column 2: CC Switch Estimated Speed + Median First-Token Time
+                    // Column 2: H-PATE v2 Primary Speed (Pure Decode or Conserved E2E Fallback) + Median TTFT
                     VStack(alignment: .trailing, spacing: 3) {
                         Text(verbatim: row.estimatedSpeedText)
                             .font(.system(size: 11.5, weight: .medium))
                             .monospacedDigit()
-                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .foregroundStyle(
+                                row.isPrimarySpeedBufferedFallback
+                                    ? HimalayaColor.textTertiary(isDark)
+                                    : HimalayaColor.textPrimary(isDark)
+                            )
                             .lineLimit(1)
+                            .minimumScaleFactor(0.85)
 
                         Text(verbatim: row.ccSwitchTTFTText)
                             .font(.system(size: 10, weight: .regular))
@@ -2869,6 +2936,7 @@ private struct UsageModelRowView: View, Equatable {
                             .lineLimit(1)
                     }
                     .frame(width: UsageTableColumns.speedWidth, alignment: .trailing)
+                    .help(row.speedTooltip)
 
                     // Column 3: Cache Hit Rate + Pure SwiftUI Proportional Micro-Bar
                     VStack(alignment: .trailing, spacing: 5) {

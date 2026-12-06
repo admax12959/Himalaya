@@ -351,8 +351,9 @@ public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
     public let isUnpriced: Bool
     public let unpricedShortLabel: String
     public let hasHistoricalRateBadge: Bool
-    public let decodeSpeedText: String
     public let estimatedSpeedText: String
+    public let isPrimarySpeedBufferedFallback: Bool
+    public let speedTooltip: String
     public let ttftText: String
     public let ccSwitchTTFTText: String
     public let cacheHitText: String
@@ -372,8 +373,10 @@ public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
         isUnpriced: Bool,
         unpricedShortLabel: String,
         hasHistoricalRateBadge: Bool,
-        decodeSpeedText: String,
+        decodeSpeedText: String = "—",
         estimatedSpeedText: String = "—",
+        isPrimarySpeedBufferedFallback: Bool = false,
+        speedTooltip: String = "",
         ttftText: String,
         ccSwitchTTFTText: String = "—",
         cacheHitText: String,
@@ -392,8 +395,10 @@ public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
         self.isUnpriced = isUnpriced
         self.unpricedShortLabel = unpricedShortLabel
         self.hasHistoricalRateBadge = hasHistoricalRateBadge
-        self.decodeSpeedText = decodeSpeedText
+        _ = decodeSpeedText
         self.estimatedSpeedText = estimatedSpeedText
+        self.isPrimarySpeedBufferedFallback = isPrimarySpeedBufferedFallback
+        self.speedTooltip = speedTooltip
         self.ttftText = ttftText
         self.ccSwitchTTFTText = ccSwitchTTFTText
         self.cacheHitText = cacheHitText
@@ -600,6 +605,382 @@ public struct UsageSessionsViewSnapshot: Sendable, Equatable {
     public nonisolated init(summary: UsageSessionsSummarySnapshot, rows: [UsageSessionRowSnapshot]) {
         self.summary = summary
         self.rows = rows
+    }
+}
+
+// MARK: - Usage Cost Anatomy, Top Driver & Full-Width In-Page Session Detail Snapshots
+
+public enum UsageCostAnatomyBucketKind: String, Sendable, Equatable, Hashable, CaseIterable {
+    case outputAndThinking
+    case cacheWrite
+    case freshInput
+    case cacheRead
+}
+
+public struct UsageCostAnatomyBucketSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let kind: UsageCostAnatomyBucketKind
+    public let label: String
+    public let costText: String
+    public let sharePctText: String
+    public let share: Double
+    public let compactTokensText: String
+    public let exactTokensText: String
+    public let helpText: String
+
+    public nonisolated init(
+        kind: UsageCostAnatomyBucketKind,
+        label: String,
+        costText: String,
+        sharePctText: String,
+        share: Double,
+        compactTokensText: String,
+        exactTokensText: String,
+        helpText: String
+    ) {
+        self.id = kind.rawValue
+        self.kind = kind
+        self.label = label
+        self.costText = costText
+        self.sharePctText = sharePctText
+        self.share = share
+        self.compactTokensText = compactTokensText
+        self.exactTokensText = exactTokensText
+        self.helpText = helpText
+    }
+}
+
+public struct UsageOverviewCostAnatomySnapshot: Sendable, Equatable {
+    public let hasPricedData: Bool
+    public let totalTokens: Int64
+    public let totalCostText: String
+    public let buckets: [UsageCostAnatomyBucketSnapshot]
+    public let segmentShares: [Double]
+
+    public nonisolated init(
+        hasPricedData: Bool,
+        totalTokens: Int64,
+        totalCostText: String,
+        buckets: [UsageCostAnatomyBucketSnapshot]
+    ) {
+        self.hasPricedData = hasPricedData
+        self.totalTokens = totalTokens
+        self.totalCostText = totalCostText
+        self.buckets = buckets
+        self.segmentShares = buckets.map(\.share)
+    }
+}
+
+public struct UsageAttributionTopDriverSnapshot: Sendable, Equatable {
+    public let rootConversationID: String
+    public let title: String
+    public let costText: String
+    public let sharePctText: String
+    public let subagentShareNote: String?
+    public let hasPricedData: Bool
+
+    public nonisolated init(
+        rootConversationID: String,
+        title: String,
+        costText: String,
+        sharePctText: String,
+        subagentShareNote: String?,
+        hasPricedData: Bool
+    ) {
+        self.rootConversationID = rootConversationID
+        self.title = title
+        self.costText = costText
+        self.sharePctText = sharePctText
+        self.subagentShareNote = subagentShareNote
+        self.hasPricedData = hasPricedData
+    }
+}
+
+public struct UsageSessionDetailKPISnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let label: String
+    public let value: String
+    public let subtitle: String?
+    public let subtitleTone: UsageSignedValueTone
+
+    public nonisolated init(
+        id: String,
+        label: String,
+        value: String,
+        subtitle: String? = nil,
+        subtitleTone: UsageSignedValueTone = .neutral
+    ) {
+        self.id = id
+        self.label = label
+        self.value = value
+        self.subtitle = subtitle
+        self.subtitleTone = subtitleTone
+    }
+}
+
+public struct UsageSessionModelSliceRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let displayName: String
+    public let effortLabel: String
+    public let isStandardEffort: Bool
+    public let requestCountText: String
+    public let totalTokensText: String
+    public let costText: String
+    public let sharePctText: String
+    public let clampedShare: Double
+    public let showTopDivider: Bool
+
+    public nonisolated init(
+        id: String,
+        displayName: String,
+        effortLabel: String,
+        isStandardEffort: Bool,
+        requestCountText: String,
+        totalTokensText: String,
+        costText: String,
+        sharePctText: String,
+        clampedShare: Double,
+        showTopDivider: Bool
+    ) {
+        self.id = id
+        self.displayName = displayName
+        self.effortLabel = effortLabel
+        self.isStandardEffort = isStandardEffort
+        self.requestCountText = requestCountText
+        self.totalTokensText = totalTokensText
+        self.costText = costText
+        self.sharePctText = sharePctText
+        self.clampedShare = clampedShare
+        self.showTopDivider = showTopDivider
+    }
+}
+
+public struct UsageSessionActorChipSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let actorID: String?
+    public let label: String
+    public let costText: String?
+    public let isSelected: Bool
+
+    public nonisolated init(
+        id: String,
+        actorID: String?,
+        label: String,
+        costText: String?,
+        isSelected: Bool
+    ) {
+        self.id = id
+        self.actorID = actorID
+        self.label = label
+        self.costText = costText
+        self.isSelected = isSelected
+    }
+}
+
+public struct UsageSessionContextStepSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let idx: Int
+    public let actorID: String
+    public let nx: CGFloat
+    public let ny: CGFloat
+    public let isSubagent: Bool
+    public let usedAboveThreshold: Bool
+    public let step: UsageSessionStepPoint
+
+    public nonisolated init(
+        id: String,
+        idx: Int,
+        actorID: String,
+        nx: CGFloat,
+        ny: CGFloat,
+        isSubagent: Bool,
+        usedAboveThreshold: Bool,
+        step: UsageSessionStepPoint
+    ) {
+        self.id = id
+        self.idx = idx
+        self.actorID = actorID
+        self.nx = nx
+        self.ny = ny
+        self.isSubagent = isSubagent
+        self.usedAboveThreshold = usedAboveThreshold
+        self.step = step
+    }
+}
+
+public struct UsageSessionDetailSubagentRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let conversationID: String
+    public let agentName: String
+    public let clampedIndentLevel: Int
+    public let requestCountText: String
+    public let peakContextText: String
+    public let costText: String
+    public let sharePctText: String
+    public let costShareFraction: Double
+    public let isSelected: Bool
+    public let showTopDivider: Bool
+
+    public nonisolated init(
+        conversationID: String,
+        agentName: String,
+        clampedIndentLevel: Int,
+        requestCountText: String,
+        peakContextText: String,
+        costText: String,
+        sharePctText: String,
+        costShareFraction: Double,
+        isSelected: Bool,
+        showTopDivider: Bool
+    ) {
+        self.id = conversationID
+        self.conversationID = conversationID
+        self.agentName = agentName
+        self.clampedIndentLevel = clampedIndentLevel
+        self.requestCountText = requestCountText
+        self.peakContextText = peakContextText
+        self.costText = costText
+        self.sharePctText = sharePctText
+        self.costShareFraction = costShareFraction
+        self.isSelected = isSelected
+        self.showTopDivider = showTopDivider
+    }
+}
+
+public struct UsageSessionTopStepRowSnapshot: Identifiable, Sendable, Equatable {
+    public let id: String
+    public let stepIndex: Int
+    public let actorID: String
+    public let actorLabel: String
+    public let isSubagent: Bool
+    public let modelDisplayName: String
+    public let effortLabel: String?
+    public let promptTokensText: String
+    public let outputTokensText: String
+    public let costText: String
+    public let cacheHitText: String
+    public let timestampText: String
+    public let usedAboveThreshold: Bool
+    public let miniAnatomy: UsageOverviewCostAnatomySnapshot
+    public let freshInputTokensText: String
+    public let cacheReadTokensText: String
+    public let cacheWriteTokensText: String
+    public let outputDetailTokensText: String
+    public let thinkingTokensText: String?
+    public let step: UsageSessionStepPoint
+    public let showTopDivider: Bool
+
+    public nonisolated init(
+        id: String,
+        stepIndex: Int,
+        actorID: String,
+        actorLabel: String,
+        isSubagent: Bool,
+        modelDisplayName: String,
+        effortLabel: String?,
+        promptTokensText: String,
+        outputTokensText: String,
+        costText: String,
+        cacheHitText: String,
+        timestampText: String,
+        usedAboveThreshold: Bool,
+        miniAnatomy: UsageOverviewCostAnatomySnapshot,
+        freshInputTokensText: String,
+        cacheReadTokensText: String,
+        cacheWriteTokensText: String,
+        outputDetailTokensText: String,
+        thinkingTokensText: String?,
+        step: UsageSessionStepPoint,
+        showTopDivider: Bool
+    ) {
+        self.id = id
+        self.stepIndex = stepIndex
+        self.actorID = actorID
+        self.actorLabel = actorLabel
+        self.isSubagent = isSubagent
+        self.modelDisplayName = modelDisplayName
+        self.effortLabel = effortLabel
+        self.promptTokensText = promptTokensText
+        self.outputTokensText = outputTokensText
+        self.costText = costText
+        self.cacheHitText = cacheHitText
+        self.timestampText = timestampText
+        self.usedAboveThreshold = usedAboveThreshold
+        self.miniAnatomy = miniAnatomy
+        self.freshInputTokensText = freshInputTokensText
+        self.cacheReadTokensText = cacheReadTokensText
+        self.cacheWriteTokensText = cacheWriteTokensText
+        self.outputDetailTokensText = outputDetailTokensText
+        self.thinkingTokensText = thinkingTokensText
+        self.step = step
+        self.showTopDivider = showTopDivider
+    }
+}
+
+public struct UsageSessionDetailViewSnapshot: Sendable, Equatable {
+    public let rootConversationID: String
+    public let title: String
+    public let metadataLine: String
+    public let hasPricedData: Bool
+    public let kpiItems: [UsageSessionDetailKPISnapshot]
+    public let costAnatomy: UsageOverviewCostAnatomySnapshot
+    public let anatomyFooterParts: [String]
+    public let modelSlices: [UsageSessionModelSliceRowSnapshot]
+    public let actorChips: [UsageSessionActorChipSnapshot]
+    public let selectedActorID: String?
+    public let selectedActorLabel: String?
+    public let contextSteps: [UsageSessionContextStepSnapshot]
+    public let maxPromptTokens: Int64
+    public let yMaxTokens: Double
+    public let show200KLine: Bool
+    public let longContextRequestCount: Int
+    public let firstLongContextStepIndex: Int?
+    public let subagentRows: [UsageSessionDetailSubagentRowSnapshot]
+    public let topStepsSort: UsageSessionTopStepSort
+    public let topSteps: [UsageSessionTopStepRowSnapshot]
+
+    public nonisolated init(
+        rootConversationID: String,
+        title: String,
+        metadataLine: String,
+        hasPricedData: Bool,
+        kpiItems: [UsageSessionDetailKPISnapshot],
+        costAnatomy: UsageOverviewCostAnatomySnapshot,
+        anatomyFooterParts: [String],
+        modelSlices: [UsageSessionModelSliceRowSnapshot],
+        actorChips: [UsageSessionActorChipSnapshot],
+        selectedActorID: String?,
+        selectedActorLabel: String?,
+        contextSteps: [UsageSessionContextStepSnapshot],
+        maxPromptTokens: Int64,
+        yMaxTokens: Double,
+        show200KLine: Bool,
+        longContextRequestCount: Int,
+        firstLongContextStepIndex: Int?,
+        subagentRows: [UsageSessionDetailSubagentRowSnapshot],
+        topStepsSort: UsageSessionTopStepSort,
+        topSteps: [UsageSessionTopStepRowSnapshot]
+    ) {
+        self.rootConversationID = rootConversationID
+        self.title = title
+        self.metadataLine = metadataLine
+        self.hasPricedData = hasPricedData
+        self.kpiItems = kpiItems
+        self.costAnatomy = costAnatomy
+        self.anatomyFooterParts = anatomyFooterParts
+        self.modelSlices = modelSlices
+        self.actorChips = actorChips
+        self.selectedActorID = selectedActorID
+        self.selectedActorLabel = selectedActorLabel
+        self.contextSteps = contextSteps
+        self.maxPromptTokens = maxPromptTokens
+        self.yMaxTokens = yMaxTokens
+        self.show200KLine = show200KLine
+        self.longContextRequestCount = longContextRequestCount
+        self.firstLongContextStepIndex = firstLongContextStepIndex
+        self.subagentRows = subagentRows
+        self.topStepsSort = topStepsSort
+        self.topSteps = topSteps
     }
 }
 
@@ -1438,37 +1819,42 @@ public final class UsageViewModel {
 
     public var selectedRequestKey: TurnKey? = nil
 
-    /// Single mutually-exclusive sheet inspection target backed by `UsageNavigationMachine`.
-    /// Simultaneous session + request sheets are compile-time and runtime impossible.
+    /// Explicit total in-page push navigation route backed by `UsageNavigationMachine` (zero modal popups).
+    public var detailRoute: UsageDetailRoute {
+        navigationMachine.detailRoute
+    }
+
+    /// Single mutually-exclusive inspection target projection backed by `UsageNavigationMachine`.
+    /// Simultaneous session + request inspection is compile-time and runtime impossible.
     public var inspectionTarget: UsageInspectionTarget? {
         get { navigationMachine.inspectionTarget }
         set {
             if let target = newValue {
                 navigationMachine.transition(.openInspection(target))
             } else {
-                navigationMachine.transition(.dismissInspection)
+                navigationMachine.transition(.popDetail)
             }
         }
     }
 
     public var inspectedRequestKey: TurnKey? {
-        get { navigationMachine.inspectionTarget?.requestKey }
+        get { navigationMachine.detailRoute.requestKey }
         set {
             if let key = newValue {
-                navigationMachine.transition(.openInspection(.request(turnKey: key)))
-            } else if case .request = navigationMachine.inspectionTarget {
-                navigationMachine.transition(.dismissInspection)
+                navigationMachine.transition(.pushRequestDetail(turnKey: key))
+            } else if case .requestDetail = navigationMachine.detailRoute {
+                navigationMachine.transition(.popDetail)
             }
         }
     }
 
     public var inspectedSessionID: String? {
-        get { navigationMachine.inspectionTarget?.sessionID }
+        get { navigationMachine.detailRoute.sessionID }
         set {
             if let id = newValue {
-                navigationMachine.transition(.openInspection(.session(rootConversationID: id)))
-            } else if case .session = navigationMachine.inspectionTarget {
-                navigationMachine.transition(.dismissInspection)
+                navigationMachine.transition(.pushSessionDetail(rootConversationID: id))
+            } else if case .sessionDetail = navigationMachine.detailRoute {
+                navigationMachine.transition(.popDetail)
             }
         }
     }
@@ -1550,6 +1936,7 @@ public final class UsageViewModel {
     @ObservationIgnored private let proxyHub: ProxyHubViewModel?
     @ObservationIgnored private let preferencesController: AppPreferencesController?
     @ObservationIgnored private let collector: AntigravityUsageCollector
+    @ObservationIgnored private let directoryWatcher: UsageDirectoryWatcher?
     @ObservationIgnored private let pricingService: ModelPricingService
     @ObservationIgnored private let overrideSnapshot: UsageAggregateSnapshot?
     @ObservationIgnored private let overrideReferenceDate: Date?
@@ -1576,6 +1963,16 @@ public final class UsageViewModel {
     @ObservationIgnored private var effortRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageEffortRowSnapshot])?
     @ObservationIgnored private var clientSurfaceRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageClientSurfaceRowSnapshot])?
     @ObservationIgnored private var activityHeatmapSnapshotCache: (revision: UInt64, language: ResolvedLanguage, snapshot: UsageActivityHeatmapViewSnapshot)?
+    @ObservationIgnored private var overviewCostAnatomyCache: (revision: UInt64, language: ResolvedLanguage, snapshot: UsageOverviewCostAnatomySnapshot)?
+    @ObservationIgnored private var attributionTopDriverCache: (revision: UInt64, language: ResolvedLanguage, driver: UsageAttributionTopDriverSnapshot?)?
+    @ObservationIgnored private var sessionDetailViewSnapshotCache: (
+        revision: UInt64,
+        sessionID: String,
+        selectedActorID: String?,
+        topStepsSort: UsageSessionTopStepSort,
+        language: ResolvedLanguage,
+        snapshot: UsageSessionDetailViewSnapshot
+    )?
     @ObservationIgnored private var sessionViewSnapshotCache: (
         revision: UInt64,
         workspaceFilter: UsageWorkspaceFilterState,
@@ -1598,6 +1995,7 @@ public final class UsageViewModel {
     @ObservationIgnored private var aggregationGeneration: UInt64 = 0
     @ObservationIgnored private var requestFilterGeneration: UInt64 = 0
     @ObservationIgnored private var autoRefreshGeneration: UInt64 = 0
+    @ObservationIgnored private var autoRefreshWatcherAttempted: Bool = false
     @ObservationIgnored private var hasLoggedPermissionDenied = false
 
     private enum ManagedTaskSlot: Hashable, Sendable {
@@ -1641,6 +2039,8 @@ public final class UsageViewModel {
     private nonisolated static let asyncRequestSortThreshold: Int = 2_000
     private nonisolated static let maxRequestQueryCacheEntries: Int = 8
     private nonisolated static let maxRowSnapshotCacheEntries: Int = 16
+    private nonisolated static let watcherFallbackIntervalSeconds: Int = 60
+    private nonisolated static let coldStartRecentWindowSeconds: TimeInterval = 7 * 86_400
     private nonisolated static let usdSubTenthMilliThreshold = Decimal(sign: .plus, exponent: -4, significand: 1)
     private nonisolated static let usdTenthDollarThreshold = Decimal(sign: .plus, exponent: -1, significand: 1)
 
@@ -1671,11 +2071,15 @@ public final class UsageViewModel {
         self.collectOverride = collectOverride
         self.refreshInterval = preferencesController?.usageRefreshInterval ?? .seconds60
 
-        // Zero disk or network IO in init(): actors only store configuration paths until called.
-        self.collector = collector ?? AntigravityUsageCollector(
+        // Zero disk or network IO in init(): actors and directory watcher only store paths until activated.
+        let resolvedCollector = collector ?? AntigravityUsageCollector(
             roots: AntigravityUsageCollector.defaultRoots(),
             cacheFileURL: enableIO ? AntigravityUsageCollector.defaultCacheFileURL(paths: paths) : nil
         )
+        self.collector = resolvedCollector
+        self.directoryWatcher = (enableIO && autoRefreshSleepProvider == nil)
+            ? UsageDirectoryWatcher(roots: resolvedCollector.roots, debounceInterval: 0.25)
+            : nil
         self.pricingService = pricingService ?? ModelPricingService(
             cacheDirectory: enableIO ? ModelPricingService.defaultCacheDirectory(paths: paths) : nil
         )
@@ -1736,6 +2140,7 @@ public final class UsageViewModel {
     }
 
     deinit {
+        directoryWatcher?.stop()
         let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in
             let active = Array(table.values)
             table.removeAll()
@@ -2101,34 +2506,58 @@ public final class UsageViewModel {
 
     public func inspectRequest(_ key: TurnKey) {
         selectedRequestKey = key
-        navigationMachine.transition(.openInspection(.request(turnKey: key)))
+        navigationMachine.transition(.pushRequestDetail(turnKey: key))
+    }
+
+    public func pushRequestDetail(_ key: TurnKey) {
+        inspectRequest(key)
     }
 
     public func dismissRequestDetail() {
-        if case .request = navigationMachine.inspectionTarget {
-            navigationMachine.transition(.dismissInspection)
+        if case .requestDetail = navigationMachine.detailRoute {
+            navigationMachine.transition(.popDetail)
         }
     }
 
-    // MARK: - Sessions, Workspaces & Scatter Plot Inspection (Zero Implicit State FSM + Cached Snapshots)
+    // MARK: - Sessions, Workspaces & Scatter Plot In-Page Inspection (Zero Modal Popups + Cached Snapshots)
 
     public var inspectedSession: UsageSessionTreeSummary? {
-        guard let sessionID = navigationMachine.inspectionTarget?.sessionID else { return nil }
+        guard let sessionID = navigationMachine.detailRoute.sessionID else { return nil }
         return snapshot.sessionTrees.first { $0.rootConversationID == sessionID }
     }
 
     public func inspectSession(_ rootConversationID: String) {
-        navigationMachine.transition(.openInspection(.session(rootConversationID: rootConversationID)))
+        navigationMachine.transition(.pushSessionDetail(rootConversationID: rootConversationID))
+    }
+
+    public func pushSessionDetail(_ rootConversationID: String) {
+        inspectSession(rootConversationID)
     }
 
     public func dismissSessionDetail() {
-        if case .session = navigationMachine.inspectionTarget {
-            navigationMachine.transition(.dismissInspection)
+        if case .sessionDetail = navigationMachine.detailRoute {
+            navigationMachine.transition(.popDetail)
         }
     }
 
+    public func popDetail() {
+        navigationMachine.transition(.popDetail)
+    }
+
     public func dismissInspection() {
-        navigationMachine.transition(.dismissInspection)
+        navigationMachine.transition(.popDetail)
+    }
+
+    public func selectDetailActorFilter(_ actorID: String?) {
+        navigationMachine.transition(.selectDetailActorFilter(actorID))
+    }
+
+    public func selectDetailTopStepSort(_ sort: UsageSessionTopStepSort) {
+        navigationMachine.transition(.selectDetailTopStepSort(sort))
+    }
+
+    public func toggleDetailExpandedStep(_ stepID: String) {
+        navigationMachine.transition(.toggleDetailExpandedStep(stepID))
     }
 
     public func toggleSessionExpanded(_ rootConversationID: String) {
@@ -2686,6 +3115,569 @@ public final class UsageViewModel {
         return Double(NSDecimalString(&copy, nil)) ?? 0.0
     }
 
+    /// Pure precomputed 4-bucket cost anatomy builder reused across Overview Card 1,
+    /// Session Detail Card 2, Top Step inline expansion, and Request Detail Page.
+    public nonisolated static func buildCostAnatomySnapshot(
+        from anatomy: UsageCostAnatomy,
+        hasPricedData: Bool,
+        l10n: L10n
+    ) -> UsageOverviewCostAnatomySnapshot {
+        let isPricedAndPositive = hasPricedData && anatomy.totalCostUSD > .zero
+        let totalCostText = hasPricedData ? formatCostUSD(anatomy.totalCostUSD) : "—"
+
+        func makeBucket(
+            kind: UsageCostAnatomyBucketKind,
+            label: String,
+            tokens: Int64,
+            cost: Decimal,
+            share: Double,
+            thinkingTokens: Int64? = nil
+        ) -> UsageCostAnatomyBucketSnapshot {
+            let clampedShare = isPricedAndPositive ? min(max(share.isFinite ? share : 0.0, 0.0), 1.0) : 0.0
+            let exactTokens = formatExactInteger(tokens)
+            let thinkingExact: String? = if let thinking = thinkingTokens, thinking > 0 {
+                formatExactInteger(thinking)
+            } else {
+                nil
+            }
+            return UsageCostAnatomyBucketSnapshot(
+                kind: kind,
+                label: label,
+                costText: hasPricedData ? formatCostUSD(cost) : "—",
+                sharePctText: isPricedAndPositive ? formatWholePercent(clampedShare) : "—",
+                share: clampedShare,
+                compactTokensText: formatCompactTokens(tokens),
+                exactTokensText: exactTokens,
+                helpText: l10n.usageCostAnatomyBucketHelp(
+                    label: label,
+                    exactTokens: exactTokens,
+                    thinkingTokens: thinkingExact
+                )
+            )
+        }
+
+        let buckets: [UsageCostAnatomyBucketSnapshot] = [
+            makeBucket(
+                kind: .outputAndThinking,
+                label: l10n.usageCostAnatomyOutputThinking,
+                tokens: anatomy.outputTokens,
+                cost: anatomy.outputCostUSD,
+                share: anatomy.outputShare,
+                thinkingTokens: anatomy.thinkingTokens
+            ),
+            makeBucket(
+                kind: .cacheWrite,
+                label: l10n.usageCostAnatomyCacheWrite,
+                tokens: anatomy.cacheWriteTokens,
+                cost: anatomy.cacheWriteCostUSD,
+                share: anatomy.cacheWriteShare
+            ),
+            makeBucket(
+                kind: .freshInput,
+                label: l10n.usageCostAnatomyFreshInput,
+                tokens: anatomy.freshInputTokens,
+                cost: anatomy.freshInputCostUSD,
+                share: anatomy.freshInputShare
+            ),
+            makeBucket(
+                kind: .cacheRead,
+                label: l10n.usageCostAnatomyCacheRead,
+                tokens: anatomy.cacheReadTokens,
+                cost: anatomy.cacheReadCostUSD,
+                share: anatomy.cacheReadShare
+            )
+        ]
+
+        return UsageOverviewCostAnatomySnapshot(
+            hasPricedData: hasPricedData,
+            totalTokens: anatomy.totalTokens,
+            totalCostText: totalCostText,
+            buckets: buckets
+        )
+    }
+
+    public nonisolated static func requestCostAnatomySnapshot(
+        for record: UsageRequestRecord,
+        l10n: L10n
+    ) -> UsageOverviewCostAnatomySnapshot {
+        let cwCost = (record.costBreakdown.cacheWrite5mUSD ?? .zero) + (record.costBreakdown.cacheWrite1hUSD ?? .zero)
+        let anatomy = UsageCostAnatomy(
+            freshInputTokens: record.inputTokens,
+            freshInputCostUSD: record.costBreakdown.inputUSD ?? .zero,
+            cacheReadTokens: record.cacheReadTokens,
+            cacheReadCostUSD: record.costBreakdown.cacheReadUSD ?? .zero,
+            cacheWriteTokens: record.cacheWriteTokens,
+            cacheWriteCostUSD: cwCost,
+            outputTokens: record.outputTokens,
+            outputCostUSD: record.costBreakdown.outputUSD ?? .zero,
+            thinkingTokens: record.thinkingTokens ?? 0
+        )
+        return buildCostAnatomySnapshot(from: anatomy, hasPricedData: record.isPriced, l10n: l10n)
+    }
+
+    /// Memoized immutable Overview 4-bucket Cost Anatomy cached by `(rowDataRevision, l10n.lang)`.
+    public func overviewCostAnatomySnapshot(l10n: L10n) -> UsageOverviewCostAnatomySnapshot {
+        if let cached = overviewCostAnatomyCache,
+           cached.revision == rowDataRevision,
+           cached.language == l10n.lang {
+            return cached.snapshot
+        }
+        let built = Self.buildCostAnatomySnapshot(
+            from: snapshot.costAnatomy,
+            hasPricedData: heroMetrics.hasPricedData,
+            l10n: l10n
+        )
+        overviewCostAnatomyCache = (revision: rowDataRevision, language: l10n.lang, snapshot: built)
+        return built
+    }
+
+    /// Memoized single highest-cost session driver row for Overview Card 3 ("归属"),
+    /// cached by `(rowDataRevision, l10n.lang)`.
+    public func attributionTopDriverSnapshot(l10n: L10n) -> UsageAttributionTopDriverSnapshot? {
+        if let cached = attributionTopDriverCache,
+           cached.revision == rowDataRevision,
+           cached.language == l10n.lang {
+            return cached.driver
+        }
+        guard let topSession = snapshot.sessionTrees.max(by: { lhs, rhs in
+            if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD < rhs.totalCostUSD }
+            if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens < rhs.totalTokens }
+            return lhs.rootConversationID > rhs.rootConversationID
+        }) else {
+            attributionTopDriverCache = (revision: rowDataRevision, language: l10n.lang, driver: nil)
+            return nil
+        }
+
+        let hasPriced = heroMetrics.hasPricedData
+        let totalWindowCost = Self.decimalToDouble(snapshot.totalCostUSD)
+        let sessionCost = Self.decimalToDouble(topSession.totalCostUSD)
+        let share: Double = (hasPriced && totalWindowCost > 0)
+            ? min(max(sessionCost / totalWindowCost, 0.0), 1.0)
+            : 0.0
+        let subagentNote: String? = {
+            guard heroMetrics.hasConversationMetadata,
+                  topSession.subagentCount > 0,
+                  topSession.subagentCostShare > 0 else {
+                return nil
+            }
+            return l10n.usageAttributionTopDriverSubagentShare(Self.formatWholePercent(topSession.subagentCostShare))
+        }()
+
+        let driver = UsageAttributionTopDriverSnapshot(
+            rootConversationID: topSession.rootConversationID,
+            title: topSession.title,
+            costText: hasPriced ? Self.formatCostUSD(topSession.totalCostUSD) : "—",
+            sharePctText: hasPriced ? Self.formatWholePercent(share) : "—",
+            subagentShareNote: subagentNote,
+            hasPricedData: hasPriced
+        )
+        attributionTopDriverCache = (revision: rowDataRevision, language: l10n.lang, driver: driver)
+        return driver
+    }
+
+    /// Memoized immutable full-width Session Detail snapshot cached by
+    /// `(rowDataRevision, sessionID, selectedActorID, topStepsSort, l10n.lang)`.
+    public func sessionDetailViewSnapshot(l10n: L10n) -> UsageSessionDetailViewSnapshot? {
+        guard case .sessionDetail(let rootID, _, let selectedActorID, let topStepsSort, _) = navigationMachine.detailRoute,
+              let session = snapshot.sessionTrees.first(where: { $0.rootConversationID == rootID }) else {
+            return nil
+        }
+        if let cached = sessionDetailViewSnapshotCache,
+           cached.revision == rowDataRevision,
+           cached.sessionID == rootID,
+           cached.selectedActorID == selectedActorID,
+           cached.topStepsSort == topStepsSort,
+           cached.language == l10n.lang {
+            return cached.snapshot
+        }
+
+        let built = Self.buildSessionDetailViewSnapshot(
+            session: session,
+            selectedActorID: selectedActorID,
+            topStepsSort: topStepsSort,
+            hasPricedData: heroMetrics.hasPricedData,
+            hasConversationMetadata: heroMetrics.hasConversationMetadata,
+            requestLookup: { [self] key in
+                lookupRequestInActiveWindow(for: key)
+            },
+            l10n: l10n
+        )
+        sessionDetailViewSnapshotCache = (
+            revision: rowDataRevision,
+            sessionID: rootID,
+            selectedActorID: selectedActorID,
+            topStepsSort: topStepsSort,
+            language: l10n.lang,
+            snapshot: built
+        )
+        return built
+    }
+
+    public static func buildSessionDetailViewSnapshot(
+        session: UsageSessionTreeSummary,
+        selectedActorID: String?,
+        topStepsSort: UsageSessionTopStepSort,
+        hasPricedData: Bool,
+        hasConversationMetadata: Bool,
+        requestLookup: (TurnKey) -> UsageRequestRecord?,
+        l10n: L10n
+    ) -> UsageSessionDetailViewSnapshot {
+        // Card 1: 6-KPI summary grid
+        let totalCostText = hasPricedData ? formatCostUSD(session.totalCostUSD) : "—"
+        let mainSubValue: String
+        let mainSubSubtitle: String?
+        if hasConversationMetadata && session.subagentCount > 0 && hasPricedData {
+            let rootShare = max(0.0, 1.0 - session.subagentCostShare)
+            mainSubValue = "\(formatCostUSD(session.rootCostUSD)) / \(formatCostUSD(session.subagentCostUSD))"
+            mainSubSubtitle = "\(l10n.usageSessionSheetMainAgentLabel) \(formatWholePercent(rootShare)) · \(l10n.usageSessionSheetSubagentCost) \(formatWholePercent(session.subagentCostShare))"
+        } else if hasPricedData {
+            mainSubValue = formatCostUSD(session.rootCostUSD)
+            mainSubSubtitle = "\(l10n.usageSessionSheetMainAgentLabel) 100%"
+        } else {
+            mainSubValue = "—"
+            mainSubSubtitle = nil
+        }
+
+        let ampValue: String = (hasConversationMetadata && session.subagentCount > 0)
+            ? formatAmplification(session.subagentAmplificationRatio)
+            : "—"
+        let ampSubtitle: String? = (hasConversationMetadata && session.subagentCount > 0)
+            ? l10n.usageSessionSubagentCount(session.subagentCount)
+            : nil
+
+        let reqValue = formatExactInteger(Int64(session.requestCount))
+        let reqSubtitle: String? = (hasConversationMetadata && session.subagentRequestCount > 0)
+            ? "\(l10n.usageSessionSheetMainAgentLabel) \(formatExactInteger(Int64(session.rootRequestCount))) · \(l10n.usageSessionSheetSubagentCost) \(formatExactInteger(Int64(session.subagentRequestCount)))"
+            : nil
+
+        let totalTokensValue = formatCCSwitchTokens(session.totalTokens)
+        let totalTokensSubtitle = "\(formatCompactTokens(session.totalPromptTokens)) in · \(formatCompactTokens(session.totalOutputTokens)) out"
+
+        let peakContextValue = formatCompactTokens(session.maxPromptTokens)
+        let cacheHitText = formatCCSwitchHitRate(session.cacheHitRate)
+        let peakSubtitle = "\(l10n.usageSessionSheetCacheHit) \(cacheHitText)"
+        let peakTone: UsageSignedValueTone = session.longContextRequestCount > 0
+            ? .negative
+            : (UsageCacheTone.classify(session.cacheHitRate) == .warm ? .positive : .neutral)
+
+        let kpiItems: [UsageSessionDetailKPISnapshot] = [
+            UsageSessionDetailKPISnapshot(
+                id: "totalCost",
+                label: l10n.usageSessionSheetTotalCost,
+                value: totalCostText
+            ),
+            UsageSessionDetailKPISnapshot(
+                id: "mainSub",
+                label: l10n.usageSessionDetailKPIMainSub,
+                value: mainSubValue,
+                subtitle: mainSubSubtitle
+            ),
+            UsageSessionDetailKPISnapshot(
+                id: "amplification",
+                label: l10n.usageSessionSheetAmplification,
+                value: ampValue,
+                subtitle: ampSubtitle
+            ),
+            UsageSessionDetailKPISnapshot(
+                id: "requests",
+                label: l10n.usageSessionSheetRequests,
+                value: reqValue,
+                subtitle: reqSubtitle
+            ),
+            UsageSessionDetailKPISnapshot(
+                id: "totalTokens",
+                label: l10n.usageSessionDetailKPITotalTokens,
+                value: totalTokensValue,
+                subtitle: totalTokensSubtitle
+            ),
+            UsageSessionDetailKPISnapshot(
+                id: "peakContext",
+                label: l10n.usageSessionDetailKPIPeakContext,
+                value: peakContextValue,
+                subtitle: peakSubtitle,
+                subtitleTone: peakTone
+            )
+        ]
+
+        let workspaceLabel = session.workspacePath ?? l10n.usageWorkspaceUnassigned
+        let clientLabel = l10n.usageClientSurfaceLabel(session.clientSurface)
+        let metadataLine = "\(workspaceLabel) · \(session.primaryModelName) · \(clientLabel)"
+
+        // Card 2: Cost anatomy & Model x Effort breakdown
+        let costAnatomy = buildCostAnatomySnapshot(
+            from: session.costAnatomy,
+            hasPricedData: hasPricedData,
+            l10n: l10n
+        )
+
+        var footerParts: [String] = []
+        if hasPricedData && session.costAnatomy.cacheReadTokens > 0 && session.costAnatomy.freshInputTokens > 0 {
+            let freshPerTok = decimalToDouble(session.costAnatomy.freshInputCostUSD) / Double(session.costAnatomy.freshInputTokens)
+            let readPerTok = decimalToDouble(session.costAnatomy.cacheReadCostUSD) / Double(session.costAnatomy.cacheReadTokens)
+            let baselinePromptCost = freshPerTok * Double(session.costAnatomy.cacheReadTokens + session.costAnatomy.cacheWriteTokens)
+            let actualCacheCost = readPerTok * Double(session.costAnatomy.cacheReadTokens) + decimalToDouble(session.costAnatomy.cacheWriteCostUSD)
+            let netSavings = baselinePromptCost - actualCacheCost
+            if netSavings.isFinite && abs(netSavings) >= 0.0005 {
+                let netDecimal = Decimal(netSavings)
+                let label = netSavings >= 0 ? l10n.usageFinOpsCacheNetSavings : l10n.usageFinOpsCacheNetLoss
+                let signed = formatSignedCostUSD(netDecimal, hasPricedData: true, includeNegativeSign: true)
+                footerParts.append("\(label) \(signed)")
+            }
+        }
+        if session.longContextRequestCount > 0 {
+            footerParts.append(l10n.usageSessionDetailFooterLongContext(session.longContextRequestCount))
+        }
+        if let thinkingShare = session.costAnatomy.thinkingShareOfOutput, session.costAnatomy.thinkingTokens > 0 {
+            footerParts.append(l10n.usageSessionDetailFooterThinking(formatWholePercent(thinkingShare)))
+        }
+
+        let modelSlices: [UsageSessionModelSliceRowSnapshot] = session.modelBreakdown.enumerated().map { idx, slice in
+            UsageSessionModelSliceRowSnapshot(
+                id: slice.id,
+                displayName: slice.displayName,
+                effortLabel: l10n.usageEffortTierLabel(slice.effortTier),
+                isStandardEffort: slice.effortTier == .standard,
+                requestCountText: formatExactInteger(Int64(slice.requestCount)),
+                totalTokensText: formatCCSwitchTokens(slice.totalTokens),
+                costText: hasPricedData ? formatCostUSD(slice.estimatedCostUSD) : "—",
+                sharePctText: hasPricedData ? formatWholePercent(slice.costShare) : "—",
+                clampedShare: hasPricedData ? min(max(slice.costShare, 0.0), 1.0) : 0.0,
+                showTopDivider: idx > 0
+            )
+        }
+
+        // Peak context per actor conversationID (for Card 4 subagent peak ctx column)
+        var peakPromptByActor: [String: Int64] = [:]
+        for step in session.stepTrajectory {
+            let current = peakPromptByActor[step.conversationID] ?? 0
+            if step.totalPromptTokens > current {
+                peakPromptByActor[step.conversationID] = step.totalPromptTokens
+            }
+        }
+
+        // Card 4: ALL subagents sorted deterministically by cost desc
+        let parentCostDouble = decimalToDouble(session.totalCostUSD)
+        let sortedSubagents = session.subagents.sorted { lhs, rhs in
+            if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
+            if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
+            return lhs.conversationID < rhs.conversationID
+        }
+
+        let subagentRows: [UsageSessionDetailSubagentRowSnapshot] = sortedSubagents.enumerated().map { idx, sub in
+            let subCostDouble = decimalToDouble(sub.totalCostUSD)
+            let share: Double = (hasPricedData && parentCostDouble > 0)
+                ? min(max(subCostDouble / parentCostDouble, 0.0), 1.0)
+                : 0.0
+            let peakPrompt = peakPromptByActor[sub.conversationID] ?? 0
+            return UsageSessionDetailSubagentRowSnapshot(
+                conversationID: sub.conversationID,
+                agentName: sub.agentName,
+                clampedIndentLevel: min(max(0, sub.nestingDepth - 1), 1),
+                requestCountText: formatExactInteger(Int64(sub.requestCount)),
+                peakContextText: peakPrompt > 0 ? formatCompactTokens(peakPrompt) : "—",
+                costText: hasPricedData ? formatCostUSD(sub.totalCostUSD) : "—",
+                sharePctText: hasPricedData ? formatWholePercent(share) : "—",
+                costShareFraction: share,
+                isSelected: selectedActorID == sub.conversationID,
+                showTopDivider: idx > 0
+            )
+        }
+
+        // Card 3: Actor chips + Context Growth steps
+        var actorChips: [UsageSessionActorChipSnapshot] = [
+            UsageSessionActorChipSnapshot(
+                id: "all",
+                actorID: nil,
+                label: l10n.usageSessionDetailFilterAll,
+                costText: hasPricedData ? formatCostUSD(session.totalCostUSD) : nil,
+                isSelected: selectedActorID == nil
+            ),
+            UsageSessionActorChipSnapshot(
+                id: session.rootConversationID,
+                actorID: session.rootConversationID,
+                label: l10n.usageSessionSheetMainAgentLabel,
+                costText: hasPricedData ? formatCostUSD(session.rootCostUSD) : nil,
+                isSelected: selectedActorID == session.rootConversationID
+            )
+        ]
+        for sub in sortedSubagents {
+            actorChips.append(
+                UsageSessionActorChipSnapshot(
+                    id: sub.conversationID,
+                    actorID: sub.conversationID,
+                    label: sub.agentName,
+                    costText: hasPricedData ? formatCostUSD(sub.totalCostUSD) : nil,
+                    isSelected: selectedActorID == sub.conversationID
+                )
+            )
+        }
+
+        let selectedActorLabel: String? = {
+            guard let selectedActorID else { return nil }
+            if selectedActorID == session.rootConversationID {
+                return l10n.usageSessionSheetMainAgentLabel
+            }
+            return sortedSubagents.first(where: { $0.conversationID == selectedActorID })?.agentName
+        }()
+
+        let show200KLine = session.maxPromptTokens >= 150_000
+        let yMaxTokens: Double = {
+            let peak = Double(max(session.maxPromptTokens, 1_000))
+            let target = show200KLine ? max(peak * 1.10, 220_000.0) : peak * 1.12
+            let magnitude = pow(10.0, floor(log10(max(target, 1.0))))
+            let nice = ceil(target / (magnitude * 0.5)) * (magnitude * 0.5)
+            return max(nice, 1_000.0)
+        }()
+
+        let stepCount = session.stepTrajectory.count
+        let denom = max(1, stepCount - 1)
+        let contextSteps: [UsageSessionContextStepSnapshot] = session.stepTrajectory.enumerated().map { idx, step in
+            let nx: CGFloat = stepCount == 1 ? 0.5 : CGFloat(idx) / CGFloat(denom)
+            let ny = CGFloat(min(max(Double(step.totalPromptTokens) / yMaxTokens, 0.0), 1.0))
+            return UsageSessionContextStepSnapshot(
+                id: step.id,
+                idx: idx,
+                actorID: step.conversationID,
+                nx: nx,
+                ny: ny,
+                isSubagent: step.isSubagent,
+                usedAboveThreshold: step.usedAboveThreshold,
+                step: step
+            )
+        }
+
+        // Card 5: Top 12 high-cost / high-context steps (actor-filtered)
+        let filteredSteps: [UsageSessionStepPoint] = if let selectedActorID {
+            session.stepTrajectory.filter { $0.conversationID == selectedActorID }
+        } else {
+            session.stepTrajectory
+        }
+
+        let rankedSteps: [UsageSessionStepPoint] = switch topStepsSort {
+        case .costDescending:
+            if selectedActorID == nil {
+                session.topStepsByCost(limit: 12)
+            } else {
+                Array(
+                    filteredSteps.sorted { lhs, rhs in
+                        if lhs.costUSD != rhs.costUSD { return lhs.costUSD > rhs.costUSD }
+                        if lhs.totalPromptTokens != rhs.totalPromptTokens { return lhs.totalPromptTokens > rhs.totalPromptTokens }
+                        if lhs.stepIndex != rhs.stepIndex { return lhs.stepIndex < rhs.stepIndex }
+                        return lhs.conversationID < rhs.conversationID
+                    }.prefix(12)
+                )
+            }
+        case .promptDescending:
+            Array(
+                filteredSteps.sorted { lhs, rhs in
+                    if lhs.totalPromptTokens != rhs.totalPromptTokens { return lhs.totalPromptTokens > rhs.totalPromptTokens }
+                    if lhs.costUSD != rhs.costUSD { return lhs.costUSD > rhs.costUSD }
+                    if lhs.stepIndex != rhs.stepIndex { return lhs.stepIndex < rhs.stepIndex }
+                    return lhs.conversationID < rhs.conversationID
+                }.prefix(12)
+            )
+        }
+
+        let topSteps: [UsageSessionTopStepRowSnapshot] = rankedSteps.enumerated().map { idx, step in
+            let turnKey = TurnKey(conversationID: step.conversationID, stepIndex: step.stepIndex)
+            let matchedRecord = requestLookup(turnKey)
+
+            let actorLabel = step.isSubagent
+                ? (step.agentName ?? l10n.usageSessionSheetSubagentCost)
+                : l10n.usageSessionSheetMainAgentLabel
+
+            let effortTier: UsageEffortTier = if let record = matchedRecord {
+                ModelIDNormalizer.extractEffortTier(rawModelID: record.rawModelID, displayLabel: record.displayName)
+            } else {
+                ModelIDNormalizer.extractEffortTier(rawModelID: step.modelDisplayName, displayLabel: step.modelDisplayName)
+            }
+            let effortLabel: String? = effortTier == .standard ? nil : l10n.usageEffortTierLabel(effortTier)
+
+            let miniAnatomy: UsageOverviewCostAnatomySnapshot
+            let freshTok: Int64
+            let readTok: Int64
+            let writeTok: Int64
+            let outTok: Int64
+            let thinkTok: Int64
+
+            if let record = matchedRecord {
+                miniAnatomy = requestCostAnatomySnapshot(for: record, l10n: l10n)
+                freshTok = record.inputTokens
+                readTok = record.cacheReadTokens
+                writeTok = record.cacheWriteTokens
+                outTok = record.outputTokens
+                thinkTok = record.thinkingTokens ?? 0
+            } else {
+                let approxRead = Int64((Double(step.totalPromptTokens) * (step.cacheHitRate ?? 0.0)).rounded())
+                let approxFresh = max(Int64(0), step.totalPromptTokens - approxRead)
+                let fallbackAnatomy = UsageCostAnatomy(
+                    freshInputTokens: approxFresh,
+                    freshInputCostUSD: step.costUSD,
+                    cacheReadTokens: approxRead,
+                    cacheReadCostUSD: .zero,
+                    cacheWriteTokens: 0,
+                    cacheWriteCostUSD: .zero,
+                    outputTokens: step.outputTokens,
+                    outputCostUSD: .zero,
+                    thinkingTokens: 0
+                )
+                miniAnatomy = buildCostAnatomySnapshot(from: fallbackAnatomy, hasPricedData: hasPricedData, l10n: l10n)
+                freshTok = approxFresh
+                readTok = approxRead
+                writeTok = 0
+                outTok = step.outputTokens
+                thinkTok = 0
+            }
+
+            return UsageSessionTopStepRowSnapshot(
+                id: step.id,
+                stepIndex: step.stepIndex,
+                actorID: step.conversationID,
+                actorLabel: actorLabel,
+                isSubagent: step.isSubagent,
+                modelDisplayName: step.modelDisplayName,
+                effortLabel: effortLabel,
+                promptTokensText: formatCompactTokens(step.totalPromptTokens),
+                outputTokensText: formatCompactTokens(step.outputTokens),
+                costText: hasPricedData ? formatCostUSD(step.costUSD) : "—",
+                cacheHitText: formatWholePercent(step.cacheHitRate),
+                timestampText: formatRequestFullTime(step.timestamp),
+                usedAboveThreshold: step.usedAboveThreshold,
+                miniAnatomy: miniAnatomy,
+                freshInputTokensText: formatExactInteger(freshTok),
+                cacheReadTokensText: formatExactInteger(readTok),
+                cacheWriteTokensText: formatExactInteger(writeTok),
+                outputDetailTokensText: formatExactInteger(outTok),
+                thinkingTokensText: thinkTok > 0 ? formatExactInteger(thinkTok) : nil,
+                step: step,
+                showTopDivider: idx > 0
+            )
+        }
+
+        return UsageSessionDetailViewSnapshot(
+            rootConversationID: session.rootConversationID,
+            title: session.title,
+            metadataLine: metadataLine,
+            hasPricedData: hasPricedData,
+            kpiItems: kpiItems,
+            costAnatomy: costAnatomy,
+            anatomyFooterParts: footerParts,
+            modelSlices: modelSlices,
+            actorChips: actorChips,
+            selectedActorID: selectedActorID,
+            selectedActorLabel: selectedActorLabel,
+            contextSteps: contextSteps,
+            maxPromptTokens: session.maxPromptTokens,
+            yMaxTokens: yMaxTokens,
+            show200KLine: show200KLine,
+            longContextRequestCount: session.longContextRequestCount,
+            firstLongContextStepIndex: session.firstLongContextStepIndex,
+            subagentRows: subagentRows,
+            topStepsSort: topStepsSort,
+            topSteps: topSteps
+        )
+    }
+
     /// Memoized immutable workspace row snapshots cached by `(rowDataRevision, l10n.lang)`.
     public func workspaceRowSnapshots(l10n: L10n) -> [UsageWorkspaceRowSnapshot] {
         if let cached = workspaceRowSnapshotCache,
@@ -2944,6 +3936,11 @@ public final class UsageViewModel {
         pasteboard.setString(text, forType: .string)
     }
 
+    /// Test-only read-only state exposing whether the FSEvents directory watcher is currently running.
+    internal var isDirectoryWatcherActiveForTesting: Bool {
+        directoryWatcher?.isRunning ?? false
+    }
+
     private func syncAutoRefreshLoop() {
         let shouldRun = enableIO
             && viewVisibilityState == .visible
@@ -2955,7 +3952,12 @@ public final class UsageViewModel {
             return
         }
 
-        if case .running(let activeSeconds, _) = autoRefreshState, activeSeconds == seconds {
+        let isWatcherRunning = (autoRefreshSleepProvider == nil) && (directoryWatcher?.isRunning == true)
+        let expectedEffectiveSeconds = isWatcherRunning ? max(seconds, Self.watcherFallbackIntervalSeconds) : seconds
+
+        if case .running(let activeSeconds, _) = autoRefreshState,
+           activeSeconds == expectedEffectiveSeconds,
+           (isWatcherRunning || autoRefreshWatcherAttempted || autoRefreshSleepProvider != nil || directoryWatcher == nil) {
             return
         }
 
@@ -2965,16 +3967,29 @@ public final class UsageViewModel {
             autoRefreshGeneration = 1
         }
         let gen = autoRefreshGeneration
-        autoRefreshState = .running(intervalSeconds: seconds, generation: gen)
+
+        var watcherActive = false
+        if let watcher = directoryWatcher, autoRefreshSleepProvider == nil {
+            autoRefreshWatcherAttempted = true
+            watcherActive = watcher.start { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    self.handleDirectoryWatcherChange(generation: gen)
+                }
+            }
+        }
+
+        let effectiveSeconds = watcherActive ? max(seconds, Self.watcherFallbackIntervalSeconds) : seconds
+        autoRefreshState = .running(intervalSeconds: effectiveSeconds, generation: gen)
 
         let sleepProvider = autoRefreshSleepProvider
         let loopTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
                 do {
                     if let sleepProvider {
-                        try await sleepProvider(seconds)
+                        try await sleepProvider(effectiveSeconds)
                     } else {
-                        try await Task.sleep(for: .seconds(seconds))
+                        try await Task.sleep(for: .seconds(effectiveSeconds))
                     }
                 } catch {
                     return
@@ -3001,7 +4016,30 @@ public final class UsageViewModel {
         setManagedTask(loopTask, for: .autoRefresh)
     }
 
+    private func handleDirectoryWatcherChange(generation: UInt64) {
+        guard case .running(_, let activeGen) = autoRefreshState, activeGen == generation else {
+            return
+        }
+        guard enableIO,
+              viewVisibilityState == .visible,
+              windowActivityState == .active,
+              telemetryMachine.errorKind != .permissionDenied else {
+            stopAutoRefreshLoop()
+            return
+        }
+        guard !telemetryMachine.isScanning, inFlightRebuildKey == nil else {
+            return
+        }
+        if activationState == .dormant {
+            activateIfNeeded()
+        } else if activationState == .active {
+            requestScan(origin: .automatic)
+        }
+    }
+
     private func stopAutoRefreshLoop() {
+        directoryWatcher?.stop()
+        autoRefreshWatcherAttempted = false
         autoRefreshState = .stopped
         setManagedTask(nil, for: .autoRefresh)
     }
@@ -3428,7 +4466,7 @@ public final class UsageViewModel {
             let formattedPrimary: String
             switch metric {
             case .cost:
-                let costVal = max(0.0, NSDecimalNumber(decimal: pt.totalCostUSD).doubleValue)
+                let costVal = max(0.0, Self.decimalToDouble(pt.totalCostUSD))
                 metricValue = costVal.isFinite ? costVal : 0.0
                 formattedPrimary = Self.formatCostUSD(pt.totalCostUSD)
             case .requests:
@@ -3931,14 +4969,20 @@ public final class UsageViewModel {
         return formatPositiveFixedDecimal(pct, fractionDigits: 1, suffix: "%")
     }
 
+    private nonisolated static let maxSafeIntegerSpeedDouble: Double = Double(Int64.max / 2)
+
     /// CC Switch estimated throughput: `≈60 tok/s` (`>= 1` integer, `< 1` 1 decimal).
+    /// Overflow-safe: rejects non-finite or extreme values (`>= Int64.max / 2`) without trapping.
     public nonisolated static func formatCCSwitchEstimatedSpeed(_ tps: Double?) -> String {
-        guard let tps, tps.isFinite, tps > 0 else {
+        guard let tps, tps.isFinite, tps > 0, tps < maxSafeIntegerSpeedDouble else {
             return "—"
         }
         if tps >= 1.0 {
             let rounded = Int64(tps.rounded(.toNearestOrEven))
             return "≈\(formatExactInteger(rounded)) tok/s"
+        }
+        if tps < 0.05 {
+            return "≈<0.1 tok/s"
         }
         return "≈" + formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: " tok/s")
     }
@@ -3949,6 +4993,87 @@ public final class UsageViewModel {
             return "—"
         }
         return "≈" + formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 1, suffix: "s")
+    }
+
+    /// Exact native protobuf duration in seconds (zero fake `≈`): `5.0s`, `43.2s`.
+    public nonisolated static func formatExactSeconds(_ ms: Double?) -> String {
+        guard let ms, ms.isFinite, ms >= 0 else {
+            return "—"
+        }
+        return formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 1, suffix: "s")
+    }
+
+    /// Compact exact throughput without `≈`: `145 tok/s` (`>= 1` integer, `< 1` 1 decimal).
+    /// Overflow-safe: rejects `>= Int64.max / 2` without trapping.
+    public nonisolated static func formatExactSpeedInteger(_ tps: Double?) -> String {
+        guard let tps, tps.isFinite, tps > 0, tps < maxSafeIntegerSpeedDouble else {
+            return "—"
+        }
+        if tps >= 1.0 {
+            let rounded = Int64(tps.rounded(.toNearestOrEven))
+            return "\(formatExactInteger(rounded)) tok/s"
+        }
+        if tps < 0.05 {
+            return "<0.1 tok/s"
+        }
+        return formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: " tok/s")
+    }
+
+    /// Compact conserved E2E fallback throughput with localized suffix (`29/s 含首字` / `29/s E2E`).
+    /// Uses compact `/s` unit so the semantic badge never truncates in narrow table columns.
+    public nonisolated static func formatBufferedE2ESpeed(_ tps: Double?, suffix: String = "E2E") -> String {
+        guard let tps, tps.isFinite, tps > 0, tps < maxSafeIntegerSpeedDouble else {
+            return "—"
+        }
+        if tps >= 1.0 {
+            let rounded = Int64(tps.rounded(.toNearestOrEven))
+            return "\(formatExactInteger(rounded))/s \(suffix)"
+        }
+        if tps < 0.05 {
+            return "<0.1/s \(suffix)"
+        }
+        return formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: "/s ") + suffix
+    }
+
+    /// H-PATE v2 Scheme A primary request-row speed text (zero blank holes on native-timed rows).
+    public nonisolated static func formatPrimaryRequestSpeed(_ record: UsageRequestRecord, l10n: L10n? = nil) -> String {
+        switch record.speedMeasurementKind {
+        case .exactDecode:
+            return formatExactSpeedInteger(record.decodeTokensPerSecond)
+        case .bufferedE2E:
+            let suffix = l10n?.usageSpeedBufferedSuffix ?? "E2E"
+            return formatBufferedE2ESpeed(record.e2eTokensPerSecond, suffix: suffix)
+        case .unmeasured:
+            return "—"
+        }
+    }
+
+    /// H-PATE v2 primary model-row speed text: pure weighted decode speed, falling back to conserved E2E only
+    /// when every turn for the model was server-buffered or stalled.
+    public nonisolated static func formatModelPrimarySpeed(_ model: ModelUsageSummary, l10n: L10n? = nil) -> String {
+        if let decode = model.decodeTokensPerSecond {
+            return formatExactSpeedInteger(decode)
+        }
+        if let e2e = model.e2eTokensPerSecond {
+            let suffix = l10n?.usageSpeedBufferedSuffix ?? "E2E"
+            return formatBufferedE2ESpeed(e2e, suffix: suffix)
+        }
+        return "—"
+    }
+
+    /// Tooltip explaining the exact physical basis of a request row's displayed speed.
+    public nonisolated static func speedTooltip(for record: UsageRequestRecord, l10n: L10n) -> String {
+        switch record.speedMeasurementKind {
+        case .exactDecode:
+            return l10n.usageSpeedTooltipExactDecode
+        case .bufferedE2E:
+            return l10n.usageSpeedTooltipBufferedE2E(record.speedExclusionReason)
+        case .unmeasured:
+            if let reason = record.speedExclusionReason {
+                return l10n.usageSpeedExclusionDetail(reason, hasE2EFallback: false)
+            }
+            return l10n.usageSpeedExclusionDetail(.noNativeTiming, hasE2EFallback: false)
+        }
     }
 
     /// CC Switch `hitRateAxisFloor`: zooms the cache-hit-rate Y-axis floor to 5% increments
@@ -4315,7 +5440,7 @@ public final class UsageViewModel {
 
     public nonisolated static func formatRequestSummaryText(_ record: UsageRequestRecord) -> String {
         let time = formatRequestFullTime(record.timestamp)
-        let speed = formatSpeedWithUnit(record.decodeTokensPerSecond)
+        let speed = formatPrimaryRequestSpeed(record)
         let ttft = formatLatencyMs(record.ttftMs.map(Double.init))
         let tokens = formatExactInteger(record.totalTokens)
         let cost = formatDetailedCostUSD(record.totalCostUSD)
@@ -4323,9 +5448,12 @@ public final class UsageViewModel {
     }
 
     public nonisolated static func formatRequestJSON(_ record: UsageRequestRecord) -> String {
-        let time = formatRequestFullTime(record.timestamp)
-        let decodeStr = record.decodeTokensPerSecond.map { String(format: "%.2f", locale: posixLocale, $0) } ?? "null"
-        let e2eStr = record.e2eTokensPerSecond.map { String(format: "%.2f", locale: posixLocale, $0) } ?? "null"
+        let timestampJSON: String = record.timestamp.map { "\"\(UsageExporter.formatISO8601UTC($0))\"" } ?? "null"
+        let decodeStr = record.decodeTokensPerSecond
+            .flatMap { $0.isFinite ? String(format: "%.2f", locale: posixLocale, $0) : nil } ?? "null"
+        let e2eStr = record.e2eTokensPerSecond
+            .flatMap { $0.isFinite ? String(format: "%.2f", locale: posixLocale, $0) : nil } ?? "null"
+        let exclusionStr = record.speedExclusionReason.map { "\"\($0.rawValue)\"" } ?? "null"
         let ttftStr = record.ttftMs.map(String.init) ?? "null"
         let streamStr = record.streamingMs.map(String.init) ?? "null"
         let totalDurStr = record.totalDurationMs.map(String.init) ?? "null"
@@ -4340,7 +5468,7 @@ public final class UsageViewModel {
           "conversationID": "\(escapeJSONString(record.turnKey.conversationID))",
           "stepIndex": \(record.turnKey.stepIndex),
           "responseID": \(responseStr),
-          "timestamp": "\(time)",
+          "timestamp": \(timestampJSON),
           "model": "\(escapeJSONString(record.rawModelID))",
           "displayName": "\(escapeJSONString(record.displayName))",
           "source": "\(record.source.rawValue)",
@@ -4352,6 +5480,8 @@ public final class UsageViewModel {
           "totalTokens": \(record.totalTokens),
           "decodeTokensPerSecond": \(decodeStr),
           "e2eTokensPerSecond": \(e2eStr),
+          "speedMeasurementKind": "\(record.speedMeasurementKind.rawValue)",
+          "speedExclusionReason": \(exclusionStr),
           "ttftMs": \(ttftStr),
           "streamingMs": \(streamStr),
           "totalDurationMs": \(totalDurStr),
@@ -4539,7 +5669,7 @@ public final class UsageViewModel {
         }
     }
 
-    private func launchScanTask() {
+    private func launchScanTask(forcedScope: UsageCollectionScope? = nil) {
         nextScanTaskID &+= 1
         if nextScanTaskID == 0 {
             nextScanTaskID = 1
@@ -4554,6 +5684,15 @@ public final class UsageViewModel {
         let timeoutSeconds = scanTimeoutSeconds
         let collectorRef = collector
         let overrideCollect = collectOverride
+        let scanScope: UsageCollectionScope = {
+            if let forcedScope {
+                return forcedScope
+            }
+            if enableIO && rawTurns.isEmpty && lastCollectionResult == nil {
+                return .recentPriority(windowSeconds: Self.coldStartRecentWindowSeconds)
+            }
+            return .full
+        }()
 
         scanTask?.cancel()
         let task = Task { [weak self] in
@@ -4572,7 +5711,7 @@ public final class UsageViewModel {
                     if let overrideCollect {
                         return try await overrideCollect(referenceDate)
                     }
-                    return try await collectorRef.collect(now: referenceDate)
+                    return try await collectorRef.collect(now: referenceDate, scope: scanScope)
                 }
                 guard self.scanGeneration == gen else { return }
                 guard !Task.isCancelled else {
@@ -4581,7 +5720,7 @@ public final class UsageViewModel {
                     self.restoreTelemetryStateAfterCancellation()
                     return
                 }
-                self.handleScanSucceeded(result)
+                self.handleScanSucceeded(result, completedScope: scanScope)
             } catch is CancellationError {
                 guard self.scanGeneration == gen else { return }
                 self.activeScanTaskID = 0
@@ -4615,96 +5754,114 @@ public final class UsageViewModel {
         }
     }
 
-    private func handleScanSucceeded(_ result: UsageCollectionResult) {
+    private func handleScanSucceeded(
+        _ result: UsageCollectionResult,
+        completedScope: UsageCollectionScope = .full
+    ) {
         activeScanTaskID = 0
         hasLoggedPermissionDenied = false
-        lastCollectionResult = result
-        lastScanErrorMessage = nil
-        lastSyncedAt = result.collectedAt
-        if !result.turns.isEmpty {
-            lastValidSnapshotAt = result.collectedAt
-        }
+        let shouldIgnorePartialOverwrite = result.isPartialHydration
+            && !rawTurns.isEmpty
+            && (lastCollectionResult?.isPartialHydration == false)
 
-        let currentKey = currentPreparedCacheKey
-        // Evaluate turn content equality INDEPENDENTLY of `preparedIndex?.key == currentKey`
-        // so an overlapping 100%-cache-hit auto-refresh or manual click NEVER cancels and restarts
-        // an already running background index rebuild (eliminating the 5s refresh livelock).
-        let metadataUnchanged = (result.conversationMetadata == rawConversationMetadata)
-        let contentUnchanged: Bool = {
-            guard metadataUnchanged else { return false }
-            if let rev = result.contentRevision,
-               let lastRev = lastHandledContentRevision,
-               rev == lastRev,
-               result.turns.count == rawTurns.count {
-                return true
+        if !shouldIgnorePartialOverwrite {
+            lastCollectionResult = result
+            lastScanErrorMessage = nil
+            lastSyncedAt = result.collectedAt
+            if !result.turns.isEmpty {
+                lastValidSnapshotAt = result.collectedAt
             }
-            guard result.scannedDatabases == 0,
-                  result.scannedTranscripts == 0,
-                  result.turns.count == rawTurns.count else {
-                return false
-            }
-            return result.turns == rawTurns
-        }()
 
-        if contentUnchanged {
-            if let prepared = preparedIndex, prepared.key == currentKey {
-                // 100% cache hit with identical turns & ready index: check exact O(log N) window boundaries.
-                let liveCounts = prepared.index.windowCounts(now: result.collectedAt)
-                if let cached = precomputedRanges,
-                   cached.key == currentKey,
-                   cached.bundle.windowCounts == liveCounts {
-                    // Check custom preset (.today / .days14) boundary as well.
-                    if selectedRangePreset.directTimeRange == nil {
-                        let livePresetCount = prepared.index.windowCount(for: selectedRangePreset, now: result.collectedAt)
-                        if presetSnapshotCache[selectedRangePreset]?.windowCount != livePresetCount
-                            || snapshot.requests.count != livePresetCount {
-                            commitPresetFromPreparedIndex(
-                                index: prepared.index,
-                                cacheKey: currentKey,
-                                preset: selectedRangePreset,
-                                now: result.collectedAt
-                            )
-                        }
-                    }
-                } else {
-                    reslicePreparedIndexAndApply(
-                        index: prepared.index,
-                        cacheKey: currentKey,
-                        liveCounts: liveCounts,
-                        now: result.collectedAt,
-                        upTo: .days30,
-                        isInteractive: false
-                    )
+            let currentKey = currentPreparedCacheKey
+            // Evaluate turn content equality INDEPENDENTLY of `preparedIndex?.key == currentKey`
+            // so an overlapping 100%-cache-hit auto-refresh or manual click NEVER cancels and restarts
+            // an already running background index rebuild (eliminating the 5s refresh livelock).
+            let metadataUnchanged = (result.conversationMetadata == rawConversationMetadata)
+            let contentUnchanged: Bool = {
+                guard metadataUnchanged else { return false }
+                if let rev = result.contentRevision,
+                   let lastRev = lastHandledContentRevision,
+                   rev == lastRev,
+                   result.turns.count == rawTurns.count {
+                    return true
                 }
-            } else if aggregationTask != nil && inFlightRebuildKey == currentKey {
-                // Identical turns & catalog are ALREADY rebuilding in the background — let it finish!
-            } else if !rawTurns.isEmpty {
+                guard result.scannedDatabases == 0,
+                      result.scannedTranscripts == 0,
+                      result.turns.count == rawTurns.count else {
+                    return false
+                }
+                return result.turns == rawTurns
+            }()
+
+            if contentUnchanged {
+                if let prepared = preparedIndex, prepared.key == currentKey {
+                    // 100% cache hit with identical turns & ready index: check exact O(log N) window boundaries.
+                    let liveCounts = prepared.index.windowCounts(now: result.collectedAt)
+                    if let cached = precomputedRanges,
+                       cached.key == currentKey,
+                       cached.bundle.windowCounts == liveCounts {
+                        // Check custom preset (.today / .days14) boundary as well.
+                        if selectedRangePreset.directTimeRange == nil {
+                            let livePresetCount = prepared.index.windowCount(for: selectedRangePreset, now: result.collectedAt)
+                            if presetSnapshotCache[selectedRangePreset]?.windowCount != livePresetCount
+                                || snapshot.requests.count != livePresetCount {
+                                commitPresetFromPreparedIndex(
+                                    index: prepared.index,
+                                    cacheKey: currentKey,
+                                    preset: selectedRangePreset,
+                                    now: result.collectedAt
+                                )
+                            }
+                        }
+                    } else {
+                        reslicePreparedIndexAndApply(
+                            index: prepared.index,
+                            cacheKey: currentKey,
+                            liveCounts: liveCounts,
+                            now: result.collectedAt,
+                            upTo: .days30,
+                            isInteractive: false
+                        )
+                    }
+                } else if aggregationTask != nil && inFlightRebuildKey == currentKey {
+                    // Identical turns & catalog are ALREADY rebuilding in the background — let it finish!
+                } else if !rawTurns.isEmpty {
+                    rebuildPreparedIndexAndApply(now: result.collectedAt)
+                }
+            } else {
+                let oldTurns = rawTurns
+                let oldMetadata = rawConversationMetadata
+                rawTurns = result.turns
+                rawConversationMetadata = result.conversationMetadata
+                releaseInBackground(oldTurns)
+                releaseInBackground(oldMetadata)
+                lastHandledContentRevision = result.isPartialHydration ? nil : result.contentRevision
+                rawTurnsGeneration &+= 1
+                presetSnapshotCache.removeAll(keepingCapacity: true)
                 rebuildPreparedIndexAndApply(now: result.collectedAt)
             }
-        } else {
-            let oldTurns = rawTurns
-            let oldMetadata = rawConversationMetadata
-            rawTurns = result.turns
-            rawConversationMetadata = result.conversationMetadata
-            releaseInBackground(oldTurns)
-            releaseInBackground(oldMetadata)
-            lastHandledContentRevision = result.contentRevision
-            rawTurnsGeneration &+= 1
-            presetSnapshotCache.removeAll(keepingCapacity: true)
-            rebuildPreparedIndexAndApply(now: result.collectedAt)
         }
 
         logApp(
             .info,
-            "Usage scan completed (turns=\(result.turns.count), dbs=\(result.scannedDatabases), transcripts=\(result.scannedTranscripts), cacheHits=\(result.cacheHits), busySkipped=\(result.skippedBusyDatabases))"
+            "Usage scan completed (turns=\(result.turns.count), dbs=\(result.scannedDatabases), transcripts=\(result.scannedTranscripts), cacheHits=\(result.cacheHits), busySkipped=\(result.skippedBusyDatabases), partial=\(result.isPartialHydration))"
         )
 
         let nextEffect = telemetryMachine.transition(event: .scanSucceeded(isEmpty: rawTurns.isEmpty))
         syncPermissionRecheckMonitoring()
         syncAutoRefreshLoop()
         if nextEffect == .startScan {
-            launchScanTask()
+            launchScanTask(forcedScope: .full)
             return
+        }
+
+        // Progressive cold-start pass 2: commit recent turns immediately, then hydrate full history once.
+        if result.isPartialHydration && completedScope != .full {
+            let followUpEffect = telemetryMachine.transition(event: .scanRequested)
+            if followUpEffect == .startScan {
+                launchScanTask(forcedScope: .full)
+                return
+            }
         }
 
         let completedOrigin = scanTriggerOrigin
@@ -5060,6 +6217,13 @@ public final class UsageViewModel {
         let activeCatalog = catalog
         let cacheKey = currentPreparedCacheKey
         let referenceDate = now ?? effectiveReferenceDate
+        let previousIndexForDelta: UsagePreparedIndex? = {
+            guard let existing = preparedIndex,
+                  existing.key.catalogGeneration == cacheKey.catalogGeneration else {
+                return nil
+            }
+            return existing.index
+        }()
 
         if turns.isEmpty {
             let empty = UsageAggregateSnapshot.empty(
@@ -5090,12 +6254,23 @@ public final class UsageViewModel {
 
             let task = Task.detached(priority: .userInitiated) { [weak self] in
                 guard !Task.isCancelled else { return }
-                let index = UsageAggregator.prepareIndex(
-                    turns: turns,
-                    catalog: activeCatalog,
-                    assumeDeduplicated: true,
-                    conversationMetadata: metadata
-                )
+                let index: UsagePreparedIndex
+                if let previousIndexForDelta {
+                    index = UsageAggregator.updatePreparedIndex(
+                        previous: previousIndexForDelta,
+                        turns: turns,
+                        pricingCatalog: activeCatalog,
+                        calendar: .current,
+                        conversationMetadata: metadata
+                    ).index
+                } else {
+                    index = UsageAggregator.prepareIndex(
+                        turns: turns,
+                        catalog: activeCatalog,
+                        assumeDeduplicated: true,
+                        conversationMetadata: metadata
+                    )
+                }
                 guard !Task.isCancelled else { return }
                 let bundle = index.aggregateAllRanges(now: referenceDate)
                 let optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
@@ -5202,12 +6377,23 @@ public final class UsageViewModel {
             return
         }
 
-        let index = UsageAggregator.prepareIndex(
-            turns: turns,
-            catalog: activeCatalog,
-            assumeDeduplicated: true,
-            conversationMetadata: metadata
-        )
+        let index: UsagePreparedIndex
+        if let previousIndexForDelta {
+            index = UsageAggregator.updatePreparedIndex(
+                previous: previousIndexForDelta,
+                turns: turns,
+                pricingCatalog: activeCatalog,
+                calendar: .current,
+                conversationMetadata: metadata
+            ).index
+        } else {
+            index = UsageAggregator.prepareIndex(
+                turns: turns,
+                catalog: activeCatalog,
+                assumeDeduplicated: true,
+                conversationMetadata: metadata
+            )
+        }
         let bundle = index.aggregateAllRanges(now: referenceDate)
         let optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
         replacePreparedIndex(with: (key: cacheKey, index: index))
@@ -5477,6 +6663,9 @@ public final class UsageViewModel {
         effortRowSnapshotCache = nil
         clientSurfaceRowSnapshotCache = nil
         activityHeatmapSnapshotCache = nil
+        overviewCostAnatomyCache = nil
+        attributionTopDriverCache = nil
+        sessionDetailViewSnapshotCache = nil
         sessionViewSnapshotCache = nil
         trendSeriesCache = nil
         scatterPlotCache = nil
@@ -5789,7 +6978,7 @@ public final class UsageViewModel {
         if let modelFilter = selectedRequestModelFilter, record.canonicalFamilyID != modelFilter {
             return false
         }
-        if requestTimingFilter == .timedOnly && record.decodeTokensPerSecond == nil {
+        if requestTimingFilter == .timedOnly && record.primaryTokensPerSecond == nil {
             return false
         }
         return true
@@ -5804,11 +6993,24 @@ public final class UsageViewModel {
             workspaceNames[ws.workspaceID] = ws.displayName
         }
         let validRequestKeys: Set<TurnKey>
-        if case .request(let inspectedKey) = navigationMachine.inspectionTarget,
+        if case .requestDetail(let inspectedKey, _) = navigationMachine.detailRoute,
            lookupRequestInActiveWindow(for: inspectedKey) != nil {
             validRequestKeys = [inspectedKey]
         } else {
             validRequestKeys = []
+        }
+
+        var validDetailActorIDs: Set<String> = []
+        var validDetailStepIDs: Set<String> = []
+        if case .sessionDetail(let rootID, _, _, _, _) = navigationMachine.detailRoute,
+           let session = snapshot.sessionTrees.first(where: { $0.rootConversationID == rootID }) {
+            validDetailActorIDs.insert(session.rootConversationID)
+            for sub in session.subagents {
+                validDetailActorIDs.insert(sub.conversationID)
+            }
+            for step in session.stepTrajectory {
+                validDetailStepIDs.insert(step.id)
+            }
         }
 
         navigationMachine.transition(
@@ -5816,6 +7018,8 @@ public final class UsageViewModel {
                 validWorkspaceIDs: validWorkspaceIDs,
                 validSessionIDs: validSessionIDs,
                 validRequestKeys: validRequestKeys,
+                validDetailActorIDs: validDetailActorIDs,
+                validDetailStepIDs: validDetailStepIDs,
                 workspaceDisplayNames: workspaceNames
             )
         )
@@ -5893,6 +7097,9 @@ public final class UsageViewModel {
         effortRowSnapshotCache = nil
         clientSurfaceRowSnapshotCache = nil
         activityHeatmapSnapshotCache = nil
+        overviewCostAnatomyCache = nil
+        attributionTopDriverCache = nil
+        sessionDetailViewSnapshotCache = nil
         sessionViewSnapshotCache = nil
         trendSeriesCache = nil
         scatterPlotCache = nil
@@ -5959,7 +7166,13 @@ public final class UsageViewModel {
                     ? Self.formatExactInteger(model.cacheWriteTokens)
                     : nil,
                 decodeSpeedLabel: l10n.usageMethodologyDecodeTitle,
-                decodeSpeedValue: Self.formatSpeedWithUnit(model.decodeTokensPerSecond),
+                decodeSpeedValue: {
+                    let base = Self.formatSpeedWithUnit(model.decodeTokensPerSecond)
+                    if model.decodeTokensPerSecond != nil && model.requestCount > 0 && model.speedSampleCount < model.requestCount {
+                        return "\(base) (\(model.speedSampleCount)/\(model.requestCount))"
+                    }
+                    return base
+                }(),
                 e2eSpeedLabel: l10n.usageDetailE2ESpeed,
                 e2eSpeedValue: Self.formatSpeedWithUnit(model.e2eTokensPerSecond),
                 ttftLabel: l10n.usageMethodologyTTFTTitle,
@@ -5973,10 +7186,15 @@ public final class UsageViewModel {
                 isUnpriced: isUnpriced,
                 unpricedShortLabel: l10n.usageUnpricedShort,
                 hasHistoricalRateBadge: model.costProvenance.sourceTier == .rateSchedule,
-                decodeSpeedText: Self.formatSpeedWithUnit(model.decodeTokensPerSecond),
-                estimatedSpeedText: Self.formatCCSwitchEstimatedSpeed(model.estimatedTokensPerSecond),
+                estimatedSpeedText: Self.formatModelPrimarySpeed(model, l10n: l10n),
+                isPrimarySpeedBufferedFallback: model.isPrimarySpeedBufferedFallback,
+                speedTooltip: l10n.usageModelSpeedTooltip(
+                    isFallback: model.isPrimarySpeedBufferedFallback,
+                    sampleCount: model.speedSampleCount,
+                    total: model.requestCount
+                ),
                 ttftText: ttftDisplay,
-                ccSwitchTTFTText: Self.formatCCSwitchSeconds(model.medianTTFTMs),
+                ccSwitchTTFTText: Self.formatExactSeconds(model.medianTTFTMs),
                 cacheHitText: Self.formatCCSwitchHitRate(model.cacheHitRate),
                 cacheFillFraction: cacheFraction,
                 cacheTone: cacheTone,

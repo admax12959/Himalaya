@@ -749,44 +749,44 @@ struct UsageCoreTests {
         #expect(snapshot.overallCacheHitRate == 0.5)
     }
 
-    @Test("UsageAggregator enforces native timing speed thresholds, weighted decode speed, E2E speed, and exact median TTFT")
+    @Test("UsageAggregator enforces H-PATE native timing thresholds, (N-1) weighted decode speed, conserved E2E speed, and exact median TTFT")
     func testSpeedAndMedianTTFT() throws {
         let now = BundledPricingSnapshot.snapshotDate
         let turns: [RawUsageTurn] = [
-            // Disqualified: hasNativeTiming == false (JSONL)
+            // Disqualified: hasNativeTiming == false (JSONL) -> .unmeasured
             RawUsageTurn(
                 conversationID: "c1", stepIndex: 1, timestamp: now,
                 rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 500,
                 ttftMs: 999, streamingMs: 1_000, hasNativeTiming: false, source: .transcriptJSONL
             ),
-            // Disqualified for speed (output 31 < 32), still counts for TTFT (200ms)
+            // Disqualified for pure decode (output 1 < 2 -> 0 decode intervals), still counts for E2E & TTFT (200ms)
             RawUsageTurn(
                 conversationID: "c1", stepIndex: 2, timestamp: now,
-                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 31,
+                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 1,
                 ttftMs: 200, streamingMs: 1_000, hasNativeTiming: true
             ),
-            // Disqualified for speed (streamingMs 399 < 400), still counts for TTFT (400ms)
+            // Disqualified for pure decode (streamingMs 149 < 150), still counts for E2E & TTFT (400ms)
             RawUsageTurn(
                 conversationID: "c1", stepIndex: 3, timestamp: now,
                 rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 100,
-                ttftMs: 400, streamingMs: 399, hasNativeTiming: true
+                ttftMs: 400, streamingMs: 149, hasNativeTiming: true
             ),
-            // Disqualified for speed (2501 tok/s > 2500), still counts for TTFT (600ms)
+            // Disqualified for pure decode ((3002 - 1) / 1.0s = 3001 > 3000 cold-start ceiling), still counts for E2E & TTFT (600ms)
             RawUsageTurn(
                 conversationID: "c1", stepIndex: 4, timestamp: now,
-                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 2_501,
+                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 3_002,
                 ttftMs: 600, streamingMs: 1_000, hasNativeTiming: true
             ),
-            // Qualified #1: output=100, streamingMs=1000 (100 tok/s), ttft=1000ms
+            // Qualified #1: output=101 -> 100 decode steps in 1000ms (100 tok/s), ttft=1000ms
             RawUsageTurn(
                 conversationID: "c1", stepIndex: 5, timestamp: now,
-                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 100,
+                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 101,
                 ttftMs: 1_000, streamingMs: 1_000, hasNativeTiming: true
             ),
-            // Qualified #2: output=900, streamingMs=4000 (225 tok/s), ttft=2000ms
+            // Qualified #2: output=901 -> 900 decode steps in 4000ms (225 tok/s), ttft=2000ms
             RawUsageTurn(
                 conversationID: "c1", stepIndex: 6, timestamp: now,
-                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 900,
+                rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 901,
                 ttftMs: 2_000, streamingMs: 4_000, hasNativeTiming: true
             )
         ]
@@ -801,16 +801,19 @@ struct UsageCoreTests {
 
         let neon = try #require(snapshot.models.first)
         #expect(neon.speedSampleCount == 2)
-        // Weighted decode: (100 + 900) / ((1000 + 4000) / 1000) = 1000 / 5.0 = 200.0 tok/s
-        // (Whereas unweighted mean would be (100 + 225) / 2 = 162.5)
+        // Weighted (N - 1) decode: (100 + 900) / ((1000 + 4000) / 1000) = 1000 / 5.0 = 200.0 tok/s
         #expect(neon.decodeTokensPerSecond == 200.0)
-        // Weighted E2E: (100 + 900) / ((1000 + 1000 + 2000 + 4000) / 1000) = 1000 / 8.0 = 125.0 tok/s
-        #expect(neon.e2eTokensPerSecond == 125.0)
+        // Conserved E2E across ALL 5 native-timed turns:
+        // sum(output) = 1 + 100 + 3002 + 101 + 901 = 4105
+        // sum(totalMs) = 1200 + 549 + 1600 + 2000 + 6000 = 11349ms
+        let expectedE2E = 4_105.0 / 11.349
+        #expect(abs((neon.e2eTokensPerSecond ?? 0) - expectedE2E) < 1e-9)
         // Native TTFT samples: [200, 400, 600, 1000, 2000] -> exact median = 600.0
         #expect(neon.ttftSampleCount == 5)
         #expect(neon.medianTTFTMs == 600.0)
         // Even median helper check: [200, 400, 600, 1000] -> 500.0
         #expect(UsageAggregator.exactMedian(of: [1000, 200, 600, 400]) == 500.0)
+        #expect(UsageAggregator.exactMedian(ofDoubles: [1000.0, 200.0, 600.0, 400.0]) == 500.0)
     }
 
     @Test("UsageAggregator deduplicates by TurnKey preferring SQLite over JSONL and drops empty turns")
@@ -845,7 +848,7 @@ struct UsageCoreTests {
         )
         #expect(snapshot.totalRequests == 1)
         #expect(snapshot.medianTTFTMs == 1_200.0)
-        #expect(snapshot.weightedDecodeTokensPerSecond == 100.0)
+        #expect(snapshot.weightedDecodeTokensPerSecond == 99.5) // (200 - 1) / 2.0s
     }
 
     @Test("smokeSample is deterministic, non-empty, multi-model, and supports all sort keys")
@@ -1109,7 +1112,7 @@ struct UsageCoreTests {
                 source: .sqliteProtobuf,
                 responseID: "resp-1"
             ),
-            // 2. Short output (< 32 tokens) -> excluded with .tooFewOutputTokens
+            // 2. Single-token output (< 2 tokens) -> pure decode excluded with .tooFewOutputTokens, falls back to .bufferedE2E
             RawUsageTurn(
                 conversationID: "conv-a",
                 stepIndex: 2,
@@ -1117,15 +1120,15 @@ struct UsageCoreTests {
                 rawModelID: "gemini-4-neon-xhigh",
                 displayLabel: "Gemini 4 Neon (XHigh)",
                 inputTokens: 5_000,
-                outputTokens: 18,
+                outputTokens: 1,
                 cacheReadTokens: 45_000,
                 ttftMs: 800,
-                streamingMs: 1_200,
+                streamingMs: 200,
                 hasNativeTiming: true,
                 hasExplicitCacheFields: true,
                 source: .sqliteProtobuf
             ),
-            // 3. Too-short streaming (< 400ms) -> excluded with .tooShortStreamingDuration
+            // 3. Too-short streaming (< 50ms single-packet flush) -> pure decode excluded with .tooShortStreamingDuration, falls back to .bufferedE2E
             RawUsageTurn(
                 conversationID: "conv-a",
                 stepIndex: 3,
@@ -1136,12 +1139,12 @@ struct UsageCoreTests {
                 outputTokens: 64,
                 cacheReadTokens: 12_000,
                 ttftMs: 420,
-                streamingMs: 250,
+                streamingMs: 30,
                 hasNativeTiming: true,
                 hasExplicitCacheFields: true,
                 source: .sqliteProtobuf
             ),
-            // 4. Implausible burst spike (> 2500 tok/s) -> excluded with .implausibleBurstSpike
+            // 4. Implausible burst spike (> 3000 tok/s cold-start fence) -> excluded with .implausibleBurstSpike, falls back to .bufferedE2E
             RawUsageTurn(
                 conversationID: "conv-a",
                 stepIndex: 4,
@@ -1201,28 +1204,36 @@ struct UsageCoreTests {
         #expect(futureReq.speedExclusionReason == .noNativeTiming)
         #expect(!futureReq.isPriced)
 
-        // Exact Decode & E2E speed math on valid native-timing request
+        // Exact (N - 1) Decode & conserved E2E speed math on valid native-timing request
         let validReq = snap.requests[4]
-        #expect(validReq.decodeTokensPerSecond == 100.0) // 1000 / 10.0s
+        #expect(abs((validReq.decodeTokensPerSecond ?? 0) - 99.9) < 1e-9) // (1000 - 1) / 10.0s
         let expectedE2E = 1000.0 / 11.0
         #expect(abs((validReq.e2eTokensPerSecond ?? 0) - expectedE2E) < 1e-9)
         #expect(validReq.totalDurationMs == 11_000)
         #expect(validReq.speedExclusionReason == nil)
+        #expect(validReq.speedMeasurementKind == .exactDecode)
         #expect(validReq.responseID == "resp-1")
         #expect(abs((validReq.cacheHitRate ?? 0) - 0.9) < 1e-9)
 
-        // Remaining 3 honest speed exclusion reasons
+        // Remaining 3 honest pure-decode exclusion reasons, each gracefully retaining conserved .bufferedE2E speed
         #expect(snap.requests[3].speedExclusionReason == .tooFewOutputTokens)
+        #expect(snap.requests[3].speedMeasurementKind == .bufferedE2E)
+        #expect(snap.requests[3].primaryTokensPerSecond != nil)
         #expect(snap.requests[2].speedExclusionReason == .tooShortStreamingDuration)
+        #expect(snap.requests[2].speedMeasurementKind == .bufferedE2E)
+        #expect(snap.requests[2].primaryTokensPerSecond != nil)
         #expect(snap.requests[1].speedExclusionReason == .implausibleBurstSpike)
+        #expect(snap.requests[1].speedMeasurementKind == .bufferedE2E)
+        #expect(snap.requests[1].primaryTokensPerSecond != nil)
+        #expect(futureReq.speedMeasurementKind == .unmeasured)
 
-        // Filter by model & timedOnly + deterministic sort checks
+        // Filter by model & timedOnly (matches primaryTokensPerSecond != nil -> all 4 native-timed rows, 0 blank rows!)
         let timedOnly = UsageAggregator.filterAndSortRequests(
             snap.requests,
             timingFilter: .timedOnly,
             sortKey: .decodeSpeedDescending
         )
-        #expect(timedOnly.count == 1)
+        #expect(timedOnly.count == 4)
         #expect(timedOnly[0].turnKey == validReq.turnKey)
 
         let speedSorted = UsageAggregator.filterAndSortRequests(
@@ -1646,7 +1657,10 @@ struct UsageCoreTests {
                     if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
                     return lhs.turnKey > rhs.turnKey
                 case .estimatedSpeedDescending:
-                    if let c = optDesc(lhs.estimatedTokensPerSecond, rhs.estimatedTokensPerSecond) { return c }
+                    let lRank: UInt8 = lhs.speedMeasurementKind == .exactDecode ? 2 : (lhs.speedMeasurementKind == .bufferedE2E ? 1 : 0)
+                    let rRank: UInt8 = rhs.speedMeasurementKind == .exactDecode ? 2 : (rhs.speedMeasurementKind == .bufferedE2E ? 1 : 0)
+                    if lRank != rRank { return lRank > rRank }
+                    if let c = optDesc(lhs.primaryTokensPerSecond, rhs.primaryTokensPerSecond) { return c }
                     if let c = optDesc(lhs.timestamp, rhs.timestamp) { return c }
                     return lhs.turnKey > rhs.turnKey
                 case .cacheHitRateDescending:
@@ -1686,7 +1700,7 @@ struct UsageCoreTests {
                 for tf in timingFilters {
                     let preFiltered = records.filter { rec in
                         if let mf, rec.canonicalFamilyID != mf { return false }
-                        if tf == .timedOnly && rec.decodeTokensPerSecond == nil { return false }
+                        if tf == .timedOnly && rec.primaryTokensPerSecond == nil { return false }
                         return true
                     }
                     let expected = referenceSort(preFiltered, by: sortKey)
@@ -2053,27 +2067,354 @@ struct UsageCoreTests {
         #expect(todaySnap.hourlyBuckets.reduce(Int64(0)) { $0 + $1.totalTokens } == todaySnap.totalTokens)
         #expect(last24hSnap.hourlyBuckets.reduce(0) { $0 + $1.requestCount } == last24hSnap.totalRequests)
 
-        // Turn 1 estimated speed = 1811 / 30.4 ≈ 59.572 tok/s; Turn 2 excluded (< 200 output)
+        // H-PATE eliminates the artificial <200 output cutoff: ALL 3 native-timed turns retain exact speeds!
         let t1 = try #require(todaySnap.requests.first { $0.turnKey == TurnKey(conversationID: "cc-1", stepIndex: 1) })
         let t2 = try #require(todaySnap.requests.first { $0.turnKey == TurnKey(conversationID: "cc-1", stepIndex: 2) })
         let t3 = try #require(last24hSnap.requests.first { $0.turnKey == TurnKey(conversationID: "cc-2", stepIndex: 1) })
 
-        let t1Est = try #require(t1.estimatedTokensPerSecond)
-        #expect(abs(t1Est - (1_811.0 / 30.4)) < 1e-6)
+        let t1E2E = try #require(t1.e2eTokensPerSecond)
+        #expect(abs(t1E2E - (1_811.0 / 30.4)) < 1e-6)
+        #expect(abs((t1.decodeTokensPerSecond ?? 0) - (1_810.0 / 21.9)) < 1e-6)
+        #expect(t1.speedMeasurementKind == .exactDecode)
         #expect(t1.effectiveDisplayModelID == "gemini-4-carbon-medium")
 
-        #expect(t2.estimatedTokensPerSecond == nil)
-        #expect(t2.estimatedSpeedExclusionReason == .tooFewOutputTokens)
+        // Turn 2 (output=150, ttft=800ms, stream=1200ms) is NO LONGER blanked out!
+        #expect(t2.speedMeasurementKind == .exactDecode)
+        #expect(abs((t2.decodeTokensPerSecond ?? 0) - (149.0 / 1.2)) < 1e-6)
+        #expect(abs((t2.e2eTokensPerSecond ?? 0) - (150.0 / 2.0)) < 1e-6)
         #expect(t2.effectiveDisplayModelID == "gemini-4-hydrogen-tiered-high")
 
         // Orchestrator alias resolves to concrete family instead of "orchestrator-carbon"
         #expect(t3.effectiveDisplayModelID == "gemini-4-carbon")
-        let t3Est = try #require(t3.estimatedTokensPerSecond)
-        #expect(abs(t3Est - 100.0) < 1e-6) // 1200 / 12.0s
+        let t3E2E = try #require(t3.e2eTokensPerSecond)
+        #expect(abs(t3E2E - 100.0) < 1e-6) // 1200 / 12.0s
 
-        // Weighted estimated speed across Last24H = (1811 + 1200) / ((30400 + 12000) / 1000) = 3011 / 42.4
+        // Conserved weighted E2E across ALL 3 Last24H turns = (1811 + 150 + 1200) / ((30400 + 2000 + 12000) / 1000) = 3161 / 44.4
         let weighted24h = try #require(last24hSnap.weightedEstimatedTokensPerSecond)
-        #expect(abs(weighted24h - (3_011.0 / 42.4)) < 1e-6)
+        #expect(abs(weighted24h - (3_161.0 / 44.4)) < 1e-6)
+    }
+
+    @Test("H-PATE adaptive MAD physical envelope isolates Gemini buffered tool-call spikes, rescues clean short streams, handles shared responseIDs, adapts to 4000+ tok/s models, and is bit-identical across direct aggregate vs preparedIndex")
+    func testHPATEAdaptiveEnvelopeBufferIsolationAndRangeInvariance() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let now = Date(timeIntervalSince1970: 1_796_236_200)
+
+        var turns: [RawUsageTurn] = []
+
+        // 1. 12 long unbuffered Gemini 4 Neon anchor turns (~145 tok/s, older than 24H so they live in 7D/All)
+        for i in 0..<12 {
+            let out: Int64 = 1_501 + Int64(i * 100)
+            let streamMs: Int64 = Int64(Double(out - 1) / (140.0 + Double(i % 5) * 3.0) * 1_000.0)
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "hpate-anchor",
+                    stepIndex: i + 1,
+                    timestamp: now.addingTimeInterval(-48 * 3_600 - Double(i * 60)),
+                    rawModelID: "gemini-4-neon-high",
+                    displayLabel: "Gemini 4 Neon (High)",
+                    inputTokens: 2_000,
+                    outputTokens: out,
+                    thinkingTokens: 300,
+                    cacheReadTokens: 150_000,
+                    ttftMs: 5_500,
+                    streamingMs: streamMs,
+                    hasNativeTiming: true,
+                    source: .sqliteProtobuf,
+                    responseID: "resp-anchor-\(i)"
+                )
+            )
+        }
+
+        // 2. Inside 24H: Buffered tool-call burst on Neon (N=400, ttft=8000ms, stream=500ms -> 798 tok/s).
+        //    Old fixed 2500 tok/s ceiling let this through! H-PATE MAD envelope (~270 tok/s) MUST isolate it!
+        turns.append(
+            RawUsageTurn(
+                conversationID: "hpate-24h",
+                stepIndex: 1,
+                timestamp: now.addingTimeInterval(-300),
+                rawModelID: "gemini-4-neon-high",
+                displayLabel: "Gemini 4 Neon (High)",
+                inputTokens: 3_000,
+                outputTokens: 400,
+                thinkingTokens: 50,
+                cacheReadTokens: 160_000,
+                ttftMs: 8_000,
+                streamingMs: 500,
+                hasNativeTiming: true,
+                source: .sqliteProtobuf,
+                responseID: "resp-buffered-tool"
+            )
+        )
+
+        // 3. Inside 24H: Clean short Neon stream (N=50, ttft=4000ms, stream=350ms -> 49/0.35 = 140 tok/s).
+        //    Old <200 est AND old <400ms decode BOTH dropped this! H-PATE MUST rescue it as .exactDecode!
+        turns.append(
+            RawUsageTurn(
+                conversationID: "hpate-24h",
+                stepIndex: 2,
+                timestamp: now.addingTimeInterval(-200),
+                rawModelID: "gemini-4-neon-high",
+                displayLabel: "Gemini 4 Neon (High)",
+                inputTokens: 2_500,
+                outputTokens: 50,
+                thinkingTokens: 20,
+                cacheReadTokens: 160_000,
+                ttftMs: 4_000,
+                streamingMs: 350,
+                hasNativeTiming: true,
+                source: .sqliteProtobuf,
+                responseID: "resp-short-clean"
+            )
+        )
+
+        // 4. Inside 24H: Two steps sharing the exact same responseID (multi-step shared generation timer)
+        for step in [3, 4] {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "hpate-24h",
+                    stepIndex: step,
+                    timestamp: now.addingTimeInterval(-Double(150 - step * 10)),
+                    rawModelID: "gemini-4-neon-high",
+                    displayLabel: "Gemini 4 Neon (High)",
+                    inputTokens: 1_000,
+                    outputTokens: step == 3 ? 336 : 137,
+                    ttftMs: 12_836,
+                    streamingMs: 306,
+                    hasNativeTiming: true,
+                    source: .sqliteProtobuf,
+                    responseID: "resp-shared-gen"
+                )
+            )
+        }
+
+        // 5. Inside 24H: Future ultra-fast 4,000 tok/s model (6 long turns) -> adaptive fence scales up past 3,000!
+        for i in 0..<6 {
+            turns.append(
+                RawUsageTurn(
+                    conversationID: "hpate-ultrafast",
+                    stepIndex: i + 1,
+                    timestamp: now.addingTimeInterval(-Double(60 + i)),
+                    rawModelID: "gemini-6-photon-flash",
+                    displayLabel: "Gemini 6 Photon Flash",
+                    inputTokens: 1_000,
+                    outputTokens: 10_001,
+                    ttftMs: 200,
+                    streamingMs: 2_500, // 4,000 tok/s exact!
+                    hasNativeTiming: true,
+                    source: .sqliteProtobuf,
+                    responseID: "resp-fast-\(i)"
+                )
+            )
+        }
+
+        let direct24h = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .day24h,
+            now: now,
+            calendar: cal
+        )
+        let index = UsageAggregator.prepareIndex(turns: turns, catalog: catalog, calendar: cal)
+        let indexed24h = index.aggregate(timeRange: .day24h, now: now)
+
+        // Bit-identical range-invariant calibration between direct aggregate and preparedIndex!
+        #expect(direct24h == indexed24h)
+
+        let bufferedRec = try #require(direct24h.requests.first { $0.turnKey == TurnKey(conversationID: "hpate-24h", stepIndex: 1) })
+        #expect(bufferedRec.speedMeasurementKind == .bufferedE2E)
+        #expect(bufferedRec.speedExclusionReason == .implausibleBurstSpike)
+        #expect(bufferedRec.decodeTokensPerSecond == nil)
+        #expect(abs((bufferedRec.primaryTokensPerSecond ?? 0) - (400.0 / 8.5)) < 1e-6)
+
+        let shortCleanRec = try #require(direct24h.requests.first { $0.turnKey == TurnKey(conversationID: "hpate-24h", stepIndex: 2) })
+        #expect(shortCleanRec.speedMeasurementKind == .exactDecode)
+        #expect(shortCleanRec.speedExclusionReason == nil)
+        #expect(abs((shortCleanRec.decodeTokensPerSecond ?? 0) - (49.0 / 0.35)) < 1e-6)
+        #expect(shortCleanRec.primaryTokensPerSecond == shortCleanRec.decodeTokensPerSecond)
+
+        let sharedA = try #require(direct24h.requests.first { $0.turnKey == TurnKey(conversationID: "hpate-24h", stepIndex: 3) })
+        let sharedB = try #require(direct24h.requests.first { $0.turnKey == TurnKey(conversationID: "hpate-24h", stepIndex: 4) })
+        #expect(sharedA.speedExclusionReason == .sharedGenerationTiming)
+        #expect(sharedA.speedMeasurementKind == .unmeasured)
+        #expect(sharedA.e2eTokensPerSecond == nil)
+        #expect(sharedB.speedExclusionReason == .sharedGenerationTiming)
+        #expect(sharedB.speedMeasurementKind == .unmeasured)
+        #expect(sharedB.e2eTokensPerSecond == nil)
+
+        // Neon 24H pure decode aggregate MUST contain ONLY the clean 140 tok/s turn (100% uncontaminated by 798 tok/s spike!)
+        let neon24h = try #require(direct24h.models.first { $0.canonicalFamilyID == "gemini-4-neon" })
+        #expect(neon24h.speedSampleCount == 1)
+        #expect(abs((neon24h.decodeTokensPerSecond ?? 0) - 140.0) < 1e-6)
+
+        // Future 4,000 tok/s model MUST NOT be clipped by the 3,000 tok/s cold-start ceiling!
+        let photon24h = try #require(direct24h.models.first { $0.canonicalFamilyID == "gemini-6-photon-flash" })
+        #expect(photon24h.speedSampleCount == 6)
+        #expect(abs((photon24h.decodeTokensPerSecond ?? 0) - 4_000.0) < 1e-6)
+    }
+
+    @Test("H-PATE v2 adversarial regression: legacy Codable decode, scoped generationIndex E2E conservation, sleep stall lower bound, rolling Time-Drift speedup, missing timing components, and Tier1 self-poisoning defense")
+    func testHPATEv2AdversarialHardeningSuite() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let cal = utcCalendar()
+        let now = Date(timeIntervalSince1970: 1_796_236_200)
+
+        // 1. Legacy Codable backward compatibility (JSON lacking `speedMeasurementKind`) + contradiction-proof init
+        let baseRecord = UsageRequestRecord(
+            turnKey: TurnKey(conversationID: "legacy-c", stepIndex: 1),
+            timestamp: now,
+            canonicalFamilyID: "gemini-4-neon",
+            displayName: "Gemini 4 Neon",
+            rawModelID: "gemini-4-neon-high",
+            inputTokens: 1_000,
+            outputTokens: 150,
+            thinkingTokens: 50,
+            cacheReadTokens: 0,
+            cacheWrite5mTokens: 0,
+            cacheWrite1hTokens: 0,
+            totalPromptTokens: 1_000,
+            totalTokens: 1_150,
+            cacheHitRate: nil,
+            ttftMs: 5_000,
+            streamingMs: 100,
+            totalDurationMs: 5_100,
+            decodeTokensPerSecond: nil,
+            e2eTokensPerSecond: 150.0 / 5.1,
+            speedExclusionReason: .tooShortStreamingDuration,
+            speedMeasurementKind: .exactDecode, // Contradictory input MUST be normalized to .bufferedE2E!
+            costBreakdown: TurnCostBreakdown(
+                totalUSD: nil, inputUSD: nil, outputUSD: nil,
+                cacheReadUSD: nil, cacheWrite5mUSD: nil, cacheWrite1hUSD: nil,
+                usedAboveThresholdRates: false, provenance: .unpriced
+            ),
+            source: .sqliteProtobuf,
+            responseID: nil
+        )
+        #expect(baseRecord.speedMeasurementKind == .bufferedE2E)
+
+        let encoded = try JSONEncoder().encode(baseRecord)
+        var obj = try #require(try JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        obj.removeValue(forKey: "speedMeasurementKind")
+        let legacyData = try JSONSerialization.data(withJSONObject: obj)
+        let decodedLegacy = try JSONDecoder().decode(UsageRequestRecord.self, from: legacyData)
+        #expect(decodedLegacy.speedMeasurementKind == .bufferedE2E)
+        #expect(decodedLegacy.primaryTokensPerSecond == baseRecord.e2eTokensPerSecond)
+
+        // 2. Shared generation via `generationIndex` with `responseID == nil` + cross-conversation isolation
+        let sharedTurns: [RawUsageTurn] = [
+            // 3 steps sharing generationIndex=7 in conv-shared (responseID is nil!) -> ALL isolated from decode & E2E
+            RawUsageTurn(conversationID: "conv-shared", stepIndex: 1, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 100, ttftMs: 2_000, streamingMs: 6_000, hasNativeTiming: true, responseID: nil, generationIndex: 7),
+            RawUsageTurn(conversationID: "conv-shared", stepIndex: 2, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 200, ttftMs: 2_000, streamingMs: 6_000, hasNativeTiming: true, responseID: nil, generationIndex: 7),
+            RawUsageTurn(conversationID: "conv-shared", stepIndex: 3, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 300, ttftMs: 2_000, streamingMs: 6_000, hasNativeTiming: true, responseID: nil, generationIndex: 7),
+            // 2 UNRELATED conversations sharing placeholder responseID="resp-0" -> MUST NOT collide!
+            RawUsageTurn(conversationID: "conv-x", stepIndex: 1, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 501, ttftMs: 1_000, streamingMs: 5_000, hasNativeTiming: true, responseID: "resp-0"),
+            RawUsageTurn(conversationID: "conv-y", stepIndex: 1, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 100, outputTokens: 501, ttftMs: 1_000, streamingMs: 5_000, hasNativeTiming: true, responseID: "resp-0")
+        ]
+        let sharedSnap = UsageAggregator.aggregate(turns: sharedTurns, catalog: catalog, timeRange: .all, now: now, calendar: cal)
+        let sharedModel = try #require(sharedSnap.models.first)
+        #expect(sharedModel.speedSampleCount == 2)
+        #expect(abs((sharedModel.decodeTokensPerSecond ?? 0) - 100.0) < 1e-6)
+        // E2E must NOT be distorted by 3x counting of conv-shared's 8000ms timer!
+        #expect(abs((sharedModel.e2eTokensPerSecond ?? 0) - (1_002.0 / 12.0)) < 1e-6)
+        for step in 1...3 {
+            let rec = try #require(sharedSnap.requests.first { $0.turnKey == TurnKey(conversationID: "conv-shared", stepIndex: step) })
+            #expect(rec.speedExclusionReason == .sharedGenerationTiming)
+            #expect(rec.speedMeasurementKind == .unmeasured)
+        }
+
+        // 3. Sleep / Stall lower bound immunity: 20 normal 100 tok/s turns + 1-hour lid-close sleep + malformed 9e9ms blob
+        var stallTurns: [RawUsageTurn] = []
+        for i in 1...20 {
+            stallTurns.append(
+                RawUsageTurn(
+                    conversationID: "stall-c", stepIndex: i, timestamp: now.addingTimeInterval(-Double(i * 60)),
+                    rawModelID: "gemini-4-carbon", inputTokens: 500, outputTokens: 1_001,
+                    ttftMs: 2_000, streamingMs: 10_000, hasNativeTiming: true
+                )
+            )
+        }
+        stallTurns.append(
+            RawUsageTurn(
+                conversationID: "stall-c", stepIndex: 21, timestamp: now,
+                rawModelID: "gemini-4-carbon", inputTokens: 500, outputTokens: 500,
+                ttftMs: 2_000, streamingMs: 3_600_000, hasNativeTiming: true // 1h sleep -> 0.14 tok/s!
+            )
+        )
+        stallTurns.append(
+            RawUsageTurn(
+                conversationID: "stall-c", stepIndex: 22, timestamp: now,
+                rawModelID: "gemini-4-carbon", inputTokens: 500, outputTokens: 100,
+                ttftMs: 2_000, streamingMs: 9_000_000_000, hasNativeTiming: true // >1h malformed duration!
+            )
+        )
+        let stallSnap = UsageAggregator.aggregate(turns: stallTurns, catalog: catalog, timeRange: .all, now: now, calendar: cal)
+        let carbon = try #require(stallSnap.models.first)
+        #expect(carbon.speedSampleCount == 20)
+        #expect(abs((carbon.decodeTokensPerSecond ?? 0) - 100.0) < 1e-6) // Immune to 1h sleep!
+        let sleepRec = try #require(stallSnap.requests.first { $0.turnKey == TurnKey(conversationID: "stall-c", stepIndex: 21) })
+        let malformedRec = try #require(stallSnap.requests.first { $0.turnKey == TurnKey(conversationID: "stall-c", stepIndex: 22) })
+        #expect(sleepRec.speedExclusionReason == .stalledDuration)
+        #expect(sleepRec.speedMeasurementKind == .bufferedE2E)
+        #expect(malformedRec.speedExclusionReason == .stalledDuration)
+
+        // 4. Rolling recent-200 window Time-Drift immunity: 220 stale 45 tok/s turns (30d ago) + 210 new 105 tok/s turns (today)
+        var driftTurns: [RawUsageTurn] = []
+        for i in 0..<220 {
+            driftTurns.append(
+                RawUsageTurn(
+                    conversationID: "drift-old", stepIndex: i + 1,
+                    timestamp: now.addingTimeInterval(-30 * 86_400 - Double(i * 60)),
+                    rawModelID: "gemini-4-argon", inputTokens: 500, outputTokens: 1_126,
+                    ttftMs: 2_000, streamingMs: 25_000, hasNativeTiming: true // 45.0 tok/s
+                )
+            )
+        }
+        for i in 0..<210 {
+            driftTurns.append(
+                RawUsageTurn(
+                    conversationID: "drift-new", stepIndex: i + 1,
+                    timestamp: now.addingTimeInterval(-Double(i * 60)),
+                    rawModelID: "gemini-4-argon", inputTokens: 500, outputTokens: 1_051,
+                    ttftMs: 2_000, streamingMs: 10_000, hasNativeTiming: true // 105.0 tok/s (2.33x speedup!)
+                )
+            )
+        }
+        let drift24h = UsageAggregator.aggregate(turns: driftTurns, catalog: catalog, timeRange: .day24h, now: now, calendar: cal)
+        let argon24h = try #require(drift24h.models.first)
+        #expect(argon24h.speedSampleCount == 210) // 100% of new 105 tok/s turns accepted!
+        #expect(abs((argon24h.decodeTokensPerSecond ?? 0) - 105.0) < 1e-6)
+
+        // 5. Missing timing components, output==0, and Tier1 self-poisoning defense (>20,000 tok/s rejected)
+        var edgeTurns: [RawUsageTurn] = [
+            // output == 0, input > 0, native timing present -> .unmeasured (NOT .bufferedE2E!)
+            RawUsageTurn(conversationID: "edge", stepIndex: 1, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 500, outputTokens: 0, ttftMs: 1_500, streamingMs: 0, hasNativeTiming: true),
+            // ttftMs == nil, streamingMs == 5000 -> pure decode OK, E2E exclusion is .missingTimingComponent (NOT .noNativeTiming!)
+            RawUsageTurn(conversationID: "edge", stepIndex: 2, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 500, outputTokens: 501, ttftMs: nil, streamingMs: 5_000, hasNativeTiming: true),
+            // ttftMs == 2000, streamingMs == nil -> .unmeasured, exclusion is .missingTimingComponent (NOT .tooShortStreamingDuration!)
+            RawUsageTurn(conversationID: "edge", stepIndex: 3, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 500, outputTokens: 100, ttftMs: 2_000, streamingMs: nil, hasNativeTiming: true)
+        ]
+        // 6 corrupt 100,000 tok/s blobs (output=250_001, stream=2500ms) -> MUST NOT poison Tier 1!
+        for i in 4...9 {
+            edgeTurns.append(
+                RawUsageTurn(conversationID: "edge", stepIndex: i, timestamp: now, rawModelID: "gemini-4-neon", inputTokens: 500, outputTokens: 250_001, ttftMs: 500, streamingMs: 2_500, hasNativeTiming: true)
+            )
+        }
+        let edgeSnap = UsageAggregator.aggregate(turns: edgeTurns, catalog: catalog, timeRange: .all, now: now, calendar: cal)
+        let rZeroOut = try #require(edgeSnap.requests.first { $0.turnKey == TurnKey(conversationID: "edge", stepIndex: 1) })
+        #expect(rZeroOut.speedMeasurementKind == .unmeasured)
+        #expect(rZeroOut.speedExclusionReason == .tooFewOutputTokens)
+        let rNoTTFT = try #require(edgeSnap.requests.first { $0.turnKey == TurnKey(conversationID: "edge", stepIndex: 2) })
+        #expect(rNoTTFT.speedMeasurementKind == .exactDecode)
+        #expect(abs((rNoTTFT.decodeTokensPerSecond ?? 0) - 100.0) < 1e-6)
+        #expect(rNoTTFT.estimatedSpeedExclusionReason == .missingTimingComponent)
+        let rNoStream = try #require(edgeSnap.requests.first { $0.turnKey == TurnKey(conversationID: "edge", stepIndex: 3) })
+        #expect(rNoStream.speedMeasurementKind == .unmeasured)
+        #expect(rNoStream.speedExclusionReason == .missingTimingComponent)
+        for i in 4...9 {
+            let blob = try #require(edgeSnap.requests.first { $0.turnKey == TurnKey(conversationID: "edge", stepIndex: i) })
+            #expect(blob.speedExclusionReason == .implausibleBurstSpike)
+            #expect(blob.decodeTokensPerSecond == nil)
+        }
     }
 
     // MARK: - 7. Priority 1 FinOps, Session Tree, Workspace Attribution & Scatter Plot Tests
@@ -3218,5 +3559,183 @@ struct UsageCoreTests {
         // Conservation laws hold even under Int64.max clamping
         #expect(direct.effortTiers.reduce(0) { $0 + $1.requestCount } == direct.totalRequests)
         #expect(direct.clientSurfaces.reduce(0) { $0 + $1.requestCount } == direct.totalRequests)
+    }
+
+    @Test("UsageCostAnatomy and UsageSessionModelSlice enforce exact 4-bucket conservation, shares, topStepsByCost, and smokeSample parity")
+    func testCostAnatomyAndSessionModelBreakdown() throws {
+        let catalog = BundledPricingSnapshot.defaultCatalog
+        let anchor = Date(timeIntervalSince1970: 1_796_126_400) // 2026-12-01T12:00:00Z
+        let cal = utcCalendar()
+
+        let metadata: [String: UsageConversationMetadata] = [
+            "sess-root": UsageConversationMetadata(
+                conversationID: "sess-root",
+                title: "Multi-Model Cost Anatomy Session",
+                workspaceURI: "file:///workspace/Projects/Himalaya",
+                nestingDepth: 0,
+                clientSurface: .antigravity
+            ),
+            "sess-sub": UsageConversationMetadata(
+                conversationID: "sess-sub",
+                title: "Subagent Worker",
+                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/sess-root/worker-a",
+                parentConversationID: "sess-root",
+                nestingDepth: 1,
+                agentName: "worker-a",
+                clientSurface: .antigravity
+            )
+        ]
+
+        let turns: [RawUsageTurn] = [
+            // Turn 1: gemini-4-neon xhigh
+            RawUsageTurn(
+                conversationID: "sess-root",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-3_600),
+                rawModelID: "gemini-4-neon-xhigh",
+                displayLabel: "Gemini 4 Neon (XHigh)",
+                inputTokens: 40_000,
+                outputTokens: 4_000,
+                thinkingTokens: 1_800,
+                cacheReadTokens: 120_000,
+                cacheWriteTokens: 0,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            // Turn 2: same model family (gemini-4-neon) at DIFFERENT effort tier (high)
+            RawUsageTurn(
+                conversationID: "sess-root",
+                stepIndex: 2,
+                timestamp: anchor.addingTimeInterval(-2_400),
+                rawModelID: "gemini-4-neon-high",
+                displayLabel: "Gemini 4 Neon (High)",
+                inputTokens: 20_000,
+                outputTokens: 2_000,
+                thinkingTokens: 700,
+                cacheReadTokens: 80_000,
+                cacheWriteTokens: 0,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            ),
+            // Turn 3: subagent using Claude Opus 4.6 with both 5m and 1h cache writes
+            RawUsageTurn(
+                conversationID: "sess-sub",
+                stepIndex: 1,
+                timestamp: anchor.addingTimeInterval(-1_200),
+                rawModelID: "claude-opus-4-6-thinking",
+                displayLabel: "Claude Opus 4.6 (Thinking)",
+                inputTokens: 30_000,
+                outputTokens: 5_000,
+                thinkingTokens: 2_500,
+                cacheReadTokens: 90_000,
+                cacheWriteTokens: 12_000,
+                cacheWrite1hTokens: 8_000,
+                hasExplicitCacheFields: true,
+                clientSurface: .antigravity
+            )
+        ]
+
+        let direct = UsageAggregator.aggregate(
+            turns: turns,
+            catalog: catalog,
+            timeRange: .all,
+            now: anchor,
+            calendar: cal,
+            conversationMetadata: metadata
+        )
+        let indexed = UsageAggregator.prepareIndex(
+            turns: turns,
+            catalog: catalog,
+            calendar: cal,
+            conversationMetadata: metadata
+        ).aggregate(timeRange: .all, now: anchor)
+        #expect(direct == indexed)
+
+        // Overview CostAnatomy exact conservation
+        let overview = direct.costAnatomy
+        #expect(overview.freshInputTokens == 90_000)
+        #expect(overview.cacheReadTokens == 290_000)
+        #expect(overview.cacheWriteTokens == 20_000)
+        #expect(overview.outputTokens == 11_000)
+        #expect(overview.thinkingTokens == 5_000)
+        #expect(overview.visibleOutputTokens == 6_000)
+        #expect(overview.totalTokens == direct.totalTokens)
+        #expect(
+            overview.freshInputCostUSD
+                + overview.cacheReadCostUSD
+                + overview.cacheWriteCostUSD
+                + overview.outputCostUSD == overview.totalCostUSD
+        )
+        #expect(overview.totalCostUSD == direct.totalCostUSD)
+        #expect(overview.freshInputCostUSD == direct.finOps.freshInputUSD)
+        #expect(overview.cacheReadCostUSD == direct.finOps.cacheReadUSD)
+        #expect(overview.cacheWriteCostUSD == direct.finOps.cacheWriteUSD)
+        #expect(overview.outputCostUSD == direct.finOps.outputUSD)
+
+        let shareSum = overview.freshInputShare + overview.cacheReadShare + overview.cacheWriteShare + overview.outputShare
+        #expect(abs(shareSum - 1.0) < 0.000_001)
+        #expect(overview.freshInputShare >= 0 && overview.freshInputShare <= 1)
+        #expect(overview.cacheReadShare >= 0 && overview.cacheReadShare <= 1)
+        #expect(overview.cacheWriteShare >= 0 && overview.cacheWriteShare <= 1)
+        #expect(overview.outputShare >= 0 && overview.outputShare <= 1)
+
+        // Zero-cost safety (no NaN / division by zero)
+        let zeroAnatomy = UsageCostAnatomy.zero
+        #expect(zeroAnatomy.totalCostUSD == 0)
+        #expect(zeroAnatomy.freshInputShare == 0)
+        #expect(zeroAnatomy.cacheReadShare == 0)
+        #expect(zeroAnatomy.cacheWriteShare == 0)
+        #expect(zeroAnatomy.outputShare == 0)
+        #expect(zeroAnatomy.thinkingShareOfOutput == nil)
+
+        // Per-session CostAnatomy & ModelBreakdown
+        #expect(direct.sessionTrees.count == 1)
+        let session = try #require(direct.sessionTrees.first)
+        #expect(session.costAnatomy == overview)
+        #expect(session.freshInputTokens == 90_000)
+        #expect(session.cacheWriteTokens == 20_000)
+        #expect(session.thinkingTokens == 5_000)
+        #expect(session.thinkingTokens == session.totalThinkingTokens)
+
+        // Expect 3 distinct (canonicalModelID, effortTier) slices sorted by estimatedCostUSD desc
+        #expect(session.modelBreakdown.count == 3)
+        let sliceIDs = Set(session.modelBreakdown.map(\.id))
+        #expect(sliceIDs == Set([
+            "claude-opus-4-6|standard",
+            "gemini-4-neon|xhigh",
+            "gemini-4-neon|high"
+        ]))
+        for idx in 1..<session.modelBreakdown.count {
+            #expect(session.modelBreakdown[idx - 1].estimatedCostUSD >= session.modelBreakdown[idx].estimatedCostUSD)
+        }
+        #expect(session.modelBreakdown.reduce(0) { $0 + $1.requestCount } == session.requestCount)
+        #expect(session.modelBreakdown.reduce(Int64(0)) { $0 + $1.totalTokens } == session.totalTokens)
+        #expect(session.modelBreakdown.reduce(Decimal.zero) { $0 + $1.estimatedCostUSD } == session.totalCostUSD)
+        #expect(session.modelBreakdown.reduce(Int64(0)) { $0 + $1.thinkingTokens } == session.totalThinkingTokens)
+        #expect(session.modelBreakdown.reduce(Int64(0)) { $0 + $1.outputTokens } == session.totalOutputTokens)
+
+        // topStepsByCost returns steps ordered by costUSD desc
+        let top2 = session.topStepsByCost(limit: 2)
+        #expect(top2.count == 2)
+        #expect(top2[0].costUSD >= top2[1].costUSD)
+        #expect(top2[0].conversationID == "sess-sub") // Claude Opus 4.6 turn is highest cost
+
+        // smokeSample exact conservation on Overview and every SessionTree
+        let smoke = UsageAggregateSnapshot.smokeSample
+        #expect(smoke.costAnatomy.totalCostUSD == smoke.totalCostUSD)
+        #expect(smoke.costAnatomy.totalCostUSD > 0)
+        #expect(
+            smoke.costAnatomy.freshInputCostUSD
+                + smoke.costAnatomy.cacheReadCostUSD
+                + smoke.costAnatomy.cacheWriteCostUSD
+                + smoke.costAnatomy.outputCostUSD == smoke.totalCostUSD
+        )
+        #expect(!smoke.sessionTrees.isEmpty)
+        for tree in smoke.sessionTrees {
+            #expect(tree.costAnatomy.totalCostUSD == tree.totalCostUSD)
+            #expect(!tree.modelBreakdown.isEmpty)
+            #expect(tree.modelBreakdown.reduce(Decimal.zero) { $0 + $1.estimatedCostUSD } == tree.totalCostUSD)
+            #expect(tree.thinkingTokens == tree.totalThinkingTokens)
+        }
     }
 }
