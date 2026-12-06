@@ -45,7 +45,6 @@ public struct ProxyHubModuleView: View {
 
     @State private var sweepRevealPhase: ProbingRevealPhase = .hidden
     @State private var routeRevealPhase: ProbingRevealPhase = .hidden
-    @State private var leakRevealPhase: ProbingRevealPhase = .hidden
 
     public init(
         viewModel: ProxyHubViewModel,
@@ -73,7 +72,6 @@ public struct ProxyHubModuleView: View {
         let crossTabAlert = resolvedCrossTabAlert()
         let activeSweepRunID = sentinel.activeSweepRunID
         let activeRouteRunID = sentinel.routeTraceState.activeGeneration
-        let activeLeakRunID = resolvedActiveLeakRunID()
 
         let sectionOptions: [HimalayaSegmentedOption<ProxyWorkspaceSection>] = [
             HimalayaSegmentedOption(.connectivity, title: l10n.sentinelTabConnectivity),
@@ -94,8 +92,7 @@ public struct ProxyHubModuleView: View {
                 sentinel: sentinel,
                 l10n: l10n,
                 showSweepCancel: sweepRevealPhase.isRevealed(for: activeSweepRunID),
-                showRouteCancel: routeRevealPhase.isRevealed(for: activeRouteRunID),
-                showLeakCancel: leakRevealPhase.isRevealed(for: activeLeakRunID)
+                showRouteCancel: routeRevealPhase.isRevealed(for: activeRouteRunID)
             )
         } content: {
             VStack(alignment: .leading, spacing: 14) {
@@ -114,7 +111,8 @@ public struct ProxyHubModuleView: View {
                             sentinel.openConfigSheet()
                         }
                     )
-                } else if let offlineBanner = resolvedOfflineQuickConfigureBanner() {
+                } else if sentinel.activeSection != .leakAudit,
+                          let offlineBanner = resolvedOfflineQuickConfigureBanner() {
                     ProxyOfflineQuickConfigureBar(
                         title: offlineBanner.title,
                         endpoint: offlineBanner.endpoint,
@@ -126,7 +124,8 @@ public struct ProxyHubModuleView: View {
                     )
                 }
 
-                if let errorSummary = resolvedActiveFailureBanner() {
+                if sentinel.activeSection != .leakAudit,
+                   let errorSummary = resolvedActiveFailureBanner() {
                     HimalayaErrorCardView(
                         summary: errorSummary,
                         showDetailsLabel: l10n.showDetails,
@@ -224,12 +223,11 @@ public struct ProxyHubModuleView: View {
                 assign: { routeRevealPhase = $0 }
             )
         }
-        .task(id: activeLeakRunID) {
-            await updateRevealPhase(
-                for: activeLeakRunID,
-                currentActiveID: { resolvedActiveLeakRunID() },
-                assign: { leakRevealPhase = $0 }
-            )
+        .onChange(of: viewModel.probeState) { _, _ in
+            sentinel.syncLeakSecuritySnapshot()
+        }
+        .onChange(of: viewModel.hasExplicitConfig) { _, _ in
+            sentinel.syncLeakSecuritySnapshot()
         }
     }
 
@@ -250,13 +248,6 @@ public struct ProxyHubModuleView: View {
         case .leakAudit:
             sentinel.runActiveLeakAudit()
         }
-    }
-
-    private func resolvedActiveLeakRunID() -> UInt64 {
-        if case .running(let id) = sentinel.leakAuditPhase {
-            return id
-        }
-        return 0
     }
 
     private func resolvedConnectionModeBadge() -> (text: String, tone: HimalayaBadgeTone, dot: StatusDotTone) {
@@ -401,7 +392,6 @@ private struct ProxyWorkspaceSubheaderBar: View {
     let l10n: L10n
     let showSweepCancel: Bool
     let showRouteCancel: Bool
-    let showLeakCancel: Bool
 
     @Environment(\.colorScheme) private var colorScheme
     @State private var layoutTier: ProxySubheaderLayoutTier = .wide
@@ -409,8 +399,11 @@ private struct ProxyWorkspaceSubheaderBar: View {
 
     var body: some View {
         let isDark = colorScheme == .dark
-        let useStackedLayout = (layoutTier == .stacked)
-            || (layoutTier == .compact && activeSection != .connectivity)
+        let hasTrailingControls = activeSection != .leakAudit
+        let useStackedLayout = hasTrailingControls && (
+            (layoutTier == .stacked)
+                || (layoutTier == .compact && activeSection != .connectivity)
+        )
 
         ZStack(alignment: .leading) {
             if useStackedLayout {
@@ -508,19 +501,8 @@ private struct ProxyWorkspaceSubheaderBar: View {
             }
 
         case .leakAudit:
-            SentinelSweepActionButton(
-                idleLabel: l10n.sentinelActiveLeakButton,
-                cancelLabel: l10n.sentinelCancelAction,
-                confirmedLabel: l10n.sentinelLeakAuditCompletedShort,
-                idleIcon: "shield.lefthalf.filled",
-                isBusy: sentinel.isRunningLeakAudit,
-                isCancelingMode: showLeakCancel,
-                isConfirmed: sentinel.confirmBadge == .leakAudit && !sentinel.isRunningLeakAudit
-            ) {
-                sentinel.runActiveLeakAudit()
-            }
-            .help(l10n.sentinelActiveLeakHelp)
-            .accessibilityIdentifier("proxy.a3.subheader.right")
+            // Deduplicated: Open Sanctuary anchors the single primary CTA on its left reading spine.
+            EmptyView()
         }
     }
 

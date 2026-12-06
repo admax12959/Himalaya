@@ -158,6 +158,11 @@ public struct LeakAuditTruthMachine: Codable, Sendable, Equatable, Hashable {
     }
 
     public var activeGeneration: UInt64 { phase.activeGeneration }
+    public var displayGeneration: UInt64 {
+        let active = phase.activeGeneration
+        if active > 0 { return active }
+        return nextGeneration > 1 ? (nextGeneration - 1) : 0
+    }
     public var isBusy: Bool { phase.isBusy }
     public var isAuditing: Bool {
         if case .auditing = phase { return true }

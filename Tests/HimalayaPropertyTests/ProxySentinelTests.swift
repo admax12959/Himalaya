@@ -1215,4 +1215,83 @@ struct ProxySentinelTests {
         }
         #expect(hasSweepFailedEvent, "C8 violated: non-cancellation sweep error must record a .sweepFailed structured event")
     }
+
+    @Test("Leak Audit Failure preserves full untruncated diagnostic reason (>120 chars) and transitions posture fail-closed")
+    @MainActor
+    func leakAuditFailurePreservesFullDiagnosticReason() async throws {
+        let paths = AppSupportPaths(rootURL: FileManager.default.temporaryDirectory.appendingPathComponent("himalaya-leak-err-\(UUID().uuidString)"))
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(paths: paths, enableIO: false, autoStartTasks: false)
+
+        let fullReason = "SOCKS5h handshake timeout while probing direct IPv6 endpoint api6.ipify.org via 127.0.0.1:7897 — upstream TLS EOF after 4200ms with zero bytes received (diagnostic tail marker: UNTRUNCATED_OK)"
+        #expect(fullReason.count > 140)
+
+        enum LongLeakFailure: Error, LocalizedError {
+            case detail(String)
+            var errorDescription: String? {
+                if case .detail(let s) = self { return s }
+                return nil
+            }
+        }
+
+        struct FailingLeakAuditService: ProxySentinelProbing {
+            let reason: String
+            func runConcurrentSweep(
+                config: ProxyConfig,
+                targets: [ProbeTarget],
+                onLocalHealthCompleted: @escaping @Sendable (ProxyHealthReport) async -> Void,
+                onTargetCompleted: @escaping @Sendable (ProbeTargetSample) async -> Void,
+                onEgressCompleted: @escaping @Sendable (ProxyEgressProbeOutput?) async -> Void,
+                onRouteCompleted: @escaping @Sendable (ProxyRoutePathSnapshot) async -> Void,
+                onPolicyCompleted: @escaping @Sendable (ProxyPolicyCheckSnapshot, IPv6LeakStatus) async -> Void
+            ) async throws -> ProxySentinelSweepOutput {
+                throw LongLeakFailure.detail(reason)
+            }
+            func probeSingleTarget(_ target: ProbeTarget, config: ProxyConfig) async throws -> ProbeTargetSample {
+                throw LongLeakFailure.detail(reason)
+            }
+            func preflightCustomTarget(url: URL, config: ProxyConfig) async throws -> ProbeTargetSample {
+                throw LongLeakFailure.detail(reason)
+            }
+            func inspectRoutePath(config: ProxyConfig) async throws -> (route: ProxyRoutePathSnapshot, egress: ProxyEgressProbeOutput?) {
+                throw LongLeakFailure.detail(reason)
+            }
+            func streamRouteTrace(
+                targetKind: RouteTraceTargetKind,
+                config: ProxyConfig,
+                knownEgress: ProxyEgressProbeOutput?,
+                onUpdate: @escaping @Sendable (RouteTraceStreamUpdate) async -> Void
+            ) async throws -> RouteTraceReport {
+                throw LongLeakFailure.detail(reason)
+            }
+            func runActiveLeakAudit(config: ProxyConfig, knownProxyEgress: ProxyEgressProbeOutput?) async throws -> ActiveLeakAuditOutput {
+                throw LongLeakFailure.detail(reason)
+            }
+        }
+
+        let vm = ProxySentinelViewModel(
+            proxyHub: proxyHub,
+            preferencesController: prefs,
+            paths: paths,
+            probeService: FailingLeakAuditService(reason: fullReason),
+            enableIO: false,
+            autoStartTasks: false
+        )
+        defer { vm.shutdown() }
+
+        vm.runActiveLeakAudit()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+        while vm.leakSecuritySnapshot.isAuditBusy && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(!vm.leakSecuritySnapshot.verdict.isAllGreen)
+        #expect(vm.leakSecuritySnapshot.verdict.tone == .amber)
+        let recordedReason: String? = vm.events.compactMap { event in
+            if case .leakAuditFailed(let r) = event.kind { return r }
+            return nil
+        }.first
+        let actual = try #require(recordedReason, "Leak audit failure must record a .leakAuditFailed event")
+        #expect(actual.contains("UNTRUNCATED_OK"), "Diagnostics Sheet event trail must preserve full untruncated error reason (got: \(actual))")
+    }
 }
