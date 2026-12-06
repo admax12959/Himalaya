@@ -114,24 +114,77 @@ internal struct UsageTrendChartView: View {
                     .frame(width: yAxisWidth, height: plotHeight, alignment: .trailing)
 
                     VStack(alignment: .leading, spacing: 6) {
-                        plotArea(isDark: isDark, accent: accent)
-                            .frame(maxWidth: .infinity)
-                            .frame(height: plotHeight)
+                        UsageTrendPlotAreaView(
+                            series: series,
+                            style: style,
+                            isDark: isDark,
+                            accent: accent,
+                            reduceMotion: reduceMotion,
+                            hoveredIndex: $hoveredIndex
+                        )
+                        .frame(maxWidth: .infinity)
+                        .frame(height: plotHeight)
 
-                        xAxisLabels(isDark: isDark)
+                        UsageTrendXAxisLabelsView(
+                            ticks: selectedXAxisTicks(),
+                            isDark: isDark
+                        )
                     }
                 }
             }
         }
     }
 
-    private func plotArea(isDark: Bool, accent: Color) -> some View {
+    private func selectedXAxisTicks() -> [UsageChartXAxisTick] {
+        let count = series.points.count
+        guard count > 0 else { return [] }
+        if count <= 7 {
+            return series.points.enumerated().map { idx, pt in
+                let align: Alignment = idx == 0 ? .leading : (idx == count - 1 ? .trailing : .center)
+                return UsageChartXAxisTick(id: pt.id, label: pt.axisLabel, alignment: align)
+            }
+        }
+        let desired = 6
+        var indices: [Int] = []
+        indices.reserveCapacity(desired)
+        for step in 0..<desired {
+            let idx = Int((Double(step) * Double(count - 1) / Double(desired - 1)).rounded())
+            if indices.last != idx {
+                indices.append(idx)
+            }
+        }
+        return indices.enumerated().map { pos, idx in
+            let pt = series.points[idx]
+            let align: Alignment = pos == 0 ? .leading : (pos == indices.count - 1 ? .trailing : .center)
+            return UsageChartXAxisTick(id: "\(pt.id)-\(pos)", label: pt.axisLabel, alignment: align)
+        }
+    }
+}
+
+private struct UsageTrendPlotAreaView: View {
+    let series: UsageTrendSeriesSnapshot
+    let style: UsageTrendChartStyle
+    let isDark: Bool
+    let accent: Color
+    let reduceMotion: Bool
+    @Binding var hoveredIndex: Int?
+
+    private func normalizedHeights(ySpan: Double) -> [CGFloat?] {
+        series.points.map { pt in
+            guard pt.hasData else { return nil }
+            let raw = (pt.value - series.yMin) / ySpan
+            return CGFloat(min(max(raw, 0.0), 1.0))
+        }
+    }
+
+    var body: some View {
+        let count = series.points.count
+        let ySpan = max(1e-9, series.yMax - series.yMin)
+        let heights = normalizedHeights(ySpan: ySpan)
+
         GeometryReader { proxy in
             let width = max(1, proxy.size.width)
             let height = max(1, proxy.size.height)
-            let count = series.points.count
-            let ySpan = max(1e-9, series.yMax - series.yMin)
-            let heights = normalizedHeights(ySpan: ySpan)
 
             ZStack(alignment: .bottomLeading) {
                 VStack(spacing: 0) {
@@ -150,7 +203,7 @@ internal struct UsageTrendChartView: View {
                     Rectangle()
                         .fill(HimalayaColor.borderControl(isDark))
                         .frame(width: 1, height: height)
-                        .offset(x: max(0, min(width - 1, round(centerX))))
+                        .position(x: max(0.5, min(width - 0.5, round(centerX) + 0.5)), y: height * 0.5)
                 }
 
                 if series.hasAnyData {
@@ -219,51 +272,22 @@ internal struct UsageTrendChartView: View {
                     }
                 }
             }
-            .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredIndex)
         }
+        .animation(reduceMotion ? nil : .easeOut(duration: 0.12), value: hoveredIndex)
     }
+}
 
-    private func normalizedHeights(ySpan: Double) -> [CGFloat?] {
-        series.points.map { pt in
-            guard pt.hasData else { return nil }
-            let raw = (pt.value - series.yMin) / ySpan
-            return CGFloat(min(max(raw, 0.0), 1.0))
-        }
-    }
+private struct UsageTrendXAxisLabelsView: View {
+    let ticks: [UsageChartXAxisTick]
+    let isDark: Bool
 
-    private func xAxisLabels(isDark: Bool) -> some View {
-        let ticks = selectedXAxisTicks()
-        return HStack(spacing: 0) {
+    var body: some View {
+        HStack(spacing: 0) {
             ForEach(ticks) { @Sendable tick in
                 UsageChartXAxisTickView(label: tick.label, alignment: tick.alignment, isDark: isDark)
             }
         }
         .frame(maxWidth: .infinity)
-    }
-
-    private func selectedXAxisTicks() -> [UsageChartXAxisTick] {
-        let count = series.points.count
-        guard count > 0 else { return [] }
-        if count <= 7 {
-            return series.points.enumerated().map { idx, pt in
-                let align: Alignment = idx == 0 ? .leading : (idx == count - 1 ? .trailing : .center)
-                return UsageChartXAxisTick(id: pt.id, label: pt.axisLabel, alignment: align)
-            }
-        }
-        let desired = 6
-        var indices: [Int] = []
-        indices.reserveCapacity(desired)
-        for step in 0..<desired {
-            let idx = Int((Double(step) * Double(count - 1) / Double(desired - 1)).rounded())
-            if indices.last != idx {
-                indices.append(idx)
-            }
-        }
-        return indices.enumerated().map { pos, idx in
-            let pt = series.points[idx]
-            let align: Alignment = pos == 0 ? .leading : (pos == indices.count - 1 ? .trailing : .center)
-            return UsageChartXAxisTick(id: "\(pt.id)-\(pos)", label: pt.axisLabel, alignment: align)
-        }
     }
 }
 

@@ -183,6 +183,20 @@ if [[ "${MAKE_DMG}" -eq 1 ]]; then
     rm -rf "${STAGE_DIR}"
 
     echo "[bundle] Verifying DMG..."
-    hdiutil verify "${DMG_PATH}"
+    VERIFY_OK=0
+    for attempt in 1 2 3; do
+        if hdiutil verify "${DMG_PATH}"; then
+            VERIFY_OK=1
+            break
+        fi
+        if [[ "${attempt}" -lt 3 ]]; then
+            echo "[bundle] hdiutil verify transient failure (attempt ${attempt}/3); retrying in 2s..." >&2
+            sleep 2
+        fi
+    done
+    if [[ "${VERIFY_OK}" -ne 1 ]]; then
+        echo "[bundle] ERROR: hdiutil verify failed after 3 attempts: ${DMG_PATH}" >&2
+        exit 1
+    fi
     shasum -a 256 "${DMG_PATH}" | tee "${DMG_PATH}.sha256"
 fi
