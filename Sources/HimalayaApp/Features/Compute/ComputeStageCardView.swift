@@ -274,11 +274,11 @@ struct ComputeStageCardView: View {
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer(minLength: 8)
-                    let remSec = max(0, Int(pub.expiresAt.timeIntervalSinceNow))
-                    Text(ComputeViewModel.formatDuration(remSec))
-                        .font(.system(size: 12))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    ComputePublicExposureCountdownText(
+                        viewModel: viewModel,
+                        expiresAt: pub.expiresAt,
+                        isDark: isDark
+                    )
                     HimalayaSecondaryButton(l10n.copyAction) {
                         viewModel.copyPublicExposureURL()
                     }
@@ -752,21 +752,30 @@ private struct ComputeStartingProgressBlockView: View {
     var body: some View {
         let fraction = resolvedProgressFraction()
         let isDriveAmber = (viewModel.pipelineMachine.state.activeEndpoint != nil && viewModel.driveConsentMachine.isInFlight)
-        let elapsedText: String? = viewModel.runStartedAt.map { started in
-            ComputeViewModel.formatDuration(max(0, Int(Date().timeIntervalSince(started))))
-        }
+        let statusText = resolvedStartingHumanText()
 
         VStack(alignment: .leading, spacing: 10) {
-            ComputeStartingProgressBarRow(
+            ComputeStartingProgressBarTrack(
                 fraction: fraction,
-                statusText: resolvedStartingHumanText(),
-                elapsedText: elapsedText,
                 isDriveAmber: isDriveAmber,
                 isDark: isDark,
                 accent: accent,
                 reduceMotion: reduceMotion
             )
             .equatable()
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(statusText)
+                    .font(.system(size: 14))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(2)
+
+                Spacer(minLength: 8)
+
+                if let startedAt = viewModel.runStartedAt {
+                    ComputeStartingElapsedText(startedAt: startedAt, isDark: isDark)
+                }
+            }
 
             if case .mountingDrive = viewModel.pipelineMachine.state,
                viewModel.driveConsentMachine.isInFlight
@@ -829,19 +838,15 @@ private struct ComputeStartingProgressBlockView: View {
     }
 }
 
-private struct ComputeStartingProgressBarRow: View, Equatable {
+private struct ComputeStartingProgressBarTrack: View, Equatable {
     let fraction: Double
-    let statusText: String
-    let elapsedText: String?
     let isDriveAmber: Bool
     let isDark: Bool
     let accent: Color
     let reduceMotion: Bool
 
-    nonisolated static func == (lhs: ComputeStartingProgressBarRow, rhs: ComputeStartingProgressBarRow) -> Bool {
+    nonisolated static func == (lhs: ComputeStartingProgressBarTrack, rhs: ComputeStartingProgressBarTrack) -> Bool {
         lhs.fraction == rhs.fraction
-            && lhs.statusText == rhs.statusText
-            && lhs.elapsedText == rhs.elapsedText
             && lhs.isDriveAmber == rhs.isDriveAmber
             && lhs.isDark == rhs.isDark
             && lhs.accent == rhs.accent
@@ -850,35 +855,59 @@ private struct ComputeStartingProgressBarRow: View, Equatable {
 
     var body: some View {
         let barColor = isDriveAmber ? HimalayaColor.statusAmber(isDark) : accent
-        VStack(alignment: .leading, spacing: 10) {
-            // 2pt progress bar scaled along leading anchor (zero horizontal layout jitter)
-            ZStack(alignment: .leading) {
-                Capsule()
-                    .fill(HimalayaColor.segmentedTrack(isDark))
-                    .frame(height: 2)
-                Capsule()
-                    .fill(barColor)
-                    .frame(height: 2)
-                    .scaleEffect(x: max(0.05, min(1.0, fraction)), y: 1.0, anchor: .leading)
-                    .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: fraction)
-            }
+        // 2pt progress bar scaled along leading anchor (zero horizontal layout jitter)
+        ZStack(alignment: .leading) {
+            Capsule()
+                .fill(HimalayaColor.segmentedTrack(isDark))
+                .frame(height: 2)
+            Capsule()
+                .fill(barColor)
+                .frame(height: 2)
+                .scaleEffect(x: max(0.05, min(1.0, fraction)), y: 1.0, anchor: .leading)
+                .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: fraction)
+        }
+    }
+}
 
-            HStack(alignment: .firstTextBaseline, spacing: 12) {
-                Text(statusText)
-                    .font(.system(size: 14))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(2)
+/// Isolated 1Hz starting elapsed-time leaf view driven by structured `.task(id: startedAt)`
+/// so elapsed time ticks smoothly during `allocating`/`exposing` without redrawing the parent stage card.
+private struct ComputeStartingElapsedText: View {
+    let startedAt: Date
+    let isDark: Bool
 
-                Spacer(minLength: 8)
+    @State private var elapsedSeconds: Int = 0
 
-                if let elapsedText {
-                    Text(elapsedText)
-                        .font(.system(size: 13))
-                        .monospacedDigit()
-                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+    var body: some View {
+        Text(ComputeViewModel.formatDuration(elapsedSeconds))
+            .font(.system(size: 13))
+            .monospacedDigit()
+            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            .task(id: startedAt) {
+                while !Task.isCancelled {
+                    let nextElapsed = max(0, Int(Date().timeIntervalSince(startedAt)))
+                    if elapsedSeconds != nextElapsed {
+                        elapsedSeconds = nextElapsed
+                    }
+                    try? await Task.sleep(for: .seconds(1))
                 }
             }
-        }
+    }
+}
+
+/// Isolated 1Hz leaf view for temporary Cloudflare public exposure countdown.
+/// Observes `viewModel.liveElapsedSeconds` locally so parent `ComputeStageCardView` never redraws at 1Hz.
+private struct ComputePublicExposureCountdownText: View {
+    let viewModel: ComputeViewModel
+    let expiresAt: Date
+    let isDark: Bool
+
+    var body: some View {
+        let _ = viewModel.liveElapsedSeconds
+        let remSec = max(0, Int(expiresAt.timeIntervalSinceNow))
+        Text(ComputeViewModel.formatDuration(remSec))
+            .font(.system(size: 12))
+            .monospacedDigit()
+            .foregroundStyle(HimalayaColor.textSecondary(isDark))
     }
 }
 

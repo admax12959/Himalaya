@@ -2027,8 +2027,20 @@ struct ColabInfraContractTests {
 
         #expect(script.contains("--host\", \"127.0.0.1\""))
         #expect(script.contains("\"-ngl\", \"99\""))
+        #expect(script.contains("\"-c\", \"8192\""))
+        #expect(script.contains("\"-fa\", \"on\""))
         #expect(script.contains("/health"))
         #expect(script.contains("/usr/local/cuda/lib64"))
+
+        // Verify curated built-in llama31-8b maps non-GGUF official repo to verified GGUF repo
+        // while keeping requiresHFToken == true gate intact.
+        #expect(ComputeModelCatalog.model(id: "llama31-8b")?.requiresHFToken == true)
+        var llamaDraft = ComputeDraftConfig.defaultConfig(for: .llm)
+        llamaDraft.modelID = "llama31-8b"
+        llamaDraft.customModelRepoID = nil
+        try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-llama31", config: llamaDraft, onProgress: { _ in })
+        let llamaScript = String(decoding: try AtomicFileStore.readData(at: scriptFile), as: UTF8.self)
+        #expect(llamaScript.contains(#"MODEL_REPO = "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF""#))
 
         // Execute extracted `_match_quant`, `_gguf_shard_stem`, and `_pick_gguf_files` via mocked urlopen
         let check = await AsyncProcessRunner.run(
@@ -2302,7 +2314,17 @@ struct ColabInfraContractTests {
         let elapsed = ContinuousClock.now - startedAt
         #expect(handle.localPort == freePort2)
         #expect(elapsed < .seconds(2), "Expected fast-path loopback readiness return under 2s, took \(elapsed)")
+        #expect(await runner.isLocalTunnelAlive(endpoint: "m-s-fast") == true)
+        let warnCountBeforeClose = logCenter.snapshot().entries.filter {
+            $0.source == "ComputeTunnel" && $0.message.contains("exited unexpectedly")
+        }.count
         await runner.closeLocalTunnel(endpoint: "m-s-fast")
+        #expect(await runner.isLocalTunnelAlive(endpoint: "m-s-fast") == false)
+        try await Task.sleep(for: .milliseconds(100))
+        let warnCountAfterClose = logCenter.snapshot().entries.filter {
+            $0.source == "ComputeTunnel" && $0.message.contains("exited unexpectedly")
+        }.count
+        #expect(warnCountAfterClose == warnCountBeforeClose, "Intentional closeLocalTunnel must not emit false unexpected-exit warning (e.g. code 143)")
     }
 
     private func allocateEphemeralLoopbackPort() throws -> Int {

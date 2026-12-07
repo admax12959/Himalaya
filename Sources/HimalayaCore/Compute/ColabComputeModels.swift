@@ -1418,6 +1418,7 @@ public protocol ComputeBackendService: Sendable {
         remotePort: Int
     ) async throws -> ComputeTunnelHandle
     func closeLocalTunnel(endpoint: String) async
+    func isLocalTunnelAlive(endpoint: String) async -> Bool
     func openCloudflareExposure(
         accountID: String,
         sessionName: String,

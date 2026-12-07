@@ -262,6 +262,10 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         await cliRunner.closeLocalTunnel(endpoint: endpoint)
     }
 
+    public func isLocalTunnelAlive(endpoint: String) async -> Bool {
+        await cliRunner.isLocalTunnelAlive(endpoint: endpoint)
+    }
+
     public func openCloudflareExposure(
         accountID: String,
         sessionName: String,

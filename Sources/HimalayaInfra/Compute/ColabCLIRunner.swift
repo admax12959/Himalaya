@@ -61,6 +61,7 @@ public protocol ColabCLIRunning: Sendable {
         remotePort: Int
     ) async throws -> ComputeTunnelHandle
     func closeLocalTunnel(endpoint: String) async
+    func isLocalTunnelAlive(endpoint: String) async -> Bool
     func lockTunnelForShutdown(endpoint: String) async
     func activeTunnelRecord(for endpoint: String) async -> ActiveColabTunnelRecord?
     func isTunnelLockedForShutdown(endpoint: String) async -> Bool
@@ -256,9 +257,18 @@ private final class TunnelLifecycleCollector: @unchecked Sendable {
         var stderrLines: [String] = []
         var exitResult: StreamingProcessExitResult?
         var earlyExitWaiter: CheckedContinuation<StreamingProcessExitResult?, Never>?
+        var intentionalClose = false
     }
 
     private let state = OSAllocatedUnfairLock(initialState: State())
+
+    func markIntentionalClose() {
+        state.withLock { $0.intentionalClose = true }
+    }
+
+    func isIntentionalClose() -> Bool {
+        state.withLock { $0.intentionalClose }
+    }
 
     func appendStderr(_ line: String) {
         state.withLock { st in
@@ -1388,7 +1398,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     }
                 case .exited(let result):
                     lifecycleCollector.markExited(result)
-                    if !result.cancelled && result.exitCode != 0 {
+                    if !result.cancelled && !lifecycleCollector.isIntentionalClose() && result.exitCode != 0 {
                         let stderrSummary = Self.sanitizeLogSummary(lifecycleCollector.joinedStderr())
                         let detail = stderrSummary.isEmpty ? "" : " (\(stderrSummary))"
                         capturedLogCenter?.warning(
@@ -1428,6 +1438,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         // Re-check shutdown lock after startup suspension point (prevents race with concurrent stop).
         if lockedShutdownEndpoints.contains(endpoint) {
+            lifecycleCollector.markIntentionalClose()
             session.terminate()
             _ = await session.waitUntilExited()
             drainTask.cancel()
@@ -1469,6 +1480,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         guard let entry = activeTunnels.removeValue(forKey: endpoint) else {
             return
         }
+        entry.lifecycleCollector.markIntentionalClose()
         // Close parent stdin FIRST so the FD-3 parent-death guard sends SIGTERM -> bounded SIGKILL
         // to the exact SSH TARGET_PID and `wait "$TARGET_PID"` only returns AFTER SSH has exited.
         entry.session.closeStdin()
@@ -1478,6 +1490,18 @@ public actor ColabCLIRunner: ColabCLIRunning {
             _ = await entry.session.waitUntilExited()
         }
         entry.drainTask.cancel()
+    }
+
+    public func isLocalTunnelAlive(endpoint: String) async -> Bool {
+        guard let entry = activeTunnels[endpoint] else {
+            return false
+        }
+        if entry.session.isSameProcessAlive() {
+            return true
+        }
+        activeTunnels.removeValue(forKey: endpoint)
+        entry.drainTask.cancel()
+        return false
     }
 
     public func lockTunnelForShutdown(endpoint: String) async {
@@ -2793,6 +2817,17 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return rawMinutes
     }
 
+    /// Transparently maps curated official non-GGUF base repos to their verified GGUF counterparts
+    /// while preserving `ComputeModelCatalog`'s `requiresHFToken` gate contract.
+    static func resolveGGUFRepoID(_ rawRepo: String) -> String {
+        switch rawRepo.lowercased() {
+        case "meta-llama/llama-3.1-8b-instruct":
+            return "bartowski/Meta-Llama-3.1-8B-Instruct-GGUF"
+        default:
+            return rawRepo
+        }
+    }
+
     static func buildRemoteWorkloadScript(
         prelude: String,
         config: ComputeDraftConfig,
@@ -2802,14 +2837,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
             if let custom = config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines),
                !custom.isEmpty
             {
-                return custom
+                return Self.resolveGGUFRepoID(custom)
             }
             if let builtIn = ComputeModelCatalog.model(id: config.modelID)?.hfRepoID,
                !builtIn.isEmpty
             {
-                return builtIn
+                return Self.resolveGGUFRepoID(builtIn)
             }
-            return config.modelID
+            return Self.resolveGGUFRepoID(config.modelID)
         }()
 
         let safeRepo = resolvedRepo
@@ -3335,6 +3370,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 "--port", str(PORT),
                 "-m", model_path,
                 "-ngl", "99",
+                "-c", "8192",
+                "-fa", "on",
                 "-np", "1",
             ]
             try:

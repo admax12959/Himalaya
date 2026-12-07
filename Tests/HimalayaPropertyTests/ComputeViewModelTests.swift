@@ -520,4 +520,48 @@ struct ComputeViewModelTests {
         await vm.shutdownLocalSubprocessesOnAppTerminate()
         #expect(vm.tunnelMachine.state == .lockedClosed)
     }
+
+    @Test("Running meter patrol auto-detects dead local tunnel for reconnect and auto-dismisses expired public exposure")
+    @MainActor
+    func runningPatrolDetectsDeadTunnelAndExpiresPublicExposure() async throws {
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 5)
+        let (vm, _) = makeFixture(backend: backend)
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+
+        for _ in 0..<80 {
+            if case .ready = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        guard case .ready = vm.pipelineMachine.state else {
+            Issue.record("Expected .ready state, got \(vm.pipelineMachine.state)")
+            return
+        }
+
+        let openAttemptsBeforeDrop = await backend.recordedTunnelOpenAttempts()
+
+        // Inject an already-expired temporary public exposure and simulate local SSH tunnel process exit
+        let expiredExposure = ComputePublicExposureHandle(
+            publicURL: URL(string: "https://expired-demo.trycloudflare.com")!,
+            expiresAt: Date().addingTimeInterval(-1),
+            hasQuickAccessKey: true
+        )
+        vm.setActivePublicExposureForTesting(expiredExposure)
+        await backend.setSimulatedTunnelAlive(false)
+
+        // Wait up to 3.5s for the 1Hz exposure expiry and 2s tunnel liveness patrol to fire & recover
+        var detectedReconnect = false
+        for _ in 0..<70 {
+            let attempts = await backend.recordedTunnelOpenAttempts()
+            if attempts > openAttemptsBeforeDrop && vm.activePublicExposure == nil {
+                detectedReconnect = true
+                break
+            }
+            try await Task.sleep(for: .milliseconds(50))
+        }
+        #expect(vm.activePublicExposure == nil, "Expired temporary public exposure must auto-dismiss on 1Hz tick")
+        #expect(detectedReconnect, "2s tunnel liveness patrol must detect dead local tunnel and initiate reconnect")
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+    }
 }

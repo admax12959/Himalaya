@@ -1481,12 +1481,15 @@ public final class ComputeViewModel {
     }
 
     private func executeReconnectTunnel(runID: UInt64, endpoint: String, attempt: Int, manual: Bool) {
-        _ = attempt
-        _ = manual
         guard let accountID = activeAccount?.id else { return }
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
+            if !manual && self.enableIO && attempt > 1 {
+                let backoffSeconds = min(8, 1 << (attempt - 1))
+                try? await Task.sleep(for: .seconds(backoffSeconds))
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
+            }
             let port = self.activeTunnelHandle?.localPort ?? self.draftConfig.localPort
             do {
                 let handle = try await self.backend.openLocalTunnel(
@@ -1496,7 +1499,7 @@ public final class ComputeViewModel {
                     localPort: port,
                     remotePort: port
                 )
-                guard self.pipelineMachine.activeRunID == runID else {
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else {
                     await self.backend.closeLocalTunnel(endpoint: endpoint)
                     return
                 }
@@ -1504,15 +1507,15 @@ public final class ComputeViewModel {
                 let next = self.pipelineMachine.transition(.tunnelRecovered(runID: runID))
                 self.applyPipelineEffects(next)
             } catch let err as ComputeBackendError where err == .sessionLost404 {
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
                 let next = self.pipelineMachine.transition(.tunnelReconnectFailed(runID: runID, isNotFound404: true))
                 self.applyPipelineEffects(next)
             } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
                 let next = self.pipelineMachine.transition(.proxyGuardBlockedAssign(runID: runID, costCU: self.liveBilledCostCU))
                 self.applyPipelineEffects(next)
             } catch {
-                guard self.pipelineMachine.activeRunID == runID else { return }
+                guard !Task.isCancelled, self.pipelineMachine.activeRunID == runID else { return }
                 let next = self.pipelineMachine.transition(.tunnelReconnectFailed(runID: runID, isNotFound404: false))
                 self.applyPipelineEffects(next)
             }
@@ -2024,19 +2027,46 @@ public final class ComputeViewModel {
     private func startMeterTimer() {
         meterTimerTask?.cancel()
         meterTimerTask = Task { [weak self] in
+            var patrolTicks = 0
             while !Task.isCancelled {
                 try? await Task.sleep(for: .seconds(1))
                 guard !Task.isCancelled, let self else { return }
                 guard self.pipelineMachine.isRunning else { return }
-                let started = self.billingStartedAt ?? self.runStartedAt ?? Date()
-                let elapsed = max(0, Int(Date().timeIntervalSince(started)))
+                let now = Date()
+                let started = self.billingStartedAt ?? self.runStartedAt ?? now
+                let elapsed = max(0, Int(now.timeIntervalSince(started)))
                 self.liveElapsedSeconds = elapsed
                 self.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
-                if self.evaluateRunningCostGuards() {
+
+                if let pub = self.activePublicExposure, now >= pub.expiresAt {
+                    self.closeActivePublicExposure()
+                }
+                if self.evaluateRunningCostGuards(now: now) {
                     return
+                }
+
+                patrolTicks += 1
+                if patrolTicks % 2 == 0,
+                   case .ready(let runID, let endpoint, _) = self.pipelineMachine.state
+                {
+                    let alive = await self.backend.isLocalTunnelAlive(endpoint: endpoint)
+                    guard !Task.isCancelled else { return }
+                    if !alive,
+                       case .ready(let currentRunID, let currentEndpoint, _) = self.pipelineMachine.state,
+                       currentRunID == runID,
+                       currentEndpoint == endpoint
+                    {
+                        self.logCompute(.warning, "Local SSH tunnel process exited; entering automatic reconnect")
+                        let effects = self.pipelineMachine.transition(.tunnelDropped(runID: runID, manual: false))
+                        self.applyPipelineEffects(effects)
+                    }
                 }
             }
         }
+    }
+
+    internal func setActivePublicExposureForTesting(_ exposure: ComputePublicExposureHandle?) {
+        self.activePublicExposure = exposure
     }
 
     /// Evaluates active max-run duration and balance-floor cost guards while a GPU session is running.

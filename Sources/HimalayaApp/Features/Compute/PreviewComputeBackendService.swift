@@ -13,6 +13,9 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var isToolchainAvailable: Bool
     private var hasPySocks: Bool
     private var simulatedDelayMs: Int
+    private var simulatedTunnelAlive = true
+    private var shouldFailTunnelOpen = false
+    private var tunnelOpenAttempts = 0
     private var stoppedEndpoints: [String] = []
     private var closedTunnels: [String] = []
     private var stopVerificationShouldSucceed: Bool = true
@@ -250,7 +253,12 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         localPort: Int,
         remotePort: Int
     ) async throws -> ComputeTunnelHandle {
+        tunnelOpenAttempts += 1
         try await pace()
+        if shouldFailTunnelOpen {
+            throw ComputeBackendError.backendFailure(code: "simulated_tunnel_open_failed")
+        }
+        simulatedTunnelAlive = true
         let localURL = URL(string: "http://127.0.0.1:\(localPort)")!
         return ComputeTunnelHandle(
             endpoint: endpoint,
@@ -265,6 +273,23 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func closeLocalTunnel(endpoint: String) async {
         closedTunnels.append(endpoint)
+    }
+
+    public func isLocalTunnelAlive(endpoint: String) async -> Bool {
+        _ = endpoint
+        return simulatedTunnelAlive
+    }
+
+    public func setSimulatedTunnelAlive(_ alive: Bool) {
+        simulatedTunnelAlive = alive
+    }
+
+    public func setShouldFailTunnelOpen(_ shouldFail: Bool) {
+        shouldFailTunnelOpen = shouldFail
+    }
+
+    public func recordedTunnelOpenAttempts() -> Int {
+        tunnelOpenAttempts
     }
 
     public func openCloudflareExposure(
