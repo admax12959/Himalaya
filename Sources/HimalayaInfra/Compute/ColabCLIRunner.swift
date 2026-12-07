@@ -420,11 +420,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
     // MARK: - Subprocess Environment Sanitization
 
     /// Constructs a validated subprocess environment that explicitly strips inherited host
-    /// `HTTP(S)_PROXY` under `.direct` and `.socks5Only` and pins `HOME` to `homeDirectory`.
+    /// `HTTP(S)_PROXY` under `.direct` and `.socks5Only`, pins `HOME` to `homeDirectory`,
+    /// and auto-heals `SSL_CERT_FILE` from `certifiBundlePath` when unset by the user.
     public static func buildSubprocessEnvironment(
         proxyConfig: ProxyConfig,
         baseEnvironment: [String: String],
         homeDirectory: URL,
+        certifiBundlePath: String? = nil,
         extraEnvironment: [String: String] = [:]
     ) throws -> [String: String] {
         let proxyEnv: [String: String]
@@ -439,6 +441,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
             to: baseEnvironment
         )
         merged["HOME"] = homeDirectory.standardizedFileURL.path
+        let existingSSLCert = merged["SSL_CERT_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if existingSSLCert.isEmpty,
+           let certifiPath = certifiBundlePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !certifiPath.isEmpty
+        {
+            merged["SSL_CERT_FILE"] = certifiPath
+        }
         for (key, value) in extraEnvironment {
             merged[key] = value
         }
@@ -449,8 +458,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     public func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot {
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let result = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
             try await Self.runStreamingCommand(
@@ -493,8 +502,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     public func listServerSessions(accountID: String) async throws -> [ColabServerSession] {
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let (result, stateFileURL) = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
             let cmd = try await Self.runStreamingCommand(
@@ -538,12 +547,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _) = try await resolveValidatedToolchain(for: proxyConfig)
+        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let effectiveHighMem = request.accelerator.effectiveHighMemFlag(requested: request.requestHighMem)
 
         // Force COLAB_CLI_ASSIGN_RETRIES=0 to prevent hidden 3x CLI backoff loops behind the FSM.
         let env = try makeSubprocessEnv(
             proxyConfig: proxyConfig,
+            certifiBundlePath: certifiBundlePath,
             extraEnvironment: ["COLAB_CLI_ASSIGN_RETRIES": "0"]
         )
 
@@ -718,8 +728,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, cliPythonURL) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (colabURL, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let activeAccount = try? await slotCoordinator.activeAccount()
         let isCrossAccount = activeAccount?.id != accountID
@@ -827,8 +837,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         await cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
 
         let proxyConfig = proxyConfigProvider()
-        let (_, cliPythonURL) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         // Ensure the global active slot matches `accountID` before launching the long-lived Drive helper.
         try await slotCoordinator.switchActiveAccount(accountID: accountID)
@@ -970,8 +980,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         // Independent anti-false-green verification via `/proc/mounts` `fuse.drive` AND `MyDrive`.
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let verifyScript = ColabPythonBridgeScripts.verifyFuseDriveMountScript(mountPoint: "/content/drive")
         let checkResult = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
@@ -1031,8 +1041,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         var injectedEnvPairs: [(key: String, value: String)] = []
         if let hfToken = try? secretStore.token(for: .huggingFaceToken), !hfToken.isEmpty {
@@ -1167,8 +1177,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let clampedSeconds = max(60, min(additionalSeconds, 43_200))
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let script = """
         import json, os, time
@@ -1253,8 +1263,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let proxyConfig = proxyConfigProvider()
-        let (_, cliPythonURL) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (_, cliPythonURL, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         // Ensure active keyring slot matches `accountID` so `proxy_guard.py` uses the right token.
         try await slotCoordinator.switchActiveAccount(accountID: accountID)
@@ -1420,8 +1430,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let proxyConfig = proxyConfigProvider()
-        let (colabURL, _) = try await resolveValidatedToolchain(for: proxyConfig)
-        let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
+        let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
+        let env = try makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
 
         let cfToken = try? secretStore.token(for: .cloudflareTunnelToken)
         let hasToken = !(cfToken?.isEmpty ?? true)
@@ -1495,7 +1505,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             if not is_named:
                 m = re.search(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", log_text)
                 return m.group(0) if m else None
-            hm = re.search(r'"hostname"\\s*:\\s*"([A-Za-z0-9.-]+\\.[A-Za-z]{2,})"', log_text)
+            hm = re.search(r'\\\\?"hostname\\\\?"\\s*:\\s*\\\\?"([A-Za-z0-9.-]+\\.[A-Za-z]{2,})\\\\?"', log_text)
             if not hm:
                 hm = re.search(r'\\bhostname=([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', log_text)
             if hm:
@@ -1669,8 +1679,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return
         }
         let proxyConfig = proxyConfigProvider()
-        guard let (colabURL, _) = try? await resolveValidatedToolchain(for: proxyConfig),
-              let env = try? makeSubprocessEnv(proxyConfig: proxyConfig)
+        guard let (colabURL, _, certifiBundlePath) = try? await resolveValidatedToolchain(for: proxyConfig),
+              let env = try? makeSubprocessEnv(proxyConfig: proxyConfig, certifiBundlePath: certifiBundlePath)
         else {
             return
         }
@@ -1740,7 +1750,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let toolchain = await toolchainProvider()
         guard let colabURL = toolchain.colabExecutableURL else { return nil }
         let proxyConfig = proxyConfigProvider()
-        let env = (try? makeSubprocessEnv(proxyConfig: proxyConfig)) ?? baseEnvironmentProvider()
+        let env = (try? makeSubprocessEnv(
+            proxyConfig: proxyConfig,
+            certifiBundlePath: toolchain.certifiBundlePath
+        )) ?? baseEnvironmentProvider()
         let out = await AsyncProcessRunner.run(
             executable: colabURL,
             arguments: ["version"],
@@ -1748,16 +1761,19 @@ public actor ColabCLIRunner: ColabCLIRunning {
             timeout: .seconds(5)
         )
         guard out.exitCode == 0, !out.timedOut else { return nil }
-        let firstLine = out.stdout
+        let nonBannerLines = out.stdout
             .components(separatedBy: .newlines)
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .first(where: { !$0.isEmpty }) ?? ""
-        guard !firstLine.isEmpty else { return nil }
-        if firstLine.lowercased().hasPrefix("version:") {
-            let stripped = firstLine.dropFirst("version:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            .filter { !$0.isEmpty && !$0.lowercased().hasPrefix("[colab]") }
+        let candidate = nonBannerLines.first(where: { $0.lowercased().hasPrefix("version:") })
+            ?? nonBannerLines.first
+            ?? ""
+        guard !candidate.isEmpty else { return nil }
+        if candidate.lowercased().hasPrefix("version:") {
+            let stripped = candidate.dropFirst("version:".count).trimmingCharacters(in: .whitespacesAndNewlines)
             return stripped.isEmpty ? nil : stripped
         }
-        return firstLine
+        return candidate
     }
 
     // MARK: - App Exit Local-Only Teardown (NEVER Stops Remote Billable VMs)
@@ -1787,7 +1803,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     private func resolveValidatedToolchain(
         for proxyConfig: ProxyConfig
-    ) async throws -> (colabURL: URL, cliPythonURL: URL) {
+    ) async throws -> (colabURL: URL, cliPythonURL: URL, certifiBundlePath: String?) {
         let snapshot = await toolchainProvider()
         do {
             try ColabToolchainResolver.validate(snapshot: snapshot, for: proxyConfig)
@@ -1804,17 +1820,19 @@ public actor ColabCLIRunner: ColabCLIRunning {
         else {
             throw ComputeBackendError.toolchainMissing
         }
-        return (colabURL, cliPythonURL)
+        return (colabURL, cliPythonURL, snapshot.certifiBundlePath)
     }
 
     private func makeSubprocessEnv(
         proxyConfig: ProxyConfig,
+        certifiBundlePath: String? = nil,
         extraEnvironment: [String: String] = [:]
     ) throws -> [String: String] {
         try Self.buildSubprocessEnvironment(
             proxyConfig: proxyConfig,
             baseEnvironment: baseEnvironmentProvider(),
             homeDirectory: homeDirectoryURL,
+            certifiBundlePath: certifiBundlePath,
             extraEnvironment: extraEnvironment
         )
     }
@@ -2221,8 +2239,24 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return base
     }
 
+    private static func stripColabBannerLines(_ raw: String, keepPipedSessionRows: Bool = false) -> String {
+        raw.components(separatedBy: .newlines)
+            .filter { line in
+                let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+                if trimmed.lowercased().hasPrefix("[colab]") {
+                    if keepPipedSessionRows && trimmed.contains(" | ") {
+                        return true
+                    }
+                    return false
+                }
+                return true
+            }
+            .joined(separator: "\n")
+    }
+
     static func parseUsageSnapshot(stdout: String, now: Date) -> ComputeUsageSnapshot {
-        let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = stripColabBannerLines(stdout)
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         if trimmed.hasPrefix("{"),
            let data = trimmed.data(using: .utf8),
            let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any]
@@ -2241,7 +2275,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         var balance = 0.0
         var rate = 0.0
         var active = 0
-        for line in stdout.components(separatedBy: .newlines) {
+        for line in cleaned.components(separatedBy: .newlines) {
             let lower = line.lowercased()
             if lower.contains("balance") || lower.contains("remaining") {
                 if let val = firstDouble(in: line) { balance = val }
@@ -2264,7 +2298,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
         accountID: String,
         localManagedByEndpoint: [String: String]
     ) -> [ColabServerSession] {
-        let trimmed = stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleaned = stripColabBannerLines(stdout, keepPipedSessionRows: true)
+        let trimmed = cleaned.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return [] }
 
         if (trimmed.hasPrefix("[") || trimmed.hasPrefix("{")),
@@ -2324,7 +2359,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         // `[my-sess] m-s-abc | Hardware: A100 | Shape: High-RAM | Variant: GPU`
         // and unnamed orphaned server rows: `[?] m-s-orphan | Hardware: L4 | Shape: Standard | Variant: GPU`.
         var sessions: [ColabServerSession] = []
-        for rawLine in stdout.components(separatedBy: .newlines) {
+        for rawLine in cleaned.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !line.isEmpty,
                   !line.lowercased().hasPrefix("name"),
@@ -2598,7 +2633,10 @@ public actor ColabCLIRunner: ColabCLIRunning {
         import textwrap
         import threading
         import time
+        import urllib.error
+        import urllib.parse
         import urllib.request
+        import zipfile
 
         WATCHDOG_PID_FILE = "/tmp/himalaya-watchdog.pid"
         WATCHDOG_CFG_FILE = "/tmp/himalaya-watchdog.json"
@@ -2616,7 +2654,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         PORT = \(port)
         IDLE_TIMEOUT_S = \(idleSeconds)
         MAX_RUN_SECONDS = \(clampedMaxRunMinutes * 60)
-        FALLBACK_LLAMA_TAG = "b12430"
+        FALLBACK_LLAMA_TAGS = ("b13045", "b12430")
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
         def _emit(stage, fraction, downloaded_gb=None, total_gb=None):
@@ -2832,59 +2870,153 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         pass
             return total
 
-        def _install_prebuilt_llama(bin_root):
-            os.makedirs(bin_root, exist_ok=True)
-            tags = []
+        def _find_llama_bindir(search_root):
+            for r, _, fs in os.walk(search_root):
+                if "llama-server" in fs:
+                    srv = os.path.join(r, "llama-server")
+                    if os.path.isfile(srv):
+                        os.chmod(srv, 0o755)
+                        return r
+            return None
+
+        def _extract_archive(archive_path, dest_dir):
+            lower = archive_path.lower()
+            if lower.endswith(".zip"):
+                with zipfile.ZipFile(archive_path, "r") as zf:
+                    zf.extractall(dest_dir)
+            else:
+                subprocess.run(["tar", "xzf", archive_path, "-C", dest_dir], check=True)
+
+        def _discover_llama_release_candidates():
+            candidates = []
+            seen_tags = set()
+            try:
+                req = urllib.request.Request(
+                    "https://api.github.com/repos/ggml-org/llama.cpp/releases?per_page=6",
+                    headers={"User-Agent": "Himalaya/Compute", "Accept": "application/vnd.github+json"},
+                )
+                with urllib.request.urlopen(req, timeout=15) as resp:
+                    releases = json.loads(resp.read().decode("utf-8"))
+                for rel in releases:
+                    tag = str(rel.get("tag_name") or "").strip()
+                    if not re.match(r"^b\\d+$", tag) or tag in seen_tags:
+                        continue
+                    assets = rel.get("assets") or []
+                    by_name = {
+                        a.get("name", ""): a.get("browser_download_url", "")
+                        for a in assets
+                        if a.get("name") and a.get("browser_download_url")
+                    }
+                    cuda_bins = []
+                    for name, url in by_name.items():
+                        m = re.match(
+                            r"^llama-" + re.escape(tag) + r"-bin-ubuntu-cuda-([0-9.]+)-x64\\.(tar\\.gz|zip)$",
+                            name,
+                        )
+                        if m:
+                            cuda_ver, ext = m.group(1), m.group(2)
+                            pref = 0 if cuda_ver.startswith("12.") else 1
+                            cudart_name = f"cudart-llama-{tag}-bin-ubuntu-cuda-{cuda_ver}-x64.{ext}"
+                            pair = [(name, url)]
+                            if cudart_name in by_name:
+                                pair.append((cudart_name, by_name[cudart_name]))
+                            cuda_bins.append((pref, cuda_ver, pair))
+                    if cuda_bins:
+                        cuda_bins.sort(key=lambda item: (item[0], item[1]))
+                        candidates.append((tag, cuda_bins[0][2]))
+                        seen_tags.add(tag)
+            except Exception:
+                pass
+
+            fallback_tags = []
             try:
                 out = subprocess.run(
                     ["git", "ls-remote", "--tags", "--refs", "https://github.com/ggml-org/llama.cpp", "b*"],
-                    capture_output=True, text=True, timeout=30
+                    capture_output=True, text=True, timeout=20
                 ).stdout
                 nums = sorted({int(m.group(1)) for m in re.finditer(r"refs/tags/b(\\d+)$", out, re.M)}, reverse=True)
-                tags = [f"b{n}" for n in nums[:4]]
+                fallback_tags.extend(f"b{n}" for n in nums[:3])
             except Exception:
                 pass
-            if FALLBACK_LLAMA_TAG not in tags:
-                tags.append(FALLBACK_LLAMA_TAG)
-            chosen_tag = None
-            for tag in tags:
-                existing = os.path.join(bin_root, f"llama-{tag}", "llama-server")
-                if os.path.isfile(existing):
-                    chosen_tag = tag
-                    break
+            for tag in FALLBACK_LLAMA_TAGS:
+                if tag not in fallback_tags:
+                    fallback_tags.append(tag)
+            for tag in fallback_tags:
+                if tag in seen_tags:
+                    continue
                 base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
-                archives = (
-                    f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
-                    f"cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
-                )
+                main_name = f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+                rt_name = f"cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz"
+                candidates.append((tag, [(main_name, f"{base}/{main_name}"), (rt_name, f"{base}/{rt_name}")]))
+                seen_tags.add(tag)
+            return candidates
+
+        def _install_prebuilt_llama(bin_root):
+            os.makedirs(bin_root, exist_ok=True)
+            existing = _find_llama_bindir(bin_root)
+            if existing:
+                return existing
+            chosen_dir = None
+            for tag, assets in _discover_llama_release_candidates():
+                tag_dir = os.path.join(bin_root, f"release-{tag}")
+                existing_tag = _find_llama_bindir(tag_dir)
+                if existing_tag:
+                    return existing_tag
+                os.makedirs(tag_dir, exist_ok=True)
+                downloaded = []
                 ok = True
-                for name in archives:
-                    dst = os.path.join(bin_root, name)
-                    rc = subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", dst, f"{base}/{name}"]).returncode
+                for name, url in assets:
+                    dst = os.path.join(tag_dir, name)
+                    rc = subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", dst, url]).returncode
                     if rc != 0:
+                        try:
+                            if os.path.exists(dst):
+                                os.remove(dst)
+                        except OSError:
+                            pass
                         ok = False
                         break
+                    downloaded.append(dst)
                 if ok:
-                    for name in archives:
-                        dst = os.path.join(bin_root, name)
-                        subprocess.run(["tar", "xzf", dst, "-C", bin_root], check=True)
-                        os.remove(dst)
-                    chosen_tag = tag
-                    break
-            if not chosen_tag:
+                    try:
+                        for dst in downloaded:
+                            _extract_archive(dst, tag_dir)
+                            try:
+                                os.remove(dst)
+                            except OSError:
+                                pass
+                        bindir = _find_llama_bindir(tag_dir)
+                        if bindir:
+                            for r, _, fs in os.walk(tag_dir):
+                                if r == bindir:
+                                    continue
+                                for fname in fs:
+                                    if ".so" in fname and not os.path.exists(os.path.join(bindir, fname)):
+                                        subprocess.run(["cp", "-a", os.path.join(r, fname), os.path.join(bindir, fname)], check=False)
+                            chosen_dir = bindir
+                            break
+                    except Exception:
+                        pass
+            if not chosen_dir:
                 raise RuntimeError("unable_to_download_prebuilt_llama_server")
-            bindir = os.path.join(bin_root, f"llama-{chosen_tag}")
-            if not os.path.isfile(os.path.join(bindir, "llama-server")):
-                for r, _, fs in os.walk(bin_root):
-                    if "llama-server" in fs and chosen_tag in r:
-                        bindir = r
-                        break
-            for r, _, fs in os.walk(bin_root):
-                if "cudart" in os.path.basename(r) and chosen_tag in r:
-                    for fname in fs:
-                        if ".so" in fname and not os.path.exists(os.path.join(bindir, fname)):
-                            subprocess.run(["cp", "-a", os.path.join(r, fname), os.path.join(bindir, fname)], check=False)
-            return bindir
+            return chosen_dir
+
+        def _gguf_shard_stem(path):
+            m = re.match(r"^(.*)-\\d{5}-of-\\d{5}\\.gguf$", path, re.I)
+            if m:
+                return m.group(1)
+            return path[:-5] if path.lower().endswith(".gguf") else path
+
+        def _match_quant(ggufs, quant_token):
+            exact_pat = re.compile(
+                r"(?:^|[-_./])" + re.escape(quant_token) + r"(?:-\\d{5}-of-\\d{5})?\\.gguf$",
+                re.I,
+            )
+            exact = [(p, s) for p, s in ggufs if exact_pat.search(p)]
+            if exact:
+                return exact
+            upper_q = quant_token.upper()
+            return [(p, s) for p, s in ggufs if upper_q in p.upper()]
 
         def _pick_gguf_files(repo_id, hf_token, quant_pref):
             headers = {"User-Agent": "Himalaya/Compute"}
@@ -2905,16 +3037,58 @@ public actor ColabCLIRunner: ColabCLIRunning {
             if not ggufs:
                 raise RuntimeError("no_gguf_files_in_repo")
             wanted = quant_pref.upper() if quant_pref and quant_pref.lower() != "auto" else "Q4_K_M"
-            matched = [(p, s) for p, s in ggufs if wanted in p.upper()]
+            matched = _match_quant(ggufs, wanted)
             if not matched:
-                for fallback in ("Q4_K_M", "Q6_K", "Q8_0"):
-                    matched = [(p, s) for p, s in ggufs if fallback in p.upper()]
+                for fallback in ("Q4_K_M", "Q6_K", "Q8_0", "Q4_0", "Q5_K_M"):
+                    matched = _match_quant(ggufs, fallback)
                     if matched:
                         break
             if not matched:
-                matched = [sorted(ggufs, key=lambda x: x[1])[0]]
-            matched.sort(key=lambda x: x[0])
-            return [p for p, _ in matched], sum(s for _, s in matched)
+                matched = [sorted(ggufs, key=lambda x: (x[1] if x[1] > 0 else 1 << 62, x[0]))[0]]
+            groups = {}
+            for p, s in matched:
+                stem = _gguf_shard_stem(p)
+                groups.setdefault(stem, []).append((p, s))
+            best_stem = sorted(
+                groups.keys(),
+                key=lambda k: (len(groups[k]), len(k), k.lower()),
+            )[0]
+            chosen = sorted(groups[best_stem], key=lambda x: x[0])
+            return [p for p, _ in chosen], sum(s for _, s in chosen)
+
+        def _download_gguf_via_urllib(repo_id, filename, models_dir, hf_token):
+            dest = os.path.join(models_dir, filename)
+            os.makedirs(os.path.dirname(dest), exist_ok=True)
+            tmp_dest = dest + ".part"
+            quoted = urllib.parse.quote(filename, safe="/")
+            url = f"https://huggingface.co/{repo_id}/resolve/main/{quoted}"
+            headers = {"User-Agent": "Himalaya/Compute"}
+            if hf_token:
+                headers["Authorization"] = f"Bearer {hf_token}"
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(req, timeout=120) as resp, open(tmp_dest, "wb") as out_fh:
+                while True:
+                    chunk = resp.read(1_048_576)
+                    if not chunk:
+                        break
+                    out_fh.write(chunk)
+            os.replace(tmp_dest, dest)
+
+        def _download_gguf_files(repo_id, files, models_dir, hf_token):
+            missing = [f for f in files if not (os.path.isfile(os.path.join(models_dir, f)) and os.path.getsize(os.path.join(models_dir, f)) > 0)]
+            if not missing:
+                return
+            used_hf_hub = False
+            try:
+                from huggingface_hub import hf_hub_download
+                for f in missing:
+                    hf_hub_download(repo_id=repo_id, filename=f, local_dir=models_dir, token=hf_token or None)
+                used_hf_hub = True
+            except Exception:
+                used_hf_hub = False
+            if not used_hf_hub:
+                for f in missing:
+                    _download_gguf_via_urllib(repo_id, f, models_dir, hf_token)
 
         def _start_llm():
             models_dir = "/content/models"
@@ -2925,10 +3099,6 @@ public actor ColabCLIRunner: ColabCLIRunning {
             bindir = _install_prebuilt_llama(bin_root)
             files, total_bytes = _pick_gguf_files(MODEL_REPO, hf_token, QUANT_PREF)
             total_gb = total_bytes / 1_073_741_824.0 if total_bytes > 0 else None
-            subprocess.run(
-                [sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub"],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
-            )
             start_bytes = _dir_bytes(models_dir)
             done = threading.Event()
             def _report_dl():
@@ -2938,17 +3108,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     frac = 0.25 + 0.50 * (min(1.0, got / total_bytes) if total_bytes > 0 else 0.5)
                     _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
             threading.Thread(target=_report_dl, daemon=True).start()
-            dl_env = dict(os.environ)
-            if hf_token:
-                dl_env["HF_TOKEN"] = hf_token
             try:
-                dl_cmd = [
-                    sys.executable, "-c",
-                    "import sys; from huggingface_hub import hf_hub_download; "
-                    "[hf_hub_download(repo_id=sys.argv[1], filename=f, local_dir=sys.argv[2]) for f in sys.argv[3:]]",
-                    MODEL_REPO, models_dir, *files
-                ]
-                subprocess.run(dl_cmd, env=dl_env, check=True)
+                _download_gguf_files(MODEL_REPO, files, models_dir, hf_token)
             finally:
                 done.set()
             _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
@@ -2956,18 +3117,22 @@ public actor ColabCLIRunner: ColabCLIRunning {
             _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
             model_path = os.path.join(models_dir, files[0])
             srv_env = dict(os.environ)
-            ld_parts = [bindir, NVIDIA_LIB_DIR, srv_env.get("LD_LIBRARY_PATH", "")]
+            ld_parts = [
+                bindir,
+                NVIDIA_LIB_DIR,
+                "/usr/local/cuda/lib64",
+                "/usr/local/cuda/targets/x86_64-linux/lib",
+                srv_env.get("LD_LIBRARY_PATH", ""),
+            ]
             srv_env["LD_LIBRARY_PATH"] = ":".join(p for p in ld_parts if p)
             log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
             cmd = [
                 os.path.join(bindir, "llama-server"),
-                "-m", model_path,
-                "-np", "1",
-                "-ngl", "999",
-                "-fa", "on",
-                "--jinja",
                 "--host", "127.0.0.1",
                 "--port", str(PORT),
+                "-m", model_path,
+                "-ngl", "99",
+                "-np", "1",
             ]
             try:
                 return subprocess.Popen(
@@ -3033,15 +3198,38 @@ public actor ColabCLIRunner: ColabCLIRunning {
             finally:
                 log_fh.close()
 
-        def _wait_for_port_ready(proc, port, timeout_s=300.0):
+        def _wait_for_port_ready(proc, port, check_http_health=False, timeout_s=300.0):
             _emit("healthChecking", 0.9)
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
+                    try:
+                        with open(WORKLOAD_LOG_FILE, "r", encoding="utf-8", errors="replace") as lfh:
+                            tail = lfh.readlines()[-20:]
+                        if tail:
+                            sys.stderr.write("".join(tail) + "\\n")
+                    except OSError:
+                        pass
                     sys.stderr.write(f"workload_exited_early:{proc.returncode}\\n")
                     sys.exit(1)
                 try:
                     with socket.create_connection(("127.0.0.1", port), timeout=2.0):
+                        if check_http_health:
+                            try:
+                                req = urllib.request.Request(f"http://127.0.0.1:{port}/health", method="GET")
+                                with urllib.request.urlopen(req, timeout=2.0) as resp:
+                                    if resp.status != 200:
+                                        time.sleep(1.0)
+                                        continue
+                            except urllib.error.HTTPError:
+                                time.sleep(1.0)
+                                continue
+                            except Exception:
+                                time.sleep(1.0)
+                                continue
+                        if proc.poll() is not None:
+                            sys.stderr.write(f"workload_exited_early:{proc.returncode}\\n")
+                            sys.exit(1)
                         with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
                             fh.write(f"{time.time():.2f}\\n")
                         _emit("healthChecking", 1.0)
@@ -3067,7 +3255,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 sys.exit(1)
             with open(WORKLOAD_PID_FILE, "w", encoding="utf-8") as fh:
                 fh.write(f"{proc.pid}\\n")
-            _wait_for_port_ready(proc, PORT)
+            _wait_for_port_ready(proc, PORT, check_http_health=(RECIPE == "llm"))
 
         _main()
         """

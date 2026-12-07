@@ -1,4 +1,5 @@
 import Foundation
+import os
 import Testing
 import HimalayaCore
 import HimalayaInfra
@@ -473,5 +474,50 @@ struct ComputeViewModelTests {
             #expect(!msg.contains("keyringUnavailable"))
             #expect(!msg.contains("E_TEST"))
         }
+    }
+
+    @Test("ComputeBackendFactory wires LiveComputeBackendService with synchronous lock-mirrored ProxyConfig and clean local-only termination")
+    @MainActor
+    func backendFactoryWiresLiveServiceWithDeadlockFreeConfigAndLocalTermination() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-compute-factory-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let configMirror = OSAllocatedUnfairLock(initialState: proxyHub.config)
+        let service = ComputeBackendFactory.makeDefaultService(paths: paths) {
+            configMirror.withLock { $0 }
+        }
+        guard let liveService = service as? LiveComputeBackendService else {
+            Issue.record("Expected ComputeBackendFactory.makeDefaultService to return LiveComputeBackendService")
+            return
+        }
+        #expect(liveService.appSupportPaths.rootURL == paths.rootURL)
+
+        // Verify updating lock mirror propagates without touching @MainActor from background thread
+        let updatedConfig = ProxyConfig(routingMode: .direct)
+        configMirror.withLock { $0 = updatedConfig }
+        let readFromBackground = await Task.detached {
+            configMirror.withLock { $0 }
+        }.value
+        #expect(readFromBackground == updatedConfig)
+
+        // Verify ComputeViewModel app-terminate path cleanly runs local-only shutdown on LiveComputeBackendService
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: liveService,
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vm.shutdownLocalSubprocessesOnAppTerminate()
+        #expect(vm.tunnelMachine.state == .lockedClosed)
     }
 }

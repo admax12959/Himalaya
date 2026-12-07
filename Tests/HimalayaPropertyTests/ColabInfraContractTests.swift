@@ -1681,6 +1681,12 @@ struct ColabInfraContractTests {
                 named_url = extract(named_log, True)
                 assert named_url == "https://llm.example.org", f"bad named_url: {named_url}"
 
+                # Also verify literal backslash-escaped quotes in cloudflared JSON logs
+                escaped_named_log = r'INF Updated to new configuration config="{\\"ingress\\":[{\\"hostname\\":\\"escaped.example.org\\",\\"service\\":\\"http://127.0.0.1:8000\\"}]}"' + "\\n"
+                assert chr(92) + '"hostname' + chr(92) + '"' in escaped_named_log
+                escaped_url = extract(escaped_named_log, True)
+                assert escaped_url == "https://escaped.example.org", f"bad escaped_url: {escaped_url}"
+
                 # Verify timer_code AST constant compiles with zero NUL bytes
                 timer_node = next(
                     n.value for n in ast.walk(tree)
@@ -1770,5 +1776,318 @@ struct ColabInfraContractTests {
         let histText = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
         #expect(histText.contains("[REDACTED]"))
         #expect(!histText.contains(cfSecret))
+    }
+
+    @Test("13. SSL_CERT_FILE auto-heal injects certifi bundle without overriding user value, and parsers are immune to [colab] upgrade banners")
+    func sslCertAutoHealAndUpgradeBannerImmunity() async throws {
+        let py = try python3URL()
+        let dir = try makeTempDir("phase4-ssl-banner")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let binDir = dir.appendingPathComponent("bin", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let envCaptureFile = dir.appendingPathComponent("captured-ssl.txt")
+        let modeFile = dir.appendingPathComponent("sessions-mode.txt")
+        let certFile = dir.appendingPathComponent("certifi-cacert.pem")
+
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try Data("-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n".utf8).write(to: certFile)
+        try installFakeKeyringModule(in: siteDir)
+
+        let initKeyring: [String: String] = [
+            "google-colab-cli::oauth_token": #"{"token":"acc-banner","refresh_token":"rt-banner","client_id":"cid"}"#
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: initKeyring),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        // 1. Direct unit check on buildSubprocessEnvironment: auto-inject when unset, preserve when user-specified
+        let injectedEnv = try ColabCLIRunner.buildSubprocessEnvironment(
+            proxyConfig: ProxyConfig(routingMode: .direct),
+            baseEnvironment: ["PATH": "/usr/bin:/bin"],
+            homeDirectory: fakeHome,
+            certifiBundlePath: certFile.path
+        )
+        #expect(injectedEnv["SSL_CERT_FILE"] == certFile.path)
+
+        let preservedEnv = try ColabCLIRunner.buildSubprocessEnvironment(
+            proxyConfig: ProxyConfig(routingMode: .direct),
+            baseEnvironment: ["PATH": "/usr/bin:/bin", "SSL_CERT_FILE": "/custom/user/ca.pem"],
+            homeDirectory: fakeHome,
+            certifiBundlePath: certFile.path
+        )
+        #expect(preservedEnv["SSL_CERT_FILE"] == "/custom/user/ca.pem")
+
+        // 2. End-to-end check with fake colab emitting real multi-line [colab] upgrade banners on usage, sessions, whoami, version
+        let fakeColab = binDir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import os, pathlib, sys
+
+            pathlib.Path("\(envCaptureFile.path)").write_text(os.environ.get("SSL_CERT_FILE", ""), encoding="utf-8")
+
+            banner = (
+                "\\n[colab] A new version of Colab CLI is available: 0.8.1 (current: 0.8.0)\\n"
+                "[colab] You can run 'colab update --install' to upgrade in place.\\n"
+                "[colab] Run 'uv tool upgrade google-colab-cli' to update.\\n"
+                '[colab] To silence this check, set "enable_update_check": false in ~/.config/colab-cli/settings.json\\n\\n'
+            )
+
+            args = sys.argv[1:]
+            cmd = None
+            i = 0
+            while i < len(args):
+                if args[i] == "--config":
+                    i += 2
+                    continue
+                cmd = args[i]
+                break
+
+            if cmd == "version":
+                print(banner + "Version: 0.8.0")
+                sys.exit(0)
+            if cmd == "whoami":
+                print(banner + "Auth provider: oauth2\\nEmail:         banner.user@example.com\\nAudience:      123.apps.googleusercontent.com\\n")
+                sys.exit(0)
+            if cmd == "usage":
+                print(banner + "Current balance: 1752.99 compute units\\nUsage rate: 0.00/hr\\nActive assignments: 0\\n")
+                sys.exit(0)
+            if cmd == "sessions":
+                mode = pathlib.Path("\(modeFile.path)").read_text(encoding="utf-8").strip()
+                if mode == "empty":
+                    print(banner + "[colab] Pruned 1 stale local session(s).\\n[colab] No active sessions found on server.\\n")
+                else:
+                    print(banner + "[colab] Pruned 1 stale local session(s).\\n[my-t4] m-s-real42 | Hardware: T4 | Shape: Standard | Variant: GPU\\n")
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil,
+            certifiBundlePath: certFile.path
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        // Adopt via whoami (exercises ColabSlotCoordinator SSL_CERT_FILE injection + banner immunity)
+        let adopted = try await coordinator.adoptActiveKeyringAccount()
+        #expect(adopted?.email == "banner.user@example.com")
+        let whoamiSSL = String(decoding: try AtomicFileStore.readData(at: envCaptureFile), as: UTF8.self)
+        #expect(whoamiSSL == certFile.path)
+
+        let accountID = try #require(adopted).id
+
+        // Version probe ignores [colab] banner
+        let version = await runner.probeColabVersion()
+        #expect(version == "0.8.0")
+
+        // Usage ignores [colab] banner
+        let usage = try await runner.fetchUsage(accountID: accountID)
+        #expect(abs(usage.balanceCU - 1752.99) < 0.01)
+        #expect(usage.usageRateCUPerHour == 0.0)
+        #expect(usage.activeAssignments == 0)
+
+        // Sessions empty with [colab] banner + Pruned + No active sessions -> [] (ZERO false sessions!)
+        try Data("empty".utf8).write(to: modeFile)
+        let emptySessions = try await runner.listServerSessions(accountID: accountID)
+        #expect(emptySessions.isEmpty)
+
+        // Sessions active with [colab] banner -> parses ONLY the real session row
+        try Data("one".utf8).write(to: modeFile)
+        let liveSessions = try await runner.listServerSessions(accountID: accountID)
+        #expect(liveSessions.count == 1)
+        #expect(liveSessions.first?.endpoint == "m-s-real42")
+        #expect(liveSessions.first?.accelerator == .t4)
+    }
+
+    @Test("14. Remote LLM bootstrap script selects single exact GGUF quant (no Q6_K/Q6_K_L double download), supports sharded GGUFs, and checks /health")
+    func remoteLLMScriptGGUFSelectionAndHealthCheckContract() async throws {
+        let py = try python3URL()
+        let dir = try makeTempDir("phase4-llm-script")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let binDir = dir.appendingPathComponent("bin", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let scriptFile = dir.appendingPathComponent("llm_bootstrap.py")
+
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let initKeyring: [String: String] = [
+            "google-colab-cli::oauth_token": #"{"token":"acc-llm","refresh_token":"rt-llm","client_id":"cid"}"#,
+            "dev.himalaya.colab.slot::acct-A": #"{"token":"acc-llm","refresh_token":"rt-llm","client_id":"cid"}"#
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: initKeyring),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = binDir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import pathlib, sys
+            args = sys.argv[1:]
+            if "exec" in args:
+                payload = sys.stdin.read()
+                pathlib.Path("\(scriptFile.path)").write_text(payload, encoding="utf-8")
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        var draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        draft.customModelRepoID = "bartowski/Qwen2.5-0.5B-Instruct-GGUF"
+        draft.quantization = .q6_K
+        draft.localPort = 8000
+
+        try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-llm", config: draft, onProgress: { _ in })
+        let script = String(decoding: try AtomicFileStore.readData(at: scriptFile), as: UTF8.self)
+
+        #expect(script.contains("--host\", \"127.0.0.1\""))
+        #expect(script.contains("\"-ngl\", \"99\""))
+        #expect(script.contains("/health"))
+        #expect(script.contains("/usr/local/cuda/lib64"))
+
+        // Execute extracted `_match_quant`, `_gguf_shard_stem`, and `_pick_gguf_files` via mocked urlopen
+        let check = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import ast, io, json, re, sys, urllib.request
+
+                src = open(sys.argv[1], "r", encoding="utf-8").read()
+                assert "\\x00" not in src
+                tree = ast.parse(src, filename="<llm-bootstrap>")
+                compile(tree, "<llm-bootstrap>", "exec")
+
+                ns = {"re": re, "json": json, "urllib": urllib}
+                for node in tree.body:
+                    if isinstance(node, ast.FunctionDef) and node.name in ("_gguf_shard_stem", "_match_quant", "_pick_gguf_files"):
+                        mod = ast.Module(body=[node], type_ignores=[])
+                        exec(compile(mod, "<fn>", "exec"), ns)
+
+                class FakeResp:
+                    def __init__(self, payload):
+                        self._data = json.dumps(payload).encode("utf-8")
+                    def read(self):
+                        return self._data
+                    def __enter__(self):
+                        return self
+                    def __exit__(self, *a):
+                        return False
+
+                # Case 1: bartowski repo with both Q6_K and Q6_K_L -> must pick ONLY Q6_K.gguf!
+                bartowski_tree = [
+                    {"type": "file", "path": "Qwen2.5-0.5B-Instruct-Q4_K_M.gguf", "lfs": {"size": 397808192}},
+                    {"type": "file", "path": "Qwen2.5-0.5B-Instruct-Q6_K.gguf", "lfs": {"size": 505736768}},
+                    {"type": "file", "path": "Qwen2.5-0.5B-Instruct-Q6_K_L.gguf", "lfs": {"size": 505736768}},
+                    {"type": "file", "path": "Qwen2.5-0.5B-Instruct-Q8_0.gguf", "lfs": {"size": 531068480}},
+                ]
+                urllib.request.urlopen = lambda req, timeout=30: FakeResp(bartowski_tree)
+                files, total = ns["_pick_gguf_files"]("bartowski/Qwen2.5-0.5B-Instruct-GGUF", None, "Q6_K")
+                assert files == ["Qwen2.5-0.5B-Instruct-Q6_K.gguf"], f"unexpected files: {files}"
+                assert total == 505736768
+
+                # Case 2: sharded GGUF model -> must keep all shards of one stem in sorted order
+                sharded_tree = [
+                    {"type": "file", "path": "Model-Q4_K_M-00002-of-00002.gguf", "lfs": {"size": 200}},
+                    {"type": "file", "path": "Model-Q4_K_M-00001-of-00002.gguf", "lfs": {"size": 300}},
+                    {"type": "file", "path": "Model-Q4_K_M-extra.gguf", "lfs": {"size": 999}},
+                ]
+                urllib.request.urlopen = lambda req, timeout=30: FakeResp(sharded_tree)
+                s_files, s_total = ns["_pick_gguf_files"]("org/Sharded-GGUF", None, "Q4_K_M")
+                assert s_files == ["Model-Q4_K_M-00001-of-00002.gguf", "Model-Q4_K_M-00002-of-00002.gguf"], f"unexpected shards: {s_files}"
+                assert s_total == 500
+                print("LLM_GGUF_PICKER_VERIFIED_OK")
+                """,
+                scriptFile.path
+            ],
+            timeout: .seconds(5)
+        )
+        #expect(check.exitCode == 0, "stderr: \(check.stderr)")
+        #expect(check.stdout.contains("LLM_GGUF_PICKER_VERIFIED_OK"))
     }
 }

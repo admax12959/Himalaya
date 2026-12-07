@@ -449,7 +449,10 @@ public actor ColabSlotCoordinator {
             defer { try? FileManager.default.removeItem(at: probeDir) }
             let probeStateFile = probeDir.appendingPathComponent("colab-state.json", isDirectory: false)
 
-            let env = try buildSanitizedEnvironment(for: proxyConfig)
+            let env = try buildSanitizedEnvironment(
+                for: proxyConfig,
+                certifiBundlePath: toolchain.certifiBundlePath
+            )
             let config = StreamingProcessConfiguration(
                 executable: colabURL,
                 arguments: ["--config", probeStateFile.path, "whoami"],
@@ -548,7 +551,10 @@ public actor ColabSlotCoordinator {
 
             let env: [String: String]
             do {
-                env = try buildSanitizedEnvironment(for: proxyConfig)
+                env = try buildSanitizedEnvironment(
+                    for: proxyConfig,
+                    certifiBundlePath: toolchain.certifiBundlePath
+                )
             } catch {
                 try? FileManager.default.removeItem(at: tempDir)
                 _ = try? await runKeyringBridge(action: "rollback-add")
@@ -838,7 +844,10 @@ public actor ColabSlotCoordinator {
         }
 
         let proxyConfig = proxyConfigProvider()
-        let env = try buildSanitizedEnvironment(for: proxyConfig)
+        let env = try buildSanitizedEnvironment(
+            for: proxyConfig,
+            certifiBundlePath: toolchain.certifiBundlePath
+        )
 
         var args: [String] = [
             "-c",
@@ -898,7 +907,10 @@ public actor ColabSlotCoordinator {
         return (colabURL, cliPythonURL)
     }
 
-    private func buildSanitizedEnvironment(for proxyConfig: ProxyConfig) throws -> [String: String] {
+    private func buildSanitizedEnvironment(
+        for proxyConfig: ProxyConfig,
+        certifiBundlePath: String? = nil
+    ) throws -> [String: String] {
         let proxyEnv: [String: String]
         do {
             proxyEnv = try DirectOriginalEngine.buildProxyEnvironment(config: proxyConfig)
@@ -911,6 +923,13 @@ public actor ColabSlotCoordinator {
             to: baseEnvironmentProvider()
         )
         merged["HOME"] = homeDirectoryURL.path
+        let existingSSLCert = merged["SSL_CERT_FILE"]?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if existingSSLCert.isEmpty,
+           let certifiPath = certifiBundlePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !certifiPath.isEmpty
+        {
+            merged["SSL_CERT_FILE"] = certifiPath
+        }
         return merged
     }
 
@@ -1044,17 +1063,38 @@ public actor ColabSlotCoordinator {
     }
 
     static func parseEmail(stdout: String, stderr: String) -> String? {
-        let combined = "\(stdout)\n\(stderr)"
-        if let jsonEmail = parseEmailFromJSON(stdout) {
+        let cleanedStdout = stripColabBannerLines(stdout)
+        let cleanedStderr = stripColabBannerLines(stderr)
+        if let jsonEmail = parseEmailFromJSON(cleanedStdout) {
             return jsonEmail
         }
-        for match in combined.matches(of: /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/) {
+        let emailPattern = /[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}/
+        for line in cleanedStdout.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.lowercased().hasPrefix("email:") {
+                if let match = trimmed.firstMatch(of: emailPattern) {
+                    return String(match.output)
+                }
+            }
+        }
+        let combined = "\(cleanedStdout)\n\(cleanedStderr)"
+        for match in combined.matches(of: emailPattern) {
             let candidate = String(match.output)
             if !candidate.isEmpty {
                 return candidate
             }
         }
         return nil
+    }
+
+    private static func stripColabBannerLines(_ raw: String) -> String {
+        raw.components(separatedBy: .newlines)
+            .filter { line in
+                !line.trimmingCharacters(in: .whitespacesAndNewlines)
+                    .lowercased()
+                    .hasPrefix("[colab]")
+            }
+            .joined(separator: "\n")
     }
 
     private static func parseEmailFromJSON(_ stdout: String) -> String? {

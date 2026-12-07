@@ -190,9 +190,6 @@ struct ComputeStageCardView: View {
     @ViewBuilder
     private func startingBody(isDark: Bool) -> some View {
         let activeStep = resolvedProgressStep()
-        let fraction = resolvedProgressFraction()
-        let isDriveAmber = (viewModel.pipelineMachine.state.activeEndpoint != nil && viewModel.driveConsentMachine.isInFlight)
-        let barColor = isDriveAmber ? HimalayaColor.statusAmber(isDark) : theme.accent
 
         VStack(alignment: .leading, spacing: 18) {
             ComputeSentenceComposerView(
@@ -202,113 +199,14 @@ struct ComputeStageCardView: View {
                 isCompact: isCompact
             )
 
-            VStack(alignment: .leading, spacing: 10) {
-                // 2pt progress bar scaled along leading anchor (zero horizontal layout jitter)
-                ZStack(alignment: .leading) {
-                    Capsule()
-                        .fill(HimalayaColor.segmentedTrack(isDark))
-                        .frame(height: 2)
-                    Capsule()
-                        .fill(barColor)
-                        .frame(height: 2)
-                        .scaleEffect(x: max(0.05, min(1.0, fraction)), y: 1.0, anchor: .leading)
-                        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: fraction)
-                }
-
-                HStack(alignment: .firstTextBaseline, spacing: 12) {
-                    Text(resolvedStartingHumanText())
-                        .font(.system(size: 14))
-                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                        .lineLimit(2)
-
-                    Spacer(minLength: 8)
-
-                    if let started = viewModel.runStartedAt {
-                        let elapsed = max(0, Int(Date().timeIntervalSince(started)))
-                        Text(ComputeViewModel.formatDuration(elapsed))
-                            .font(.system(size: 13))
-                            .monospacedDigit()
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                    }
-                }
-
-                if case .mountingDrive = viewModel.pipelineMachine.state,
-                   viewModel.driveConsentMachine.isInFlight
-                {
-                    driveConsentInlineBar(isDark: isDark)
-                }
-            }
+            ComputeStartingProgressBlockView(
+                viewModel: viewModel,
+                l10n: l10n,
+                isDark: isDark,
+                accent: theme.accent,
+                reduceMotion: reduceMotion
+            )
         }
-    }
-
-    private func driveConsentInlineBar(isDark: Bool) -> some View {
-        let amber = HimalayaColor.statusAmber(isDark)
-        let isExpired: Bool = if case .linkExpired = viewModel.driveConsentMachine.state { true } else { false }
-        let isVerifying: Bool = if case .verifyingMount = viewModel.driveConsentMachine.state { true } else { false }
-        let isWaitingForLink: Bool = if case .waitingForAuthLink = viewModel.driveConsentMachine.state {
-            true
-        } else {
-            viewModel.activeDriveChallenge == nil
-        }
-        let remaining = viewModel.driveConsentMachine.remainingSeconds
-        let countdownText = l10n.computeDriveAutoCancelCountdown(ComputeViewModel.formatDuration(remaining))
-        let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack(spacing: 8) {
-                HimalayaIcon("exclamationmark.circle.fill", size: 14)
-                    .foregroundStyle(amber)
-                    .accessibilityHidden(true)
-
-                Text(isExpired ? l10n.computeDriveConsentExpiredPrompt : l10n.computeDriveConsentPrompt)
-                    .font(.system(size: 13, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .fixedSize(horizontal: false, vertical: true)
-
-                Spacer(minLength: 8)
-
-                Text(countdownText)
-                    .font(.system(size: 12, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(amber)
-            }
-
-            // Outlined secondary buttons strictly prevent color collision with Alpenglow #F5A623 accent
-            HStack(spacing: 8) {
-                if isExpired {
-                    HimalayaSecondaryButton(l10n.computeDriveRenewLink, systemImage: "arrow.clockwise") {
-                        viewModel.renewDriveConsentLink()
-                    }
-                } else {
-                    HimalayaSecondaryButton(
-                        l10n.computeDriveOpenAuthPage,
-                        systemImage: "arrow.up.right.square",
-                        isLoading: isWaitingForLink,
-                        isDisabled: isWaitingForLink || isVerifying
-                    ) {
-                        viewModel.openDriveAuthorizationURL()
-                    }
-                    HimalayaSecondaryButton(
-                        l10n.computeDriveVerifyMount,
-                        systemImage: "checkmark.shield",
-                        isLoading: isVerifying,
-                        isDisabled: isWaitingForLink || isVerifying
-                    ) {
-                        viewModel.confirmDriveConsentAuthorized()
-                    }
-                }
-
-                Spacer(minLength: 4)
-
-                HimalayaSecondaryButton(l10n.computeDriveSkipContinue) {
-                    viewModel.skipDriveConsentAndContinue()
-                }
-            }
-        }
-        .padding(.horizontal, 14)
-        .padding(.vertical, 10)
-        .background(amber.opacity(isDark ? 0.12 : 0.09), in: barShape)
-        .overlay(barShape.strokeBorder(amber.opacity(0.32), lineWidth: 1))
     }
 
     // MARK: Running State
@@ -355,8 +253,13 @@ struct ComputeStageCardView: View {
                 }
             }
 
-            // Borderless 4-Column (or 2x2 Compact) Live Meter
-            runningMeterGrid(isDark: isDark)
+            // Borderless 4-Column (or 2x2 Compact) Live Meter — isolated subview so 1Hz ticks never redraw the full card
+            ComputeRunningMeterStripView(
+                viewModel: viewModel,
+                l10n: l10n,
+                isCompact: isCompact,
+                isDark: isDark
+            )
 
             // Optional Temporary Public Cloudflare URL Row
             if let pub = viewModel.activePublicExposure {
@@ -436,51 +339,6 @@ struct ComputeStageCardView: View {
                 ) {
                     viewModel.copyAccessAddress()
                 }
-            }
-        }
-    }
-
-    @ViewBuilder
-    private func runningMeterGrid(isDark: Bool) -> some View {
-        let elapsedStr = ComputeViewModel.formatDuration(viewModel.liveElapsedSeconds)
-        let costStr = String(format: "%.2f", viewModel.liveBilledCostCU)
-        let vramTotal = Int((viewModel.activeMeasuredVRAMGB ?? viewModel.currentVRAMEstimate.capacityGB).rounded())
-        let vramUsed = viewModel.currentVRAMEstimate.breakdown.map { String(format: "%.1f", $0.requiredGB) } ?? "—"
-        let remStr = viewModel.effectiveRemainingSeconds.map { ComputeViewModel.formatDuration($0) } ?? "—"
-
-        let cells: [MeterCellData] = [
-            MeterCellData(id: "elapsed", label: l10n.computeMeterElapsed, value: elapsedStr, unit: nil, showsRenew: false),
-            MeterCellData(id: "cost", label: l10n.computeMeterCost, value: costStr, unit: "CU", showsRenew: false),
-            MeterCellData(id: "vram", label: l10n.computeMeterVRAM, value: "\(vramUsed) / \(vramTotal)", unit: "GB", showsRenew: false),
-            MeterCellData(id: "remaining", label: l10n.computeMeterRemaining, value: remStr, unit: nil, showsRenew: true)
-        ]
-
-        let columns: [GridItem] = isCompact
-            ? [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
-            : [
-                GridItem(.flexible(), spacing: 14),
-                GridItem(.flexible(), spacing: 14),
-                GridItem(.flexible(), spacing: 14),
-                GridItem(.flexible(), spacing: 14)
-            ]
-
-        let currentRenewalPhase = viewModel.renewalPhase
-        let renewLabel = l10n.computeRenewAction
-        let renewedLabel = l10n.computeRenewedShort
-        let onRenewAction: @MainActor @Sendable () -> Void = { [viewModel] in
-            viewModel.extendActiveSessionWatchdog()
-        }
-
-        LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
-            ForEach(cells) { @Sendable cell in
-                ComputeMeterCellView(
-                    cell: cell,
-                    isDark: isDark,
-                    renewalPhase: currentRenewalPhase,
-                    renewLabel: renewLabel,
-                    renewedLabel: renewedLabel,
-                    onRenew: onRenewAction
-                )
             }
         }
     }
@@ -878,6 +736,49 @@ struct ComputeStageCardView: View {
             return .gpu
         }
     }
+}
+
+// MARK: - Isolated High-Frequency Subviews (1Hz Meter / 4Hz Progress / 1Hz Drive Countdown)
+
+/// Isolated subview reading 4Hz `workloadProgress` and 1Hz Drive countdown so parent `ComputeStageCardView`
+/// and `ComputeSentenceComposerView` never invalidate on progress or countdown ticks.
+private struct ComputeStartingProgressBlockView: View {
+    let viewModel: ComputeViewModel
+    let l10n: L10n
+    let isDark: Bool
+    let accent: Color
+    let reduceMotion: Bool
+
+    var body: some View {
+        let fraction = resolvedProgressFraction()
+        let isDriveAmber = (viewModel.pipelineMachine.state.activeEndpoint != nil && viewModel.driveConsentMachine.isInFlight)
+        let elapsedText: String? = viewModel.runStartedAt.map { started in
+            ComputeViewModel.formatDuration(max(0, Int(Date().timeIntervalSince(started))))
+        }
+
+        VStack(alignment: .leading, spacing: 10) {
+            ComputeStartingProgressBarRow(
+                fraction: fraction,
+                statusText: resolvedStartingHumanText(),
+                elapsedText: elapsedText,
+                isDriveAmber: isDriveAmber,
+                isDark: isDark,
+                accent: accent,
+                reduceMotion: reduceMotion
+            )
+            .equatable()
+
+            if case .mountingDrive = viewModel.pipelineMachine.state,
+               viewModel.driveConsentMachine.isInFlight
+            {
+                ComputeDriveConsentInlineBar(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    isDark: isDark
+                )
+            }
+        }
+    }
 
     private func resolvedProgressFraction() -> Double {
         switch viewModel.pipelineMachine.state {
@@ -928,6 +829,198 @@ struct ComputeStageCardView: View {
     }
 }
 
+private struct ComputeStartingProgressBarRow: View, Equatable {
+    let fraction: Double
+    let statusText: String
+    let elapsedText: String?
+    let isDriveAmber: Bool
+    let isDark: Bool
+    let accent: Color
+    let reduceMotion: Bool
+
+    nonisolated static func == (lhs: ComputeStartingProgressBarRow, rhs: ComputeStartingProgressBarRow) -> Bool {
+        lhs.fraction == rhs.fraction
+            && lhs.statusText == rhs.statusText
+            && lhs.elapsedText == rhs.elapsedText
+            && lhs.isDriveAmber == rhs.isDriveAmber
+            && lhs.isDark == rhs.isDark
+            && lhs.accent == rhs.accent
+            && lhs.reduceMotion == rhs.reduceMotion
+    }
+
+    var body: some View {
+        let barColor = isDriveAmber ? HimalayaColor.statusAmber(isDark) : accent
+        VStack(alignment: .leading, spacing: 10) {
+            // 2pt progress bar scaled along leading anchor (zero horizontal layout jitter)
+            ZStack(alignment: .leading) {
+                Capsule()
+                    .fill(HimalayaColor.segmentedTrack(isDark))
+                    .frame(height: 2)
+                Capsule()
+                    .fill(barColor)
+                    .frame(height: 2)
+                    .scaleEffect(x: max(0.05, min(1.0, fraction)), y: 1.0, anchor: .leading)
+                    .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: fraction)
+            }
+
+            HStack(alignment: .firstTextBaseline, spacing: 12) {
+                Text(statusText)
+                    .font(.system(size: 14))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(2)
+
+                Spacer(minLength: 8)
+
+                if let elapsedText {
+                    Text(elapsedText)
+                        .font(.system(size: 13))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                }
+            }
+        }
+    }
+}
+
+private struct ComputeDriveConsentInlineBar: View {
+    let viewModel: ComputeViewModel
+    let l10n: L10n
+    let isDark: Bool
+
+    var body: some View {
+        let amber = HimalayaColor.statusAmber(isDark)
+        let isExpired: Bool = if case .linkExpired = viewModel.driveConsentMachine.state { true } else { false }
+        let isVerifying: Bool = if case .verifyingMount = viewModel.driveConsentMachine.state { true } else { false }
+        let isWaitingForLink: Bool = if case .waitingForAuthLink = viewModel.driveConsentMachine.state {
+            true
+        } else {
+            viewModel.activeDriveChallenge == nil
+        }
+        let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                HimalayaIcon("exclamationmark.circle.fill", size: 14)
+                    .foregroundStyle(amber)
+                    .accessibilityHidden(true)
+
+                Text(isExpired ? l10n.computeDriveConsentExpiredPrompt : l10n.computeDriveConsentPrompt)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 8)
+
+                ComputeDriveCountdownBadgeView(viewModel: viewModel, l10n: l10n, isDark: isDark)
+            }
+
+            // Outlined secondary buttons strictly prevent color collision with Alpenglow #F5A623 accent
+            HStack(spacing: 8) {
+                if isExpired {
+                    HimalayaSecondaryButton(l10n.computeDriveRenewLink, systemImage: "arrow.clockwise") {
+                        viewModel.renewDriveConsentLink()
+                    }
+                } else {
+                    HimalayaSecondaryButton(
+                        l10n.computeDriveOpenAuthPage,
+                        systemImage: "arrow.up.right.square",
+                        isLoading: isWaitingForLink,
+                        isDisabled: isWaitingForLink || isVerifying
+                    ) {
+                        viewModel.openDriveAuthorizationURL()
+                    }
+                    HimalayaSecondaryButton(
+                        l10n.computeDriveVerifyMount,
+                        systemImage: "checkmark.shield",
+                        isLoading: isVerifying,
+                        isDisabled: isWaitingForLink || isVerifying
+                    ) {
+                        viewModel.confirmDriveConsentAuthorized()
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                HimalayaSecondaryButton(l10n.computeDriveSkipContinue) {
+                    viewModel.skipDriveConsentAndContinue()
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(amber.opacity(isDark ? 0.12 : 0.09), in: barShape)
+        .overlay(barShape.strokeBorder(amber.opacity(0.32), lineWidth: 1))
+    }
+}
+
+private struct ComputeDriveCountdownBadgeView: View {
+    let viewModel: ComputeViewModel
+    let l10n: L10n
+    let isDark: Bool
+
+    var body: some View {
+        let remaining = viewModel.driveConsentMachine.remainingSeconds
+        Text(l10n.computeDriveAutoCancelCountdown(ComputeViewModel.formatDuration(remaining)))
+            .font(.system(size: 12, weight: .medium))
+            .monospacedDigit()
+            .foregroundStyle(HimalayaColor.statusAmber(isDark))
+    }
+}
+
+/// Isolated 1Hz running meter strip so `liveElapsedSeconds` and `liveBilledCostCU` updates only redraw
+/// changed meter cells via `.equatable()` instead of invalidating the full stage card.
+private struct ComputeRunningMeterStripView: View {
+    let viewModel: ComputeViewModel
+    let l10n: L10n
+    let isCompact: Bool
+    let isDark: Bool
+
+    var body: some View {
+        let elapsedStr = ComputeViewModel.formatDuration(viewModel.liveElapsedSeconds)
+        let costStr = String(format: "%.2f", viewModel.liveBilledCostCU)
+        let vramTotal = Int((viewModel.activeMeasuredVRAMGB ?? viewModel.currentVRAMEstimate.capacityGB).rounded())
+        let vramUsed = viewModel.currentVRAMEstimate.breakdown.map { String(format: "%.1f", $0.requiredGB) } ?? "—"
+        let remStr = viewModel.effectiveRemainingSeconds.map { ComputeViewModel.formatDuration($0) } ?? "—"
+
+        let cells: [MeterCellData] = [
+            MeterCellData(id: "elapsed", label: l10n.computeMeterElapsed, value: elapsedStr, unit: nil, showsRenew: false),
+            MeterCellData(id: "cost", label: l10n.computeMeterCost, value: costStr, unit: "CU", showsRenew: false),
+            MeterCellData(id: "vram", label: l10n.computeMeterVRAM, value: "\(vramUsed) / \(vramTotal)", unit: "GB", showsRenew: false),
+            MeterCellData(id: "remaining", label: l10n.computeMeterRemaining, value: remStr, unit: nil, showsRenew: true)
+        ]
+
+        let columns: [GridItem] = isCompact
+            ? [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+            : [
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14)
+            ]
+
+        let currentRenewalPhase = viewModel.renewalPhase
+        let renewLabel = l10n.computeRenewAction
+        let renewedLabel = l10n.computeRenewedShort
+        let onRenewAction: @MainActor @Sendable () -> Void = { [viewModel] in
+            viewModel.extendActiveSessionWatchdog()
+        }
+
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+            ForEach(cells) { @Sendable cell in
+                ComputeMeterCellView(
+                    cell: cell,
+                    isDark: isDark,
+                    renewalPhase: currentRenewalPhase,
+                    renewLabel: renewLabel,
+                    renewedLabel: renewedLabel,
+                    onRenew: onRenewAction
+                )
+                .equatable()
+            }
+        }
+    }
+}
+
 // MARK: - Meter Cell & Pure-Shape VRAM Spectrum Bar
 
 private struct MeterCellData: Identifiable, Sendable, Equatable {
@@ -938,7 +1031,7 @@ private struct MeterCellData: Identifiable, Sendable, Equatable {
     let showsRenew: Bool
 }
 
-private struct ComputeMeterCellView: View {
+private struct ComputeMeterCellView: View, Equatable {
     let cell: MeterCellData
     let isDark: Bool
     let renewalPhase: ComputeRenewalPhase
@@ -960,6 +1053,14 @@ private struct ComputeMeterCellView: View {
         self.renewLabel = renewLabel
         self.renewedLabel = renewedLabel
         self.onRenew = onRenew
+    }
+
+    nonisolated static func == (lhs: ComputeMeterCellView, rhs: ComputeMeterCellView) -> Bool {
+        lhs.cell == rhs.cell
+            && lhs.isDark == rhs.isDark
+            && lhs.renewalPhase == rhs.renewalPhase
+            && lhs.renewLabel == rhs.renewLabel
+            && lhs.renewedLabel == rhs.renewedLabel
     }
 
     var body: some View {

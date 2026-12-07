@@ -1426,4 +1426,155 @@ struct ComputeInfraFoundationTests {
         #expect(snapshotWithSocks.pySocksAvailable == true)
         try ColabToolchainResolver.validate(snapshot: snapshotWithSocks, for: socks5OnlyConfig)
     }
+
+    @Test("14. ColabToolchainResolver probes certifi.where() read-only and rejects symlink or traversal escapes")
+    func toolchainResolverCertifiProbeAndSymlinkValidation() async throws {
+        let dir = try makeTempDir("toolchain-certifi")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let binDir = dir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let validPem = dir.appendingPathComponent("cacert.pem")
+        try Data("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n".utf8).write(to: validPem)
+
+        let emptyPem = dir.appendingPathComponent("empty.pem")
+        try Data().write(to: emptyPem)
+
+        let symlinkPem = dir.appendingPathComponent("link-cacert.pem")
+        try FileManager.default.createSymbolicLink(at: symlinkPem, withDestinationURL: validPem)
+
+        let fakePy = binDir.appendingPathComponent("fake-python-certifi")
+        let fakeColab = binDir.appendingPathComponent("colab")
+
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            if [ "$1" = "-c" ] && [ "$2" = "import socks" ]; then
+              exit 0
+            fi
+            if [ "$1" = "-c" ] && [ "$2" = "import certifi; print(certifi.where())" ]; then
+              printf '%s\\n' "$FAKE_CERTIFI_OUT"
+              exit 0
+            fi
+            exit 0
+            """,
+            at: fakePy
+        )
+        try writeExecutableScript("#!\(fakePy.path)\n", at: fakeColab)
+
+        let resolver = ColabToolchainResolver()
+
+        // Valid regular non-empty PEM -> accepted
+        let validSnap = await resolver.resolve(
+            searchPaths: [binDir],
+            environment: ["PATH": binDir.path, "FAKE_CERTIFI_OUT": validPem.path]
+        )
+        #expect(validSnap.certifiBundlePath == validPem.standardizedFileURL.path)
+
+        // Symlinked PEM -> fail-closed nil
+        let symlinkSnap = await resolver.resolve(
+            searchPaths: [binDir],
+            environment: ["PATH": binDir.path, "FAKE_CERTIFI_OUT": symlinkPem.path]
+        )
+        #expect(symlinkSnap.certifiBundlePath == nil)
+
+        // Empty PEM, missing path, and `..` traversal -> fail-closed nil
+        #expect(ColabToolchainResolver.validateCertifiBundlePath(emptyPem.path) == nil)
+        #expect(ColabToolchainResolver.validateCertifiBundlePath(dir.appendingPathComponent("missing.pem").path) == nil)
+        #expect(ColabToolchainResolver.validateCertifiBundlePath("\(dir.path)/../cacert.pem") == nil)
+        #expect(ColabToolchainResolver.validateCertifiBundlePath("relative/cacert.pem") == nil)
+    }
+
+    @Test("15. StreamingProcessSession clears SIGTERM mask via POSIX_SPAWN_SETSIGMASK and leaks zero FDs across exit/timeout/cancel")
+    func streamingProcessSignalMaskAndZeroFDLeak() async throws {
+        func countOpenFDs() -> Int {
+            (try? FileManager.default.contentsOfDirectory(atPath: "/dev/fd").count) ?? -1
+        }
+
+        // 1. Verify child receives SIGTERM gracefully (unmasked) well before SIGKILL escalation
+        let trapScript = """
+        trap 'echo CAUGHT_SIGTERM; exit 0' TERM
+        echo READY
+        while true; do sleep 0.1; done
+        """
+        let session = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/sh"),
+                arguments: ["-c", trapScript],
+                enableStdin: false,
+                timeout: .seconds(5)
+            )
+        )
+        var sawReady = false
+        var sawCaughtSigterm = false
+        for await event in session.events {
+            switch event {
+            case .stdoutLine(let line):
+                if line == "READY" {
+                    sawReady = true
+                    session.terminate(gracePeriodMs: 1_500)
+                } else if line == "CAUGHT_SIGTERM" {
+                    sawCaughtSigterm = true
+                }
+            case .stderrLine, .exited:
+                break
+            }
+        }
+        #expect(sawReady)
+        #expect(sawCaughtSigterm, "Child must inherit unmasked SIGTERM via POSIX_SPAWN_SETSIGMASK")
+
+        // 2. Verify zero FD leak across repeated normal, cancelled, and timed-out launches
+        // Warm up once to stabilize Swift runtime / GCD internal descriptors
+        let warmup = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/echo"),
+                arguments: ["warm"],
+                enableStdin: true
+            )
+        )
+        _ = await warmup.waitUntilExited()
+
+        let baselineFDs = countOpenFDs()
+        #expect(baselineFDs > 0)
+
+        for idx in 0..<8 {
+            let s: StreamingProcessSession
+            if idx % 3 == 0 {
+                s = try StreamingProcessSession.launch(
+                    configuration: StreamingProcessConfiguration(
+                        executable: URL(fileURLWithPath: "/bin/echo"),
+                        arguments: ["ok-\(idx)"],
+                        enableStdin: true
+                    )
+                )
+                try? s.writeStdinLine("ping")
+                s.closeStdin()
+            } else if idx % 3 == 1 {
+                s = try StreamingProcessSession.launch(
+                    configuration: StreamingProcessConfiguration(
+                        executable: URL(fileURLWithPath: "/bin/sleep"),
+                        arguments: ["10"],
+                        enableStdin: true,
+                        timeout: .milliseconds(80)
+                    )
+                )
+            } else {
+                s = try StreamingProcessSession.launch(
+                    configuration: StreamingProcessConfiguration(
+                        executable: URL(fileURLWithPath: "/bin/sleep"),
+                        arguments: ["10"],
+                        enableStdin: true
+                    )
+                )
+                s.terminate(gracePeriodMs: 100)
+            }
+            _ = await s.waitUntilExited()
+        }
+
+        // Allow brief moment for pipe drain group completion
+        try await Task.sleep(for: .milliseconds(80))
+        let afterFDs = countOpenFDs()
+        #expect(afterFDs <= baselineFDs + 2, "Expected zero FD leak (baseline=\(baselineFDs), after=\(afterFDs))")
+    }
 }

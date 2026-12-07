@@ -3,6 +3,7 @@ import Foundation
 import HimalayaCore
 import HimalayaDesign
 import HimalayaInfra
+import os
 import SwiftUI
 
 // MARK: - AppDelegate (Explicit AppPresentationPolicyMachine + Native StatusBarController)
@@ -265,6 +266,7 @@ public struct HimalayaDesktopApp: App {
     @State private var appUpdateViewModel: AppUpdateViewModel
     @State private var navigationState = WorkspaceNavigationState()
     @State private var hasBootstrapped = false
+    private let computeProxyConfigMirror: OSAllocatedUnfairLock<ProxyConfig>
 
     @Environment(\.openWindow) private var openWindow
 
@@ -302,8 +304,9 @@ public struct HimalayaDesktopApp: App {
             enableIO: true
         )
         let logsVM = LogsViewModel(preferencesController: prefs, logCenter: .shared, enableIO: true)
+        let proxyConfigMirror = OSAllocatedUnfairLock(initialState: proxyVM.config)
         let computeBackend = ComputeBackendFactory.makeDefaultService(paths: paths) {
-            await MainActor.run { proxyVM.config }
+            proxyConfigMirror.withLock { $0 }
         }
         let computeVM = ComputeViewModel(
             proxyHub: proxyVM,
@@ -323,10 +326,14 @@ public struct HimalayaDesktopApp: App {
         proxyVM.onProbeCompleted = { [weak updateVM] report in
             updateVM?.handleProxyHealthUpdated(report)
         }
-        proxyVM.onConfigChanged = { [weak agVM, weak sentinelVM] in
+        proxyVM.onConfigChanged = { [weak proxyVM, weak agVM, weak sentinelVM] in
+            if let latestConfig = proxyVM?.config {
+                proxyConfigMirror.withLock { $0 = latestConfig }
+            }
             agVM?.handleProxyConfigChanged()
             sentinelVM?.handleProxyConfigChanged()
         }
+        self.computeProxyConfigMirror = proxyConfigMirror
         prefs.onUpdatePreferencesChanged = { [weak updateVM] in
             updateVM?.handleUpdatePreferencesChanged()
         }
@@ -388,6 +395,11 @@ public struct HimalayaDesktopApp: App {
                 hasBootstrapped = true
                 Task {
                     await proxyHubViewModel.bootstrap()
+                    let bootstrappedConfig = proxyHubViewModel.config
+                    computeProxyConfigMirror.withLock { $0 = bootstrappedConfig }
+                    Task {
+                        await computeViewModel.bootstrapIfNeeded()
+                    }
                     await proxySentinelViewModel.bootstrap()
                     await antigravityViewModel.bootstrap()
                     appUpdateViewModel.handleAppBootstrapFinished()

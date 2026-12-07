@@ -3,20 +3,23 @@ import Foundation
 import HimalayaCore
 import HimalayaDesign
 import HimalayaInfra
+import os
 import SwiftUI
 
-// MARK: - Backend Factory Injection Point (1-Line Live Wiring after Phase 2B Merge)
+// MARK: - Backend Factory Injection Point (Live Production Wiring)
 
 public enum ComputeBackendFactory {
-    /// Clean injection point for `HimalayaApp.swift`.
-    /// When Phase 2B (`LiveComputeBackendService`) is merged, swap the default closure to construct the live backend.
+    /// Production wiring point for `HimalayaApp.swift`.
+    /// Uses a synchronous lock-mirrored `proxyConfigProvider` so background actors never block on `@MainActor`.
     public static func makeDefaultService(
         paths: AppSupportPaths,
-        proxyConfigProvider: @escaping @Sendable () async -> ProxyConfig
+        proxyConfigProvider: @escaping @Sendable () -> ProxyConfig
     ) -> any ComputeBackendService {
-        _ = paths
-        _ = proxyConfigProvider
-        return PreviewComputeBackendService(simulatedDelayMs: 60)
+        LiveComputeBackendService(
+            proxyConfigProvider: proxyConfigProvider,
+            logCenter: .shared,
+            appSupportPaths: paths
+        )
     }
 }
 
@@ -150,6 +153,9 @@ public final class ComputeViewModel {
     @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
     @ObservationIgnored private var meterTimerTask: Task<Void, Never>?
     @ObservationIgnored private var driveCountdownTask: Task<Void, Never>?
+    @ObservationIgnored private var driveRequestTask: Task<Void, Never>?
+    @ObservationIgnored private var cloudflareExposureTask: Task<Void, Never>?
+    @ObservationIgnored private var customModelLookupTask: Task<Void, Never>?
     @ObservationIgnored private var popoverTimerTask: Task<Void, Never>?
     @ObservationIgnored private var balanceHoverTimerTask: Task<Void, Never>?
     @ObservationIgnored private var spinnerTimerTask: Task<Void, Never>?
@@ -526,11 +532,14 @@ public final class ComputeViewModel {
         guard !trimmed.isEmpty else { return }
         draftConfig.customModelRepoID = trimmed
         footerNotice = .none
-        Task {
-            if let fetched = try? await backend.fetchHFModelMetadata(repoID: trimmed) {
-                customModelsByID[trimmed] = ComputeModelSpec(
+        customModelLookupTask?.cancel()
+        customModelLookupTask = Task { [weak self] in
+            guard let self else { return }
+            if let fetched = try? await self.backend.fetchHFModelMetadata(repoID: trimmed) {
+                guard !Task.isCancelled else { return }
+                self.customModelsByID[trimmed] = ComputeModelSpec(
                     id: trimmed,
-                    recipe: draftConfig.recipe,
+                    recipe: self.draftConfig.recipe,
                     displayName: trimmed,
                     hfRepoID: trimmed,
                     requiresHFToken: fetched.isGated,
@@ -1068,9 +1077,14 @@ public final class ComputeViewModel {
         cancelAllLocalTasks()
         let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
         let backendRef = backend
-        if let endpointToClose {
+        if endpointToClose != nil || backendRef is LiveComputeBackendService {
             Task.detached {
-                await backendRef.closeLocalTunnel(endpoint: endpointToClose)
+                if let endpointToClose {
+                    await backendRef.closeLocalTunnel(endpoint: endpointToClose)
+                }
+                if let live = backendRef as? LiveComputeBackendService {
+                    await live.shutdownLocalSubprocessesOnly()
+                }
             }
         }
     }
@@ -1087,24 +1101,47 @@ public final class ComputeViewModel {
         if let accountID = activeAccount?.id, let sessionName = activeSessionName, activePublicExposure != nil {
             await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
         }
+        if let live = backend as? LiveComputeBackendService {
+            await live.shutdownLocalSubprocessesOnly()
+        }
         logCompute(.info, "Closed local compute tunnels on app termination (remote VMs left untouched)")
     }
 
     private func cancelAllLocalTasks() {
         activePipelineTask?.cancel()
+        activePipelineTask = nil
         activeCheckTask?.cancel()
+        activeCheckTask = nil
         meterTimerTask?.cancel()
+        meterTimerTask = nil
         driveCountdownTask?.cancel()
+        driveCountdownTask = nil
+        driveRequestTask?.cancel()
+        driveRequestTask = nil
+        cloudflareExposureTask?.cancel()
+        cloudflareExposureTask = nil
+        customModelLookupTask?.cancel()
+        customModelLookupTask = nil
         popoverTimerTask?.cancel()
+        popoverTimerTask = nil
         balanceHoverTimerTask?.cancel()
+        balanceHoverTimerTask = nil
         spinnerTimerTask?.cancel()
+        spinnerTimerTask = nil
         hitstopTimerTask?.cancel()
+        hitstopTimerTask = nil
         receiptTimerTask?.cancel()
+        receiptTimerTask = nil
         readyConfirmTimerTask?.cancel()
+        readyConfirmTimerTask = nil
         portDebounceTask?.cancel()
+        portDebounceTask = nil
         renewalConfirmTask?.cancel()
+        renewalConfirmTask = nil
         orphanBulkTimer?.cancel()
+        orphanBulkTimer = nil
         orphanSettledTimer?.cancel()
+        orphanSettledTimer = nil
         for task in orphanRowTimers.values {
             task.cancel()
         }
@@ -1218,6 +1255,7 @@ public final class ComputeViewModel {
                 }
 
             case .stopAndVerifySession(let runID, let endpoint, let saveToDrive, let reason):
+                stopMeterTimer()
                 executeStopAndVerify(runID: runID, endpoint: endpoint, saveToDrive: saveToDrive, reason: reason)
 
             case .scheduleReceiptHitstop(let durationMs):
@@ -1351,6 +1389,9 @@ public final class ComputeViewModel {
             return
         }
         let configSnapshot = draftConfig
+        let progressGate = OSAllocatedUnfairLock<(stage: ComputeWorkloadStage?, lastEmitNs: UInt64)>(
+            initialState: (nil, 0)
+        )
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
@@ -1360,16 +1401,22 @@ public final class ComputeViewModel {
                     sessionName: sessionName,
                     config: configSnapshot
                 ) { progress in
+                    let now = DispatchTime.now().uptimeNanoseconds
+                    let shouldForward = progressGate.withLock { gate -> Bool in
+                        let isStageChange = gate.stage != progress.stage
+                        let isComplete = progress.fractionCompleted >= 1.0
+                        if isStageChange || isComplete || now &- gate.lastEmitNs >= 250_000_000 {
+                            gate.stage = progress.stage
+                            gate.lastEmitNs = now
+                            return true
+                        }
+                        return false
+                    }
+                    guard shouldForward else { return }
                     Task { @MainActor [weak self] in
                         guard let self, self.pipelineMachine.activeRunID == runID else { return }
-                        let now = DispatchTime.now().uptimeNanoseconds
-                        let isStageChange = self.workloadProgress?.stage != progress.stage
-                        let isComplete = progress.fractionCompleted >= 1.0
-                        // Throttle download updates to 4Hz (250ms)
-                        if isStageChange || isComplete || now &- self.lastProgressEmitUptimeNs >= 250_000_000 {
-                            self.lastProgressEmitUptimeNs = now
-                            self.workloadProgress = progress
-                        }
+                        self.lastProgressEmitUptimeNs = now
+                        self.workloadProgress = progress
                     }
                 }
                 guard self.pipelineMachine.activeRunID == runID else { return }
@@ -1637,6 +1684,8 @@ public final class ComputeViewModel {
                 }
 
             case .terminateLocalSSHForward:
+                cloudflareExposureTask?.cancel()
+                cloudflareExposureTask = nil
                 if let ep = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint {
                     Task { [backend] in
                         await backend.closeLocalTunnel(endpoint: ep)
@@ -1647,7 +1696,8 @@ public final class ComputeViewModel {
                 guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
                 let port = draftConfig.localPort
                 let minutes = draftConfig.cloudflareExposureMinutes
-                Task { [weak self] in
+                cloudflareExposureTask?.cancel()
+                cloudflareExposureTask = Task { [weak self] in
                     guard let self else { return }
                     do {
                         let pub = try await self.backend.openCloudflareExposure(
@@ -1656,15 +1706,18 @@ public final class ComputeViewModel {
                             remotePort: port,
                             exposureMinutes: minutes
                         )
-                        guard self.tunnelMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, self.tunnelMachine.activeGeneration == generation else { return }
                         self.activePublicExposure = pub
                         _ = self.tunnelMachine.transition(.cloudflareReady(generation: generation))
                     } catch {
+                        guard !Task.isCancelled else { return }
                         _ = self.tunnelMachine.transition(.cloudflareFailed(generation: generation))
                     }
                 }
 
             case .closeCloudflareTunnel:
+                cloudflareExposureTask?.cancel()
+                cloudflareExposureTask = nil
                 activePublicExposure = nil
                 if let accountID = activeAccount?.id, let sessionName = activeSessionName {
                     Task { [backend] in
@@ -1699,19 +1752,20 @@ public final class ComputeViewModel {
             case .requestDriveAuthLink(let generation):
                 startDriveCountdown()
                 guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
-                Task { [weak self] in
+                driveRequestTask?.cancel()
+                driveRequestTask = Task { [weak self] in
                     guard let self else { return }
                     do {
                         let challenge = try await self.backend.requestDriveMount(
                             accountID: accountID,
                             sessionName: sessionName
                         )
-                        guard self.driveConsentMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
                         self.activeDriveChallenge = challenge
                         let next = self.driveConsentMachine.transition(.authLinkReceived(generation: generation))
                         self.applyDriveConsentEffects(next)
                     } catch {
-                        guard self.driveConsentMachine.activeGeneration == generation else { return }
+                        guard !Task.isCancelled, self.driveConsentMachine.activeGeneration == generation else { return }
                         let next = self.driveConsentMachine.transition(.authLinkExpired(generation: generation))
                         self.applyDriveConsentEffects(next)
                     }
@@ -1719,13 +1773,15 @@ public final class ComputeViewModel {
 
             case .verifyProcMountsFuseDrive(let generation):
                 guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
-                Task { [weak self] in
+                driveRequestTask?.cancel()
+                driveRequestTask = Task { [weak self] in
                     guard let self else { return }
                     do {
                         let result = try await self.backend.confirmDriveMountAndVerify(
                             accountID: accountID,
                             sessionName: sessionName
                         )
+                        guard !Task.isCancelled else { return }
                         let next = self.driveConsentMachine.transition(
                             .mountVerificationCompleted(
                                 generation: generation,
@@ -1735,6 +1791,7 @@ public final class ComputeViewModel {
                         )
                         self.applyDriveConsentEffects(next)
                     } catch {
+                        guard !Task.isCancelled else { return }
                         let next = self.driveConsentMachine.transition(
                             .mountVerificationCompleted(
                                 generation: generation,
@@ -1748,18 +1805,26 @@ public final class ComputeViewModel {
 
             case .notifyDriveMounted:
                 stopDriveCountdown()
+                driveRequestTask?.cancel()
+                driveRequestTask = nil
                 applyPipelineEffects(pipelineMachine.transition(.driveMountVerified(runID: runID)))
 
             case .abortDriveMountProcess:
                 stopDriveCountdown()
+                driveRequestTask?.cancel()
+                driveRequestTask = nil
 
             case .continuePipelineWithoutDrive:
                 stopDriveCountdown()
+                driveRequestTask?.cancel()
+                driveRequestTask = nil
                 draftConfig.saveBeforeShutdown = false
                 applyPipelineEffects(pipelineMachine.transition(.driveMountSkipped(runID: runID)))
 
             case .abortDriveMountAndCancelPipeline:
                 stopDriveCountdown()
+                driveRequestTask?.cancel()
+                driveRequestTask = nil
                 applyPipelineEffects(pipelineMachine.transition(.driveMountTimedOut(runID: runID)))
             }
         }
@@ -1805,11 +1870,15 @@ public final class ComputeViewModel {
                         )
                         self.applyCheckEffects(timeoutEffects)
                     }
-                    let status = await self.backend.runCheckItem(
-                        item,
-                        accountID: accountID,
-                        requiresPySocks: needsPySocks
-                    )
+                    let status = await withTaskCancellationHandler {
+                        await self.backend.runCheckItem(
+                            item,
+                            accountID: accountID,
+                            requiresPySocks: needsPySocks
+                        )
+                    } onCancel: {
+                        timeoutTask.cancel()
+                    }
                     timeoutTask.cancel()
                     guard !Task.isCancelled else { return }
                     let next = self.preflightCheckMachine.transition(

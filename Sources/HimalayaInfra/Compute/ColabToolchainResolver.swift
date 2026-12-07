@@ -1,5 +1,6 @@
 public import Foundation
 public import HimalayaCore
+import Darwin
 import os
 
 /// Snapshot of local Colab CLI toolchain availability (strictly read-only, zero billing subcommands).
@@ -8,17 +9,20 @@ public struct ColabToolchainSnapshot: Sendable, Equatable {
     public let cliPythonURL: URL?
     public let pySocksAvailable: Bool
     public let cloudflaredURL: URL?
+    public let certifiBundlePath: String?
 
     public init(
         colabExecutableURL: URL?,
         cliPythonURL: URL?,
         pySocksAvailable: Bool,
-        cloudflaredURL: URL?
+        cloudflaredURL: URL?,
+        certifiBundlePath: String? = nil
     ) {
         self.colabExecutableURL = colabExecutableURL
         self.cliPythonURL = cliPythonURL
         self.pySocksAvailable = pySocksAvailable
         self.cloudflaredURL = cloudflaredURL
+        self.certifiBundlePath = certifiBundlePath
     }
 
     public var isColabReady: Bool {
@@ -90,10 +94,16 @@ public struct ColabToolchainResolver: Sendable {
             nil
         }
 
-        let pySocksAvailable: Bool = if let cliPythonURL {
-            await probePySocks(cliPythonURL: cliPythonURL, environment: environment)
+        let pySocksAvailable: Bool
+        let certifiBundlePath: String?
+        if let cliPythonURL {
+            async let pySocksProbe = probePySocks(cliPythonURL: cliPythonURL, environment: environment)
+            async let certifiProbe = probeCertifiBundlePath(cliPythonURL: cliPythonURL, environment: environment)
+            pySocksAvailable = await pySocksProbe
+            certifiBundlePath = await certifiProbe
         } else {
-            false
+            pySocksAvailable = false
+            certifiBundlePath = nil
         }
 
         let cloudflaredURL = Self.resolveExecutable(
@@ -106,7 +116,8 @@ public struct ColabToolchainResolver: Sendable {
             colabExecutableURL: colabURL,
             cliPythonURL: cliPythonURL,
             pySocksAvailable: pySocksAvailable,
-            cloudflaredURL: cloudflaredURL
+            cloudflaredURL: cloudflaredURL,
+            certifiBundlePath: certifiBundlePath
         )
     }
 
@@ -203,6 +214,64 @@ public struct ColabToolchainResolver: Sendable {
             return false
         }
         return output.exitCode == 0
+    }
+
+    /// Probes `<cli_python> -c "import certifi; print(certifi.where())"` (strictly read-only)
+    /// and validates that the returned CA bundle is a readable regular file free of symlink escape.
+    public func probeCertifiBundlePath(
+        cliPythonURL: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) async -> String? {
+        let output = await processRunner(
+            cliPythonURL,
+            ["-c", "import certifi; print(certifi.where())"],
+            environment,
+            probeTimeout
+        )
+        if output.timedOut {
+            Self.logger.warning("certifi probe timed out for \(cliPythonURL.lastPathComponent, privacy: .public)")
+            return nil
+        }
+        guard output.exitCode == 0 else {
+            return nil
+        }
+        let candidateLine = output.stdout
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last(where: { $0.hasPrefix("/") })
+        guard let rawPath = candidateLine else {
+            return nil
+        }
+        return Self.validateCertifiBundlePath(rawPath)
+    }
+
+    /// Validates a `certifi.where()` CA bundle path: absolute, control-char-free,
+    /// traversal-free, non-symlink regular file, non-empty, and readable.
+    public static func validateCertifiBundlePath(_ rawPath: String) -> String? {
+        let trimmed = rawPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("/"),
+              !trimmed.unicodeScalars.contains(where: { $0.value < 0x20 || $0.value == 0x7F })
+        else {
+            return nil
+        }
+        if trimmed.split(separator: "/").contains("..") {
+            return nil
+        }
+        let url = URL(fileURLWithPath: trimmed, isDirectory: false).standardizedFileURL
+        do {
+            try AtomicFileStore.rejectIfSymlink(at: url)
+        } catch {
+            return nil
+        }
+        var st = stat()
+        guard lstat(url.path, &st) == 0,
+              (st.st_mode & S_IFMT) == S_IFREG,
+              st.st_size > 0,
+              FileManager.default.isReadableFile(atPath: url.path)
+        else {
+            return nil
+        }
+        return url.path
     }
 
     /// Default executable search directories derived from `PATH`, current user home, and Homebrew.

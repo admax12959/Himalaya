@@ -458,35 +458,60 @@ public final class StreamingProcessSession: Sendable {
     /// Writes raw bytes to the child's stdin pipe (requires `enableStdin: true`).
     public func writeStdin(_ data: Data) throws {
         guard !data.isEmpty else { return }
-        let fd = state.withLock { $0.stdinWriteFD }
-        guard fd >= 0 else {
-            throw StreamingProcessError.stdinUnavailable
-        }
+        let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+        let totalCount = data.count
+        var offset = 0
 
-        try data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var offset = 0
-            while offset < rawBuf.count {
-                let written = Darwin.write(fd, base.advanced(by: offset), rawBuf.count - offset)
-                if written > 0 {
-                    offset += written
-                } else if written < 0 {
+        while offset < totalCount {
+            enum StepResult: Sendable {
+                case wrote(Int)
+                case retryImmediate
+                case wouldBlock
+                case unavailable
+                case failed(Int32)
+            }
+
+            let currentOffset = offset
+            let step: StepResult = state.withLock { st in
+                let fd = st.stdinWriteFD
+                guard fd >= 0 else { return .unavailable }
+                return data.withUnsafeBytes { rawBuf in
+                    guard let base = rawBuf.baseAddress, currentOffset < rawBuf.count else {
+                        return .wrote(0)
+                    }
+                    let written = Darwin.write(fd, base.advanced(by: currentOffset), rawBuf.count - currentOffset)
+                    if written > 0 {
+                        return .wrote(written)
+                    }
+                    if written == 0 {
+                        return .failed(EPIPE)
+                    }
                     let err = errno
                     if err == EINTR {
-                        continue
+                        return .retryImmediate
                     }
                     if err == EAGAIN || err == EWOULDBLOCK {
-                        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-                        let rc = Darwin.poll(&pfd, 1, 2_000)
-                        if rc > 0 {
-                            continue
-                        }
-                        throw StreamingProcessError.stdinWriteFailed(EAGAIN)
+                        return .wouldBlock
                     }
-                    throw StreamingProcessError.stdinWriteFailed(err)
-                } else {
-                    throw StreamingProcessError.stdinWriteFailed(EPIPE)
+                    return .failed(err)
                 }
+            }
+
+            switch step {
+            case .wrote(let n):
+                guard n > 0 else { break }
+                offset += n
+            case .retryImmediate:
+                continue
+            case .wouldBlock:
+                if ContinuousClock.now >= deadline {
+                    throw StreamingProcessError.stdinWriteFailed(EAGAIN)
+                }
+                Thread.sleep(forTimeInterval: 0.002)
+            case .unavailable:
+                throw StreamingProcessError.stdinUnavailable
+            case .failed(let err):
+                throw StreamingProcessError.stdinWriteFailed(err)
             }
         }
     }
@@ -643,7 +668,11 @@ public final class StreamingProcessSession: Sendable {
         }
         defer { _ = posix_spawnattr_destroy(&attr) }
 
-        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)
+        var emptyMask = sigset_t()
+        sigemptyset(&emptyMask)
+        _ = posix_spawnattr_setsigmask(&attr, &emptyMask)
+
+        let flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT | POSIX_SPAWN_SETSIGMASK)
         _ = posix_spawnattr_setflags(&attr, flags)
         _ = posix_spawnattr_setpgroup(&attr, 0)
 
@@ -895,7 +924,7 @@ public final class StreamingProcessSession: Sendable {
         immediateKill: Bool,
         gracePeriodMs: Int
     ) {
-        let decision: (pid: pid_t, snapshot: ProcessIdentitySnapshot?, wakeFD: Int32, shouldSignal: Bool) = state.withLock { st in
+        let decision: (pid: pid_t, snapshot: ProcessIdentitySnapshot?, shouldSignal: Bool) = state.withLock { st in
             if markCancelled {
                 st.cancelled = true
             }
@@ -904,13 +933,13 @@ public final class StreamingProcessSession: Sendable {
                 st.stdinWriteFD = -1
             }
             guard !st.completed && !st.processExited && st.pid > 0 else {
-                return (0, nil, -1, false)
+                return (0, nil, false)
             }
             if st.terminating && !immediateKill {
-                return (0, nil, -1, false)
+                return (0, nil, false)
             }
             st.terminating = true
-            return (st.pid, st.identitySnapshot, st.wakeWriteFD, true)
+            return (st.pid, st.identitySnapshot, true)
         }
 
         guard decision.shouldSignal, decision.pid > 0 else { return }
@@ -921,40 +950,42 @@ public final class StreamingProcessSession: Sendable {
            live.uid != expected.uid || live.startTimestamp != expected.startTimestamp
         {
             logger.warning("Refused signaling PID \(decision.pid, privacy: .public) due to identity mismatch (PID reuse detected)")
-            wakePollLoop(fd: decision.wakeFD)
+            wakePollLoopLocked(state: state)
             return
         }
 
         if immediateKill {
             _ = kill(-decision.pid, SIGKILL)
-            wakePollLoop(fd: decision.wakeFD)
+            wakePollLoopLocked(state: state)
             return
         }
 
         _ = kill(-decision.pid, SIGTERM)
         let clampedGrace = min(max(gracePeriodMs, 50), 5_000)
         ioQueue.asyncAfter(deadline: .now() + .milliseconds(clampedGrace)) {
-            let escalation: (pid: pid_t, snapshot: ProcessIdentitySnapshot?, wakeFD: Int32)? = state.withLock { st in
+            let escalation: (pid: pid_t, snapshot: ProcessIdentitySnapshot?)? = state.withLock { st in
                 guard !st.completed && !st.processExited && st.pid > 0 else { return nil }
-                return (st.pid, st.identitySnapshot, st.wakeWriteFD)
+                return (st.pid, st.identitySnapshot)
             }
             guard let escalation else { return }
             if let expected = escalation.snapshot,
                let live = inspector.inspect(pid: escalation.pid),
                live.uid != expected.uid || live.startTimestamp != expected.startTimestamp
             {
-                wakePollLoop(fd: escalation.wakeFD)
+                wakePollLoopLocked(state: state)
                 return
             }
             _ = kill(-escalation.pid, SIGKILL)
-            wakePollLoop(fd: escalation.wakeFD)
+            wakePollLoopLocked(state: state)
         }
     }
 
-    private static func wakePollLoop(fd: Int32) {
-        guard fd >= 0 else { return }
-        var byte: UInt8 = 1
-        _ = Darwin.write(fd, &byte, 1)
+    private static func wakePollLoopLocked(state: OSAllocatedUnfairLock<SessionState>) {
+        state.withLock { st in
+            guard st.wakeWriteFD >= 0 else { return }
+            var byte: UInt8 = 1
+            _ = Darwin.write(st.wakeWriteFD, &byte, 1)
+        }
     }
 
     private static func finalizeAndExtractWaiters(
