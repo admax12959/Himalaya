@@ -1005,7 +1005,15 @@ struct ColabInfraContractTests {
         let draft = ComputeDraftConfig.defaultConfig(for: .llm)
         let histURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "sess-redact")
 
-        // Path A: Success + verify real remote watchdog, CUDA llama-server, and real TCP healthcheck code
+        // Seed persisted guardsConfig.maxRunMinutes = 180 in compute/history.json and verify alignment
+        let guardsHistoryJSON = #"{"guardsConfig":{"maxRunMinutes":180,"balanceFloorCU":5.0,"defaultIdleMinutes":30,"defaultCloudflareMinutes":30}}"#
+        try AtomicFileStore.writeAtomically(
+            Data(guardsHistoryJSON.utf8),
+            to: paths.computeHistoryFileURL,
+            permissions: 0o600
+        )
+
+        // Path A: Success + verify real remote watchdog, CUDA llama-server, maxRunMinutes alignment, and real TCP healthcheck code
         try AtomicFileStore.writeAtomically(Data("success".utf8), to: modeFile, permissions: 0o600)
         try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-redact", config: draft, onProgress: { _ in })
         let capturedScript = String(decoding: try AtomicFileStore.readData(at: capturedScriptFile), as: UTF8.self)
@@ -1015,28 +1023,43 @@ struct ColabInfraContractTests {
         #expect(capturedScript.contains("start_new_session=True"))
         #expect(capturedScript.contains("llama-server"))
         #expect(capturedScript.contains("/usr/lib64-nvidia"))
+        #expect(capturedScript.contains("MAX_RUN_SECONDS = 10800"))
         #expect(capturedScript.contains("socket.create_connection((\"127.0.0.1\", port)"))
-        // Verify embedded watchdog_src also compiles with zero IndentationError/SyntaxError
+        // Use Python AST to extract the REAL evaluated string constant for `watchdog_src`,
+        // proving zero NUL bytes (`\x00`) and clean compilation after outer Python literal evaluation!
         let watchdogCheck = await AsyncProcessRunner.run(
             executable: py,
             arguments: [
                 "-c",
                 """
-                import re, sys, textwrap
+                import ast, sys, textwrap
                 src = open(sys.argv[1], "r", encoding="utf-8").read()
-                compile(src, "<outer>", "exec")
-                m = re.search(r"watchdog_src = textwrap\\.dedent\\('''(.*?)'''\\)\\.lstrip\\(\\)", src, re.S)
-                assert m is not None, "watchdog_src missing"
-                wd = textwrap.dedent(m.group(1)).lstrip()
-                compile(wd, "<watchdog>", "exec")
-                print("WATCHDOG_COMPILED_OK")
+                assert "\\x00" not in src, "outer script contains NUL byte"
+                tree = ast.parse(src, filename="<outer>")
+                compile(tree, "<outer>", "exec")
+                found = None
+                for node in ast.walk(tree):
+                    if isinstance(node, ast.Assign):
+                        for target in node.targets:
+                            if isinstance(target, ast.Name) and target.id == "watchdog_src":
+                                call = node.value
+                                # textwrap.dedent(<const>).lstrip()
+                                dedent_call = call.func.value
+                                arg0 = dedent_call.args[0]
+                                assert isinstance(arg0, ast.Constant) and isinstance(arg0.value, str)
+                                found = textwrap.dedent(arg0.value).lstrip()
+                assert found is not None, "watchdog_src AST node not found"
+                assert "\\x00" not in found, "evaluated watchdog_src contains NUL byte!"
+                assert "bytes([0])" in found, "watchdog_src must use bytes([0])"
+                compile(found, "<watchdog>", "exec")
+                print("WATCHDOG_AST_VERIFIED_OK")
                 """,
                 capturedScriptFile.path
             ],
             timeout: .seconds(5)
         )
         #expect(watchdogCheck.exitCode == 0)
-        #expect(watchdogCheck.stdout.contains("WATCHDOG_COMPILED_OK"))
+        #expect(watchdogCheck.stdout.contains("WATCHDOG_AST_VERIFIED_OK"))
 
         let afterSuccess = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
         #expect(afterSuccess.contains("[REDACTED]"))
@@ -1574,5 +1597,178 @@ struct ColabInfraContractTests {
                 onProgress: { _ in }
             )
         }
+    }
+
+    // MARK: - 10. `openCloudflareExposure` Banner Immunity, Detached Log, Expiry Timer & Token Redaction
+
+    @Test("10. openCloudflareExposure ignores cloudflare.com ToS banner URL, detaches log + expiry timer, compiles timer AST cleanly, and redacts CF_TUNNEL_TOKEN")
+    func cloudflareExposureBannerImmunityAndRedaction() async throws {
+        let dir = try makeTempDir("cf-exposure")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let capturedCFScript = dir.appendingPathComponent("cf-script.py")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import ast, json, os, sys
+
+            args = sys.argv[1:]
+            if "exec" in args:
+                if "--" in args:
+                    sys.exit(2)
+                sess = args[args.index("-s") + 1]
+                env_vals = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--env"]
+                script = sys.stdin.read()
+                assert "\\x00" not in script
+                compile(script, "<cf-outer>", "exec")
+                with open("\(capturedCFScript.path)", "w", encoding="utf-8") as fh:
+                    fh.write(script)
+
+                if env_vals:
+                    hist_dir = os.path.join(os.environ["HOME"], ".config", "colab-cli", "history")
+                    os.makedirs(hist_dir, exist_ok=True)
+                    with open(os.path.join(hist_dir, f"{sess}.jsonl"), "a", encoding="utf-8") as fh:
+                        fh.write(json.dumps({"env": env_vals}) + "\\n")
+
+                # Execute the script's real `_extract_public_url` function against realistic cloudflared banners
+                # containing the official ToS link `(https://www.cloudflare.com/website-terms/),` on line 1!
+                tree = ast.parse(script)
+                fn_node = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "_extract_public_url")
+                mod = ast.Module(body=[fn_node], type_ignores=[])
+                ns = {"re": __import__("re"), "urllib": __import__("urllib.parse")}
+                exec(compile(mod, "<extract>", "exec"), ns, ns)
+                extract = ns["_extract_public_url"]
+
+                quick_banner = (
+                    "2026-12-07T08:00:00Z INF Thank you for trying Cloudflare Tunnel. "
+                    "Doing so, without a Cloudflare account, is a quick way to experiment and try it out. "
+                    "However, be aware that these account-less Tunnels have no uptime guarantee, "
+                    "are subject to the Cloudflare Online Services Terms of Use "
+                    "(https://www.cloudflare.com/website-terms/), and may be taken down at any time.\\n"
+                    "2026-12-07T08:00:01Z INF |  https://lucky-peak-42.trycloudflare.com  |\\n"
+                )
+                quick_url = extract(quick_banner, False)
+                assert quick_url == "https://lucky-peak-42.trycloudflare.com", f"bad quick_url: {quick_url}"
+
+                # Banner alone without trycloudflare URL MUST return None (never match website-terms!)
+                tos_only = "Terms of Use (https://www.cloudflare.com/website-terms/), please review.\\n"
+                assert extract(tos_only, False) is None
+                assert extract(tos_only, True) is None
+
+                named_log = (
+                    "INF Terms (https://www.cloudflare.com/website-terms/), starting named tunnel\\n"
+                    'INF Updated to new configuration config="{\\"ingress\\":[{\\"hostname\\":\\"llm.example.org\\",\\"service\\":\\"http://127.0.0.1:8000\\"}]}"\\n'
+                ).replace('\\\\"', '"')
+                named_url = extract(named_log, True)
+                assert named_url == "https://llm.example.org", f"bad named_url: {named_url}"
+
+                # Verify timer_code AST constant compiles with zero NUL bytes
+                timer_node = next(
+                    n.value for n in ast.walk(tree)
+                    if isinstance(n, ast.Assign)
+                    and any(isinstance(t, ast.Name) and t.id == "timer_code" for t in n.targets)
+                )
+                timer_src = ast.literal_eval(timer_node)
+                assert "\\x00" not in timer_src
+                compile(timer_src, "<cf-timer>", "exec")
+
+                out_url = named_url if env_vals else quick_url
+                print("HIMALAYA_CF_URL:" + out_url)
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let secretStore = ComputeSecretStore(paths: paths)
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: secretStore,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        // 1. Quick Tunnel mode (no CF_TUNNEL_TOKEN) -> returns trycloudflare URL (not website-terms!)
+        let quickHandle = try await runner.openCloudflareExposure(
+            accountID: "acct-A",
+            sessionName: "cf-sess",
+            remotePort: 8000,
+            exposureMinutes: 30
+        )
+        #expect(quickHandle.publicURL.absoluteString == "https://lucky-peak-42.trycloudflare.com")
+        #expect(quickHandle.hasQuickAccessKey == true)
+        let scriptText = String(decoding: try AtomicFileStore.readData(at: capturedCFScript), as: UTF8.self)
+        #expect(scriptText.contains("/tmp/himalaya-cloudflared.log"))
+        #expect(scriptText.contains("start_new_session=True"))
+        #expect(scriptText.contains("cloudflared-linux-amd64"))
+        #expect(scriptText.contains("EXPOSURE_SECONDS = 1800"))
+
+        // 2. Named Tunnel mode (with CF_TUNNEL_TOKEN) -> extracts custom hostname AND redacts token from history/*.jsonl
+        let cfSecret = "eyJ_CF_Named_Secret_Token_99999"
+        try await secretStore.setToken(cfSecret, for: .cloudflareTunnelToken)
+        let namedHandle = try await runner.openCloudflareExposure(
+            accountID: "acct-A",
+            sessionName: "cf-sess",
+            remotePort: 8000,
+            exposureMinutes: 15
+        )
+        #expect(namedHandle.publicURL.absoluteString == "https://llm.example.org")
+        #expect(namedHandle.hasQuickAccessKey == false)
+
+        let histURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "cf-sess")
+        let histText = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
+        #expect(histText.contains("[REDACTED]"))
+        #expect(!histText.contains(cfSecret))
     }
 }

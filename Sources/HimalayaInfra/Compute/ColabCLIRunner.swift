@@ -1052,9 +1052,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let prelude = ColabPythonBridgeScripts.remotePopSensitiveEnvPrelude(
             keys: secretKeys.isEmpty ? ["HF_TOKEN", "CF_TUNNEL_TOKEN"] : secretKeys
         )
+        let maxRunMinutes = Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL)
         let remoteScript = Self.buildRemoteWorkloadScript(
             prelude: prelude,
-            config: config
+            config: config,
+            maxRunMinutes: maxRunMinutes
         )
 
         onProgress(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.05))
@@ -1429,29 +1431,172 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let remoteScript = """
         \(prelude)
-        import os, re, subprocess, sys, time
-        pid_file = "/tmp/himalaya-cloudflared.pid"
+        import os
+        import re
+        import shutil
+        import signal
+        import subprocess
+        import sys
+        import time
+        import urllib.parse
+
+        PID_FILE = "/tmp/himalaya-cloudflared.pid"
+        LOG_FILE = "/tmp/himalaya-cloudflared.log"
+        BIN_FALLBACK = "/tmp/cloudflared"
+        EXPOSURE_SECONDS = \(clampedMinutes * 60)
+
+        def _stop_old_pid(pid_path, grace_s=3.0):
+            if not os.path.isfile(pid_path):
+                return
+            try:
+                with open(pid_path, "r", encoding="utf-8") as fh:
+                    old_pid = int(fh.read().strip())
+            except Exception:
+                return
+            if old_pid <= 1 or old_pid == os.getpid():
+                return
+            try:
+                os.kill(old_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                try:
+                    os.remove(pid_path)
+                except OSError:
+                    pass
+                return
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(old_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                try:
+                    os.kill(old_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                os.remove(pid_path)
+            except OSError:
+                pass
+
+        def _ensure_cloudflared():
+            found = shutil.which("cloudflared")
+            if found:
+                return found
+            if os.path.isfile(BIN_FALLBACK) and os.access(BIN_FALLBACK, os.X_OK):
+                return BIN_FALLBACK
+            url = "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64"
+            subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", BIN_FALLBACK, url], check=True)
+            os.chmod(BIN_FALLBACK, 0o755)
+            return BIN_FALLBACK
+
+        def _extract_public_url(log_text, is_named):
+            if not is_named:
+                m = re.search(r"https://[A-Za-z0-9-]+\\.trycloudflare\\.com", log_text)
+                return m.group(0) if m else None
+            hm = re.search(r'"hostname"\\s*:\\s*"([A-Za-z0-9.-]+\\.[A-Za-z]{2,})"', log_text)
+            if not hm:
+                hm = re.search(r'\\bhostname=([A-Za-z0-9.-]+\\.[A-Za-z]{2,})', log_text)
+            if hm:
+                host = hm.group(1).strip().rstrip(".,;:)]}'\\"")
+                if host and host.lower() != "cloudflare.com" and not host.lower().endswith(".cloudflare.com"):
+                    return "https://" + host
+            for m in re.finditer(r"https://[A-Za-z0-9._-]+\\.[A-Za-z]{2,}(?:/[^\\s)]*)?", log_text):
+                candidate = m.group(0).rstrip(".,;:)]}'\\"")
+                parsed = urllib.parse.urlparse(candidate)
+                host = (parsed.hostname or "").lower()
+                if not host or host == "cloudflare.com" or host.endswith(".cloudflare.com"):
+                    continue
+                return candidate
+            return None
+
+        _stop_old_pid(PID_FILE)
+        cf_bin = _ensure_cloudflared()
         token = _himalaya_env.get("CF_TUNNEL_TOKEN")
-        cmd = ["cloudflared", "tunnel", "--no-autoupdate"]
-        if token:
+        is_named = bool(token)
+        cmd = [cf_bin, "tunnel", "--no-autoupdate"]
+        if is_named:
             cmd.extend(["run", "--token", token])
         else:
             cmd.extend(["--url", "http://127.0.0.1:\(remotePort)"])
-        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        with open(pid_file, "w", encoding="utf-8") as fh:
+
+        log_fh = open(LOG_FILE, "w", encoding="utf-8")
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+        finally:
+            log_fh.close()
+
+        with open(PID_FILE, "w", encoding="utf-8") as fh:
             fh.write(f"{proc.pid}\\n")
-        deadline = time.monotonic() + 20.0
+
+        deadline = time.monotonic() + 25.0
         found_url = None
-        while time.monotonic() < deadline and proc.stdout is not None:
-            line = proc.stdout.readline()
-            if not line:
-                break
-            m = re.search(r"https://[A-Za-z0-9._-]+\\.[A-Za-z]{2,}(?:/[^\\s]*)?", line)
-            if m:
-                found_url = m.group(0)
-                break
+        while time.monotonic() < deadline:
+            if proc.poll() is not None:
+                sys.exit(1)
+            try:
+                with open(LOG_FILE, "r", encoding="utf-8", errors="replace") as fh:
+                    text = fh.read()
+                found_url = _extract_public_url(text, is_named)
+                if found_url:
+                    break
+            except OSError:
+                pass
+            time.sleep(0.2)
+
         if not found_url:
+            _stop_old_pid(PID_FILE, grace_s=1.0)
             sys.exit(1)
+
+        # Spawn detached expiry timer that ONLY stops this exact cloudflared PID when exposureMinutes elapses.
+        timer_code = (
+            "import os, signal, sys, time\\n"
+            "pid_file = sys.argv[1]\\n"
+            "expected_pid = int(sys.argv[2])\\n"
+            "delay_s = float(sys.argv[3])\\n"
+            "time.sleep(max(1.0, delay_s))\\n"
+            "try:\\n"
+            "    with open(pid_file, 'r', encoding='utf-8') as fh:\\n"
+            "        current_pid = int(fh.read().strip())\\n"
+            "except Exception:\\n"
+            "    sys.exit(0)\\n"
+            "if current_pid != expected_pid or expected_pid <= 1:\\n"
+            "    sys.exit(0)\\n"
+            "try:\\n"
+            "    os.kill(expected_pid, signal.SIGTERM)\\n"
+            "except ProcessLookupError:\\n"
+            "    sys.exit(0)\\n"
+            "deadline = time.monotonic() + 3.0\\n"
+            "while time.monotonic() < deadline:\\n"
+            "    try:\\n"
+            "        os.kill(expected_pid, 0)\\n"
+            "    except ProcessLookupError:\\n"
+            "        break\\n"
+            "    time.sleep(0.1)\\n"
+            "else:\\n"
+            "    try:\\n"
+            "        os.kill(expected_pid, signal.SIGKILL)\\n"
+            "    except ProcessLookupError:\\n"
+            "        pass\\n"
+            "try:\\n"
+            "    os.remove(pid_file)\\n"
+            "except OSError:\\n"
+            "    pass\\n"
+        )
+        subprocess.Popen(
+            [sys.executable, "-c", timer_code, PID_FILE, str(proc.pid), str(EXPOSURE_SECONDS)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+        )
         print("HIMALAYA_CF_URL:" + found_url)
         """
 
@@ -2393,9 +2538,27 @@ public actor ColabCLIRunner: ColabCLIRunning {
     ///    and starts the detached loopback-only server on `127.0.0.1:<port>`.
     /// 4. `healthChecking`: polls process liveness AND real `socket.create_connection(("127.0.0.1", port))` readiness
     ///    before exiting `0` (exits `1` fail-closed if the server crashes or fails to bind).
+    /// Reads persisted `guardsConfig.maxRunMinutes` from `compute/history.json`, falling back
+    /// cleanly to `ComputeGuardsConfig().maxRunMinutes` (120 min) if absent or unreadable.
+    static func readPersistedMaxRunMinutes(historyFileURL: URL) -> Int {
+        let fallback = ComputeGuardsConfig().maxRunMinutes
+        guard (try? AtomicFileStore.rejectIfSymlink(at: historyFileURL)) != nil,
+              FileManager.default.fileExists(atPath: historyFileURL.path),
+              let data = try? AtomicFileStore.readData(at: historyFileURL),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let guards = obj["guardsConfig"] as? [String: Any],
+              let rawMinutes = intField(guards["maxRunMinutes"]),
+              rawMinutes >= 15
+        else {
+            return fallback
+        }
+        return rawMinutes
+    }
+
     static func buildRemoteWorkloadScript(
         prelude: String,
-        config: ComputeDraftConfig
+        config: ComputeDraftConfig,
+        maxRunMinutes: Int = ComputeGuardsConfig().maxRunMinutes
     ) -> String {
         let resolvedRepo: String = {
             if let custom = config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2419,6 +2582,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let safeQuant = config.quantization.rawValue
             .replacingOccurrences(of: "\"", with: "")
         let idleSeconds = max(300, config.idleShutdownMinutes * 60)
+        let clampedMaxRunMinutes = max(15, maxRunMinutes)
         let mountDriveFlag = config.mountDrive ? "True" : "False"
         let port = config.localPort
 
@@ -2451,6 +2615,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         MOUNT_DRIVE = \(mountDriveFlag)
         PORT = \(port)
         IDLE_TIMEOUT_S = \(idleSeconds)
+        MAX_RUN_SECONDS = \(clampedMaxRunMinutes * 60)
         FALLBACK_LLAMA_TAG = "b12430"
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
@@ -2508,7 +2673,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                         continue
                     try:
                         with open(f"/proc/{entry}/environ", "rb") as fh:
-                            for kv in fh.read().split(b"\\0"):
+                            for kv in fh.read().split(bytes([0])):
                                 if kv.startswith(b"TBE_RUNTIME_ADDR="):
                                     val = kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
                                     if val:
@@ -2523,7 +2688,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             _emit("installingWatchdog", 0.08)
             _stop_pid_file(WATCHDOG_PID_FILE, grace_s=2.0)
             now = time.time()
-            deadline_epoch = now + max(IDLE_TIMEOUT_S, 3600)
+            deadline_epoch = now + max(IDLE_TIMEOUT_S, MAX_RUN_SECONDS)
             with open(WATCHDOG_DEADLINE_FILE, "w", encoding="utf-8") as fh:
                 fh.write(f"{deadline_epoch:.2f}\\n")
             with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
@@ -2556,7 +2721,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                             continue
                         try:
                             with open(f"/proc/{entry}/environ", "rb") as fh:
-                                for kv in fh.read().split(b"\\0"):
+                                for kv in fh.read().split(bytes([0])):
                                     if kv.startswith(b"TBE_RUNTIME_ADDR="):
                                         return kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
                         except OSError:
@@ -2639,13 +2804,20 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 fh.write(watchdog_src)
             os.chmod(WATCHDOG_SCRIPT_FILE, 0o700)
             wd_log = open(WATCHDOG_LOG_FILE, "a", encoding="utf-8")
-            wd_proc = subprocess.Popen(
-                [sys.executable, WATCHDOG_SCRIPT_FILE, WATCHDOG_CFG_FILE],
-                stdin=subprocess.DEVNULL,
-                stdout=wd_log,
-                stderr=subprocess.STDOUT,
-                start_new_session=True,
-            )
+            try:
+                wd_proc = subprocess.Popen(
+                    [sys.executable, WATCHDOG_SCRIPT_FILE, WATCHDOG_CFG_FILE],
+                    stdin=subprocess.DEVNULL,
+                    stdout=wd_log,
+                    stderr=subprocess.STDOUT,
+                    start_new_session=True,
+                )
+            finally:
+                wd_log.close()
+            time.sleep(0.15)
+            if wd_proc.poll() is not None:
+                sys.stderr.write(f"watchdog_exited_early:{wd_proc.returncode}\\n")
+                sys.exit(1)
             with open(WATCHDOG_PID_FILE, "w", encoding="utf-8") as fh:
                 fh.write(f"{wd_proc.pid}\\n")
             _emit("installingWatchdog", 0.2)
@@ -2797,10 +2969,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 "--host", "127.0.0.1",
                 "--port", str(PORT),
             ]
-            return subprocess.Popen(
-                cmd, env=srv_env, stdin=subprocess.DEVNULL,
-                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
-            )
+            try:
+                return subprocess.Popen(
+                    cmd, env=srv_env, stdin=subprocess.DEVNULL,
+                    stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+                )
+            finally:
+                log_fh.close()
 
         def _start_comfyui():
             comfy_dir = "/content/ComfyUI"
@@ -2823,10 +2998,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 os.makedirs(out_dir, exist_ok=True)
                 cmd.extend(["--output-directory", out_dir])
             log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
-            return subprocess.Popen(
-                cmd, cwd=comfy_dir, stdin=subprocess.DEVNULL,
-                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
-            )
+            try:
+                return subprocess.Popen(
+                    cmd, cwd=comfy_dir, stdin=subprocess.DEVNULL,
+                    stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+                )
+            finally:
+                log_fh.close()
 
         def _start_notebook():
             _emit("pullingModel", 0.5)
@@ -2847,10 +3025,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 "--notebook-dir=/content",
             ]
             log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
-            return subprocess.Popen(
-                cmd, cwd="/content", stdin=subprocess.DEVNULL,
-                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
-            )
+            try:
+                return subprocess.Popen(
+                    cmd, cwd="/content", stdin=subprocess.DEVNULL,
+                    stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+                )
+            finally:
+                log_fh.close()
 
         def _wait_for_port_ready(proc, port, timeout_s=300.0):
             _emit("healthChecking", 0.9)
