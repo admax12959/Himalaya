@@ -1,0 +1,1336 @@
+import Darwin
+import Foundation
+import Network
+import os
+import Testing
+import HimalayaCore
+import HimalayaInfra
+
+@Suite("Colab Infra Contract Tests (Phase 2B)")
+struct ColabInfraContractTests {
+
+    // MARK: - Isolated Harness Helpers
+
+    private func makeTempDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-phase2b-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeExecutable(_ content: String, at url: URL) throws {
+        try AtomicFileStore.writeAtomically(Data(content.utf8), to: url, permissions: 0o700)
+    }
+
+    private func python3URL() throws -> URL {
+        let candidates = [
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("python3")
+                if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        throw NSError(domain: "ColabInfraContractTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "python3 not found"])
+    }
+
+    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 3.0) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return kill(pid, 0) != 0 && errno == ESRCH
+    }
+
+    private func waitForFile(_ url: URL, timeoutSeconds: Double = 3.0) async throws -> String {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: url.path),
+               let data = try? Data(contentsOf: url),
+               let text = String(data: data, encoding: .utf8),
+               !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            {
+                return text
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw NSError(domain: "ColabInfraContractTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(url.lastPathComponent)"])
+    }
+
+    private func reserveFreeLoopbackPort() throws -> Int {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "ColabInfraContractTests", code: 3)
+        }
+        defer { _ = Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0 else { throw NSError(domain: "ColabInfraContractTests", code: 4) }
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        var bound = sockaddr_in()
+        let nameRC = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &len)
+            }
+        }
+        guard nameRC == 0 else { throw NSError(domain: "ColabInfraContractTests", code: 5) }
+        return Int(UInt16(bigEndian: bound.sin_port))
+    }
+
+    private func installFakeKeyringModule(in siteDir: URL) throws {
+        try FileManager.default.createDirectory(at: siteDir, withIntermediateDirectories: true)
+        let code = """
+        import json, os
+
+        class PasswordDeleteError(Exception):
+            pass
+
+        def _path():
+            return os.environ["FAKE_KEYRING_PATH"]
+
+        def _load():
+            p = _path()
+            if not os.path.exists(p):
+                return {}
+            with open(p, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+
+        def _save(data):
+            p = _path()
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+
+        def get_password(service, username):
+            return _load().get(f"{service}::{username}")
+
+        def set_password(service, username, value):
+            data = _load()
+            data[f"{service}::{username}"] = value
+            _save(data)
+
+        def delete_password(service, username):
+            data = _load()
+            k = f"{service}::{username}"
+            if k not in data:
+                raise PasswordDeleteError("missing")
+            del data[k]
+            _save(data)
+        """
+        try AtomicFileStore.writeAtomically(
+            Data(code.utf8),
+            to: siteDir.appendingPathComponent("keyring.py"),
+            permissions: 0o600
+        )
+    }
+
+    // MARK: - 1. ColabSlotCoordinator: Serialized Single-Slot Mutex, Legacy Conflict, Rollback & Unadopted Protection
+
+    @Test("01. ColabSlotCoordinator serializes concurrent account slots, enforces legacy token.json fail-closed, rollback-add, and unadopted slot protection")
+    func slotCoordinatorSerializationAndSafetyContracts() async throws {
+        let dir = try makeTempDir("slot-coord")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        // Seed native active keyring slot for Account A
+        let tokenA = #"{"token":"acc-A-1","refresh_token":"rt-A","client_id":"cid"}"#
+        let seeded: [String: String] = ["google-colab-cli::oauth_token": tokenA]
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(seeded), to: keyringFile, permissions: 0o600)
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, os, sys
+            import keyring
+
+            args = sys.argv[1:]
+            cmd = args[-1] if args else ""
+            if cmd == "whoami":
+                active = keyring.get_password("google-colab-cli", "oauth_token")
+                if active:
+                    info = json.loads(active)
+                    email = "alpha@example.com" if info.get("refresh_token") == "rt-A" else "beta@example.com"
+                    print(email)
+                    sys.exit(0)
+                sys.stderr.write("To authorize colab-cli, visit this URL in any browser:\\n")
+                sys.stderr.write("https://accounts.google.com/o/oauth2/auth?client_id=test&scope=colab\\n")
+                sys.stderr.flush()
+                code = sys.stdin.readline().strip()
+                if code == "VALID_BETA_CODE":
+                    tok = json.dumps({"token": "acc-B-1", "refresh_token": "rt-B", "client_id": "cid"})
+                    keyring.set_password("google-colab-cli", "oauth_token", tok)
+                    print("beta@example.com")
+                    sys.exit(0)
+                sys.stderr.write("invalid_grant\\n")
+                sys.exit(1)
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        // 1. Adopt active native keyring account (Account A)
+        let adopted = try await coordinator.adoptActiveKeyringAccount()
+        let acctA = try #require(adopted)
+        #expect(acctA.email == "alpha@example.com")
+        #expect(acctA.isActive == true)
+
+        // Verify persisted accounts.json has 0o600 permissions and contains NO token plaintext
+        let registryData = try AtomicFileStore.readData(at: coordinator.accountsRegistryURL)
+        let registryText = String(decoding: registryData, as: UTF8.self)
+        #expect(!registryText.contains("acc-A-1"))
+        #expect(!registryText.contains("rt-A"))
+        var st = stat()
+        #expect(lstat(coordinator.accountsRegistryURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        // 2. Legacy token.json present -> beginAccountAuthorization MUST fail closed
+        let legacyToken = fakeHome.appendingPathComponent(".config/colab-cli/token.json")
+        try AtomicFileStore.writeAtomically(Data(#"{"token":"legacy"}"#.utf8), to: legacyToken, permissions: 0o600)
+        do {
+            _ = try await coordinator.beginAccountAuthorization(reauthorizingAccountID: nil)
+            Issue.record("Expected legacyTokenFileConflict")
+        } catch let err as ComputeBackendError {
+            #expect(err == .legacyTokenFileConflict)
+        }
+        try FileManager.default.removeItem(at: legacyToken)
+
+        // 3. Begin OAuth -> Cancel -> rollback-add restores Account A verbatim
+        let beginCancel = try await coordinator.beginAccountAuthorization(reauthorizingAccountID: nil)
+        #expect(beginCancel.authorizationURL.host == "accounts.google.com")
+        await coordinator.cancelAccountAuthorization()
+        let keyringAfterCancel = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: keyringFile))
+        #expect(keyringAfterCancel["google-colab-cli::oauth_token"] == tokenA)
+        #expect(keyringAfterCancel["dev.himalaya.colab.slot::__himalaya_pending_add_backup__"] == nil)
+
+        // 4. Begin OAuth -> Complete with VALID_BETA_CODE adds Account B
+        _ = try await coordinator.beginAccountAuthorization(reauthorizingAccountID: nil)
+        let acctB = try await coordinator.completeAccountAuthorization(
+            authorizationCode: "VALID_BETA_CODE",
+            reauthorizingAccountID: nil
+        )
+        #expect(acctB.email == "beta@example.com")
+        #expect(acctB.isActive == true)
+        #expect(acctB.id != acctA.id)
+
+        // Verify distinct isolated --config state paths
+        let stateA = try await coordinator.accountStateFileURL(for: acctA.id)
+        let stateB = try await coordinator.accountStateFileURL(for: acctB.id)
+        #expect(stateA.path != stateB.path)
+        #expect(stateA.lastPathComponent == "colab-state.json")
+        #expect(stateB.lastPathComponent == "colab-state.json")
+
+        // 5. Concurrent exclusive slot access MUST serialize (zero overlap across await)
+        let timeline = OSAllocatedUnfairLock<[(String, String)]>(initialState: [])
+        async let task1: URL = coordinator.withExclusiveAccountSlot(accountID: acctA.id) { url in
+            timeline.withLock { $0.append(("enter", "A")) }
+            try await Task.sleep(for: .milliseconds(80))
+            timeline.withLock { $0.append(("exit", "A")) }
+            return url
+        }
+        async let task2: URL = coordinator.withExclusiveAccountSlot(accountID: acctB.id) { url in
+            timeline.withLock { $0.append(("enter", "B")) }
+            try await Task.sleep(for: .milliseconds(80))
+            timeline.withLock { $0.append(("exit", "B")) }
+            return url
+        }
+        let (resA, resB) = try await (task1, task2)
+        #expect(resA == stateA)
+        #expect(resB == stateB)
+        let events = timeline.withLock { $0 }
+        #expect(events.count == 4)
+        #expect(events[0].0 == "enter")
+        #expect(events[1].0 == "exit")
+        #expect(events[0].1 == events[1].1)
+        #expect(events[2].0 == "enter")
+        #expect(events[3].0 == "exit")
+        #expect(events[2].1 == events[3].1)
+        #expect(events[0].1 != events[2].1)
+
+        // 6. Overwriting active keyring slot externally with unmanaged token -> switchActiveAccount fails closed
+        var mutated = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: keyringFile))
+        mutated["google-colab-cli::oauth_token"] = #"{"token":"rogue","refresh_token":"rt-rogue","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(mutated), to: keyringFile, permissions: 0o600)
+        do {
+            try await coordinator.switchActiveAccount(accountID: acctA.id)
+            Issue.record("Expected activeAccountNotAdopted")
+        } catch let err as ComputeBackendError {
+            #expect(err == .activeAccountNotAdopted)
+        }
+    }
+
+    // MARK: - 2. Proxy Stripping (.direct / .socks5Only) + PySocks Missing Fail-Closed
+
+    @Test("02. Subprocess environment strips stale host HTTP(S)_PROXY in .direct and .socks5Only, and .socks5Only fails closed when PySocks is missing")
+    func proxyEnvironmentStrippingAndPySocksFailClosed() async throws {
+        let dir = try makeTempDir("proxy-env")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let poisonedHostEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "HTTP_PROXY": "http://192.0.2.10:8888",
+            "http_proxy": "http://192.0.2.10:8888",
+            "HTTPS_PROXY": "http://192.0.2.10:8888",
+            "https_proxy": "http://192.0.2.10:8888",
+            "ALL_PROXY": "socks5h://192.0.2.10:8889",
+            "all_proxy": "socks5h://192.0.2.10:8889",
+            "NODE_USE_ENV_PROXY": "1"
+        ]
+
+        // .direct MUST strip every managed proxy env variable
+        let directEnv = try ColabCLIRunner.buildSubprocessEnvironment(
+            proxyConfig: ProxyConfig(routingMode: .direct),
+            baseEnvironment: poisonedHostEnv,
+            homeDirectory: fakeHome
+        )
+        for key in DirectOriginalEngine.managedProxyEnvironmentKeys {
+            #expect(directEnv[key] == nil, "Expected \(key) stripped in .direct mode")
+        }
+        #expect(directEnv["HOME"] == fakeHome.standardizedFileURL.path)
+
+        // .externalProxy + .socks5Only MUST strip all HTTP(S)_PROXY vars while injecting ALL_PROXY=socks5h://
+        let socksOnlyConfig = ProxyConfig(
+            routingMode: .externalProxy,
+            portMode: .socks5Only,
+            host: "127.0.0.1",
+            socksPort: 10808
+        )
+        let socksEnv = try ColabCLIRunner.buildSubprocessEnvironment(
+            proxyConfig: socksOnlyConfig,
+            baseEnvironment: poisonedHostEnv,
+            homeDirectory: fakeHome
+        )
+        for key in DirectOriginalEngine.httpOnlyProxyEnvironmentKeys {
+            #expect(socksEnv[key] == nil, "Expected \(key) stripped in .socks5Only mode")
+        }
+        #expect(socksEnv["ALL_PROXY"] == "socks5h://127.0.0.1:10808")
+        #expect(socksEnv["all_proxy"] == "socks5h://127.0.0.1:10808")
+
+        // Missing PySocks under .socks5Only MUST fail closed before invoking CLI
+        let py = try python3URL()
+        let fakeColab = dir.appendingPathComponent("colab")
+        let invokedFlag = dir.appendingPathComponent("should-not-run.txt")
+        try writeExecutable(
+            """
+            #!/bin/sh
+            echo "RAN" > "\(invokedFlag.path)"
+            exit 0
+            """,
+            at: fakeColab
+        )
+        let paths = AppSupportPaths(rootURL: dir.appendingPathComponent("app-support", isDirectory: true))
+        let noPySocksSnapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: false,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { socksOnlyConfig },
+            toolchainProvider: { noPySocksSnapshot },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { socksOnlyConfig },
+            toolchainProvider: { noPySocksSnapshot },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        do {
+            _ = try await runner.fetchUsage(accountID: "acct-1")
+            Issue.record("Expected socks5MissingPySocks")
+        } catch let err as ComputeBackendError {
+            #expect(err == .socks5MissingPySocks)
+        }
+        #expect(!FileManager.default.fileExists(atPath: invokedFlag.path))
+    }
+
+    // MARK: - 3. `colab new`: COLAB_CLI_ASSIGN_RETRIES=0, G4/H100 `--high-mem` Strip, Collision Guard, OAuth Kill
+
+    @Test("03. colab new enforces COLAB_CLI_ASSIGN_RETRIES=0, strips --high-mem for G4/H100, prevents session name collision, and SIGKILLs non-interactive OAuth")
+    func allocateSessionHardeningAndOAuthKill() async throws {
+        let dir = try makeTempDir("alloc-hard")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let auditFile = dir.appendingPathComponent("alloc-audit.jsonl")
+        let oauthTriggerFile = dir.appendingPathComponent("trigger-oauth.flag")
+        let grandchildPIDFile = dir.appendingPathComponent("grandchild.pid")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode(["google-colab-cli::oauth_token": tokenA]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, os, subprocess, sys, time
+
+            args = sys.argv[1:]
+            if os.path.exists("\(oauthTriggerFile.path)") and "new" in args:
+                p = subprocess.Popen(["/bin/sleep", "30"])
+                with open("\(grandchildPIDFile.path)", "w", encoding="utf-8") as fh:
+                    fh.write(str(p.pid))
+                sys.stderr.write("To authorize colab-cli, visit this URL in any browser:\\n")
+                sys.stderr.flush()
+                time.sleep(30)
+                sys.exit(0)
+
+            if "whoami" in args:
+                print("alloc@example.com")
+                sys.exit(0)
+
+            if "new" in args:
+                cfg_path = args[args.index("--config") + 1]
+                name = args[args.index("--name") + 1]
+                with open("\(auditFile.path)", "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps({
+                        "argv": args,
+                        "retries": os.environ.get("COLAB_CLI_ASSIGN_RETRIES")
+                    }) + "\\n")
+                ep = f"m-s-ep-{name}"
+                data = {"sessions": {}}
+                if os.path.exists(cfg_path):
+                    with open(cfg_path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                data.setdefault("sessions", {})[name] = {"name": name, "endpoint": ep}
+                with open(cfg_path, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+                print(json.dumps({"endpoint": ep, "name": name}))
+                sys.exit(0)
+
+            if "exec" in args:
+                print("HIMALAYA_VRAM_MIB:81920")
+                sys.exit(0)
+
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let acct = try #require(try await coordinator.adoptActiveKeyringAccount())
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        // 1. H100 with requestHighMem=true -> MUST NOT pass --high-mem, MUST inject COLAB_CLI_ASSIGN_RETRIES=0
+        let h100Res = try await runner.allocateSession(
+            request: ComputeAllocationRequest(
+                accountID: acct.id,
+                sessionName: "llm-run",
+                accelerator: .h100,
+                requestHighMem: true,
+                require80GB: false
+            )
+        )
+        #expect(h100Res.sessionName == "llm-run")
+        #expect(h100Res.isHighMem == false)
+        #expect(h100Res.measuredVRAMGB == 80.0)
+
+        // 2. G4 requesting same session name "llm-run" -> collision resolved to "llm-run-1", no --high-mem
+        let g4Res = try await runner.allocateSession(
+            request: ComputeAllocationRequest(
+                accountID: acct.id,
+                sessionName: "llm-run",
+                accelerator: .g4,
+                requestHighMem: true,
+                require80GB: false
+            )
+        )
+        #expect(g4Res.sessionName == "llm-run-1")
+        #expect(g4Res.isHighMem == false)
+
+        // 3. A100 with requestHighMem=true -> DOES pass --high-mem
+        let a100Res = try await runner.allocateSession(
+            request: ComputeAllocationRequest(
+                accountID: acct.id,
+                sessionName: "a100-run",
+                accelerator: .a100,
+                requestHighMem: true,
+                require80GB: true
+            )
+        )
+        #expect(a100Res.isHighMem == true)
+
+        let auditLines = String(decoding: try AtomicFileStore.readData(at: auditFile), as: UTF8.self)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+        #expect(auditLines.count == 3)
+        for (idx, line) in auditLines.enumerated() {
+            let obj = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
+            let argv = try #require(obj["argv"] as? [String])
+            #expect((obj["retries"] as? String) == "0")
+            if idx == 0 || idx == 1 {
+                #expect(!argv.contains("--high-mem"))
+            } else {
+                #expect(argv.contains("--high-mem"))
+            }
+        }
+
+        // 4. Non-interactive OAuth prompt during `colab new` -> immediate process-group SIGKILL
+        try AtomicFileStore.writeAtomically(Data("1".utf8), to: oauthTriggerFile, permissions: 0o600)
+        let t0 = ContinuousClock.now
+        do {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(
+                    accountID: acct.id,
+                    sessionName: "oauth-boom",
+                    accelerator: .t4,
+                    requestHighMem: false,
+                    require80GB: false
+                )
+            )
+            Issue.record("Expected oauthAuthorizationRequired")
+        } catch let err as ComputeBackendError {
+            #expect(err == .oauthAuthorizationRequired)
+        }
+        let elapsed = ContinuousClock.now - t0
+        #expect(elapsed < .seconds(4))
+        let gcText = try await waitForFile(grandchildPIDFile)
+        let gcPID = try #require(pid_t(gcText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(await waitUntilPIDDead(gcPID))
+    }
+
+    // MARK: - 4. Stop-Locks-Tunnel-First, Cross-Account/Unnamed `[?]` Unassign, and Timeout Unverified
+
+    @Test("04. stopAndVerifySession locks & terminates local SSH tunnel BEFORE unassign, supports cross-account [?] without slot switch, and returns verifiedStopped=false on timeout")
+    func stopLocksTunnelFirstAndVerifiesUnassigned() async throws {
+        let dir = try makeTempDir("stop-order")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let orderLog = dir.appendingPathComponent("order.log")
+        let keepAliveFlag = dir.appendingPathComponent("still-assigned.flag")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        // Fake colab_cli + google.oauth2/auth modules for real unassignEndpointBridge execution
+        let colabPkg = siteDir.appendingPathComponent("colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabPkg, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: colabPkg.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class Credentials:
+                def __init__(self, info):
+                    self.info = info
+                    self.expired = False
+                    self.refresh_token = info.get("refresh_token")
+                @classmethod
+                def from_authorized_user_info(cls, info):
+                    return cls(info)
+            class Request:
+                pass
+            class _Reqs:
+                class AuthorizedSession:
+                    def __init__(self, creds):
+                        self.creds = creds
+            requests = _Reqs()
+            """.utf8),
+            to: colabPkg.appendingPathComponent("auth.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import os, time
+
+            class Prod:
+                pass
+
+            class _Assign:
+                def __init__(self, endpoint):
+                    self.endpoint = endpoint
+
+            class Client:
+                def __init__(self, env, session):
+                    self.session = session
+
+                def unassign(self, endpoint):
+                    with open("\(orderLog.path)", "a", encoding="utf-8") as fh:
+                        fh.write(f"UNASSIGN:{endpoint}:{time.time():.6f}\\n")
+
+                def list_assignments(self):
+                    if os.path.exists("\(keepAliveFlag.path)"):
+                        return [_Assign("m-s-orphan-99")]
+                    return []
+            """.utf8),
+            to: colabPkg.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class _Store:
+                def list(self):
+                    return {}
+                def remove(self, name):
+                    pass
+            class _State:
+                config_path = None
+                store = _Store()
+            state = _State()
+            """.utf8),
+            to: colabPkg.appendingPathComponent("common.py"),
+            permissions: 0o600
+        )
+
+        // Seed Account A (active) and Account B (inactive)
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        let tokenB = #"{"token":"acc-B","refresh_token":"rt-B","client_id":"cid"}"#
+        let seeded: [String: String] = [
+            "google-colab-cli::oauth_token": tokenA,
+            "dev.himalaya.colab.slot::acct-A": tokenA,
+            "dev.himalaya.colab.slot::acct-B": tokenB
+        ]
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(seeded), to: keyringFile, permissions: 0o600)
+
+        let sshReadyFile = dir.appendingPathComponent("ssh-ready.flag")
+        let fakeSSH = dir.appendingPathComponent("fake-ssh")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import os, signal, sys, time
+            signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
+            def _on_term(_sig, _frame):
+                with open("\(orderLog.path)", "a", encoding="utf-8") as fh:
+                    fh.write(f"TUNNEL_EXIT:{time.time():.6f}\\n")
+                    fh.flush()
+                sys.exit(0)
+            signal.signal(signal.SIGTERM, _on_term)
+            with open("\(sshReadyFile.path)", "w", encoding="utf-8") as fh:
+                fh.write(str(os.getpid()))
+            while True:
+                time.sleep(0.05)
+            """,
+            at: fakeSSH
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import sys
+            if "whoami" in sys.argv:
+                print("alpha@example.com")
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        // Pre-seed accounts registry with acct-A (active) and acct-B (inactive)
+        let regJSON = """
+        {
+          "schemaVersion": 1,
+          "accounts": [
+            {"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false},
+            {"id":"acct-B","email":"beta@example.com","isActive":false,"isExpired":false}
+          ]
+        }
+        """
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            stopVerificationTimeout: .milliseconds(350),
+            stopVerificationPollInterval: .milliseconds(70),
+            tunnelStartupGracePeriod: .milliseconds(100),
+            logCenter: nil
+        )
+
+        // Open tunnel for endpoint m-s-orphan-99 on active account acct-A first
+        let freePort = try reserveFreeLoopbackPort()
+        let handle = try await runner.openLocalTunnel(
+            accountID: "acct-A",
+            sessionName: nil,
+            endpoint: "m-s-orphan-99",
+            localPort: freePort,
+            remotePort: 8000
+        )
+        let tunnelRecord = await runner.activeTunnelRecord(for: "m-s-orphan-99")
+        #expect(tunnelRecord?.pid == handle.tunnelPID)
+        #expect(tunnelRecord?.identitySnapshot != nil)
+        let sshPIDText = try await waitForFile(sshReadyFile)
+        let sshChildPID = try #require(pid_t(sshPIDText.trimmingCharacters(in: .whitespacesAndNewlines)))
+        #expect(kill(sshChildPID, 0) == 0)
+
+        // Keep assignment stuck so verification times out -> MUST return verifiedStopped == false
+        try AtomicFileStore.writeAtomically(Data("1".utf8), to: keepAliveFlag, permissions: 0o600)
+        let unverifiedRes = try await runner.stopAndVerifySession(
+            accountID: "acct-B",
+            endpoint: "m-s-orphan-99",
+            sessionName: nil,
+            saveToDrive: false
+        )
+        #expect(await waitUntilPIDDead(sshChildPID))
+        #expect(unverifiedRes.endpoint == "m-s-orphan-99")
+        #expect(unverifiedRes.verifiedStopped == false)
+        #expect(await runner.isTunnelLockedForShutdown(endpoint: "m-s-orphan-99") == true)
+        #expect(await runner.activeTunnelRecord(for: "m-s-orphan-99") == nil)
+
+        // Verify TUNNEL_EXIT occurred BEFORE UNASSIGN
+        let lines = String(decoding: try AtomicFileStore.readData(at: orderLog), as: UTF8.self)
+            .components(separatedBy: .newlines)
+            .filter { !$0.isEmpty }
+        let tunnelExitIdx = try #require(lines.firstIndex(where: { $0.hasPrefix("TUNNEL_EXIT:") }))
+        let unassignIdx = try #require(lines.firstIndex(where: { $0.hasPrefix("UNASSIGN:m-s-orphan-99:") }))
+        #expect(tunnelExitIdx < unassignIdx)
+
+        // Active global keyring slot MUST still be Account A (cross-account unassign did NOT switch active slot!)
+        let keyringAfter = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: keyringFile))
+        #expect(keyringAfter["google-colab-cli::oauth_token"] == tokenA)
+
+        // Re-opening locked tunnel MUST fail closed
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: nil,
+                endpoint: "m-s-orphan-99",
+                localPort: freePort,
+                remotePort: 8000
+            )
+            Issue.record("Expected locked tunnel open to fail closed")
+        } catch let err as ComputeBackendError {
+            #expect(err == .cancelled)
+        }
+
+        // Remove stuck flag -> retry stopAndVerifySession succeeds with verifiedStopped == true
+        try FileManager.default.removeItem(at: keepAliveFlag)
+        let verifiedRes = try await runner.stopAndVerifySession(
+            accountID: "acct-B",
+            endpoint: "m-s-orphan-99",
+            sessionName: nil,
+            saveToDrive: false
+        )
+        #expect(verifiedRes.verifiedStopped == true)
+    }
+
+    // MARK: - 5. Dual-Side Redaction on Success, Failure, AND Cancellation Paths
+
+    @Test("05. bootstrapWorkload injects remotePopSensitiveEnvPrelude and redacts history/*.jsonl on success, error, AND task cancellation")
+    func dualSideSecretRedactionAllPaths() async throws {
+        let dir = try makeTempDir("redact-paths")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let modeFile = dir.appendingPathComponent("exec-mode.txt")
+        let historyWrittenFlag = dir.appendingPathComponent("history-written.flag")
+        let capturedScriptFile = dir.appendingPathComponent("captured-script.py")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, os, sys, time
+
+            args = sys.argv[1:]
+            if "exec" in args:
+                sess = args[args.index("-s") + 1]
+                env_vals = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--env"]
+                script = args[-1]
+                with open("\(capturedScriptFile.path)", "w", encoding="utf-8") as fh:
+                    fh.write(script)
+
+                hist_dir = os.path.join(os.environ["HOME"], ".config", "colab-cli", "history")
+                os.makedirs(hist_dir, exist_ok=True)
+                hist_path = os.path.join(hist_dir, f"{sess}.jsonl")
+                # Simulate google-colab-cli writing raw, repr, single-JSON, and double-JSON escaped secrets
+                secret_val = env_vals[0].split("=", 1)[1] if env_vals else ""
+                inner_json = json.dumps({"env": secret_val, "repr": repr(secret_val)})
+                entry = {"raw": secret_val, "nested": inner_json}
+                with open(hist_path, "a", encoding="utf-8") as fh:
+                    fh.write(json.dumps(entry) + "\\n")
+                with open("\(historyWrittenFlag.path)", "w", encoding="utf-8") as fh:
+                    fh.write("1")
+
+                mode = "success"
+                if os.path.exists("\(modeFile.path)"):
+                    with open("\(modeFile.path)", "r", encoding="utf-8") as fh:
+                        mode = fh.read().strip()
+
+                if mode == "fail":
+                    sys.stderr.write("remote bootstrap failed\\n")
+                    sys.exit(1)
+                if mode == "hang":
+                    time.sleep(30)
+                    sys.exit(0)
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"pullingModel","fraction":0.5}')
+                sys.exit(0)
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let secretStore = ComputeSecretStore(paths: paths)
+        let secretToken = #"hf_TestSecret'With"Quotes\Slash99"#
+        try await secretStore.setToken(secretToken, for: .huggingFaceToken)
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: secretStore,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        let draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        let histURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "sess-redact")
+
+        // Path A: Success
+        try AtomicFileStore.writeAtomically(Data("success".utf8), to: modeFile, permissions: 0o600)
+        try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-redact", config: draft, onProgress: { _ in })
+        let capturedScript = String(decoding: try AtomicFileStore.readData(at: capturedScriptFile), as: UTF8.self)
+        #expect(capturedScript.contains(#"os.environ.pop("HF_TOKEN", None)"#))
+        let afterSuccess = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
+        #expect(afterSuccess.contains("[REDACTED]"))
+        #expect(!afterSuccess.contains("TestSecret"))
+
+        // Path B: Failure (exit 1)
+        try AtomicFileStore.writeAtomically(Data("fail".utf8), to: modeFile, permissions: 0o600)
+        do {
+            try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-redact", config: draft, onProgress: { _ in })
+            Issue.record("Expected bootstrap failure")
+        } catch {
+            // expected
+        }
+        let afterFail = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
+        #expect(!afterFail.contains("TestSecret"))
+
+        // Path C: Task cancellation while in-flight
+        try? FileManager.default.removeItem(at: historyWrittenFlag)
+        try AtomicFileStore.writeAtomically(Data("hang".utf8), to: modeFile, permissions: 0o600)
+        let cancelTask = Task {
+            try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-redact", config: draft, onProgress: { _ in })
+        }
+        _ = try await waitForFile(historyWrittenFlag)
+        cancelTask.cancel()
+        _ = try? await cancelTask.value
+        let afterCancel = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
+        #expect(!afterCancel.contains("TestSecret"))
+        var st = stat()
+        #expect(lstat(histURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+    }
+
+    // MARK: - 6. `shutdownLocalSubprocessesOnly` Never Stops Remote VMs
+
+    @Test("06. shutdownLocalSubprocessesOnly kills local SSH tunnel without issuing remote stop or unassign")
+    func shutdownLocalSubprocessesOnlyPreservesRemoteVM() async throws {
+        let dir = try makeTempDir("local-shutdown")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let remoteCallLog = dir.appendingPathComponent("remote-calls.log")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!/bin/sh
+            echo "$@" >> "\(remoteCallLog.path)"
+            exit 0
+            """,
+            at: fakeColab
+        )
+        let fakeSSH = dir.appendingPathComponent("fake-ssh")
+        try writeExecutable(
+            """
+            #!/bin/sh
+            sleep 30
+            """,
+            at: fakeSSH
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            tunnelStartupGracePeriod: .milliseconds(100),
+            logCenter: nil
+        )
+        let wiredService = LiveComputeBackendService(
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            logCenter: nil,
+            appSupportPaths: paths,
+            slotCoordinator: coordinator,
+            cliRunner: runner,
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv }
+        )
+
+        let freePort = try reserveFreeLoopbackPort()
+        let handle = try await wiredService.openLocalTunnel(
+            accountID: "acct-A",
+            sessionName: "live-vm",
+            endpoint: "m-s-billing-vm",
+            localPort: freePort,
+            remotePort: 8000
+        )
+        #expect(kill(handle.tunnelPID, 0) == 0)
+
+        await wiredService.shutdownLocalSubprocessesOnly()
+        #expect(await waitUntilPIDDead(handle.tunnelPID))
+        #expect(!FileManager.default.fileExists(atPath: remoteCallLog.path))
+    }
+
+    // MARK: - 7. HuggingFaceCatalogClient Proxy Enforcement & Explicit Unknown Degradation
+
+    @Test("07. HuggingFaceCatalogClient enforces fail-closed ProxyAwareHTTPClient route (allowFailover=false) and degrades explicitly to unknown on missing/error metadata")
+    func huggingFaceCatalogClientProxyAndDegradation() async throws {
+        let proxyConfig = ProxyConfig(
+            routingMode: .externalProxy,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 7897
+        )
+        let route = HuggingFaceCatalogClient.makeProxyRoute(for: proxyConfig)
+        #expect(route == .appProxy(proxyConfig, transport: .socks5))
+
+        // Verify underlying URLSessionConfiguration enforces allowFailover=false & waitsForConnectivity=false
+        let session = try ProxyAwareHTTPClient.makeEphemeralSession(
+            route: route,
+            allowedHosts: HuggingFaceCatalogClient.allowedHosts
+        )
+        defer { session.invalidateAndCancel() }
+        #expect(session.configuration.waitsForConnectivity == false)
+        #expect(session.configuration.proxyConfigurations.count == 1)
+        #expect(session.configuration.proxyConfigurations.first?.allowFailover == false)
+        #expect(session.configuration.proxyConfigurations.first?.excludedDomains.isEmpty == true)
+
+        // Complete GGUF + config.json -> parsed exact weights + KV cache
+        let capturedRoutes = OSAllocatedUnfairLock<[HTTPProxyRoute]>(initialState: [])
+        let completeClient = HuggingFaceCatalogClient(
+            httpTransport: { request, reqRoute, hosts, _, _ in
+                capturedRoutes.withLock { $0.append(reqRoute) }
+                #expect(hosts == ["huggingface.co"])
+                let urlStr = request.url?.absoluteString ?? ""
+                if urlStr.contains("/api/models/") {
+                    let body = """
+                    {
+                      "gated": "auto",
+                      "siblings": [
+                        {"rfilename": "model-Q8_0.gguf", "size": 34359738368},
+                        {"rfilename": "model-Q6_K.gguf", "size": 25769803776},
+                        {"rfilename": "model-Q4_K_M-00001-of-00002.gguf", "lfs": {"size": 10737418240}},
+                        {"rfilename": "model-Q4_K_M-00002-of-00002.gguf", "lfs": {"size": 10737418240}}
+                      ]
+                    }
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+                } else {
+                    let cfg = """
+                    {
+                      "num_hidden_layers": 32,
+                      "hidden_size": 4096,
+                      "num_attention_heads": 32,
+                      "num_key_value_heads": 8,
+                      "max_position_embeddings": 8192
+                    }
+                    """
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(cfg.utf8))
+                }
+            }
+        )
+        let meta = await completeClient.fetchModelMetadata(
+            repoID: "Qwen/Qwen3-32B-GGUF",
+            proxyConfig: proxyConfig,
+            hfToken: "hf_dummy"
+        )
+        #expect(meta.isGated == true)
+        #expect(meta.weightsGBByQuant?[.q8_0] == 32.0)
+        #expect(meta.weightsGBByQuant?[.q6_K] == 24.0)
+        #expect(meta.weightsGBByQuant?[.q4_K_M] == 20.0)
+        #expect((meta.kvCacheGB ?? 0) > 0)
+        #expect(capturedRoutes.withLock { $0.allSatisfy { $0 == .appProxy(proxyConfig, transport: .socks5) } })
+
+        // Missing config.json KV fields -> MUST degrade explicitly to nil (never guess)
+        let incompleteClient = HuggingFaceCatalogClient(
+            httpTransport: { request, _, _, _, _ in
+                if (request.url?.absoluteString ?? "").contains("/api/models/") {
+                    let body = #"{"gated":false,"siblings":[{"rfilename":"model-Q8_0.gguf","size":10737418240}]}"#
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(body.utf8))
+                }
+                return HTTPByteResponse(statusCode: 404, etag: nil, data: Data())
+            }
+        )
+        let degraded = await incompleteClient.fetchModelMetadata(
+            repoID: "org/partial-model",
+            proxyConfig: proxyConfig
+        )
+        #expect(degraded.weightsGBByQuant == nil)
+        #expect(degraded.kvCacheGB == nil)
+
+        // Network error -> degrades explicitly to unknown without throwing or guessing
+        let failingClient = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                throw HTTPClientError.networkFailed("simulated proxy unreachable")
+            }
+        )
+        let failedMeta = await failingClient.fetchModelMetadata(
+            repoID: "org/offline-model",
+            proxyConfig: proxyConfig
+        )
+        #expect(failedMeta.weightsGBByQuant == nil)
+        #expect(failedMeta.kvCacheGB == nil)
+    }
+
+    // MARK: - 8. `LiveComputeBackendService.runCheckItem` All 7 Self-Checks + Optional `cfToken`
+
+    @Test("08. LiveComputeBackendService.runCheckItem covers all 7 diagnostic checks and returns .optionalUnset for unset cfToken")
+    func runCheckItemCoversAllSevenItems() async throws {
+        let dir = try makeTempDir("checks-7")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import json, sys
+            args = sys.argv[1:]
+            if "--version" in args:
+                print("0.8.2")
+            elif "usage" in args:
+                print(json.dumps({"balance_cu": 42.5, "usage_rate_cu_per_hour": 0.0, "active_assignments": 0}))
+            sys.exit(0)
+            """,
+            at: fakeColab
+        )
+
+        // Seed ed25519 keypair in isolated fakeHome/.ssh
+        let sshDir = fakeHome.appendingPathComponent(".ssh", isDirectory: true)
+        try FileManager.default.createDirectory(at: sshDir, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("PRIVATE".utf8), to: sshDir.appendingPathComponent("id_ed25519"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("ssh-ed25519 AAAA".utf8), to: sshDir.appendingPathComponent("id_ed25519.pub"), permissions: 0o600)
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let secretStore = ComputeSecretStore(paths: paths)
+        try await secretStore.setToken("hf_valid_token_123456", for: .huggingFaceToken)
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let proxyConfig = ProxyConfig(routingMode: .externalProxy, portMode: .mixed, host: "127.0.0.1", mixedPort: 7897)
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { proxyConfig },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: secretStore,
+            proxyConfigProvider: { proxyConfig },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let hfClient = HuggingFaceCatalogClient(
+            httpTransport: { _, _, _, _, _ in
+                HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"name":"tester"}"#.utf8))
+            }
+        )
+        let service = LiveComputeBackendService(
+            proxyConfigProvider: { proxyConfig },
+            logCenter: nil,
+            appSupportPaths: paths,
+            toolchainResolver: ColabToolchainResolver(
+                processRunner: { _, _, _, _ in SubprocessOutput(exitCode: 0, stdout: "", stderr: "") }
+            ),
+            secretStore: secretStore,
+            hfCatalogClient: hfClient,
+            slotCoordinator: coordinator,
+            cliRunner: runner,
+            proxyProber: { _ in
+                ProxyHealthReport(
+                    isHealthy: true,
+                    latencyMs: 5,
+                    socksReachable: true,
+                    httpReachable: true,
+                    httpsReachable: true
+                )
+            },
+            homeDirectoryURL: fakeHome,
+            baseEnvironmentProvider: { baseEnv },
+            customColabPath: fakeColab.path
+        )
+
+        // Verify all 7 items
+        #expect(await service.runCheckItem(.account, accountID: "acct-A", requiresPySocks: false) == .passed)
+        #expect(await service.runCheckItem(.hfToken, accountID: "acct-A", requiresPySocks: false) == .passed)
+        #expect(await service.runCheckItem(.cfToken, accountID: "acct-A", requiresPySocks: false) == .optionalUnset)
+        #expect(await service.runCheckItem(.sshKey, accountID: "acct-A", requiresPySocks: false) == .passed)
+        #expect(await service.runCheckItem(.proxy, accountID: "acct-A", requiresPySocks: false) == .passed)
+        #expect(await service.runCheckItem(.cliToolchain, accountID: "acct-A", requiresPySocks: false) == .passed)
+        #expect(await service.runCheckItem(.keyring, accountID: "acct-A", requiresPySocks: false) == .passed)
+
+        // Setting valid CF token flips .optionalUnset -> .passed; removing returns .optionalUnset
+        let savedCF = try await service.saveSecret(kind: .cloudflareTunnel, value: "eyJhIjoiMTIzNDU2Nzg5MDEyMzQ1Njc4OTAifQ==")
+        #expect(savedCF.isPresent == true)
+        #expect(await service.runCheckItem(.cfToken, accountID: "acct-A", requiresPySocks: false) == .passed)
+        try await service.removeSecret(kind: .cloudflareTunnel)
+        #expect(await service.runCheckItem(.cfToken, accountID: "acct-A", requiresPySocks: false) == .optionalUnset)
+
+        // Legacy token.json flips keyring check to .failed(.invalid)
+        let legacyURL = fakeHome.appendingPathComponent(".config/colab-cli/token.json")
+        try AtomicFileStore.writeAtomically(Data("{}".utf8), to: legacyURL, permissions: 0o600)
+        #expect(await service.runCheckItem(.keyring, accountID: "acct-A", requiresPySocks: false) == .failed(.invalid))
+    }
+}
