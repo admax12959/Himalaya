@@ -1,0 +1,2083 @@
+import AppKit
+import Foundation
+import HimalayaCore
+import HimalayaDesign
+import HimalayaInfra
+import SwiftUI
+
+// MARK: - Backend Factory Injection Point (1-Line Live Wiring after Phase 2B Merge)
+
+public enum ComputeBackendFactory {
+    /// Clean injection point for `HimalayaApp.swift`.
+    /// When Phase 2B (`LiveComputeBackendService`) is merged, swap the default closure to construct the live backend.
+    public static func makeDefaultService(
+        paths: AppSupportPaths,
+        proxyConfigProvider: @escaping @Sendable () async -> ProxyConfig
+    ) -> any ComputeBackendService {
+        _ = paths
+        _ = proxyConfigProvider
+        return PreviewComputeBackendService(simulatedDelayMs: 60)
+    }
+}
+
+// MARK: - Explicit View-Layer Auxiliary Enums (Zero Loose Booleans)
+
+public enum ComputeRoute: Equatable, Sendable {
+    case stage
+    case configCenter
+}
+
+public enum ComputeSheetPresentation: Identifiable, Equatable, Sendable {
+    case oauth(reauthorizingAccountID: String?)
+    case secretEditor(ComputeSecretKind)
+    case stopConfirmation
+    case unknownVRAMConfirmation
+    case switchAccount(ComputeAccountSummary)
+    case removeAccount(ComputeAccountSummary)
+
+    public var id: String {
+        switch self {
+        case .oauth(let acctID): return "oauth-\(acctID ?? "new")"
+        case .secretEditor(let kind): return "secret-\(kind.rawValue)"
+        case .stopConfirmation: return "stop-confirm"
+        case .unknownVRAMConfirmation: return "unknown-vram-confirm"
+        case .switchAccount(let acct): return "switch-\(acct.id)"
+        case .removeAccount(let acct): return "remove-\(acct.id)"
+        }
+    }
+}
+
+public enum ComputeOAuthDialogPhase: Equatable, Sendable {
+    case idle
+    case requestingURL
+    case awaitingCode(url: URL, sessionToken: String)
+    case submittingCode(url: URL)
+    case failed(message: String)
+}
+
+public enum ComputeFooterNotice: Equatable, Sendable {
+    case none
+    case cancelledNoCharge
+    case cancelledReattachDetached
+    case errorMessage(String)
+}
+
+public enum ComputeRenewalPhase: Equatable, Sendable {
+    case idle
+    case renewing
+    case confirmed
+}
+
+public enum ComputeSecretRemovePhase: Equatable, Sendable {
+    case idle
+    case confirming(ComputeSecretKind)
+}
+
+// MARK: - ComputeViewModel
+
+@MainActor
+@Observable
+public final class ComputeViewModel {
+    // MARK: Dependencies
+    public let proxyHub: ProxyHubViewModel
+    private let backend: any ComputeBackendService
+    private let paths: AppSupportPaths
+    private let logCenter: AppLogCenter
+    private let l10nProvider: @MainActor () -> L10n
+    private let enableIO: Bool
+    @ObservationIgnored private let persistenceQueue = FIFOPersistenceQueue(label: "com.himalaya.compute.history")
+
+    // MARK: Authoritative Phase 1 FSMs
+    public private(set) var pipelineMachine = ColabPipelineMachine()
+    public private(set) var tunnelMachine = ColabTunnelMachine()
+    public private(set) var driveConsentMachine = ColabDriveConsentMachine()
+    public private(set) var preflightCheckMachine = ComputePreflightCheckMachine()
+    public private(set) var orphanBannerMachine = OrphanInstancesBannerMachine()
+    public private(set) var stageUXMachine = ComputeStageUXMachine()
+
+    // MARK: Navigation & Sheet FSMs
+    public var activeRoute: ComputeRoute = .stage
+    public var selectedConfigPane: ComputeConfigPane = .account
+    public var activeSheet: ComputeSheetPresentation?
+    public var oauthPhase: ComputeOAuthDialogPhase = .idle
+    public var footerNotice: ComputeFooterNotice = .none
+    public var renewalPhase: ComputeRenewalPhase = .idle
+    public var secretRemovePhase: ComputeSecretRemovePhase = .idle
+
+    // MARK: Draft & Persisted Domain State
+    public var draftConfig: ComputeDraftConfig = ComputeDraftConfig.defaultConfig(for: .llm) {
+        didSet {
+            guard !isRestoringPersistedState, draftConfig != oldValue else { return }
+            schedulePersistState()
+        }
+    }
+    public var guardsConfig: ComputeGuardsConfig = ComputeGuardsConfig() {
+        didSet {
+            guard !isRestoringPersistedState, guardsConfig != oldValue else { return }
+            schedulePersistState()
+        }
+    }
+    public private(set) var accounts: [ComputeAccountSummary] = []
+    public private(set) var usageSnapshot: ComputeUsageSnapshot?
+    public private(set) var externalSessionsByEndpoint: [String: ColabServerSession] = [:]
+    public private(set) var detachedManagedEndpoints: Set<String> = []
+    public private(set) var recentRuns: [ComputeRunHistoryEntry] = []
+    public private(set) var secretMetadata: [ComputeSecretKind: ComputeSecretMetadata] = [:]
+    public private(set) var toolchainReport: ComputeToolchainReport?
+    public private(set) var customModelsByID: [String: ComputeModelSpec] = [:]
+
+    // MARK: Active Run Telemetry & Port Input Draft
+    public var portInputDraft: String = "8000"
+    public private(set) var activeSessionName: String?
+    public private(set) var pendingAllocationSessionName: String?
+    public private(set) var activeMeasuredVRAMGB: Double?
+    public private(set) var activeAllocationAccelerator: ColabAccelerator?
+    public private(set) var activeTunnelHandle: ComputeTunnelHandle?
+    public private(set) var activePublicExposure: ComputePublicExposureHandle?
+    public private(set) var activeDriveChallenge: ComputeDriveMountChallenge?
+    public private(set) var workloadProgress: ComputeWorkloadProgress?
+    public private(set) var runStartedAt: Date?
+    public private(set) var billingStartedAt: Date?
+    public private(set) var watchdogDeadlineAt: Date?
+    public private(set) var lastSavedToDriveAt: Date?
+    public private(set) var liveElapsedSeconds: Int = 0
+    public private(set) var liveBilledCostCU: Double = 0.0
+    public private(set) var lastErrorDetails: String?
+    public private(set) var activeTakeoverOriginSession: ColabServerSession?
+
+    // MARK: Managed Background Tasks (Cancelled Cleanly on Teardown)
+    @ObservationIgnored private var activePipelineTask: Task<Void, Never>?
+    @ObservationIgnored private var activeCheckTask: Task<Void, Never>?
+    @ObservationIgnored private var meterTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var driveCountdownTask: Task<Void, Never>?
+    @ObservationIgnored private var popoverTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var balanceHoverTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var spinnerTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var hitstopTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var receiptTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var readyConfirmTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var portDebounceTask: Task<Void, Never>?
+    @ObservationIgnored private var renewalConfirmTask: Task<Void, Never>?
+    @ObservationIgnored private var orphanRowTimers: [String: Task<Void, Never>] = [:]
+    @ObservationIgnored private var orphanBulkTimer: Task<Void, Never>?
+    @ObservationIgnored private var orphanSettledTimer: Task<Void, Never>?
+    @ObservationIgnored private var lastProgressEmitUptimeNs: UInt64 = 0
+    @ObservationIgnored private var hasBootstrappedOnce = false
+    @ObservationIgnored private var isRestoringPersistedState = false
+    @ObservationIgnored private var managedSessionCacheByEndpoint: [String: ColabServerSession] = [:]
+
+    public init(
+        proxyHub: ProxyHubViewModel,
+        backend: any ComputeBackendService,
+        paths: AppSupportPaths = AppSupportPaths(),
+        logCenter: AppLogCenter = .shared,
+        enableIO: Bool = true,
+        l10nProvider: @escaping @MainActor () -> L10n = { L10n(.system) },
+        initialRecentRuns: [ComputeRunHistoryEntry] = []
+    ) {
+        self.proxyHub = proxyHub
+        self.backend = backend
+        self.paths = paths
+        self.logCenter = logCenter
+        self.enableIO = enableIO
+        self.l10nProvider = l10nProvider
+        self.recentRuns = initialRecentRuns
+        self.portInputDraft = String(draftConfig.localPort)
+    }
+
+    // MARK: - Derived Domain Projections (Pure Computed Properties)
+
+    public var activeAccount: ComputeAccountSummary? {
+        accounts.first(where: \.isActive) ?? accounts.first
+    }
+
+    public var hasHFToken: Bool {
+        secretMetadata[.huggingFace]?.isPresent == true
+    }
+
+    public var hasCFToken: Bool {
+        secretMetadata[.cloudflareTunnel]?.isPresent == true
+    }
+
+    public var currentModelSpec: ComputeModelSpec? {
+        if let customRepo = draftConfig.customModelRepoID, !customRepo.isEmpty {
+            return customModelsByID[customRepo] ?? ComputeModelSpec(
+                id: customRepo,
+                recipe: draftConfig.recipe,
+                displayName: customRepo,
+                hfRepoID: customRepo,
+                requiresHFToken: false,
+                weightsGBByQuant: nil,
+                kvCacheGB: nil
+            )
+        }
+        return ComputeModelCatalog.model(id: draftConfig.modelID)
+    }
+
+    public var currentVRAMEstimate: ComputeVRAMEstimate {
+        ComputeVRAMEstimator.estimate(
+            config: draftConfig,
+            model: currentModelSpec,
+            actualMeasuredVRAMGB: activeMeasuredVRAMGB
+        )
+    }
+
+    public var requiresPySocksForProxy: Bool {
+        proxyHub.config.routingMode == .externalProxy && proxyHub.config.portMode == .socks5Only
+    }
+
+    public var isNetworkOnlineForCompute: Bool {
+        switch proxyHub.config.routingMode {
+        case .direct:
+            return true
+        case .externalProxy:
+            if let health = proxyHub.probeState.report {
+                return health.isHealthy
+            }
+            return proxyHub.activeErrorMessage == nil
+        }
+    }
+
+    public var launchGateVerdict: ComputeLaunchGateVerdict {
+        // Fail-closed: before toolchainReport is probed, never assume CLI/PySocks/Keyring/SSH are ready.
+        let input = ComputeGateInput(
+            config: draftConfig,
+            model: currentModelSpec,
+            guards: guardsConfig,
+            activeAccount: activeAccount,
+            isNetworkOnline: isNetworkOnlineForCompute,
+            requiresPySocksForProxy: requiresPySocksForProxy,
+            hasPySocks: toolchainReport?.hasPySocks ?? false,
+            isCLIToolchainAvailable: toolchainReport?.isColabCLIReady ?? false,
+            isKeyringUnlocked: toolchainReport?.isKeyringAvailable ?? false,
+            sshKeyStatus: toolchainReport?.sshKeyStatus ?? .missing,
+            hasHFToken: hasHFToken
+        )
+        return ComputeLaunchGateEvaluator.evaluate(input)
+    }
+
+    public var hasConfigProblems: Bool {
+        if case .hasProblems = preflightCheckMachine.readinessSummary {
+            return true
+        }
+        if case .blocked(let reason) = launchGateVerdict {
+            switch reason {
+            case .cliToolchainUnavailable, .socks5MissingPySocks, .keyringLocked,
+                 .noActiveAccount, .accountExpired, .sshKeyUnsupported, .missingHFToken:
+                return true
+            case .networkOffline, .invalidPort, .balanceBelowFloor, .insufficientVRAM:
+                return false
+            }
+        }
+        return false
+    }
+
+    public var sidebarBadgeTone: StatusDotTone? {
+        switch pipelineMachine.state {
+        case .ready:
+            return .green
+        case .recoveringTunnel:
+            return .amber
+        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling:
+            return .amber
+        case .idle, .receipt, .sessionLost, .failed:
+            if !orphanBannerMachine.endpoints.isEmpty || orphanBannerMachine.bannerPhase == .scanFailed {
+                return .amber
+            }
+            return nil
+        }
+    }
+
+    public var externalSessionsOrdered: [ColabServerSession] {
+        orphanBannerMachine.endpoints.compactMap { endpoint in
+            externalSessionsByEndpoint[endpoint] ?? ColabServerSession(
+                endpoint: endpoint,
+                sessionName: nil,
+                accelerator: activeAllocationAccelerator,
+                hardwareLabel: activeAllocationAccelerator?.cliFlagValue ?? "GPU",
+                isHighMem: false,
+                origin: .unnamedExternal,
+                estimatedCUPerHour: (activeAllocationAccelerator ?? .t4).estimatedCUPerHour,
+                ageMinutes: nil,
+                accountID: activeAccount?.id ?? ""
+            )
+        }
+    }
+
+    public var externalTotalCUPerHour: Double {
+        externalSessionsOrdered.reduce(0.0) { $0 + $1.estimatedCUPerHour }
+    }
+
+    public var effectiveAccessURLString: String {
+        let port = activeTunnelHandle?.localPort ?? draftConfig.localPort
+        let path = draftConfig.recipe.defaultEndpointPath
+        return "http://127.0.0.1:\(port)\(path)"
+    }
+
+    public var effectiveRemainingSeconds: Int? {
+        guard let deadline = watchdogDeadlineAt else { return nil }
+        return max(0, Int(deadline.timeIntervalSinceNow))
+    }
+
+    public var currentRateCUPerHour: Double {
+        (activeAllocationAccelerator ?? draftConfig.accelerator).estimatedCUPerHour
+    }
+
+    // MARK: - Bootstrap, Persistence & Refresh
+
+    private struct ComputePersistedState: Codable, Sendable {
+        var draftConfig: ComputeDraftConfig
+        var guardsConfig: ComputeGuardsConfig
+        var recentRuns: [ComputeRunHistoryEntry]
+    }
+
+    public func bootstrapIfNeeded() async {
+        guard !hasBootstrappedOnce else { return }
+        hasBootstrappedOnce = true
+        loadPersistedStateIfEnabled()
+        await refreshEnvironmentSnapshot()
+    }
+
+    private func loadPersistedStateIfEnabled() {
+        guard enableIO else { return }
+        let fileURL = paths.computeHistoryFileURL
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let loaded = try AtomicFileStore.readJSON(ComputePersistedState.self, from: fileURL)
+            isRestoringPersistedState = true
+            draftConfig = loaded.draftConfig
+            guardsConfig = loaded.guardsConfig
+            recentRuns = Array(loaded.recentRuns.prefix(12))
+            portInputDraft = String(draftConfig.localPort)
+            isRestoringPersistedState = false
+        } catch {
+            isRestoringPersistedState = false
+            logCompute(.warning, "Failed to load persisted compute state: \(error)")
+        }
+    }
+
+    private func schedulePersistState() {
+        guard enableIO else { return }
+        let snapshot = ComputePersistedState(
+            draftConfig: draftConfig,
+            guardsConfig: guardsConfig,
+            recentRuns: Array(recentRuns.prefix(12))
+        )
+        let targetPaths = paths
+        let historyURL = paths.computeHistoryFileURL
+        persistenceQueue.enqueue {
+            try? targetPaths.ensureBaseDirectories()
+            try? AtomicFileStore.writeJSON(snapshot, to: historyURL, permissions: 0o600)
+        }
+    }
+
+    public func flushPersistenceForTesting() async {
+        await persistenceQueue.flush()
+    }
+
+    public func adoptExistingKeyringAccount() {
+        Task { [weak self] in
+            guard let self else { return }
+            if let adopted = try? await self.backend.adoptActiveKeyringAccount() {
+                self.accounts = (try? await self.backend.listAccounts()) ?? [adopted]
+                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
+                HimalayaHaptics.success()
+                await self.refreshUsageAndSessions(for: adopted.id)
+            }
+        }
+    }
+
+    public func refreshEnvironmentSnapshot() async {
+        do {
+            var loadedAccounts = try await backend.listAccounts()
+            if loadedAccounts.isEmpty,
+               let adopted = try? await backend.adoptActiveKeyringAccount()
+            {
+                loadedAccounts = (try? await backend.listAccounts()) ?? [adopted]
+            }
+            accounts = loadedAccounts
+            if let metaList = try? await backend.loadSecretMetadata() {
+                var map: [ComputeSecretKind: ComputeSecretMetadata] = [:]
+                for item in metaList {
+                    map[item.kind] = item
+                }
+                secretMetadata = map
+            }
+            toolchainReport = try? await backend.inspectToolchain(requiresPySocks: requiresPySocksForProxy)
+            preflightCheckMachine = ComputePreflightCheckMachine(hasCloudflareToken: hasCFToken)
+
+            if let active = activeAccount {
+                await refreshUsageAndSessions(for: active.id)
+            } else {
+                applyOrphanEffects(orphanBannerMachine.transition(.accountSignedOut))
+            }
+        } catch {
+            logCompute(.warning, "Failed to refresh compute environment: \(error)")
+        }
+    }
+
+    public func refreshUsageAndSessions(for accountID: String) async {
+        if let usage = try? await backend.fetchUsage(accountID: accountID) {
+            usageSnapshot = usage
+            if let idx = accounts.firstIndex(where: { $0.id == accountID }) {
+                accounts[idx].lastKnownBalanceCU = usage.balanceCU
+                accounts[idx].lastSyncedAt = usage.fetchedAt
+            }
+        }
+
+        do {
+            let sessions = try await backend.listServerSessions(accountID: accountID)
+            for session in sessions where session.origin == .managedByHimalaya {
+                managedSessionCacheByEndpoint[session.endpoint] = session
+            }
+
+            // App restart recovery: if idle and a Himalaya-managed session is still alive (not detached by user),
+            // exclude it from external banner and seamlessly reattach via `.appRestartRecovery`.
+            var recoveredManagedSession: ColabServerSession?
+            if pipelineMachine.state == .idle {
+                recoveredManagedSession = sessions.first {
+                    $0.origin == .managedByHimalaya && !detachedManagedEndpoints.contains($0.endpoint)
+                }
+            }
+
+            let excludedEndpoint = recoveredManagedSession?.endpoint ?? pipelineMachine.activeEndpoint
+            let externals = sessions.filter { $0.endpoint != excludedEndpoint }
+            var map: [String: ColabServerSession] = [:]
+            for session in externals {
+                map[session.endpoint] = session
+            }
+            externalSessionsByEndpoint = map
+            let effects = orphanBannerMachine.transition(.sessionsRefreshed(endpoints: externals.map(\.endpoint)))
+            applyOrphanEffects(effects)
+
+            if let managed = recoveredManagedSession {
+                activeSessionName = managed.sessionName
+                activeAllocationAccelerator = managed.accelerator ?? draftConfig.accelerator
+                let reattachEffects = pipelineMachine.transition(
+                    .startReattach(endpoint: managed.endpoint, origin: .appRestartRecovery)
+                )
+                applyPipelineEffects(reattachEffects)
+            }
+        } catch {
+            let effects = orphanBannerMachine.transition(.scanFailed)
+            applyOrphanEffects(effects)
+            logCompute(.warning, "External session scan failed (fail-closed): \(error)")
+        }
+    }
+
+    // MARK: - Draft Editing (Optimistic Local Preferences)
+
+    public var selectedRecipe: ComputeRecipe {
+        get { draftConfig.recipe }
+        set {
+            guard newValue != draftConfig.recipe else { return }
+            selectRecipe(newValue)
+        }
+    }
+
+    public func selectRecipe(_ recipe: ComputeRecipe) {
+        guard !pipelineMachine.isBusy else { return }
+        HimalayaHaptics.snap()
+        draftConfig = ComputeDraftConfig.defaultConfig(for: recipe, guards: guardsConfig)
+        portInputDraft = String(draftConfig.localPort)
+        footerNotice = .none
+    }
+
+    public func selectAccelerator(_ gpu: ColabAccelerator) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.accelerator = gpu
+        if !gpu.supports80GBStrictFilter {
+            draftConfig.require80GB = false
+        }
+        if !gpu.supportsHighMem {
+            draftConfig.requestHighMem = false
+        }
+        footerNotice = .none
+    }
+
+    public func setRequire80GB(_ enabled: Bool) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.require80GB = draftConfig.accelerator.supports80GBStrictFilter && enabled
+    }
+
+    public func setRequestHighMem(_ enabled: Bool) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.requestHighMem = draftConfig.accelerator.effectiveHighMemFlag(requested: enabled)
+    }
+
+    public func setMountDrive(_ enabled: Bool) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.mountDrive = enabled
+        if !enabled {
+            draftConfig.saveBeforeShutdown = false
+        }
+    }
+
+    public func selectBuiltInModel(_ model: ComputeModelSpec) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.modelID = model.id
+        draftConfig.customModelRepoID = nil
+        footerNotice = .none
+    }
+
+    public func selectCustomModelRepo(_ repoID: String) {
+        guard !pipelineMachine.isBusy else { return }
+        let trimmed = repoID.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        draftConfig.customModelRepoID = trimmed
+        footerNotice = .none
+        Task {
+            if let fetched = try? await backend.fetchHFModelMetadata(repoID: trimmed) {
+                customModelsByID[trimmed] = ComputeModelSpec(
+                    id: trimmed,
+                    recipe: draftConfig.recipe,
+                    displayName: trimmed,
+                    hfRepoID: trimmed,
+                    requiresHFToken: fetched.isGated,
+                    weightsGBByQuant: fetched.weightsGBByQuant,
+                    kvCacheGB: fetched.kvCacheGB
+                )
+            }
+        }
+    }
+
+    public func selectQuantization(_ preset: QuantizationPreset) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.quantization = preset
+    }
+
+    public func updatePortInputDraft(_ raw: String) {
+        portInputDraft = raw
+        portDebounceTask?.cancel()
+        portDebounceTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(ComputeStageUXMachine.portInputDebounceMs))
+            guard !Task.isCancelled, let self else { return }
+            self.commitPortDraft()
+        }
+    }
+
+    public func commitPortDraft() {
+        let trimmed = portInputDraft.trimmingCharacters(in: .whitespacesAndNewlines)
+        if let parsed = Int(trimmed) {
+            draftConfig.localPort = parsed
+        } else {
+            draftConfig.localPort = 0
+        }
+    }
+
+    public func setCloudflareEnabled(_ enabled: Bool) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.enableCloudflareTunnel = enabled
+    }
+
+    public func setCloudflareExposureMinutes(_ minutes: Int) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.cloudflareExposureMinutes = minutes
+    }
+
+    public func setIdleShutdownMinutes(_ minutes: Int) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.idleShutdownMinutes = minutes
+    }
+
+    public func setSaveBeforeShutdown(_ enabled: Bool) {
+        guard !pipelineMachine.isBusy else { return }
+        draftConfig.saveBeforeShutdown = draftConfig.mountDrive && enabled
+    }
+
+    public func loadRecentRun(_ entry: ComputeRunHistoryEntry) {
+        guard !pipelineMachine.isBusy, entry.canLoadIntoComposer else { return }
+        HimalayaHaptics.tap()
+        draftConfig = entry.draftSnapshot
+        portInputDraft = String(entry.draftSnapshot.localPort)
+        footerNotice = .none
+        sendUXEvent(.triggerPresetLoadedFlash)
+    }
+
+    // MARK: - Primary Launch, Cancel, Stop & Reattach Lifecycle
+
+    public func requestStartRun(confirmUnknownVRAM: Bool = false) {
+        guard !pipelineMachine.isBusy else { return }
+        commitPortDraft()
+        switch launchGateVerdict {
+        case .blocked:
+            return
+        case .requiresUnknownVRAMConfirmation where !confirmUnknownVRAM:
+            activeSheet = .unknownVRAMConfirmation
+            return
+        case .ready, .requiresUnknownVRAMConfirmation:
+            break
+        }
+
+        footerNotice = .none
+        lastErrorDetails = nil
+        activeMeasuredVRAMGB = nil
+        activeAllocationAccelerator = nil
+        activeTunnelHandle = nil
+        activePublicExposure = nil
+        activeDriveChallenge = nil
+        workloadProgress = nil
+        activeTakeoverOriginSession = nil
+        runStartedAt = Date()
+        billingStartedAt = nil
+        watchdogDeadlineAt = nil
+        lastSavedToDriveAt = nil
+        liveElapsedSeconds = 0
+        liveBilledCostCU = 0.0
+
+        sendUXEvent(.closePopover)
+        sendUXEvent(.asyncWorkStarted)
+        let effects = pipelineMachine.transition(.startNewRun)
+        applyPipelineEffects(effects)
+    }
+
+    public func requestCancelActiveRun() {
+        guard pipelineMachine.isStarting else { return }
+        HimalayaHaptics.tap()
+        activePipelineTask?.cancel()
+        stopDriveCountdown()
+        let effects = pipelineMachine.transition(.requestCancel)
+        applyPipelineEffects(effects)
+    }
+
+    public func presentStopConfirmation() {
+        guard pipelineMachine.isRunning else { return }
+        activeSheet = .stopConfirmation
+    }
+
+    public func confirmWindDownStop(reason: ColabWindDownReason = .manualStop) {
+        activeSheet = nil
+        guard pipelineMachine.isRunning else { return }
+        HimalayaHaptics.tap()
+        let saveToDrive = draftConfig.effectiveSaveBeforeShutdown && driveConsentMachine.state == .mounted
+        let effects = pipelineMachine.transition(.requestWindDown(reason: reason, saveToDrive: saveToDrive))
+        applyPipelineEffects(effects)
+    }
+
+    public func resetFromTerminalState() {
+        let effects = pipelineMachine.transition(.resetToIdle)
+        applyPipelineEffects(effects)
+        footerNotice = .none
+        lastErrorDetails = nil
+        stopMeterTimer()
+        sendUXEvent(.asyncWorkFinished)
+    }
+
+    public func rerunAfterSessionLost() {
+        resetFromTerminalState()
+        requestStartRun()
+    }
+
+    public func triggerManualTunnelReconnect() {
+        guard case .ready(let runID, _, _) = pipelineMachine.state else { return }
+        let effects = pipelineMachine.transition(.tunnelDropped(runID: runID, manual: true))
+        applyPipelineEffects(effects)
+    }
+
+    public func simulateTunnelDropForActiveRun(manual: Bool = false) {
+        let runID = pipelineMachine.activeRunID
+        guard runID != 0 else { return }
+        let effects = pipelineMachine.transition(.tunnelDropped(runID: runID, manual: manual))
+        applyPipelineEffects(effects)
+    }
+
+    public func extendActiveSessionWatchdog() {
+        guard pipelineMachine.isRunning,
+              let accountID = activeAccount?.id,
+              let sessionName = activeSessionName,
+              renewalPhase != .renewing
+        else { return }
+        renewalPhase = .renewing
+        let expectedRunID = pipelineMachine.activeRunID
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.backend.extendWatchdogDeadline(
+                    accountID: accountID,
+                    sessionName: sessionName,
+                    additionalSeconds: 7200
+                )
+                guard self.pipelineMachine.activeRunID == expectedRunID else { return }
+                let base = self.watchdogDeadlineAt ?? Date()
+                self.watchdogDeadlineAt = base.addingTimeInterval(7200)
+                self.renewalPhase = .confirmed
+                HimalayaHaptics.success()
+                self.renewalConfirmTask?.cancel()
+                self.renewalConfirmTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(1600))
+                    guard !Task.isCancelled, let self else { return }
+                    self.renewalPhase = .idle
+                }
+            } catch {
+                self.renewalPhase = .idle
+            }
+        }
+    }
+
+    public func closeActivePublicExposure() {
+        guard let accountID = activeAccount?.id,
+              let sessionName = activeSessionName
+        else { return }
+        let tunnelEffects = tunnelMachine.transition(.closeCloudflare)
+        applyTunnelEffects(tunnelEffects)
+        activePublicExposure = nil
+        Task { [backend] in
+            await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+        }
+    }
+
+    // MARK: - Drive Consent User Actions
+
+    public func openDriveAuthorizationURL() {
+        guard let url = activeDriveChallenge?.authorizationURL else { return }
+        NSWorkspace.shared.open(url)
+    }
+
+    public func confirmDriveConsentAuthorized() {
+        let effects = driveConsentMachine.transition(.userConfirmedConsent)
+        applyDriveConsentEffects(effects)
+    }
+
+    public func renewDriveConsentLink() {
+        let effects = driveConsentMachine.transition(.renewAuthLink)
+        applyDriveConsentEffects(effects)
+    }
+
+    public func skipDriveConsentAndContinue() {
+        let effects = driveConsentMachine.transition(.skipDrive)
+        applyDriveConsentEffects(effects)
+    }
+
+    // MARK: - External Billing Banner Actions
+
+    public func toggleExternalBannerExpanded() {
+        applyOrphanEffects(orphanBannerMachine.transition(.toggleExpanded))
+    }
+
+    public func retryExternalSessionScan() {
+        guard let accountID = activeAccount?.id else { return }
+        Task { [weak self] in
+            await self?.refreshUsageAndSessions(for: accountID)
+        }
+    }
+
+    public func handleExternalStopButton(endpoint: String) {
+        let phase = orphanBannerMachine.rowPhase(for: endpoint)
+        switch phase {
+        case .idle:
+            applyOrphanEffects(orphanBannerMachine.transition(.armStop(endpoint: endpoint)))
+        case .confirmingStop:
+            applyOrphanEffects(orphanBannerMachine.transition(.confirmStop(endpoint: endpoint)))
+        case .unverifiedStop:
+            applyOrphanEffects(orphanBannerMachine.transition(.retryStop(endpoint: endpoint)))
+        default:
+            break
+        }
+    }
+
+    public func handleExternalStopAllButton() {
+        if orphanBannerMachine.bulkStop.isConfirming {
+            applyOrphanEffects(orphanBannerMachine.transition(.confirmStopAll))
+        } else {
+            applyOrphanEffects(orphanBannerMachine.transition(.armStopAll))
+        }
+    }
+
+    public func requestTakeoverExternalSession(endpoint: String) {
+        let effects = orphanBannerMachine.transition(
+            .requestAttach(endpoint: endpoint, pipelineBusy: pipelineMachine.isBusy)
+        )
+        applyOrphanEffects(effects)
+    }
+
+    // MARK: - Config Center & Credentials Actions
+
+    public func openConfigCenter(pane: ComputeConfigPane? = nil) {
+        if let pane {
+            selectedConfigPane = pane
+        }
+        sendUXEvent(.closePopover)
+        sendUXEvent(.dismissBalanceHover)
+        activeRoute = .configCenter
+    }
+
+    public func returnToStageFromConfigCenter() {
+        activeRoute = .stage
+        secretRemovePhase = .idle
+    }
+
+    public func startCheckAllConfigItems() {
+        if preflightCheckMachine.isChecking {
+            let effects = preflightCheckMachine.transition(.cancelCheckAll)
+            applyCheckEffects(effects)
+            return
+        }
+        let effects = preflightCheckMachine.transition(.startCheckAll(hasCloudflareToken: hasCFToken))
+        applyCheckEffects(effects)
+    }
+
+    public func beginOAuthAccountFlow(reauthorizingAccountID: String? = nil) {
+        oauthPhase = .requestingURL
+        activeSheet = .oauth(reauthorizingAccountID: reauthorizingAccountID)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.backend.beginAccountAuthorization(
+                    reauthorizingAccountID: reauthorizingAccountID
+                )
+                self.oauthPhase = .awaitingCode(url: result.authorizationURL, sessionToken: result.sessionToken)
+            } catch {
+                self.oauthPhase = .failed(message: self.localizedBackendError(error))
+            }
+        }
+    }
+
+    public func submitOAuthAuthorizationCode(_ code: String, reauthorizingAccountID: String?) {
+        let trimmed = code.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let currentURL: URL = if case .awaitingCode(let url, _) = oauthPhase {
+            url
+        } else {
+            URL(string: "https://accounts.google.com")!
+        }
+        oauthPhase = .submittingCode(url: currentURL)
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let account = try await self.backend.completeAccountAuthorization(
+                    authorizationCode: trimmed,
+                    reauthorizingAccountID: reauthorizingAccountID
+                )
+                self.accounts = (try? await self.backend.listAccounts()) ?? [account]
+                self.oauthPhase = .idle
+                self.activeSheet = nil
+                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
+                HimalayaHaptics.success()
+                await self.refreshUsageAndSessions(for: account.id)
+            } catch {
+                self.oauthPhase = .failed(message: self.localizedBackendError(error))
+            }
+        }
+    }
+
+    public func cancelOAuthFlow() {
+        activeSheet = nil
+        oauthPhase = .idle
+        Task { [backend] in
+            await backend.cancelAccountAuthorization()
+        }
+    }
+
+    public func confirmSwitchAccount(_ account: ComputeAccountSummary) {
+        activeSheet = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.backend.switchActiveAccount(accountID: account.id)
+                self.accounts = (try? await self.backend.listAccounts()) ?? self.accounts
+                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
+                await self.refreshUsageAndSessions(for: account.id)
+                HimalayaHaptics.success()
+            } catch {
+                self.logCompute(.warning, "Switch account failed: \(error)")
+            }
+        }
+    }
+
+    public func confirmRemoveAccount(_ account: ComputeAccountSummary) {
+        activeSheet = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.backend.removeAccount(accountID: account.id)
+                self.accounts = (try? await self.backend.listAccounts()) ?? []
+                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
+                if let active = self.activeAccount {
+                    await self.refreshUsageAndSessions(for: active.id)
+                } else {
+                    self.applyOrphanEffects(self.orphanBannerMachine.transition(.accountSignedOut))
+                }
+            } catch {
+                self.logCompute(.warning, "Remove account failed: \(error)")
+            }
+        }
+    }
+
+    public func saveSecret(kind: ComputeSecretKind, value: String) {
+        activeSheet = nil
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                let meta = try await self.backend.saveSecret(kind: kind, value: value)
+                self.secretMetadata[kind] = meta
+                let checkItem: ComputeCheckItemID = (kind == .huggingFace) ? .hfToken : .cfToken
+                _ = self.preflightCheckMachine.transition(.invalidate(item: checkItem, hasCloudflareToken: self.hasCFToken))
+                HimalayaHaptics.success()
+            } catch {
+                self.logCompute(.warning, "Save secret failed: \(error)")
+            }
+        }
+    }
+
+    public func handleRemoveSecretTap(kind: ComputeSecretKind) {
+        if secretRemovePhase == .confirming(kind) {
+            secretRemovePhase = .idle
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    try await self.backend.removeSecret(kind: kind)
+                    self.secretMetadata[kind] = ComputeSecretMetadata(kind: kind, isPresent: false, maskedPreview: nil)
+                    let checkItem: ComputeCheckItemID = (kind == .huggingFace) ? .hfToken : .cfToken
+                    _ = self.preflightCheckMachine.transition(.invalidate(item: checkItem, hasCloudflareToken: self.hasCFToken))
+                } catch {
+                    self.logCompute(.warning, "Remove secret failed: \(error)")
+                }
+            }
+        } else {
+            secretRemovePhase = .confirming(kind)
+        }
+    }
+
+    public func ensureEd25519SSHKey(regenerate: Bool) {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                _ = try await self.backend.ensureEd25519SSHKey(regenerate: regenerate)
+                self.toolchainReport = try? await self.backend.inspectToolchain(requiresPySocks: self.requiresPySocksForProxy)
+                _ = self.preflightCheckMachine.transition(.invalidate(item: .sshKey, hasCloudflareToken: self.hasCFToken))
+                HimalayaHaptics.success()
+            } catch {
+                self.logCompute(.warning, "SSH key setup failed: \(error)")
+            }
+        }
+    }
+
+    // MARK: - Clipboard & Copy Confirmations
+
+    public func copyAccessAddress() {
+        copyToPasteboard(effectiveAccessURLString)
+        sendUXEvent(.triggerCopiedConfirmation)
+        HimalayaHaptics.tap()
+    }
+
+    public func copyCurlCommand() {
+        let modelName = currentModelSpec?.displayName ?? draftConfig.modelID
+        let curl = """
+        curl \(effectiveAccessURLString)/chat/completions \\
+          -H "Content-Type: application/json" \\
+          -d '{"model":"\(modelName)","messages":[{"role":"user","content":"Hello"}]}'
+        """
+        copyToPasteboard(curl)
+        HimalayaToastCenter.shared.show(l10nProvider().copiedToast, tone: .success, deduplicationKey: "compute.copy.curl")
+        HimalayaHaptics.tap()
+    }
+
+    public func copyPublicExposureURL() {
+        guard let url = activePublicExposure?.publicURL else { return }
+        copyToPasteboard(url.absoluteString)
+        HimalayaToastCenter.shared.show(l10nProvider().copiedToast, tone: .success, deduplicationKey: "compute.copy.public")
+        HimalayaHaptics.tap()
+    }
+
+    public func copyConfigurationSummary() {
+        let modelName = currentModelSpec?.displayName ?? draftConfig.modelID
+        let summary = "Recipe=\(draftConfig.recipe.rawValue) GPU=\(draftConfig.accelerator.cliFlagValue) Require80GB=\(draftConfig.effectiveRequire80GB) Drive=\(draftConfig.mountDrive) Model=\(modelName) Quant=\(draftConfig.quantization.rawValue) Port=\(draftConfig.localPort) Idle=\(draftConfig.idleShutdownMinutes)m"
+        copyToPasteboard(summary)
+        HimalayaToastCenter.shared.show(
+            l10nProvider().computeSummaryCopiedToast,
+            tone: .success,
+            deduplicationKey: "compute.copy.summary"
+        )
+        HimalayaHaptics.tap()
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(text, forType: .string)
+    }
+
+    // MARK: - Keyboard Shortcuts (IME-Safe via HimalayaKeyboardSafety)
+
+    @discardableResult
+    public func handleCommandReturn() -> Bool {
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(),
+              activeRoute == .stage,
+              activeSheet == nil,
+              !pipelineMachine.isBusy
+        else {
+            return false
+        }
+        requestStartRun()
+        return true
+    }
+
+    @discardableResult
+    public func handleEscape() -> Bool {
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent() else { return false }
+        if activeSheet != nil {
+            if case .oauth = activeSheet {
+                cancelOAuthFlow()
+            } else {
+                activeSheet = nil
+            }
+            return true
+        }
+        if stageUXMachine.popoverPhase.isVisible {
+            sendUXEvent(.closePopover)
+            return true
+        }
+        if activeRoute == .configCenter {
+            returnToStageFromConfigCenter()
+            return true
+        }
+        if pipelineMachine.isStarting {
+            requestCancelActiveRun()
+            return true
+        }
+        return false
+    }
+
+    @discardableResult
+    public func handleOpenConfigShortcut() -> Bool {
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(),
+              activeSheet == nil,
+              activeRoute == .stage
+        else {
+            return false
+        }
+        openConfigCenter()
+        return true
+    }
+
+    // MARK: - Stage UX Machine Forwarding
+
+    public func updateContentWidth(_ width: CGFloat) {
+        let zone = ComputeWidthZone.classify(Double(width))
+        sendUXEvent(.widthZoneChanged(zone))
+    }
+
+    public func sendUXEvent(_ event: ComputeStageUXMachine.Event) {
+        let effects = stageUXMachine.transition(event)
+        applyUXEffects(effects)
+    }
+
+    // MARK: - Host App Termination (Red Line 5: ONLY close local tunnels, NEVER stop remote VM)
+
+    public func handleApplicationWillTerminate() {
+        cancelAllLocalTasks()
+        let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
+        let backendRef = backend
+        if let endpointToClose {
+            Task.detached {
+                await backendRef.closeLocalTunnel(endpoint: endpointToClose)
+            }
+        }
+    }
+
+    /// Async termination entry point that strictly shuts down local SSH tunnels and local helper tasks.
+    /// NEVER calls `stopAndVerifySession` or kills remote billing VMs.
+    public func shutdownLocalSubprocessesOnAppTerminate() async {
+        cancelAllLocalTasks()
+        let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
+        _ = tunnelMachine.transition(.lockForShutdown)
+        if let endpointToClose {
+            await backend.closeLocalTunnel(endpoint: endpointToClose)
+        }
+        if let accountID = activeAccount?.id, let sessionName = activeSessionName, activePublicExposure != nil {
+            await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+        }
+        logCompute(.info, "Closed local compute tunnels on app termination (remote VMs left untouched)")
+    }
+
+    private func cancelAllLocalTasks() {
+        activePipelineTask?.cancel()
+        activeCheckTask?.cancel()
+        meterTimerTask?.cancel()
+        driveCountdownTask?.cancel()
+        popoverTimerTask?.cancel()
+        balanceHoverTimerTask?.cancel()
+        spinnerTimerTask?.cancel()
+        hitstopTimerTask?.cancel()
+        receiptTimerTask?.cancel()
+        readyConfirmTimerTask?.cancel()
+        portDebounceTask?.cancel()
+        renewalConfirmTask?.cancel()
+        orphanBulkTimer?.cancel()
+        orphanSettledTimer?.cancel()
+        for task in orphanRowTimers.values {
+            task.cancel()
+        }
+        orphanRowTimers.removeAll()
+    }
+
+    // MARK: - Pipeline Effect Execution
+
+    private func applyPipelineEffects(_ effects: [ColabPipelineMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .runPreflight(let runID):
+                executePreflight(runID: runID)
+
+            case .allocateSession(let runID, let attempt):
+                executeAllocateSession(runID: runID, attempt: attempt)
+
+            case .releaseRejectedEndpointAndRetryAllocate(let runID, let rejectedEndpoint, let nextAttempt):
+                executeReleaseAndRetryAllocate(runID: runID, rejectedEndpoint: rejectedEndpoint, nextAttempt: nextAttempt)
+
+            case .releaseRejectedEndpoint(let endpoint):
+                if let accountID = activeAccount?.id {
+                    Task { [backend] in
+                        _ = try? await backend.stopAndVerifySession(
+                            accountID: accountID,
+                            endpoint: endpoint,
+                            sessionName: nil,
+                            saveToDrive: false
+                        )
+                    }
+                }
+
+            case .startDriveMount(let runID, let endpoint):
+                _ = endpoint
+                _ = runID
+                let driveEffects = driveConsentMachine.transition(.reset)
+                applyDriveConsentEffects(driveEffects)
+                let startEffects = driveConsentMachine.transition(.startConsent)
+                applyDriveConsentEffects(startEffects)
+
+            case .startBootstrapWorkload(let runID, let endpoint):
+                executeBootstrapWorkload(runID: runID, endpoint: endpoint)
+
+            case .openTunnel(let runID, let endpoint):
+                _ = tunnelMachine.transition(.resetForNewSession)
+                let tunnelEffects = tunnelMachine.transition(
+                    .open(endpoint: endpoint, enableCloudflare: draftConfig.enableCloudflareTunnel)
+                )
+                applyTunnelEffects(tunnelEffects, pipelineRunID: runID)
+
+            case .reattachTunnel(let runID, let endpoint, let origin):
+                executeReattachTunnel(runID: runID, endpoint: endpoint, origin: origin)
+
+            case .reconnectTunnel(let runID, let endpoint, let attempt, let manual):
+                executeReconnectTunnel(runID: runID, endpoint: endpoint, attempt: attempt, manual: manual)
+
+            case .lockTunnelClosed(let endpoint):
+                let tunnelEffects = tunnelMachine.transition(.lockForShutdown)
+                applyTunnelEffects(tunnelEffects)
+                Task { [backend] in
+                    await backend.closeLocalTunnel(endpoint: endpoint)
+                }
+
+            case .scheduleReadyConfirmationHitstop(let runID):
+                sendUXEvent(.asyncWorkFinished)
+                startMeterTimer()
+                HimalayaHaptics.success()
+                readyConfirmTimerTask?.cancel()
+                readyConfirmTimerTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(1600))
+                    guard !Task.isCancelled, let self else { return }
+                    let next = self.pipelineMachine.transition(.readyConfirmationElapsed(runID: runID))
+                    self.applyPipelineEffects(next)
+                }
+
+            case .clearReadyConfirmation:
+                readyConfirmTimerTask?.cancel()
+                readyConfirmTimerTask = nil
+
+            case .markExternalSessionTakenOver(let endpoint):
+                applyOrphanEffects(orphanBannerMachine.transition(.attachSucceeded(endpoint: endpoint)))
+
+            case .abortPreBillingLaunch(let runID):
+                activePipelineTask?.cancel()
+                sendUXEvent(.asyncWorkFinished)
+                footerNotice = .cancelledNoCharge
+                let next = pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
+                applyPipelineEffects(next)
+
+            case .abortAllocationAndReconcile(let runID):
+                activePipelineTask?.cancel()
+                executeAbortAllocationAndReconcile(runID: runID)
+
+            case .detachReattachWithoutUnassign(let runID, let endpoint, let origin):
+                activePipelineTask?.cancel()
+                executeDetachReattach(runID: runID, endpoint: endpoint, origin: origin)
+
+            case .restoreExternalSessionAfterDetach(let endpoint, let origin, let costCU):
+                _ = costCU
+                sendUXEvent(.asyncWorkFinished)
+                liveBilledCostCU = 0.0
+                footerNotice = .cancelledReattachDetached
+                if origin == .externalTakeover {
+                    applyOrphanEffects(orphanBannerMachine.transition(.attachCancelledOrFailed(endpoint: endpoint)))
+                } else {
+                    detachedManagedEndpoints.insert(endpoint)
+                    if let cached = managedSessionCacheByEndpoint[endpoint] {
+                        externalSessionsByEndpoint[endpoint] = cached
+                    }
+                    applyOrphanEffects(orphanBannerMachine.transition(.surfaceDetachedSession(endpoint: endpoint)))
+                }
+
+            case .stopAndVerifySession(let runID, let endpoint, let saveToDrive, let reason):
+                executeStopAndVerify(runID: runID, endpoint: endpoint, saveToDrive: saveToDrive, reason: reason)
+
+            case .scheduleReceiptHitstop(let durationMs):
+                stopMeterTimer()
+                sendUXEvent(.asyncWorkFinished)
+                sendUXEvent(.triggerReceiptHold)
+                HimalayaHaptics.success()
+                receiptTimerTask?.cancel()
+                receiptTimerTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(durationMs))
+                    guard !Task.isCancelled, let self else { return }
+                    let next = self.pipelineMachine.transition(.receiptDismissed)
+                    self.applyPipelineEffects(next)
+                }
+
+            case .recordSessionLost(let endpoint, let reason, let costCU):
+                stopMeterTimer()
+                sendUXEvent(.asyncWorkFinished)
+                recordHistory(outcome: .sessionLost, costCU: costCU)
+                lastErrorDetails = "endpoint=\(endpoint), reason=\(reason.rawValue)"
+                logCompute(.warning, "Remote session lost: reason=\(reason.rawValue)")
+            }
+        }
+    }
+
+    private func executePreflight(runID: UInt64) {
+        activePipelineTask?.cancel()
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            if self.toolchainReport == nil {
+                self.toolchainReport = try? await self.backend.inspectToolchain(
+                    requiresPySocks: self.requiresPySocksForProxy
+                )
+            }
+            guard self.pipelineMachine.activeRunID == runID else { return }
+            let verdict = self.launchGateVerdict
+            if verdict.isBlocked {
+                let next = self.pipelineMachine.transition(.preflightFailed(runID: runID))
+                self.applyPipelineEffects(next)
+                self.sendUXEvent(.asyncWorkFinished)
+                return
+            }
+            let next = self.pipelineMachine.transition(.preflightPassed(runID: runID))
+            self.applyPipelineEffects(next)
+        }
+    }
+
+    private func executeAllocateSession(runID: UInt64, attempt: Int) {
+        guard let accountID = activeAccount?.id else {
+            applyPipelineEffects(pipelineMachine.transition(.allocationFailed(runID: runID)))
+            return
+        }
+        let sessionName = "himalaya-\(draftConfig.recipe.rawValue)-\(runID)"
+        pendingAllocationSessionName = sessionName
+        let request = ComputeAllocationRequest(
+            accountID: accountID,
+            sessionName: sessionName,
+            accelerator: draftConfig.accelerator,
+            requestHighMem: draftConfig.requestHighMem,
+            require80GB: draftConfig.effectiveRequire80GB
+        )
+        activePipelineTask?.cancel()
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.backend.allocateSession(request: request)
+                if self.pendingAllocationSessionName == sessionName {
+                    self.pendingAllocationSessionName = nil
+                }
+                // Always feed allocationSucceeded so anti-orphan-billing releases late endpoints even if runID changed
+                if self.pipelineMachine.activeRunID != runID {
+                    let next = self.pipelineMachine.transition(
+                        .allocationSucceeded(runID: runID, endpoint: result.endpoint, requiresDriveMount: false)
+                    )
+                    self.applyPipelineEffects(next)
+                    return
+                }
+                if self.draftConfig.effectiveRequire80GB && result.measuredVRAMGB < 70.0 {
+                    let next = self.pipelineMachine.transition(
+                        .allocationInsufficientVRAM(runID: runID, rejectedEndpoint: result.endpoint)
+                    )
+                    self.applyPipelineEffects(next)
+                    return
+                }
+                self.activeSessionName = result.sessionName
+                self.activeMeasuredVRAMGB = result.measuredVRAMGB
+                self.activeAllocationAccelerator = result.accelerator
+                self.billingStartedAt = Date()
+                self.watchdogDeadlineAt = Date().addingTimeInterval(TimeInterval(self.guardsConfig.maxRunMinutes * 60))
+                self.logCompute(.info, "Allocated GPU \(result.accelerator.cliFlagValue) (\(Int(result.measuredVRAMGB)) GB) attempt=\(attempt)")
+                let next = self.pipelineMachine.transition(
+                    .allocationSucceeded(
+                        runID: runID,
+                        endpoint: result.endpoint,
+                        requiresDriveMount: self.draftConfig.mountDrive
+                    )
+                )
+                self.applyPipelineEffects(next)
+            } catch {
+                if self.pendingAllocationSessionName == sessionName {
+                    self.pendingAllocationSessionName = nil
+                }
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                self.lastErrorDetails = self.localizedBackendError(error)
+                self.sendUXEvent(.asyncWorkFinished)
+                let next = self.pipelineMachine.transition(.allocationFailed(runID: runID))
+                self.applyPipelineEffects(next)
+            }
+        }
+    }
+
+    private func executeReleaseAndRetryAllocate(runID: UInt64, rejectedEndpoint: String, nextAttempt: Int) {
+        guard let accountID = activeAccount?.id else { return }
+        activePipelineTask?.cancel()
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            _ = try? await self.backend.stopAndVerifySession(
+                accountID: accountID,
+                endpoint: rejectedEndpoint,
+                sessionName: nil,
+                saveToDrive: false
+            )
+            guard self.pipelineMachine.activeRunID == runID else { return }
+            self.executeAllocateSession(runID: runID, attempt: nextAttempt)
+        }
+    }
+
+    private func executeBootstrapWorkload(runID: UInt64, endpoint: String) {
+        guard let accountID = activeAccount?.id, let sessionName = activeSessionName else {
+            applyPipelineEffects(pipelineMachine.transition(.bootstrapFailed(runID: runID)))
+            return
+        }
+        let configSnapshot = draftConfig
+        activePipelineTask?.cancel()
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.backend.bootstrapWorkload(
+                    accountID: accountID,
+                    sessionName: sessionName,
+                    config: configSnapshot
+                ) { progress in
+                    Task { @MainActor [weak self] in
+                        guard let self, self.pipelineMachine.activeRunID == runID else { return }
+                        let now = DispatchTime.now().uptimeNanoseconds
+                        let isStageChange = self.workloadProgress?.stage != progress.stage
+                        let isComplete = progress.fractionCompleted >= 1.0
+                        // Throttle download updates to 4Hz (250ms)
+                        if isStageChange || isComplete || now &- self.lastProgressEmitUptimeNs >= 250_000_000 {
+                            self.lastProgressEmitUptimeNs = now
+                            self.workloadProgress = progress
+                        }
+                    }
+                }
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                let next = self.pipelineMachine.transition(.bootstrapSucceeded(runID: runID))
+                self.applyPipelineEffects(next)
+            } catch {
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                self.lastErrorDetails = "\(endpoint): \(self.localizedBackendError(error))"
+                let next = self.pipelineMachine.transition(.bootstrapFailed(runID: runID))
+                self.applyPipelineEffects(next)
+            }
+        }
+    }
+
+    private func executeReattachTunnel(runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
+        guard let accountID = activeAccount?.id else {
+            applyPipelineEffects(pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false)))
+            return
+        }
+        activeTakeoverOriginSession = externalSessionsByEndpoint[endpoint]
+        activeAllocationAccelerator = activeTakeoverOriginSession?.accelerator ?? draftConfig.accelerator
+        sendUXEvent(.asyncWorkStarted)
+        activePipelineTask?.cancel()
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let adoptedName: String
+                if origin == .externalTakeover {
+                    adoptedName = try await self.backend.adoptExternalSession(accountID: accountID, endpoint: endpoint)
+                } else {
+                    adoptedName = self.activeSessionName ?? "reattach-\(endpoint)"
+                }
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                self.activeSessionName = adoptedName
+                let port = self.draftConfig.localPort
+                let handle = try await self.backend.openLocalTunnel(
+                    accountID: accountID,
+                    sessionName: adoptedName,
+                    endpoint: endpoint,
+                    localPort: port,
+                    remotePort: port
+                )
+                guard self.pipelineMachine.activeRunID == runID else {
+                    await self.backend.closeLocalTunnel(endpoint: endpoint)
+                    return
+                }
+                self.activeTunnelHandle = handle
+                self.billingStartedAt = Date()
+                self.watchdogDeadlineAt = Date().addingTimeInterval(TimeInterval(self.guardsConfig.maxRunMinutes * 60))
+                let next = self.pipelineMachine.transition(.reattachSucceeded(runID: runID))
+                self.applyPipelineEffects(next)
+            } catch let err as ComputeBackendError where err == .sessionLost404 {
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                let next = self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: true))
+                self.applyPipelineEffects(next)
+            } catch {
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                let next = self.pipelineMachine.transition(.reattachFailed(runID: runID, isNotFound404: false))
+                self.applyPipelineEffects(next)
+            }
+        }
+    }
+
+    private func executeReconnectTunnel(runID: UInt64, endpoint: String, attempt: Int, manual: Bool) {
+        _ = attempt
+        _ = manual
+        guard let accountID = activeAccount?.id else { return }
+        activePipelineTask?.cancel()
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            let port = self.activeTunnelHandle?.localPort ?? self.draftConfig.localPort
+            do {
+                let handle = try await self.backend.openLocalTunnel(
+                    accountID: accountID,
+                    sessionName: self.activeSessionName,
+                    endpoint: endpoint,
+                    localPort: port,
+                    remotePort: port
+                )
+                guard self.pipelineMachine.activeRunID == runID else {
+                    await self.backend.closeLocalTunnel(endpoint: endpoint)
+                    return
+                }
+                self.activeTunnelHandle = handle
+                let next = self.pipelineMachine.transition(.tunnelRecovered(runID: runID))
+                self.applyPipelineEffects(next)
+            } catch let err as ComputeBackendError where err == .sessionLost404 {
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                let next = self.pipelineMachine.transition(.tunnelReconnectFailed(runID: runID, isNotFound404: true))
+                self.applyPipelineEffects(next)
+            } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                let next = self.pipelineMachine.transition(.proxyGuardBlockedAssign(runID: runID, costCU: self.liveBilledCostCU))
+                self.applyPipelineEffects(next)
+            } catch {
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                let next = self.pipelineMachine.transition(.tunnelReconnectFailed(runID: runID, isNotFound404: false))
+                self.applyPipelineEffects(next)
+            }
+        }
+    }
+
+    private func executeAbortAllocationAndReconcile(runID: UInt64) {
+        let accountID = activeAccount?.id
+        let pendingName = pendingAllocationSessionName
+        pendingAllocationSessionName = nil
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            if let accountID {
+                let liveSessions = (try? await self.backend.listServerSessions(accountID: accountID)) ?? []
+                if let pendingName,
+                   let orphan = liveSessions.first(where: { $0.sessionName == pendingName })
+                {
+                    do {
+                        let stopResult = try await self.backend.stopAndVerifySession(
+                            accountID: accountID,
+                            endpoint: orphan.endpoint,
+                            sessionName: orphan.sessionName,
+                            saveToDrive: false
+                        )
+                        guard self.pipelineMachine.activeRunID == runID else { return }
+                        if !stopResult.verifiedStopped {
+                            self.sendUXEvent(.asyncWorkFinished)
+                            self.lastErrorDetails = self.l10nProvider().computeStopUnverifiedSummary
+                            let failNext = self.pipelineMachine.transition(
+                                .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
+                            )
+                            self.applyPipelineEffects(failNext)
+                            return
+                        }
+                    } catch {
+                        guard self.pipelineMachine.activeRunID == runID else { return }
+                        self.sendUXEvent(.asyncWorkFinished)
+                        self.lastErrorDetails = self.localizedBackendError(error)
+                        let failNext = self.pipelineMachine.transition(
+                            .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
+                        )
+                        self.applyPipelineEffects(failNext)
+                        return
+                    }
+                }
+                await self.refreshUsageAndSessions(for: accountID)
+            }
+            guard self.pipelineMachine.activeRunID == runID else { return }
+            self.sendUXEvent(.asyncWorkFinished)
+            self.footerNotice = .cancelledNoCharge
+            let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
+            self.applyPipelineEffects(next)
+        }
+    }
+
+    private func executeDetachReattach(runID: UInt64, endpoint: String, origin: ColabReattachOrigin) {
+        let accountID = activeAccount?.id
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            await self.backend.closeLocalTunnel(endpoint: endpoint)
+            if origin == .externalTakeover, let accountID {
+                let detachFn = self.backend.releaseAdoptedExternalBinding
+                await detachFn(accountID, endpoint)
+            }
+            guard self.pipelineMachine.activeRunID == runID else { return }
+            let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
+            self.applyPipelineEffects(next)
+        }
+    }
+
+    private func executeStopAndVerify(runID: UInt64, endpoint: String, saveToDrive: Bool, reason: ColabWindDownReason) {
+        guard let accountID = activeAccount?.id else { return }
+        let sessionName = activeSessionName
+        let duration = liveElapsedSeconds
+        let cost = liveBilledCostCU
+        let isCanceling: Bool = if case .canceling = pipelineMachine.state { true } else { false }
+        activePipelineTask?.cancel()
+        activePipelineTask = Task { [weak self] in
+            guard let self else { return }
+            do {
+                let result = try await self.backend.stopAndVerifySession(
+                    accountID: accountID,
+                    endpoint: endpoint,
+                    sessionName: sessionName,
+                    saveToDrive: saveToDrive
+                )
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                if result.verifiedStopped {
+                    if saveToDrive {
+                        self.lastSavedToDriveAt = Date()
+                    }
+                    if isCanceling {
+                        self.recordHistory(outcome: .cancelled, costCU: cost)
+                        self.sendUXEvent(.asyncWorkFinished)
+                        self.footerNotice = .cancelledNoCharge
+                        let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
+                        self.applyPipelineEffects(next)
+                    } else {
+                        let outcome: ComputeRunOutcome = switch reason {
+                        case .manualStop: saveToDrive ? .stoppedAndSaved : .stoppedWithoutSaving
+                        case .idleTimeout: saveToDrive ? .idleAutoStoppedAndSaved : .idleAutoStoppedWithoutSaving
+                        case .balanceFloorReached: .balanceFloorStopped
+                        case .maxRunLimitReached: .maxRunLimitStopped
+                        case .errorCleanup: .cancelled
+                        }
+                        self.recordHistory(outcome: outcome, costCU: cost)
+                        let next = self.pipelineMachine.transition(
+                            .windDownVerified(runID: runID, durationSeconds: duration, costCU: cost)
+                        )
+                        self.applyPipelineEffects(next)
+                    }
+                    await self.refreshUsageAndSessions(for: accountID)
+                } else {
+                    self.sendUXEvent(.asyncWorkFinished)
+                    let event: ColabPipelineMachine.Event = isCanceling
+                        ? .cancelUnverified(runID: runID)
+                        : .windDownUnverified(runID: runID)
+                    self.applyPipelineEffects(self.pipelineMachine.transition(event))
+                }
+            } catch {
+                guard self.pipelineMachine.activeRunID == runID else { return }
+                self.sendUXEvent(.asyncWorkFinished)
+                let event: ColabPipelineMachine.Event = isCanceling
+                    ? .cancelUnverified(runID: runID)
+                    : .windDownUnverified(runID: runID)
+                self.applyPipelineEffects(self.pipelineMachine.transition(event))
+            }
+        }
+    }
+
+    // MARK: - Tunnel Effect Execution
+
+    private func applyTunnelEffects(_ effects: [ColabTunnelMachine.Effect], pipelineRunID: UInt64? = nil) {
+        let runID = pipelineRunID ?? pipelineMachine.activeRunID
+        for effect in effects {
+            switch effect {
+            case .spawnLocalSSHForward(let generation, let endpoint, _):
+                guard let accountID = activeAccount?.id else { return }
+                let port = draftConfig.localPort
+                let sessionName = activeSessionName
+                activePipelineTask = Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let handle = try await self.backend.openLocalTunnel(
+                            accountID: accountID,
+                            sessionName: sessionName,
+                            endpoint: endpoint,
+                            localPort: port,
+                            remotePort: port
+                        )
+                        guard self.tunnelMachine.activeGeneration == generation else {
+                            await self.backend.closeLocalTunnel(endpoint: endpoint)
+                            return
+                        }
+                        self.activeTunnelHandle = handle
+                        let nextTunnel = self.tunnelMachine.transition(.connectionEstablished(generation: generation))
+                        self.applyTunnelEffects(nextTunnel, pipelineRunID: runID)
+                    } catch let err as ComputeBackendError where err == .sessionLost404 {
+                        let nextTunnel = self.tunnelMachine.transition(.remoteNotFound404(generation: generation))
+                        self.applyTunnelEffects(nextTunnel, pipelineRunID: runID)
+                    } catch let err as ComputeBackendError where err == .proxyGuardBlockedAssign {
+                        let nextTunnel = self.tunnelMachine.transition(.proxyGuardBlockedAssign(generation: generation))
+                        self.applyTunnelEffects(nextTunnel, pipelineRunID: runID)
+                    } catch {
+                        self.lastErrorDetails = self.localizedBackendError(error)
+                        let nextPipe = self.pipelineMachine.transition(.exposeFailed(runID: runID))
+                        self.applyPipelineEffects(nextPipe)
+                    }
+                }
+
+            case .terminateLocalSSHForward:
+                if let ep = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint {
+                    Task { [backend] in
+                        await backend.closeLocalTunnel(endpoint: ep)
+                    }
+                }
+
+            case .startCloudflareTunnel(let generation, _):
+                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
+                let port = draftConfig.localPort
+                let minutes = draftConfig.cloudflareExposureMinutes
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let pub = try await self.backend.openCloudflareExposure(
+                            accountID: accountID,
+                            sessionName: sessionName,
+                            remotePort: port,
+                            exposureMinutes: minutes
+                        )
+                        guard self.tunnelMachine.activeGeneration == generation else { return }
+                        self.activePublicExposure = pub
+                        _ = self.tunnelMachine.transition(.cloudflareReady(generation: generation))
+                    } catch {
+                        _ = self.tunnelMachine.transition(.cloudflareFailed(generation: generation))
+                    }
+                }
+
+            case .closeCloudflareTunnel:
+                activePublicExposure = nil
+                if let accountID = activeAccount?.id, let sessionName = activeSessionName {
+                    Task { [backend] in
+                        await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+                    }
+                }
+
+            case .notifyTunnelReady:
+                let nextPipe = pipelineMachine.transition(.exposeSucceeded(runID: runID))
+                applyPipelineEffects(nextPipe)
+
+            case .notifySessionLost(_, let reason):
+                let event: ColabPipelineMachine.Event = switch reason {
+                case .http404NotFound:
+                    .remoteSessionLost404(runID: runID, costCU: liveBilledCostCU)
+                case .proxyGuardBlockedAssign:
+                    .proxyGuardBlockedAssign(runID: runID, costCU: liveBilledCostCU)
+                case .reconnectAttemptsExhausted:
+                    .tunnelReconnectFailed(runID: runID, isNotFound404: false)
+                }
+                applyPipelineEffects(pipelineMachine.transition(event))
+            }
+        }
+    }
+
+    // MARK: - Drive Consent Effect Execution
+
+    private func applyDriveConsentEffects(_ effects: [ColabDriveConsentMachine.Effect]) {
+        let runID = pipelineMachine.activeRunID
+        for effect in effects {
+            switch effect {
+            case .requestDriveAuthLink(let generation):
+                startDriveCountdown()
+                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let challenge = try await self.backend.requestDriveMount(
+                            accountID: accountID,
+                            sessionName: sessionName
+                        )
+                        guard self.driveConsentMachine.activeGeneration == generation else { return }
+                        self.activeDriveChallenge = challenge
+                        let next = self.driveConsentMachine.transition(.authLinkReceived(generation: generation))
+                        self.applyDriveConsentEffects(next)
+                    } catch {
+                        guard self.driveConsentMachine.activeGeneration == generation else { return }
+                        let next = self.driveConsentMachine.transition(.authLinkExpired(generation: generation))
+                        self.applyDriveConsentEffects(next)
+                    }
+                }
+
+            case .verifyProcMountsFuseDrive(let generation):
+                guard let accountID = activeAccount?.id, let sessionName = activeSessionName else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let result = try await self.backend.confirmDriveMountAndVerify(
+                            accountID: accountID,
+                            sessionName: sessionName
+                        )
+                        let next = self.driveConsentMachine.transition(
+                            .mountVerificationCompleted(
+                                generation: generation,
+                                hasFuseDriveInProcMounts: result.verifiedViaProcMounts,
+                                hasMyDriveDirectory: result.hasMyDriveDirectory
+                            )
+                        )
+                        self.applyDriveConsentEffects(next)
+                    } catch {
+                        let next = self.driveConsentMachine.transition(
+                            .mountVerificationCompleted(
+                                generation: generation,
+                                hasFuseDriveInProcMounts: false,
+                                hasMyDriveDirectory: false
+                            )
+                        )
+                        self.applyDriveConsentEffects(next)
+                    }
+                }
+
+            case .notifyDriveMounted:
+                stopDriveCountdown()
+                applyPipelineEffects(pipelineMachine.transition(.driveMountVerified(runID: runID)))
+
+            case .abortDriveMountProcess:
+                stopDriveCountdown()
+
+            case .continuePipelineWithoutDrive:
+                stopDriveCountdown()
+                draftConfig.saveBeforeShutdown = false
+                applyPipelineEffects(pipelineMachine.transition(.driveMountSkipped(runID: runID)))
+
+            case .abortDriveMountAndCancelPipeline:
+                stopDriveCountdown()
+                applyPipelineEffects(pipelineMachine.transition(.driveMountTimedOut(runID: runID)))
+            }
+        }
+    }
+
+    private func startDriveCountdown() {
+        driveCountdownTask?.cancel()
+        driveCountdownTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self, self.driveConsentMachine.isInFlight else { return }
+                let effects = self.driveConsentMachine.transition(.tickSecond)
+                self.applyDriveConsentEffects(effects)
+            }
+        }
+    }
+
+    private func stopDriveCountdown() {
+        driveCountdownTask?.cancel()
+        driveCountdownTask = nil
+    }
+
+    // MARK: - Config Center Check Machine Effects
+
+    private func applyCheckEffects(_ effects: [ComputePreflightCheckMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .cancelAllCheckTasks:
+                activeCheckTask?.cancel()
+                activeCheckTask = nil
+
+            case .runCheckItem(let generation, let item, let timeoutSeconds):
+                activeCheckTask?.cancel()
+                let accountID = activeAccount?.id
+                let needsPySocks = requiresPySocksForProxy
+                activeCheckTask = Task { [weak self] in
+                    guard let self else { return }
+                    let timeoutTask = Task { [weak self] in
+                        try? await Task.sleep(for: .seconds(timeoutSeconds))
+                        guard !Task.isCancelled, let self else { return }
+                        let timeoutEffects = self.preflightCheckMachine.transition(
+                            .itemTimedOut(generation: generation, item: item)
+                        )
+                        self.applyCheckEffects(timeoutEffects)
+                    }
+                    let status = await self.backend.runCheckItem(
+                        item,
+                        accountID: accountID,
+                        requiresPySocks: needsPySocks
+                    )
+                    timeoutTask.cancel()
+                    guard !Task.isCancelled else { return }
+                    let next = self.preflightCheckMachine.transition(
+                        .itemCompleted(generation: generation, item: item, status: status)
+                    )
+                    self.applyCheckEffects(next)
+                }
+            }
+        }
+    }
+
+    // MARK: - Orphan External Billing Banner Effects
+
+    private func applyOrphanEffects(_ effects: [OrphanInstancesBannerMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .scheduleRowConfirmExpiry(let endpoint, let generation, let delayMs):
+                orphanRowTimers[endpoint]?.cancel()
+                orphanRowTimers[endpoint] = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.applyOrphanEffects(
+                        self.orphanBannerMachine.transition(.confirmStopExpired(endpoint: endpoint, generation: generation))
+                    )
+                }
+
+            case .cancelRowConfirmExpiry(let endpoint):
+                orphanRowTimers[endpoint]?.cancel()
+                orphanRowTimers.removeValue(forKey: endpoint)
+
+            case .scheduleBulkConfirmExpiry(let generation, let delayMs):
+                orphanBulkTimer?.cancel()
+                orphanBulkTimer = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.applyOrphanEffects(
+                        self.orphanBannerMachine.transition(.bulkStopExpired(generation: generation))
+                    )
+                }
+
+            case .stopExternalSession(let endpoint):
+                guard let accountID = activeAccount?.id else { return }
+                let sessionName = externalSessionsByEndpoint[endpoint]?.sessionName
+                Task { [weak self] in
+                    guard let self else { return }
+                    do {
+                        let result = try await self.backend.stopAndVerifySession(
+                            accountID: accountID,
+                            endpoint: endpoint,
+                            sessionName: sessionName,
+                            saveToDrive: false
+                        )
+                        if result.verifiedStopped {
+                            self.applyOrphanEffects(self.orphanBannerMachine.transition(.stopVerified(endpoint: endpoint)))
+                            try? await Task.sleep(for: .milliseconds(900))
+                            guard !Task.isCancelled else { return }
+                            self.externalSessionsByEndpoint.removeValue(forKey: endpoint)
+                            self.applyOrphanEffects(self.orphanBannerMachine.transition(.removeStoppedRow(endpoint: endpoint)))
+                        } else {
+                            self.applyOrphanEffects(self.orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint)))
+                        }
+                    } catch {
+                        self.applyOrphanEffects(self.orphanBannerMachine.transition(.stopUnverified(endpoint: endpoint)))
+                    }
+                }
+
+            case .startPipelineExternalTakeover(let endpoint):
+                let next = pipelineMachine.transition(.startReattach(endpoint: endpoint, origin: .externalTakeover))
+                applyPipelineEffects(next)
+
+            case .scheduleSettledDismiss(let delayMs):
+                orphanSettledTimer?.cancel()
+                orphanSettledTimer = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.applyOrphanEffects(self.orphanBannerMachine.transition(.settledHoldExpired))
+                }
+            }
+        }
+    }
+
+    // MARK: - Stage UX Machine Effects
+
+    private func applyUXEffects(_ effects: [ComputeStageUXMachine.Effect]) {
+        for effect in effects {
+            switch effect {
+            case .schedulePopoverClose(let gen, let delayMs):
+                popoverTimerTask?.cancel()
+                popoverTimerTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.sendUXEvent(.popoverLingerExpired(generation: gen))
+                }
+            case .cancelPopoverTimer:
+                popoverTimerTask?.cancel()
+                popoverTimerTask = nil
+
+            case .scheduleBalanceHoverOpen(let gen, let delayMs):
+                balanceHoverTimerTask?.cancel()
+                balanceHoverTimerTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.sendUXEvent(.balanceHoverDelayExpired(generation: gen))
+                }
+            case .scheduleBalanceHoverClose(let gen, let delayMs):
+                balanceHoverTimerTask?.cancel()
+                balanceHoverTimerTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.sendUXEvent(.balanceLeaveLingerExpired(generation: gen))
+                }
+            case .cancelBalanceHoverTimer:
+                balanceHoverTimerTask?.cancel()
+                balanceHoverTimerTask = nil
+
+            case .scheduleSpinnerReveal(let gen, let delayMs):
+                spinnerTimerTask?.cancel()
+                spinnerTimerTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.sendUXEvent(.spinnerGateExpired(generation: gen))
+                }
+            case .cancelSpinnerTimer:
+                spinnerTimerTask?.cancel()
+                spinnerTimerTask = nil
+
+            case .scheduleHitstopExpiry(let gen, let delayMs):
+                hitstopTimerTask?.cancel()
+                hitstopTimerTask = Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(delayMs))
+                    guard !Task.isCancelled, let self else { return }
+                    self.sendUXEvent(.hitstopExpired(generation: gen))
+                }
+            case .cancelHitstopTimer:
+                hitstopTimerTask?.cancel()
+                hitstopTimerTask = nil
+            }
+        }
+    }
+
+    // MARK: - 1Hz Running Meter, Cost Guards & History
+
+    private func startMeterTimer() {
+        meterTimerTask?.cancel()
+        meterTimerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(1))
+                guard !Task.isCancelled, let self else { return }
+                guard self.pipelineMachine.isRunning else { return }
+                let started = self.billingStartedAt ?? self.runStartedAt ?? Date()
+                let elapsed = max(0, Int(Date().timeIntervalSince(started)))
+                self.liveElapsedSeconds = elapsed
+                self.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
+                if self.evaluateRunningCostGuards() {
+                    return
+                }
+            }
+        }
+    }
+
+    /// Evaluates active max-run duration and balance-floor cost guards while a GPU session is running.
+    /// Returns `true` if a guard triggered an automatic wind-down stop.
+    @discardableResult
+    public func evaluateRunningCostGuards(now: Date = Date()) -> Bool {
+        guard pipelineMachine.isRunning else { return false }
+
+        if let deadline = watchdogDeadlineAt, now >= deadline {
+            logCompute(.warning, "Max run duration guard reached; winding down automatically")
+            confirmWindDownStop(reason: .maxRunLimitReached)
+            return true
+        }
+        if liveElapsedSeconds >= guardsConfig.maxRunMinutes * 60 {
+            logCompute(.warning, "Max run minutes (\(guardsConfig.maxRunMinutes)m) reached; winding down automatically")
+            confirmWindDownStop(reason: .maxRunLimitReached)
+            return true
+        }
+        let baseBalance = usageSnapshot?.balanceCU ?? activeAccount?.lastKnownBalanceCU
+        if let base = baseBalance,
+           guardsConfig.balanceFloorCU > 0,
+           (base - liveBilledCostCU) <= guardsConfig.balanceFloorCU
+        {
+            logCompute(.warning, "Balance floor guard (\(guardsConfig.balanceFloorCU) CU) reached; winding down automatically")
+            confirmWindDownStop(reason: .balanceFloorReached)
+            return true
+        }
+        return false
+    }
+
+    internal func setMeterTelemetryForTesting(elapsedSeconds: Int, billedCostCU: Double, deadline: Date? = nil) {
+        self.liveElapsedSeconds = elapsedSeconds
+        self.liveBilledCostCU = billedCostCU
+        if let deadline {
+            self.watchdogDeadlineAt = deadline
+        }
+    }
+
+    private func stopMeterTimer() {
+        meterTimerTask?.cancel()
+        meterTimerTask = nil
+    }
+
+    private func recordHistory(outcome: ComputeRunOutcome, costCU: Double) {
+        let modelName = currentModelSpec?.displayName ?? draftConfig.modelID
+        let gpuLabel = (activeAllocationAccelerator ?? draftConfig.accelerator).cliFlagValue
+        let title = "\(gpuLabel) · \(modelName)"
+        let entry = ComputeRunHistoryEntry(
+            title: title,
+            startedAt: runStartedAt ?? Date(),
+            durationSeconds: liveElapsedSeconds,
+            estimatedCostCU: costCU,
+            outcome: outcome,
+            recipe: draftConfig.recipe,
+            draftSnapshot: draftConfig,
+            wasExternalTakeover: activeTakeoverOriginSession != nil,
+            externalEndpoint: activeTakeoverOriginSession?.endpoint
+        )
+        recentRuns.insert(entry, at: 0)
+        if recentRuns.count > 12 {
+            recentRuns.removeLast(recentRuns.count - 12)
+        }
+        schedulePersistState()
+    }
+
+    private func logCompute(_ level: AppLogLevel, _ message: String) {
+        guard enableIO else { return }
+        logCenter.log(level, category: .app, source: "Compute", message)
+    }
+
+    private func localizedBackendError(_ error: any Error) -> String {
+        if let computeErr = error as? ComputeBackendError {
+            return l10nProvider().computeBackendErrorMessage(computeErr)
+        }
+        return error.localizedDescription
+    }
+
+    // MARK: - Formatting Helpers (Zero ICU DateFormatter / NumberFormatter)
+
+    public static func formatDuration(_ seconds: Int) -> String {
+        let clamped = max(0, seconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        let secs = clamped % 60
+        if hours > 0 {
+            return String(format: "%d:%02d:%02d", hours, minutes, secs)
+        }
+        return String(format: "%02d:%02d", minutes, secs)
+    }
+
+    public static func formatRunnableHoursMinutes(_ seconds: Int, l10n: L10n) -> String {
+        let clamped = max(0, seconds)
+        let hours = clamped / 3600
+        let minutes = (clamped % 3600) / 60
+        if l10n.lang == .zhHans || l10n.lang == .zhHant {
+            if hours > 0 {
+                return "\(hours) 小时 \(minutes) 分"
+            }
+            return "\(minutes) 分钟"
+        }
+        if hours > 0 {
+            return "\(hours)h \(minutes)m"
+        }
+        return "\(minutes)m"
+    }
+
+    public static func formatClockHHMM(_ date: Date) -> String {
+        let cal = Calendar.current
+        let hour = cal.component(.hour, from: date)
+        let minute = cal.component(.minute, from: date)
+        return String(format: "%02d:%02d", hour, minute)
+    }
+}

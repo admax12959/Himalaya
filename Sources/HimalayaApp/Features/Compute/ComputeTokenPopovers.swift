@@ -1,0 +1,765 @@
+import HimalayaCore
+import HimalayaDesign
+import SwiftUI
+
+// MARK: - 280pt Token Popover Router (180ms Coyote Time + ? Help Explainers)
+
+struct ComputeTokenPopoverRouter: View {
+    let token: ComputePopoverToken
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    var body: some View {
+        switch token {
+        case .gpu:
+            ComputeGPUPopoverView(viewModel: viewModel, l10n: l10n)
+        case .drive:
+            ComputeDrivePopoverView(viewModel: viewModel, l10n: l10n)
+        case .model:
+            ComputeModelPopoverView(viewModel: viewModel, l10n: l10n)
+        case .port, .cloudflare:
+            ComputePortPopoverView(viewModel: viewModel, l10n: l10n)
+        case .idleTimeout:
+            ComputeIdlePopoverView(viewModel: viewModel, l10n: l10n)
+        case .shutdownAction:
+            ComputeShutdownPopoverView(viewModel: viewModel, l10n: l10n)
+        case .connectionHealth:
+            ComputeConnectionHealthPopoverView(viewModel: viewModel, l10n: l10n)
+        }
+    }
+}
+
+// MARK: - 1. GPU Popover
+
+private struct ComputeGPUPopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let accentColor = theme.accent
+        let selectedGPU = viewModel.draftConfig.accelerator
+        let rateUnit = l10n.computeCUPerHourUnit
+        let onSelectGPU: @MainActor @Sendable (ColabAccelerator) -> Void = { [viewModel] gpu in
+            viewModel.selectAccelerator(gpu)
+            if !gpu.supports80GBStrictFilter {
+                viewModel.sendUXEvent(.closePopover)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                Text(l10n.computePopGPUTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                Spacer()
+                HimalayaHelpPopoverTrigger(
+                    accessibilityLabel: l10n.computePopGPUTitle,
+                    helpText: l10n.computePopGPUTitle,
+                    arrowEdge: .trailing
+                ) {
+                    Text(l10n.computePopGPUTip)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 240, alignment: .leading)
+                        .padding(12)
+                }
+            }
+            .padding(.horizontal, 6)
+
+            ForEach(ColabAccelerator.allCases) { @Sendable gpu in
+                ComputeGPUOptionRow(
+                    gpu: gpu,
+                    isSelected: selectedGPU == gpu,
+                    rateUnit: rateUnit,
+                    isDark: isDark,
+                    accent: accentColor
+                ) {
+                    onSelectGPU(gpu)
+                }
+            }
+
+            if selectedGPU.supports80GBStrictFilter {
+                HimalayaRowDivider()
+                HStack(spacing: 8) {
+                    Text(l10n.computePopA100StrictToggle)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    Spacer()
+                    Toggle(l10n.computePopA100StrictToggle, isOn: $viewModel.draftConfig.require80GB)
+                        .labelsHidden()
+                        .toggleStyle(HimalayaSwitchToggleStyle())
+                }
+                .padding(.horizontal, 6)
+            }
+
+            if selectedGPU.supportsHighMem {
+                HStack(spacing: 8) {
+                    Text(l10n.computePopHighMemToggle)
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    Spacer()
+                    Toggle(l10n.computePopHighMemToggle, isOn: $viewModel.draftConfig.requestHighMem)
+                        .labelsHidden()
+                        .toggleStyle(HimalayaSwitchToggleStyle())
+                }
+                .padding(.horizontal, 6)
+            }
+        }
+        .padding(10)
+        .frame(width: 280)
+    }
+}
+
+private struct ComputeGPUOptionRow: View {
+    let gpu: ColabAccelerator
+    let isSelected: Bool
+    let rateUnit: String
+    let isDark: Bool
+    let accent: Color
+    let onSelect: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+
+    nonisolated init(
+        gpu: ColabAccelerator,
+        isSelected: Bool,
+        rateUnit: String,
+        isDark: Bool,
+        accent: Color,
+        onSelect: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.gpu = gpu
+        self.isSelected = isSelected
+        self.rateUnit = rateUnit
+        self.isDark = isDark
+        self.accent = accent
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        let rateStr = String(format: "%.1f", gpu.estimatedCUPerHour)
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                HimalayaIcon("checkmark", size: 11)
+                    .foregroundStyle(accent)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+
+                Text("\(gpu.cliFlagValue) · \(Int(gpu.nominalVRAMGB)) GB")
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+                Spacer()
+
+                Text("\(rateStr) \(rateUnit)")
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 34)
+            .background(
+                (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
+                in: shape
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - 2. Google Drive Popover
+
+private struct ComputeDrivePopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let mountDrive = viewModel.draftConfig.mountDrive
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l10n.computePopDriveTitle)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .padding(.horizontal, 6)
+
+            ComputeChoiceOptionRow(
+                title: l10n.computeTokenMountDrive,
+                subtitle: l10n.computePopDriveMountSub,
+                isSelected: mountDrive,
+                isDark: isDark,
+                accent: theme.accent
+            ) {
+                viewModel.setMountDrive(true)
+                viewModel.sendUXEvent(.closePopover)
+            }
+
+            ComputeChoiceOptionRow(
+                title: l10n.computeTokenNoDrive,
+                subtitle: l10n.computePopDriveSkipSub,
+                isSelected: !mountDrive,
+                isDark: isDark,
+                accent: theme.accent
+            ) {
+                viewModel.setMountDrive(false)
+                viewModel.sendUXEvent(.closePopover)
+            }
+        }
+        .padding(10)
+        .frame(width: 280)
+    }
+}
+
+// MARK: - 3. Model & Quantization Popover
+
+private struct ComputeModelPopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+    @State private var searchText = ""
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let accentColor = theme.accent
+        let recipe = viewModel.draftConfig.recipe
+        let allModels = ComputeModelCatalog.models(for: recipe)
+        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let filteredModels = query.isEmpty
+            ? allModels
+            : allModels.filter {
+                $0.displayName.localizedCaseInsensitiveContains(query)
+                    || ($0.hfRepoID?.localizedCaseInsensitiveContains(query) == true)
+            }
+        let activeModelID = viewModel.draftConfig.modelID
+        let hasCustomRepo = viewModel.draftConfig.customModelRepoID != nil
+        let blankName = l10n.computeBlankNotebookName
+        let tokenBadgeLabel = l10n.computePopRequiresTokenBadge
+        let onSelectModel: @MainActor @Sendable (ComputeModelSpec) -> Void = { [viewModel] model in
+            viewModel.selectBuiltInModel(model)
+            if recipe != .llm {
+                viewModel.sendUXEvent(.closePopover)
+            }
+        }
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text(l10n.computePopModelTitle)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .padding(.horizontal, 4)
+
+            if recipe != .notebook {
+                TextField(l10n.computePopModelSearchPlaceholder, text: $searchText)
+                    .himalayaInputChrome()
+                    .accessibilityLabel(l10n.computePopModelSearchPlaceholder)
+            }
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(filteredModels) { @Sendable model in
+                    ComputeModelOptionRow(
+                        model: model,
+                        displayTitle: model.id == "nb-blank" ? blankName : model.displayName,
+                        tokenBadge: model.requiresHFToken ? tokenBadgeLabel : nil,
+                        isSelected: !hasCustomRepo && activeModelID == model.id,
+                        isDark: isDark,
+                        accent: accentColor
+                    ) {
+                        onSelectModel(model)
+                    }
+                }
+            }
+
+            if !query.isEmpty && query.contains("/") {
+                HimalayaSecondaryButton(l10n.computePopCustomRepoApply, systemImage: "square.and.arrow.down", fullWidth: true) {
+                    viewModel.selectCustomModelRepo(query)
+                    viewModel.sendUXEvent(.closePopover)
+                }
+            }
+
+            if recipe == .llm {
+                HimalayaRowDivider()
+                let quantOptions: [HimalayaSegmentedOption<QuantizationPreset>] = [
+                    HimalayaSegmentedOption(.auto, title: l10n.computePopQuantAuto),
+                    HimalayaSegmentedOption(.q8_0, title: "Q8_0"),
+                    HimalayaSegmentedOption(.q6_K, title: "Q6_K"),
+                    HimalayaSegmentedOption(.q4_K_M, title: "Q4_K_M")
+                ]
+                HimalayaSegmentedControl(
+                    options: quantOptions,
+                    selection: $viewModel.draftConfig.quantization
+                )
+
+                if let breakdown = viewModel.currentVRAMEstimate.breakdown {
+                    let req = String(format: "%.1f", breakdown.requiredGB)
+                    let cap = String(format: "%.0f", breakdown.capacityGB)
+                    Text("\(req) / \(cap) GB")
+                        .font(.system(size: 11.5, weight: breakdown.fits ? .regular : .semibold))
+                        .monospacedDigit()
+                        .foregroundStyle(breakdown.fits ? HimalayaColor.textTertiary(isDark) : HimalayaColor.statusRed(isDark))
+                        .padding(.horizontal, 4)
+                } else {
+                    Text(l10n.computeVRAMUnknownLegend)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                        .padding(.horizontal, 4)
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 280)
+    }
+}
+
+private struct ComputeModelOptionRow: View {
+    let model: ComputeModelSpec
+    let displayTitle: String
+    let tokenBadge: String?
+    let isSelected: Bool
+    let isDark: Bool
+    let accent: Color
+    let onSelect: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+
+    nonisolated init(
+        model: ComputeModelSpec,
+        displayTitle: String,
+        tokenBadge: String?,
+        isSelected: Bool,
+        isDark: Bool,
+        accent: Color,
+        onSelect: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.model = model
+        self.displayTitle = displayTitle
+        self.tokenBadge = tokenBadge
+        self.isSelected = isSelected
+        self.isDark = isDark
+        self.accent = accent
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                HimalayaIcon("checkmark", size: 11)
+                    .foregroundStyle(accent)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+
+                Text(displayTitle)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+
+                Spacer()
+
+                if let tokenBadge {
+                    Text(tokenBadge)
+                        .font(.system(size: 10.5, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(HimalayaColor.statusAmber(isDark).opacity(0.14), in: Capsule())
+                }
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 34)
+            .background(
+                (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
+                in: shape
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+// MARK: - 4. Port & Public Cloudflare Exposure Popover
+
+private struct ComputePortPopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @State private var localPortText: String = ""
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let portError = viewModel.draftConfig.portValidationError
+        let durationOptions: [HimalayaSegmentedOption<Int>] = [
+            HimalayaSegmentedOption(15, title: "15m"),
+            HimalayaSegmentedOption(30, title: "30m"),
+            HimalayaSegmentedOption(60, title: "60m"),
+            HimalayaSegmentedOption(120, title: "120m")
+        ]
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(l10n.computePopPortTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                Spacer()
+                HimalayaHelpPopoverTrigger(
+                    accessibilityLabel: l10n.computePopPortTitle,
+                    helpText: l10n.computePopPortTitle,
+                    arrowEdge: .trailing
+                ) {
+                    Text(l10n.computePopPortExplain)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 240, alignment: .leading)
+                        .padding(12)
+                }
+            }
+            .padding(.horizontal, 4)
+
+            TextField(l10n.computePopPortPlaceholder, text: $localPortText)
+                .font(.system(size: 12.5, design: .monospaced))
+                .monospacedDigit()
+                .himalayaInputChrome(isError: portError != nil)
+                .accessibilityLabel(l10n.computePopPortTitle)
+                .onAppear {
+                    localPortText = viewModel.portInputDraft
+                }
+                .onChange(of: localPortText) { _, next in
+                    viewModel.updatePortInputDraft(next)
+                }
+
+            if let portError {
+                Text(portError == .reservedByColab8080 ? l10n.computeBlockPort8080 : l10n.computeBlockPortRange)
+                    .font(.system(size: 11.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.statusRed(isDark))
+                    .padding(.horizontal, 4)
+            } else {
+                Text("http://127.0.0.1:\(viewModel.draftConfig.localPort)\(viewModel.draftConfig.recipe.defaultEndpointPath)")
+                    .font(.system(size: 11.5, design: .monospaced))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .padding(.horizontal, 4)
+            }
+
+            HimalayaRowDivider()
+
+            HStack(spacing: 8) {
+                Text(l10n.computePopPublicToggle)
+                    .font(.system(size: 12.5, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                Spacer()
+                Toggle(l10n.computePopPublicToggle, isOn: $viewModel.draftConfig.enableCloudflareTunnel)
+                    .labelsHidden()
+                    .toggleStyle(HimalayaSwitchToggleStyle())
+            }
+            .padding(.horizontal, 4)
+
+            if viewModel.draftConfig.enableCloudflareTunnel {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.computePopPublicDuration)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .padding(.horizontal, 4)
+                    HimalayaSegmentedControl(
+                        options: durationOptions,
+                        selection: $viewModel.draftConfig.cloudflareExposureMinutes
+                    )
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 280)
+    }
+}
+
+// MARK: - 5. Idle Timeout Popover
+
+private struct ComputeIdlePopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    private let choices = [15, 30, 60]
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let accentColor = theme.accent
+        let selected = viewModel.draftConfig.idleShutdownMinutes
+        let idleOptions: [ComputeIdleChoiceItem] = choices.map { minutes in
+            ComputeIdleChoiceItem(minutes: minutes, label: l10n.computeTokenIdleMinutes(minutes))
+        }
+        let onSelectIdle: @MainActor @Sendable (Int) -> Void = { [viewModel] minutes in
+            viewModel.setIdleShutdownMinutes(minutes)
+            viewModel.sendUXEvent(.closePopover)
+        }
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l10n.computePopIdleTitle)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .padding(.horizontal, 6)
+
+            ForEach(idleOptions) { @Sendable item in
+                ComputeSimpleChoiceRow(
+                    label: item.label,
+                    isSelected: selected == item.minutes,
+                    isDark: isDark,
+                    accent: accentColor
+                ) {
+                    onSelectIdle(item.minutes)
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 280)
+    }
+}
+
+// MARK: - 6. Shutdown Action Popover
+
+private struct ComputeShutdownPopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let saveLabel = viewModel.draftConfig.recipe == .comfyui
+            ? l10n.computeTokenSaveWorksAndStop
+            : l10n.computeTokenSaveAndStop
+
+        VStack(alignment: .leading, spacing: 6) {
+            Text(l10n.computePopShutdownTitle)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .padding(.horizontal, 6)
+
+            if viewModel.draftConfig.mountDrive {
+                ComputeSimpleChoiceRow(
+                    label: saveLabel,
+                    isSelected: viewModel.draftConfig.saveBeforeShutdown,
+                    isDark: isDark,
+                    accent: theme.accent
+                ) {
+                    viewModel.setSaveBeforeShutdown(true)
+                    viewModel.sendUXEvent(.closePopover)
+                }
+            } else {
+                Text(l10n.computePopShutdownNeedsDrive)
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .padding(.horizontal, 6)
+            }
+
+            ComputeSimpleChoiceRow(
+                label: l10n.computeTokenStopDirect,
+                isSelected: !viewModel.draftConfig.effectiveSaveBeforeShutdown,
+                isDark: isDark,
+                accent: theme.accent
+            ) {
+                viewModel.setSaveBeforeShutdown(false)
+                viewModel.sendUXEvent(.closePopover)
+            }
+        }
+        .padding(10)
+        .frame(width: 280)
+    }
+}
+
+// MARK: - 7. Running Connection Health Detail Popover
+
+private struct ComputeConnectionHealthPopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let endpoint = viewModel.pipelineMachine.activeEndpoint ?? "—"
+        let driveMounted = viewModel.driveConsentMachine.state == .mounted
+
+        VStack(alignment: .leading, spacing: 8) {
+            Text(l10n.computeHealthHealthy)
+                .font(.system(size: 12.5, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+            VStack(alignment: .leading, spacing: 4) {
+                healthMetaRow(label: "Endpoint", value: endpoint, isDark: isDark)
+                healthMetaRow(
+                    label: "Google Drive",
+                    value: driveMounted ? l10n.computeCheckPassed : l10n.computeTokenNoDrive,
+                    isDark: isDark
+                )
+                healthMetaRow(
+                    label: l10n.computePublicLinkLabel,
+                    value: viewModel.activePublicExposure != nil ? l10n.computeCheckPassed : l10n.computeCheckOptionalUnset,
+                    isDark: isDark
+                )
+            }
+
+            HimalayaRowDivider()
+
+            HimalayaSecondaryButton(l10n.computeReconnectTunnel, systemImage: "arrow.triangle.2.circlepath", fullWidth: true) {
+                viewModel.triggerManualTunnelReconnect()
+                viewModel.sendUXEvent(.closePopover)
+            }
+        }
+        .padding(12)
+        .frame(width: 280)
+    }
+
+    private func healthMetaRow(label: String, value: String, isDark: Bool) -> some View {
+        HStack {
+            Text(label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            Spacer()
+            Text(value)
+                .font(.system(size: 11.5, design: .monospaced))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .lineLimit(1)
+                .truncationMode(.middle)
+        }
+    }
+}
+
+// MARK: - Reusable Popover Option Rows
+
+private struct ComputeChoiceOptionRow: View {
+    let title: String
+    let subtitle: String
+    let isSelected: Bool
+    let isDark: Bool
+    let accent: Color
+    let onSelect: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+
+    nonisolated init(
+        title: String,
+        subtitle: String,
+        isSelected: Bool,
+        isDark: Bool,
+        accent: Color,
+        onSelect: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.title = title
+        self.subtitle = subtitle
+        self.isSelected = isSelected
+        self.isDark = isDark
+        self.accent = accent
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        Button(action: onSelect) {
+            HStack(alignment: .top, spacing: 8) {
+                HimalayaIcon("checkmark", size: 11)
+                    .foregroundStyle(accent)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 14)
+                    .padding(.top, 3)
+                    .accessibilityHidden(true)
+
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(title)
+                        .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    Text(subtitle)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 6)
+            .background(
+                (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
+                in: shape
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}
+
+private struct ComputeIdleChoiceItem: Identifiable, Sendable {
+    let minutes: Int
+    let label: String
+    var id: Int { minutes }
+}
+
+private struct ComputeSimpleChoiceRow: View {
+    let label: String
+    let isSelected: Bool
+    let isDark: Bool
+    let accent: Color
+    let onSelect: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+
+    nonisolated init(
+        label: String,
+        isSelected: Bool,
+        isDark: Bool,
+        accent: Color,
+        onSelect: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.label = label
+        self.isSelected = isSelected
+        self.isDark = isDark
+        self.accent = accent
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        Button(action: onSelect) {
+            HStack(spacing: 8) {
+                HimalayaIcon("checkmark", size: 11)
+                    .foregroundStyle(accent)
+                    .opacity(isSelected ? 1 : 0)
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+
+                Text(label)
+                    .font(.system(size: 13, weight: isSelected ? .semibold : .regular))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+                Spacer()
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 34)
+            .background(
+                (isHovered || isSelected) ? HimalayaColor.selectedNeutral(isDark) : Color.clear,
+                in: shape
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
+    }
+}

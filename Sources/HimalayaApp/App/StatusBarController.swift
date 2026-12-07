@@ -23,6 +23,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
     private let antigravityViewModel: AntigravityViewModel
     private let usageViewModel: UsageViewModel
     private let logsViewModel: LogsViewModel
+    private let computeViewModel: ComputeViewModel?
     private let onOpenMainWindow: @MainActor @Sendable () -> Void
     private let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
 
@@ -75,6 +76,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         antigravityViewModel: AntigravityViewModel,
         usageViewModel: UsageViewModel,
         logsViewModel: LogsViewModel,
+        computeViewModel: ComputeViewModel? = nil,
         onOpenMainWindow: @escaping @MainActor @Sendable () -> Void,
         onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void
     ) {
@@ -84,6 +86,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
         self.antigravityViewModel = antigravityViewModel
         self.usageViewModel = usageViewModel
         self.logsViewModel = logsViewModel
+        self.computeViewModel = computeViewModel
         self.onOpenMainWindow = onOpenMainWindow
         self.onSelectModule = onSelectModule
         super.init()
@@ -270,6 +273,7 @@ final class StatusBarController: NSObject, NSPopoverDelegate {
             antigravityViewModel: antigravityViewModel,
             usageViewModel: usageViewModel,
             logsViewModel: logsViewModel,
+            computeViewModel: computeViewModel,
             onSelectModule: { [weak self] moduleID in
                 self?.closePopover()
                 self?.onSelectModule(moduleID)

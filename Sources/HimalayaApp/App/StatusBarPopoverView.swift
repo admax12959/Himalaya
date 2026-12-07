@@ -106,6 +106,7 @@ internal struct MenuBarPopoverContainerView: View {
     @Bindable var antigravityViewModel: AntigravityViewModel
     @Bindable var usageViewModel: UsageViewModel
     @Bindable var logsViewModel: LogsViewModel
+    var computeViewModel: ComputeViewModel?
     let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
     let onOpenMainWindow: @MainActor @Sendable () -> Void
 
@@ -133,6 +134,7 @@ internal struct MenuBarPopoverContainerView: View {
             antigravity: antigravityViewModel,
             usage: usageViewModel,
             logs: logsViewModel,
+            compute: computeViewModel,
             isProbeRevealed: isProbeRevealed
         )
 
@@ -202,6 +204,7 @@ internal struct MenuBarPopoverContainerView: View {
         antigravity: AntigravityViewModel,
         usage: UsageViewModel,
         logs: LogsViewModel,
+        compute: ComputeViewModel? = nil,
         isProbeRevealed: Bool
     ) -> StatusBarPopoverSnapshot {
         let alertSnap = sentinel.alertSnapshot
@@ -284,6 +287,13 @@ internal struct MenuBarPopoverContainerView: View {
                 return buildLogsRow(
                     title: descriptor.title(l10n: l10n),
                     logs: logs,
+                    l10n: l10n,
+                    isDark: isDark
+                )
+            case .compute:
+                return buildComputeRow(
+                    title: descriptor.title(l10n: l10n),
+                    compute: compute,
                     l10n: l10n,
                     isDark: isDark
                 )
@@ -627,6 +637,93 @@ internal struct MenuBarPopoverContainerView: View {
             inlineAction: nil,
             isDark: isDark
         )
+    }
+
+    private static func buildComputeRow(
+        title: String,
+        compute: ComputeViewModel?,
+        l10n: L10n,
+        isDark: Bool
+    ) -> StatusBarModulePulseItem {
+        guard let compute else {
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: nil,
+                summaryText: l10n.menuBarComputeIdle,
+                summaryTone: .neutral,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
+        let gpuLabel = (compute.activeAllocationAccelerator ?? compute.draftConfig.accelerator).cliFlagValue
+        switch compute.pipelineMachine.state {
+        case .ready:
+            let costStr = String(format: "%.2f CU", compute.liveBilledCostCU)
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .green,
+                summaryText: "\(gpuLabel) · \(costStr)",
+                summaryTone: .green,
+                monospaced: true,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .recoveringTunnel:
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .amber,
+                summaryText: l10n.menuBarComputeReconnecting,
+                summaryTone: .amber,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling:
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: .accent,
+                summaryText: "\(gpuLabel) · \(l10n.menuBarComputeStarting)",
+                summaryTone: .accent,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        case .idle, .receipt, .sessionLost, .failed:
+            let extCount = compute.externalSessionsOrdered.count
+            if extCount > 0 {
+                return StatusBarModulePulseItem(
+                    moduleID: .compute,
+                    title: title,
+                    dotTone: .amber,
+                    summaryText: l10n.computeExternalSummary(count: extCount, rateCU: compute.externalTotalCUPerHour, compact: true),
+                    summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            }
+            return StatusBarModulePulseItem(
+                moduleID: .compute,
+                title: title,
+                dotTone: nil,
+                summaryText: l10n.menuBarComputeIdle,
+                summaryTone: .neutral,
+                monospaced: false,
+                isDimmed: false,
+                inlineAction: nil,
+                isDark: isDark
+            )
+        }
     }
 }
 

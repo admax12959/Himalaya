@@ -249,6 +249,15 @@ struct DesignSystemContractTests {
         #expect(us1 == us2)
         let _: any Sendable = us1
 
+        let c1 = ComputeModuleMark(size: 16, isSelected: true)
+        let c2 = ComputeModuleMark(size: 16, isSelected: true)
+        let c3 = ComputeModuleMark(size: 16, isSelected: false)
+        #expect(c1 == c2)
+        #expect(c1 != c3)
+        let _: any Sendable = c1
+        #expect(ComputeChipFrameShape() == ComputeChipFrameShape())
+        let _: any Sendable = ComputeChipFrameShape()
+
         let m1 = HimalayaPeakMark(style: .micro, size: 20)
         let m2 = HimalayaPeakMark(style: .micro, size: 20)
         let m3 = HimalayaPeakMark(style: .watermark, size: 20)
@@ -352,6 +361,7 @@ struct DesignSystemContractTests {
         #expect(names.contains("AntigravityModuleMark.swift"))
         #expect(names.contains("LogsModuleMark.swift"))
         #expect(names.contains("UsageModuleMark.swift"))
+        #expect(names.contains("ComputeModuleMark.swift"))
 
         for file in files {
             let source = try String(contentsOf: file, encoding: .utf8)
@@ -1254,6 +1264,7 @@ struct DesignSystemContractTests {
             ("Sources/HimalayaApp/Features/Antigravity/AntigravityModuleView.swift", ".antigravity"),
             ("Sources/HimalayaApp/Features/Usage/UsageModuleView.swift", ".usage"),
             ("Sources/HimalayaApp/Features/Logs/LogsModuleView.swift", ".logs"),
+            ("Sources/HimalayaApp/Features/Compute/ComputeModuleView.swift", ".compute"),
             ("Sources/HimalayaApp/Features/Settings/SettingsModuleView.swift", ".settings")
         ]
 
