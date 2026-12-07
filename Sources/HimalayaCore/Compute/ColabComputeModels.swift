@@ -1,0 +1,1443 @@
+public import Foundation
+
+// MARK: - Compute Recipes & Accelerators
+
+/// High-level workload recipe selected at the start of the V9 sentence composer.
+public enum ComputeRecipe: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case llm
+    case comfyui
+    case notebook
+
+    public var id: String { rawValue }
+
+    public var defaultAccelerator: ColabAccelerator {
+        switch self {
+        case .llm: return .a100
+        case .comfyui: return .l4
+        case .notebook: return .t4
+        }
+    }
+
+    public var defaultRequire80GB: Bool {
+        self == .llm
+    }
+
+    public var defaultModelID: String {
+        switch self {
+        case .llm: return "qwen3-32b"
+        case .comfyui: return "flux-dev"
+        case .notebook: return "nb-blank"
+        }
+    }
+
+    public var defaultLocalPort: Int {
+        switch self {
+        case .llm: return 8000
+        case .comfyui: return 8188
+        case .notebook: return 8888
+        }
+    }
+
+    public var defaultEndpointPath: String {
+        switch self {
+        case .llm: return "/v1"
+        case .comfyui: return ""
+        case .notebook: return "/lab"
+        }
+    }
+}
+
+/// Supported Google Colab GPU accelerators.
+///
+/// Key contract:
+/// - `g4` and `h100` do NOT support `--high-mem` (`supportsHighMem == false`).
+/// - `a100` may allocate either 40 GB or 80 GB unless strict 80 GB filtering is enabled,
+///   so `conservativeWorstCaseVRAMGB` is `40.0` before `nvidia-smi` verification.
+public enum ColabAccelerator: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case t4
+    case l4
+    case a100
+    case h100
+    case g4
+
+    public var id: String { rawValue }
+
+    /// CLI flag value passed to `colab new --gpu <value>`.
+    public var cliFlagValue: String {
+        switch self {
+        case .t4: return "T4"
+        case .l4: return "L4"
+        case .a100: return "A100"
+        case .h100: return "H100"
+        case .g4: return "G4"
+        }
+    }
+
+    /// Advertised peak VRAM in GiB.
+    public var nominalVRAMGB: Double {
+        switch self {
+        case .t4: return 16.0
+        case .l4: return 24.0
+        case .a100: return 80.0
+        case .h100: return 80.0
+        case .g4: return 96.0
+        }
+    }
+
+    /// Conservative pre-allocation VRAM capacity in GiB when strict 80 GB enforcement is off.
+    public var conservativeWorstCaseVRAMGB: Double {
+        switch self {
+        case .a100: return 40.0
+        case .t4, .l4, .h100, .g4: return nominalVRAMGB
+        }
+    }
+
+    /// Reference Colab compute unit burn rate (CU/hour).
+    public var estimatedCUPerHour: Double {
+        switch self {
+        case .t4: return 1.9
+        case .l4: return 4.8
+        case .a100: return 11.8
+        case .h100: return 18.5
+        case .g4: return 9.6
+        }
+    }
+
+    /// Whether `colab new` accepts `--high-mem` for this accelerator.
+    /// G4 and H100 reject `--high-mem` on the Colab backend and must NEVER emit it.
+    public var supportsHighMem: Bool {
+        switch self {
+        case .t4, .l4, .a100:
+            return true
+        case .h100, .g4:
+            return false
+        }
+    }
+
+    /// Whether this accelerator has mixed 40 GB / 80 GB pools requiring an optional strict 80 GB guard.
+    public var supports80GBStrictFilter: Bool {
+        self == .a100
+    }
+
+    /// Returns `true` only when `--high-mem` was requested AND the accelerator supports it.
+    public func effectiveHighMemFlag(requested: Bool) -> Bool {
+        requested && supportsHighMem
+    }
+
+    /// Attempts to parse a Colab hardware string (`T4`, `L4`, `A100`, `H100`, `G4`).
+    public static func parseCLIHardware(_ raw: String) -> ColabAccelerator? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased() {
+        case "T4": return .t4
+        case "L4": return .l4
+        case "A100": return .a100
+        case "H100": return .h100
+        case "G4": return .g4
+        default: return nil
+        }
+    }
+}
+
+/// Quantization preset for LLM inference (or automatic best-fit selection).
+public enum QuantizationPreset: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case auto
+    case q8_0 = "Q8_0"
+    case q6_K = "Q6_K"
+    case q4_K_M = "Q4_K_M"
+
+    public var id: String { rawValue }
+
+    /// Concrete quantization levels ordered from highest fidelity to lowest memory footprint.
+    public static let concretePresets: [QuantizationPreset] = [.q8_0, .q6_K, .q4_K_M]
+
+    public var isConcrete: Bool {
+        self != .auto
+    }
+}
+
+// MARK: - Model Specs & Catalog
+
+/// Declarative model metadata used for VRAM estimation and HF token gating.
+/// Missing `weightsGBByQuant` or `kvCacheGB` intentionally triggers fail-closed `.unknown` VRAM degradation.
+public struct ComputeModelSpec: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let recipe: ComputeRecipe
+    public let displayName: String
+    public let hfRepoID: String?
+    public let requiresHFToken: Bool
+    public let weightsGBByQuant: [QuantizationPreset: Double]?
+    public let kvCacheGB: Double?
+
+    public init(
+        id: String,
+        recipe: ComputeRecipe,
+        displayName: String,
+        hfRepoID: String? = nil,
+        requiresHFToken: Bool = false,
+        weightsGBByQuant: [QuantizationPreset: Double]?,
+        kvCacheGB: Double?
+    ) {
+        self.id = id
+        self.recipe = recipe
+        self.displayName = displayName
+        self.hfRepoID = hfRepoID
+        self.requiresHFToken = requiresHFToken
+        self.weightsGBByQuant = weightsGBByQuant
+        self.kvCacheGB = kvCacheGB
+    }
+
+    public var hasCompleteVRAMMetadata: Bool {
+        guard let weights = weightsGBByQuant, let kv = kvCacheGB, kv >= 0 else {
+            return false
+        }
+        return QuantizationPreset.concretePresets.allSatisfy { preset in
+            if let value = weights[preset] {
+                return value > 0
+            }
+            return false
+        }
+    }
+}
+
+/// Built-in curated models synchronized with the V9 prototype defaults.
+public enum ComputeModelCatalog {
+    public static let builtInModels: [ComputeModelSpec] = [
+        ComputeModelSpec(
+            id: "qwen3-32b",
+            recipe: .llm,
+            displayName: "Qwen3-32B",
+            hfRepoID: "Qwen/Qwen3-32B-GGUF",
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 36.0, .q6_K: 28.0, .q4_K_M: 21.0],
+            kvCacheGB: 8.0
+        ),
+        ComputeModelSpec(
+            id: "qwen25-14b",
+            recipe: .llm,
+            displayName: "Qwen2.5-14B",
+            hfRepoID: "Qwen/Qwen2.5-14B-Instruct-GGUF",
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 16.0, .q6_K: 13.0, .q4_K_M: 9.5],
+            kvCacheGB: 4.0
+        ),
+        ComputeModelSpec(
+            id: "qwen25-7b",
+            recipe: .llm,
+            displayName: "Qwen2.5-7B",
+            hfRepoID: "Qwen/Qwen2.5-7B-Instruct-GGUF",
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5],
+            kvCacheGB: 3.0
+        ),
+        ComputeModelSpec(
+            id: "llama31-8b",
+            recipe: .llm,
+            displayName: "Llama 3.1 8B",
+            hfRepoID: "meta-llama/Llama-3.1-8B-Instruct",
+            requiresHFToken: true,
+            weightsGBByQuant: [.q8_0: 9.0, .q6_K: 7.0, .q4_K_M: 5.5],
+            kvCacheGB: 3.0
+        ),
+        ComputeModelSpec(
+            id: "flux-dev",
+            recipe: .comfyui,
+            displayName: "FLUX.1-dev",
+            hfRepoID: "black-forest-labs/FLUX.1-dev",
+            requiresHFToken: true,
+            weightsGBByQuant: [.q8_0: 12.5, .q6_K: 9.8, .q4_K_M: 7.0],
+            kvCacheGB: 6.0
+        ),
+        ComputeModelSpec(
+            id: "flux-schnell",
+            recipe: .comfyui,
+            displayName: "FLUX.1-schnell",
+            hfRepoID: "black-forest-labs/FLUX.1-schnell",
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 12.5, .q6_K: 9.8, .q4_K_M: 7.0],
+            kvCacheGB: 5.5
+        ),
+        ComputeModelSpec(
+            id: "sdxl",
+            recipe: .comfyui,
+            displayName: "SDXL 1.0",
+            hfRepoID: "stabilityai/stable-diffusion-xl-base-1.0",
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 7.0, .q6_K: 7.0, .q4_K_M: 7.0],
+            kvCacheGB: 2.0
+        ),
+        ComputeModelSpec(
+            id: "nb-blank",
+            recipe: .notebook,
+            displayName: "Blank Notebook",
+            hfRepoID: nil,
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 1.5, .q6_K: 1.5, .q4_K_M: 1.5],
+            kvCacheGB: 0.5
+        ),
+        ComputeModelSpec(
+            id: "nb-torch",
+            recipe: .notebook,
+            displayName: "PyTorch 2.6",
+            hfRepoID: nil,
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 4.0, .q6_K: 4.0, .q4_K_M: 4.0],
+            kvCacheGB: 2.0
+        ),
+        ComputeModelSpec(
+            id: "nb-vllm",
+            recipe: .notebook,
+            displayName: "vLLM Dev",
+            hfRepoID: nil,
+            requiresHFToken: false,
+            weightsGBByQuant: [.q8_0: 6.5, .q6_K: 6.5, .q4_K_M: 6.5],
+            kvCacheGB: 2.5
+        )
+    ]
+
+    public static func model(id: String) -> ComputeModelSpec? {
+        builtInModels.first { $0.id == id }
+    }
+
+    public static func models(for recipe: ComputeRecipe) -> [ComputeModelSpec] {
+        builtInModels.filter { $0.recipe == recipe }
+    }
+}
+
+// MARK: - Port & Cost Guard Configuration
+
+/// Port validation errors for local/remote tunnel forwarding.
+/// Port 8080 is occupied by the Colab runtime proxy inside the VM and is strictly forbidden.
+public enum ComputePortValidationError: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case reservedByColab8080
+    case outOfRange
+}
+
+/// Persistent cost-guard and default exposure preferences.
+public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
+    public var maxRunMinutes: Int
+    public var balanceFloorCU: Double
+    public var defaultIdleMinutes: Int
+    public var defaultCloudflareMinutes: Int
+
+    public init(
+        maxRunMinutes: Int = 120,
+        balanceFloorCU: Double = 5.0,
+        defaultIdleMinutes: Int = 30,
+        defaultCloudflareMinutes: Int = 30
+    ) {
+        self.maxRunMinutes = max(15, maxRunMinutes)
+        self.balanceFloorCU = max(0.0, balanceFloorCU)
+        self.defaultIdleMinutes = max(5, defaultIdleMinutes)
+        self.defaultCloudflareMinutes = max(5, defaultCloudflareMinutes)
+    }
+}
+
+/// Complete declarative draft edited inside the V9 sentence composer.
+public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
+    public static let minAllowedPort: Int = 1024
+    public static let maxAllowedPort: Int = 65535
+    public static let forbiddenColabRuntimePort: Int = 8080
+
+    public var recipe: ComputeRecipe
+    public var accelerator: ColabAccelerator
+    public var require80GB: Bool
+    public var requestHighMem: Bool
+    public var modelID: String
+    public var customModelRepoID: String?
+    public var quantization: QuantizationPreset
+    public var mountDrive: Bool
+    public var localPort: Int
+    public var enableCloudflareTunnel: Bool
+    public var cloudflareExposureMinutes: Int
+    public var idleShutdownMinutes: Int
+    public var saveBeforeShutdown: Bool
+
+    public init(
+        recipe: ComputeRecipe,
+        accelerator: ColabAccelerator,
+        require80GB: Bool,
+        requestHighMem: Bool = false,
+        modelID: String,
+        customModelRepoID: String? = nil,
+        quantization: QuantizationPreset = .auto,
+        mountDrive: Bool = true,
+        localPort: Int,
+        enableCloudflareTunnel: Bool = false,
+        cloudflareExposureMinutes: Int = 30,
+        idleShutdownMinutes: Int = 30,
+        saveBeforeShutdown: Bool = true
+    ) {
+        self.recipe = recipe
+        self.accelerator = accelerator
+        self.require80GB = require80GB
+        self.requestHighMem = requestHighMem
+        self.modelID = modelID
+        self.customModelRepoID = customModelRepoID
+        self.quantization = quantization
+        self.mountDrive = mountDrive
+        self.localPort = localPort
+        self.enableCloudflareTunnel = enableCloudflareTunnel
+        self.cloudflareExposureMinutes = cloudflareExposureMinutes
+        self.idleShutdownMinutes = idleShutdownMinutes
+        self.saveBeforeShutdown = saveBeforeShutdown
+    }
+
+    public static func defaultConfig(
+        for recipe: ComputeRecipe,
+        guards: ComputeGuardsConfig = ComputeGuardsConfig()
+    ) -> ComputeDraftConfig {
+        ComputeDraftConfig(
+            recipe: recipe,
+            accelerator: recipe.defaultAccelerator,
+            require80GB: recipe.defaultRequire80GB,
+            requestHighMem: false,
+            modelID: recipe.defaultModelID,
+            customModelRepoID: nil,
+            quantization: .auto,
+            mountDrive: true,
+            localPort: recipe.defaultLocalPort,
+            enableCloudflareTunnel: false,
+            cloudflareExposureMinutes: guards.defaultCloudflareMinutes,
+            idleShutdownMinutes: guards.defaultIdleMinutes,
+            saveBeforeShutdown: true
+        )
+    }
+
+    public static func validatePort(_ port: Int) -> ComputePortValidationError? {
+        if port == forbiddenColabRuntimePort {
+            return .reservedByColab8080
+        }
+        if port < minAllowedPort || port > maxAllowedPort {
+            return .outOfRange
+        }
+        return nil
+    }
+
+    public var portValidationError: ComputePortValidationError? {
+        Self.validatePort(localPort)
+    }
+
+    public var isPortValid: Bool {
+        portValidationError == nil
+    }
+
+    /// Strict 80 GB pool filtering only applies to A100.
+    public var effectiveRequire80GB: Bool {
+        accelerator.supports80GBStrictFilter && require80GB
+    }
+
+    /// G4 and H100 NEVER pass `--high-mem`.
+    public var effectiveHighMem: Bool {
+        accelerator.effectiveHighMemFlag(requested: requestHighMem)
+    }
+
+    /// Saving artifacts before shutdown requires Drive to be mounted.
+    public var effectiveSaveBeforeShutdown: Bool {
+        mountDrive && saveBeforeShutdown
+    }
+}
+
+// MARK: - Accounts, Usage, Sessions & History
+
+/// Summary of an isolated Google Colab account slot managed by Himalaya.
+public struct ComputeAccountSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: String
+    public let email: String
+    public var isActive: Bool
+    public var isExpired: Bool
+    public var lastKnownBalanceCU: Double?
+    public var lastSyncedAt: Date?
+
+    public init(
+        id: String,
+        email: String,
+        isActive: Bool,
+        isExpired: Bool,
+        lastKnownBalanceCU: Double? = nil,
+        lastSyncedAt: Date? = nil
+    ) {
+        self.id = id
+        self.email = email
+        self.isActive = isActive
+        self.isExpired = isExpired
+        self.lastKnownBalanceCU = lastKnownBalanceCU
+        self.lastSyncedAt = lastSyncedAt
+    }
+}
+
+/// Point-in-time snapshot parsed from `colab usage`.
+public struct ComputeUsageSnapshot: Sendable, Equatable, Hashable, Codable {
+    public let balanceCU: Double
+    public let usageRateCUPerHour: Double
+    public let activeAssignments: Int
+    public let fetchedAt: Date
+
+    public init(
+        balanceCU: Double,
+        usageRateCUPerHour: Double,
+        activeAssignments: Int,
+        fetchedAt: Date
+    ) {
+        self.balanceCU = balanceCU
+        self.usageRateCUPerHour = usageRateCUPerHour
+        self.activeAssignments = activeAssignments
+        self.fetchedAt = fetchedAt
+    }
+}
+
+/// Provenance of a remote Colab assignment reported by `colab sessions`.
+public enum ColabSessionOrigin: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    /// Started and tracked in Himalaya's isolated account state file.
+    case managedByHimalaya
+    /// Started outside Himalaya in the Colab web browser.
+    case externalBrowser
+    /// Started outside Himalaya via a local or remote terminal CLI.
+    case externalTerminal
+    /// Unnamed server assignment (`[?]`) with no local session entry.
+    case unnamedExternal
+}
+
+/// A remote Colab runtime assignment discovered under an account.
+public struct ColabServerSession: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public var id: String { endpoint }
+    public let endpoint: String
+    public let sessionName: String?
+    public let accelerator: ColabAccelerator?
+    public let hardwareLabel: String
+    public let isHighMem: Bool
+    public let origin: ColabSessionOrigin
+    public let estimatedCUPerHour: Double
+    public let ageMinutes: Int?
+    public let accountID: String
+
+    public init(
+        endpoint: String,
+        sessionName: String?,
+        accelerator: ColabAccelerator?,
+        hardwareLabel: String,
+        isHighMem: Bool,
+        origin: ColabSessionOrigin,
+        estimatedCUPerHour: Double,
+        ageMinutes: Int?,
+        accountID: String
+    ) {
+        self.endpoint = endpoint
+        self.sessionName = sessionName
+        self.accelerator = accelerator
+        self.hardwareLabel = hardwareLabel
+        self.isHighMem = isHighMem
+        self.origin = origin
+        self.estimatedCUPerHour = estimatedCUPerHour
+        self.ageMinutes = ageMinutes
+        self.accountID = accountID
+    }
+
+    public var isExternal: Bool {
+        origin != .managedByHimalaya
+    }
+
+    public var isUnnamed: Bool {
+        sessionName == nil || origin == .unnamedExternal
+    }
+}
+
+/// Outcome recorded in the recent runs history list.
+public enum ComputeRunOutcome: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case stoppedAndSaved
+    case stoppedWithoutSaving
+    case idleAutoStoppedAndSaved
+    case idleAutoStoppedWithoutSaving
+    case balanceFloorStopped
+    case maxRunLimitStopped
+    case sessionLost
+    case cancelled
+}
+
+/// Persisted record of a completed compute session.
+public struct ComputeRunHistoryEntry: Sendable, Equatable, Hashable, Codable, Identifiable {
+    public let id: UUID
+    public let title: String
+    public let startedAt: Date
+    public let durationSeconds: Int
+    public let estimatedCostCU: Double
+    public let outcome: ComputeRunOutcome
+    public let recipe: ComputeRecipe
+    public let draftSnapshot: ComputeDraftConfig
+    /// Takeover runs are non-loadable records in the recent runs list.
+    public let wasExternalTakeover: Bool
+    public let externalEndpoint: String?
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        startedAt: Date,
+        durationSeconds: Int,
+        estimatedCostCU: Double,
+        outcome: ComputeRunOutcome,
+        recipe: ComputeRecipe,
+        draftSnapshot: ComputeDraftConfig,
+        wasExternalTakeover: Bool = false,
+        externalEndpoint: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.startedAt = startedAt
+        self.durationSeconds = max(0, durationSeconds)
+        self.estimatedCostCU = max(0.0, estimatedCostCU)
+        self.outcome = outcome
+        self.recipe = recipe
+        self.draftSnapshot = draftSnapshot
+        self.wasExternalTakeover = wasExternalTakeover
+        self.externalEndpoint = externalEndpoint
+    }
+
+    public var canLoadIntoComposer: Bool {
+        !wasExternalTakeover
+    }
+}
+
+// MARK: - Config Center Check Items & Statuses
+
+/// Configuration center navigation pane.
+public enum ComputeConfigPane: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case account
+    case keysAndPublic
+    case networkAndEnv
+    case costGuards
+
+    public var id: String { rawValue }
+}
+
+/// The 7 preflight diagnostic check items shown in the Configuration & Credentials center.
+public enum ComputeCheckItemID: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case account
+    case hfToken
+    case cfToken
+    case sshKey
+    case proxy
+    case cliToolchain
+    case keyring
+
+    public var id: String { rawValue }
+
+    public var pane: ComputeConfigPane {
+        switch self {
+        case .account:
+            return .account
+        case .hfToken, .cfToken, .sshKey:
+            return .keysAndPublic
+        case .proxy, .cliToolchain, .keyring:
+            return .networkAndEnv
+        }
+    }
+
+    /// Cloudflare credentials are optional (Quick Tunnel fallback).
+    public var isOptional: Bool {
+        self == .cfToken
+    }
+}
+
+/// Structured failure reason for a single check item (finite domain for formal verification).
+public enum ComputeCheckFailureKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case missing
+    case expired
+    case invalid
+    case locked
+    case offline
+    case missingPySocks
+    case rsaOnlyKey
+    case unavailable
+    case timeout
+}
+
+/// Explicit per-item check status (fail-closed: starts `.unchecked`, never falsely green).
+public enum ComputeCheckStatus: Sendable, Equatable, Hashable, Codable {
+    case unchecked
+    case checking
+    case passed
+    case failed(ComputeCheckFailureKind)
+    case optionalUnset
+
+    public var isPassed: Bool {
+        self == .passed
+    }
+
+    public var isChecking: Bool {
+        self == .checking
+    }
+
+    public var isUnchecked: Bool {
+        self == .unchecked
+    }
+
+    public var isOptionalUnset: Bool {
+        self == .optionalUnset
+    }
+
+    public var isFailed: Bool {
+        if case .failed = self {
+            return true
+        }
+        return false
+    }
+
+    public var isTimedOut: Bool {
+        self == .failed(.timeout)
+    }
+
+    public var failureKind: ComputeCheckFailureKind? {
+        if case .failed(let kind) = self {
+            return kind
+        }
+        return nil
+    }
+}
+
+// MARK: - Two-Stage VRAM Estimator
+
+/// Which stage of GPU VRAM knowledge produced an estimate.
+public enum ComputeVRAMEstimationPhase: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    /// Pre-allocation estimate using nominal or conservative worst-case GPU capacity (e.g. A100 40 GB).
+    case preAllocationEstimate
+    /// Post-allocation verification grounded in real `nvidia-smi` memory reporting.
+    case measuredNvidiaSMI
+}
+
+/// Detailed VRAM allocation breakdown when model metadata is available.
+public struct ComputeVRAMBreakdown: Sendable, Equatable, Hashable, Codable {
+    public let selectedQuantization: QuantizationPreset
+    public let weightsGB: Double
+    public let kvCacheGB: Double
+    public let systemOverheadGB: Double
+    public let requiredGB: Double
+    public let capacityGB: Double
+    public let freeGB: Double
+    public let overflowGB: Double
+    public let fits: Bool
+    public let isConservativeWorstCase: Bool
+    public let phase: ComputeVRAMEstimationPhase
+    public let estimatedCUPerHour: Double
+
+    public init(
+        selectedQuantization: QuantizationPreset,
+        weightsGB: Double,
+        kvCacheGB: Double,
+        systemOverheadGB: Double,
+        requiredGB: Double,
+        capacityGB: Double,
+        freeGB: Double,
+        overflowGB: Double,
+        fits: Bool,
+        isConservativeWorstCase: Bool,
+        phase: ComputeVRAMEstimationPhase,
+        estimatedCUPerHour: Double
+    ) {
+        self.selectedQuantization = selectedQuantization
+        self.weightsGB = weightsGB
+        self.kvCacheGB = kvCacheGB
+        self.systemOverheadGB = systemOverheadGB
+        self.requiredGB = requiredGB
+        self.capacityGB = capacityGB
+        self.freeGB = freeGB
+        self.overflowGB = overflowGB
+        self.fits = fits
+        self.isConservativeWorstCase = isConservativeWorstCase
+        self.phase = phase
+        self.estimatedCUPerHour = estimatedCUPerHour
+    }
+}
+
+/// Result of two-stage VRAM estimation.
+public enum ComputeVRAMEstimate: Sendable, Equatable, Hashable, Codable {
+    case estimated(ComputeVRAMBreakdown)
+    /// Returned when model metadata is absent or incomplete; UI degrades to a striped bar and requires confirmation.
+    case unknown(
+        capacityGB: Double,
+        isConservativeWorstCase: Bool,
+        phase: ComputeVRAMEstimationPhase,
+        estimatedCUPerHour: Double
+    )
+
+    public var isUnknown: Bool {
+        if case .unknown = self { return true }
+        return false
+    }
+
+    public var breakdown: ComputeVRAMBreakdown? {
+        if case .estimated(let value) = self { return value }
+        return nil
+    }
+
+    public var capacityGB: Double {
+        switch self {
+        case .estimated(let breakdown): return breakdown.capacityGB
+        case .unknown(let capacityGB, _, _, _): return capacityGB
+        }
+    }
+
+    public var isConservativeWorstCase: Bool {
+        switch self {
+        case .estimated(let breakdown): return breakdown.isConservativeWorstCase
+        case .unknown(_, let isConservativeWorstCase, _, _): return isConservativeWorstCase
+        }
+    }
+
+    public var phase: ComputeVRAMEstimationPhase {
+        switch self {
+        case .estimated(let breakdown): return breakdown.phase
+        case .unknown(_, _, let phase, _): return phase
+        }
+    }
+
+    public var estimatedCUPerHour: Double {
+        switch self {
+        case .estimated(let breakdown): return breakdown.estimatedCUPerHour
+        case .unknown(_, _, _, let rate): return rate
+        }
+    }
+}
+
+/// Pure deterministic two-stage VRAM estimator (conservative 40 GB A100 pre-flight + `nvidia-smi` measured).
+public enum ComputeVRAMEstimator {
+    public static let systemOverheadGB: Double = 1.2
+    public static let autoQuantSafetyHeadroomRatio: Double = 0.96
+
+    public static func estimate(
+        config: ComputeDraftConfig,
+        model: ComputeModelSpec?,
+        actualMeasuredVRAMGB: Double? = nil
+    ) -> ComputeVRAMEstimate {
+        let rate = config.accelerator.estimatedCUPerHour
+
+        let phase: ComputeVRAMEstimationPhase
+        let isConservativeWorstCase: Bool
+        let capacityGB: Double
+
+        if let measured = actualMeasuredVRAMGB, measured.isFinite, measured > 0 {
+            phase = .measuredNvidiaSMI
+            isConservativeWorstCase = false
+            capacityGB = roundTenth(measured)
+        } else {
+            phase = .preAllocationEstimate
+            let conservative = config.accelerator.supports80GBStrictFilter && !config.effectiveRequire80GB
+            isConservativeWorstCase = conservative
+            capacityGB = conservative
+                ? config.accelerator.conservativeWorstCaseVRAMGB
+                : config.accelerator.nominalVRAMGB
+        }
+
+        guard let model,
+              model.hasCompleteVRAMMetadata,
+              let weightsByQuant = model.weightsGBByQuant,
+              let kvCacheGB = model.kvCacheGB
+        else {
+            return .unknown(
+                capacityGB: capacityGB,
+                isConservativeWorstCase: isConservativeWorstCase,
+                phase: phase,
+                estimatedCUPerHour: rate
+            )
+        }
+
+        let selectedQuant: QuantizationPreset
+        if config.recipe != .llm || config.quantization == .auto {
+            selectedQuant = QuantizationPreset.concretePresets.first { preset in
+                guard let weights = weightsByQuant[preset] else { return false }
+                return weights + kvCacheGB + systemOverheadGB <= capacityGB * autoQuantSafetyHeadroomRatio
+            } ?? .q4_K_M
+        } else {
+            selectedQuant = config.quantization
+        }
+
+        guard let weightsGB = weightsByQuant[selectedQuant] else {
+            return .unknown(
+                capacityGB: capacityGB,
+                isConservativeWorstCase: isConservativeWorstCase,
+                phase: phase,
+                estimatedCUPerHour: rate
+            )
+        }
+
+        let requiredGB = roundTenth(weightsGB + kvCacheGB + systemOverheadGB)
+        let fits = requiredGB <= capacityGB
+        let freeGB = fits ? roundTenth(max(0.0, capacityGB - requiredGB)) : 0.0
+        let overflowGB = fits ? 0.0 : roundTenth(max(0.0, requiredGB - capacityGB))
+
+        return .estimated(
+            ComputeVRAMBreakdown(
+                selectedQuantization: selectedQuant,
+                weightsGB: roundTenth(weightsGB),
+                kvCacheGB: roundTenth(kvCacheGB),
+                systemOverheadGB: systemOverheadGB,
+                requiredGB: requiredGB,
+                capacityGB: capacityGB,
+                freeGB: freeGB,
+                overflowGB: overflowGB,
+                fits: fits,
+                isConservativeWorstCase: isConservativeWorstCase,
+                phase: phase,
+                estimatedCUPerHour: rate
+            )
+        )
+    }
+
+    /// Suggests the highest-fidelity alternative LLM quantization preset that fits the active capacity.
+    public static func suggestedQuantizationFix(
+        config: ComputeDraftConfig,
+        model: ComputeModelSpec?,
+        actualMeasuredVRAMGB: Double? = nil
+    ) -> QuantizationPreset? {
+        guard config.recipe == .llm,
+              let model,
+              model.hasCompleteVRAMMetadata,
+              let weightsByQuant = model.weightsGBByQuant,
+              let kvCacheGB = model.kvCacheGB
+        else {
+            return nil
+        }
+
+        let capacityGB = estimate(
+            config: config,
+            model: model,
+            actualMeasuredVRAMGB: actualMeasuredVRAMGB
+        ).capacityGB
+
+        return QuantizationPreset.concretePresets.first { preset in
+            guard preset != config.quantization, let weights = weightsByQuant[preset] else {
+                return false
+            }
+            return roundTenth(weights + kvCacheGB + systemOverheadGB) <= capacityGB
+        }
+    }
+
+    private static func roundTenth(_ value: Double) -> Double {
+        (value * 10.0).rounded() / 10.0
+    }
+}
+
+// MARK: - Fail-Closed Launch Gate
+
+/// Status of the local SSH key inspected on disk (`~/.ssh/id_ed25519` / `id_ecdsa`).
+public enum ComputeSSHKeyStatus: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case ed25519Ready
+    case ecdsaReady
+    case rsaOnly
+    case missing
+
+    public var isSupportedByColab: Bool {
+        self == .ed25519Ready || self == .ecdsaReady
+    }
+}
+
+/// Fail-closed blocking reasons surfaced in the single stage-footer reason slot.
+public enum ComputeBlockReason: Sendable, Equatable, Hashable, Codable {
+    case networkOffline
+    case socks5MissingPySocks
+    case cliToolchainUnavailable
+    case keyringLocked
+    case noActiveAccount
+    case accountExpired
+    case sshKeyUnsupported(ComputeSSHKeyStatus)
+    case missingHFToken(modelName: String)
+    case invalidPort(ComputePortValidationError)
+    case balanceBelowFloor(balanceCU: Double, floorCU: Double)
+    case insufficientVRAM(
+        requiredGB: Double,
+        capacityGB: Double,
+        suggestedQuant: QuantizationPreset?,
+        canLock80GB: Bool,
+        canUpgradeToA100: Bool
+    )
+}
+
+/// Priority-ordered launch gate verdict (blockers > unknown-VRAM confirmation > normal estimate).
+public enum ComputeLaunchGateVerdict: Sendable, Equatable, Hashable, Codable {
+    case ready(estimatedCUPerHour: Double, estimatedRunnableSeconds: Int?)
+    case requiresUnknownVRAMConfirmation(estimatedCUPerHour: Double, estimatedRunnableSeconds: Int?)
+    case blocked(ComputeBlockReason)
+
+    public var isBlocked: Bool {
+        if case .blocked = self { return true }
+        return false
+    }
+
+    public var requiresConfirmation: Bool {
+        if case .requiresUnknownVRAMConfirmation = self { return true }
+        return false
+    }
+
+    public var blockReason: ComputeBlockReason? {
+        if case .blocked(let reason) = self { return reason }
+        return nil
+    }
+}
+
+/// Snapshot of runtime prerequisites evaluated fail-closed before launching a session.
+public struct ComputeGateInput: Sendable, Equatable, Hashable {
+    public let config: ComputeDraftConfig
+    public let model: ComputeModelSpec?
+    public let guards: ComputeGuardsConfig
+    public let activeAccount: ComputeAccountSummary?
+    public let isNetworkOnline: Bool
+    public let requiresPySocksForProxy: Bool
+    public let hasPySocks: Bool
+    public let isCLIToolchainAvailable: Bool
+    public let isKeyringUnlocked: Bool
+    public let sshKeyStatus: ComputeSSHKeyStatus
+    public let hasHFToken: Bool
+
+    public init(
+        config: ComputeDraftConfig,
+        model: ComputeModelSpec?,
+        guards: ComputeGuardsConfig,
+        activeAccount: ComputeAccountSummary?,
+        isNetworkOnline: Bool,
+        requiresPySocksForProxy: Bool = false,
+        hasPySocks: Bool = true,
+        isCLIToolchainAvailable: Bool = true,
+        isKeyringUnlocked: Bool,
+        sshKeyStatus: ComputeSSHKeyStatus,
+        hasHFToken: Bool
+    ) {
+        self.config = config
+        self.model = model
+        self.guards = guards
+        self.activeAccount = activeAccount
+        self.isNetworkOnline = isNetworkOnline
+        self.requiresPySocksForProxy = requiresPySocksForProxy
+        self.hasPySocks = hasPySocks
+        self.isCLIToolchainAvailable = isCLIToolchainAvailable
+        self.isKeyringUnlocked = isKeyringUnlocked
+        self.sshKeyStatus = sshKeyStatus
+        self.hasHFToken = hasHFToken
+    }
+}
+
+/// Deterministic fail-closed launch gate evaluator.
+public enum ComputeLaunchGateEvaluator {
+    public static func evaluate(_ input: ComputeGateInput) -> ComputeLaunchGateVerdict {
+        if !input.isNetworkOnline {
+            return .blocked(.networkOffline)
+        }
+        if !input.isCLIToolchainAvailable {
+            return .blocked(.cliToolchainUnavailable)
+        }
+        if input.requiresPySocksForProxy && !input.hasPySocks {
+            return .blocked(.socks5MissingPySocks)
+        }
+        if !input.isKeyringUnlocked {
+            return .blocked(.keyringLocked)
+        }
+        guard let account = input.activeAccount else {
+            return .blocked(.noActiveAccount)
+        }
+        if account.isExpired {
+            return .blocked(.accountExpired)
+        }
+        if !input.sshKeyStatus.isSupportedByColab {
+            return .blocked(.sshKeyUnsupported(input.sshKeyStatus))
+        }
+        if let model = input.model, model.requiresHFToken && !input.hasHFToken {
+            return .blocked(.missingHFToken(modelName: model.displayName))
+        }
+        if let portError = input.config.portValidationError {
+            return .blocked(.invalidPort(portError))
+        }
+        if let balance = account.lastKnownBalanceCU, balance <= input.guards.balanceFloorCU {
+            return .blocked(.balanceBelowFloor(balanceCU: balance, floorCU: input.guards.balanceFloorCU))
+        }
+
+        let estimate = ComputeVRAMEstimator.estimate(config: input.config, model: input.model)
+        let rate = estimate.estimatedCUPerHour
+        let runnableSeconds: Int?
+        if let balance = account.lastKnownBalanceCU, rate > 0 {
+            let usableCU = max(0.0, balance - input.guards.balanceFloorCU)
+            runnableSeconds = Int((usableCU / rate) * 3600.0)
+        } else {
+            runnableSeconds = nil
+        }
+
+        switch estimate {
+        case .unknown:
+            return .requiresUnknownVRAMConfirmation(
+                estimatedCUPerHour: rate,
+                estimatedRunnableSeconds: runnableSeconds
+            )
+
+        case .estimated(let breakdown):
+            if !breakdown.fits {
+                let suggestedQuant = ComputeVRAMEstimator.suggestedQuantizationFix(
+                    config: input.config,
+                    model: input.model
+                )
+                let canLock80GB = input.config.accelerator == .a100 && !input.config.effectiveRequire80GB
+                let canUpgradeToA100 = !canLock80GB && input.config.accelerator.nominalVRAMGB < ColabAccelerator.a100.nominalVRAMGB
+                return .blocked(
+                    .insufficientVRAM(
+                        requiredGB: breakdown.requiredGB,
+                        capacityGB: breakdown.capacityGB,
+                        suggestedQuant: suggestedQuant,
+                        canLock80GB: canLock80GB,
+                        canUpgradeToA100: canUpgradeToA100
+                    )
+                )
+            }
+            return .ready(
+                estimatedCUPerHour: rate,
+                estimatedRunnableSeconds: runnableSeconds
+            )
+        }
+    }
+}
+
+// MARK: - Cross-Layer Backend Service Protocol & Transfer Types
+
+/// Toolchain probe summary returned by `ComputeBackendService.inspectToolchain`.
+public struct ComputeToolchainReport: Sendable, Equatable, Hashable, Codable {
+    public let colabExecutablePath: String?
+    public let cliPythonPath: String?
+    public let colabVersion: String?
+    public let hasPySocks: Bool
+    public let cloudflaredPath: String?
+    public let sshKeyStatus: ComputeSSHKeyStatus
+    public let isKeyringAvailable: Bool
+
+    public init(
+        colabExecutablePath: String?,
+        cliPythonPath: String?,
+        colabVersion: String?,
+        hasPySocks: Bool,
+        cloudflaredPath: String?,
+        sshKeyStatus: ComputeSSHKeyStatus,
+        isKeyringAvailable: Bool
+    ) {
+        self.colabExecutablePath = colabExecutablePath
+        self.cliPythonPath = cliPythonPath
+        self.colabVersion = colabVersion
+        self.hasPySocks = hasPySocks
+        self.cloudflaredPath = cloudflaredPath
+        self.sshKeyStatus = sshKeyStatus
+        self.isKeyringAvailable = isKeyringAvailable
+    }
+
+    public var isColabCLIReady: Bool {
+        colabExecutablePath != nil && cliPythonPath != nil
+    }
+}
+
+/// Interactive OAuth URL generated by a hosted `colab whoami` session.
+public struct ComputeOAuthBeginResult: Sendable, Equatable, Hashable {
+    public let authorizationURL: URL
+    public let sessionToken: String
+
+    public init(authorizationURL: URL, sessionToken: String) {
+        self.authorizationURL = authorizationURL
+        self.sessionToken = sessionToken
+    }
+}
+
+/// Request payload for allocating a new Colab runtime.
+public struct ComputeAllocationRequest: Sendable, Equatable, Hashable, Codable {
+    public let accountID: String
+    public let sessionName: String
+    public let accelerator: ColabAccelerator
+    public let requestHighMem: Bool
+    public let require80GB: Bool
+
+    public init(
+        accountID: String,
+        sessionName: String,
+        accelerator: ColabAccelerator,
+        requestHighMem: Bool,
+        require80GB: Bool
+    ) {
+        self.accountID = accountID
+        self.sessionName = sessionName
+        self.accelerator = accelerator
+        self.requestHighMem = accelerator.effectiveHighMemFlag(requested: requestHighMem)
+        self.require80GB = accelerator.supports80GBStrictFilter && require80GB
+    }
+}
+
+/// Verified runtime allocation result (including `nvidia-smi` measured VRAM).
+public struct ComputeAllocationResult: Sendable, Equatable, Hashable, Codable {
+    public let endpoint: String
+    public let sessionName: String
+    public let accelerator: ColabAccelerator
+    public let measuredVRAMGB: Double
+    public let isHighMem: Bool
+
+    public init(
+        endpoint: String,
+        sessionName: String,
+        accelerator: ColabAccelerator,
+        measuredVRAMGB: Double,
+        isHighMem: Bool
+    ) {
+        self.endpoint = endpoint
+        self.sessionName = sessionName
+        self.accelerator = accelerator
+        self.measuredVRAMGB = measuredVRAMGB
+        self.isHighMem = isHighMem
+    }
+}
+
+/// Interactive Drive consent link surfaced by the Drive bridge script.
+public struct ComputeDriveMountChallenge: Sendable, Equatable, Hashable {
+    public let authorizationURL: URL
+    public let expiresAt: Date
+
+    public init(authorizationURL: URL, expiresAt: Date) {
+        self.authorizationURL = authorizationURL
+        self.expiresAt = expiresAt
+    }
+}
+
+/// Verified Drive mount result grounded in `/proc/mounts` `fuse.drive` AND real `MyDrive` directory presence.
+/// Prevents false-green on Colab's empty timeout `fuse.drive` mount.
+public struct ComputeDriveMountResult: Sendable, Equatable, Hashable, Codable {
+    public let isMounted: Bool
+    public let mountPoint: String?
+    public let verifiedViaProcMounts: Bool
+    public let hasMyDriveDirectory: Bool
+
+    public init(
+        isMounted: Bool,
+        mountPoint: String?,
+        verifiedViaProcMounts: Bool,
+        hasMyDriveDirectory: Bool
+    ) {
+        self.isMounted = isMounted && verifiedViaProcMounts && hasMyDriveDirectory
+        self.mountPoint = self.isMounted ? mountPoint : nil
+        self.verifiedViaProcMounts = verifiedViaProcMounts
+        self.hasMyDriveDirectory = hasMyDriveDirectory
+    }
+}
+
+/// Sub-stage emitted while bootstrapping a remote workload.
+public enum ComputeWorkloadStage: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
+    case installingWatchdog
+    case pullingModel
+    case startingServer
+    case healthChecking
+}
+
+/// Throttled progress update emitted during remote workload bootstrap.
+public struct ComputeWorkloadProgress: Sendable, Equatable, Hashable, Codable {
+    public let stage: ComputeWorkloadStage
+    public let fractionCompleted: Double
+    public let downloadedGB: Double?
+    public let totalGB: Double?
+
+    public init(
+        stage: ComputeWorkloadStage,
+        fractionCompleted: Double,
+        downloadedGB: Double? = nil,
+        totalGB: Double? = nil
+    ) {
+        self.stage = stage
+        self.fractionCompleted = min(1.0, max(0.0, fractionCompleted))
+        self.downloadedGB = downloadedGB
+        self.totalGB = totalGB
+    }
+}
+
+/// Active tunnel handle returned after local SSH forwarding (+ optional public link) comes up.
+public struct ComputeTunnelHandle: Sendable, Equatable, Hashable, Codable {
+    public let endpoint: String
+    public let localPort: Int
+    public let remotePort: Int
+    public let localURL: URL
+    public let publicURL: URL?
+    public let publicExpiresAt: Date?
+    public let tunnelPID: Int32
+
+    public init(
+        endpoint: String,
+        localPort: Int,
+        remotePort: Int,
+        localURL: URL,
+        publicURL: URL? = nil,
+        publicExpiresAt: Date? = nil,
+        tunnelPID: Int32
+    ) {
+        self.endpoint = endpoint
+        self.localPort = localPort
+        self.remotePort = remotePort
+        self.localURL = localURL
+        self.publicURL = publicURL
+        self.publicExpiresAt = publicExpiresAt
+        self.tunnelPID = tunnelPID
+    }
+}
+
+/// Active public Cloudflare exposure handle.
+public struct ComputePublicExposureHandle: Sendable, Equatable, Hashable, Codable {
+    public let publicURL: URL
+    public let expiresAt: Date
+    public let hasQuickAccessKey: Bool
+
+    public init(publicURL: URL, expiresAt: Date, hasQuickAccessKey: Bool) {
+        self.publicURL = publicURL
+        self.expiresAt = expiresAt
+        self.hasQuickAccessKey = hasQuickAccessKey
+    }
+}
+
+/// App-private secret kind persisted via `AtomicFileStore` (`0o600`, zero `SecItem*`).
+public enum ComputeSecretKind: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
+    case huggingFace
+    case cloudflareTunnel
+
+    public var id: String { rawValue }
+}
+
+/// Redacted metadata for a stored app-private secret (never carries plaintext token).
+public struct ComputeSecretMetadata: Sendable, Equatable, Hashable, Codable {
+    public let kind: ComputeSecretKind
+    public let isPresent: Bool
+    public let maskedPreview: String?
+
+    public init(kind: ComputeSecretKind, isPresent: Bool, maskedPreview: String?) {
+        self.kind = kind
+        self.isPresent = isPresent
+        self.maskedPreview = isPresent ? maskedPreview : nil
+    }
+}
+
+/// Verified result of stopping a Colab runtime and confirming endpoint disappearance.
+public struct ComputeStopVerificationResult: Sendable, Equatable, Hashable, Codable {
+    public let endpoint: String
+    public let verifiedStopped: Bool
+
+    public init(endpoint: String, verifiedStopped: Bool) {
+        self.endpoint = endpoint
+        self.verifiedStopped = verifiedStopped
+    }
+}
+
+/// Model metadata retrieved from Hugging Face via proxy-enforced `URLSession`.
+public struct ComputeHFModelMetadata: Sendable, Equatable, Hashable, Codable {
+    public let repoID: String
+    public let isGated: Bool
+    public let weightsGBByQuant: [QuantizationPreset: Double]?
+    public let kvCacheGB: Double?
+
+    public init(
+        repoID: String,
+        isGated: Bool,
+        weightsGBByQuant: [QuantizationPreset: Double]?,
+        kvCacheGB: Double?
+    ) {
+        self.repoID = repoID
+        self.isGated = isGated
+        self.weightsGBByQuant = weightsGBByQuant
+        self.kvCacheGB = kvCacheGB
+    }
+}
+
+/// Structured cross-layer error boundary emitted by `ComputeBackendService` implementations.
+public enum ComputeBackendError: Error, Sendable, Equatable, Hashable {
+    case keyringUnavailable
+    case activeAccountNotAdopted
+    case legacyTokenFileConflict
+    case oauthAuthorizationRequired
+    case oauthTimedOut
+    case oauthRejected
+    case allocationRefused412
+    case acceleratorRejected400
+    case allocationCapacity503
+    case sessionLost404
+    case sshConcurrencyLimit429
+    case localPortInUse(Int)
+    case proxyGuardBlockedAssign
+    case socks5MissingPySocks
+    case proxyOffline
+    case driveMountUnverified
+    case stopUnverified(endpoint: String)
+    case toolchainMissing
+    case cancelled
+    case backendFailure(code: String)
+}
+
+/// Cross-layer async backend boundary implemented by `HimalayaInfra` (Phase 2B)
+/// and injected as a mock in `HimalayaFeatures` tests and GUI smoke runs.
+public protocol ComputeBackendService: Sendable {
+    // Accounts & OAuth
+    func listAccounts() async throws -> [ComputeAccountSummary]
+    /// Adopts an existing unmanaged native `google-colab-cli` keyring credential into an isolated Himalaya slot.
+    func adoptActiveKeyringAccount() async throws -> ComputeAccountSummary?
+    func beginAccountAuthorization(reauthorizingAccountID: String?) async throws -> ComputeOAuthBeginResult
+    func completeAccountAuthorization(
+        authorizationCode: String,
+        reauthorizingAccountID: String?
+    ) async throws -> ComputeAccountSummary
+    func cancelAccountAuthorization() async
+    func switchActiveAccount(accountID: String) async throws
+    func removeAccount(accountID: String) async throws
+
+    // Usage & Remote Sessions
+    func fetchUsage(accountID: String) async throws -> ComputeUsageSnapshot
+    func listServerSessions(accountID: String) async throws -> [ColabServerSession]
+
+    // Runtime Allocation, External Adoption & Verified Teardown
+    func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult
+    /// Synthesizes a local managed binding in the account's isolated `colab-state.json` for taking over an external/unnamed `[?]` endpoint.
+    func adoptExternalSession(accountID: String, endpoint: String) async throws -> String
+    /// Removes ONLY the local synthetic binding created during external takeover without issuing remote `unassign`.
+    func releaseAdoptedExternalBinding(accountID: String, endpoint: String) async
+    func stopAndVerifySession(
+        accountID: String,
+        endpoint: String,
+        sessionName: String?,
+        saveToDrive: Bool
+    ) async throws -> ComputeStopVerificationResult
+
+    // Google Drive Consent & Verification
+    func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge
+    func confirmDriveMountAndVerify(accountID: String, sessionName: String) async throws -> ComputeDriveMountResult
+
+    // Remote Workload Bootstrap & Watchdog
+    func bootstrapWorkload(
+        accountID: String,
+        sessionName: String,
+        config: ComputeDraftConfig,
+        onProgress: @Sendable (ComputeWorkloadProgress) -> Void
+    ) async throws
+    func extendWatchdogDeadline(
+        accountID: String,
+        sessionName: String,
+        additionalSeconds: Int
+    ) async throws
+
+    // Local SSH Forwarding & Optional Public Exposure
+    func openLocalTunnel(
+        accountID: String,
+        sessionName: String?,
+        endpoint: String,
+        localPort: Int,
+        remotePort: Int
+    ) async throws -> ComputeTunnelHandle
+    func closeLocalTunnel(endpoint: String) async
+    func openCloudflareExposure(
+        accountID: String,
+        sessionName: String,
+        remotePort: Int,
+        exposureMinutes: Int
+    ) async throws -> ComputePublicExposureHandle
+    func closeCloudflareExposure(accountID: String, sessionName: String) async
+
+    // App-Private Secrets & Local SSH Keys
+    func loadSecretMetadata() async throws -> [ComputeSecretMetadata]
+    func saveSecret(kind: ComputeSecretKind, value: String) async throws -> ComputeSecretMetadata
+    func removeSecret(kind: ComputeSecretKind) async throws
+    func ensureEd25519SSHKey(regenerate: Bool) async throws -> ComputeSSHKeyStatus
+
+    // Hugging Face Metadata & Toolchain Self-Checks
+    func fetchHFModelMetadata(repoID: String) async throws -> ComputeHFModelMetadata
+    func inspectToolchain(requiresPySocks: Bool) async throws -> ComputeToolchainReport
+    func runCheckItem(
+        _ item: ComputeCheckItemID,
+        accountID: String?,
+        requiresPySocks: Bool
+    ) async -> ComputeCheckStatus
+}
