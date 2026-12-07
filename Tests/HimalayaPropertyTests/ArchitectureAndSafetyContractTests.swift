@@ -180,6 +180,8 @@ struct ArchitectureAndSafetyContractTests {
             "UsageModuleView",
             "LogsViewModel",
             "LogsModuleView",
+            "ComputeViewModel",
+            "ComputeModuleView",
             "AppUpdateViewModel",
             "SettingsModuleView"
         ]
@@ -209,6 +211,7 @@ struct ArchitectureAndSafetyContractTests {
             "Sources/HimalayaApp/Features/Antigravity",
             "Sources/HimalayaApp/Features/Usage",
             "Sources/HimalayaApp/Features/Logs",
+            "Sources/HimalayaApp/Features/Compute",
             "Sources/HimalayaApp/Features/Settings"
         ]
         let stateProxyRegex = try NSRegularExpression(pattern: #"@State\b.*\bProxyConfig\b"#)

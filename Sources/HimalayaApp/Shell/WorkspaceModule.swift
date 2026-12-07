@@ -6,6 +6,7 @@ public enum WorkspaceModuleID: String, CaseIterable, Identifiable, Sendable, Has
     case antigravity
     case usage
     case logs
+    case compute
     case settings
 
     public var id: String { rawValue }
@@ -48,6 +49,8 @@ public struct WorkspaceModuleIconView: View, Equatable, Sendable {
             UsageModuleMark(size: size, isSelected: isSelected)
         case .logs:
             LogsModuleMark(size: size, isSelected: isSelected)
+        case .compute:
+            ComputeModuleMark(size: size, isSelected: isSelected)
         case .settings:
             Image(systemName: isSelected ? "gearshape.fill" : "gearshape")
                 .font(.system(size: max(12, size * 0.85), weight: isSelected ? .semibold : .medium))
@@ -80,6 +83,7 @@ public struct WorkspaceModuleDescriptor: Identifiable, Sendable, Equatable {
         case .antigravity: return l10n.moduleAntigravity
         case .usage: return l10n.moduleUsage
         case .logs: return l10n.moduleLogs
+        case .compute: return l10n.moduleCompute
         case .settings: return l10n.moduleSettings
         }
     }
@@ -95,6 +99,7 @@ public enum WorkspaceModuleRegistry {
         WorkspaceModuleDescriptor(id: .antigravity, shortcutKey: "2", isPrimary: true),
         WorkspaceModuleDescriptor(id: .usage, shortcutKey: "3", isPrimary: true),
         WorkspaceModuleDescriptor(id: .logs, shortcutKey: "4", isPrimary: true),
+        WorkspaceModuleDescriptor(id: .compute, shortcutKey: "5", isPrimary: true),
         WorkspaceModuleDescriptor(id: .settings, shortcutKey: ",", isPrimary: false)
     ]
 

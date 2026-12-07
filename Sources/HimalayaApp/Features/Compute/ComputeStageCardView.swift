@@ -1,0 +1,1124 @@
+import AppKit
+import HimalayaCore
+import HimalayaDesign
+import SwiftUI
+
+/// The single morphing V9 Stage Card ("机位卡").
+/// Unifies Standby, Starting, Running, WindingDown/Receipt (2s hitstop), and SessionLost/Failed in place.
+struct ComputeStageCardView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+    let isCompact: Bool
+    let onOpenProxySettings: () -> Void
+    let onOpenLogs: () -> Void
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var isHealthPopoverShown = false
+
+    private var isHealthPopoverActive: Bool {
+        viewModel.stageUXMachine.popoverPhase.activeToken == .connectionHealth
+    }
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let increasedContrast = colorSchemeContrast == .increased
+        let stageShape = RoundedRectangle(cornerRadius: 24, style: .continuous)
+        let auraColor = resolvedAuraColor(isDark: isDark)
+        let cardPadding: CGFloat = isCompact ? 16 : 28
+
+        VStack(alignment: .leading, spacing: 0) {
+            stageHeader(isDark: isDark)
+
+            stageBody(isDark: isDark)
+                .padding(.top, 20)
+                .padding(.bottom, 22)
+
+            Spacer(minLength: 8)
+
+            HimalayaRowDivider()
+
+            stageFooter(isDark: isDark)
+                .padding(.top, 16)
+        }
+        .padding(cardPadding)
+        .frame(maxWidth: .infinity, minHeight: isCompact ? 360 : 400, alignment: .topLeading)
+        .background(
+            ZStack {
+                stageShape.fill(HimalayaColor.cardSurface(isDark))
+                stageShape.fill(
+                    RadialGradient(
+                        colors: [auraColor, Color.clear],
+                        center: UnitPoint(x: 0.12, y: 0),
+                        startRadius: 0,
+                        endRadius: 420
+                    )
+                )
+            }
+        )
+        .overlay(
+            stageShape.strokeBorder(
+                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
+                lineWidth: 1
+            )
+        )
+        .overlay(alignment: .top) {
+            Rectangle()
+                .fill(HimalayaColor.topSpecular(isDark))
+                .frame(height: 1)
+                .padding(.horizontal, 24)
+                .allowsHitTesting(false)
+        }
+        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: auraColor)
+        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: viewModel.pipelineMachine.state)
+    }
+
+    // MARK: - Stage Header (Recipe Segmented Control + Fixed Billing Truth Slot)
+
+    @ViewBuilder
+    private func stageHeader(isDark: Bool) -> some View {
+        let recipeOptions: [HimalayaSegmentedOption<ComputeRecipe>] = [
+            HimalayaSegmentedOption(.llm, title: l10n.computeRecipeLLM),
+            HimalayaSegmentedOption(.comfyui, title: l10n.computeRecipeComfyUI),
+            HimalayaSegmentedOption(.notebook, title: l10n.computeRecipeNotebook)
+        ]
+
+        if isCompact {
+            VStack(alignment: .leading, spacing: 10) {
+                HimalayaSegmentedControl(
+                    options: recipeOptions,
+                    selection: $viewModel.selectedRecipe
+                )
+                .disabled(viewModel.pipelineMachine.isBusy)
+
+                billingTruthSlot(isDark: isDark)
+            }
+        } else {
+            HStack(alignment: .center, spacing: 12) {
+                HimalayaSegmentedControl(
+                    options: recipeOptions,
+                    selection: $viewModel.selectedRecipe
+                )
+                .disabled(viewModel.pipelineMachine.isBusy)
+
+                Spacer(minLength: 12)
+
+                billingTruthSlot(isDark: isDark)
+            }
+            .frame(minHeight: 34)
+        }
+    }
+
+    private func billingTruthSlot(isDark: Bool) -> some View {
+        let (dotColor, text, isLive) = resolvedBillingTruth(isDark: isDark)
+        return HStack(spacing: 7) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 7, height: 7)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 12, weight: isLive ? .medium : .regular))
+                .monospacedDigit()
+                .foregroundStyle(isLive ? HimalayaColor.textSecondary(isDark) : HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+        }
+        .accessibilityElement(children: .combine)
+    }
+
+    private func resolvedBillingTruth(isDark: Bool) -> (Color, String, Bool) {
+        let rateStr = String(format: "%.1f", viewModel.currentRateCUPerHour)
+        switch viewModel.pipelineMachine.state {
+        case .idle, .sessionLost, .failed:
+            return (HimalayaColor.textTertiary(isDark).opacity(0.6), l10n.computeTruthNotBilling, false)
+        case .preflight, .allocating, .canceling(_, .newRunPreBilling), .canceling(_, .inFlightAllocation), .canceling(_, .reattachDetachment):
+            return (theme.accent, l10n.computeTruthPreparing, true)
+        case .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling(_, .newRunBilled):
+            return (theme.accent, "\(l10n.computeTruthBillingApproxPrefix) \(rateStr) \(l10n.computeCUPerHourUnit)", true)
+        case .ready:
+            return (HimalayaColor.statusGreen(isDark), "\(l10n.computeTruthBillingLivePrefix) · \(rateStr) \(l10n.computeCUPerHourUnit)", true)
+        case .recoveringTunnel:
+            return (HimalayaColor.statusAmber(isDark), l10n.computeTruthReconnecting, true)
+        case .receipt:
+            return (HimalayaColor.statusGreen(isDark), l10n.computeTruthStopped, true)
+        }
+    }
+
+    // MARK: - Stage Body (5 Unified Morphing States)
+
+    @ViewBuilder
+    private func stageBody(isDark: Bool) -> some View {
+        switch viewModel.pipelineMachine.state {
+        case .idle:
+            VStack(alignment: .leading, spacing: 18) {
+                ComputeSentenceComposerView(
+                    viewModel: viewModel,
+                    l10n: l10n,
+                    mode: .editable,
+                    isCompact: isCompact
+                )
+                ComputeVRAMSpectrumView(
+                    estimate: viewModel.currentVRAMEstimate,
+                    l10n: l10n
+                )
+            }
+
+        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .canceling:
+            startingBody(isDark: isDark)
+
+        case .ready, .recoveringTunnel:
+            runningBody(isDark: isDark)
+
+        case .windingDown(_, _, let saveToDrive):
+            windingDownBody(saveToDrive: saveToDrive, isDark: isDark)
+
+        case .receipt(_, let durationSeconds, let costCU, _):
+            receiptBody(durationSeconds: durationSeconds, costCU: costCU, isDark: isDark)
+
+        case .sessionLost(_, _, let costCU):
+            sessionLostBody(costCU: costCU, isDark: isDark)
+
+        case .failed(let reason):
+            failedBody(reason: reason, isDark: isDark)
+        }
+    }
+
+    // MARK: Starting State
+
+    @ViewBuilder
+    private func startingBody(isDark: Bool) -> some View {
+        let activeStep = resolvedProgressStep()
+        let fraction = resolvedProgressFraction()
+        let isDriveAmber = (viewModel.pipelineMachine.state.activeEndpoint != nil && viewModel.driveConsentMachine.isInFlight)
+        let barColor = isDriveAmber ? HimalayaColor.statusAmber(isDark) : theme.accent
+
+        VStack(alignment: .leading, spacing: 18) {
+            ComputeSentenceComposerView(
+                viewModel: viewModel,
+                l10n: l10n,
+                mode: .progress(activeStep: activeStep),
+                isCompact: isCompact
+            )
+
+            VStack(alignment: .leading, spacing: 10) {
+                // 2pt progress bar scaled along leading anchor (zero horizontal layout jitter)
+                ZStack(alignment: .leading) {
+                    Capsule()
+                        .fill(HimalayaColor.segmentedTrack(isDark))
+                        .frame(height: 2)
+                    Capsule()
+                        .fill(barColor)
+                        .frame(height: 2)
+                        .scaleEffect(x: max(0.05, min(1.0, fraction)), y: 1.0, anchor: .leading)
+                        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: fraction)
+                }
+
+                HStack(alignment: .firstTextBaseline, spacing: 12) {
+                    Text(resolvedStartingHumanText())
+                        .font(.system(size: 14))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(2)
+
+                    Spacer(minLength: 8)
+
+                    if let started = viewModel.runStartedAt {
+                        let elapsed = max(0, Int(Date().timeIntervalSince(started)))
+                        Text(ComputeViewModel.formatDuration(elapsed))
+                            .font(.system(size: 13))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    }
+                }
+
+                if case .mountingDrive = viewModel.pipelineMachine.state,
+                   viewModel.driveConsentMachine.isInFlight
+                {
+                    driveConsentInlineBar(isDark: isDark)
+                }
+            }
+        }
+    }
+
+    private func driveConsentInlineBar(isDark: Bool) -> some View {
+        let amber = HimalayaColor.statusAmber(isDark)
+        let isExpired: Bool = if case .linkExpired = viewModel.driveConsentMachine.state { true } else { false }
+        let isVerifying: Bool = if case .verifyingMount = viewModel.driveConsentMachine.state { true } else { false }
+        let remaining = viewModel.driveConsentMachine.remainingSeconds
+        let countdownText = l10n.computeDriveAutoCancelCountdown(ComputeViewModel.formatDuration(remaining))
+        let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                HimalayaIcon("exclamationmark.circle.fill", size: 14)
+                    .foregroundStyle(amber)
+                    .accessibilityHidden(true)
+
+                Text(isExpired ? l10n.computeDriveConsentExpiredPrompt : l10n.computeDriveConsentPrompt)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+
+                Spacer(minLength: 8)
+
+                Text(countdownText)
+                    .font(.system(size: 12, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(amber)
+            }
+
+            // Outlined secondary buttons strictly prevent color collision with Alpenglow #F5A623 accent
+            HStack(spacing: 8) {
+                if isExpired {
+                    HimalayaSecondaryButton(l10n.computeDriveRenewLink, systemImage: "arrow.clockwise") {
+                        viewModel.renewDriveConsentLink()
+                    }
+                } else {
+                    HimalayaSecondaryButton(l10n.computeDriveOpenAuthPage, systemImage: "arrow.up.right.square") {
+                        viewModel.openDriveAuthorizationURL()
+                    }
+                    HimalayaSecondaryButton(
+                        l10n.computeDriveVerifyMount,
+                        systemImage: "checkmark.shield",
+                        isLoading: isVerifying
+                    ) {
+                        viewModel.confirmDriveConsentAuthorized()
+                    }
+                }
+
+                Spacer(minLength: 4)
+
+                HimalayaSecondaryButton(l10n.computeDriveSkipContinue) {
+                    viewModel.skipDriveConsentAndContinue()
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 10)
+        .background(amber.opacity(isDark ? 0.12 : 0.09), in: barShape)
+        .overlay(barShape.strokeBorder(amber.opacity(0.32), lineWidth: 1))
+    }
+
+    // MARK: Running State
+
+    @ViewBuilder
+    private func runningBody(isDark: Bool) -> some View {
+        let isRecovering: Bool = if case .recoveringTunnel = viewModel.pipelineMachine.state { true } else { false }
+        let isReadyConfirmed = viewModel.pipelineMachine.isReadyConfirmationActive && !isRecovering
+        let isCopyConfirmed = viewModel.stageUXMachine.hitstopPhase.isCopyConfirmed
+        let accessURL = viewModel.effectiveAccessURLString
+
+        VStack(alignment: .leading, spacing: 20) {
+            ComputeSentenceComposerView(
+                viewModel: viewModel,
+                l10n: l10n,
+                mode: .receipt,
+                isCompact: isCompact
+            )
+
+            // Hero Access Address Row
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    if isReadyConfirmed {
+                        HimalayaIcon("checkmark.circle.fill", size: 12)
+                            .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                            .accessibilityHidden(true)
+                    }
+                    Text(isReadyConfirmed ? l10n.computeRunningReadyKicker : l10n.computeRunningLocalKicker)
+                        .font(.system(size: 12, weight: isReadyConfirmed ? .semibold : .regular))
+                        .foregroundStyle(isReadyConfirmed ? HimalayaColor.statusGreen(isDark) : HimalayaColor.textTertiary(isDark))
+                }
+
+                if isCompact {
+                    VStack(alignment: .leading, spacing: 10) {
+                        heroAddressText(accessURL, isRecovering: isRecovering, isDark: isDark)
+                        heroAddressActions(isCopyConfirmed: isCopyConfirmed, isRecovering: isRecovering)
+                    }
+                } else {
+                    HStack(alignment: .center, spacing: 12) {
+                        heroAddressText(accessURL, isRecovering: isRecovering, isDark: isDark)
+                        Spacer(minLength: 8)
+                        heroAddressActions(isCopyConfirmed: isCopyConfirmed, isRecovering: isRecovering)
+                    }
+                }
+            }
+
+            // Borderless 4-Column (or 2x2 Compact) Live Meter
+            runningMeterGrid(isDark: isDark)
+
+            // Optional Temporary Public Cloudflare URL Row
+            if let pub = viewModel.activePublicExposure {
+                HimalayaRowDivider()
+                HStack(spacing: 10) {
+                    Text(l10n.computePublicLinkLabel)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    Text(pub.publicURL.absoluteString)
+                        .font(.system(size: 12.5, design: .monospaced))
+                        .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                    Spacer(minLength: 8)
+                    let remSec = max(0, Int(pub.expiresAt.timeIntervalSinceNow))
+                    Text(ComputeViewModel.formatDuration(remSec))
+                        .font(.system(size: 12))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    HimalayaSecondaryButton(l10n.copyAction) {
+                        viewModel.copyPublicExposureURL()
+                    }
+                    HimalayaSecondaryButton(l10n.computeClosePublicLink) {
+                        viewModel.closeActivePublicExposure()
+                    }
+                }
+            }
+        }
+    }
+
+    private func heroAddressText(_ address: String, isRecovering: Bool, isDark: Bool) -> some View {
+        Text(address)
+            .font(.system(size: isCompact ? 20 : 26, weight: .medium, design: .monospaced))
+            .monospacedDigit()
+            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+            .opacity(isRecovering ? HimalayaOpacity.disabled : 1.0)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .textSelection(.enabled)
+            .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: isRecovering)
+    }
+
+    @ViewBuilder
+    private func heroAddressActions(isCopyConfirmed: Bool, isRecovering: Bool) -> some View {
+        HStack(spacing: 8) {
+            if viewModel.draftConfig.recipe == .llm {
+                HimalayaPrimaryButton(
+                    isCopyConfirmed ? l10n.computeCopiedShort : l10n.computeCopyAddress,
+                    systemImage: "doc.on.doc",
+                    isConfirmed: isCopyConfirmed,
+                    isDisabled: isRecovering
+                ) {
+                    viewModel.copyAccessAddress()
+                }
+                HimalayaSecondaryButton(
+                    l10n.computeCopyCurl,
+                    systemImage: "terminal",
+                    isDisabled: isRecovering
+                ) {
+                    viewModel.copyCurlCommand()
+                }
+            } else {
+                HimalayaPrimaryButton(
+                    l10n.computeOpenInBrowser,
+                    systemImage: "safari",
+                    isDisabled: isRecovering
+                ) {
+                    if let url = URL(string: viewModel.effectiveAccessURLString) {
+                        NSWorkspace.shared.open(url)
+                    }
+                }
+                HimalayaSecondaryButton(
+                    isCopyConfirmed ? l10n.computeCopiedShort : l10n.computeCopyAddress,
+                    systemImage: "doc.on.doc",
+                    isConfirmed: isCopyConfirmed,
+                    isDisabled: isRecovering
+                ) {
+                    viewModel.copyAccessAddress()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func runningMeterGrid(isDark: Bool) -> some View {
+        let elapsedStr = ComputeViewModel.formatDuration(viewModel.liveElapsedSeconds)
+        let costStr = String(format: "%.2f", viewModel.liveBilledCostCU)
+        let vramTotal = Int((viewModel.activeMeasuredVRAMGB ?? viewModel.currentVRAMEstimate.capacityGB).rounded())
+        let vramUsed = viewModel.currentVRAMEstimate.breakdown.map { String(format: "%.1f", $0.requiredGB) } ?? "—"
+        let remStr = viewModel.effectiveRemainingSeconds.map { ComputeViewModel.formatDuration($0) } ?? "—"
+
+        let cells: [MeterCellData] = [
+            MeterCellData(id: "elapsed", label: l10n.computeMeterElapsed, value: elapsedStr, unit: nil, showsRenew: false),
+            MeterCellData(id: "cost", label: l10n.computeMeterCost, value: costStr, unit: "CU", showsRenew: false),
+            MeterCellData(id: "vram", label: l10n.computeMeterVRAM, value: "\(vramUsed) / \(vramTotal)", unit: "GB", showsRenew: false),
+            MeterCellData(id: "remaining", label: l10n.computeMeterRemaining, value: remStr, unit: nil, showsRenew: true)
+        ]
+
+        let columns: [GridItem] = isCompact
+            ? [GridItem(.flexible(), spacing: 14), GridItem(.flexible(), spacing: 14)]
+            : [
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14),
+                GridItem(.flexible(), spacing: 14)
+            ]
+
+        let currentRenewalPhase = viewModel.renewalPhase
+        let renewLabel = l10n.computeRenewAction
+        let renewedLabel = l10n.computeRenewedShort
+        let onRenewAction: @MainActor @Sendable () -> Void = { [viewModel] in
+            viewModel.extendActiveSessionWatchdog()
+        }
+
+        LazyVGrid(columns: columns, alignment: .leading, spacing: 14) {
+            ForEach(cells) { @Sendable cell in
+                ComputeMeterCellView(
+                    cell: cell,
+                    isDark: isDark,
+                    renewalPhase: currentRenewalPhase,
+                    renewLabel: renewLabel,
+                    renewedLabel: renewedLabel,
+                    onRenew: onRenewAction
+                )
+            }
+        }
+    }
+
+    // MARK: Ending / Receipt / SessionLost / Failed States
+
+    private func windingDownBody(saveToDrive: Bool, isDark: Bool) -> some View {
+        HStack(spacing: 10) {
+            LeadingIndicatorSlot(
+                idleContent: .none,
+                isLoading: true,
+                isConfirmed: false,
+                checkmarkColor: HimalayaColor.statusGreen(isDark),
+                spinnerTint: theme.accent
+            )
+            Text(saveToDrive ? l10n.computeWindingDownSaving : l10n.computeWindingDownStopping)
+                .font(.system(size: 16, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+        }
+        .padding(.vertical, 12)
+    }
+
+    private func receiptBody(durationSeconds: Int, costCU: Double, isDark: Bool) -> some View {
+        let duration = ComputeViewModel.formatDuration(durationSeconds)
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                HimalayaIcon("checkmark.circle.fill", size: 22)
+                    .foregroundStyle(HimalayaColor.statusGreen(isDark))
+                    .accessibilityHidden(true)
+                Text(l10n.computeReceiptSummary(duration: duration, costCU: costCU))
+                    .font(.system(size: 20, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+            }
+            ComputeSentenceComposerView(
+                viewModel: viewModel,
+                l10n: l10n,
+                mode: .receipt,
+                isCompact: isCompact
+            )
+        }
+    }
+
+    private func sessionLostBody(costCU: Double, isDark: Bool) -> some View {
+        let costStr = String(format: "%.2f CU", costCU)
+        let savedSuffix: String = if let saved = viewModel.lastSavedToDriveAt {
+            " · \(ComputeViewModel.formatClockHHMM(saved))"
+        } else {
+            ""
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(l10n.computeSessionLostTitle)
+                .font(.system(size: 22, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+            Text("\(l10n.computeMeterCost): \(costStr)\(savedSuffix)")
+                .font(.system(size: 13))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+
+            HimalayaErrorCardView(
+                summary: l10n.computeSessionLostTitle,
+                details: viewModel.lastErrorDetails,
+                showDetailsLabel: l10n.showDetails,
+                hideDetailsLabel: l10n.hideDetails,
+                copyHelpText: l10n.copyError
+            )
+        }
+    }
+
+    private func failedBody(reason: ColabPipelineFailureReason, isDark: Bool) -> some View {
+        let summaryText: String = switch reason {
+        case .stopUnverified: l10n.computeStopUnverifiedSummary
+        default: l10n.computeFailedTitle
+        }
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(l10n.computeFailedTitle)
+                .font(.system(size: 20, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+
+            HimalayaErrorCardView(
+                summary: summaryText,
+                details: viewModel.lastErrorDetails,
+                showDetailsLabel: l10n.showDetails,
+                hideDetailsLabel: l10n.hideDetails,
+                copyHelpText: l10n.copyError
+            )
+        }
+    }
+
+    // MARK: - Stage Footer (Priority Reason Slot + Hero Primary CTA)
+
+    @ViewBuilder
+    private func stageFooter(isDark: Bool) -> some View {
+        switch viewModel.pipelineMachine.state {
+        case .idle:
+            if isCompact {
+                VStack(alignment: .leading, spacing: 12) {
+                    standbyReasonSlot(isDark: isDark)
+                    HimalayaPrimaryButton(
+                        l10n.computeStartRun,
+                        systemImage: "play.fill",
+                        size: .hero,
+                        isDisabled: viewModel.launchGateVerdict.isBlocked,
+                        fullWidth: true
+                    ) {
+                        viewModel.requestStartRun()
+                    }
+                }
+            } else {
+                HStack(alignment: .center, spacing: 14) {
+                    standbyReasonSlot(isDark: isDark)
+                    Spacer(minLength: 10)
+                    HimalayaPrimaryButton(
+                        l10n.computeStartRun,
+                        systemImage: "play.fill",
+                        size: .hero,
+                        isDisabled: viewModel.launchGateVerdict.isBlocked
+                    ) {
+                        viewModel.requestStartRun()
+                    }
+                    .help("⌘↩")
+                }
+            }
+
+        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching:
+            HStack {
+                Spacer()
+                HimalayaSecondaryButton(l10n.computeCancelRun) {
+                    viewModel.requestCancelActiveRun()
+                }
+                .help("Esc")
+            }
+
+        case .canceling, .windingDown, .receipt:
+            HStack {
+                Spacer()
+                Text(l10n.computeTruthNotBilling)
+                    .font(.system(size: 12))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .opacity(0)
+            }
+
+        case .ready, .recoveringTunnel:
+            runningFooter(isDark: isDark)
+
+        case .sessionLost, .failed:
+            HStack(spacing: 10) {
+                HimalayaSecondaryButton(l10n.computeReturnToStandby) {
+                    viewModel.resetFromTerminalState()
+                }
+                Spacer()
+                HimalayaPrimaryButton(l10n.computeRerunSameConfig, systemImage: "arrow.clockwise", size: .hero) {
+                    viewModel.rerunAfterSessionLost()
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func standbyReasonSlot(isDark: Bool) -> some View {
+        switch viewModel.launchGateVerdict {
+        case .blocked(let reason):
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 7) {
+                    HimalayaIcon("exclamationmark.circle.fill", size: 13)
+                        .foregroundStyle(HimalayaColor.statusRed(isDark))
+                        .accessibilityHidden(true)
+                    Text(blockReasonText(reason))
+                        .font(.system(size: 13, weight: .medium))
+                        .foregroundStyle(HimalayaColor.statusRed(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                blockQuickFixButtons(reason)
+            }
+
+        case .requiresUnknownVRAMConfirmation(let rate, let runnableSeconds):
+            let runnableText = runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }
+            HStack(spacing: 7) {
+                HimalayaIcon("exclamationmark.triangle.fill", size: 13)
+                    .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                    .accessibilityHidden(true)
+                Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableText))
+                    .font(.system(size: 13))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.statusAmber(isDark))
+            }
+
+        case .ready(let rate, let runnableSeconds):
+            switch viewModel.footerNotice {
+            case .cancelledNoCharge:
+                Text(l10n.computeCancelledNoCharge)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+            case .cancelledReattachDetached:
+                Text(l10n.computeCancelledReattachNote)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+            case .errorMessage(let msg):
+                Text(msg)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.statusRed(isDark))
+            case .none:
+                let runnableText = runnableSeconds.map { ComputeViewModel.formatRunnableHoursMinutes($0, l10n: l10n) }
+                Text(l10n.computeEstimateReadyText(rate: rate, runnableDuration: runnableText))
+                    .font(.system(size: 13))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+            }
+        }
+    }
+
+    private func blockReasonText(_ reason: ComputeBlockReason) -> String {
+        switch reason {
+        case .networkOffline: return l10n.computeBlockOffline
+        case .socks5MissingPySocks: return l10n.computeBlockPySocks
+        case .cliToolchainUnavailable: return l10n.computeBlockCLIMissing
+        case .keyringLocked: return l10n.computeBlockKeyringLocked
+        case .noActiveAccount: return l10n.computeBlockNoAccount
+        case .accountExpired: return l10n.computeBlockAccountExpired
+        case .sshKeyUnsupported: return l10n.computeBlockSSHKey
+        case .missingHFToken(let name): return l10n.computeBlockMissingHFToken(name)
+        case .invalidPort(let err):
+            return err == .reservedByColab8080 ? l10n.computeBlockPort8080 : l10n.computeBlockPortRange
+        case .balanceBelowFloor(let balance, let floor):
+            return l10n.computeBlockBalanceFloor(balance: balance, floor: floor)
+        case .insufficientVRAM(let req, let cap, _, _, _):
+            return l10n.computeBlockVRAMInsufficient(required: req, capacity: cap)
+        }
+    }
+
+    @ViewBuilder
+    private func blockQuickFixButtons(_ reason: ComputeBlockReason) -> some View {
+        HStack(spacing: 8) {
+            switch reason {
+            case .networkOffline:
+                HimalayaSecondaryButton(l10n.retryAction) {
+                    Task { await viewModel.refreshEnvironmentSnapshot() }
+                }
+                HimalayaSecondaryButton(l10n.computeOpenProxySettings) {
+                    onOpenProxySettings()
+                }
+            case .socks5MissingPySocks, .cliToolchainUnavailable, .keyringLocked:
+                HimalayaSecondaryButton(l10n.computeFixOpenConfig) {
+                    viewModel.openConfigCenter(pane: .networkAndEnv)
+                }
+            case .noActiveAccount:
+                HimalayaSecondaryButton(l10n.computeFixSignIn) {
+                    viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil)
+                }
+            case .accountExpired:
+                HimalayaSecondaryButton(l10n.computeReauthAccountAction) {
+                    viewModel.beginOAuthAccountFlow(reauthorizingAccountID: viewModel.activeAccount?.id)
+                }
+            case .sshKeyUnsupported:
+                HimalayaSecondaryButton(l10n.computeFixGenerateKey) {
+                    viewModel.ensureEd25519SSHKey(regenerate: false)
+                }
+            case .missingHFToken:
+                HimalayaSecondaryButton(l10n.computeFixAddToken) {
+                    viewModel.activeSheet = .secretEditor(.huggingFace)
+                }
+            case .invalidPort:
+                HimalayaSecondaryButton(l10n.computePopPortTitle) {
+                    viewModel.sendUXEvent(.openPopover(.port))
+                }
+            case .balanceBelowFloor:
+                HimalayaSecondaryButton(l10n.computeFixOpenConfig) {
+                    viewModel.openConfigCenter(pane: .costGuards)
+                }
+            case .insufficientVRAM(_, _, let suggestedQuant, let canLock80GB, let canUpgradeToA100):
+                if let quant = suggestedQuant {
+                    HimalayaSecondaryButton(l10n.computeFixSwitchQuant(quant.rawValue)) {
+                        viewModel.selectQuantization(quant)
+                    }
+                }
+                if canLock80GB {
+                    HimalayaSecondaryButton(l10n.computeFixLock80GB) {
+                        viewModel.setRequire80GB(true)
+                    }
+                } else if canUpgradeToA100 {
+                    HimalayaSecondaryButton(l10n.computeFixUpgradeA100) {
+                        viewModel.selectAccelerator(.a100)
+                        viewModel.setRequire80GB(true)
+                    }
+                }
+            }
+        }
+    }
+
+    private func runningFooter(isDark: Bool) -> some View {
+        let isRecoveringAttempt: Int? = if case .recoveringTunnel(_, _, let attempt) = viewModel.pipelineMachine.state {
+            attempt
+        } else {
+            nil
+        }
+        let healthText = isRecoveringAttempt.map { l10n.computeHealthReconnecting(attempt: $0) } ?? l10n.computeHealthHealthy
+        let healthDot = isRecoveringAttempt != nil ? HimalayaColor.statusAmber(isDark) : HimalayaColor.statusGreen(isDark)
+        let stopLabel = viewModel.draftConfig.effectiveSaveBeforeShutdown ? l10n.computeStopAndSave : l10n.computeStopDirectButton
+
+        return HStack(spacing: 10) {
+            Button {
+                HimalayaHaptics.tap()
+                viewModel.sendUXEvent(.openPopover(.connectionHealth))
+            } label: {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(healthDot)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(healthText)
+                        .font(.system(size: 13))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                    HimalayaIcon("chevron.down", size: 9)
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .popover(isPresented: $isHealthPopoverShown, arrowEdge: .top) {
+                ComputeTokenPopoverRouter(token: .connectionHealth, viewModel: viewModel, l10n: l10n)
+                    .onHover { hovering in
+                        if hovering {
+                            viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(.connectionHealth))
+                        } else {
+                            viewModel.sendUXEvent(.pointerLeftPopoverAndAnchor)
+                        }
+                    }
+            }
+            .onChange(of: isHealthPopoverActive) { _, active in
+                if isHealthPopoverShown != active {
+                    isHealthPopoverShown = active
+                }
+            }
+            .onChange(of: isHealthPopoverShown) { _, shown in
+                if !shown && isHealthPopoverActive {
+                    viewModel.sendUXEvent(.closePopover)
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            HimalayaDestructiveButton(stopLabel, systemImage: "stop.fill", prominence: .subtle) {
+                viewModel.presentStopConfirmation()
+            }
+
+            HimalayaIconMenuButton(systemImage: "ellipsis", helpText: l10n.moreActions) {
+                Button(l10n.computeRenew2Hours) {
+                    viewModel.extendActiveSessionWatchdog()
+                }
+                Button(l10n.computeReconnectTunnel) {
+                    viewModel.triggerManualTunnelReconnect()
+                }
+                Divider()
+                Button(l10n.computeViewLogsAction) {
+                    onOpenLogs()
+                }
+            }
+        }
+    }
+
+    // MARK: - Helpers
+
+    private func resolvedAuraColor(isDark: Bool) -> Color {
+        let alpha: Double = isDark ? 0.08 : 0.04
+        switch viewModel.pipelineMachine.state {
+        case .idle:
+            return .clear
+        case .preflight, .allocating, .mountingDrive, .bootstrapping, .exposing, .reattaching, .windingDown, .canceling:
+            return theme.accent.opacity(alpha)
+        case .ready, .receipt:
+            return HimalayaColor.statusGreen(isDark).opacity(alpha)
+        case .recoveringTunnel:
+            return HimalayaColor.statusAmber(isDark).opacity(alpha)
+        case .sessionLost, .failed:
+            return HimalayaColor.statusRed(isDark).opacity(alpha)
+        }
+    }
+
+    private func resolvedProgressStep() -> ComputeSentenceStep {
+        switch viewModel.pipelineMachine.state {
+        case .preflight, .allocating:
+            return .gpu
+        case .mountingDrive:
+            return .drive
+        case .bootstrapping:
+            return .model
+        case .exposing, .reattaching, .canceling:
+            return .port
+        default:
+            return .gpu
+        }
+    }
+
+    private func resolvedProgressFraction() -> Double {
+        switch viewModel.pipelineMachine.state {
+        case .preflight: return 0.12
+        case .allocating: return 0.25
+        case .mountingDrive: return 0.42
+        case .bootstrapping:
+            let sub = viewModel.workloadProgress?.fractionCompleted ?? 0.3
+            return 0.45 + sub * 0.40
+        case .exposing, .reattaching: return 0.90
+        case .canceling: return 0.50
+        default: return 1.0
+        }
+    }
+
+    private func resolvedStartingHumanText() -> String {
+        switch viewModel.pipelineMachine.state {
+        case .preflight:
+            return l10n.computeStagePreflight
+        case .allocating(_, let attempt):
+            return l10n.computeStageAllocating(gpu: viewModel.draftConfig.accelerator.cliFlagValue, attempt: attempt)
+        case .mountingDrive:
+            return l10n.computeStageMountingDrive
+        case .bootstrapping:
+            if let prog = viewModel.workloadProgress {
+                switch prog.stage {
+                case .pullingModel:
+                    if let dl = prog.downloadedGB, let total = prog.totalGB, total > 0 {
+                        return "\(l10n.computeStagePullingModel) \(String(format: "%.1f / %.1f GB", dl, total))"
+                    }
+                    return l10n.computeStagePullingModel
+                case .startingServer, .healthChecking:
+                    return l10n.computeStageStartingService
+                case .installingWatchdog:
+                    return l10n.computeStagePullingModel
+                }
+            }
+            return l10n.computeStagePullingModel
+        case .exposing:
+            return l10n.computeStageExposingTunnel
+        case .reattaching:
+            return l10n.computeStageReattaching
+        case .canceling:
+            return l10n.computeStageCanceling
+        default:
+            return ""
+        }
+    }
+}
+
+// MARK: - Meter Cell & Pure-Shape VRAM Spectrum Bar
+
+private struct MeterCellData: Identifiable, Sendable, Equatable {
+    let id: String
+    let label: String
+    let value: String
+    let unit: String?
+    let showsRenew: Bool
+}
+
+private struct ComputeMeterCellView: View {
+    let cell: MeterCellData
+    let isDark: Bool
+    let renewalPhase: ComputeRenewalPhase
+    let renewLabel: String
+    let renewedLabel: String
+    let onRenew: @MainActor @Sendable () -> Void
+
+    nonisolated init(
+        cell: MeterCellData,
+        isDark: Bool,
+        renewalPhase: ComputeRenewalPhase,
+        renewLabel: String,
+        renewedLabel: String,
+        onRenew: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.cell = cell
+        self.isDark = isDark
+        self.renewalPhase = renewalPhase
+        self.renewLabel = renewLabel
+        self.renewedLabel = renewedLabel
+        self.onRenew = onRenew
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 4) {
+            Text(cell.label)
+                .font(.system(size: 11.5))
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .lineLimit(1)
+
+            HStack(alignment: .firstTextBaseline, spacing: 6) {
+                Text(cell.value)
+                    .font(.system(size: 19, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+
+                if let unit = cell.unit {
+                    Text(unit)
+                        .font(.system(size: 12, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                }
+
+                if cell.showsRenew {
+                    Button(action: onRenew) {
+                        Text(renewalPhase == .confirmed ? renewedLabel : renewLabel)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(
+                                renewalPhase == .confirmed
+                                    ? HimalayaColor.statusGreen(isDark)
+                                    : HimalayaColor.textSecondary(isDark)
+                            )
+                            .padding(.horizontal, 7)
+                            .frame(height: 22)
+                            .overlay(
+                                RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                    .strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1)
+                            )
+                    }
+                    .buttonStyle(HimalayaPressButtonStyle())
+                    .disabled(renewalPhase == .renewing)
+                }
+            }
+        }
+    }
+}
+
+/// 6pt VRAM spectrum bar with pure-Shape diagonal stripes when model metadata is unknown (zero Canvas).
+struct ComputeVRAMSpectrumView: View {
+    let estimate: ComputeVRAMEstimate
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    @State private var barWidth: CGFloat = 0
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let barShape = RoundedRectangle(cornerRadius: 3, style: .continuous)
+
+        VStack(alignment: .leading, spacing: 8) {
+            switch estimate {
+            case .unknown:
+                ZStack {
+                    barShape.fill(HimalayaColor.segmentedTrack(isDark))
+                    ComputeDiagonalStripesShape()
+                        .stroke(HimalayaColor.textTertiary(isDark).opacity(0.45), lineWidth: 2)
+                        .clipShape(barShape)
+                }
+                .frame(height: 6)
+
+                HStack(spacing: 6) {
+                    Text(l10n.computeVRAMUnknownLegend)
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                    if estimate.isConservativeWorstCase {
+                        Text("· \(l10n.computeVRAMConservativeNote)")
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    }
+                }
+
+            case .estimated(let breakdown):
+                let denom = max(1.0, max(breakdown.capacityGB, breakdown.requiredGB))
+                let wRatio = max(0.0, min(1.0, breakdown.weightsGB / denom))
+                let kRatio = max(0.0, min(1.0, breakdown.kvCacheGB / denom))
+                let sRatio = max(0.0, min(1.0, breakdown.systemOverheadGB / denom))
+                let oRatio = breakdown.fits ? 0.0 : max(0.0, min(1.0, breakdown.overflowGB / denom))
+
+                ZStack(alignment: .leading) {
+                    barShape.fill(HimalayaColor.segmentedTrack(isDark))
+
+                    HStack(spacing: 2) {
+                        if wRatio > 0 {
+                            barShape.fill(theme.accent)
+                                .frame(width: max(4, barWidth * wRatio))
+                        }
+                        if kRatio > 0 {
+                            barShape.fill(theme.accent.opacity(0.55))
+                                .frame(width: max(3, barWidth * kRatio))
+                        }
+                        if sRatio > 0 {
+                            barShape.fill(HimalayaColor.textTertiary(isDark).opacity(0.70))
+                                .frame(width: max(3, barWidth * sRatio))
+                        }
+                        if oRatio > 0 {
+                            barShape.fill(HimalayaColor.statusRed(isDark))
+                                .frame(width: max(4, barWidth * oRatio))
+                        }
+                    }
+                    .clipShape(barShape)
+                    .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: breakdown)
+                }
+                .frame(height: 6)
+                .onGeometryChange(for: CGFloat.self) { @Sendable proxy in
+                    proxy.size.width
+                } action: { width in
+                    barWidth = max(0, width - 6)
+                }
+
+                SentenceFlowLayout(horizontalSpacing: 12, lineSpacing: 4) {
+                    legendChip(color: theme.accent, text: "\(l10n.computeVRAMWeights) \(String(format: "%.1f", breakdown.weightsGB)) GB", isDark: isDark)
+                    legendChip(color: theme.accent.opacity(0.55), text: "\(l10n.computeVRAMContext) \(String(format: "%.1f", breakdown.kvCacheGB)) GB", isDark: isDark)
+                    legendChip(color: HimalayaColor.textTertiary(isDark).opacity(0.7), text: "\(l10n.computeVRAMSystem) \(String(format: "%.1f", breakdown.systemOverheadGB)) GB", isDark: isDark)
+                    if breakdown.fits {
+                        legendChip(color: HimalayaColor.segmentedTrack(isDark), text: "\(l10n.computeVRAMFree) \(String(format: "%.1f", breakdown.freeGB)) GB", isDark: isDark)
+                    } else {
+                        Text("\(l10n.computeVRAMOverflow) \(String(format: "%.1f", breakdown.overflowGB)) GB")
+                            .font(.system(size: 11.5, weight: .semibold))
+                            .monospacedDigit()
+                            .foregroundStyle(HimalayaColor.statusRed(isDark))
+                    }
+                    if breakdown.isConservativeWorstCase {
+                        Text(l10n.computeVRAMConservativeNote)
+                            .font(.system(size: 11.5))
+                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    }
+                }
+            }
+        }
+    }
+
+    private func legendChip(color: Color, text: String, isDark: Bool) -> some View {
+        HStack(spacing: 5) {
+            RoundedRectangle(cornerRadius: 2, style: .continuous)
+                .fill(color)
+                .frame(width: 6, height: 6)
+                .accessibilityHidden(true)
+            Text(text)
+                .font(.system(size: 11.5))
+                .monospacedDigit()
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+        }
+    }
+}
+
+private struct ComputeDiagonalStripesShape: Shape, Sendable {
+    nonisolated init() {}
+
+    nonisolated func path(in rect: CGRect) -> Path {
+        guard rect.width > 0, rect.height > 0 else { return Path() }
+        var path = Path()
+        let spacing: CGFloat = 8
+        var x: CGFloat = -rect.height
+        while x < rect.width + rect.height {
+            path.move(to: CGPoint(x: x, y: rect.maxY))
+            path.addLine(to: CGPoint(x: x + rect.height, y: rect.minY))
+            x += spacing
+        }
+        return path
+    }
+}
