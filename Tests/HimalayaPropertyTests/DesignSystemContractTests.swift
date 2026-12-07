@@ -2240,7 +2240,7 @@ struct DesignSystemContractTests {
         #expect(hitstop.phase == .idle)
     }
 
-    @Test("Fixed-height anti-flicker sheet chrome, isolated segmented control animation, keyboard-only focus origin whitelist, standardized LaunchArgumentsSheet, and graphical Usage calendar")
+    @Test("Fixed-height anti-flicker sheet chrome, isolated segmented control animation, keyboard-only focus origin whitelist, standardized LaunchArgumentsSheet, and bespoke full-width Usage range calendar")
     @MainActor
     func verifySheetStabilityFocusWhitelistAndStandardizedControls() throws {
         // 1. Fixed sheet dimensions eliminate macOS sheet window resize flicker
@@ -2277,12 +2277,14 @@ struct DesignSystemContractTests {
         #expect(!launchSheetSource.contains("SpatialUnderlineTabButton"), "LaunchArgumentsSheet must remove non-standard underline tab button")
         #expect(!launchSheetSource.contains("RadialGradient("), "LaunchArgumentsSheet must not paint muddy RadialGradient washes over canvas")
 
-        // 5. UsageRootHeaderControls custom date popover embeds native macOS graphical DatePicker
+        // 5. UsageRootHeaderControls custom date popover renders bespoke full-width range calendar (no legacy boxed graphical DatePicker)
         let usageHeaderSource = try String(
             contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage/UsageRootHeaderControls.swift"),
             encoding: .utf8
         )
-        #expect(usageHeaderSource.contains(".datePickerStyle(.graphical)"), "UsageCustomDatePopoverCard must provide a native graphical DatePicker")
+        #expect(usageHeaderSource.contains("UsageCustomDateRangeCalendarCard("), "UsageCustomDatePopoverCard must render bespoke full-width range calendar")
+        #expect(usageHeaderSource.contains("UsageCustomDateCalendarHelper.buildMonthGrid("), "UsageCustomDatePopoverCard must build deterministic 6x7 month grid")
+        #expect(!usageHeaderSource.contains(".datePickerStyle(.graphical)"), "UsageCustomDatePopoverCard must not embed boxed legacy graphical DatePicker")
 
         // 6. ReleaseNotesSheet adopts HimalayaSheetChrome, LeadingIndicatorSlot, and @Sendable ForEach
         let releaseNotesSheetSource = try String(

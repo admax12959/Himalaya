@@ -4097,6 +4097,47 @@ struct ViewModelBehaviorTests {
         #expect(UsageCustomDateCalendarHelper.formatDay(valid) == "2026-12-06")
         #expect(UsageCustomDateCalendarHelper.parseDay("2026-02-30") == nil)
         #expect(UsageCustomDateCalendarHelper.parseDay("not-a-date") == nil)
+
+        // Full-width bespoke range calendar grid: fixed 6×7 layout, range band, future-day lock, inclusive span
+        let start = try #require(UsageCustomDateCalendarHelper.parseDay("2026-11-02"))
+        let end = try #require(UsageCustomDateCalendarHelper.parseDay("2026-12-01"))
+        let today = try #require(UsageCustomDateCalendarHelper.parseDay("2026-12-07"))
+        #expect(UsageCustomDateCalendarHelper.inclusiveDayCount(from: start, to: end) == 30)
+        #expect(UsageCustomDateCalendarHelper.inclusiveDayCount(from: end, to: start) == nil)
+
+        let novMonth = UsageCalendarMonth(year: 2026, month: 11)
+        let decMonth = UsageCustomDateCalendarHelper.shiftMonth(novMonth, by: 1)
+        #expect(decMonth == UsageCalendarMonth(year: 2026, month: 12))
+        #expect(novMonth < decMonth)
+
+        let novWeeks = UsageCustomDateCalendarHelper.buildMonthGrid(
+            month: novMonth,
+            startDay: start,
+            endDay: end,
+            today: today
+        )
+        #expect(novWeeks.count == 6)
+        #expect(novWeeks.allSatisfy { $0.cells.count == 7 })
+        let allNovCells = novWeeks.flatMap(\.cells)
+        let startCell = try #require(allNovCells.first { $0.id == "2026-11-02" })
+        let midCell = try #require(allNovCells.first { $0.id == "2026-11-15" })
+        let endCell = try #require(allNovCells.first { $0.id == "2026-12-01" })
+        let todayCell = try #require(allNovCells.first { $0.id == "2026-12-07" })
+        let futureCell = try #require(allNovCells.first { $0.id == "2026-12-08" })
+        #expect(startCell.isStart && startCell.hasTrailingRangeBand && !startCell.isBetweenRange)
+        #expect(midCell.isBetweenRange && !midCell.isStart && !midCell.isEnd)
+        #expect(endCell.isEnd && endCell.hasLeadingRangeBand && !endCell.isInDisplayedMonth)
+        #expect(todayCell.isToday && !todayCell.isFuture)
+        #expect(futureCell.isFuture)
+
+        let zh = L10n(.zhHans)
+        let en = L10n(.en)
+        #expect(zh.usageCustomDateMonthYear(year: 2026, month: 11) == "2026 年 11 月")
+        #expect(en.usageCustomDateMonthYear(year: 2026, month: 11) == "Nov 2026")
+        #expect(zh.usageCustomDateWeekdayHeaders.count == 7)
+        #expect(en.usageCustomDateWeekdayHeaders.count == 7)
+        #expect(zh.usageCustomDateSpanDays(30) == "30 天")
+        #expect(en.usageCustomDateSpanDays(1) == "1 day")
     }
 
     @Test("ReleaseNotesFeedMachine, ReleaseNoteSectionParser, GitHubReleaseUpdater.parseReleaseNotesList, and AppUpdateViewModel release notes feed preserve liveness, linearizability, and offline fallback")

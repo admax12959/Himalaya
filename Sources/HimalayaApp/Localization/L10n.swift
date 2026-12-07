@@ -2854,6 +2854,46 @@ public struct L10n: Sendable, Equatable {
     public var usageCustomDateCancel: String {
         t(en: "Cancel", zhHans: "取消", zhHant: "取消", ja: "キャンセル", de: "Abbrechen")
     }
+    public var usageCustomDatePrevMonthHelp: String {
+        t(en: "Previous Month", zhHans: "上个月", zhHant: "上個月", ja: "前月", de: "Vorheriger Monat")
+    }
+    public var usageCustomDateNextMonthHelp: String {
+        t(en: "Next Month", zhHans: "下个月", zhHant: "下個月", ja: "翌月", de: "Nächster Monat")
+    }
+    public var usageCustomDateJumpCurrentMonth: String {
+        t(en: "Today", zhHans: "本月", zhHant: "本月", ja: "今月", de: "Heute")
+    }
+    public var usageCustomDateJumpCurrentMonthHelp: String {
+        t(en: "Jump to current month", zhHans: "回到本月", zhHant: "回到本月", ja: "今月に戻る", de: "Zum aktuellen Monat springen")
+    }
+    public func usageCustomDateSpanDays(_ count: Int) -> String {
+        if count == 1 {
+            return t(en: "1 day", zhHans: "1 天", zhHant: "1 天", ja: "1 日", de: "1 Tag")
+        }
+        return t(en: "\(count) days", zhHans: "\(count) 天", zhHant: "\(count) 天", ja: "\(count) 日", de: "\(count) Tage")
+    }
+    public func usageCustomDateMonthYear(year: Int, month: Int) -> String {
+        let clamped = max(1, min(12, month))
+        let enMonths = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
+        let deMonths = ["Jan.", "Feb.", "März", "Apr.", "Mai", "Juni", "Juli", "Aug.", "Sep.", "Okt.", "Nov.", "Dez."]
+        return t(
+            en: "\(enMonths[clamped - 1]) \(year)",
+            zhHans: "\(year) 年 \(clamped) 月",
+            zhHant: "\(year) 年 \(clamped) 月",
+            ja: "\(year)年\(clamped)月",
+            de: "\(deMonths[clamped - 1]) \(year)"
+        )
+    }
+    public var usageCustomDateWeekdayHeaders: [String] {
+        switch lang {
+        case .en:
+            ["Su", "Mo", "Tu", "We", "Th", "Fr", "Sa"]
+        case .zhHans, .zhHant, .ja:
+            ["日", "一", "二", "三", "四", "五", "六"]
+        case .de:
+            ["So", "Mo", "Di", "Mi", "Do", "Fr", "Sa"]
+        }
+    }
     public var usageCustomDateErrorStartAfterEnd: String {
         t(
             en: "Start date cannot be after end date",
