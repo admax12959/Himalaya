@@ -563,6 +563,35 @@ private enum CustomDateCalendarField: Sendable, Equatable {
     case end
 }
 
+internal struct UsageCalendarMonth: Sendable, Equatable, Hashable, Comparable {
+    let year: Int
+    let month: Int
+
+    nonisolated static func < (lhs: Self, rhs: Self) -> Bool {
+        (lhs.year * 12 + lhs.month) < (rhs.year * 12 + rhs.month)
+    }
+}
+
+internal struct UsageCalendarDayCell: Identifiable, Sendable, Equatable {
+    let id: String
+    let dayNumber: Int
+    let date: Date
+    let column: Int
+    let isInDisplayedMonth: Bool
+    let isToday: Bool
+    let isFuture: Bool
+    let isStart: Bool
+    let isEnd: Bool
+    let isBetweenRange: Bool
+    let hasTrailingRangeBand: Bool
+    let hasLeadingRangeBand: Bool
+}
+
+internal struct UsageCalendarWeekRow: Identifiable, Sendable, Equatable {
+    let id: Int
+    let cells: [UsageCalendarDayCell]
+}
+
 internal enum UsageCustomDateCalendarHelper {
     nonisolated static func parseDay(_ raw: String, calendar: Calendar = .current) -> Date? {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -595,6 +624,336 @@ internal enum UsageCustomDateCalendarHelper {
         let d = comps.day ?? 1
         return String(format: "%04d-%02d-%02d", y, m, d)
     }
+
+    nonisolated static func month(containing date: Date, calendar: Calendar = .current) -> UsageCalendarMonth {
+        let comps = calendar.dateComponents([.year, .month], from: date)
+        return UsageCalendarMonth(year: comps.year ?? 1970, month: comps.month ?? 1)
+    }
+
+    nonisolated static func shiftMonth(
+        _ base: UsageCalendarMonth,
+        by delta: Int,
+        calendar: Calendar = .current
+    ) -> UsageCalendarMonth {
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.year = base.year
+        comps.month = base.month
+        comps.day = 1
+        guard let firstOfMonth = calendar.date(from: comps),
+              let shifted = calendar.date(byAdding: .month, value: delta, to: firstOfMonth)
+        else {
+            return base
+        }
+        return month(containing: shifted, calendar: calendar)
+    }
+
+    nonisolated static func inclusiveDayCount(
+        from startDay: Date?,
+        to endDay: Date?,
+        calendar: Calendar = .current
+    ) -> Int? {
+        guard let startDay, let endDay else { return nil }
+        let s = calendar.startOfDay(for: startDay)
+        let e = calendar.startOfDay(for: endDay)
+        guard s <= e else { return nil }
+        let delta = calendar.dateComponents([.day], from: s, to: e).day ?? 0
+        return delta + 1
+    }
+
+    /// Builds a fixed 6-row × 7-column (42-cell, Sunday-first) calendar grid so switching months
+    /// never causes vertical popover layout jitter.
+    nonisolated static func buildMonthGrid(
+        month: UsageCalendarMonth,
+        startDay: Date?,
+        endDay: Date?,
+        today: Date,
+        calendar: Calendar = .current
+    ) -> [UsageCalendarWeekRow] {
+        var firstComps = DateComponents()
+        firstComps.calendar = calendar
+        firstComps.year = month.year
+        firstComps.month = month.month
+        firstComps.day = 1
+        guard let firstOfMonth = calendar.date(from: firstComps) else { return [] }
+
+        let todayStart = calendar.startOfDay(for: today)
+        let normStart = startDay.map { calendar.startOfDay(for: $0) }
+        let normEnd = endDay.map { calendar.startOfDay(for: $0) }
+        let hasMultiDayRange: Bool = {
+            guard let normStart, let normEnd else { return false }
+            return normStart < normEnd
+        }()
+
+        // Sunday = 1 .. Saturday = 7 in Gregorian calendar -> offset 0..6
+        let firstWeekday = calendar.component(.weekday, from: firstOfMonth)
+        let leadingOffset = (firstWeekday - 1 + 7) % 7
+        guard let gridStart = calendar.date(byAdding: .day, value: -leadingOffset, to: firstOfMonth) else {
+            return []
+        }
+
+        var rows: [UsageCalendarWeekRow] = []
+        rows.reserveCapacity(6)
+        for weekIndex in 0..<6 {
+            var cells: [UsageCalendarDayCell] = []
+            cells.reserveCapacity(7)
+            for col in 0..<7 {
+                let offset = weekIndex * 7 + col
+                guard let dayDate = calendar.date(byAdding: .day, value: offset, to: gridStart) else { continue }
+                let dayStart = calendar.startOfDay(for: dayDate)
+                let comps = calendar.dateComponents([.year, .month, .day], from: dayStart)
+                let isInMonth = (comps.year == month.year && comps.month == month.month)
+                let isStart = normStart.map { dayStart == $0 } ?? false
+                let isEnd = normEnd.map { dayStart == $0 } ?? false
+                let isBetween: Bool = {
+                    guard hasMultiDayRange, let normStart, let normEnd else { return false }
+                    return dayStart > normStart && dayStart < normEnd
+                }()
+                cells.append(
+                    UsageCalendarDayCell(
+                        id: formatDay(dayStart, calendar: calendar),
+                        dayNumber: comps.day ?? 1,
+                        date: dayStart,
+                        column: col,
+                        isInDisplayedMonth: isInMonth,
+                        isToday: dayStart == todayStart,
+                        isFuture: dayStart > todayStart,
+                        isStart: isStart,
+                        isEnd: isEnd,
+                        isBetweenRange: isBetween,
+                        hasTrailingRangeBand: hasMultiDayRange && isStart && !isEnd && col < 6,
+                        hasLeadingRangeBand: hasMultiDayRange && isEnd && !isStart && col > 0
+                    )
+                )
+            }
+            rows.append(UsageCalendarWeekRow(id: weekIndex, cells: cells))
+        }
+        return rows
+    }
+}
+
+private struct UsageCalendarDayButton: View {
+    let cell: UsageCalendarDayCell
+    let accent: Color
+    let accentForeground: Color
+    let isDark: Bool
+    let onSelect: @MainActor @Sendable (Date) -> Void
+
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    @State private var isHovered = false
+
+    var body: some View {
+        let isEndpoint = cell.isStart || cell.isEnd
+        let bandColor = accent.opacity(isDark ? 0.20 : 0.12)
+        let capShape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+
+        let numberColor: Color = if isEndpoint {
+            accentForeground
+        } else if cell.isFuture {
+            HimalayaColor.textTertiary(isDark).opacity(0.32)
+        } else if !cell.isInDisplayedMonth {
+            HimalayaColor.textTertiary(isDark).opacity(0.48)
+        } else if cell.isToday {
+            accent
+        } else {
+            HimalayaColor.textPrimary(isDark)
+        }
+
+        let dayWeight: Font.Weight = (isEndpoint || cell.isToday) ? .semibold : .regular
+
+        Button {
+            guard !cell.isFuture else { return }
+            onSelect(cell.date)
+        } label: {
+            ZStack {
+                if cell.isBetweenRange {
+                    let leftRadius: CGFloat = cell.column == 0 ? 7 : 0
+                    let rightRadius: CGFloat = cell.column == 6 ? 7 : 0
+                    UnevenRoundedRectangle(
+                        topLeadingRadius: leftRadius,
+                        bottomLeadingRadius: leftRadius,
+                        bottomTrailingRadius: rightRadius,
+                        topTrailingRadius: rightRadius,
+                        style: .continuous
+                    )
+                    .fill(bandColor)
+                    .padding(.vertical, 2)
+                } else if cell.hasTrailingRangeBand || cell.hasLeadingRangeBand {
+                    HStack(spacing: 0) {
+                        Color.clear.overlay(cell.hasLeadingRangeBand ? bandColor : Color.clear)
+                        Color.clear.overlay(cell.hasTrailingRangeBand ? bandColor : Color.clear)
+                    }
+                    .padding(.vertical, 2)
+                }
+
+                capShape
+                    .fill(
+                        isEndpoint
+                            ? accent
+                            : ((isHovered && !cell.isFuture) ? HimalayaColor.hoverNeutral(isDark) : Color.clear)
+                    )
+                    .padding(.horizontal, 2)
+                    .padding(.vertical, 1)
+
+                Text(verbatim: "\(cell.dayNumber)")
+                    .font(.system(size: 12, weight: dayWeight))
+                    .monospacedDigit()
+                    .foregroundStyle(numberColor)
+
+                if cell.isToday {
+                    Circle()
+                        .fill(isEndpoint ? accentForeground.opacity(0.85) : accent)
+                        .frame(width: 3, height: 3)
+                        .frame(maxHeight: .infinity, alignment: .bottom)
+                        .padding(.bottom, 3)
+                }
+            }
+            .frame(maxWidth: .infinity)
+            .frame(height: 30)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(cell.isFuture)
+        .accessibilityLabel(cell.id)
+        .onHover { hovering in
+            guard !cell.isFuture else {
+                isHovered = false
+                return
+            }
+            if reduceMotion {
+                isHovered = hovering
+            } else {
+                withAnimation(HimalayaMotion.fast(reduceMotion: false)) {
+                    isHovered = hovering
+                }
+            }
+        }
+    }
+}
+
+private struct UsageCustomDateRangeCalendarCard: View {
+    let displayedMonth: UsageCalendarMonth
+    let canGoNextMonth: Bool
+    let weeks: [UsageCalendarWeekRow]
+    let weekdayHeaders: [String]
+    let l10n: L10n
+    let accent: Color
+    let accentForeground: Color
+    let isDark: Bool
+    let increasedContrast: Bool
+    let onPrevMonth: @MainActor @Sendable () -> Void
+    let onNextMonth: @MainActor @Sendable () -> Void
+    let onJumpCurrentMonth: @MainActor @Sendable () -> Void
+    let onPickDate: @MainActor @Sendable (Date) -> Void
+
+    var body: some View {
+        let calendarCardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let navButtonShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let dark = isDark
+        let accentColor = accent
+        let accentFg = accentForeground
+        let headers = weekdayHeaders
+        let pickDate = onPickDate
+        let nextEnabled = canGoNextMonth
+
+        VStack(spacing: 6) {
+            HStack(spacing: 4) {
+                Text(verbatim: l10n.usageCustomDateMonthYear(year: displayedMonth.year, month: displayedMonth.month))
+                    .font(.system(size: 12.5, weight: .semibold))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textPrimary(dark))
+
+                Spacer(minLength: 0)
+
+                if nextEnabled {
+                    UsageAtelierInteractiveButton(
+                        shape: navButtonShape,
+                        visualHeight: 22,
+                        minHitHeight: 26,
+                        horizontalPadding: 7,
+                        haptic: .snap,
+                        background: { $0 ? accentColor.opacity(dark ? 0.20 : 0.12) : Color.clear },
+                        action: onJumpCurrentMonth
+                    ) { _ in
+                        Text(verbatim: l10n.usageCustomDateJumpCurrentMonth)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(accentColor)
+                    }
+                    .help(l10n.usageCustomDateJumpCurrentMonthHelp)
+                    .accessibilityLabel(l10n.usageCustomDateJumpCurrentMonthHelp)
+                }
+
+                UsageAtelierInteractiveButton(
+                    shape: navButtonShape,
+                    visualHeight: 24,
+                    minHitHeight: 28,
+                    horizontalPadding: 6,
+                    haptic: .snap,
+                    background: { $0 ? HimalayaColor.hoverNeutral(dark) : Color.clear },
+                    action: onPrevMonth
+                ) { hovered in
+                    HimalayaIcon("chevron.left", size: 10.5)
+                        .foregroundStyle(hovered ? HimalayaColor.textPrimary(dark) : HimalayaColor.textSecondary(dark))
+                        .accessibilityHidden(true)
+                }
+                .help(l10n.usageCustomDatePrevMonthHelp)
+                .accessibilityLabel(l10n.usageCustomDatePrevMonthHelp)
+
+                UsageAtelierInteractiveButton(
+                    shape: navButtonShape,
+                    visualHeight: 24,
+                    minHitHeight: 28,
+                    horizontalPadding: 6,
+                    haptic: .snap,
+                    background: { hovered in
+                        (nextEnabled && hovered) ? HimalayaColor.hoverNeutral(dark) : Color.clear
+                    },
+                    action: onNextMonth
+                ) { hovered in
+                    HimalayaIcon("chevron.right", size: 10.5)
+                        .foregroundStyle(
+                            nextEnabled
+                                ? (hovered ? HimalayaColor.textPrimary(dark) : HimalayaColor.textSecondary(dark))
+                                : HimalayaColor.textTertiary(dark).opacity(0.35)
+                        )
+                        .accessibilityHidden(true)
+                }
+                .disabled(!nextEnabled)
+                .help(l10n.usageCustomDateNextMonthHelp)
+                .accessibilityLabel(l10n.usageCustomDateNextMonthHelp)
+            }
+            .padding(.horizontal, 2)
+
+            HStack(spacing: 0) {
+                ForEach(0..<headers.count, id: \.self) { @Sendable idx in
+                    Text(verbatim: headers[idx])
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(HimalayaColor.textTertiary(dark))
+                        .frame(maxWidth: .infinity)
+                        .frame(height: 20)
+                }
+            }
+
+            VStack(spacing: 2) {
+                ForEach(weeks) { @Sendable week in
+                    HStack(spacing: 0) {
+                        ForEach(week.cells) { @Sendable cell in
+                            UsageCalendarDayButton(
+                                cell: cell,
+                                accent: accentColor,
+                                accentForeground: accentFg,
+                                isDark: dark,
+                                onSelect: pickDate
+                            )
+                        }
+                    }
+                }
+            }
+        }
+        .padding(10)
+        .background(HimalayaColor.cardSurface(dark), in: calendarCardShape)
+        .overlay(calendarCardShape.strokeBorder(HimalayaColor.borderSubtle(dark, increasedContrast: increasedContrast), lineWidth: 1))
+    }
 }
 
 private struct UsageCustomDatePopoverCard: View {
@@ -608,7 +967,7 @@ private struct UsageCustomDatePopoverCard: View {
     @State private var startDayInput: String = ""
     @State private var endDayInput: String = ""
     @State private var activeField: CustomDateCalendarField = .start
-    @State private var calendarSelection: Date = Date()
+    @State private var displayedMonth: UsageCalendarMonth = UsageCustomDateCalendarHelper.month(containing: Date())
     @FocusState private var focusedField: CustomDateCalendarField?
 
     private struct QuickDateOption: Identifiable, Sendable, Equatable {
@@ -634,14 +993,17 @@ private struct UsageCustomDatePopoverCard: View {
         ]
     }
 
-    private func syncCalendarSelectionFromActiveField() {
+    private func syncDisplayedMonthFromActiveField() {
         let cal = Calendar.current
         let today = cal.startOfDay(for: viewModel.effectiveReferenceDate)
         let raw = activeField == .start ? startDayInput : endDayInput
         let parsed = UsageCustomDateCalendarHelper.parseDay(raw, calendar: cal) ?? today
-        let target = min(parsed, today)
-        if !cal.isDate(calendarSelection, inSameDayAs: target) {
-            calendarSelection = target
+        let targetMonth = min(
+            UsageCustomDateCalendarHelper.month(containing: parsed, calendar: cal),
+            UsageCustomDateCalendarHelper.month(containing: today, calendar: cal)
+        )
+        if displayedMonth != targetMonth {
+            displayedMonth = targetMonth
         }
     }
 
@@ -650,8 +1012,10 @@ private struct UsageCustomDatePopoverCard: View {
         let today = cal.startOfDay(for: viewModel.effectiveReferenceDate)
         let clamped = min(cal.startOfDay(for: pickedDate), today)
         let formatted = UsageCustomDateCalendarHelper.formatDay(clamped, calendar: cal)
-        let currentRaw = activeField == .start ? startDayInput : endDayInput
-        guard formatted != currentRaw else { return }
+        let pickedMonth = UsageCustomDateCalendarHelper.month(containing: clamped, calendar: cal)
+        if displayedMonth != pickedMonth {
+            displayedMonth = pickedMonth
+        }
 
         HimalayaHaptics.snap()
         switch activeField {
@@ -680,136 +1044,262 @@ private struct UsageCustomDatePopoverCard: View {
         }
     }
 
-    var body: some View {
+    @ViewBuilder
+    private func quickPresetsRow(
+        options: [QuickDateOption],
+        activeStart: String,
+        activeEnd: String,
+        accent: Color,
+        isDark: Bool
+    ) -> some View {
+        let chipShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let onSelectQuick: @MainActor @Sendable (String, String) -> Void = { start, end in
+            _ = viewModel.applyQuickCustomDateRange(startDay: start, endDay: end)
+        }
+        HStack(spacing: 4) {
+            ForEach(options) { @Sendable option in
+                let isSelected = (activeStart == option.startDay && activeEnd == option.endDay)
+                UsageAtelierInteractiveButton(
+                    shape: chipShape,
+                    visualHeight: 24,
+                    minHitHeight: 28,
+                    horizontalPadding: 4,
+                    fillWidth: true,
+                    haptic: .snap,
+                    isSelected: isSelected,
+                    background: { hovered in
+                        if isSelected {
+                            return accent.opacity(isDark ? 0.22 : 0.13)
+                        }
+                        return hovered ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.segmentedTrack(isDark)
+                    },
+                    border: { _ in
+                        isSelected ? accent.opacity(0.32) : nil
+                    },
+                    action: { onSelectQuick(option.startDay, option.endDay) }
+                ) { hovered in
+                    Text(verbatim: option.title)
+                        .font(.system(size: 11, weight: isSelected ? .semibold : .medium))
+                        .foregroundStyle(
+                            isSelected
+                                ? accent
+                                : (hovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
+                        )
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.85)
+                        .frame(maxWidth: .infinity, alignment: .center)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func dateInputsRow(
+        validationMessage: String?,
+        accent: Color,
+        isDark: Bool,
+        increasedContrast: Bool
+    ) -> some View {
+        let inputShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
+        let defaultStroke = HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+        let startBorderStroke = validationMessage != nil
+            ? HimalayaColor.statusRed(isDark).opacity(0.65)
+            : (activeField == .start ? accent.opacity(0.80) : defaultStroke)
+        let endBorderStroke = validationMessage != nil
+            ? HimalayaColor.statusRed(isDark).opacity(0.65)
+            : (activeField == .end ? accent.opacity(0.80) : defaultStroke)
+
+        HStack(alignment: .bottom, spacing: 6) {
+            VStack(alignment: .leading, spacing: 4) {
+                Text(l10n.usageCustomDateStartLabel)
+                    .font(.system(size: 11, weight: activeField == .start ? .semibold : .medium))
+                    .foregroundStyle(activeField == .start ? accent : HimalayaColor.textSecondary(isDark))
+                TextField(l10n.usageCustomDateFormatPlaceholder, text: $startDayInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .padding(.horizontal, 9)
+                    .frame(height: HimalayaControlHeight.standard)
+                    .background(HimalayaColor.inputSurface(isDark), in: inputShape)
+                    .overlay(inputShape.strokeBorder(startBorderStroke, lineWidth: activeField == .start ? 1.5 : 1))
+                    .focused($focusedField, equals: .start)
+                    .accessibilityLabel(l10n.usageCustomDateStartLabel)
+                    .onTapGesture { activeField = .start }
+                    .onSubmit { if viewModel.customDateDraft.canCommit { _ = viewModel.commitCustomDateDraft() } }
+            }
+
+            HimalayaIcon("arrow.right", size: 10)
+                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                .frame(height: HimalayaControlHeight.standard)
+                .accessibilityHidden(true)
+
+            VStack(alignment: .leading, spacing: 4) {
+                Text(l10n.usageCustomDateEndLabel)
+                    .font(.system(size: 11, weight: activeField == .end ? .semibold : .medium))
+                    .foregroundStyle(activeField == .end ? accent : HimalayaColor.textSecondary(isDark))
+                TextField(l10n.usageCustomDateFormatPlaceholder, text: $endDayInput)
+                    .textFieldStyle(.plain)
+                    .font(.system(size: 12, weight: .medium, design: .monospaced))
+                    .monospacedDigit()
+                    .padding(.horizontal, 9)
+                    .frame(height: HimalayaControlHeight.standard)
+                    .background(HimalayaColor.inputSurface(isDark), in: inputShape)
+                    .overlay(inputShape.strokeBorder(endBorderStroke, lineWidth: activeField == .end ? 1.5 : 1))
+                    .focused($focusedField, equals: .end)
+                    .accessibilityLabel(l10n.usageCustomDateEndLabel)
+                    .onTapGesture { activeField = .end }
+                    .onSubmit { if viewModel.customDateDraft.canCommit { _ = viewModel.commitCustomDateDraft() } }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func headerRow(spanDays: Int?, validationMessage: String?, accent: Color, isDark: Bool) -> some View {
+        HStack(alignment: .firstTextBaseline, spacing: 8) {
+            Text(l10n.usageCustomDatePopoverTitle)
+                .font(.system(size: 13, weight: .semibold))
+                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+            Spacer(minLength: 0)
+            if let spanDays, validationMessage == nil {
+                Text(verbatim: l10n.usageCustomDateSpanDays(spanDays))
+                    .font(.system(size: 11, weight: .medium))
+                    .monospacedDigit()
+                    .foregroundStyle(accent)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(accent.opacity(isDark ? 0.18 : 0.10), in: Capsule(style: .continuous))
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func footerSection(validationMessage: String?, canCommit: Bool, isDark: Bool) -> some View {
+        if let validationMessage {
+            HStack(spacing: 6) {
+                HimalayaIcon("exclamationmark.circle", size: 11.5)
+                    .foregroundStyle(HimalayaColor.statusRed(isDark))
+                    .accessibilityHidden(true)
+                Text(verbatim: validationMessage)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(HimalayaColor.statusRed(isDark))
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+
+        Rectangle()
+            .fill(HimalayaColor.borderSubtle(isDark))
+            .frame(height: 1)
+
+        HStack(spacing: 8) {
+            Spacer(minLength: 0)
+            HimalayaSecondaryButton(l10n.usageCustomDateCancel) { viewModel.cancelCustomDateDraft() }
+            HimalayaPrimaryButton(l10n.usageCustomDateApply, isDisabled: !canCommit) { _ = viewModel.commitCustomDateDraft() }
+        }
+    }
+
+    private func handlePrevMonth() {
+        displayedMonth = UsageCustomDateCalendarHelper.shiftMonth(displayedMonth, by: -1, calendar: .current)
+    }
+
+    private func handleNextMonth() {
+        let cal = Calendar.current
+        let todayMonth = UsageCustomDateCalendarHelper.month(containing: viewModel.effectiveReferenceDate, calendar: cal)
+        guard displayedMonth < todayMonth else { return }
+        let next = UsageCustomDateCalendarHelper.shiftMonth(displayedMonth, by: 1, calendar: cal)
+        displayedMonth = min(next, todayMonth)
+    }
+
+    private func handleJumpCurrentMonth() {
+        displayedMonth = UsageCustomDateCalendarHelper.month(containing: viewModel.effectiveReferenceDate, calendar: .current)
+    }
+
+    @ViewBuilder
+    private var popoverContent: some View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
         let draft = viewModel.customDateDraft
         let validationMessage = draft.validation.flatMap { l10n.usageCustomDateValidationMessage($0) }
-        let inputShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let calendarCardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let defaultStroke = HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
-        let startBorderStroke = validationMessage != nil
-            ? HimalayaColor.statusRed(isDark).opacity(0.65)
-            : (activeField == .start ? theme.accent.opacity(0.75) : defaultStroke)
-        let endBorderStroke = validationMessage != nil
-            ? HimalayaColor.statusRed(isDark).opacity(0.65)
-            : (activeField == .end ? theme.accent.opacity(0.75) : defaultStroke)
-        let options = quickDateOptions()
-        let onSelectQuick: @MainActor @Sendable (String, String) -> Void = { start, end in
-            _ = viewModel.applyQuickCustomDateRange(startDay: start, endDay: end)
-        }
-        let chipShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
         let cal = Calendar.current
         let today = cal.startOfDay(for: viewModel.effectiveReferenceDate)
+        let todayMonth = UsageCustomDateCalendarHelper.month(containing: today, calendar: cal)
+        let parsedStart = UsageCustomDateCalendarHelper.parseDay(startDayInput, calendar: cal)
+        let parsedEnd = UsageCustomDateCalendarHelper.parseDay(endDayInput, calendar: cal)
+        let spanDays = UsageCustomDateCalendarHelper.inclusiveDayCount(from: parsedStart, to: parsedEnd, calendar: cal)
+        let weeks = UsageCustomDateCalendarHelper.buildMonthGrid(
+            month: displayedMonth,
+            startDay: parsedStart,
+            endDay: parsedEnd,
+            today: today,
+            calendar: cal
+        )
 
-        VStack(alignment: .leading, spacing: 12) {
-            Text(l10n.usageCustomDatePopoverTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+        VStack(alignment: .leading, spacing: 11) {
+            headerRow(spanDays: spanDays, validationMessage: validationMessage, accent: theme.accent, isDark: isDark)
 
-            HStack(spacing: 6) {
-                ForEach(options) { @Sendable option in
-                    UsageAtelierInteractiveButton(
-                        shape: chipShape, visualHeight: 24, minHitHeight: 28, horizontalPadding: 7, haptic: .snap,
-                        background: { $0 ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.segmentedTrack(isDark) },
-                        action: { onSelectQuick(option.startDay, option.endDay) }
-                    ) { hovered in
-                        Text(verbatim: option.title).font(.system(size: 11, weight: .medium))
-                            .foregroundStyle(hovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
-                            .lineLimit(1).fixedSize(horizontal: true, vertical: false)
-                    }
-                }
+            quickPresetsRow(
+                options: quickDateOptions(),
+                activeStart: startDayInput,
+                activeEnd: endDayInput,
+                accent: theme.accent,
+                isDark: isDark
+            )
+
+            dateInputsRow(
+                validationMessage: validationMessage,
+                accent: theme.accent,
+                isDark: isDark,
+                increasedContrast: increasedContrast
+            )
+
+            UsageCustomDateRangeCalendarCard(
+                displayedMonth: displayedMonth,
+                canGoNextMonth: displayedMonth < todayMonth,
+                weeks: weeks,
+                weekdayHeaders: l10n.usageCustomDateWeekdayHeaders,
+                l10n: l10n,
+                accent: theme.accent,
+                accentForeground: theme.accentForeground,
+                isDark: isDark,
+                increasedContrast: increasedContrast,
+                onPrevMonth: handlePrevMonth,
+                onNextMonth: handleNextMonth,
+                onJumpCurrentMonth: handleJumpCurrentMonth,
+                onPickDate: handleCalendarPickedDate
+            )
+
+            footerSection(validationMessage: validationMessage, canCommit: draft.canCommit, isDark: isDark)
+        }
+        .padding(14)
+        .frame(width: 324)
+    }
+
+    var body: some View {
+        popoverContent
+            .onAppear {
+                startDayInput = viewModel.customDateDraft.startDay ?? ""
+                endDayInput = viewModel.customDateDraft.endDay ?? ""
+                activeField = .start
+                syncDisplayedMonthFromActiveField()
             }
-
-            HStack(spacing: 10) {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.usageCustomDateStartLabel)
-                        .font(.system(size: 11, weight: activeField == .start ? .semibold : .medium))
-                        .foregroundStyle(activeField == .start ? theme.accent : HimalayaColor.textSecondary(isDark))
-                    TextField(l10n.usageCustomDateFormatPlaceholder, text: $startDayInput)
-                        .textFieldStyle(.plain).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
-                        .padding(.horizontal, 9).frame(height: HimalayaControlHeight.standard)
-                        .background(HimalayaColor.inputSurface(isDark), in: inputShape)
-                        .overlay(inputShape.strokeBorder(startBorderStroke, lineWidth: activeField == .start ? 1.5 : 1))
-                        .focused($focusedField, equals: .start)
-                        .accessibilityLabel(l10n.usageCustomDateStartLabel)
-                        .onTapGesture { activeField = .start }
-                        .onSubmit { if viewModel.customDateDraft.canCommit { _ = viewModel.commitCustomDateDraft() } }
-                }
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.usageCustomDateEndLabel)
-                        .font(.system(size: 11, weight: activeField == .end ? .semibold : .medium))
-                        .foregroundStyle(activeField == .end ? theme.accent : HimalayaColor.textSecondary(isDark))
-                    TextField(l10n.usageCustomDateFormatPlaceholder, text: $endDayInput)
-                        .textFieldStyle(.plain).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
-                        .padding(.horizontal, 9).frame(height: HimalayaControlHeight.standard)
-                        .background(HimalayaColor.inputSurface(isDark), in: inputShape)
-                        .overlay(inputShape.strokeBorder(endBorderStroke, lineWidth: activeField == .end ? 1.5 : 1))
-                        .focused($focusedField, equals: .end)
-                        .accessibilityLabel(l10n.usageCustomDateEndLabel)
-                        .onTapGesture { activeField = .end }
-                        .onSubmit { if viewModel.customDateDraft.canCommit { _ = viewModel.commitCustomDateDraft() } }
-                }
+            .onChange(of: focusedField) { _, next in
+                if let next { activeField = next }
             }
-
-            HStack {
-                Spacer(minLength: 0)
-                DatePicker(
-                    activeField == .start ? l10n.usageCustomDateStartLabel : l10n.usageCustomDateEndLabel,
-                    selection: $calendarSelection,
-                    in: ...today,
-                    displayedComponents: .date
-                )
-                .datePickerStyle(.graphical)
-                .labelsHidden()
-                Spacer(minLength: 0)
+            .onChange(of: activeField) { _, _ in
+                syncDisplayedMonthFromActiveField()
             }
-            .padding(.vertical, 6)
-            .padding(.horizontal, 8)
-            .background(HimalayaColor.cardSurface(isDark), in: calendarCardShape)
-            .overlay(calendarCardShape.strokeBorder(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast), lineWidth: 1))
-
-            if let validationMessage {
-                HStack(spacing: 6) {
-                    HimalayaIcon("exclamationmark.circle", size: 11.5).foregroundStyle(HimalayaColor.statusRed(isDark)).accessibilityHidden(true)
-                    Text(verbatim: validationMessage).font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(HimalayaColor.statusRed(isDark)).fixedSize(horizontal: false, vertical: true)
-                }
+            .onChange(of: startDayInput) { _, val in
+                if viewModel.customDateDraft.startDay != val { viewModel.updateCustomDateStart(val) }
+                if activeField == .start { syncDisplayedMonthFromActiveField() }
             }
-
-            HStack(spacing: 8) {
-                Spacer(minLength: 0)
-                HimalayaSecondaryButton(l10n.usageCustomDateCancel) { viewModel.cancelCustomDateDraft() }
-                HimalayaPrimaryButton(l10n.usageCustomDateApply, isDisabled: !draft.canCommit) { _ = viewModel.commitCustomDateDraft() }
+            .onChange(of: endDayInput) { _, val in
+                if viewModel.customDateDraft.endDay != val { viewModel.updateCustomDateEnd(val) }
+                if activeField == .end { syncDisplayedMonthFromActiveField() }
             }
-        }
-        .padding(14).frame(width: 344)
-        .onAppear {
-            startDayInput = viewModel.customDateDraft.startDay ?? ""
-            endDayInput = viewModel.customDateDraft.endDay ?? ""
-            activeField = .start
-            syncCalendarSelectionFromActiveField()
-        }
-        .onChange(of: focusedField) { _, next in
-            if let next { activeField = next }
-        }
-        .onChange(of: activeField) { _, _ in
-            syncCalendarSelectionFromActiveField()
-        }
-        .onChange(of: calendarSelection) { _, picked in
-            handleCalendarPickedDate(picked)
-        }
-        .onChange(of: startDayInput) { _, val in
-            if viewModel.customDateDraft.startDay != val { viewModel.updateCustomDateStart(val) }
-            if activeField == .start { syncCalendarSelectionFromActiveField() }
-        }
-        .onChange(of: endDayInput) { _, val in
-            if viewModel.customDateDraft.endDay != val { viewModel.updateCustomDateEnd(val) }
-            if activeField == .end { syncCalendarSelectionFromActiveField() }
-        }
-        .onChange(of: viewModel.customDateDraft) { _, newDraft in
-            if let s = newDraft.startDay, s != startDayInput { startDayInput = s }
-            if let e = newDraft.endDay, e != endDayInput { endDayInput = e }
-            syncCalendarSelectionFromActiveField()
-        }
+            .onChange(of: viewModel.customDateDraft) { _, newDraft in
+                if let s = newDraft.startDay, s != startDayInput { startDayInput = s }
+                if let e = newDraft.endDay, e != endDayInput { endDayInput = e }
+                syncDisplayedMonthFromActiveField()
+            }
     }
 }
 
