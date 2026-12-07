@@ -388,6 +388,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     private var activeTunnels: [String: ActiveTunnelEntry] = [:]
     private var lockedShutdownEndpoints: Set<String> = []
     private var pendingDriveMounts: [String: PendingDriveMountEntry] = [:]
+    private var measuredVRAMGBBySession: [String: Double] = [:]
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -690,6 +691,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
 
         lockedShutdownEndpoints.remove(allocated.endpoint)
+        measuredVRAMGBBySession[allocated.sessionName] = allocated.measuredVRAMGB
         logInfo("Allocated Colab session \(allocated.sessionName) (\(request.accelerator.cliFlagValue), \(allocated.measuredVRAMGB) GiB)")
 
         return ComputeAllocationResult(
@@ -765,6 +767,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         await lockTunnelForShutdown(endpoint: endpoint)
 
         if let sessionName {
+            measuredVRAMGBBySession.removeValue(forKey: sessionName)
             await cancelPendingDriveMount(accountID: accountID, sessionName: sessionName)
         }
 
@@ -1104,10 +1107,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             keys: secretKeys.isEmpty ? ["HF_TOKEN", "CF_TUNNEL_TOKEN"] : secretKeys
         )
         let maxRunMinutes = Self.readPersistedMaxRunMinutes(historyFileURL: paths.computeHistoryFileURL)
+        let measuredVRAMGB = measuredVRAMGBBySession[sessionName]
         let remoteScript = Self.buildRemoteWorkloadScript(
             prelude: prelude,
             config: config,
-            maxRunMinutes: maxRunMinutes
+            maxRunMinutes: maxRunMinutes,
+            measuredVRAMGB: measuredVRAMGB
         )
 
         onProgress(ComputeWorkloadProgress(stage: .installingWatchdog, fractionCompleted: 0.05))
@@ -2831,7 +2836,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
     static func buildRemoteWorkloadScript(
         prelude: String,
         config: ComputeDraftConfig,
-        maxRunMinutes: Int = ComputeGuardsConfig().maxRunMinutes
+        maxRunMinutes: Int = ComputeGuardsConfig().maxRunMinutes,
+        measuredVRAMGB: Double? = nil
     ) -> String {
         let resolvedRepo: String = {
             if let custom = config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2852,6 +2858,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
             .replacingOccurrences(of: "\"", with: "")
             .replacingOccurrences(of: "\n", with: "")
             .replacingOccurrences(of: "\r", with: "")
+        let safeAlias = CodingAgentEndpointDescriptor.makeModelAlias(for: config)
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+        let contextWindow = CodingAgentEndpointDescriptor.recommendedContextWindow(
+            measuredVRAMGB: measuredVRAMGB,
+            accelerator: config.accelerator
+        )
         let safeQuant = config.quantization.rawValue
             .replacingOccurrences(of: "\"", with: "")
         let idleSeconds = max(300, config.idleShutdownMinutes * 60)
@@ -2887,12 +2902,14 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         RECIPE = "\(config.recipe.rawValue)"
         MODEL_REPO = "\(safeRepo)"
+        MODEL_ALIAS = "\(safeAlias)"
+        CONTEXT_WINDOW = \(contextWindow)
         QUANT_PREF = "\(safeQuant)"
         MOUNT_DRIVE = \(mountDriveFlag)
         PORT = \(port)
         IDLE_TIMEOUT_S = \(idleSeconds)
         MAX_RUN_SECONDS = \(clampedMaxRunMinutes * 60)
-        FALLBACK_LLAMA_TAGS = ("b13045", "b12430")
+        FALLBACK_LLAMA_TAGS = ("b13046", "b13045", "b12430")
         NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
         def _emit(stage, fraction, downloaded_gb=None, total_gb=None):
@@ -3363,17 +3380,35 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 srv_env.get("LD_LIBRARY_PATH", ""),
             ]
             srv_env["LD_LIBRARY_PATH"] = ":".join(p for p in ld_parts if p)
+            llama_bin = os.path.join(bindir, "llama-server")
+            supports_kv_quant = False
+            try:
+                help_out = subprocess.run(
+                    [llama_bin, "--help"],
+                    env=srv_env,
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                )
+                combined_help = (help_out.stdout or "") + "\\n" + (help_out.stderr or "")
+                supports_kv_quant = ("-ctk" in combined_help) and ("-ctv" in combined_help)
+            except Exception:
+                supports_kv_quant = False
             log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
             cmd = [
-                os.path.join(bindir, "llama-server"),
+                llama_bin,
                 "--host", "127.0.0.1",
                 "--port", str(PORT),
                 "-m", model_path,
+                "--alias", MODEL_ALIAS,
+                "--jinja",
                 "-ngl", "99",
-                "-c", "8192",
+                "-c", str(CONTEXT_WINDOW),
                 "-fa", "on",
                 "-np", "1",
             ]
+            if supports_kv_quant:
+                cmd.extend(["-ctk", "q8_0", "-ctv", "q8_0"])
             try:
                 return subprocess.Popen(
                     cmd, env=srv_env, stdin=subprocess.DEVNULL,

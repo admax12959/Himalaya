@@ -58,6 +58,11 @@ public struct ComputeModuleView: View {
                         isCompact: isCompact
                     )
 
+                    ComputeStaleCodingAgentsStrip(
+                        viewModel: viewModel,
+                        l10n: l10n
+                    )
+
                     ComputeStageCardView(
                         viewModel: viewModel,
                         l10n: l10n,
@@ -430,5 +435,38 @@ private struct ComputeCheckAllHeaderButton: View {
         .buttonStyle(HimalayaPressButtonStyle())
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .onHover { isHovered = $0 }
+    }
+}
+
+private struct ComputeStaleCodingAgentsStrip: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let isCleaning = viewModel.codingAgentActionPhase == .cleaning
+        if viewModel.hasStaleCodingAgentBindings {
+            HStack(spacing: 10) {
+                HimalayaIcon("exclamationmark.triangle.fill", size: 14)
+                    .foregroundStyle(HimalayaColor.statusAmber(isDark))
+                    .accessibilityHidden(true)
+                Text(l10n.computeAgentsStaleBannerText)
+                    .font(.system(size: 13))
+                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
+                Spacer(minLength: 8)
+                HimalayaSecondaryButton(
+                    l10n.computeAgentsCleanupAction,
+                    isDisabled: isCleaning
+                ) {
+                    viewModel.cleanupCodingAgents(agents: nil)
+                }
+            }
+            .padding(.horizontal, 4)
+            .frame(minHeight: 40)
+        }
     }
 }

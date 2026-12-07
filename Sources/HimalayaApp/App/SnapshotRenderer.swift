@@ -405,6 +405,7 @@ public enum SnapshotRenderer {
         let computeVM = ComputeViewModel(
             proxyHub: proxyVM,
             backend: PreviewComputeBackendService(simulatedDelayMs: 0),
+            codingAgentManager: PreviewCodingAgentBindingManager(),
             enableIO: false,
             l10nProvider: { prefsCtrl.l10n }
         )

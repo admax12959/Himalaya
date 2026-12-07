@@ -596,7 +596,7 @@ public enum ComputeWidthZone: String, Sendable, Equatable, Hashable, Codable, Ca
     }
 }
 
-/// Interactive tokens in the V9 sentence composer + running health detail popover.
+/// Interactive tokens in the V9 sentence composer + running health & coding agent popovers.
 public enum ComputePopoverToken: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
     case gpu
     case model
@@ -606,6 +606,7 @@ public enum ComputePopoverToken: String, Sendable, Equatable, Hashable, Codable,
     case idleTimeout
     case shutdownAction
     case connectionHealth
+    case codingAgents
 }
 
 /// Explicit popover hover/linger phase with 180ms Coyote Time.

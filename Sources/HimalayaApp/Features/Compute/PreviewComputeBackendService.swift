@@ -391,3 +391,115 @@ public actor PreviewComputeBackendService: ComputeBackendService {
         }
     }
 }
+
+/// Zero-side-effect in-memory `CodingAgentBindingManaging` used by `GUISmokeRunner`,
+/// `SnapshotRenderer`, `enableIO == false` sandboxes, and unit tests.
+/// NEVER reads or mutates any real user config files under `$HOME`.
+public actor PreviewCodingAgentBindingManager: CodingAgentBindingManaging {
+    private var installedAgents: [CodingAgentKind: String]
+    private var bindings: [CodingAgentKind: CodingAgentEndpointDescriptor]
+    private var importedCallCount: Int = 0
+    private var cleanupCallCount: Int = 0
+    private var failingAgents: Set<CodingAgentKind> = []
+    private var userModifiedOnCleanup: Set<CodingAgentKind> = []
+
+    public init(
+        installedAgents: [CodingAgentKind: String] = [
+            .pi: "/usr/local/bin/pi",
+            .opencode: "/usr/local/bin/opencode",
+            .codex: "/usr/local/bin/codex",
+            .claudeCode: "/usr/local/bin/claude"
+        ],
+        initialBindings: [CodingAgentKind: CodingAgentEndpointDescriptor] = [:]
+    ) {
+        self.installedAgents = installedAgents
+        self.bindings = initialBindings
+    }
+
+    public func recordedImportCallCount() -> Int { importedCallCount }
+    public func recordedCleanupCallCount() -> Int { cleanupCallCount }
+    public func activeBindingSnapshot() -> [CodingAgentKind: CodingAgentEndpointDescriptor] { bindings }
+    public func setFailingAgents(_ set: Set<CodingAgentKind>) { failingAgents = set }
+    public func setUserModifiedOnCleanup(_ set: Set<CodingAgentKind>) { userModifiedOnCleanup = set }
+
+    public func detectInstalledAgents() async -> [CodingAgentKind: String] {
+        installedAgents
+    }
+
+    public func currentStatuses(activeEndpointID: String?) async -> [CodingAgentKind: CodingAgentBindingState] {
+        var result: [CodingAgentKind: CodingAgentBindingState] = [:]
+        for agent in CodingAgentKind.allCases {
+            let execPath = installedAgents[agent]
+            let isInstalled = (execPath != nil)
+            if let bound = bindings[agent] {
+                let matches = (activeEndpointID != nil && bound.endpointID == activeEndpointID)
+                result[agent] = CodingAgentBindingState(
+                    agent: agent,
+                    isInstalled: isInstalled,
+                    executablePath: execPath,
+                    phase: matches ? .imported : .staleNeedsCleanup,
+                    activeEndpointID: bound.endpointID,
+                    modelAlias: bound.modelAlias
+                )
+            } else {
+                result[agent] = CodingAgentBindingState(
+                    agent: agent,
+                    isInstalled: isInstalled,
+                    executablePath: execPath,
+                    phase: isInstalled ? .readyToImport : .notInstalled
+                )
+            }
+        }
+        return result
+    }
+
+    public func importBindings(
+        agents: Set<CodingAgentKind>,
+        descriptor: CodingAgentEndpointDescriptor
+    ) async -> [CodingAgentKind: CodingAgentBindingState] {
+        importedCallCount += 1
+        var overrides: [CodingAgentKind: CodingAgentBindingPhase] = [:]
+        for agent in CodingAgentKind.allCases where agents.contains(agent) {
+            if failingAgents.contains(agent) {
+                overrides[agent] = .failed
+            } else {
+                bindings[agent] = descriptor
+            }
+        }
+        var statuses = await currentStatuses(activeEndpointID: descriptor.endpointID)
+        for (agent, phase) in overrides {
+            statuses[agent] = CodingAgentBindingState(
+                agent: agent,
+                isInstalled: installedAgents[agent] != nil,
+                executablePath: installedAgents[agent],
+                phase: phase,
+                activeEndpointID: bindings[agent]?.endpointID,
+                modelAlias: bindings[agent]?.modelAlias,
+                detailMessage: "preview_failed"
+            )
+        }
+        return statuses
+    }
+
+    public func cleanupBindings(agents: Set<CodingAgentKind>?) async -> [CodingAgentKind: CodingAgentBindingState] {
+        cleanupCallCount += 1
+        let targets = agents ?? Set(bindings.keys)
+        var modified: Set<CodingAgentKind> = []
+        for agent in targets {
+            if bindings.removeValue(forKey: agent) != nil, userModifiedOnCleanup.contains(agent) {
+                modified.insert(agent)
+            }
+        }
+        var statuses = await currentStatuses(activeEndpointID: nil)
+        for agent in modified {
+            statuses[agent] = CodingAgentBindingState(
+                agent: agent,
+                isInstalled: installedAgents[agent] != nil,
+                executablePath: installedAgents[agent],
+                phase: .modifiedByUser,
+                detailMessage: "user_modified"
+            )
+        }
+        return statuses
+    }
+}

@@ -311,6 +311,7 @@ public struct HimalayaDesktopApp: App {
         let computeVM = ComputeViewModel(
             proxyHub: proxyVM,
             backend: computeBackend,
+            codingAgentManager: CodingAgentConfigManager(appSupportPaths: paths, logCenter: .shared),
             paths: paths,
             logCenter: .shared,
             enableIO: true,

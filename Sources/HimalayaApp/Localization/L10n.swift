@@ -5441,4 +5441,68 @@ public struct L10n: Sendable, Equatable {
             return t(en: "Cloud compute backend returned an unexpected error. Open Run Logs for details.", zhHans: "云算力服务返回异常，请打开运行日志查看详情。", zhHant: "雲算力服務返回異常，請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました。実行ログを確認してください。", de: "Backend-Fehler aufgetreten. Details finden Sie in den Laufzeitprotokollen.")
         }
     }
+
+    // Coding Agent One-Click Import & Auto-Cleanup
+    public var computeAgentsSectionTitle: String { t(en: "Coding Agent Integration", zhHans: "编码工具接入", zhHant: "編碼工具接入", ja: "コーディングエージェント連携", de: "Coding-Agent-Integration") }
+    public var computeAgentsHelpText: String {
+        t(
+            en: "Automatically registers this Colab endpoint into selected coding CLIs (Pi, OpenCode, Codex, Claude Code) when ready, and safely restores their configs on shutdown without overwriting your own providers or edits.",
+            zhHans: "模型就绪时自动将当前 Colab 端点写入已勾选的本机编码工具（Pi / OpenCode / Codex / Claude Code），关机或掉线时自动清理并无损还原原配置，绝不覆盖你原有的其他 Provider 或手改内容。",
+            zhHant: "模型就緒時自動將目前 Colab 端點寫入已勾選的本機編碼工具（Pi / OpenCode / Codex / Claude Code），關機或斷線時自動清理並無損還原原設定，絕不覆蓋你原有的其他 Provider 或手改內容。",
+            ja: "モデル起動時に選択したローカルツール（Pi / OpenCode / Codex / Claude Code）へエンドポイントを自動登録し、停止や切断時に元の設定を安全に復元します。",
+            de: "Registriert den Colab-Endpunkt beim Start automatisch in ausgewählten CLIs (Pi, OpenCode, Codex, Claude Code) und stellt beim Stoppen oder Verbindungsverlust die vorherige Konfiguration verlustfrei wieder her."
+        )
+    }
+    public var computeAgentsToolsLabel: String { t(en: "Enabled Tools", zhHans: "接入工具", zhHant: "接入工具", ja: "対象ツール", de: "Aktivierte Tools") }
+    public var computeAgentsAutoImportLabel: String { t(en: "Auto-import when LLM is ready", zhHans: "开机自动导入", zhHant: "開機自動匯入", ja: "起動時に自動インポート", de: "Beim Start automatisch importieren") }
+    public var computeAgentsAutoCleanupLabel: String { t(en: "Auto-cleanup on stop or disconnect", zhHans: "关机自动清理", zhHant: "關機自動清理", ja: "停止・切断時に自動クリーンアップ", de: "Beim Stoppen automatisch bereinigen") }
+    public var computeAgentsImportAction: String { t(en: "Import", zhHans: "一键导入", zhHant: "一鍵匯入", ja: "一括インポート", de: "Importieren") }
+    public var computeAgentsCleanupAction: String { t(en: "Clean Up", zhHans: "一键清理", zhHant: "一鍵清理", ja: "一括クリーンアップ", de: "Bereinigen") }
+    public var computeAgentsManageAction: String { t(en: "Coding Tools", zhHans: "编码工具", zhHant: "編碼工具", ja: "開発ツール", de: "Coding-Tools") }
+    public var computeAgentsInstalledLabel: String { t(en: "Installed", zhHans: "已安装", zhHant: "已安裝", ja: "検出済み", de: "Installiert") }
+    public var computeAgentsNotInstalledLabel: String { t(en: "Not installed", zhHans: "未安装", zhHant: "未安裝", ja: "未検出", de: "Nicht installiert") }
+    public var computeAgentsPhaseImported: String { t(en: "Imported", zhHans: "已接入", zhHant: "已接入", ja: "連携中", de: "Importiert") }
+    public var computeAgentsPhaseReady: String { t(en: "Ready", zhHans: "可导入", zhHant: "可匯入", ja: "待機中", de: "Bereit") }
+    public var computeAgentsPhaseStale: String { t(en: "Needs cleanup", zhHans: "待清理", zhHant: "待清理", ja: "要クリーンアップ", de: "Bereinigung nötig") }
+    public var computeAgentsPhaseModified: String { t(en: "Kept user edit", zhHans: "保留手改", zhHant: "保留手改", ja: "手動変更を保持", de: "Manuell geändert") }
+    public var computeAgentsPhaseFailed: String { t(en: "Failed", zhHans: "写入失败", zhHant: "寫入失敗", ja: "失敗", de: "Fehlgeschlagen") }
+    public func computeAgentsImportedSummary(names: String, count: Int) -> String {
+        t(
+            en: "Connected: \(names) (\(count))",
+            zhHans: "已接入 \(names) · \(count) 个工具",
+            zhHant: "已接入 \(names) · \(count) 個工具",
+            ja: "連携済み：\(names)（\(count) 件）",
+            de: "Verbunden: \(names) (\(count))"
+        )
+    }
+    public var computeAgentsNoneImportedSummary: String {
+        t(
+            en: "Coding tools not imported yet",
+            zhHans: "本机编码工具尚未导入",
+            zhHant: "本機編碼工具尚未匯入",
+            ja: "ローカル開発ツールは未インポートです",
+            de: "Coding-Tools noch nicht importiert"
+        )
+    }
+    public var computeAgentsStaleBannerText: String {
+        t(
+            en: "Leftover coding tool configuration detected from a previous session",
+            zhHans: "检测到上次残留的编码工具配置，建议清理以免影响正常使用",
+            zhHant: "偵測到上次殘留的編碼工具設定，建議清理以免影響正常使用",
+            ja: "前回のセッションから残った開発ツール設定を検出しました",
+            de: "Verbliebene Coding-Tool-Konfiguration aus vorheriger Sitzung erkannt"
+        )
+    }
+    public var computeAgentsCodexHintTitle: String { t(en: "Codex launch command", zhHans: "Codex 启动命令", zhHant: "Codex 啟動命令", ja: "Codex 起動コマンド", de: "Codex-Startbefehl") }
+    public var computeAgentsCopyCommandAction: String { t(en: "Copy", zhHans: "复制", zhHant: "複製", ja: "コピー", de: "Kopieren") }
+    public func computeAgentsReceiptCleaned(_ count: Int) -> String {
+        t(
+            en: "Cleaned up \(count) coding tool config(s)",
+            zhHans: "已清理 \(count) 个编码工具配置",
+            zhHant: "已清理 \(count) 個編碼工具設定",
+            ja: "\(count) 件の開発ツール設定をクリーンアップしました",
+            de: "\(count) Coding-Tool-Konfiguration(en) bereinigt"
+        )
+    }
+    public var computeAgentsPopoverTitle: String { t(en: "Local Coding Tools", zhHans: "本机编码工具", zhHant: "本機編碼工具", ja: "ローカル開発ツール", de: "Lokale Coding-Tools") }
 }

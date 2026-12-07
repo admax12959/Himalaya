@@ -1,0 +1,579 @@
+import Darwin
+import Foundation
+import Testing
+import HimalayaCore
+@testable import HimalayaInfra
+@testable import HimalayaFeatures
+
+@Suite("Coding Agent Config Manager, llama-server Coding Flags & ViewModel Closed Loop")
+struct CodingAgentBindingTests {
+
+    // MARK: - Isolated Temp Sandbox Helpers
+
+    private func makeSandbox(
+        _ label: String,
+        installedCLIs: [CodingAgentKind] = CodingAgentKind.allCases
+    ) throws -> (root: URL, home: URL, paths: AppSupportPaths, binDir: URL, manager: CodingAgentConfigManager) {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-agent-\(label)-\(UUID().uuidString)", isDirectory: true)
+        let home = root.appendingPathComponent("home", isDirectory: true)
+        let appSupport = root.appendingPathComponent("app-support", isDirectory: true)
+        let binDir = root.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        for cli in installedCLIs {
+            let binURL = binDir.appendingPathComponent(cli.cliExecutableName, isDirectory: false)
+            try AtomicFileStore.writeAtomically(Data("#!/bin/sh\nexit 0\n".utf8), to: binURL, permissions: 0o700)
+        }
+
+        let paths = AppSupportPaths(rootURL: appSupport)
+        let manager = CodingAgentConfigManager(
+            appSupportPaths: paths,
+            homeDirectoryURL: home,
+            cliSearchPaths: [binDir.path],
+            logCenter: nil
+        )
+        return (root, home, paths, binDir, manager)
+    }
+
+    private func makeDescriptor(
+        endpointID: String = "m-s-test-ep-1",
+        port: Int = 8000,
+        alias: String = "himalaya-qwen3-32b",
+        displayName: String = "Qwen3-32B",
+        contextWindow: Int = 65_536,
+        maxTokens: Int = 8_192,
+        reasoning: Bool = true
+    ) -> CodingAgentEndpointDescriptor {
+        CodingAgentEndpointDescriptor(
+            endpointID: endpointID,
+            baseURLRoot: "http://127.0.0.1:\(port)",
+            openAIBaseURL: "http://127.0.0.1:\(port)/v1",
+            modelAlias: alias,
+            modelDisplayName: displayName,
+            contextWindow: contextWindow,
+            maxTokens: maxTokens,
+            supportsReasoning: reasoning
+        )
+    }
+
+    private func readJSONDict(at url: URL) throws -> [String: Any] {
+        let data = try AtomicFileStore.readData(at: url)
+        return try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+    }
+
+    // MARK: - 1. Model Alias, VRAM-Adaptive Context & llama-server Script Contracts
+
+    @Test("Model alias sanitization, VRAM-adaptive context window (T4/L4/A100), and llama-server --jinja/--alias/-c/-ctk")
+    func llamaServerCodingAgentFlagsAndAdaptiveContext() {
+        #expect(CodingAgentEndpointDescriptor.makeModelAlias(modelID: "qwen3-32b", customModelRepoID: nil) == "himalaya-qwen3-32b")
+        #expect(CodingAgentEndpointDescriptor.makeModelAlias(modelID: "qwen25-7b", customModelRepoID: "bartowski/Qwen2.5-0.5B-Instruct-GGUF") == "himalaya-qwen2-5-0-5b-instruct")
+        #expect(CodingAgentEndpointDescriptor.makeModelAlias(modelID: "custom", customModelRepoID: "Qwen/Qwen3-0.6B-GGUF") == "himalaya-qwen3-0-6b")
+
+        // VRAM thresholds: <20GB -> 16384, 20..<40GB -> 32768, >=40GB -> 65536
+        #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: 15.0, accelerator: .t4) == 16_384)
+        #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: 22.5, accelerator: .l4) == 32_768)
+        #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: 40.0, accelerator: .a100) == 65_536)
+        #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: 80.0, accelerator: .a100) == 65_536)
+        #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: nil, accelerator: .t4) == 16_384)
+        #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: nil, accelerator: .l4) == 32_768)
+        #expect(CodingAgentEndpointDescriptor.recommendedContextWindow(measuredVRAMGB: nil, accelerator: .a100) == 65_536)
+
+        // Verify ColabCLIRunner builds matching --alias, --jinja, VRAM-adaptive -c, and safe -ctk/-ctv probe
+        var t4Draft = ComputeDraftConfig.defaultConfig(for: .llm)
+        t4Draft.accelerator = .t4
+        t4Draft.modelID = "qwen3-32b"
+        let t4Script = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: t4Draft,
+            measuredVRAMGB: 15.0
+        )
+        #expect(t4Script.contains(#"MODEL_ALIAS = "himalaya-qwen3-32b""#))
+        #expect(t4Script.contains("CONTEXT_WINDOW = 16384"))
+        #expect(t4Script.contains("\"--alias\", MODEL_ALIAS"))
+        #expect(t4Script.contains("\"--jinja\""))
+        #expect(t4Script.contains("\"-c\", str(CONTEXT_WINDOW)"))
+        #expect(t4Script.contains("\"-fa\", \"on\""))
+        #expect(t4Script.contains("\"-ctk\", \"q8_0\", \"-ctv\", \"q8_0\""))
+
+        var l4Draft = t4Draft
+        l4Draft.accelerator = .l4
+        let l4Script = ColabCLIRunner.buildRemoteWorkloadScript(
+            prelude: "_himalaya_env = {}",
+            config: l4Draft,
+            measuredVRAMGB: 24.0
+        )
+        #expect(l4Script.contains("CONTEXT_WINDOW = 32768"))
+
+        // Verify descriptor baseURLRoot strictly strips `/v1` while openAIBaseURL appends `/v1`
+        let desc = CodingAgentEndpointDescriptor(
+            endpointID: "ep-1",
+            baseURLRoot: "http://127.0.0.1:8000/v1/",
+            openAIBaseURL: "http://127.0.0.1:8000",
+            modelAlias: "qwen3-32b",
+            modelDisplayName: "Qwen3-32B",
+            contextWindow: 16_384,
+            maxTokens: 8_192,
+            supportsReasoning: true
+        )
+        #expect(desc.baseURLRoot == "http://127.0.0.1:8000")
+        #expect(desc.openAIBaseURL == "http://127.0.0.1:8000/v1")
+        #expect(desc.modelAlias == "himalaya-qwen3-32b")
+    }
+
+    // MARK: - 2. Pi & OpenCode Zero-Loss Provider Import, Idempotency & Cleanup
+
+    @Test("Pi and OpenCode preserve unrelated providers and top-level model across import, idempotent re-import, and cleanup")
+    func piAndOpenCodeZeroLossImportAndCleanup() async throws {
+        let sb = try makeSandbox("pi-opencode")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        // Seed existing user Pi models.json with another provider
+        let piSeed: [String: Any] = [
+            "providers": [
+                "existing-custom": [
+                    "baseUrl": "https://example.invalid/v1",
+                    "api": "openai-completions",
+                    "apiKey": "user-key"
+                ]
+            ],
+            "userMeta": "keep-me"
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: piSeed, options: [.prettyPrinted]),
+            to: sb.manager.piModelsURL(),
+            permissions: 0o600
+        )
+
+        // Seed existing user OpenCode opencode.json with a default top-level `model` and another provider
+        let ocSeed: [String: Any] = [
+            "model": "anthropic/claude-sonnet-4",
+            "provider": [
+                "my-provider": [
+                    "name": "My Provider"
+                ]
+            ]
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: ocSeed, options: [.prettyPrinted]),
+            to: sb.manager.opencodeConfigURL(),
+            permissions: 0o600
+        )
+
+        let d1 = makeDescriptor(port: 8000, alias: "himalaya-qwen3-32b", contextWindow: 32_768)
+        let first = await sb.manager.importBindings(agents: [.pi, .opencode], descriptor: d1)
+        #expect(first[.pi]?.phase == .imported)
+        #expect(first[.opencode]?.phase == .imported)
+
+        // Idempotent repeat import with updated port & alias
+        let d2 = makeDescriptor(port: 8001, alias: "himalaya-qwen25-7b", contextWindow: 16_384, reasoning: false)
+        let second = await sb.manager.importBindings(agents: [.pi, .opencode], descriptor: d2)
+        #expect(second[.pi]?.phase == .imported)
+        #expect(second[.opencode]?.phase == .imported)
+
+        // Verify Pi JSON contents
+        let piRoot = try readJSONDict(at: sb.manager.piModelsURL())
+        #expect(piRoot["userMeta"] as? String == "keep-me")
+        let piProviders = try #require(piRoot["providers"] as? [String: Any])
+        #expect(piProviders["existing-custom"] != nil)
+        let piHimalaya = try #require(piProviders["himalaya-colab"] as? [String: Any])
+        #expect(piHimalaya["baseUrl"] as? String == "http://127.0.0.1:8001/v1")
+        #expect(piHimalaya["api"] as? String == "openai-completions")
+        #expect(piHimalaya["apiKey"] as? String == "himalaya-local")
+        let piModels = try #require(piHimalaya["models"] as? [[String: Any]])
+        #expect(piModels.count == 1)
+        #expect(piModels[0]["id"] as? String == "himalaya-qwen25-7b")
+        #expect(piModels[0]["contextWindow"] as? Int == 16_384)
+
+        // Verify OpenCode JSON contents & untouched top-level `model`
+        let ocRoot = try readJSONDict(at: sb.manager.opencodeConfigURL())
+        #expect(ocRoot["model"] as? String == "anthropic/claude-sonnet-4")
+        let ocProviders = try #require(ocRoot["provider"] as? [String: Any])
+        #expect(ocProviders["my-provider"] != nil)
+        let ocHimalaya = try #require(ocProviders["himalaya-colab"] as? [String: Any])
+        #expect(ocHimalaya["npm"] as? String == "@ai-sdk/openai-compatible")
+        let ocOptions = try #require(ocHimalaya["options"] as? [String: Any])
+        #expect(ocOptions["baseURL"] as? String == "http://127.0.0.1:8001/v1")
+        let ocModels = try #require(ocHimalaya["models"] as? [String: Any])
+        #expect(ocModels["himalaya-qwen25-7b"] != nil)
+
+        // Cleanup removes ONLY himalaya-colab while keeping everything else intact
+        let cleaned = await sb.manager.cleanupBindings(agents: [.pi, .opencode])
+        #expect(cleaned[.pi]?.phase == .readyToImport)
+        #expect(cleaned[.opencode]?.phase == .readyToImport)
+
+        let piAfter = try readJSONDict(at: sb.manager.piModelsURL())
+        let piProvidersAfter = try #require(piAfter["providers"] as? [String: Any])
+        #expect(piProvidersAfter["himalaya-colab"] == nil)
+        #expect(piProvidersAfter["existing-custom"] != nil)
+
+        let ocAfter = try readJSONDict(at: sb.manager.opencodeConfigURL())
+        #expect(ocAfter["model"] as? String == "anthropic/claude-sonnet-4")
+        let ocProvidersAfter = try #require(ocAfter["provider"] as? [String: Any])
+        #expect(ocProvidersAfter["himalaya-colab"] == nil)
+        #expect(ocProvidersAfter["my-provider"] != nil)
+    }
+
+    // MARK: - 3. Codex CLI Fenced TOML Comment Preservation, Idempotency & Profile V2 Cleanup
+
+    @Test("Codex preserves comments/indentation/default model, replaces fence idempotently, writes profile v2 file, and restores byte-for-byte on cleanup")
+    func codexFencedTOMLIdempotencyAndRestoration() async throws {
+        let sb = try makeSandbox("codex")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let originalTOML = """
+        # User custom Codex config
+        model = "o3"
+        approval_policy = "on-request"
+
+          # Indented comment to preserve verbatim
+        [mcp_servers.example]
+          command = "npx"
+        """ + "\n"
+
+        try AtomicFileStore.writeAtomically(Data(originalTOML.utf8), to: sb.manager.codexConfigURL(), permissions: 0o600)
+
+        let d1 = makeDescriptor(port: 8000, alias: "himalaya-qwen3-32b")
+        let first = await sb.manager.importBindings(agents: [.codex], descriptor: d1)
+        #expect(first[.codex]?.phase == .imported)
+
+        // Re-import with updated port & alias -> must replace fence IN-PLACE with ZERO duplicate blocks
+        let d2 = makeDescriptor(port: 8010, alias: "himalaya-qwen3-0-6b")
+        let second = await sb.manager.importBindings(agents: [.codex], descriptor: d2)
+        #expect(second[.codex]?.phase == .imported)
+
+        let configAfter = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexConfigURL()), as: UTF8.self)
+        #expect(configAfter.contains("# User custom Codex config"))
+        #expect(configAfter.contains("  # Indented comment to preserve verbatim"))
+        #expect(configAfter.contains(#"model = "o3""#))
+        #expect(configAfter.contains("[model_providers.himalaya_colab]"))
+        #expect(configAfter.contains(#"base_url = "http://127.0.0.1:8010/v1""#))
+        #expect(configAfter.contains(#"wire_api = "responses""#))
+        #expect(configAfter.contains("requires_openai_auth = false"))
+        #expect(configAfter.contains("supports_websockets = false"))
+        // Codex CLI 0.166+ forbids legacy [profiles.himalaya] inside config.toml
+        #expect(!configAfter.contains("[profiles.himalaya]"))
+
+        // Verify exactly 1 BEGIN and 1 END marker (strict idempotency)
+        let beginCount = configAfter.components(separatedBy: CodingAgentConfigManager.managedFenceBegin).count - 1
+        let endCount = configAfter.components(separatedBy: CodingAgentConfigManager.managedFenceEnd).count - 1
+        #expect(beginCount == 1)
+        #expect(endCount == 1)
+
+        // Verify Codex profile v2 file (~/.codex/himalaya.config.toml)
+        let profileAfter = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexProfileURL()), as: UTF8.self)
+        #expect(profileAfter.contains(#"model_provider = "himalaya_colab""#))
+        #expect(profileAfter.contains(#"model = "himalaya-qwen3-0-6b""#))
+
+        // Cleanup restores config.toml byte-for-byte and removes himalaya.config.toml
+        let cleaned = await sb.manager.cleanupBindings(agents: [.codex])
+        #expect(cleaned[.codex]?.phase == .readyToImport)
+
+        let restoredConfig = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexConfigURL()), as: UTF8.self)
+        #expect(restoredConfig == originalTOML)
+        #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
+    }
+
+    // MARK: - 4. Claude Code: Absent-Delete, Present-Restore Across Double Import & User-Edit Conflict Guard
+
+    @Test("Claude Code handles originally-absent cleanup (including empty env removal), double-import snapshot preservation, and user-edit conflict protection")
+    func claudeCodeSnapshotAndFingerprintGuards() async throws {
+        // Case A: Originally absent (no env key before) -> writes root URL WITHOUT /v1, cleanup deletes all 3 keys AND empty env
+        do {
+            let sb = try makeSandbox("claude-absent")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let initial: [String: Any] = ["theme": "dark"]
+            try AtomicFileStore.writeAtomically(
+                try JSONSerialization.data(withJSONObject: initial, options: [.prettyPrinted]),
+                to: sb.manager.claudeSettingsURL(),
+                permissions: 0o600
+            )
+
+            let d = makeDescriptor(port: 8000, alias: "himalaya-qwen3-32b")
+            let res = await sb.manager.importBindings(agents: [.claudeCode], descriptor: d)
+            #expect(res[.claudeCode]?.phase == .imported)
+
+            // Verify ledger exists with 0o600 permissions
+            var st = stat()
+            #expect(lstat(sb.paths.computeAgentBindingsFileURL.path, &st) == 0)
+            #expect((st.st_mode & 0o777) == 0o600)
+
+            let settings = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            let env = try #require(settings["env"] as? [String: Any])
+            #expect(env["ANTHROPIC_BASE_URL"] as? String == "http://127.0.0.1:8000")
+            #expect(!(env["ANTHROPIC_BASE_URL"] as? String ?? "").contains("/v1"))
+            #expect(env["ANTHROPIC_AUTH_TOKEN"] as? String == "himalaya-local")
+            #expect(env["ANTHROPIC_MODEL"] as? String == "himalaya-qwen3-32b")
+
+            let cleaned = await sb.manager.cleanupBindings(agents: [.claudeCode])
+            #expect(cleaned[.claudeCode]?.phase == .readyToImport)
+
+            let after = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            #expect(after["theme"] as? String == "dark")
+            #expect(after["env"] == nil, "Empty env object created solely by Himalaya must be removed on cleanup")
+        }
+
+        // Case B: Originally present values + double re-import -> MUST NEVER clobber first snapshot, restores true original!
+        do {
+            let sb = try makeSandbox("claude-double-import")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let initial: [String: Any] = [
+                "env": [
+                    "ANTHROPIC_BASE_URL": "https://original.example.invalid",
+                    "ANTHROPIC_AUTH_TOKEN": "orig-token-placeholder",
+                    "ANTHROPIC_MODEL": "claude-sonnet-4",
+                    "UNRELATED_FLAG": "keep"
+                ]
+            ]
+            try AtomicFileStore.writeAtomically(
+                try JSONSerialization.data(withJSONObject: initial, options: [.prettyPrinted]),
+                to: sb.manager.claudeSettingsURL(),
+                permissions: 0o600
+            )
+
+            // Import #1
+            _ = await sb.manager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8000, alias: "himalaya-first")
+            )
+            // Import #2 (different port & alias — classic bug would overwrite original snapshot with port 8000!)
+            let res2 = await sb.manager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8009, alias: "himalaya-second")
+            )
+            #expect(res2[.claudeCode]?.phase == .imported)
+
+            // Cleanup must restore TRUE original values, NOT port 8000 / himalaya-first!
+            let cleaned = await sb.manager.cleanupBindings(agents: [.claudeCode])
+            #expect(cleaned[.claudeCode]?.phase == .readyToImport)
+
+            let after = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            let envAfter = try #require(after["env"] as? [String: Any])
+            #expect(envAfter["ANTHROPIC_BASE_URL"] as? String == "https://original.example.invalid")
+            #expect(envAfter["ANTHROPIC_AUTH_TOKEN"] as? String == "orig-token-placeholder")
+            #expect(envAfter["ANTHROPIC_MODEL"] as? String == "claude-sonnet-4")
+            #expect(envAfter["UNRELATED_FLAG"] as? String == "keep")
+        }
+
+        // Case C: User manually modifies ANTHROPIC_BASE_URL while running -> cleanup preserves user's edit & marks .modifiedByUser
+        do {
+            let sb = try makeSandbox("claude-user-modified")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            _ = await sb.manager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8000, alias: "himalaya-qwen3-32b")
+            )
+
+            // Simulate user manually changing ANTHROPIC_BASE_URL to their own endpoint
+            var edited = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            var env = try #require(edited["env"] as? [String: Any])
+            env["ANTHROPIC_BASE_URL"] = "https://user-manual-override.example.invalid"
+            edited["env"] = env
+            try AtomicFileStore.writeAtomically(
+                try JSONSerialization.data(withJSONObject: edited, options: [.prettyPrinted]),
+                to: sb.manager.claudeSettingsURL(),
+                permissions: 0o600
+            )
+
+            let cleaned = await sb.manager.cleanupBindings(agents: [.claudeCode])
+            #expect(cleaned[.claudeCode]?.phase == .modifiedByUser)
+
+            let after = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            let envAfter = try #require(after["env"] as? [String: Any])
+            #expect(envAfter["ANTHROPIC_BASE_URL"] as? String == "https://user-manual-override.example.invalid")
+            // Unmodified Himalaya keys were still cleanly removed
+            #expect(envAfter["ANTHROPIC_AUTH_TOKEN"] == nil)
+            #expect(envAfter["ANTHROPIC_MODEL"] == nil)
+        }
+    }
+
+    // MARK: - 5. Symlink Rejection & Malformed File Fail-Closed Guards
+
+    @Test("All 4 agents reject symlinks and malformed JSON/TOML without clobbering outside targets")
+    func symlinkRejectionAndMalformedFailClosed() async throws {
+        let sb = try makeSandbox("security")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let outsideTarget = sb.root.appendingPathComponent("outside-secret.txt")
+        let sentinel = "DO_NOT_TOUCH_SENTINEL"
+        try AtomicFileStore.writeAtomically(Data(sentinel.utf8), to: outsideTarget, permissions: 0o600)
+
+        // Create symlink at ~/.claude/settings.json -> outsideTarget
+        let claudeDir = sb.manager.claudeSettingsURL().deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(at: sb.manager.claudeSettingsURL(), withDestinationURL: outsideTarget)
+
+        // Create corrupted JSON at ~/.pi/agent/models.json
+        try AtomicFileStore.writeAtomically(Data("{ broken json".utf8), to: sb.manager.piModelsURL(), permissions: 0o600)
+
+        // Create non-object JSON root at ~/.config/opencode/opencode.json
+        try AtomicFileStore.writeAtomically(Data("[1, 2, 3]".utf8), to: sb.manager.opencodeConfigURL(), permissions: 0o600)
+
+        // Create corrupted half-fence at ~/.codex/config.toml
+        let brokenFence = "model = \"o3\"\n# BEGIN HIMALAYA-COLAB MANAGED\n[broken]\n"
+        try AtomicFileStore.writeAtomically(Data(brokenFence.utf8), to: sb.manager.codexConfigURL(), permissions: 0o600)
+
+        let res = await sb.manager.importBindings(agents: Set(CodingAgentKind.allCases), descriptor: makeDescriptor())
+        #expect(res[.claudeCode]?.phase == .failed)
+        #expect(res[.pi]?.phase == .failed)
+        #expect(res[.opencode]?.phase == .failed)
+        #expect(res[.codex]?.phase == .failed)
+
+        // Verify outside symlink target and corrupted user files were NOT overwritten
+        #expect(String(decoding: try AtomicFileStore.readData(at: outsideTarget), as: UTF8.self) == sentinel)
+        #expect(String(decoding: try AtomicFileStore.readData(at: sb.manager.piModelsURL()), as: UTF8.self) == "{ broken json")
+        #expect(String(decoding: try AtomicFileStore.readData(at: sb.manager.opencodeConfigURL()), as: UTF8.self) == "[1, 2, 3]")
+        #expect(String(decoding: try AtomicFileStore.readData(at: sb.manager.codexConfigURL()), as: UTF8.self) == brokenFence)
+    }
+
+    // MARK: - 6. ComputeViewModel Closed Loop: Auto-Import, Auto-Cleanup, SessionLost & Restart Stale Healing
+
+    @Test("ComputeViewModel auto-imports on .ready, auto-cleans on wind-down with receipt count, and auto-heals stale bindings on restart or sessionLost")
+    @MainActor
+    func viewModelLifecycleClosedLoopAndStaleHealing() async throws {
+        let sb = try makeSandbox("vm-loop")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let proxyHub = ProxyHubViewModel(
+            paths: sb.paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+
+        // 1. Seed a stale leftover Claude Code binding from a prior crashed session
+        let staleDesc = makeDescriptor(endpointID: "m-s-crashed-old", port: 8000, alias: "himalaya-old")
+        _ = await sb.manager.importBindings(agents: [.claudeCode], descriptor: staleDesc)
+        let staleCheck = await sb.manager.currentStatuses(activeEndpointID: nil)
+        #expect(staleCheck[.claudeCode]?.phase == .staleNeedsCleanup)
+
+        // 2. Boot ComputeViewModel with autoCleanupOnStop = true -> bootstrap auto-heals stale Claude Code config!
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: sb.manager,
+            paths: sb.paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vm.bootstrapIfNeeded()
+
+        #expect(!vm.hasStaleCodingAgentBindings)
+        #expect(vm.codingAgentStatuses[.claudeCode]?.phase == .readyToImport)
+        let claudeAfterHeal = try readJSONDict(at: sb.manager.claudeSettingsURL())
+        #expect(claudeAfterHeal["env"] == nil, "Restart stale healing must clear leftover Claude Code env")
+
+        // 3. Start LLM run -> reaches .ready -> automatically imports all 4 installed coding agents!
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+        for _ in 0..<120 {
+            if vm.pipelineMachine.isRunning && vm.importedCodingAgents.count == 4 { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(vm.pipelineMachine.isRunning)
+        #expect(vm.importedCodingAgents.count == 4)
+        #expect(FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
+
+        // 4. Wind down stop -> automatically cleans all 4 agents & records lastStopCleanedAgentCount == 4
+        vm.confirmWindDownStop(reason: .manualStop)
+        for _ in 0..<120 {
+            if case .receipt = vm.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        #expect(vm.lastStopCleanedAgentCount == 4)
+        #expect(vm.importedCodingAgents.isEmpty)
+        #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
+        await vm.flushPersistenceForTesting()
+
+        // 5. Verify backward-compatible ComputePersistedState decoding for legacy history.json without agentPreferences
+        let legacyHistory: [String: Any] = [
+            "draftConfig": try JSONSerialization.jsonObject(with: JSONEncoder().encode(ComputeDraftConfig.defaultConfig(for: .comfyui))),
+            "guardsConfig": try JSONSerialization.jsonObject(with: JSONEncoder().encode(ComputeGuardsConfig(maxRunMinutes: 180))),
+            "recentRuns": []
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: legacyHistory, options: [.prettyPrinted]),
+            to: sb.paths.computeHistoryFileURL,
+            permissions: 0o600
+        )
+
+        let vmLegacy = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: sb.manager,
+            paths: sb.paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vmLegacy.bootstrapIfNeeded()
+        #expect(vmLegacy.draftConfig.recipe == .comfyui)
+        #expect(vmLegacy.guardsConfig.maxRunMinutes == 180)
+        #expect(vmLegacy.agentPreferences.autoImportOnReady == true)
+        #expect(vmLegacy.agentPreferences.autoCleanupOnStop == true)
+
+        // 6. When autoCleanupOnStop == false, leftover stale binding surfaces hasStaleCodingAgentBindings == true
+        vmLegacy.setCodingAgentAutoCleanup(false)
+        await vmLegacy.flushPersistenceForTesting()
+        _ = await sb.manager.importBindings(agents: [.claudeCode], descriptor: staleDesc)
+        await vmLegacy.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
+        #expect(vmLegacy.hasStaleCodingAgentBindings)
+        #expect(vmLegacy.staleCodingAgents == [.claudeCode])
+    }
+
+    @Test("Abnormal sessionLost automatically cleans up all 4 coding agents so zero dead local links remain")
+    @MainActor
+    func sessionLostAutoHealsAllCodingAgents() async throws {
+        let sb = try makeSandbox("vm-session-lost")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let proxyHub = ProxyHubViewModel(
+            paths: sb.paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+        let vm = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: backend,
+            codingAgentManager: sb.manager,
+            paths: sb.paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: false,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vm.bootstrapIfNeeded()
+        vm.setMountDrive(false)
+        vm.requestStartRun()
+        for _ in 0..<120 {
+            if vm.pipelineMachine.isRunning && vm.importedCodingAgents.count == 4 { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm.importedCodingAgents.count == 4)
+        #expect(FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
+
+        await backend.setShouldFailTunnelOpen(true)
+        vm.simulateTunnelDropForActiveRun(manual: false)
+        for _ in 0..<120 {
+            if case .sessionLost = vm.pipelineMachine.state, vm.importedCodingAgents.isEmpty { break }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        if case .sessionLost = vm.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected .sessionLost after reconnect failure, got \(vm.pipelineMachine.state)")
+        }
+        #expect(vm.importedCodingAgents.isEmpty)
+        #expect(!vm.hasStaleCodingAgentBindings)
+        #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
+        let claudeAfter = try readJSONDict(at: sb.manager.claudeSettingsURL())
+        #expect(claudeAfter["env"] == nil)
+    }
+}

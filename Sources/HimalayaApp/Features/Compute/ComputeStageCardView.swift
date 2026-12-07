@@ -18,9 +18,14 @@ struct ComputeStageCardView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     @State private var isHealthPopoverShown = false
+    @State private var isAgentsPopoverShown = false
 
     private var isHealthPopoverActive: Bool {
         viewModel.stageUXMachine.popoverPhase.activeToken == .connectionHealth
+    }
+
+    private var isAgentsPopoverActive: Bool {
+        viewModel.stageUXMachine.popoverPhase.activeToken == .codingAgents
     }
 
     var body: some View {
@@ -253,6 +258,11 @@ struct ComputeStageCardView: View {
                 }
             }
 
+            // Local Coding Agents Binding Row (LLM only)
+            if viewModel.draftConfig.recipe == .llm {
+                codingAgentsRunningRow(isRecovering: isRecovering, isDark: isDark)
+            }
+
             // Borderless 4-Column (or 2x2 Compact) Live Meter — isolated subview so 1Hz ticks never redraw the full card
             ComputeRunningMeterStripView(
                 viewModel: viewModel,
@@ -343,6 +353,97 @@ struct ComputeStageCardView: View {
         }
     }
 
+    private func codingAgentsRunningRow(isRecovering: Bool, isDark: Bool) -> some View {
+        let imported = viewModel.importedCodingAgents
+        let hasImported = !imported.isEmpty
+        let hasFailure = viewModel.codingAgentStatuses.values.contains { $0.phase == .failed }
+        let isBusy = viewModel.codingAgentActionPhase == .importing || viewModel.codingAgentActionPhase == .cleaning
+        let dotColor: Color = if hasImported {
+            HimalayaColor.statusGreen(isDark)
+        } else if hasFailure {
+            HimalayaColor.statusAmber(isDark)
+        } else {
+            HimalayaColor.textTertiary(isDark).opacity(0.6)
+        }
+        let summaryText: String = if hasImported {
+            l10n.computeAgentsImportedSummary(
+                names: imported.map(\.displayName).joined(separator: "、"),
+                count: imported.count
+            )
+        } else {
+            l10n.computeAgentsNoneImportedSummary
+        }
+
+        return HStack(spacing: 10) {
+            Button {
+                HimalayaHaptics.tap()
+                viewModel.sendUXEvent(.openPopover(.codingAgents))
+            } label: {
+                HStack(spacing: 7) {
+                    Circle()
+                        .fill(dotColor)
+                        .frame(width: 7, height: 7)
+                        .accessibilityHidden(true)
+                    Text(summaryText)
+                        .font(.system(size: 12.5, weight: hasImported ? .medium : .regular))
+                        .foregroundStyle(hasImported ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    HimalayaIcon("chevron.down", size: 9)
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        .accessibilityHidden(true)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 5)
+                .background(
+                    HimalayaColor.segmentedTrack(isDark).opacity(0.6),
+                    in: RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
+                )
+                .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help(l10n.computeAgentsManageAction)
+            .popover(isPresented: $isAgentsPopoverShown, arrowEdge: .bottom) {
+                ComputeTokenPopoverRouter(token: .codingAgents, viewModel: viewModel, l10n: l10n)
+                    .onHover { hovering in
+                        if hovering {
+                            viewModel.sendUXEvent(.pointerEnteredPopoverOrAnchor(.codingAgents))
+                        } else {
+                            viewModel.sendUXEvent(.pointerLeftPopoverAndAnchor)
+                        }
+                    }
+            }
+            .onChange(of: isAgentsPopoverActive) { _, active in
+                if isAgentsPopoverShown != active {
+                    isAgentsPopoverShown = active
+                }
+            }
+            .onChange(of: isAgentsPopoverShown) { _, shown in
+                if !shown && isAgentsPopoverActive {
+                    viewModel.sendUXEvent(.closePopover)
+                }
+            }
+
+            Spacer(minLength: 6)
+
+            if hasImported {
+                HimalayaSecondaryButton(
+                    l10n.computeAgentsCleanupAction,
+                    isDisabled: isBusy
+                ) {
+                    viewModel.cleanupCodingAgents(agents: nil)
+                }
+            } else {
+                HimalayaSecondaryButton(
+                    l10n.computeAgentsImportAction,
+                    isDisabled: isBusy || isRecovering || viewModel.installedCodingAgents.isEmpty
+                ) {
+                    viewModel.importSelectedCodingAgents()
+                }
+            }
+        }
+    }
+
     // MARK: Ending / Receipt / SessionLost / Failed States
 
     private func windingDownBody(saveToDrive: Bool, isDark: Bool) -> some View {
@@ -372,6 +473,11 @@ struct ComputeStageCardView: View {
                     .font(.system(size: 20, weight: .semibold))
                     .monospacedDigit()
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
+            }
+            if viewModel.lastStopCleanedAgentCount > 0 {
+                Text(l10n.computeAgentsReceiptCleaned(viewModel.lastStopCleanedAgentCount))
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(HimalayaColor.statusGreen(isDark))
             }
             ComputeSentenceComposerView(
                 viewModel: viewModel,

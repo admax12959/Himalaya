@@ -85,6 +85,10 @@ public struct AppSupportPaths: Sendable, Equatable {
         computeDirectoryURL.appendingPathComponent("history.json", isDirectory: false)
     }
 
+    public var computeAgentBindingsFileURL: URL {
+        computeDirectoryURL.appendingPathComponent("agent-bindings.json", isDirectory: false)
+    }
+
     /// Returns the isolated per-account directory under `compute/accounts/<accountID>`.
     /// Rejects empty IDs, traversal components, path separators, and control characters fail-closed.
     public func computeAccountDirectoryURL(accountID: String) throws -> URL {

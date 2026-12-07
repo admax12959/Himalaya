@@ -76,6 +76,13 @@ public enum ComputeSecretRemovePhase: Equatable, Sendable {
     case confirming(ComputeSecretKind)
 }
 
+public enum CodingAgentActionPhase: Equatable, Sendable {
+    case idle
+    case importing
+    case cleaning
+    case copiedCodexCommand
+}
+
 // MARK: - ComputeViewModel
 
 @MainActor
@@ -84,6 +91,7 @@ public final class ComputeViewModel {
     // MARK: Dependencies
     public let proxyHub: ProxyHubViewModel
     private let backend: any ComputeBackendService
+    private let codingAgentManager: any CodingAgentBindingManaging
     private let paths: AppSupportPaths
     private let logCenter: AppLogCenter
     private let l10nProvider: @MainActor () -> L10n
@@ -120,6 +128,15 @@ public final class ComputeViewModel {
             schedulePersistState()
         }
     }
+    public var agentPreferences: CodingAgentBindingPreferences = CodingAgentBindingPreferences() {
+        didSet {
+            guard !isRestoringPersistedState, agentPreferences != oldValue else { return }
+            schedulePersistState()
+        }
+    }
+    public private(set) var codingAgentStatuses: [CodingAgentKind: CodingAgentBindingState] = [:]
+    public private(set) var codingAgentActionPhase: CodingAgentActionPhase = .idle
+    public private(set) var lastStopCleanedAgentCount: Int = 0
     public private(set) var accounts: [ComputeAccountSummary] = []
     public private(set) var usageSnapshot: ComputeUsageSnapshot?
     public private(set) var externalSessionsByEndpoint: [String: ColabServerSession] = [:]
@@ -167,6 +184,9 @@ public final class ComputeViewModel {
     @ObservationIgnored private var orphanRowTimers: [String: Task<Void, Never>] = [:]
     @ObservationIgnored private var orphanBulkTimer: Task<Void, Never>?
     @ObservationIgnored private var orphanSettledTimer: Task<Void, Never>?
+    @ObservationIgnored private var codingAgentTask: Task<Void, Never>?
+    @ObservationIgnored private var codexCopyHitstopTask: Task<Void, Never>?
+    @ObservationIgnored private var codingAgentGeneration: UInt64 = 0
     @ObservationIgnored private var lastProgressEmitUptimeNs: UInt64 = 0
     @ObservationIgnored private var hasBootstrappedOnce = false
     @ObservationIgnored private var isRestoringPersistedState = false
@@ -175,6 +195,7 @@ public final class ComputeViewModel {
     public init(
         proxyHub: ProxyHubViewModel,
         backend: any ComputeBackendService,
+        codingAgentManager: any CodingAgentBindingManaging = PreviewCodingAgentBindingManager(),
         paths: AppSupportPaths = AppSupportPaths(),
         logCenter: AppLogCenter = .shared,
         enableIO: Bool = true,
@@ -183,6 +204,7 @@ public final class ComputeViewModel {
     ) {
         self.proxyHub = proxyHub
         self.backend = backend
+        self.codingAgentManager = codingAgentManager
         self.paths = paths
         self.logCenter = logCenter
         self.enableIO = enableIO
@@ -329,12 +351,80 @@ public final class ComputeViewModel {
         (activeAllocationAccelerator ?? draftConfig.accelerator).estimatedCUPerHour
     }
 
+    public var installedCodingAgents: [CodingAgentKind] {
+        CodingAgentKind.allCases.filter { codingAgentStatuses[$0]?.isInstalled == true }
+    }
+
+    public var importedCodingAgents: [CodingAgentKind] {
+        CodingAgentKind.allCases.filter { codingAgentStatuses[$0]?.phase == .imported }
+    }
+
+    public var staleCodingAgents: [CodingAgentKind] {
+        CodingAgentKind.allCases.filter { codingAgentStatuses[$0]?.phase == .staleNeedsCleanup }
+    }
+
+    public var hasStaleCodingAgentBindings: Bool {
+        !pipelineMachine.isRunning && !staleCodingAgents.isEmpty
+    }
+
+    public var activeCodingAgentDescriptor: CodingAgentEndpointDescriptor? {
+        guard pipelineMachine.isRunning,
+              draftConfig.recipe == .llm,
+              let endpointID = pipelineMachine.activeEndpoint
+        else {
+            return nil
+        }
+        let port = activeTunnelHandle?.localPort ?? draftConfig.localPort
+        return CodingAgentEndpointDescriptor.make(
+            endpointID: endpointID,
+            localPort: port,
+            config: draftConfig,
+            modelSpec: currentModelSpec,
+            measuredVRAMGB: activeMeasuredVRAMGB
+        )
+    }
+
+    public var codexLaunchCommand: String {
+        "codex -p \(CodingAgentEndpointDescriptor.codexProfileName)"
+    }
+
     // MARK: - Bootstrap, Persistence & Refresh
 
     private struct ComputePersistedState: Codable, Sendable {
         var draftConfig: ComputeDraftConfig
         var guardsConfig: ComputeGuardsConfig
         var recentRuns: [ComputeRunHistoryEntry]
+        var agentPreferences: CodingAgentBindingPreferences
+
+        private enum CodingKeys: String, CodingKey {
+            case draftConfig
+            case guardsConfig
+            case recentRuns
+            case agentPreferences
+        }
+
+        init(
+            draftConfig: ComputeDraftConfig,
+            guardsConfig: ComputeGuardsConfig,
+            recentRuns: [ComputeRunHistoryEntry],
+            agentPreferences: CodingAgentBindingPreferences
+        ) {
+            self.draftConfig = draftConfig
+            self.guardsConfig = guardsConfig
+            self.recentRuns = recentRuns
+            self.agentPreferences = agentPreferences
+        }
+
+        init(from decoder: any Decoder) throws {
+            let container = try decoder.container(keyedBy: CodingKeys.self)
+            self.draftConfig = try container.decode(ComputeDraftConfig.self, forKey: .draftConfig)
+            self.guardsConfig = try container.decode(ComputeGuardsConfig.self, forKey: .guardsConfig)
+            self.recentRuns = try container.decodeIfPresent([ComputeRunHistoryEntry].self, forKey: .recentRuns) ?? []
+            self.agentPreferences = try container.decodeIfPresent(
+                CodingAgentBindingPreferences.self,
+                forKey: .agentPreferences
+            ) ?? CodingAgentBindingPreferences()
+        }
     }
 
     public func bootstrapIfNeeded() async {
@@ -342,6 +432,7 @@ public final class ComputeViewModel {
         hasBootstrappedOnce = true
         loadPersistedStateIfEnabled()
         await refreshEnvironmentSnapshot()
+        await refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
     }
 
     private func loadPersistedStateIfEnabled() {
@@ -354,6 +445,7 @@ public final class ComputeViewModel {
             draftConfig = loaded.draftConfig
             guardsConfig = loaded.guardsConfig
             recentRuns = Array(loaded.recentRuns.prefix(12))
+            agentPreferences = loaded.agentPreferences
             portInputDraft = String(draftConfig.localPort)
             isRestoringPersistedState = false
         } catch {
@@ -367,7 +459,8 @@ public final class ComputeViewModel {
         let snapshot = ComputePersistedState(
             draftConfig: draftConfig,
             guardsConfig: guardsConfig,
-            recentRuns: Array(recentRuns.prefix(12))
+            recentRuns: Array(recentRuns.prefix(12)),
+            agentPreferences: agentPreferences
         )
         let targetPaths = paths
         let historyURL = paths.computeHistoryFileURL
@@ -970,7 +1063,7 @@ public final class ComputeViewModel {
     }
 
     public func copyCurlCommand() {
-        let modelName = currentModelSpec?.displayName ?? draftConfig.modelID
+        let modelName = CodingAgentEndpointDescriptor.makeModelAlias(for: draftConfig)
         let curl = """
         curl \(effectiveAccessURLString)/chat/completions \\
           -H "Content-Type: application/json" \\
@@ -979,6 +1072,188 @@ public final class ComputeViewModel {
         copyToPasteboard(curl)
         HimalayaToastCenter.shared.show(l10nProvider().copiedToast, tone: .success, deduplicationKey: "compute.copy.curl")
         HimalayaHaptics.tap()
+    }
+
+    // MARK: - Coding Agent Integration Actions & Lifecycle Loop
+
+    public func toggleCodingAgentEnabled(_ agent: CodingAgentKind) {
+        var next = agentPreferences
+        next.hasCustomizedSelection = true
+        if next.enabledAgents.contains(agent) {
+            next.enabledAgents.remove(agent)
+        } else {
+            next.enabledAgents.insert(agent)
+        }
+        agentPreferences = next
+        HimalayaHaptics.snap()
+    }
+
+    public func setCodingAgentAutoImport(_ enabled: Bool) {
+        agentPreferences.autoImportOnReady = enabled
+    }
+
+    public func setCodingAgentAutoCleanup(_ enabled: Bool) {
+        agentPreferences.autoCleanupOnStop = enabled
+    }
+
+    public func copyCodexLaunchCommand() {
+        copyToPasteboard(codexLaunchCommand)
+        codingAgentActionPhase = .copiedCodexCommand
+        HimalayaHaptics.tap()
+        codexCopyHitstopTask?.cancel()
+        codexCopyHitstopTask = Task { [weak self] in
+            try? await Task.sleep(for: .milliseconds(1200))
+            guard !Task.isCancelled, let self else { return }
+            if self.codingAgentActionPhase == .copiedCodexCommand {
+                self.codingAgentActionPhase = .idle
+            }
+        }
+    }
+
+    public func refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: Bool) async {
+        codingAgentGeneration &+= 1
+        let gen = codingAgentGeneration
+        let activeEndpoint = pipelineMachine.activeEndpoint
+        let statuses = await codingAgentManager.currentStatuses(activeEndpointID: activeEndpoint)
+        guard codingAgentGeneration == gen else { return }
+        applyDetectedCodingAgentStatuses(statuses)
+
+        let hasStale = statuses.values.contains { $0.phase == .staleNeedsCleanup }
+        if allowAutoCleanup && hasStale && activeEndpoint == nil && agentPreferences.autoCleanupOnStop {
+            let cleanedStatuses = await codingAgentManager.cleanupBindings(agents: nil)
+            guard codingAgentGeneration == gen else { return }
+            applyDetectedCodingAgentStatuses(cleanedStatuses)
+        }
+    }
+
+    public func importSelectedCodingAgents() {
+        guard let descriptor = activeCodingAgentDescriptor else { return }
+        let selectedInstalled = agentPreferences.enabledAgents.filter { codingAgentStatuses[$0]?.isInstalled == true }
+        let targets: Set<CodingAgentKind> = selectedInstalled.isEmpty
+            ? Set(installedCodingAgents)
+            : selectedInstalled
+        guard !targets.isEmpty else { return }
+
+        codingAgentGeneration &+= 1
+        let gen = codingAgentGeneration
+        codingAgentActionPhase = .importing
+        codingAgentTask?.cancel()
+        codingAgentTask = Task { [weak self] in
+            guard let self else { return }
+            let statuses = await self.codingAgentManager.importBindings(agents: targets, descriptor: descriptor)
+            guard !Task.isCancelled, self.codingAgentGeneration == gen else { return }
+            self.applyDetectedCodingAgentStatuses(statuses)
+            self.codingAgentActionPhase = .idle
+            if statuses.values.contains(where: { $0.phase == .imported }) {
+                HimalayaHaptics.success()
+            }
+        }
+    }
+
+    public func cleanupCodingAgents(agents: Set<CodingAgentKind>? = nil) {
+        codingAgentGeneration &+= 1
+        let gen = codingAgentGeneration
+        codingAgentActionPhase = .cleaning
+        codingAgentTask?.cancel()
+        codingAgentTask = Task { [weak self] in
+            guard let self else { return }
+            let statuses = await self.codingAgentManager.cleanupBindings(agents: agents)
+            guard !Task.isCancelled, self.codingAgentGeneration == gen else { return }
+            self.applyDetectedCodingAgentStatuses(statuses)
+            self.codingAgentActionPhase = .idle
+            HimalayaHaptics.success()
+        }
+    }
+
+    private func applyDetectedCodingAgentStatuses(_ statuses: [CodingAgentKind: CodingAgentBindingState]) {
+        codingAgentStatuses = statuses
+        if !agentPreferences.hasCustomizedSelection {
+            let installed = Set(statuses.values.filter(\.isInstalled).map(\.agent))
+            if agentPreferences.enabledAgents != installed {
+                isRestoringPersistedState = true
+                agentPreferences.enabledAgents = installed
+                isRestoringPersistedState = false
+            }
+        }
+    }
+
+    private func handleLLMReadyCodingAgents(runID: UInt64) {
+        lastStopCleanedAgentCount = 0
+        guard draftConfig.recipe == .llm else { return }
+        codingAgentGeneration &+= 1
+        let gen = codingAgentGeneration
+        codingAgentTask?.cancel()
+        codingAgentTask = Task { [weak self] in
+            guard let self else { return }
+            guard self.pipelineMachine.activeRunID == runID,
+                  let descriptor = self.activeCodingAgentDescriptor
+            else {
+                return
+            }
+            let current = await self.codingAgentManager.currentStatuses(activeEndpointID: descriptor.endpointID)
+            guard !Task.isCancelled,
+                  self.codingAgentGeneration == gen,
+                  self.pipelineMachine.activeRunID == runID
+            else {
+                return
+            }
+            self.applyDetectedCodingAgentStatuses(current)
+
+            guard self.agentPreferences.autoImportOnReady else { return }
+            let targets = self.agentPreferences.enabledAgents.filter { current[$0]?.isInstalled == true }
+            guard !targets.isEmpty else { return }
+
+            self.codingAgentActionPhase = .importing
+            let updated = await self.codingAgentManager.importBindings(agents: targets, descriptor: descriptor)
+            guard !Task.isCancelled,
+                  self.codingAgentGeneration == gen,
+                  self.pipelineMachine.activeRunID == runID
+            else {
+                return
+            }
+            self.applyDetectedCodingAgentStatuses(updated)
+            self.codingAgentActionPhase = .idle
+        }
+    }
+
+    private func performAutomaticCodingAgentCleanup() async -> Int {
+        codingAgentGeneration &+= 1
+        let gen = codingAgentGeneration
+        let before = await codingAgentManager.currentStatuses(activeEndpointID: nil)
+        let pendingCount = before.values.filter {
+            $0.phase == .imported || $0.phase == .staleNeedsCleanup
+        }.count
+        guard pendingCount > 0 else {
+            if codingAgentGeneration == gen {
+                applyDetectedCodingAgentStatuses(before)
+            }
+            return 0
+        }
+        let after = await codingAgentManager.cleanupBindings(agents: nil)
+        if codingAgentGeneration == gen {
+            applyDetectedCodingAgentStatuses(after)
+            codingAgentActionPhase = .idle
+        }
+        let remainingFailedOrStale = after.values.filter {
+            $0.phase == .failed || $0.phase == .staleNeedsCleanup
+        }.count
+        return max(0, pendingCount - remainingFailedOrStale)
+    }
+
+    private func handleSessionLostCodingAgents() {
+        codingAgentGeneration &+= 1
+        let gen = codingAgentGeneration
+        codingAgentTask?.cancel()
+        codingAgentTask = Task { [weak self] in
+            guard let self else { return }
+            if self.agentPreferences.autoCleanupOnStop {
+                _ = await self.performAutomaticCodingAgentCleanup()
+            } else {
+                let statuses = await self.codingAgentManager.currentStatuses(activeEndpointID: nil)
+                guard !Task.isCancelled, self.codingAgentGeneration == gen else { return }
+                self.applyDetectedCodingAgentStatuses(statuses)
+            }
+        }
     }
 
     public func copyPublicExposureURL() {
@@ -1142,6 +1417,10 @@ public final class ComputeViewModel {
         orphanBulkTimer = nil
         orphanSettledTimer?.cancel()
         orphanSettledTimer = nil
+        codingAgentTask?.cancel()
+        codingAgentTask = nil
+        codexCopyHitstopTask?.cancel()
+        codexCopyHitstopTask = nil
         for task in orphanRowTimers.values {
             task.cancel()
         }
@@ -1209,6 +1488,7 @@ public final class ComputeViewModel {
                 sendUXEvent(.asyncWorkFinished)
                 startMeterTimer()
                 HimalayaHaptics.success()
+                handleLLMReadyCodingAgents(runID: runID)
                 readyConfirmTimerTask?.cancel()
                 readyConfirmTimerTask = Task { [weak self] in
                     try? await Task.sleep(for: .milliseconds(1600))
@@ -1277,6 +1557,7 @@ public final class ComputeViewModel {
                 recordHistory(outcome: .sessionLost, costCU: costCU)
                 lastErrorDetails = "endpoint=\(endpoint), reason=\(reason.rawValue)"
                 logCompute(.warning, "Remote session lost: reason=\(reason.rawValue)")
+                handleSessionLostCodingAgents()
             }
         }
     }
@@ -1595,6 +1876,10 @@ public final class ComputeViewModel {
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
+            var cleanedAgentCount = 0
+            if self.agentPreferences.autoCleanupOnStop {
+                cleanedAgentCount = await self.performAutomaticCodingAgentCleanup()
+            }
             do {
                 let result = try await self.backend.stopAndVerifySession(
                     accountID: accountID,
@@ -1604,6 +1889,10 @@ public final class ComputeViewModel {
                 )
                 guard self.pipelineMachine.activeRunID == runID else { return }
                 if result.verifiedStopped {
+                    self.lastStopCleanedAgentCount = cleanedAgentCount
+                    if !self.agentPreferences.autoCleanupOnStop {
+                        await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
+                    }
                     if saveToDrive {
                         self.lastSavedToDriveAt = Date()
                     }

@@ -2027,8 +2027,12 @@ struct ColabInfraContractTests {
 
         #expect(script.contains("--host\", \"127.0.0.1\""))
         #expect(script.contains("\"-ngl\", \"99\""))
-        #expect(script.contains("\"-c\", \"8192\""))
+        #expect(script.contains("CONTEXT_WINDOW = 65536"))
+        #expect(script.contains("\"-c\", str(CONTEXT_WINDOW)"))
+        #expect(script.contains("\"--alias\", MODEL_ALIAS"))
+        #expect(script.contains("\"--jinja\""))
         #expect(script.contains("\"-fa\", \"on\""))
+        #expect(script.contains("\"-ctk\", \"q8_0\", \"-ctv\", \"q8_0\""))
         #expect(script.contains("/health"))
         #expect(script.contains("/usr/local/cuda/lib64"))
 

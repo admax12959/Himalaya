@@ -411,6 +411,7 @@ private final class GUISmokeState {
         self.computeViewModel = ComputeViewModel(
             proxyHub: proxyVM,
             backend: PreviewComputeBackendService(simulatedDelayMs: 0),
+            codingAgentManager: PreviewCodingAgentBindingManager(),
             enableIO: false,
             l10nProvider: { prefsController.l10n }
         )

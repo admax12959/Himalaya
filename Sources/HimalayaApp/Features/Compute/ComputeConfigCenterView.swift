@@ -316,41 +316,145 @@ struct ComputeConfigCenterView: View {
         let proxyStatus = viewModel.preflightCheckMachine.status(for: .proxy)
         let cliStatus = viewModel.preflightCheckMachine.status(for: .cliToolchain)
         let keyringStatus = viewModel.preflightCheckMachine.status(for: .keyring)
+        let accentColor = theme.accent
+        let installedLabel = l10n.computeAgentsInstalledLabel
+        let notInstalledLabel = l10n.computeAgentsNotInstalledLabel
+        let agentChipModels: [ComputeCodingAgentChipModel] = CodingAgentKind.allCases.map { agent in
+            let isInstalled = viewModel.codingAgentStatuses[agent]?.isInstalled == true
+            return ComputeCodingAgentChipModel(
+                agent: agent,
+                isInstalled: isInstalled,
+                isEnabled: viewModel.agentPreferences.enabledAgents.contains(agent),
+                helpText: "\(agent.displayName) · \(isInstalled ? installedLabel : notInstalledLabel)"
+            )
+        }
+        let onToggleAgent: @MainActor @Sendable (CodingAgentKind) -> Void = { [viewModel] agent in
+            viewModel.toggleCodingAgentEnabled(agent)
+        }
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HimalayaSectionHeader(l10n.computeConfigPaneNetwork)
+        return VStack(alignment: .leading, spacing: 14) {
+            VStack(alignment: .leading, spacing: 8) {
+                HimalayaSectionHeader(l10n.computeConfigPaneNetwork)
 
-            ConcentricCard {
-                LabeledRow(l10n.computeCheckItemName(.proxy)) {
-                    HStack(spacing: 8) {
-                        ComputeCheckStatusIndicator(status: proxyStatus, l10n: l10n, isDark: isDark)
-                        Text(viewModel.proxyHub.endpointDisplayString())
-                            .font(.system(size: 12, design: .monospaced))
-                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                            .lineLimit(1)
-                        HimalayaSecondaryButton(l10n.computeOpenProxySettings) {
-                            onOpenProxySettings()
-                        }
-                    }
-                }
-
-                HimalayaRowDivider()
-
-                LabeledRow(l10n.computeCheckItemName(.cliToolchain)) {
-                    HStack(spacing: 8) {
-                        ComputeCheckStatusIndicator(status: cliStatus, l10n: l10n, isDark: isDark)
-                        if let version = viewModel.toolchainReport?.colabVersion {
-                            Text(version)
+                ConcentricCard {
+                    LabeledRow(l10n.computeCheckItemName(.proxy)) {
+                        HStack(spacing: 8) {
+                            ComputeCheckStatusIndicator(status: proxyStatus, l10n: l10n, isDark: isDark)
+                            Text(viewModel.proxyHub.endpointDisplayString())
                                 .font(.system(size: 12, design: .monospaced))
                                 .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .lineLimit(1)
+                            HimalayaSecondaryButton(l10n.computeOpenProxySettings) {
+                                onOpenProxySettings()
+                            }
                         }
                     }
+
+                    HimalayaRowDivider()
+
+                    LabeledRow(l10n.computeCheckItemName(.cliToolchain)) {
+                        HStack(spacing: 8) {
+                            ComputeCheckStatusIndicator(status: cliStatus, l10n: l10n, isDark: isDark)
+                            if let version = viewModel.toolchainReport?.colabVersion {
+                                Text(version)
+                                    .font(.system(size: 12, design: .monospaced))
+                                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            }
+                        }
+                    }
+
+                    HimalayaRowDivider()
+
+                    LabeledRow(l10n.computeCheckItemName(.keyring)) {
+                        ComputeCheckStatusIndicator(status: keyringStatus, l10n: l10n, isDark: isDark)
+                    }
                 }
+            }
 
-                HimalayaRowDivider()
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(l10n.computeAgentsSectionTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    HimalayaHelpPopoverTrigger(
+                        accessibilityLabel: l10n.computeAgentsSectionTitle,
+                        helpText: l10n.computeAgentsSectionTitle,
+                        arrowEdge: .trailing
+                    ) {
+                        Text(l10n.computeAgentsHelpText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: 240, alignment: .leading)
+                            .padding(12)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
 
-                LabeledRow(l10n.computeCheckItemName(.keyring)) {
-                    ComputeCheckStatusIndicator(status: keyringStatus, l10n: l10n, isDark: isDark)
+                ConcentricCard {
+                    if isCompact {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(l10n.computeAgentsToolsLabel)
+                                .font(.system(size: 13))
+                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            HStack(spacing: 6) {
+                                ForEach(agentChipModels) { @Sendable chip in
+                                    ComputeCodingAgentToggleChip(
+                                        title: chip.agent.displayName,
+                                        isInstalled: chip.isInstalled,
+                                        isEnabled: chip.isEnabled,
+                                        helpText: chip.helpText,
+                                        isDark: isDark,
+                                        accent: accentColor
+                                    ) {
+                                        onToggleAgent(chip.agent)
+                                    }
+                                }
+                            }
+                        }
+                        .padding(.horizontal, 4)
+                        .padding(.vertical, 8)
+                    } else {
+                        LabeledRow(l10n.computeAgentsToolsLabel) {
+                            HStack(spacing: 6) {
+                                ForEach(agentChipModels) { @Sendable chip in
+                                    ComputeCodingAgentToggleChip(
+                                        title: chip.agent.displayName,
+                                        isInstalled: chip.isInstalled,
+                                        isEnabled: chip.isEnabled,
+                                        helpText: chip.helpText,
+                                        isDark: isDark,
+                                        accent: accentColor
+                                    ) {
+                                        onToggleAgent(chip.agent)
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    HimalayaRowDivider()
+
+                    LabeledRow(l10n.computeAgentsAutoImportLabel) {
+                        Toggle(
+                            l10n.computeAgentsAutoImportLabel,
+                            isOn: $viewModel.agentPreferences.autoImportOnReady
+                        )
+                        .labelsHidden()
+                        .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
+
+                    HimalayaRowDivider()
+
+                    LabeledRow(l10n.computeAgentsAutoCleanupLabel) {
+                        Toggle(
+                            l10n.computeAgentsAutoCleanupLabel,
+                            isOn: $viewModel.agentPreferences.autoCleanupOnStop
+                        )
+                        .labelsHidden()
+                        .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
                 }
             }
         }
@@ -447,6 +551,83 @@ private struct ComputeAccountRowModel: Identifiable, Sendable {
     let showLeadingDivider: Bool
     let checkStatus: ComputeCheckStatus?
     var id: String { account.id }
+}
+
+private struct ComputeCodingAgentChipModel: Identifiable, Sendable {
+    let agent: CodingAgentKind
+    let isInstalled: Bool
+    let isEnabled: Bool
+    let helpText: String
+    var id: CodingAgentKind { agent }
+}
+
+private struct ComputeCodingAgentToggleChip: View {
+    let title: String
+    let isInstalled: Bool
+    let isEnabled: Bool
+    let helpText: String
+    let isDark: Bool
+    let accent: Color
+    let onToggle: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+
+    nonisolated init(
+        title: String,
+        isInstalled: Bool,
+        isEnabled: Bool,
+        helpText: String,
+        isDark: Bool,
+        accent: Color,
+        onToggle: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.title = title
+        self.isInstalled = isInstalled
+        self.isEnabled = isEnabled
+        self.helpText = helpText
+        self.isDark = isDark
+        self.accent = accent
+        self.onToggle = onToggle
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let bgColor: Color = if isEnabled {
+            accent.opacity(isDark ? 0.20 : 0.12)
+        } else if isHovered {
+            HimalayaColor.hoverNeutral(isDark)
+        } else {
+            HimalayaColor.segmentedTrack(isDark).opacity(0.6)
+        }
+
+        Button(action: onToggle) {
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isInstalled ? HimalayaColor.statusGreen(isDark) : HimalayaColor.textTertiary(isDark).opacity(0.45))
+                    .frame(width: 6, height: 6)
+                    .accessibilityHidden(true)
+
+                Text(title)
+                    .font(.system(size: 12, weight: isEnabled ? .semibold : .regular))
+                    .foregroundStyle(isEnabled ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 9)
+            .frame(height: 28)
+            .background(bgColor, in: shape)
+            .overlay(
+                shape.strokeBorder(
+                    isEnabled ? accent.opacity(0.45) : HimalayaColor.borderSubtle(isDark),
+                    lineWidth: 1
+                )
+            )
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(helpText)
+        .accessibilityLabel(helpText)
+        .onHover { isHovered = $0 }
+    }
 }
 
 private struct ComputeConfigNavItem: View {

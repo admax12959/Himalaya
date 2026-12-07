@@ -25,6 +25,8 @@ struct ComputeTokenPopoverRouter: View {
             ComputeShutdownPopoverView(viewModel: viewModel, l10n: l10n)
         case .connectionHealth:
             ComputeConnectionHealthPopoverView(viewModel: viewModel, l10n: l10n)
+        case .codingAgents:
+            ComputeCodingAgentsPopoverView(viewModel: viewModel, l10n: l10n)
         }
     }
 }
@@ -640,6 +642,217 @@ private struct ComputeConnectionHealthPopoverView: View {
                 .lineLimit(1)
                 .truncationMode(.middle)
         }
+    }
+}
+
+// MARK: - 8. Running Local Coding Agents Popover
+
+private struct ComputeCodingAgentRowModel: Identifiable, Sendable {
+    let agent: CodingAgentKind
+    let isInstalled: Bool
+    let isEnabled: Bool
+    let phase: CodingAgentBindingPhase
+    let statusLabel: String
+    var id: CodingAgentKind { agent }
+}
+
+private struct ComputeCodingAgentsPopoverView: View {
+    @Bindable var viewModel: ComputeViewModel
+    let l10n: L10n
+
+    @Environment(\.colorScheme) private var colorScheme
+    @Environment(\.himalayaTheme) private var theme
+
+    var body: some View {
+        let isDark = colorScheme == .dark
+        let accentColor = theme.accent
+        let isBusy = viewModel.codingAgentActionPhase == .importing || viewModel.codingAgentActionPhase == .cleaning
+        let isCodexCopied = viewModel.codingAgentActionPhase == .copiedCodexCommand
+        let rowModels: [ComputeCodingAgentRowModel] = CodingAgentKind.allCases.map { agent in
+            let state = viewModel.codingAgentStatuses[agent]
+            let isInstalled = state?.isInstalled == true
+            let phase = state?.phase ?? (isInstalled ? .readyToImport : .notInstalled)
+            return ComputeCodingAgentRowModel(
+                agent: agent,
+                isInstalled: isInstalled,
+                isEnabled: viewModel.agentPreferences.enabledAgents.contains(agent),
+                phase: phase,
+                statusLabel: statusText(for: phase, isInstalled: isInstalled)
+            )
+        }
+        let onToggle: @MainActor @Sendable (CodingAgentKind) -> Void = { [viewModel] agent in
+            viewModel.toggleCodingAgentEnabled(agent)
+        }
+        let canImport = !isBusy && !viewModel.installedCodingAgents.isEmpty && viewModel.activeCodingAgentDescriptor != nil
+        let canCleanup = !isBusy && (!viewModel.importedCodingAgents.isEmpty || !viewModel.staleCodingAgents.isEmpty)
+        let showCodexHint = viewModel.codingAgentStatuses[.codex]?.isInstalled == true
+            || viewModel.codingAgentStatuses[.codex]?.phase == .imported
+
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text(l10n.computeAgentsPopoverTitle)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                Spacer()
+                HimalayaHelpPopoverTrigger(
+                    accessibilityLabel: l10n.computeAgentsSectionTitle,
+                    helpText: l10n.computeAgentsSectionTitle,
+                    arrowEdge: .trailing
+                ) {
+                    Text(l10n.computeAgentsHelpText)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 240, alignment: .leading)
+                        .padding(12)
+                }
+            }
+            .padding(.horizontal, 4)
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(rowModels) { @Sendable row in
+                    ComputeCodingAgentPopoverRow(
+                        agent: row.agent,
+                        isInstalled: row.isInstalled,
+                        isEnabled: row.isEnabled,
+                        phase: row.phase,
+                        statusLabel: row.statusLabel,
+                        isDark: isDark,
+                        accent: accentColor
+                    ) {
+                        onToggle(row.agent)
+                    }
+                }
+            }
+
+            if showCodexHint {
+                HimalayaRowDivider()
+                VStack(alignment: .leading, spacing: 4) {
+                    Text(l10n.computeAgentsCodexHintTitle)
+                        .font(.system(size: 11))
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    HStack(spacing: 8) {
+                        Text(viewModel.codexLaunchCommand)
+                            .font(.system(size: 11.5, design: .monospaced))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                            .lineLimit(1)
+                            .textSelection(.enabled)
+                        Spacer(minLength: 4)
+                        HimalayaSecondaryButton(
+                            isCodexCopied ? l10n.computeCopiedShort : l10n.computeAgentsCopyCommandAction,
+                            systemImage: "doc.on.doc",
+                            isConfirmed: isCodexCopied
+                        ) {
+                            viewModel.copyCodexLaunchCommand()
+                        }
+                    }
+                }
+                .padding(.horizontal, 4)
+            }
+
+            HimalayaRowDivider()
+
+            HStack(spacing: 8) {
+                HimalayaPrimaryButton(
+                    l10n.computeAgentsImportAction,
+                    isLoading: viewModel.codingAgentActionPhase == .importing,
+                    isDisabled: !canImport,
+                    fullWidth: true
+                ) {
+                    viewModel.importSelectedCodingAgents()
+                }
+                HimalayaSecondaryButton(
+                    l10n.computeAgentsCleanupAction,
+                    isDisabled: !canCleanup,
+                    fullWidth: true
+                ) {
+                    viewModel.cleanupCodingAgents(agents: nil)
+                }
+            }
+        }
+        .padding(10)
+        .frame(width: 296)
+    }
+
+    private func statusText(for phase: CodingAgentBindingPhase, isInstalled: Bool) -> String {
+        switch phase {
+        case .notInstalled: return l10n.computeAgentsNotInstalledLabel
+        case .readyToImport: return isInstalled ? l10n.computeAgentsPhaseReady : l10n.computeAgentsNotInstalledLabel
+        case .imported: return l10n.computeAgentsPhaseImported
+        case .staleNeedsCleanup: return l10n.computeAgentsPhaseStale
+        case .modifiedByUser: return l10n.computeAgentsPhaseModified
+        case .failed: return l10n.computeAgentsPhaseFailed
+        }
+    }
+}
+
+private struct ComputeCodingAgentPopoverRow: View {
+    let agent: CodingAgentKind
+    let isInstalled: Bool
+    let isEnabled: Bool
+    let phase: CodingAgentBindingPhase
+    let statusLabel: String
+    let isDark: Bool
+    let accent: Color
+    let onToggle: @MainActor @Sendable () -> Void
+
+    @State private var isHovered = false
+
+    nonisolated init(
+        agent: CodingAgentKind,
+        isInstalled: Bool,
+        isEnabled: Bool,
+        phase: CodingAgentBindingPhase,
+        statusLabel: String,
+        isDark: Bool,
+        accent: Color,
+        onToggle: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.agent = agent
+        self.isInstalled = isInstalled
+        self.isEnabled = isEnabled
+        self.phase = phase
+        self.statusLabel = statusLabel
+        self.isDark = isDark
+        self.accent = accent
+        self.onToggle = onToggle
+    }
+
+    var body: some View {
+        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let badgeColor: Color = switch phase {
+        case .imported: HimalayaColor.statusGreen(isDark)
+        case .staleNeedsCleanup, .modifiedByUser: HimalayaColor.statusAmber(isDark)
+        case .failed: HimalayaColor.statusRed(isDark)
+        case .readyToImport, .notInstalled: HimalayaColor.textTertiary(isDark)
+        }
+
+        Button(action: onToggle) {
+            HStack(spacing: 8) {
+                HimalayaIcon(isEnabled ? "checkmark.square.fill" : "square", size: 13)
+                    .foregroundStyle(isEnabled ? accent : HimalayaColor.textTertiary(isDark))
+                    .frame(width: 14)
+                    .accessibilityHidden(true)
+
+                Text(agent.displayName)
+                    .font(.system(size: 13, weight: isEnabled ? .medium : .regular))
+                    .foregroundStyle(isInstalled ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark))
+                    .lineLimit(1)
+
+                Spacer(minLength: 6)
+
+                Text(statusLabel)
+                    .font(.system(size: 11, weight: phase == .imported ? .medium : .regular))
+                    .foregroundStyle(badgeColor)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 8)
+            .frame(minHeight: 34)
+            .background(isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear, in: shape)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .onHover { isHovered = $0 }
     }
 }
 
