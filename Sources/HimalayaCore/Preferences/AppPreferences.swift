@@ -100,6 +100,18 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var usageRefreshInterval: UsageRefreshInterval
     public var proxyMonitorInterval: ProxyMonitorInterval
     public var muteTimezoneMismatchAlert: Bool
+    public var skippedUpdateVersion: String?
+
+    /// Normalizes a raw skipped-version preference string fail-closed:
+    /// trims whitespace and returns canonical SemVer tag (`vX.Y.Z`) if valid, or `nil` for empty/corrupted values.
+    public static func normalizedSkippedUpdateVersion(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let parsed = AppSemanticVersion(parsing: trimmed) else {
+            return nil
+        }
+        return parsed.tagString
+    }
 
     public init(
         appearance: AppAppearance = .system,
@@ -114,7 +126,8 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         updateProxyPolicy: AppUpdateProxyPolicy = .automatic,
         usageRefreshInterval: UsageRefreshInterval = .seconds60,
         proxyMonitorInterval: ProxyMonitorInterval = .minutes5,
-        muteTimezoneMismatchAlert: Bool = false
+        muteTimezoneMismatchAlert: Bool = false,
+        skippedUpdateVersion: String? = nil
     ) {
         self.appearance = appearance
         self.palette = palette
@@ -129,6 +142,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.usageRefreshInterval = usageRefreshInterval
         self.proxyMonitorInterval = proxyMonitorInterval
         self.muteTimezoneMismatchAlert = muteTimezoneMismatchAlert
+        self.skippedUpdateVersion = Self.normalizedSkippedUpdateVersion(skippedUpdateVersion)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -145,6 +159,7 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         case usageRefreshInterval
         case proxyMonitorInterval
         case muteTimezoneMismatchAlert
+        case skippedUpdateVersion
     }
 
     public init(from decoder: any Decoder) throws {
@@ -174,5 +189,10 @@ public struct AppPreferences: Codable, Sendable, Equatable {
             self.proxyMonitorInterval = .minutes5
         }
         self.muteTimezoneMismatchAlert = try c.decodeIfPresent(Bool.self, forKey: .muteTimezoneMismatchAlert) ?? false
+        if let rawSkipped = try? c.decodeIfPresent(String.self, forKey: .skippedUpdateVersion) {
+            self.skippedUpdateVersion = Self.normalizedSkippedUpdateVersion(rawSkipped)
+        } else {
+            self.skippedUpdateVersion = nil
+        }
     }
 }

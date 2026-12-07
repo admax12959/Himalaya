@@ -115,6 +115,19 @@ public final class AppPreferencesController {
         }
     }
 
+    public private(set) var skippedUpdateVersion: String?
+
+    public enum SkippedUpdateVersionPersistenceError: LocalizedError, Sendable {
+        case invalidVersion(String)
+
+        public var errorDescription: String? {
+            switch self {
+            case .invalidVersion(let raw):
+                return "Invalid semantic version for skip preference: \(raw)"
+            }
+        }
+    }
+
     public var launchAtLoginError: String? = nil
 
     @ObservationIgnored public let paths: AppSupportPaths
@@ -133,6 +146,7 @@ public final class AppPreferencesController {
     @ObservationIgnored private let enableDiskPersistence: Bool
     @ObservationIgnored private var lastCommittedLaunchAtLogin: Bool
     @ObservationIgnored private var isApplyingLaunchAtLogin: Bool = false
+    @ObservationIgnored private var persistMutationToken: UInt64 = 0
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -179,6 +193,7 @@ public final class AppPreferencesController {
         self.usageRefreshInterval = initial.usageRefreshInterval
         self.proxyMonitorInterval = initial.proxyMonitorInterval
         self.muteTimezoneMismatchAlert = initial.muteTimezoneMismatchAlert
+        self.skippedUpdateVersion = AppPreferences.normalizedSkippedUpdateVersion(initial.skippedUpdateVersion)
         self.lastCommittedLaunchAtLogin = initial.launchAtLogin
 
         if enableDiskPersistence {
@@ -233,8 +248,102 @@ public final class AppPreferencesController {
             updateProxyPolicy: updateProxyPolicy,
             usageRefreshInterval: usageRefreshInterval,
             proxyMonitorInterval: proxyMonitorInterval,
-            muteTimezoneMismatchAlert: muteTimezoneMismatchAlert
+            muteTimezoneMismatchAlert: muteTimezoneMismatchAlert,
+            skippedUpdateVersion: skippedUpdateVersion
         )
+    }
+
+    /// Pessimistically persists `skippedUpdateVersion` via `FIFOPersistenceQueue` + `AtomicFileStore`.
+    /// Never mutates observable `skippedUpdateVersion` until atomic disk write succeeds; on failure,
+    /// leaves previous committed state intact and returns `.failure`.
+    public func persistSkippedUpdateVersion(_ rawVersion: String?) async -> Result<Void, any Error> {
+        let normalizedTarget: String?
+        if let rawVersion {
+            guard let normalized = AppPreferences.normalizedSkippedUpdateVersion(rawVersion) else {
+                return .failure(SkippedUpdateVersionPersistenceError.invalidVersion(rawVersion))
+            }
+            normalizedTarget = normalized
+        } else {
+            normalizedTarget = nil
+        }
+
+        guard enableDiskPersistence else {
+            self.skippedUpdateVersion = normalizedTarget
+            return .success(())
+        }
+
+        let tokenBefore = persistMutationToken
+        var candidateSnapshot = preferences
+        candidateSnapshot.skippedUpdateVersion = normalizedTarget
+        let snapshotToWrite = candidateSnapshot
+        let url = paths.preferencesURL
+        let logger = Self.logger
+
+        let cancelled = OSAllocatedUnfairLock<Bool>(initialState: false)
+        let writeResult: Result<Void, any Error> = await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                persistenceQueue.enqueue {
+                    if cancelled.withLock({ $0 }) {
+                        continuation.resume(returning: .failure(CancellationError()))
+                        return
+                    }
+                    do {
+                        try AtomicFileStore.writeJSON(snapshotToWrite, to: url, permissions: 0o600)
+                        continuation.resume(returning: .success(()))
+                    } catch {
+                        logger.error(
+                            "Failed to persist skipped update version at \(url.path, privacy: .private): \(error.localizedDescription, privacy: .private)"
+                        )
+                        AppLogCenter.shared.error(
+                            category: .storage,
+                            source: "AppPreferencesController",
+                            "Failed persisting skipped update version to preferences.json: \(error.localizedDescription)"
+                        )
+                        continuation.resume(returning: .failure(error))
+                    }
+                }
+            }
+        } onCancel: {
+            cancelled.withLock { $0 = true }
+        }
+
+        if Task.isCancelled || cancelled.withLock({ $0 }) {
+            return .failure(CancellationError())
+        }
+
+        switch writeResult {
+        case .success:
+            self.skippedUpdateVersion = normalizedTarget
+            if self.persistMutationToken != tokenBefore {
+                persist()
+            }
+            return .success(())
+        case .failure(let error):
+            return .failure(error)
+        }
+    }
+
+    /// Clears any skipped update version (e.g. when the user manually checks or installs updates).
+    public func clearSkippedUpdateVersion() {
+        guard skippedUpdateVersion != nil else { return }
+        skippedUpdateVersion = nil
+        persist()
+    }
+
+    /// Automatically clears stale (`currentVersion >= skippedVersion`) or corrupted `skippedUpdateVersion`.
+    public func clearSkippedUpdateVersionIfStale(currentVersionString: String) {
+        guard AppUpdateLaunchPromptEligibility.isSkippedVersionStale(
+            currentVersionString: currentVersionString,
+            skippedVersionRaw: skippedUpdateVersion
+        ) else {
+            return
+        }
+        clearSkippedUpdateVersion()
+    }
+
+    /// Awaits completion of all previously enqueued FIFO preference writes.
+    public func flushPersistence() async {
+        await persistenceQueue.flush()
     }
 
     /// Updates the global log level, persists to `preferences.json`, and updates `AppLogCenter.shared`
@@ -442,6 +551,7 @@ public final class AppPreferencesController {
 
     private func persist() {
         guard enableDiskPersistence else { return }
+        persistMutationToken &+= 1
         let snapshot = preferences
         let url = paths.preferencesURL
         let logger = Self.logger

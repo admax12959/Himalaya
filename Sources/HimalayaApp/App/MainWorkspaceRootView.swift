@@ -174,5 +174,13 @@ struct MainWorkspaceRootView: View {
         )
         .preferredColorScheme(preferencesController.preferredColorScheme)
         .environment(\.himalayaTheme, theme)
+        .sheet(isPresented: $appUpdateViewModel.isLaunchPromptPresented) {
+            AppUpdateLaunchPromptSheet(
+                viewModel: appUpdateViewModel,
+                l10n: l10n
+            )
+            .preferredColorScheme(preferencesController.preferredColorScheme)
+            .environment(\.himalayaTheme, theme)
+        }
     }
 }

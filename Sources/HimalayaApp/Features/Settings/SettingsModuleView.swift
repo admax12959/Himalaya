@@ -854,6 +854,13 @@ private struct SettingsUpdateStatusRowView: View {
         }
         let hasStagedBundle = viewModel.machine.baseline.isStagedReady && viewModel.stagedManifest != nil
         if hasStagedBundle, let tag = viewModel.stagedManifest?.release.tagName {
+            if viewModel.isCurrentUpdateSkipped {
+                return StatusPresentation(
+                    text: isCompactWidth ? "→ \(tag)" : "\(ver) → \(tag) · \(l10n.updateSkippedShort)",
+                    color: HimalayaColor.textSecondary(isDark),
+                    helpText: l10n.updateSkippedHelp(tag)
+                )
+            }
             return StatusPresentation(
                 text: isCompactWidth ? "→ \(tag)" : "\(ver) → \(tag) · \(l10n.updateStagedShort)",
                 color: HimalayaColor.statusGreen(isDark),
@@ -868,6 +875,13 @@ private struct SettingsUpdateStatusRowView: View {
             )
         }
         if viewModel.machine.baseline == .available, let tag = viewModel.availableRelease?.tagName {
+            if viewModel.isCurrentUpdateSkipped {
+                return StatusPresentation(
+                    text: isCompactWidth ? "→ \(tag)" : "\(ver) → \(tag) · \(l10n.updateSkippedShort)",
+                    color: HimalayaColor.textSecondary(isDark),
+                    helpText: l10n.updateSkippedHelp(tag)
+                )
+            }
             return StatusPresentation(
                 text: isCompactWidth ? "→ \(tag)" : "\(ver) → \(tag)",
                 color: accent,
