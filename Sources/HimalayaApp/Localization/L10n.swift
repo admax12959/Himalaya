@@ -2952,9 +2952,6 @@ public struct L10n: Sendable, Equatable {
     public var usageScopeChipPrefixClient: String {
         t(en: "Client", zhHans: "客户端", zhHant: "用戶端", ja: "クライアント", de: "Client")
     }
-    public var usageScopeChipPrefixDiagnostic: String {
-        t(en: "Filter", zhHans: "诊断", zhHant: "診斷", ja: "診断", de: "Diagnose")
-    }
     public func usageScopeChipFormatted(prefix: String, value: String) -> String {
         t(
             en: "\(prefix): \(value)",

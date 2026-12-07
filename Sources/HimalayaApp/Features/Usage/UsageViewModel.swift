@@ -55,7 +55,6 @@ public enum UsageScopeFilterChipKind: Sendable, Equatable, Hashable {
     case heatmapDrill(UsageHeatmapDrillFilter)
     case workspace(id: String)
     case attribution(UsageRequestAttributionFilter)
-    case diagnostic(UsageRequestDiagnosticFilter)
 }
 
 public struct UsageScopeFilterChipSnapshot: Identifiable, Sendable, Equatable, Hashable {
@@ -1298,17 +1297,13 @@ public final class UsageViewModel {
             }
             chips.append(UsageScopeFilterChipSnapshot(id: "attribution:\(val)", label: l10n.usageScopeChipFormatted(prefix: prefix, value: val), kind: .attribution(attr)))
         }
-        if navigationMachine.requestDiagnosticFilter != .all {
-            let diag = navigationMachine.requestDiagnosticFilter
-            chips.append(UsageScopeFilterChipSnapshot(id: "diagnostic:\(diag.rawValue)", label: l10n.usageScopeChipFormatted(prefix: l10n.usageScopeChipPrefixDiagnostic, value: l10n.usageRequestDiagnosticFilterLabel(diag)), kind: .diagnostic(diag)))
-        }
         return chips
     }
 
     public func removeScopeChip(_ kind: UsageScopeFilterChipKind) {
         switch kind {
         case .focusedBucket: clearFocusedBucket(); case .heatmapDrill: clearHeatmapDrillFilter()
-        case .workspace: clearWorkspaceFilter(); case .attribution: selectRequestAttributionFilter(nil); case .diagnostic: selectRequestDiagnosticFilter(.all)
+        case .workspace: clearWorkspaceFilter(); case .attribution: selectRequestAttributionFilter(nil)
         }
     }
 
