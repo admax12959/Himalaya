@@ -641,8 +641,13 @@ struct ArchitectureAndSafetyContractTests {
                 }
             }
 
-            // Every *Sheet.swift must adopt HimalayaSheetChrome
-            if file.lastPathComponent.hasSuffix("Sheet.swift") {
+            // Every modal *Sheet.swift must adopt HimalayaSheetChrome; UsageRequestDetailSheet.swift hosts in-page push UsageRequestDetailPageView with zero modal sheets
+            if file.lastPathComponent == "UsageRequestDetailSheet.swift" {
+                #expect(
+                    content.contains("UsageRequestDetailPageView") && content.contains("UsageDetailBreadcrumbBar") && !content.contains(".sheet("),
+                    "\(rel) must host in-page UsageRequestDetailPageView + UsageDetailBreadcrumbBar with zero modal .sheet( presentations"
+                )
+            } else if file.lastPathComponent.hasSuffix("Sheet.swift") {
                 sheetFilesScanned += 1
                 #expect(
                     content.contains("HimalayaSheetChrome("),

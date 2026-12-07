@@ -5,116 +5,59 @@ import HimalayaDesign
 import QuartzCore
 import SwiftUI
 
-/// Compact `UInt16` bitmask representation of visible `UsageRequestColumnID`s
-/// for zero-allocation O(1) column visibility checks in AppKit header/cell hot paths.
+/// Compact `UInt16` bitmask of visible `UsageRequestColumnID`s for O(1) checks in AppKit hot paths.
 public struct UsageRequestColumnMask: OptionSet, Sendable, Equatable, Hashable {
     public var rawValue: UInt16
-
-    public nonisolated init(rawValue: UInt16) {
-        self.rawValue = rawValue
-    }
+    public nonisolated init(rawValue: UInt16) { self.rawValue = rawValue }
 
     @inline(__always)
     public nonisolated static func bitIndex(for column: UsageRequestColumnID) -> Int {
         switch column {
-        case .time: return 0
-        case .model: return 1
-        case .cost: return 2
-        case .freshInput: return 3
-        case .output: return 4
-        case .cacheRead: return 5
-        case .cacheWrite: return 6
-        case .hitRate: return 7
-        case .speed: return 8
-        case .firstToken: return 9
-        case .duration: return 10
+        case .time: 0; case .model: 1; case .cost: 2; case .freshInput: 3; case .output: 4
+        case .cacheRead: 5; case .cacheWrite: 6; case .hitRate: 7; case .speed: 8; case .firstToken: 9; case .duration: 10
         }
     }
 
     @inline(__always)
     public nonisolated static func bit(for column: UsageRequestColumnID) -> UsageRequestColumnMask {
-        let index = bitIndex(for: column)
-        precondition(index >= 0 && index < UInt16.bitWidth, "UsageRequestColumnID exceeds UInt16 bitmask capacity")
-        return UsageRequestColumnMask(rawValue: UInt16(1) &<< index)
+        let idx = bitIndex(for: column)
+        precondition(idx >= 0 && idx < UInt16.bitWidth, "UsageRequestColumnID exceeds UInt16 bitmask capacity")
+        return UsageRequestColumnMask(rawValue: UInt16(1) &<< idx)
     }
 
     public nonisolated static let all = UsageRequestColumnMask(columns: UsageRequestColumnID.allCases)
 
     public nonisolated init<S: Sequence>(columns: S) where S.Element == UsageRequestColumnID {
-        precondition(
-            UsageRequestColumnID.allCases.count <= UInt16.bitWidth,
-            "UsageRequestColumnID.allCases.count must be <= 16 to fit in UInt16 bitmask"
-        )
-        var bits: UInt16 = 0
-        for column in columns {
-            bits |= UInt16(1) &<< Self.bitIndex(for: column)
-        }
-        self.rawValue = bits
+        precondition(UsageRequestColumnID.allCases.count <= UInt16.bitWidth, "UsageRequestColumnID.allCases.count must be <= 16")
+        self.rawValue = columns.reduce(UInt16(0)) { $0 | (UInt16(1) &<< Self.bitIndex(for: $1)) }
     }
 
-    @inline(__always)
-    public nonisolated func contains(_ column: UsageRequestColumnID) -> Bool {
-        (rawValue & (UInt16(1) &<< Self.bitIndex(for: column))) != 0
-    }
-
-    @inline(__always)
-    public nonisolated mutating func insert(_ column: UsageRequestColumnID) {
-        rawValue |= UInt16(1) &<< Self.bitIndex(for: column)
-    }
-
-    @inline(__always)
-    public nonisolated mutating func remove(_ column: UsageRequestColumnID) {
-        rawValue &= ~(UInt16(1) &<< Self.bitIndex(for: column))
-    }
+    @inline(__always) public nonisolated func contains(_ column: UsageRequestColumnID) -> Bool { (rawValue & (UInt16(1) &<< Self.bitIndex(for: column))) != 0 }
+    @inline(__always) public nonisolated mutating func insert(_ column: UsageRequestColumnID) { rawValue |= UInt16(1) &<< Self.bitIndex(for: column) }
+    @inline(__always) public nonisolated mutating func remove(_ column: UsageRequestColumnID) { rawValue &= ~(UInt16(1) &<< Self.bitIndex(for: column)) }
 }
 
 /// Explicit layout state machine for `UsageRequestTableView` (zero loose booleans, zero horizontal scrolling).
 enum UsageRequestTableLayoutMode: Equatable, Sendable {
-    /// Wide workbench viewport: single-line CC Switch multi-column layout (`38pt` rows).
-    case wideSingleLine
-    /// Narrow viewport: lossless two-line 5-column layout (`50pt` rows) pairing related telemetry metrics.
-    case compactTwoLine
-
-    nonisolated var rowHeight: CGFloat {
-        switch self {
-        case .wideSingleLine: return UsageRequestTableColumns.singleLineRowHeight
-        case .compactTwoLine: return UsageRequestTableColumns.twoLineRowHeight
-        }
-    }
+    case wideSingleLine, compactTwoLine
+    nonisolated var rowHeight: CGFloat { self == .wideSingleLine ? UsageRequestTableColumns.singleLineRowHeight : UsageRequestTableColumns.twoLineRowHeight }
 }
 
 /// Five semantic columns used in `.compactTwoLine` mode so zero metrics are lost or clipped on narrow windows.
-enum UsageRequestCompactColumn: CaseIterable, Equatable, Sendable {
-    case timeModel
-    case speed
-    case cache
-    case tokens
-    case cost
-
-    var alignment: NSTextAlignment {
-        switch self {
-        case .timeModel: return .left
-        default: return .right
-        }
-    }
-
+enum UsageRequestCompactColumn: Int, CaseIterable, Equatable, Sendable {
+    case timeModel = 0, speed, cache, tokens, cost
+    var alignment: NSTextAlignment { self == .timeModel ? .left : .right }
     var sortKey: UsageRequestSortKey? {
         switch self {
-        case .timeModel: return .timeDescending
-        case .speed: return .estimatedSpeedDescending
-        case .cache: return .cacheHitRateDescending
-        case .tokens: return nil
-        case .cost: return .costDescending
+        case .timeModel: .timeDescending; case .speed: .estimatedSpeedDescending
+        case .cache: .cacheHitRateDescending; case .tokens: nil; case .cost: .costDescending
         }
     }
-
     func headerTitle(l10n: L10n) -> String {
         switch self {
-        case .timeModel: return l10n.usageColTimeModel
-        case .speed: return l10n.usageColSpeedShort
-        case .cache: return l10n.usageColCache
-        case .tokens: return l10n.usageCompactColInputOutput
-        case .cost: return l10n.usageRequestColumnLabel(.cost)
+        case .timeModel: l10n.usageColTimeModel; case .speed: l10n.usageColSpeedShort
+        case .cache: l10n.usageColCache; case .tokens: l10n.usageCompactColInputOutput
+        case .cost: l10n.usageRequestColumnLabel(.cost)
         }
     }
 }
@@ -127,41 +70,15 @@ enum UsageRequestTableColumns {
     nonisolated static let headerHeight: CGFloat = 32
     nonisolated static let rowHorizontalPadding: CGFloat = 10
     nonisolated static let columnGap: CGFloat = 6
+    private nonisolated static let minWidths: [CGFloat] = [76, 146, 62, 60, 50, 58, 62, 54, 90, 48, 52]
 
-    nonisolated static func minWidth(for column: UsageRequestColumnID) -> CGFloat {
-        switch column {
-        case .time: return 76
-        case .model: return 146
-        case .cost: return 62
-        case .freshInput: return 60
-        case .output: return 50
-        case .cacheRead: return 58
-        case .cacheWrite: return 62
-        case .hitRate: return 54
-        case .speed: return 90
-        case .firstToken: return 48
-        case .duration: return 52
-        }
-    }
-
-    static func alignment(for column: UsageRequestColumnID) -> NSTextAlignment {
-        switch column {
-        case .time, .model:
-            return .left
-        default:
-            return .right
-        }
-    }
-
+    nonisolated static func minWidth(for column: UsageRequestColumnID) -> CGFloat { minWidths[UsageRequestColumnMask.bitIndex(for: column)] }
+    static func alignment(for column: UsageRequestColumnID) -> NSTextAlignment { (column == .time || column == .model) ? .left : .right }
     static func sortKey(for column: UsageRequestColumnID) -> UsageRequestSortKey? {
         switch column {
-        case .time: return .timeDescending
-        case .cost: return .costDescending
-        case .hitRate: return .cacheHitRateDescending
-        case .speed: return .estimatedSpeedDescending
-        case .firstToken: return .ttftAscending
-        case .duration: return .durationDescending
-        default: return nil
+        case .time: .timeDescending; case .cost: .costDescending; case .hitRate: .cacheHitRateDescending
+        case .speed: .estimatedSpeedDescending; case .firstToken: .ttftAscending; case .duration: .durationDescending
+        default: nil
         }
     }
 
@@ -171,111 +88,45 @@ enum UsageRequestTableColumns {
 
     nonisolated static func minimumTotalWidth(for columns: [UsageRequestColumnID]) -> CGFloat {
         guard !columns.isEmpty else { return 320 }
-        let widths = columns.reduce(CGFloat(0)) { $0 + minWidth(for: $1) }
-        let gaps = CGFloat(max(0, columns.count - 1)) * columnGap
-        return widths + gaps + rowHorizontalPadding * 2
+        return columns.reduce(CGFloat(0)) { $0 + minWidth(for: $1) } + CGFloat(max(0, columns.count - 1)) * columnGap + rowHorizontalPadding * 2
     }
 
-    nonisolated static func layoutMode(
-        for columns: [UsageRequestColumnID],
-        availableWidth: CGFloat
-    ) -> UsageRequestTableLayoutMode {
-        guard availableWidth > 1 else { return .wideSingleLine }
-        return availableWidth >= minimumTotalWidth(for: columns) ? .wideSingleLine : .compactTwoLine
+    nonisolated static func layoutMode(for columns: [UsageRequestColumnID], availableWidth: CGFloat) -> UsageRequestTableLayoutMode {
+        (availableWidth > 1 && availableWidth < minimumTotalWidth(for: columns)) ? .compactTwoLine : .wideSingleLine
     }
 
-    /// Computes horizontal frames (`x`, `width`) for every visible column inside a wide single-line row.
-    /// Extra width above `minimumTotalWidth` expands the `.model` column cleanly so long tiered model IDs never clip.
-    static func frames(
-        for columns: [UsageRequestColumnID],
-        in totalWidth: CGFloat
-    ) -> [(column: UsageRequestColumnID, x: CGFloat, width: CGFloat)] {
-        let minTotal = minimumTotalWidth(for: columns)
-        let extra = max(0, totalWidth - minTotal)
+    static func frames(for columns: [UsageRequestColumnID], in totalWidth: CGFloat) -> [(column: UsageRequestColumnID, x: CGFloat, width: CGFloat)] {
+        let extra = max(0, totalWidth - minimumTotalWidth(for: columns))
         var cursorX = rowHorizontalPadding
-        var out: [(UsageRequestColumnID, CGFloat, CGFloat)] = []
-        out.reserveCapacity(columns.count)
-        for col in columns {
-            let baseW = minWidth(for: col)
-            let w = (col == .model) ? (baseW + extra) : baseW
-            out.append((col, cursorX, w))
-            cursorX += w + columnGap
+        return columns.map { col in
+            let w = minWidth(for: col) + (col == .model ? extra : 0)
+            defer { cursorX += w + columnGap }
+            return (col, cursorX, w)
         }
-        return out
     }
 
-    /// Computes horizontal frames for the 5-column lossless `.compactTwoLine` mode.
-    /// Always fills `totalWidth` exactly with zero right-edge overflow even at the 640pt minimum window size.
-    static func compactFrames(
-        in totalWidth: CGFloat
-    ) -> [(column: UsageRequestCompactColumn, x: CGFloat, width: CGFloat)] {
-        let padX: CGFloat = totalWidth < 420 ? 6 : rowHorizontalPadding
-        let gap: CGFloat = totalWidth < 420 ? 4 : columnGap
+    static func compactFrames(in totalWidth: CGFloat) -> [(column: UsageRequestCompactColumn, x: CGFloat, width: CGFloat)] {
+        let padX: CGFloat = totalWidth < 420 ? 6 : rowHorizontalPadding, gap: CGFloat = totalWidth < 420 ? 4 : columnGap
         let usable = max(120, totalWidth - padX * 2 - gap * 4)
-
-        let idealSpeed: CGFloat = 84
-        let idealCache: CGFloat = 70
-        let idealTokens: CGFloat = 94
-        let idealCost: CGFloat = 68
-        let idealFixedSum = idealSpeed + idealCache + idealTokens + idealCost
-        let minTimeModel: CGFloat = 112
-
-        let speedW: CGFloat
-        let cacheW: CGFloat
-        let tokensW: CGFloat
-        let costW: CGFloat
-        let timeModelW: CGFloat
-
-        if usable >= idealFixedSum + minTimeModel {
-            speedW = idealSpeed
-            cacheW = idealCache
-            tokensW = idealTokens
-            costW = idealCost
-            timeModelW = usable - idealFixedSum
+        let idealFixedSum: CGFloat = 84 + 70 + 94 + 68
+        let widths: [(UsageRequestCompactColumn, CGFloat)]
+        if usable >= idealFixedSum + 112 {
+            widths = [(.timeModel, usable - idealFixedSum), (.speed, 84), (.cache, 70), (.tokens, 94), (.cost, 68)]
         } else {
-            // Ultra-narrow fallback (e.g., 640pt window with expanded 208pt sidebar): scale fixed cols proportionally
-            // while protecting a readable primary model column, guaranteeing sum == usable with zero clipping.
-            let targetTimeModel = max(84, floor(usable * 0.30))
-            let remaining = max(100, usable - targetTimeModel)
-            let scale = remaining / idealFixedSum
-            speedW = floor(idealSpeed * scale)
-            cacheW = floor(idealCache * scale)
-            tokensW = floor(idealTokens * scale)
-            costW = floor(idealCost * scale)
-            timeModelW = max(60, usable - (speedW + cacheW + tokensW + costW))
+            let s = max(100, usable - max(84, floor(usable * 0.30))) / idealFixedSum
+            let sw = floor(84 * s), cw = floor(70 * s), tw = floor(94 * s), costW = floor(68 * s)
+            widths = [(.timeModel, max(60, usable - (sw + cw + tw + costW))), (.speed, sw), (.cache, cw), (.tokens, tw), (.cost, costW)]
         }
-
         var cursorX = padX
-        let specs: [(UsageRequestCompactColumn, CGFloat)] = [
-            (.timeModel, timeModelW),
-            (.speed, speedW),
-            (.cache, cacheW),
-            (.tokens, tokensW),
-            (.cost, costW),
-        ]
-        var out: [(UsageRequestCompactColumn, CGFloat, CGFloat)] = []
-        out.reserveCapacity(specs.count)
-        for (col, w) in specs {
-            out.append((col, cursorX, w))
-            cursorX += w + gap
-        }
-        return out
+        return widths.map { col, w in defer { cursorX += w + gap }; return (col, cursorX, w) }
     }
 }
 
 /// Native AppKit `NSScrollView` + `NSTableView` virtualized per-request telemetry table (zero horizontal scroll).
-///
-/// Performance & Design Contracts:
-/// - Explicit dual-mode layout (`UsageRequestTableLayoutMode`): wide `38pt` single-line 10-column CC Switch layout
-///   and narrow `50pt` lossless two-line 5-column layout; `hasHorizontalScroller = false` always.
-/// - Fixed row height per mode (`usesAutomaticRowHeights = false`) with pure AppKit cell reuse (zero SwiftUI hosting cells).
-/// - Sticky pure-AppKit sortable column header pinned vertically and synchronized with row geometry.
-/// - On-demand zero-ICU formatting only for visible viewport rows (~15–20 cells mounted even for 100k+ requests).
-/// - 100% dynamic `HimalayaTheme`/`HimalayaColor` palette with instant light/dark & 4-accent sync.
-/// - Enforces `.overlay` scrollers via `HimalayaOverlayScroller` (`allOverlayScrollersOK`).
-/// - Click opens Request Detail Sheet; `↑/↓` selects, `Return` inspects, `⌘C` copies.
+/// Uses zero-copy `requestCount` + `recordAtRow` lookup so only visible ~25 viewport rows are ever formatted.
 struct UsageRequestTableView: NSViewRepresentable {
-    let requests: [UsageRequestRecord]
+    let requestCount: Int
+    let recordAtRow: @MainActor (Int) -> UsageRequestRecord?
     let dataRevision: UInt64
     let scrollToTopToken: UInt64
     let selectedKey: TurnKey?
@@ -293,27 +144,7 @@ struct UsageRequestTableView: NSViewRepresentable {
     let onFilterModel: @MainActor (String) -> Void
     let fastRowIndexLookup: (@MainActor (TurnKey) -> Int?)?
 
-    func makeCoordinator() -> Coordinator {
-        Coordinator(
-            requests: requests,
-            dataRevision: dataRevision,
-            scrollToTopToken: scrollToTopToken,
-            selectedKey: selectedKey,
-            visibleColumns: visibleColumns,
-            layoutMode: layoutMode,
-            activeSortKey: activeSortKey,
-            referenceDate: referenceDate,
-            theme: theme,
-            isWindowActive: isWindowActive,
-            l10n: l10n,
-            onSelectSortKey: onSelectSortKey,
-            onSelectRequest: onSelectRequest,
-            onInspectRequest: onInspectRequest,
-            onCopySummary: onCopySummary,
-            onFilterModel: onFilterModel,
-            fastRowIndexLookup: fastRowIndexLookup
-        )
-    }
+    func makeCoordinator() -> Coordinator { Coordinator(props: self) }
 
     func makeNSView(context: Context) -> UsageRequestScrollView {
         let scrollView = UsageRequestScrollView(frame: NSRect(x: 0, y: 0, width: 760, height: 380))
@@ -327,540 +158,251 @@ struct UsageRequestTableView: NSViewRepresentable {
         scrollView.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
         HimalayaOverlayScroller.enforce(on: scrollView, hidden: false)
 
-        let orderedCols = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
-        let visibleMask = UsageRequestColumnMask(columns: orderedCols)
-
         let tableView = UsageRequestNSTableView(frame: scrollView.bounds)
         tableView.identifier = NSUserInterfaceItemIdentifier("usage.requests.tableView")
-        tableView.style = .plain
-        tableView.backgroundColor = .clear
-        tableView.selectionHighlightStyle = .none
-        tableView.intercellSpacing = .zero
-        tableView.usesAutomaticRowHeights = false
-        tableView.rowSizeStyle = .custom
-        tableView.rowHeight = layoutMode.rowHeight
-        tableView.columnAutoresizingStyle = .noColumnAutoresizing
-        tableView.allowsMultipleSelection = false
-        tableView.allowsEmptySelection = true
-        tableView.allowsColumnReordering = false
-        tableView.allowsColumnResizing = false
-        tableView.allowsColumnSelection = false
-        tableView.usesAlternatingRowBackgroundColors = false
-        tableView.gridStyleMask = []
-        tableView.focusRingType = .none
+        tableView.style = .plain; tableView.backgroundColor = .clear; tableView.selectionHighlightStyle = .none
+        tableView.intercellSpacing = .zero; tableView.usesAutomaticRowHeights = false; tableView.rowSizeStyle = .custom
+        tableView.rowHeight = layoutMode.rowHeight; tableView.columnAutoresizingStyle = .noColumnAutoresizing
+        tableView.allowsMultipleSelection = false; tableView.allowsEmptySelection = true
+        tableView.allowsColumnReordering = false; tableView.allowsColumnResizing = false; tableView.allowsColumnSelection = false
+        tableView.usesAlternatingRowBackgroundColors = false; tableView.gridStyleMask = []; tableView.focusRingType = .none
 
         let initialWidth = max(320, scrollView.contentSize.width)
-        let headerView = UsageRequestTableHeaderView(
-            frame: NSRect(x: 0, y: 0, width: initialWidth, height: UsageRequestTableColumns.headerHeight)
-        )
+        let headerView = UsageRequestTableHeaderView(frame: NSRect(x: 0, y: 0, width: initialWidth, height: UsageRequestTableColumns.headerHeight))
         let coordinator = context.coordinator
-        headerView.onSelectSortKey = { [weak coordinator] key in
-            coordinator?.handleHeaderSortClick(key)
-        }
+        headerView.onSelectSortKey = { [weak coordinator] in coordinator?.handleHeaderSortClick($0) }
         tableView.headerView = headerView
 
         let column = NSTableColumn(identifier: .usageRequestColumn)
-        column.resizingMask = []
-        column.isEditable = false
-        column.minWidth = 240
-        column.width = initialWidth
+        column.resizingMask = []; column.isEditable = false; column.minWidth = 240; column.width = initialWidth
         tableView.addTableColumn(column)
 
-        tableView.dataSource = coordinator
-        tableView.delegate = coordinator
-        tableView.target = coordinator
-        tableView.action = #selector(Coordinator.handleRowClick(_:))
-        tableView.onInspectSelectedRow = { [weak coordinator] in
-            coordinator?.inspectSelectedRow()
-        }
-        tableView.onCopySelectedRow = { [weak coordinator] in
-            coordinator?.copySelectedRow()
-        }
-        tableView.onHoverRowChanged = { [weak coordinator] oldRow, newRow in
-            coordinator?.handleHoverRowChanged(from: oldRow, to: newRow)
-        }
-        tableView.contextMenuProvider = { [weak coordinator] row in
-            coordinator?.makeContextMenu(forRow: row)
-        }
+        tableView.dataSource = coordinator; tableView.delegate = coordinator
+        tableView.target = coordinator; tableView.action = #selector(Coordinator.handleRowClick(_:))
+        tableView.onInspectSelectedRow = { [weak coordinator] in coordinator?.inspectSelectedRow() }
+        tableView.onCopySelectedRow = { [weak coordinator] in coordinator?.copySelectedRow() }
+        tableView.onHoverRowChanged = { [weak coordinator] in coordinator?.handleHoverRowChanged(from: $0, to: $1) }
+        tableView.contextMenuProvider = { [weak coordinator] in coordinator?.makeContextMenu(forRow: $0) }
 
         scrollView.documentView = tableView
         coordinator.attach(scrollView: scrollView, tableView: tableView, headerView: headerView)
-        headerView.configure(
-            layoutMode: layoutMode,
-            columns: orderedCols,
-            visibleColumnMask: visibleMask,
-            activeSortKey: activeSortKey,
-            strings: coordinator.localizedStrings,
-            palette: coordinator.currentPalette
-        )
-        tableView.reloadData()
-        scrollView.syncColumnWidthIfNeeded()
-        coordinator.syncInitialSelection()
+        coordinator.configureHeaderAndInitialLoad(tableView: tableView, scrollView: scrollView)
         return scrollView
     }
 
     func updateNSView(_ scrollView: UsageRequestScrollView, context: Context) {
-        context.coordinator.update(
-            requests: requests,
-            dataRevision: dataRevision,
-            scrollToTopToken: scrollToTopToken,
-            selectedKey: selectedKey,
-            visibleColumns: visibleColumns,
-            layoutMode: layoutMode,
-            activeSortKey: activeSortKey,
-            referenceDate: referenceDate,
-            theme: theme,
-            isWindowActive: isWindowActive,
-            l10n: l10n,
-            onSelectSortKey: onSelectSortKey,
-            onSelectRequest: onSelectRequest,
-            onInspectRequest: onInspectRequest,
-            onCopySummary: onCopySummary,
-            onFilterModel: onFilterModel,
-            fastRowIndexLookup: fastRowIndexLookup,
-            scrollView: scrollView
-        )
+        context.coordinator.update(from: self, scrollView: scrollView)
     }
-
-    // MARK: - Coordinator
 
     @MainActor
     final class Coordinator: NSObject, NSTableViewDataSource, NSTableViewDelegate {
-        private var requests: [UsageRequestRecord]
-        private var lastDataRevision: UInt64
-        private var lastScrollToTopToken: UInt64
-        private var lastSelectedKey: TurnKey?
+        private var props: UsageRequestTableView
         private var orderedColumns: [UsageRequestColumnID]
         private var visibleColumnMask: UsageRequestColumnMask
-        private var lastVisibleColumns: Set<UsageRequestColumnID>
-        private var lastLayoutMode: UsageRequestTableLayoutMode
-        private var lastActiveSortKey: UsageRequestSortKey
-        private var referenceDate: Date
         private var referenceLocalYear: Int32
         private var referenceLocalYearDay: Int32
-        private var lastTheme: HimalayaTheme
-        private var lastIsWindowActive: Bool
-        private var lastLanguage: ResolvedLanguage
-        private var l10n: L10n
-        fileprivate private(set) var localizedStrings: UsageRequestTableLocalizedStrings
-        fileprivate private(set) var currentPalette: UsageRequestTablePalette
-
-        private var onSelectSortKey: @MainActor (UsageRequestSortKey) -> Void
-        private var onSelectRequest: @MainActor (TurnKey?) -> Void
-        private var onInspectRequest: @MainActor (TurnKey) -> Void
-        private var onCopySummary: @MainActor (UsageRequestRecord) -> Void
-        private var onFilterModel: @MainActor (String) -> Void
-        private var fastRowIndexLookup: (@MainActor (TurnKey) -> Int?)?
-
+        private var localizedStrings: UsageRequestTableLocalizedStrings
+        private var currentPalette: UsageRequestTablePalette
         private weak var scrollView: UsageRequestScrollView?
         private weak var tableView: UsageRequestNSTableView?
         private weak var headerView: UsageRequestTableHeaderView?
         private var lastSelectedRow: Int = -1
-        private var isSyncingSelectionProgrammatically = false
+        private var isSyncingSelection = false
         private var contextMenuRow: Int = -1
 
-        init(
-            requests: [UsageRequestRecord],
-            dataRevision: UInt64,
-            scrollToTopToken: UInt64,
-            selectedKey: TurnKey?,
-            visibleColumns: Set<UsageRequestColumnID>,
-            layoutMode: UsageRequestTableLayoutMode,
-            activeSortKey: UsageRequestSortKey,
-            referenceDate: Date,
-            theme: HimalayaTheme,
-            isWindowActive: Bool,
-            l10n: L10n,
-            onSelectSortKey: @escaping @MainActor (UsageRequestSortKey) -> Void,
-            onSelectRequest: @escaping @MainActor (TurnKey?) -> Void,
-            onInspectRequest: @escaping @MainActor (TurnKey) -> Void,
-            onCopySummary: @escaping @MainActor (UsageRequestRecord) -> Void,
-            onFilterModel: @escaping @MainActor (String) -> Void,
-            fastRowIndexLookup: (@MainActor (TurnKey) -> Int?)?
-        ) {
-            self.requests = requests
-            self.lastDataRevision = dataRevision
-            self.lastScrollToTopToken = scrollToTopToken
-            self.lastSelectedKey = selectedKey
-            self.lastVisibleColumns = visibleColumns
-            let initialOrdered = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
-            self.orderedColumns = initialOrdered
-            self.visibleColumnMask = UsageRequestColumnMask(columns: initialOrdered)
-            self.lastLayoutMode = layoutMode
-            self.lastActiveSortKey = activeSortKey
-            self.referenceDate = referenceDate
-            let localRef = UsageViewModel.localYearAndDay(for: referenceDate)
+        init(props: UsageRequestTableView) {
+            self.props = props
+            let ordered = UsageRequestTableColumns.orderedVisibleColumns(from: props.visibleColumns)
+            self.orderedColumns = ordered
+            self.visibleColumnMask = UsageRequestColumnMask(columns: ordered)
+            let localRef = UsageViewModel.localYearAndDay(for: props.referenceDate)
             self.referenceLocalYear = localRef.year
             self.referenceLocalYearDay = localRef.yearDay
-            self.lastTheme = theme
-            self.lastIsWindowActive = isWindowActive
-            self.lastLanguage = l10n.lang
-            self.l10n = l10n
-            self.localizedStrings = UsageRequestTableLocalizedStrings.resolve(l10n: l10n)
-            self.currentPalette = UsageRequestTablePalette.resolve(theme: theme)
-            self.onSelectSortKey = onSelectSortKey
-            self.onSelectRequest = onSelectRequest
-            self.onInspectRequest = onInspectRequest
-            self.onCopySummary = onCopySummary
-            self.onFilterModel = onFilterModel
-            self.fastRowIndexLookup = fastRowIndexLookup
+            self.localizedStrings = UsageRequestTableLocalizedStrings.resolve(l10n: props.l10n)
+            self.currentPalette = UsageRequestTablePalette.resolve(theme: props.theme)
         }
 
-        fileprivate func attach(
-            scrollView: UsageRequestScrollView,
-            tableView: UsageRequestNSTableView,
-            headerView: UsageRequestTableHeaderView
-        ) {
-            self.scrollView = scrollView
-            self.tableView = tableView
-            self.headerView = headerView
+        fileprivate func attach(scrollView: UsageRequestScrollView, tableView: UsageRequestNSTableView, headerView: UsageRequestTableHeaderView) {
+            self.scrollView = scrollView; self.tableView = tableView; self.headerView = headerView
         }
 
-        func syncInitialSelection() {
-            guard let key = lastSelectedKey, let tableView else { return }
-            if let idx = findRowIndex(for: key) {
+        fileprivate func configureHeaderAndInitialLoad(tableView: UsageRequestNSTableView, scrollView: UsageRequestScrollView) {
+            headerView?.configure(
+                layoutMode: props.layoutMode, columns: orderedColumns, visibleColumnMask: visibleColumnMask,
+                activeSortKey: props.activeSortKey, strings: localizedStrings, palette: currentPalette
+            )
+            tableView.reloadData()
+            scrollView.syncColumnWidthIfNeeded()
+            if let key = props.selectedKey, let idx = findRowIndex(for: key) {
                 applyProgrammaticSelection(row: idx, tableView: tableView)
             }
         }
 
-        func handleHeaderSortClick(_ key: UsageRequestSortKey) {
-            onSelectSortKey(key)
+        private func record(at row: Int) -> UsageRequestRecord? {
+            (row >= 0 && row < props.requestCount) ? props.recordAtRow(row) : nil
         }
 
-        func update(
-            requests: [UsageRequestRecord],
-            dataRevision: UInt64,
-            scrollToTopToken: UInt64,
-            selectedKey: TurnKey?,
-            visibleColumns: Set<UsageRequestColumnID>,
-            layoutMode: UsageRequestTableLayoutMode,
-            activeSortKey: UsageRequestSortKey,
-            referenceDate: Date,
-            theme: HimalayaTheme,
-            isWindowActive: Bool,
-            l10n: L10n,
-            onSelectSortKey: @escaping @MainActor (UsageRequestSortKey) -> Void,
-            onSelectRequest: @escaping @MainActor (TurnKey?) -> Void,
-            onInspectRequest: @escaping @MainActor (TurnKey) -> Void,
-            onCopySummary: @escaping @MainActor (UsageRequestRecord) -> Void,
-            onFilterModel: @escaping @MainActor (String) -> Void,
-            fastRowIndexLookup: (@MainActor (TurnKey) -> Int?)?,
-            scrollView: UsageRequestScrollView
-        ) {
-            self.onSelectSortKey = onSelectSortKey
-            self.onSelectRequest = onSelectRequest
-            self.onInspectRequest = onInspectRequest
-            self.onCopySummary = onCopySummary
-            self.onFilterModel = onFilterModel
-            self.fastRowIndexLookup = fastRowIndexLookup
-            self.l10n = l10n
-            if abs(referenceDate.timeIntervalSince(self.referenceDate)) >= 1.0 {
-                self.referenceDate = referenceDate
-                let localRef = UsageViewModel.localYearAndDay(for: referenceDate)
-                self.referenceLocalYear = localRef.year
-                self.referenceLocalYearDay = localRef.yearDay
+        func handleHeaderSortClick(_ key: UsageRequestSortKey) { props.onSelectSortKey(key) }
+
+        func update(from next: UsageRequestTableView, scrollView: UsageRequestScrollView) {
+            let prev = props
+            let dataChanged = next.dataRevision != prev.dataRevision || next.requestCount != prev.requestCount
+            let scrollReset = next.scrollToTopToken != prev.scrollToTopToken
+            let columnsChanged = next.visibleColumns != prev.visibleColumns
+            let layoutChanged = next.layoutMode != prev.layoutMode
+            let sortChanged = next.activeSortKey != prev.activeSortKey
+            let themeChanged = next.theme != prev.theme
+            let activeChanged = next.isWindowActive != prev.isWindowActive
+            let langChanged = next.l10n.lang != prev.l10n.lang
+            let selectionChanged = next.selectedKey != prev.selectedKey
+            let refDateChanged = abs(next.referenceDate.timeIntervalSince(prev.referenceDate)) >= 1.0
+            props = next
+
+            if refDateChanged {
+                let localRef = UsageViewModel.localYearAndDay(for: next.referenceDate)
+                referenceLocalYear = localRef.year; referenceLocalYearDay = localRef.yearDay
             }
-
-            let dataChanged = dataRevision != lastDataRevision
-            let scrollResetRequested = scrollToTopToken != lastScrollToTopToken
-            let columnsChanged = visibleColumns != lastVisibleColumns
-            let layoutModeChanged = layoutMode != lastLayoutMode
-            let sortChanged = activeSortKey != lastActiveSortKey
-            let themeChanged = theme != lastTheme
-            let activeChanged = isWindowActive != lastIsWindowActive
-            let languageChanged = l10n.lang != lastLanguage
-            let selectionChanged = selectedKey != lastSelectedKey
-
-            self.lastDataRevision = dataRevision
-            self.lastScrollToTopToken = scrollToTopToken
-            self.lastSelectedKey = selectedKey
-            self.lastVisibleColumns = visibleColumns
-            self.lastLayoutMode = layoutMode
-            self.lastActiveSortKey = activeSortKey
-            self.lastTheme = theme
-            self.lastIsWindowActive = isWindowActive
-            self.lastLanguage = l10n.lang
-
             if columnsChanged {
-                let updatedOrdered = UsageRequestTableColumns.orderedVisibleColumns(from: visibleColumns)
-                self.orderedColumns = updatedOrdered
-                self.visibleColumnMask = UsageRequestColumnMask(columns: updatedOrdered)
+                orderedColumns = UsageRequestTableColumns.orderedVisibleColumns(from: next.visibleColumns)
+                visibleColumnMask = UsageRequestColumnMask(columns: orderedColumns)
             }
-
-            if languageChanged {
-                self.localizedStrings = UsageRequestTableLocalizedStrings.resolve(l10n: l10n)
-            }
-
+            if langChanged { localizedStrings = UsageRequestTableLocalizedStrings.resolve(l10n: next.l10n) }
             if themeChanged {
-                self.currentPalette = UsageRequestTablePalette.resolve(theme: theme)
-                scrollView.appearance = NSAppearance(named: theme.isDark ? .darkAqua : .aqua)
+                currentPalette = UsageRequestTablePalette.resolve(theme: next.theme)
+                scrollView.appearance = NSAppearance(named: next.theme.isDark ? .darkAqua : .aqua)
             }
             HimalayaOverlayScroller.enforce(on: scrollView, hidden: false)
 
-            if columnsChanged || layoutModeChanged || sortChanged || themeChanged || languageChanged {
+            if columnsChanged || layoutChanged || sortChanged || themeChanged || langChanged {
                 headerView?.configure(
-                    layoutMode: layoutMode,
-                    columns: orderedColumns,
-                    visibleColumnMask: visibleColumnMask,
-                    activeSortKey: activeSortKey,
-                    strings: localizedStrings,
-                    palette: currentPalette
+                    layoutMode: next.layoutMode, columns: orderedColumns, visibleColumnMask: visibleColumnMask,
+                    activeSortKey: next.activeSortKey, strings: localizedStrings, palette: currentPalette
                 )
             }
 
             guard let tableView else { return }
+            if layoutChanged { tableView.rowHeight = next.layoutMode.rowHeight }
 
-            if layoutModeChanged {
-                tableView.rowHeight = layoutMode.rowHeight
-            }
-
-            if dataChanged || layoutModeChanged {
-                if dataChanged {
-                    let previousRequests = self.requests
-                    self.requests = requests
-                    if previousRequests.count >= 1_000 {
-                        Task.detached(priority: .utility) {
-                            _ = previousRequests
-                        }
-                    }
-                    tableView.resetHoveredRow()
-                }
-                CATransaction.begin()
-                CATransaction.setDisableActions(true)
+            if dataChanged || layoutChanged {
+                if dataChanged { tableView.resetHoveredRow() }
+                CATransaction.begin(); CATransaction.setDisableActions(true)
                 tableView.reloadData()
                 CATransaction.commit()
-                if let key = selectedKey, let idx = findRowIndex(for: key) {
-                    applyProgrammaticSelection(row: idx, tableView: tableView)
-                } else {
-                    applyProgrammaticSelection(row: -1, tableView: tableView)
-                }
-            } else if columnsChanged || themeChanged || activeChanged || languageChanged {
+                applyProgrammaticSelection(row: next.selectedKey.flatMap(findRowIndex(for:)) ?? -1, tableView: tableView)
+            } else if columnsChanged || themeChanged || activeChanged || langChanged {
                 refreshVisibleCells(in: tableView)
             } else if selectionChanged {
-                if let key = selectedKey, let idx = findRowIndex(for: key) {
-                    applyProgrammaticSelection(row: idx, tableView: tableView)
-                } else {
-                    applyProgrammaticSelection(row: -1, tableView: tableView)
-                }
+                applyProgrammaticSelection(row: next.selectedKey.flatMap(findRowIndex(for:)) ?? -1, tableView: tableView)
             }
 
-            if scrollResetRequested {
+            if scrollReset {
                 scrollView.contentView.scroll(to: .zero)
                 scrollView.reflectScrolledClipView(scrollView.contentView)
             }
             scrollView.syncColumnWidthIfNeeded()
         }
 
-        // MARK: NSTableViewDataSource
-
-        func numberOfRows(in tableView: NSTableView) -> Int {
-            requests.count
-        }
-
-        // MARK: NSTableViewDelegate
+        func numberOfRows(in tableView: NSTableView) -> Int { props.requestCount }
 
         func tableView(_ tableView: NSTableView, viewFor tableColumn: NSTableColumn?, row: Int) -> NSView? {
-            guard row >= 0, row < requests.count else { return nil }
-            let cell: UsageRequestCellView
-            if let reused = tableView.makeView(withIdentifier: .usageRequestRowCell, owner: self) as? UsageRequestCellView {
-                cell = reused
-            } else {
-                cell = UsageRequestCellView()
-                cell.identifier = .usageRequestRowCell
-            }
-            configure(cell: cell, at: row, in: tableView)
+            guard let rec = record(at: row) else { return nil }
+            let cell = (tableView.makeView(withIdentifier: .usageRequestRowCell, owner: self) as? UsageRequestCellView) ?? {
+                let c = UsageRequestCellView(); c.identifier = .usageRequestRowCell; return c
+            }()
+            configure(cell: cell, record: rec, at: row, in: tableView)
             return cell
         }
 
         func tableViewSelectionDidChange(_ notification: Notification) {
-            guard !isSyncingSelectionProgrammatically, let tableView else { return }
-            let prevRow = lastSelectedRow
-            let newRow = tableView.selectedRow
+            guard !isSyncingSelection, let tableView else { return }
+            let prevRow = lastSelectedRow, newRow = tableView.selectedRow
             lastSelectedRow = newRow
-
-            if prevRow >= 0, prevRow < requests.count {
-                refreshRowStyle(prevRow, in: tableView)
-            }
-            if newRow >= 0, newRow < requests.count {
+            if prevRow >= 0, prevRow < props.requestCount { refreshRowStyle(prevRow, in: tableView) }
+            if let rec = record(at: newRow) {
                 refreshRowStyle(newRow, in: tableView)
-                let key = requests[newRow].turnKey
-                lastSelectedKey = key
-                onSelectRequest(key)
+                props.onSelectRequest(rec.turnKey)
             } else {
-                lastSelectedKey = nil
-                onSelectRequest(nil)
+                props.onSelectRequest(nil)
             }
         }
 
-        // MARK: Actions
-
-        @objc
-        func handleRowClick(_ sender: Any?) {
-            guard let tableView else { return }
-            let clickedRow = tableView.clickedRow
-            guard clickedRow >= 0, clickedRow < requests.count else { return }
-            let record = requests[clickedRow]
-            lastSelectedKey = record.turnKey
-            onInspectRequest(record.turnKey)
+        @objc func handleRowClick(_ sender: Any?) {
+            guard let tableView, let rec = record(at: tableView.clickedRow) else { return }
+            props.onInspectRequest(rec.turnKey)
         }
-
-        func inspectSelectedRow() {
-            guard let tableView else { return }
-            let row = tableView.selectedRow
-            guard row >= 0, row < requests.count else { return }
-            onInspectRequest(requests[row].turnKey)
-        }
-
-        func copySelectedRow() {
-            guard let tableView else { return }
-            let row = tableView.selectedRow
-            guard row >= 0, row < requests.count else { return }
-            onCopySummary(requests[row])
-        }
+        func inspectSelectedRow() { if let tv = tableView, let rec = record(at: tv.selectedRow) { props.onInspectRequest(rec.turnKey) } }
+        func copySelectedRow() { if let tv = tableView, let rec = record(at: tv.selectedRow) { props.onCopySummary(rec) } }
 
         func handleHoverRowChanged(from oldRow: Int, to newRow: Int) {
             guard let tableView else { return }
-            if oldRow >= 0, oldRow < requests.count {
-                refreshRowStyle(oldRow, in: tableView)
-            }
-            if newRow >= 0, newRow < requests.count {
-                refreshRowStyle(newRow, in: tableView)
-            }
+            if oldRow >= 0, oldRow < props.requestCount { refreshRowStyle(oldRow, in: tableView) }
+            if newRow >= 0, newRow < props.requestCount { refreshRowStyle(newRow, in: tableView) }
         }
 
         func makeContextMenu(forRow row: Int) -> NSMenu? {
-            guard row >= 0, row < requests.count else { return nil }
+            guard row >= 0, row < props.requestCount else { return nil }
             contextMenuRow = row
             let menu = NSMenu(title: "")
-
-            let inspectItem = NSMenuItem(
-                title: l10n.usageContextInspectDetail,
-                action: #selector(contextInspectRow),
-                keyEquivalent: ""
-            )
-            inspectItem.target = self
-            menu.addItem(inspectItem)
-
-            let copyItem = NSMenuItem(
-                title: l10n.usageContextCopySummary,
-                action: #selector(contextCopyRowSummary),
-                keyEquivalent: ""
-            )
-            copyItem.target = self
-            menu.addItem(copyItem)
-
-            menu.addItem(.separator())
-
-            let filterItem = NSMenuItem(
-                title: l10n.usageContextFilterModel,
-                action: #selector(contextFilterRowModel),
-                keyEquivalent: ""
-            )
-            filterItem.target = self
-            menu.addItem(filterItem)
+            for (title, sel) in [
+                (props.l10n.usageContextInspectDetail, #selector(contextInspectRow) as Selector?),
+                (props.l10n.usageContextCopySummary, #selector(contextCopyRowSummary)),
+                ("", nil),
+                (props.l10n.usageContextFilterModel, #selector(contextFilterRowModel))
+            ] {
+                if let sel { let item = NSMenuItem(title: title, action: sel, keyEquivalent: ""); item.target = self; menu.addItem(item) }
+                else { menu.addItem(.separator()) }
+            }
             return menu
         }
 
-        @objc
-        private func contextInspectRow() {
-            guard contextMenuRow >= 0, contextMenuRow < requests.count else { return }
-            onInspectRequest(requests[contextMenuRow].turnKey)
-        }
-
-        @objc
-        private func contextCopyRowSummary() {
-            guard contextMenuRow >= 0, contextMenuRow < requests.count else { return }
-            onCopySummary(requests[contextMenuRow])
-        }
-
-        @objc
-        private func contextFilterRowModel() {
-            guard contextMenuRow >= 0, contextMenuRow < requests.count else { return }
-            onFilterModel(requests[contextMenuRow].canonicalFamilyID)
-        }
-
-        // MARK: Helpers
+        @objc private func contextInspectRow() { if let rec = record(at: contextMenuRow) { props.onInspectRequest(rec.turnKey) } }
+        @objc private func contextCopyRowSummary() { if let rec = record(at: contextMenuRow) { props.onCopySummary(rec) } }
+        @objc private func contextFilterRowModel() { if let rec = record(at: contextMenuRow) { props.onFilterModel(rec.canonicalFamilyID) } }
 
         private func findRowIndex(for key: TurnKey) -> Int? {
-            if lastSelectedRow >= 0,
-               lastSelectedRow < requests.count,
-               requests[lastSelectedRow].turnKey == key {
-                return lastSelectedRow
-            }
-            if let fastIdx = fastRowIndexLookup?(key),
-               fastIdx >= 0,
-               fastIdx < requests.count,
-               requests[fastIdx].turnKey == key {
-                return fastIdx
-            }
-            return requests.firstIndex(where: { $0.turnKey == key })
+            if let rec = record(at: lastSelectedRow), rec.turnKey == key { return lastSelectedRow }
+            if let fastIdx = props.fastRowIndexLookup?(key), let rec = record(at: fastIdx), rec.turnKey == key { return fastIdx }
+            for i in 0..<props.requestCount where props.recordAtRow(i)?.turnKey == key { return i }
+            return nil
         }
 
         private func applyProgrammaticSelection(row: Int, tableView: UsageRequestNSTableView) {
             let prev = lastSelectedRow
-            if row < 0 && prev < 0 && tableView.selectedRow < 0 {
-                return
-            }
-            isSyncingSelectionProgrammatically = true
-            if row >= 0, row < requests.count {
-                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false)
-                lastSelectedRow = row
+            if row < 0 && prev < 0 && tableView.selectedRow < 0 { return }
+            isSyncingSelection = true
+            if row >= 0, row < props.requestCount {
+                tableView.selectRowIndexes(IndexSet(integer: row), byExtendingSelection: false); lastSelectedRow = row
             } else {
-                tableView.deselectAll(nil)
-                lastSelectedRow = -1
+                tableView.deselectAll(nil); lastSelectedRow = -1
             }
-            isSyncingSelectionProgrammatically = false
-            if prev >= 0, prev < requests.count {
-                refreshRowStyle(prev, in: tableView)
-            }
-            if row >= 0, row < requests.count {
-                refreshRowStyle(row, in: tableView)
-            }
+            isSyncingSelection = false
+            if prev >= 0, prev < props.requestCount { refreshRowStyle(prev, in: tableView) }
+            if row >= 0, row < props.requestCount { refreshRowStyle(row, in: tableView) }
         }
 
         private func refreshVisibleCells(in tableView: UsageRequestNSTableView) {
-            let visibleRange = tableView.rows(in: tableView.visibleRect)
-            guard visibleRange.length > 0 else { return }
-            let upper = min(requests.count, visibleRange.location + visibleRange.length)
-            for row in visibleRange.location..<upper {
-                if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? UsageRequestCellView {
-                    configure(cell: cell, at: row, in: tableView)
+            let range = tableView.rows(in: tableView.visibleRect)
+            guard range.length > 0 else { return }
+            for row in range.location..<min(props.requestCount, range.location + range.length) {
+                if let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? UsageRequestCellView,
+                   let rec = record(at: row) {
+                    configure(cell: cell, record: rec, at: row, in: tableView)
                 }
             }
         }
 
         private func refreshRowStyle(_ row: Int, in tableView: UsageRequestNSTableView) {
-            guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? UsageRequestCellView else {
-                return
-            }
-            let isSelected = (tableView.selectedRow == row)
-            let isHovered = (tableView.hoveredRow == row)
-            cell.updateHighlight(
-                isSelected: isSelected,
-                isHovered: isHovered,
-                isWindowActive: lastIsWindowActive,
-                palette: currentPalette
-            )
+            guard let cell = tableView.view(atColumn: 0, row: row, makeIfNecessary: false) as? UsageRequestCellView else { return }
+            cell.updateHighlight(isSelected: tableView.selectedRow == row, isHovered: tableView.hoveredRow == row, isWindowActive: props.isWindowActive, palette: currentPalette)
         }
 
-        private func configure(cell: UsageRequestCellView, at row: Int, in tableView: NSTableView) {
-            let record = requests[row]
-            let isSelected = (tableView.selectedRow == row)
-            let isHovered = ((tableView as? UsageRequestNSTableView)?.hoveredRow == row)
+        private func configure(cell: UsageRequestCellView, record: UsageRequestRecord, at row: Int, in tableView: NSTableView) {
             cell.configure(
-                record: record,
-                layoutMode: lastLayoutMode,
-                columns: orderedColumns,
-                visibleColumnMask: visibleColumnMask,
-                showTopDivider: row > 0,
-                referenceLocalYear: referenceLocalYear,
-                referenceLocalYearDay: referenceLocalYearDay,
-                l10n: l10n,
-                strings: localizedStrings,
-                palette: currentPalette,
-                isSelected: isSelected,
-                isHovered: isHovered,
-                isWindowActive: lastIsWindowActive
+                record: record, layoutMode: props.layoutMode, columns: orderedColumns, visibleColumnMask: visibleColumnMask,
+                showTopDivider: row > 0, referenceLocalYear: referenceLocalYear, referenceLocalYearDay: referenceLocalYearDay,
+                l10n: props.l10n, strings: localizedStrings, palette: currentPalette,
+                isSelected: tableView.selectedRow == row, isHovered: (tableView as? UsageRequestNSTableView)?.hoveredRow == row,
+                isWindowActive: props.isWindowActive
             )
         }
     }
@@ -870,36 +412,15 @@ struct UsageRequestTableView: NSViewRepresentable {
 
 @MainActor
 final class UsageRequestScrollView: NSScrollView {
-    override func viewDidMoveToWindow() {
-        super.viewDidMoveToWindow()
-        HimalayaOverlayScroller.enforce(on: self, hidden: false)
-    }
+    override func viewDidMoveToWindow() { super.viewDidMoveToWindow(); HimalayaOverlayScroller.enforce(on: self, hidden: false) }
+    override func layout() { super.layout(); HimalayaOverlayScroller.enforce(on: self, hidden: false); syncColumnWidthIfNeeded() }
 
-    override func layout() {
-        super.layout()
-        HimalayaOverlayScroller.enforce(on: self, hidden: false)
-        syncColumnWidthIfNeeded()
-    }
-
-    /// Always locks table width to the scroll view's viewport width (zero horizontal scrolling ever).
     func syncColumnWidthIfNeeded() {
-        guard let tableView = documentView as? NSTableView,
-              let column = tableView.tableColumns.first else {
-            return
-        }
-        let targetWidth = contentSize.width
-        guard targetWidth > 1 else { return }
-        if abs(column.width - targetWidth) > 0.5 || abs(tableView.frame.size.width - targetWidth) > 0.5 {
-            column.width = targetWidth
-            var frame = tableView.frame
-            frame.size.width = targetWidth
-            tableView.frame = frame
-            if let header = tableView.headerView {
-                var hFrame = header.frame
-                hFrame.size.width = targetWidth
-                header.frame = hFrame
-                header.needsLayout = true
-            }
+        guard let tv = documentView as? NSTableView, let col = tv.tableColumns.first, contentSize.width > 1 else { return }
+        let w = contentSize.width
+        if abs(col.width - w) > 0.5 || abs(tv.frame.size.width - w) > 0.5 {
+            col.width = w; tv.frame.size.width = w
+            if let h = tv.headerView { h.frame.size.width = w; h.needsLayout = true }
         }
     }
 }
@@ -907,672 +428,274 @@ final class UsageRequestScrollView: NSScrollView {
 @MainActor
 private final class UsageRequestTableHeaderView: NSTableHeaderView {
     var onSelectSortKey: (@MainActor (UsageRequestSortKey) -> Void)?
-
     private var layoutMode: UsageRequestTableLayoutMode = .wideSingleLine
     private var columns: [UsageRequestColumnID] = []
-    private var visibleColumnMask: UsageRequestColumnMask = []
     private var activeSortKey: UsageRequestSortKey = .timeDescending
     private var labelsByColumn: [UsageRequestColumnID: NSTextField] = [:]
-    private var compactLabelsByColumn: [UsageRequestCompactColumn: NSTextField] = [:]
+    private var compactLabels: [UsageRequestCompactColumn: NSTextField] = [:]
     private let bottomDividerLayer = CALayer()
     private var columnHitRects: [(UsageRequestSortKey, NSRect)] = []
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.addSublayer(bottomDividerLayer)
-
+        wantsLayer = true; layer?.addSublayer(bottomDividerLayer)
         for col in UsageRequestColumnID.allCases {
-            let field = Self.makeHeaderLabel(alignment: UsageRequestTableColumns.alignment(for: col))
-            addSubview(field)
-            labelsByColumn[col] = field
+            let f = UsageRequestAssets.makeLabel(font: UsageRequestAssets.headerFont, alignment: UsageRequestTableColumns.alignment(for: col))
+            addSubview(f); labelsByColumn[col] = f
         }
         for col in UsageRequestCompactColumn.allCases {
-            let field = Self.makeHeaderLabel(alignment: col.alignment)
-            field.isHidden = true
-            addSubview(field)
-            compactLabelsByColumn[col] = field
+            let f = UsageRequestAssets.makeLabel(font: UsageRequestAssets.headerFont, alignment: col.alignment)
+            f.isHidden = true; addSubview(f); compactLabels[col] = f
         }
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var isFlipped: Bool { true }
-
-    override func draw(_ dirtyRect: NSRect) {
-        // Suppress AppKit's default opaque grey NSTableHeaderView chrome; render pure transparent design-system header.
-    }
+    override func draw(_ dirtyRect: NSRect) {}
 
     func configure(
-        layoutMode: UsageRequestTableLayoutMode,
-        columns: [UsageRequestColumnID],
-        visibleColumnMask: UsageRequestColumnMask,
-        activeSortKey: UsageRequestSortKey,
-        strings: UsageRequestTableLocalizedStrings,
-        palette: UsageRequestTablePalette
+        layoutMode: UsageRequestTableLayoutMode, columns: [UsageRequestColumnID], visibleColumnMask: UsageRequestColumnMask,
+        activeSortKey: UsageRequestSortKey, strings: UsageRequestTableLocalizedStrings, palette: UsageRequestTablePalette
     ) {
-        self.layoutMode = layoutMode
-        self.columns = columns
-        self.visibleColumnMask = visibleColumnMask
-        self.activeSortKey = activeSortKey
-        layer?.backgroundColor = palette.headerSurfaceCG
-        bottomDividerLayer.backgroundColor = palette.borderSubtleCG
-
-        switch layoutMode {
-        case .wideSingleLine:
-            for col in UsageRequestCompactColumn.allCases {
-                if let field = compactLabelsByColumn[col], !field.isHidden {
-                    field.isHidden = true
-                }
-            }
-            for col in UsageRequestColumnID.allCases {
-                guard let field = labelsByColumn[col] else { continue }
-                if !visibleColumnMask.contains(col) {
-                    if !field.isHidden {
-                        field.isHidden = true
-                    }
-                    continue
-                }
-                if field.isHidden {
-                    field.isHidden = false
-                }
-                let baseTitle = strings.wideHeaderTitle(for: col)
-                let colSort = UsageRequestTableColumns.sortKey(for: col)
-                applyHeaderLabelStyle(
-                    field: field,
-                    baseTitle: baseTitle,
-                    columnSortKey: colSort,
-                    activeSortKey: activeSortKey,
-                    palette: palette
-                )
-            }
-
-        case .compactTwoLine:
-            for col in UsageRequestColumnID.allCases {
-                if let field = labelsByColumn[col], !field.isHidden {
-                    field.isHidden = true
-                }
-            }
-            for col in UsageRequestCompactColumn.allCases {
-                guard let field = compactLabelsByColumn[col] else { continue }
-                if field.isHidden {
-                    field.isHidden = false
-                }
-                applyHeaderLabelStyle(
-                    field: field,
-                    baseTitle: strings.compactHeaderTitle(for: col),
-                    columnSortKey: col.sortKey,
-                    activeSortKey: activeSortKey,
-                    palette: palette
-                )
-            }
+        self.layoutMode = layoutMode; self.columns = columns; self.activeSortKey = activeSortKey
+        layer?.backgroundColor = palette.headerSurfaceCG; bottomDividerLayer.backgroundColor = palette.borderSubtleCG
+        let isWide = layoutMode == .wideSingleLine
+        for col in UsageRequestColumnID.allCases {
+            guard let f = labelsByColumn[col] else { continue }
+            let visible = isWide && visibleColumnMask.contains(col)
+            if f.isHidden == visible { f.isHidden = !visible }
+            if visible { applyStyle(f, strings.wideHeaderTitle(for: col), UsageRequestTableColumns.sortKey(for: col), palette) }
+        }
+        for col in UsageRequestCompactColumn.allCases {
+            guard let f = compactLabels[col] else { continue }
+            if f.isHidden == !isWide { f.isHidden = isWide }
+            if !isWide { applyStyle(f, strings.compactHeaderTitle(for: col), col.sortKey, palette) }
         }
         needsLayout = true
     }
 
-    private func applyHeaderLabelStyle(
-        field: NSTextField,
-        baseTitle: String,
-        columnSortKey: UsageRequestSortKey?,
-        activeSortKey: UsageRequestSortKey,
-        palette: UsageRequestTablePalette
-    ) {
-        let isActiveSort: Bool
-        if let columnSortKey {
-            if columnSortKey == .estimatedSpeedDescending {
-                isActiveSort = (activeSortKey == .estimatedSpeedDescending || activeSortKey == .decodeSpeedDescending)
-            } else {
-                isActiveSort = (columnSortKey == activeSortKey)
-            }
-        } else {
-            isActiveSort = false
-        }
-        if isActiveSort {
-            let arrow = (activeSortKey == .ttftAscending) ? "↑" : "↓"
-            field.stringValue = "\(baseTitle) \(arrow)"
-            field.textColor = palette.accentText
-            field.font = UsageRequestAssets.headerActiveFont
-        } else {
-            field.stringValue = baseTitle
-            field.textColor = palette.textSecondary
-            field.font = UsageRequestAssets.headerFont
-        }
+    private func applyStyle(_ field: NSTextField, _ title: String, _ sortKey: UsageRequestSortKey?, _ palette: UsageRequestTablePalette) {
+        let active = sortKey.map { $0 == .estimatedSpeedDescending ? (activeSortKey == .estimatedSpeedDescending || activeSortKey == .decodeSpeedDescending) : ($0 == activeSortKey) } ?? false
+        field.stringValue = active ? "\(title) \(activeSortKey == .ttftAscending ? "↑" : "↓")" : title
+        field.textColor = active ? palette.accentText : palette.textSecondary
+        field.font = active ? UsageRequestAssets.headerActiveFont : UsageRequestAssets.headerFont
     }
 
     override func layout() {
         super.layout()
-        let w = bounds.width
-        let h = bounds.height
-        guard w > 1, h > 1 else { return }
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        let hairline = 1.0 / (window?.backingScaleFactor ?? 2.0)
-        bottomDividerLayer.frame = CGRect(x: 0, y: h - hairline, width: w, height: hairline)
+        let w = bounds.width, h = bounds.height; guard w > 1, h > 1 else { return }
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let hl = 1.0 / (window?.backingScaleFactor ?? 2.0)
+        bottomDividerLayer.frame = CGRect(x: 0, y: h - hl, width: w, height: hl)
         CATransaction.commit()
-
         columnHitRects.removeAll(keepingCapacity: true)
-        let labelH: CGFloat = 16
-        let labelY = floor((h - labelH) / 2.0)
-
+        let labelY = floor((h - 16) / 2.0)
         switch layoutMode {
         case .wideSingleLine:
-            let layoutFrames = UsageRequestTableColumns.frames(for: columns, in: w)
-            for entry in layoutFrames {
-                if let field = labelsByColumn[entry.column] {
-                    field.frame = NSRect(x: entry.x, y: labelY, width: entry.width, height: labelH)
-                }
-                if let sortKey = UsageRequestTableColumns.sortKey(for: entry.column) {
-                    columnHitRects.append((sortKey, NSRect(x: entry.x - 2, y: 0, width: entry.width + 4, height: h)))
-                }
+            for e in UsageRequestTableColumns.frames(for: columns, in: w) {
+                labelsByColumn[e.column]?.frame = NSRect(x: e.x, y: labelY, width: e.width, height: 16)
+                if let sk = UsageRequestTableColumns.sortKey(for: e.column) { columnHitRects.append((sk, NSRect(x: e.x - 2, y: 0, width: e.width + 4, height: h))) }
             }
-
         case .compactTwoLine:
-            let layoutFrames = UsageRequestTableColumns.compactFrames(in: w)
-            for entry in layoutFrames {
-                if let field = compactLabelsByColumn[entry.column] {
-                    field.frame = NSRect(x: entry.x, y: labelY, width: entry.width, height: labelH)
-                }
-                if let sortKey = entry.column.sortKey {
-                    columnHitRects.append((sortKey, NSRect(x: entry.x - 2, y: 0, width: entry.width + 4, height: h)))
-                }
+            for e in UsageRequestTableColumns.compactFrames(in: w) {
+                compactLabels[e.column]?.frame = NSRect(x: e.x, y: labelY, width: e.width, height: 16)
+                if let sk = e.column.sortKey { columnHitRects.append((sk, NSRect(x: e.x - 2, y: 0, width: e.width + 4, height: h))) }
             }
         }
     }
 
     override func mouseDown(with event: NSEvent) {
         let pt = convert(event.locationInWindow, from: nil)
-        for (sortKey, rect) in columnHitRects where rect.contains(pt) {
-            onSelectSortKey?(sortKey)
-            return
-        }
-    }
-
-    private static func makeHeaderLabel(alignment: NSTextAlignment) -> NSTextField {
-        let field = NSTextField(labelWithString: "")
-        field.font = UsageRequestAssets.headerFont
-        field.alignment = alignment
-        field.lineBreakMode = .byTruncatingTail
-        field.maximumNumberOfLines = 1
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.isEditable = false
-        field.isSelectable = false
-        return field
+        if let match = columnHitRects.first(where: { $0.1.contains(pt) }) { onSelectSortKey?(match.0) }
     }
 }
 
 @MainActor
 private final class UsageRequestNSTableView: NSTableView {
-    var onInspectSelectedRow: (@MainActor () -> Void)?
-    var onCopySelectedRow: (@MainActor () -> Void)?
+    var onInspectSelectedRow, onCopySelectedRow: (@MainActor () -> Void)?
     var onHoverRowChanged: (@MainActor (Int, Int) -> Void)?
     var contextMenuProvider: (@MainActor (Int) -> NSMenu?)?
-
     private(set) var hoveredRow: Int = -1
     private var hoverTrackingArea: NSTrackingArea?
-
     override var acceptsFirstResponder: Bool { true }
-
-    func resetHoveredRow() {
-        hoveredRow = -1
-    }
+    func resetHoveredRow() { hoveredRow = -1 }
 
     private func updateHoveredRow(to newRow: Int) {
         guard newRow != hoveredRow else { return }
-        let old = hoveredRow
-        hoveredRow = newRow
-        onHoverRowChanged?(old, newRow)
+        let old = hoveredRow; hoveredRow = newRow; onHoverRowChanged?(old, newRow)
     }
 
     override func updateTrackingAreas() {
         super.updateTrackingAreas()
-        if let existing = hoverTrackingArea {
-            removeTrackingArea(existing)
-        }
-        let area = NSTrackingArea(
-            rect: .zero,
-            options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect],
-            owner: self,
-            userInfo: nil
-        )
-        addTrackingArea(area)
-        hoverTrackingArea = area
+        if let existing = hoverTrackingArea { removeTrackingArea(existing) }
+        let area = NSTrackingArea(rect: .zero, options: [.mouseMoved, .mouseEnteredAndExited, .activeInKeyWindow, .inVisibleRect], owner: self, userInfo: nil)
+        addTrackingArea(area); hoverTrackingArea = area
     }
 
-    override func mouseMoved(with event: NSEvent) {
-        super.mouseMoved(with: event)
-        let point = convert(event.locationInWindow, from: nil)
-        updateHoveredRow(to: row(at: point))
-    }
-
-    override func mouseExited(with event: NSEvent) {
-        super.mouseExited(with: event)
-        updateHoveredRow(to: -1)
-    }
-
+    override func mouseMoved(with event: NSEvent) { super.mouseMoved(with: event); updateHoveredRow(to: row(at: convert(event.locationInWindow, from: nil))) }
+    override func mouseExited(with event: NSEvent) { super.mouseExited(with: event); updateHoveredRow(to: -1) }
     override func menu(for event: NSEvent) -> NSMenu? {
-        let point = convert(event.locationInWindow, from: nil)
-        let row = row(at: point)
-        guard row >= 0, row < numberOfRows else { return nil }
-        return contextMenuProvider?(row)
+        let r = row(at: convert(event.locationInWindow, from: nil))
+        return (r >= 0 && r < numberOfRows) ? contextMenuProvider?(r) : nil
     }
 
     override func keyDown(with event: NSEvent) {
-        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent() else {
-            super.keyDown(with: event)
-            return
-        }
-        // Return / Enter opens Detail Sheet for keyboard-selected row.
-        if event.keyCode == 36 || event.keyCode == 76 {
-            if selectedRow >= 0 && selectedRow < numberOfRows {
-                onInspectSelectedRow?()
-                return
-            }
+        if HimalayaKeyboardSafety.canHandleCustomKeyEvent(), (event.keyCode == 36 || event.keyCode == 76), selectedRow >= 0, selectedRow < numberOfRows {
+            onInspectSelectedRow?(); return
         }
         super.keyDown(with: event)
     }
 
-    @objc
-    func copy(_ sender: Any?) {
-        onCopySelectedRow?()
-    }
-
+    @objc func copy(_ sender: Any?) { onCopySelectedRow?() }
     override func validateUserInterfaceItem(_ item: any NSValidatedUserInterfaceItem) -> Bool {
-        if item.action == #selector(copy(_:)) {
-            return selectedRow >= 0 && selectedRow < numberOfRows
-        }
-        return super.validateUserInterfaceItem(item)
+        item.action == #selector(copy(_:)) ? (selectedRow >= 0 && selectedRow < numberOfRows) : super.validateUserInterfaceItem(item)
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if window?.firstResponder === self {
-            let flags = event.modifierFlags.intersection(.deviceIndependentFlagsMask)
-            if flags == .command,
-               event.charactersIgnoringModifiers?.lowercased() == "c",
-               selectedRow >= 0,
-               selectedRow < numberOfRows {
-                onCopySelectedRow?()
-                return true
-            }
+        if window?.firstResponder === self, event.modifierFlags.intersection(.deviceIndependentFlagsMask) == .command,
+           event.charactersIgnoringModifiers?.lowercased() == "c", selectedRow >= 0, selectedRow < numberOfRows {
+            onCopySelectedRow?(); return true
         }
         return super.performKeyEquivalent(with: event)
     }
 }
 
-// MARK: - Pure AppKit Reusable Cell (Dual-Mode: Wide 38pt Single-Line & Compact 50pt Two-Line)
+// MARK: - Pure AppKit Reusable Cell (Wide 38pt Single-Line & Compact 50pt Two-Line)
 
 @MainActor
 private final class UsageRequestCellView: NSTableCellView {
-    private let highlightLayer = CALayer()
-    private let topDividerLayer = CALayer()
-
+    private let highlightLayer = CALayer(), topDividerLayer = CALayer()
     private var labelsByColumn: [UsageRequestColumnID: NSTextField] = [:]
-    private var compactPrimaryByColumn: [UsageRequestCompactColumn: NSTextField] = [:]
-    private var compactSecondaryByColumn: [UsageRequestCompactColumn: NSTextField] = [:]
-
+    private var compactPrimary: [UsageRequestCompactColumn: NSTextField] = [:]
+    private var compactSecondary: [UsageRequestCompactColumn: NSTextField] = [:]
     private var layoutMode: UsageRequestTableLayoutMode = .wideSingleLine
     private var visibleColumns: [UsageRequestColumnID] = []
-    private var visibleColumnMask: UsageRequestColumnMask = []
-    private var showTopDivider: Bool = false
 
     override init(frame frameRect: NSRect) {
         super.init(frame: frameRect)
-        wantsLayer = true
-        layer?.masksToBounds = false
-
-        highlightLayer.cornerRadius = 6
-        layer?.addSublayer(highlightLayer)
-        layer?.addSublayer(topDividerLayer)
-
+        wantsLayer = true; layer?.masksToBounds = false; highlightLayer.cornerRadius = 6
+        layer?.addSublayer(highlightLayer); layer?.addSublayer(topDividerLayer)
         for col in UsageRequestColumnID.allCases {
-            let font: NSFont
-            switch col {
-            case .time:
-                font = UsageRequestAssets.timeFont
-            case .model:
-                font = UsageRequestAssets.modelMonoFont
-            case .cost:
-                font = UsageRequestAssets.costFont
-            case .hitRate:
-                font = UsageRequestAssets.metricSemiboldFont
-            default:
-                font = UsageRequestAssets.metricRegularFont
+            let font: NSFont = switch col {
+            case .time: UsageRequestAssets.timeFont; case .model: UsageRequestAssets.modelMonoFont
+            case .cost: UsageRequestAssets.costFont; case .hitRate: UsageRequestAssets.metricSemiboldFont
+            default: UsageRequestAssets.metricRegularFont
             }
-            let field = Self.makeLabel(font: font, alignment: UsageRequestTableColumns.alignment(for: col))
-            if col == .model {
-                field.lineBreakMode = .byTruncatingMiddle
-            }
-            addSubview(field)
-            labelsByColumn[col] = field
+            let f = UsageRequestAssets.makeLabel(font: font, alignment: UsageRequestTableColumns.alignment(for: col))
+            if col == .model { f.lineBreakMode = .byTruncatingMiddle }
+            addSubview(f); labelsByColumn[col] = f
         }
-
         for col in UsageRequestCompactColumn.allCases {
-            let primaryFont: NSFont
-            switch col {
-            case .timeModel:
-                primaryFont = UsageRequestAssets.modelMonoFont
-            case .speed, .cache:
-                primaryFont = UsageRequestAssets.metricSemiboldFont
-            case .tokens:
-                primaryFont = UsageRequestAssets.metricRegularFont
-            case .cost:
-                primaryFont = UsageRequestAssets.costFont
+            let font: NSFont = switch col {
+            case .timeModel: UsageRequestAssets.modelMonoFont; case .speed, .cache: UsageRequestAssets.metricSemiboldFont
+            case .tokens: UsageRequestAssets.metricRegularFont; case .cost: UsageRequestAssets.costFont
             }
-            let primary = Self.makeLabel(font: primaryFont, alignment: col.alignment)
-            if col == .timeModel {
-                primary.lineBreakMode = .byTruncatingMiddle
-            }
-            primary.isHidden = true
-            addSubview(primary)
-            compactPrimaryByColumn[col] = primary
-
-            let secondary = Self.makeLabel(font: UsageRequestAssets.sublineFont, alignment: col.alignment)
-            secondary.isHidden = true
-            addSubview(secondary)
-            compactSecondaryByColumn[col] = secondary
+            let p = UsageRequestAssets.makeLabel(font: font, alignment: col.alignment)
+            if col == .timeModel { p.lineBreakMode = .byTruncatingMiddle }
+            p.isHidden = true; addSubview(p); compactPrimary[col] = p
+            let s = UsageRequestAssets.makeLabel(font: UsageRequestAssets.sublineFont, alignment: col.alignment)
+            s.isHidden = true; addSubview(s); compactSecondary[col] = s
         }
     }
 
-    @available(*, unavailable)
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
+    @available(*, unavailable) required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override var isFlipped: Bool { true }
 
     func configure(
-        record: UsageRequestRecord,
-        layoutMode: UsageRequestTableLayoutMode,
-        columns: [UsageRequestColumnID],
-        visibleColumnMask: UsageRequestColumnMask,
-        showTopDivider: Bool,
-        referenceLocalYear: Int32,
-        referenceLocalYearDay: Int32,
-        l10n: L10n,
-        strings: UsageRequestTableLocalizedStrings,
-        palette: UsageRequestTablePalette,
-        isSelected: Bool,
-        isHovered: Bool,
-        isWindowActive: Bool
+        record: UsageRequestRecord, layoutMode: UsageRequestTableLayoutMode, columns: [UsageRequestColumnID],
+        visibleColumnMask: UsageRequestColumnMask, showTopDivider: Bool, referenceLocalYear: Int32,
+        referenceLocalYearDay: Int32, l10n: L10n, strings: UsageRequestTableLocalizedStrings,
+        palette: UsageRequestTablePalette, isSelected: Bool, isHovered: Bool, isWindowActive: Bool
     ) {
-        self.layoutMode = layoutMode
-        self.visibleColumns = columns
-        self.visibleColumnMask = visibleColumnMask
-        self.showTopDivider = showTopDivider
+        self.layoutMode = layoutMode; self.visibleColumns = columns
+        let isWide = layoutMode == .wideSingleLine
 
-        switch layoutMode {
-        case .wideSingleLine:
-            for col in UsageRequestCompactColumn.allCases {
-                if let primary = compactPrimaryByColumn[col], !primary.isHidden {
-                    primary.isHidden = true
-                }
-                if let secondary = compactSecondaryByColumn[col], !secondary.isHidden {
-                    secondary.isHidden = true
-                }
-            }
-            for col in UsageRequestColumnID.allCases {
-                guard let field = labelsByColumn[col] else { continue }
-                if !visibleColumnMask.contains(col) {
-                    if !field.isHidden {
-                        field.isHidden = true
-                    }
-                    continue
-                }
-                if field.isHidden {
-                    field.isHidden = false
-                }
-                switch col {
-                case .time:
-                    let timeText = UsageViewModel.formatLocalRequestRowTime(
-                        record.timestamp,
-                        referenceYear: referenceLocalYear,
-                        referenceYearDay: referenceLocalYearDay
-                    )
-                    Self.setText(field, timeText)
-                    field.textColor = palette.textSecondary
-
-                case .model:
-                    Self.setText(field, record.effectiveDisplayModelID)
-                    field.textColor = palette.textPrimary
-
-                case .cost:
-                    if record.isPriced {
-                        Self.setText(field, UsageViewModel.formatDetailedCostUSD(record.totalCostUSD))
-                        field.textColor = palette.textPrimary
-                    } else {
-                        Self.setText(field, strings.unpricedShort)
-                        field.textColor = palette.statusAmber
-                    }
-
-                case .freshInput:
-                    Self.setText(field, UsageViewModel.formatCCSwitchTokens(record.inputTokens))
-                    field.textColor = palette.textPrimary
-
-                case .output:
-                    Self.setText(field, UsageViewModel.formatCCSwitchTokens(record.outputTokens))
-                    field.textColor = palette.textPrimary
-
-                case .cacheRead:
-                    Self.setText(field, UsageViewModel.formatCCSwitchTokens(record.cacheReadTokens))
-                    field.textColor = record.cacheReadTokens > 0 ? palette.textPrimary : palette.textTertiary
-
-                case .cacheWrite:
-                    Self.setText(field, UsageViewModel.formatCCSwitchTokens(record.cacheWriteTokens))
-                    field.textColor = record.cacheWriteTokens > 0 ? palette.textPrimary : palette.textTertiary
-
-                case .hitRate:
-                    let tone = UsageCacheTone.classify(record.cacheHitRate)
-                    Self.setText(field, UsageViewModel.formatCCSwitchHitRate(record.cacheHitRate))
-                    field.textColor = palette.cacheColor(for: tone)
-
-                case .speed:
-                    let text = strings.formatPrimarySpeed(for: record)
-                    Self.setText(field, text)
-                    field.textColor = record.speedMeasurementKind == .exactDecode
-                        ? palette.textPrimary
-                        : palette.textTertiary
-                    let tip = strings.speedTooltip(for: record)
-                    if field.toolTip != tip {
-                        field.toolTip = tip
-                    }
-
-                case .firstToken:
-                    let text = UsageViewModel.formatExactSeconds(record.ttftMs.map(Double.init))
-                    Self.setText(field, text)
-                    field.textColor = record.ttftMs != nil ? palette.textSecondary : palette.textTertiary
-
-                case .duration:
-                    let text = UsageViewModel.formatExactSeconds(record.totalDurationMs.map(Double.init))
-                    Self.setText(field, text)
-                    field.textColor = record.totalDurationMs != nil ? palette.textSecondary : palette.textTertiary
-                }
-            }
-
-        case .compactTwoLine:
-            for col in UsageRequestColumnID.allCases {
-                if let field = labelsByColumn[col], !field.isHidden {
-                    field.isHidden = true
-                }
-            }
-            for col in UsageRequestCompactColumn.allCases {
-                guard let primary = compactPrimaryByColumn[col],
-                      let secondary = compactSecondaryByColumn[col] else { continue }
-                if primary.isHidden {
-                    primary.isHidden = false
-                }
-                if secondary.isHidden {
-                    secondary.isHidden = false
-                }
-                secondary.textColor = palette.textTertiary
-
-                switch col {
-                case .timeModel:
-                    Self.setText(primary, record.effectiveDisplayModelID)
-                    primary.textColor = palette.textPrimary
-                    let timeText = UsageViewModel.formatLocalRequestRowTime(
-                        record.timestamp,
-                        referenceYear: referenceLocalYear,
-                        referenceYearDay: referenceLocalYearDay
-                    )
-                    Self.setText(secondary, timeText)
-
-                case .speed:
-                    let speedText = strings.formatPrimarySpeed(for: record)
-                    Self.setText(primary, speedText)
-                    primary.textColor = record.speedMeasurementKind == .exactDecode
-                        ? palette.textPrimary
-                        : palette.textTertiary
-                    let tip = strings.speedTooltip(for: record)
-                    if primary.toolTip != tip {
-                        primary.toolTip = tip
-                    }
-                    if let ttftMs = record.ttftMs {
-                        let ttftText = UsageViewModel.formatExactSeconds(Double(ttftMs))
-                        Self.setText(secondary, l10n.usageCompactFirstTokenShort(ttftText))
-                    } else {
-                        Self.setText(secondary, "—")
-                    }
-
-                case .cache:
-                    let tone = UsageCacheTone.classify(record.cacheHitRate)
-                    Self.setText(primary, UsageViewModel.formatCCSwitchHitRate(record.cacheHitRate))
-                    primary.textColor = palette.cacheColor(for: tone)
-                    let cacheReadText = UsageViewModel.formatCCSwitchTokens(record.cacheReadTokens)
-                    if visibleColumnMask.contains(.cacheWrite) && record.cacheWriteTokens > 0 {
-                        let writeText = UsageViewModel.formatCCSwitchTokens(record.cacheWriteTokens)
-                        Self.setText(secondary, "\(cacheReadText) · +\(writeText)")
-                    } else {
-                        Self.setText(secondary, cacheReadText)
-                    }
-
-                case .tokens:
-                    let inText = UsageViewModel.formatCCSwitchTokens(record.inputTokens)
-                    let outText = UsageViewModel.formatCCSwitchTokens(record.outputTokens)
-                    Self.setText(primary, "\(inText) / \(outText)")
-                    primary.textColor = palette.textPrimary
-                    let totalText = UsageViewModel.formatCCSwitchTokens(record.totalTokens)
-                    Self.setText(secondary, l10n.usageCompactTotalTokensShort(totalText))
-
-                case .cost:
-                    if record.isPriced {
-                        Self.setText(primary, UsageViewModel.formatDetailedCostUSD(record.totalCostUSD))
-                        primary.textColor = palette.textPrimary
-                    } else {
-                        Self.setText(primary, strings.unpricedShort)
-                        primary.textColor = palette.statusAmber
-                    }
-                    if let totalDurationMs = record.totalDurationMs {
-                        let durText = UsageViewModel.formatExactSeconds(Double(totalDurationMs))
-                        Self.setText(secondary, l10n.usageTotalDurationShort(durText))
-                    } else {
-                        Self.setText(secondary, "—")
-                    }
-                }
+        for col in UsageRequestColumnID.allCases {
+            guard let f = labelsByColumn[col] else { continue }
+            let visible = isWide && visibleColumnMask.contains(col)
+            if f.isHidden == visible { f.isHidden = !visible }
+            guard visible else { continue }
+            switch col {
+            case .time: Self.set(f, UsageViewModel.formatLocalRequestRowTime(record.timestamp, referenceYear: referenceLocalYear, referenceYearDay: referenceLocalYearDay), palette.textSecondary)
+            case .model: Self.set(f, record.effectiveDisplayModelID, palette.textPrimary)
+            case .cost: Self.set(f, record.isPriced ? UsageViewModel.formatDetailedCostUSD(record.totalCostUSD) : strings.unpricedShort, record.isPriced ? palette.textPrimary : palette.statusAmber)
+            case .freshInput: Self.set(f, UsageViewModel.formatCCSwitchTokens(record.inputTokens), palette.textPrimary)
+            case .output: Self.set(f, UsageViewModel.formatCCSwitchTokens(record.outputTokens), palette.textPrimary)
+            case .cacheRead: Self.set(f, UsageViewModel.formatCCSwitchTokens(record.cacheReadTokens), record.cacheReadTokens > 0 ? palette.textPrimary : palette.textTertiary)
+            case .cacheWrite: Self.set(f, UsageViewModel.formatCCSwitchTokens(record.cacheWriteTokens), record.cacheWriteTokens > 0 ? palette.textPrimary : palette.textTertiary)
+            case .hitRate: Self.set(f, UsageViewModel.formatCCSwitchHitRate(record.cacheHitRate), palette.cacheColor(for: UsageCacheTone.classify(record.cacheHitRate)))
+            case .speed:
+                Self.set(f, strings.formatPrimarySpeed(for: record), record.speedMeasurementKind == .exactDecode ? palette.textPrimary : palette.textTertiary)
+                let tip = strings.speedTooltip(for: record); if f.toolTip != tip { f.toolTip = tip }
+            case .firstToken: Self.set(f, UsageViewModel.formatExactSeconds(record.ttftMs.map(Double.init)), record.ttftMs != nil ? palette.textSecondary : palette.textTertiary)
+            case .duration: Self.set(f, UsageViewModel.formatExactSeconds(record.totalDurationMs.map(Double.init)), record.totalDurationMs != nil ? palette.textSecondary : palette.textTertiary)
             }
         }
 
-        topDividerLayer.backgroundColor = palette.borderSubtleCG
-        topDividerLayer.isHidden = !showTopDivider
-
-        updateHighlight(
-            isSelected: isSelected,
-            isHovered: isHovered,
-            isWindowActive: isWindowActive,
-            palette: palette
-        )
+        for col in UsageRequestCompactColumn.allCases {
+            guard let p = compactPrimary[col], let s = compactSecondary[col] else { continue }
+            if p.isHidden == !isWide { p.isHidden = isWide }
+            if s.isHidden == !isWide { s.isHidden = isWide }
+            guard !isWide else { continue }
+            s.textColor = palette.textTertiary
+            switch col {
+            case .timeModel:
+                Self.set(p, record.effectiveDisplayModelID, palette.textPrimary)
+                Self.setText(s, UsageViewModel.formatLocalRequestRowTime(record.timestamp, referenceYear: referenceLocalYear, referenceYearDay: referenceLocalYearDay))
+            case .speed:
+                Self.set(p, strings.formatPrimarySpeed(for: record), record.speedMeasurementKind == .exactDecode ? palette.textPrimary : palette.textTertiary)
+                let tip = strings.speedTooltip(for: record); if p.toolTip != tip { p.toolTip = tip }
+                Self.setText(s, record.ttftMs.map { l10n.usageCompactFirstTokenShort(UsageViewModel.formatExactSeconds(Double($0))) } ?? "—")
+            case .cache:
+                Self.set(p, UsageViewModel.formatCCSwitchHitRate(record.cacheHitRate), palette.cacheColor(for: UsageCacheTone.classify(record.cacheHitRate)))
+                let rd = UsageViewModel.formatCCSwitchTokens(record.cacheReadTokens)
+                Self.setText(s, (visibleColumnMask.contains(.cacheWrite) && record.cacheWriteTokens > 0) ? "\(rd) · +\(UsageViewModel.formatCCSwitchTokens(record.cacheWriteTokens))" : rd)
+            case .tokens:
+                Self.set(p, "\(UsageViewModel.formatCCSwitchTokens(record.inputTokens)) / \(UsageViewModel.formatCCSwitchTokens(record.outputTokens))", palette.textPrimary)
+                Self.setText(s, l10n.usageCompactTotalTokensShort(UsageViewModel.formatCCSwitchTokens(record.totalTokens)))
+            case .cost:
+                Self.set(p, record.isPriced ? UsageViewModel.formatDetailedCostUSD(record.totalCostUSD) : strings.unpricedShort, record.isPriced ? palette.textPrimary : palette.statusAmber)
+                Self.setText(s, record.totalDurationMs.map { l10n.usageTotalDurationShort(UsageViewModel.formatExactSeconds(Double($0))) } ?? "—")
+            }
+        }
+        topDividerLayer.backgroundColor = palette.borderSubtleCG; topDividerLayer.isHidden = !showTopDivider
+        updateHighlight(isSelected: isSelected, isHovered: isHovered, isWindowActive: isWindowActive, palette: palette)
         needsLayout = true
     }
 
-    @inline(__always)
-    private static func setText(_ label: NSTextField, _ value: String) {
-        if label.stringValue != value {
-            label.stringValue = value
-        }
-    }
+    @inline(__always) private static func setText(_ l: NSTextField, _ v: String) { if l.stringValue != v { l.stringValue = v } }
+    @inline(__always) private static func set(_ l: NSTextField, _ v: String, _ c: NSColor) { if l.stringValue != v { l.stringValue = v }; l.textColor = c }
 
-    func updateHighlight(
-        isSelected: Bool,
-        isHovered: Bool,
-        isWindowActive: Bool,
-        palette: UsageRequestTablePalette
-    ) {
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-        if isSelected {
-            highlightLayer.backgroundColor = isWindowActive ? palette.selectedAccentCG : palette.selectedNeutralCG
-        } else if isHovered {
-            highlightLayer.backgroundColor = palette.hoverNeutralCG
-        } else {
-            highlightLayer.backgroundColor = palette.clearCG
-        }
+    func updateHighlight(isSelected: Bool, isHovered: Bool, isWindowActive: Bool, palette: UsageRequestTablePalette) {
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        highlightLayer.backgroundColor = isSelected ? (isWindowActive ? palette.selectedAccentCG : palette.selectedNeutralCG) : (isHovered ? palette.hoverNeutralCG : palette.clearCG)
         CATransaction.commit()
     }
 
     override func layout() {
         super.layout()
-        let w = bounds.width
-        let h = bounds.height
-        guard w > 1, h > 1 else { return }
-
+        let w = bounds.width, h = bounds.height; guard w > 1, h > 1 else { return }
         let padX: CGFloat = (layoutMode == .compactTwoLine && w < 420) ? 6 : UsageRequestTableColumns.rowHorizontalPadding
-
-        CATransaction.begin()
-        CATransaction.setDisableActions(true)
-
-        let hairline = 1.0 / (window?.backingScaleFactor ?? 2.0)
-        topDividerLayer.frame = CGRect(x: padX, y: 0, width: max(0, w - padX * 2), height: hairline)
+        CATransaction.begin(); CATransaction.setDisableActions(true)
+        let hl = 1.0 / (window?.backingScaleFactor ?? 2.0)
+        topDividerLayer.frame = CGRect(x: padX, y: 0, width: max(0, w - padX * 2), height: hl)
         highlightLayer.frame = CGRect(x: 2, y: 2, width: max(0, w - 4), height: max(0, h - 4))
-
         switch layoutMode {
         case .wideSingleLine:
-            let layoutFrames = UsageRequestTableColumns.frames(for: visibleColumns, in: w)
-            let labelH: CGFloat = 17
-            let labelY = floor((h - labelH) / 2.0)
-            for entry in layoutFrames {
-                if let field = labelsByColumn[entry.column] {
-                    field.frame = NSRect(x: entry.x, y: labelY, width: entry.width, height: labelH)
-                }
-            }
-
+            let y = floor((h - 17) / 2.0)
+            for e in UsageRequestTableColumns.frames(for: visibleColumns, in: w) { labelsByColumn[e.column]?.frame = NSRect(x: e.x, y: y, width: e.width, height: 17) }
         case .compactTwoLine:
-            let layoutFrames = UsageRequestTableColumns.compactFrames(in: w)
-            let primaryH: CGFloat = 17
-            let secondaryH: CGFloat = 14
-            let lineGap: CGFloat = 3
-            let topY = floor((h - (primaryH + lineGap + secondaryH)) / 2.0)
-            let subY = topY + primaryH + lineGap
-            for entry in layoutFrames {
-                if let primary = compactPrimaryByColumn[entry.column] {
-                    primary.frame = NSRect(x: entry.x, y: topY, width: entry.width, height: primaryH)
-                }
-                if let secondary = compactSecondaryByColumn[entry.column] {
-                    secondary.frame = NSRect(x: entry.x, y: subY, width: entry.width, height: secondaryH)
-                }
+            let topY = floor((h - 34) / 2.0), subY = topY + 20
+            for e in UsageRequestTableColumns.compactFrames(in: w) {
+                compactPrimary[e.column]?.frame = NSRect(x: e.x, y: topY, width: e.width, height: 17)
+                compactSecondary[e.column]?.frame = NSRect(x: e.x, y: subY, width: e.width, height: 14)
             }
         }
-
         CATransaction.commit()
-    }
-
-    private static func makeLabel(font: NSFont, alignment: NSTextAlignment) -> NSTextField {
-        let field = NSTextField(labelWithString: "")
-        field.font = font
-        field.alignment = alignment
-        field.lineBreakMode = .byTruncatingTail
-        field.maximumNumberOfLines = 1
-        field.isBezeled = false
-        field.drawsBackground = false
-        field.isEditable = false
-        field.isSelectable = false
-        return field
     }
 }
 
-// MARK: - Identifiers, Fonts & Dynamic Theme Palette
+// MARK: - Identifiers, Fonts, Palette & Pre-Resolved Localized Strings
 
 private extension NSUserInterfaceItemIdentifier {
     static let usageRequestColumn = NSUserInterfaceItemIdentifier("HimalayaUsageRequestColumn")
@@ -1589,807 +712,389 @@ private enum UsageRequestAssets {
     static let metricSemiboldFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .semibold)
     static let costFont = NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .semibold)
     static let sublineFont = NSFont.monospacedDigitSystemFont(ofSize: 10.5, weight: .regular)
+
+    static func makeLabel(font: NSFont, alignment: NSTextAlignment) -> NSTextField {
+        let f = NSTextField(labelWithString: "")
+        f.font = font; f.alignment = alignment; f.lineBreakMode = .byTruncatingTail
+        f.maximumNumberOfLines = 1; f.isBezeled = false; f.drawsBackground = false; f.isEditable = false; f.isSelectable = false
+        return f
+    }
 }
 
 @MainActor
 private struct UsageRequestTablePalette {
-    let textPrimary: NSColor
-    let textSecondary: NSColor
-    let textTertiary: NSColor
-    let accentText: NSColor
-    let statusGreen: NSColor
-    let statusAmber: NSColor
-    let statusRed: NSColor
-    let headerSurfaceCG: CGColor
-    let borderSubtleCG: CGColor
-    let hoverNeutralCG: CGColor
-    let selectedNeutralCG: CGColor
-    let selectedAccentCG: CGColor
-    let clearCG: CGColor
+    let textPrimary, textSecondary, textTertiary, accentText, statusGreen, statusAmber, statusRed: NSColor
+    let headerSurfaceCG, borderSubtleCG, hoverNeutralCG, selectedNeutralCG, selectedAccentCG, clearCG: CGColor
 
     static func resolve(theme: HimalayaTheme) -> UsageRequestTablePalette {
-        let isDark = theme.isDark
-        let accentNS = NSColor(theme.accent)
+        let d = theme.isDark, accentNS = NSColor(theme.accent)
         return UsageRequestTablePalette(
-            textPrimary: NSColor(HimalayaColor.textPrimary(isDark)),
-            textSecondary: NSColor(HimalayaColor.textSecondary(isDark)),
-            textTertiary: NSColor(HimalayaColor.textTertiary(isDark)),
-            accentText: accentNS,
-            statusGreen: NSColor(HimalayaColor.statusGreen(isDark)),
-            statusAmber: NSColor(HimalayaColor.statusAmber(isDark)),
-            statusRed: NSColor(HimalayaColor.statusRed(isDark)),
-            headerSurfaceCG: NSColor(HimalayaColor.cardSurface(isDark)).cgColor,
-            borderSubtleCG: NSColor(HimalayaColor.borderSubtle(isDark)).cgColor,
-            hoverNeutralCG: NSColor(HimalayaColor.hoverNeutral(isDark)).cgColor,
-            selectedNeutralCG: NSColor(HimalayaColor.selectedNeutral(isDark)).cgColor,
-            selectedAccentCG: accentNS.withAlphaComponent(isDark ? 0.18 : 0.11).cgColor,
-            clearCG: NSColor.clear.cgColor
+            textPrimary: NSColor(HimalayaColor.textPrimary(d)), textSecondary: NSColor(HimalayaColor.textSecondary(d)),
+            textTertiary: NSColor(HimalayaColor.textTertiary(d)), accentText: accentNS,
+            statusGreen: NSColor(HimalayaColor.statusGreen(d)), statusAmber: NSColor(HimalayaColor.statusAmber(d)),
+            statusRed: NSColor(HimalayaColor.statusRed(d)),
+            headerSurfaceCG: NSColor(HimalayaColor.cardSurface(d)).cgColor, borderSubtleCG: NSColor(HimalayaColor.borderSubtle(d)).cgColor,
+            hoverNeutralCG: NSColor(HimalayaColor.hoverNeutral(d)).cgColor, selectedNeutralCG: NSColor(HimalayaColor.selectedNeutral(d)).cgColor,
+            selectedAccentCG: accentNS.withAlphaComponent(d ? 0.18 : 0.11).cgColor, clearCG: NSColor.clear.cgColor
         )
     }
 
     func cacheColor(for tone: UsageCacheTone) -> NSColor {
-        switch tone {
-        case .warm: return statusGreen
-        case .partial: return statusAmber
-        case .cold: return statusRed
-        case .unavailable: return textTertiary
-        }
+        switch tone { case .warm: statusGreen; case .partial: statusAmber; case .cold: statusRed; case .unavailable: textTertiary }
     }
 }
 
-/// Pre-resolved localized header labels and static tooltips cached once per language change
-/// so scrolling AppKit cells never reallocate static `L10n` strings.
 @MainActor
 private struct UsageRequestTableLocalizedStrings {
-    private let wideHeaderTitles: [String]
-    private let compactHeaderTitles: [String]
-    let unpricedShort: String
-    let bufferedSpeedSuffix: String
-    private let exactDecodeTooltip: String
-    private let bufferedE2ETooltipNil: String
-    private let bufferedE2ETooltips: [String]
-    private let unmeasuredTooltips: [String]
-
-    private static let orderedExclusionReasons: [UsageSpeedExclusionReason] = [
-        .noNativeTiming,
-        .missingTimingComponent,
-        .tooFewOutputTokens,
-        .tooShortStreamingDuration,
-        .implausibleBurstSpike,
-        .stalledDuration,
-        .sharedGenerationTiming,
+    private let wideHeaderTitles, compactHeaderTitles, bufferedE2ETooltips, unmeasuredTooltips: [String]
+    let unpricedShort, bufferedSpeedSuffix: String
+    private let exactDecodeTooltip, bufferedE2ETooltipNil: String
+    private static let orderedReasons: [UsageSpeedExclusionReason] = [
+        .noNativeTiming, .missingTimingComponent, .tooFewOutputTokens,
+        .tooShortStreamingDuration, .implausibleBurstSpike, .stalledDuration, .sharedGenerationTiming
     ]
 
-    @inline(__always)
-    private static func compactIndex(for column: UsageRequestCompactColumn) -> Int {
-        switch column {
-        case .timeModel: return 0
-        case .speed: return 1
-        case .cache: return 2
-        case .tokens: return 3
-        case .cost: return 4
-        }
-    }
-
-    @inline(__always)
-    private static func exclusionReasonIndex(for reason: UsageSpeedExclusionReason) -> Int {
-        switch reason {
-        case .noNativeTiming: return 0
-        case .missingTimingComponent: return 1
-        case .tooFewOutputTokens: return 2
-        case .tooShortStreamingDuration: return 3
-        case .implausibleBurstSpike: return 4
-        case .stalledDuration: return 5
-        case .sharedGenerationTiming: return 6
+    @inline(__always) private static func reasonIdx(_ r: UsageSpeedExclusionReason) -> Int {
+        switch r {
+        case .noNativeTiming: 0; case .missingTimingComponent: 1; case .tooFewOutputTokens: 2
+        case .tooShortStreamingDuration: 3; case .implausibleBurstSpike: 4; case .stalledDuration: 5; case .sharedGenerationTiming: 6
         }
     }
 
     static func resolve(l10n: L10n) -> UsageRequestTableLocalizedStrings {
-        var wideTitles = Array(repeating: "", count: UsageRequestColumnID.allCases.count)
-        for col in UsageRequestColumnID.allCases {
-            wideTitles[UsageRequestColumnMask.bitIndex(for: col)] = l10n.usageRequestColumnLabel(col)
-        }
-        var compactTitles = Array(repeating: "", count: UsageRequestCompactColumn.allCases.count)
-        for col in UsageRequestCompactColumn.allCases {
-            compactTitles[compactIndex(for: col)] = col.headerTitle(l10n: l10n)
-        }
-        let bufferedTips = orderedExclusionReasons.map { l10n.usageSpeedTooltipBufferedE2E($0) }
-        let unmeasuredTips = orderedExclusionReasons.map {
-            l10n.usageSpeedExclusionDetail($0, hasE2EFallback: false)
-        }
+        var wide = Array(repeating: "", count: UsageRequestColumnID.allCases.count)
+        for col in UsageRequestColumnID.allCases { wide[UsageRequestColumnMask.bitIndex(for: col)] = l10n.usageRequestColumnLabel(col) }
         return UsageRequestTableLocalizedStrings(
-            wideHeaderTitles: wideTitles,
-            compactHeaderTitles: compactTitles,
-            unpricedShort: l10n.usageUnpricedShort,
-            bufferedSpeedSuffix: l10n.usageSpeedBufferedSuffix,
-            exactDecodeTooltip: l10n.usageSpeedTooltipExactDecode,
-            bufferedE2ETooltipNil: l10n.usageSpeedTooltipBufferedE2E(nil),
-            bufferedE2ETooltips: bufferedTips,
-            unmeasuredTooltips: unmeasuredTips
+            wideHeaderTitles: wide, compactHeaderTitles: UsageRequestCompactColumn.allCases.map { $0.headerTitle(l10n: l10n) },
+            bufferedE2ETooltips: orderedReasons.map { l10n.usageSpeedTooltipBufferedE2E($0) },
+            unmeasuredTooltips: orderedReasons.map { l10n.usageSpeedExclusionDetail($0, hasE2EFallback: false) },
+            unpricedShort: l10n.usageUnpricedShort, bufferedSpeedSuffix: l10n.usageSpeedBufferedSuffix,
+            exactDecodeTooltip: l10n.usageSpeedTooltipExactDecode, bufferedE2ETooltipNil: l10n.usageSpeedTooltipBufferedE2E(nil)
         )
     }
 
-    @inline(__always)
-    func wideHeaderTitle(for column: UsageRequestColumnID) -> String {
-        wideHeaderTitles[UsageRequestColumnMask.bitIndex(for: column)]
-    }
-
-    @inline(__always)
-    func compactHeaderTitle(for column: UsageRequestCompactColumn) -> String {
-        compactHeaderTitles[Self.compactIndex(for: column)]
-    }
-
-    @inline(__always)
-    func formatPrimarySpeed(for record: UsageRequestRecord) -> String {
-        switch record.speedMeasurementKind {
-        case .exactDecode:
-            return UsageViewModel.formatExactSpeedInteger(record.decodeTokensPerSecond)
-        case .bufferedE2E:
-            return UsageViewModel.formatBufferedE2ESpeed(record.e2eTokensPerSecond, suffix: bufferedSpeedSuffix)
-        case .unmeasured:
-            return "—"
+    @inline(__always) func wideHeaderTitle(for col: UsageRequestColumnID) -> String { wideHeaderTitles[UsageRequestColumnMask.bitIndex(for: col)] }
+    @inline(__always) func compactHeaderTitle(for col: UsageRequestCompactColumn) -> String { compactHeaderTitles[col.rawValue] }
+    @inline(__always) func formatPrimarySpeed(for r: UsageRequestRecord) -> String {
+        switch r.speedMeasurementKind {
+        case .exactDecode: UsageViewModel.formatExactSpeedInteger(r.decodeTokensPerSecond)
+        case .bufferedE2E: UsageViewModel.formatBufferedE2ESpeed(r.e2eTokensPerSecond, suffix: bufferedSpeedSuffix)
+        case .unmeasured: "—"
         }
     }
-
-    @inline(__always)
-    func speedTooltip(for record: UsageRequestRecord) -> String {
-        switch record.speedMeasurementKind {
-        case .exactDecode:
-            return exactDecodeTooltip
-        case .bufferedE2E:
-            if let reason = record.speedExclusionReason {
-                return bufferedE2ETooltips[Self.exclusionReasonIndex(for: reason)]
-            }
-            return bufferedE2ETooltipNil
-        case .unmeasured:
-            let reason = record.speedExclusionReason ?? .noNativeTiming
-            return unmeasuredTooltips[Self.exclusionReasonIndex(for: reason)]
+    @inline(__always) func speedTooltip(for r: UsageRequestRecord) -> String {
+        switch r.speedMeasurementKind {
+        case .exactDecode: exactDecodeTooltip
+        case .bufferedE2E: r.speedExclusionReason.map { bufferedE2ETooltips[Self.reasonIdx($0)] } ?? bufferedE2ETooltipNil
+        case .unmeasured: unmeasuredTooltips[Self.reasonIdx(r.speedExclusionReason ?? .noNativeTiming)]
         }
     }
 }
 
 // MARK: - Requests Tab Container & B8 Diagnostic + 150ms Debounced Search Toolbar
 
-/// Full-viewport Requests tab content combining the B8 single-row diagnostic/search toolbar
-/// above the pure AppKit `UsageRequestTableView` virtualized list (zero horizontal scroll).
 internal struct UsageRequestsTabContentView: View {
     let viewModel: UsageViewModel
     let l10n: L10n
     let isDark: Bool
     let theme: HimalayaTheme
     let isWindowActive: Bool
-
     @State private var tableLayoutMode: UsageRequestTableLayoutMode = .wideSingleLine
 
     var body: some View {
-        let requests = viewModel.filteredRequests
+        let requestCount = viewModel.filteredRequestCount
         let totalInWindow = viewModel.heroMetrics.totalRequests
         let hasAnyInWindow = viewModel.hasRequestsInWindow
         let isFiltering = viewModel.requestQueryState.isFiltering
-        let isAllTimeWindow = viewModel.timeWindowSelection == .preset(.all)
-        let orderedColumns = UsageRequestTableColumns.orderedVisibleColumns(from: viewModel.visibleRequestColumns)
+        let isAllTime = viewModel.timeWindowSelection == .preset(.all)
+        let orderedCols = UsageRequestTableColumns.orderedVisibleColumns(from: viewModel.visibleRequestColumns)
 
         VStack(alignment: .leading, spacing: 10) {
-            UsageRequestToolbarView(
-                viewModel: viewModel,
-                l10n: l10n,
-                isDark: isDark
-            )
-
+            UsageRequestToolbarView(viewModel: viewModel, l10n: l10n, isDark: isDark)
             ConcentricCard {
                 if !hasAnyInWindow {
-                    VStack {
-                        Spacer(minLength: 0)
+                    centeredEmpty {
                         HimalayaEmptyStateView(
-                            kind: .initial,
-                            title: isAllTimeWindow ? l10n.usageEmptyInitialTitle : l10n.usageEmptyWindow,
-                            message: l10n.usageEmptyInitialMessage,
-                            actionTitle: isAllTimeWindow ? l10n.rescan : l10n.usageShowAllRange,
-                            actionSystemImage: isAllTimeWindow ? "arrow.clockwise" : "calendar"
-                        ) {
-                            if isAllTimeWindow {
-                                viewModel.manualRescan()
-                            } else {
-                                viewModel.resetTimeRangeFilter()
-                            }
-                        } icon: {
-                            UsageModuleMark(size: 20, isSelected: false)
-                        }
-                        Spacer(minLength: 0)
+                            kind: .initial, title: isAllTime ? l10n.usageEmptyInitialTitle : l10n.usageEmptyWindow,
+                            message: l10n.usageEmptyInitialMessage, actionTitle: isAllTime ? l10n.rescan : l10n.usageShowAllRange,
+                            actionSystemImage: isAllTime ? "arrow.clockwise" : "calendar"
+                        ) { if isAllTime { viewModel.manualRescan() } else { viewModel.resetTimeRangeFilter() } } icon: { UsageModuleMark(size: 20, isSelected: false) }
                     }
-                    .frame(maxWidth: .infinity, maxHeight: .infinity)
-                    .transition(.identity)
                 } else {
                     VStack(alignment: .leading, spacing: 0) {
-                        if requests.isEmpty && !isFiltering {
-                            VStack {
-                                Spacer(minLength: 0)
+                        if requestCount == 0 && !isFiltering {
+                            centeredEmpty {
                                 HimalayaEmptyStateView(
-                                    kind: .filtered,
-                                    title: l10n.usageEmptyRequestsFiltered,
-                                    actionTitle: l10n.usageClearAllFilters,
-                                    actionSystemImage: "line.3.horizontal.decrease.circle"
-                                ) {
-                                    viewModel.resetRequestFilters()
-                                } icon: {
-                                    UsageModuleMark(size: 20, isSelected: false)
-                                }
-                                Spacer(minLength: 0)
+                                    kind: .filtered, title: l10n.usageEmptyRequestsFiltered,
+                                    actionTitle: l10n.usageClearAllFilters, actionSystemImage: "line.3.horizontal.decrease.circle"
+                                ) { viewModel.resetRequestFilters() } icon: { UsageModuleMark(size: 20, isSelected: false) }
                             }
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
                             .clipped()
-                            .transition(.identity)
-                        } else if requests.isEmpty {
-                            Color.clear
-                                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                                .transition(.identity)
+                        } else if requestCount == 0 {
+                            Color.clear.frame(maxWidth: .infinity, maxHeight: .infinity).transition(.identity)
                         } else {
                             UsageRequestTableView(
-                                requests: requests,
-                                dataRevision: viewModel.requestDataRevision,
-                                scrollToTopToken: viewModel.requestScrollToTopToken,
-                                selectedKey: viewModel.selectedRequestKey,
-                                visibleColumns: viewModel.visibleRequestColumns,
-                                layoutMode: tableLayoutMode,
-                                activeSortKey: viewModel.requestSortKey,
-                                referenceDate: viewModel.effectiveReferenceDate,
-                                theme: theme,
-                                isWindowActive: isWindowActive,
-                                l10n: l10n,
-                                onSelectSortKey: { key in
-                                    viewModel.selectRequestSortKey(key)
-                                },
-                                onSelectRequest: { key in
-                                    viewModel.selectRequestRow(key)
-                                },
-                                onInspectRequest: { key in
-                                    viewModel.inspectRequest(key)
-                                },
-                                onCopySummary: { record in
-                                    viewModel.copyRequestSummary(record, l10n: l10n)
-                                },
-                                onFilterModel: { familyID in
-                                    viewModel.selectRequestModelFilter(familyID)
-                                },
-                                fastRowIndexLookup: { key in
-                                    viewModel.fastRowIndexInFilteredRequests(for: key)
-                                }
+                                requestCount: requestCount, recordAtRow: { viewModel.filteredRequestRecord(at: $0) },
+                                dataRevision: viewModel.requestDataRevision, scrollToTopToken: viewModel.requestScrollToTopToken,
+                                selectedKey: viewModel.selectedRequestKey, visibleColumns: viewModel.visibleRequestColumns,
+                                layoutMode: tableLayoutMode, activeSortKey: viewModel.requestSortKey,
+                                referenceDate: viewModel.effectiveReferenceDate, theme: theme, isWindowActive: isWindowActive, l10n: l10n,
+                                onSelectSortKey: { viewModel.selectRequestSortKey($0) }, onSelectRequest: { viewModel.selectRequestRow($0) },
+                                onInspectRequest: { viewModel.inspectRequest($0) }, onCopySummary: { viewModel.copyRequestSummary($0, l10n: l10n) },
+                                onFilterModel: { viewModel.selectRequestModelFilter($0) }, fastRowIndexLookup: { viewModel.fastRowIndexInFilteredRequests(for: $0) }
                             )
-                            .frame(maxWidth: .infinity, maxHeight: .infinity)
-                            .clipped()
-                            .transition(.identity)
-
+                            .frame(maxWidth: .infinity, maxHeight: .infinity).clipped().transition(.identity)
                             HimalayaRowDivider()
-
                             HStack(spacing: 8) {
-                                Text(verbatim: l10n.usageRecordCountFooter(requests.count, total: totalInWindow))
-                                    .font(.system(size: 11, weight: .medium))
-                                    .monospacedDigit()
-                                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                Text(verbatim: l10n.usageRecordCountFooter(requestCount, total: totalInWindow))
+                                    .font(.system(size: 11, weight: .medium)).monospacedDigit().foregroundStyle(HimalayaColor.textTertiary(isDark))
                                 Spacer(minLength: 8)
                             }
-                            .padding(.horizontal, 10)
-                            .padding(.top, 8)
-                            .padding(.bottom, 2)
+                            .padding(.horizontal, 10).padding(.top, 8).padding(.bottom, 2)
                         }
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-                    .onGeometryChange(for: UsageRequestTableLayoutMode.self) { proxy in
-                        UsageRequestTableColumns.layoutMode(
-                            for: orderedColumns,
-                            availableWidth: proxy.size.width
-                        )
-                    } action: { nextMode in
-                        if tableLayoutMode != nextMode {
-                            tableLayoutMode = nextMode
-                        }
-                    }
+                    .onGeometryChange(for: UsageRequestTableLayoutMode.self) {
+                        UsageRequestTableColumns.layoutMode(for: orderedCols, availableWidth: $0.size.width)
+                    } action: { if tableLayoutMode != $0 { tableLayoutMode = $0 } }
                 }
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        .transaction(value: viewModel.requestDataRevision) { transaction in
-            transaction.animation = nil
-            transaction.disablesAnimations = true
-        }
-        .transaction(value: hasAnyInWindow) { transaction in
-            transaction.animation = nil
-            transaction.disablesAnimations = true
-        }
+        .transaction(value: viewModel.requestDataRevision) { $0.animation = nil; $0.disablesAnimations = true }
+        .transaction(value: hasAnyInWindow) { $0.animation = nil; $0.disablesAnimations = true }
+    }
+
+    private func centeredEmpty<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        VStack { Spacer(minLength: 0); content(); Spacer(minLength: 0) }.frame(maxWidth: .infinity, maxHeight: .infinity).transition(.identity)
     }
 }
 
-/// Single-row (with deterministic 2-row narrow fallback via `UsageTabToolbarLayoutMachine`)
-/// B8 diagnostic segmented filter + 150ms debounced search bar + optional heatmap drill return button.
 internal struct UsageRequestToolbarView: View {
     let viewModel: UsageViewModel
     let l10n: L10n
     let isDark: Bool
-
     @State private var toolbarLayout: UsageTabToolbarLayoutMachine = .unmeasured
     @State private var filterWrapLayout: UsageHeroGridLayoutMachine = .unmeasured
 
     var body: some View {
         let selectedFilter = viewModel.requestDiagnosticFilter
         let drillState = viewModel.heatmapDrillState
-        let isFilterWrapped = filterWrapLayout.isTwoByTwo
-        let selectFilter: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void = { filter in
-            viewModel.selectRequestDiagnosticFilter(filter)
-        }
+        let selectFilter: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void = { viewModel.selectRequestDiagnosticFilter($0) }
 
         ZStack(alignment: .leading) {
             if toolbarLayout.isTwoRows {
                 VStack(alignment: .leading, spacing: 8) {
-                    if isFilterWrapped {
+                    if filterWrapLayout.isTwoByTwo {
                         VStack(alignment: .leading, spacing: 6) {
-                            if case .active(let filter, let returnTab) = drillState {
-                                UsageHeatmapDrillReturnButton(
-                                    title: l10n.usageDetailBackButtonLabel(returnTab),
-                                    helpText: l10n.usageHeatmapDrillChipLabel(filter),
-                                    isDark: isDark
-                                ) {
-                                    viewModel.returnFromHeatmapDrill()
-                                }
-                            }
-
-                            UsageRequestDiagnosticFilterStripView(
-                                selectedFilter: selectedFilter,
-                                isWrapped: true,
-                                l10n: l10n,
-                                isDark: isDark,
-                                onSelect: selectFilter
-                            )
+                            drillReturnButton(drillState)
+                            UsageRequestDiagnosticFilterStripView(selectedFilter: selectedFilter, isWrapped: true, l10n: l10n, isDark: isDark, onSelect: selectFilter)
                         }
                     } else {
                         HStack(spacing: 8) {
-                            if case .active(let filter, let returnTab) = drillState {
-                                UsageHeatmapDrillReturnButton(
-                                    title: l10n.usageDetailBackButtonLabel(returnTab),
-                                    helpText: l10n.usageHeatmapDrillChipLabel(filter),
-                                    isDark: isDark
-                                ) {
-                                    viewModel.returnFromHeatmapDrill()
-                                }
-                            }
-
-                            UsageRequestDiagnosticFilterStripView(
-                                selectedFilter: selectedFilter,
-                                isWrapped: false,
-                                l10n: l10n,
-                                isDark: isDark,
-                                onSelect: selectFilter
-                            )
-
+                            drillReturnButton(drillState)
+                            UsageRequestDiagnosticFilterStripView(selectedFilter: selectedFilter, isWrapped: false, l10n: l10n, isDark: isDark, onSelect: selectFilter)
                             Spacer(minLength: 0)
                         }
                     }
-
-                    UsageRequestDebouncedSearchField(
-                        viewModel: viewModel,
-                        l10n: l10n,
-                        isDark: isDark
-                    )
-                    .frame(minWidth: 0, maxWidth: .infinity)
+                    UsageRequestDebouncedSearchField(viewModel: viewModel, l10n: l10n, isDark: isDark).frame(minWidth: 0, maxWidth: .infinity)
                 }
             } else {
                 HStack(spacing: 8) {
-                    if case .active(let filter, let returnTab) = drillState {
-                        UsageHeatmapDrillReturnButton(
-                            title: l10n.usageDetailBackButtonLabel(returnTab),
-                            helpText: l10n.usageHeatmapDrillChipLabel(filter),
-                            isDark: isDark
-                        ) {
-                            viewModel.returnFromHeatmapDrill()
-                        }
-                    }
-
-                    UsageRequestDiagnosticFilterStripView(
-                        selectedFilter: selectedFilter,
-                        isWrapped: false,
-                        l10n: l10n,
-                        isDark: isDark,
-                        onSelect: selectFilter
-                    )
-
+                    drillReturnButton(drillState)
+                    UsageRequestDiagnosticFilterStripView(selectedFilter: selectedFilter, isWrapped: false, l10n: l10n, isDark: isDark, onSelect: selectFilter)
                     Spacer(minLength: 8)
-
-                    UsageRequestDebouncedSearchField(
-                        viewModel: viewModel,
-                        l10n: l10n,
-                        isDark: isDark
-                    )
-                    .frame(minWidth: 160, maxWidth: 248)
+                    UsageRequestDebouncedSearchField(viewModel: viewModel, l10n: l10n, isDark: isDark).frame(minWidth: 160, maxWidth: 248)
                 }
             }
         }
         .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
-        .background(
-            Color.clear
-                .onGeometryChange(for: CGFloat.self) { proxy in
-                    proxy.size.width
-                } action: { width in
-                    guard width > 0 else { return }
-                    let next = UsageTabToolbarLayoutMachine.next(from: toolbarLayout, width: Double(width))
-                    if toolbarLayout != next {
-                        toolbarLayout = next
-                    }
-                    let nextWrap = UsageHeroGridLayoutMachine.next(from: filterWrapLayout, width: Double(width))
-                    if filterWrapLayout != nextWrap {
-                        filterWrapLayout = nextWrap
-                    }
-                }
-        )
+        .usageObserveWidth { width in
+            let next = UsageTabToolbarLayoutMachine.next(from: toolbarLayout, width: Double(width))
+            if toolbarLayout != next { toolbarLayout = next }
+            let nextWrap = UsageHeroGridLayoutMachine.next(from: filterWrapLayout, width: Double(width))
+            if filterWrapLayout != nextWrap { filterWrapLayout = nextWrap }
+        }
+    }
+
+    @ViewBuilder
+    private func drillReturnButton(_ state: UsageHeatmapDrillState) -> some View {
+        if case .active(let filter, let returnTab) = state {
+            UsageHeatmapDrillReturnButton(title: l10n.usageDetailBackButtonLabel(returnTab), helpText: l10n.usageHeatmapDrillChipLabel(filter), isDark: isDark) {
+                viewModel.returnFromHeatmapDrill()
+            }
+        }
     }
 }
 
 private struct UsageRequestDiagnosticFilterOption: Identifiable, Sendable, Equatable {
-    let filter: UsageRequestDiagnosticFilter
-    let title: String
-    let helpText: String
-
+    let filter: UsageRequestDiagnosticFilter; let title, helpText: String
     var id: UsageRequestDiagnosticFilter { filter }
 }
 
 private struct UsageRequestDiagnosticFilterStripView: View {
-    let selectedFilter: UsageRequestDiagnosticFilter
-    let isWrapped: Bool
-    let l10n: L10n
-    let isDark: Bool
+    let selectedFilter: UsageRequestDiagnosticFilter; let isWrapped: Bool; let l10n: L10n; let isDark: Bool
     let onSelect: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void
-
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
 
     var body: some View {
-        let increasedContrast = colorSchemeContrast == .increased
         let trackShape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
-        let options: [UsageRequestDiagnosticFilterOption] = UsageRequestDiagnosticFilter.allCases.map { filter in
-            UsageRequestDiagnosticFilterOption(
-                filter: filter,
-                title: l10n.usageRequestDiagnosticFilterLabel(filter),
-                helpText: l10n.usageRequestDiagnosticFilterHelp(filter)
-            )
+        let options = UsageRequestDiagnosticFilter.allCases.map {
+            UsageRequestDiagnosticFilterOption(filter: $0, title: l10n.usageRequestDiagnosticFilterLabel($0), helpText: l10n.usageRequestDiagnosticFilterHelp($0))
         }
+        VStack(alignment: .leading, spacing: 2) {
+            if isWrapped {
+                let first = Array(options.prefix(3)), second = Array(options.dropFirst(3))
+                optionRow(first); if !second.isEmpty { optionRow(second) }
+            } else {
+                optionRow(options).frame(height: HimalayaControlHeight.standard)
+            }
+        }
+        .padding(2).background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
+        .overlay(trackShape.strokeBorder(HimalayaColor.borderSubtle(isDark, increasedContrast: colorSchemeContrast == .increased), lineWidth: 1))
+    }
 
-        if isWrapped {
-            let firstRow = Array(options.prefix(3))
-            let secondRow = Array(options.dropFirst(3))
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 2) {
-                    ForEach(firstRow) { @Sendable option in
-                        UsageRequestDiagnosticFilterOptionButton(
-                            filter: option.filter,
-                            title: option.title,
-                            helpText: option.helpText,
-                            isSelected: selectedFilter == option.filter,
-                            isDark: isDark,
-                            onSelect: onSelect
-                        )
-                    }
-                }
-                if !secondRow.isEmpty {
-                    HStack(spacing: 2) {
-                        ForEach(secondRow) { @Sendable option in
-                            UsageRequestDiagnosticFilterOptionButton(
-                                filter: option.filter,
-                                title: option.title,
-                                helpText: option.helpText,
-                                isSelected: selectedFilter == option.filter,
-                                isDark: isDark,
-                                onSelect: onSelect
-                            )
-                        }
-                    }
-                }
-            }
-            .padding(2)
-            .background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
-            .overlay(
-                trackShape.strokeBorder(
-                    HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
-                    lineWidth: 1
+    private func optionRow(_ items: [UsageRequestDiagnosticFilterOption]) -> some View {
+        HStack(spacing: 2) {
+            ForEach(items) { @Sendable option in
+                UsageRequestDiagnosticFilterOptionButton(
+                    filter: option.filter, title: option.title, helpText: option.helpText,
+                    isSelected: selectedFilter == option.filter, isDark: isDark, onSelect: onSelect
                 )
-            )
-        } else {
-            HStack(spacing: 2) {
-                ForEach(options) { @Sendable option in
-                    UsageRequestDiagnosticFilterOptionButton(
-                        filter: option.filter,
-                        title: option.title,
-                        helpText: option.helpText,
-                        isSelected: selectedFilter == option.filter,
-                        isDark: isDark,
-                        onSelect: onSelect
-                    )
-                }
             }
-            .padding(2)
-            .frame(height: HimalayaControlHeight.standard)
-            .background(HimalayaColor.segmentedTrack(isDark), in: trackShape)
-            .overlay(
-                trackShape.strokeBorder(
-                    HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
-                    lineWidth: 1
-                )
-            )
         }
     }
 }
 
 private struct UsageRequestDiagnosticFilterOptionButton: View {
-    let filter: UsageRequestDiagnosticFilter
-    let title: String
-    let helpText: String
-    let isSelected: Bool
-    let isDark: Bool
+    let filter: UsageRequestDiagnosticFilter; let title, helpText: String; let isSelected, isDark: Bool
     let onSelect: @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void
-
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
+    @State private var hoverPhase: UsageHoverPhase = .idle
+    @State private var focusPhase: UsageFocusPhase = .idle
     @FocusState private var isFocused: Bool
 
-    nonisolated init(
-        filter: UsageRequestDiagnosticFilter,
-        title: String,
-        helpText: String,
-        isSelected: Bool,
-        isDark: Bool,
-        onSelect: @escaping @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void
-    ) {
-        self.filter = filter
-        self.title = title
-        self.helpText = helpText
-        self.isSelected = isSelected
-        self.isDark = isDark
-        self.onSelect = onSelect
+    nonisolated init(filter: UsageRequestDiagnosticFilter, title: String, helpText: String, isSelected: Bool, isDark: Bool, onSelect: @escaping @MainActor @Sendable (UsageRequestDiagnosticFilter) -> Void) {
+        self.filter = filter; self.title = title; self.helpText = helpText; self.isSelected = isSelected; self.isDark = isDark; self.onSelect = onSelect
     }
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        let bgColor: Color = if isSelected {
-            HimalayaColor.cardSurface(isDark)
-        } else if isHovered {
-            HimalayaColor.hoverNeutral(isDark)
-        } else {
-            Color.clear
+        let bg = isSelected ? HimalayaColor.cardSurface(isDark) : (hoverPhase.isHovered ? HimalayaColor.hoverNeutral(isDark) : .clear)
+        Button { HimalayaHaptics.snap(); onSelect(filter) } label: {
+            Text(verbatim: title).font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                .foregroundStyle(isSelected ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark))
+                .lineLimit(1).fixedSize(horizontal: true, vertical: false).padding(.horizontal, 8).frame(height: 28)
+                .background(bg, in: shape)
+                .overlay(HimalayaFocusRing(shape: shape, isVisible: focusPhase.isKeyboard))
+                .frame(minHeight: HimalayaHitTarget.minimum).contentShape(Rectangle())
         }
-
-        Button {
-            HimalayaHaptics.snap()
-            onSelect(filter)
-        } label: {
-            Text(verbatim: title)
-                .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
-                .foregroundStyle(
-                    isSelected
-                        ? HimalayaColor.textPrimary(isDark)
-                        : HimalayaColor.textSecondary(isDark)
-                )
-                .lineLimit(1)
-                .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 8)
-                .frame(height: 28)
-                .background(bgColor, in: shape)
-                .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
-                .frame(minHeight: HimalayaHitTarget.minimum)
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .help(helpText)
-        .accessibilityLabel(title)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
+        .buttonStyle(HimalayaPressButtonStyle()).focusEffectDisabled().focused($isFocused)
+        .help(helpText).accessibilityLabel(title).accessibilityAddTraits(isSelected ? .isSelected : [])
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isSelected)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
+        .onHover { hoverPhase = $0 ? .hovered : .idle }
+        .onChange(of: isFocused) { _, f in focusPhase = (f && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()) ? .keyboard : .idle }
     }
 }
 
 private struct UsageHeatmapDrillReturnButton: View {
-    let title: String
-    let helpText: String
-    let isDark: Bool
-    let action: @MainActor () -> Void
-
+    let title, helpText: String; let isDark: Bool; let action: @MainActor () -> Void
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
+    @State private var hoverPhase: UsageHoverPhase = .idle
+    @State private var focusPhase: UsageFocusPhase = .idle
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
-
-        Button {
-            HimalayaHaptics.snap()
-            action()
-        } label: {
+        Button { HimalayaHaptics.snap(); action() } label: {
             HStack(spacing: 4) {
-                HimalayaIcon("chevron.left", size: 10)
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                Text(verbatim: title)
-                    .font(.system(size: 11.5, weight: .medium))
-                    .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                    .lineLimit(1)
-                    .fixedSize(horizontal: true, vertical: false)
+                HimalayaIcon("chevron.left", size: 10).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                Text(verbatim: title).font(.system(size: 11.5, weight: .medium)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                    .lineLimit(1).fixedSize(horizontal: true, vertical: false)
             }
             .padding(.horizontal, 9)
             .frame(height: HimalayaControlHeight.standard)
-            .background(
-                isHovered
-                    ? HimalayaColor.controlSurfaceHover(isDark)
-                    : HimalayaColor.controlSurface(isDark),
-                in: shape
-            )
-            .overlay(
-                ZStack {
-                    shape.strokeBorder(
-                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                        lineWidth: 1
-                    )
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
-            )
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .contentShape(Rectangle())
+            .background(hoverPhase.isHovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark), in: shape)
+            .overlay(ZStack {
+                shape.strokeBorder(HimalayaColor.borderControl(isDark, increasedContrast: colorSchemeContrast == .increased), lineWidth: 1)
+                HimalayaFocusRing(shape: shape, isVisible: focusPhase.isKeyboard)
+            })
+            .frame(minHeight: HimalayaHitTarget.minimum).contentShape(Rectangle())
         }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .help(helpText)
-        .accessibilityLabel(title)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
+        .buttonStyle(HimalayaPressButtonStyle()).focusEffectDisabled().focused($isFocused)
+        .help(helpText).accessibilityLabel(title)
+        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: hoverPhase)
+        .onHover { hoverPhase = $0 ? .hovered : .idle }
+        .onChange(of: isFocused) { _, f in focusPhase = (f && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()) ? .keyboard : .idle }
     }
 }
 
-/// 150ms debounced request search input bound to `UsageViewModel.searchQueryText` / `isSearchPending`.
 private struct UsageRequestDebouncedSearchField: View {
-    let viewModel: UsageViewModel
-    let l10n: L10n
-    let isDark: Bool
-
+    let viewModel: UsageViewModel; let l10n: L10n; let isDark: Bool
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
     @State private var draftText: String = ""
     @FocusState private var isSearchFocused: Bool
 
     var body: some View {
-        let increasedContrast = colorSchemeContrast == .increased
         let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
-        let hasText = !draftText.isEmpty
-        let isPending = viewModel.isSearchPending
-
+        let hasText = !draftText.isEmpty, isPending = viewModel.isSearchPending
         HStack(spacing: 0) {
             LeadingIndicatorSlot(
-                idleContent: .symbol(
-                    name: "magnifyingglass",
-                    size: 11.5,
-                    color: HimalayaColor.textTertiary(isDark)
-                ),
-                isLoading: isPending,
-                isConfirmed: false,
-                checkmarkSize: 11.5,
-                checkmarkColor: HimalayaColor.statusGreen(isDark),
-                spinnerTint: HimalayaColor.textSecondary(isDark),
-                trailingSpacing: 6
+                idleContent: .symbol(name: "magnifyingglass", size: 11.5, color: HimalayaColor.textTertiary(isDark)),
+                isLoading: isPending, isConfirmed: false, checkmarkSize: 11.5,
+                checkmarkColor: HimalayaColor.statusGreen(isDark), spinnerTint: HimalayaColor.textSecondary(isDark), trailingSpacing: 6
             )
-
             TextField(l10n.usageRequestSearchPlaceholder, text: $draftText)
-                .textFieldStyle(.plain)
-                .font(.system(size: 12, weight: .regular))
-                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                .autocorrectionDisabled(true)
-                .focused($isSearchFocused)
-                .padding(.trailing, hasText ? 24 : 0)
-                .onSubmit {
-                    viewModel.submitRequestSearchImmediately(draftText)
-                }
-                .onKeyPress(.escape) {
-                    handleEscape()
-                }
-                .onExitCommand {
-                    _ = handleEscape()
-                }
+                .textFieldStyle(.plain).font(.system(size: 12)).foregroundStyle(HimalayaColor.textPrimary(isDark))
+                .autocorrectionDisabled(true).focused($isSearchFocused).padding(.trailing, hasText ? 24 : 0)
+                .onSubmit { viewModel.submitRequestSearchImmediately(draftText) }
+                .onKeyPress(.escape) { handleEscape() }.onExitCommand { _ = handleEscape() }
         }
-        .padding(.leading, 9)
-        .padding(.trailing, 8)
-        .frame(height: HimalayaControlHeight.standard)
+        .padding(.leading, 9).padding(.trailing, 8).frame(height: HimalayaControlHeight.standard)
         .background(HimalayaColor.inputSurface(isDark), in: shape)
-        .overlay(
-            ZStack {
-                shape.strokeBorder(
-                    HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                    lineWidth: 1
-                )
-                HimalayaFocusRing(shape: shape, isVisible: isSearchFocused)
-            }
-        )
+        .overlay(ZStack {
+            shape.strokeBorder(HimalayaColor.borderControl(isDark, increasedContrast: colorSchemeContrast == .increased), lineWidth: 1)
+            HimalayaFocusRing(shape: shape, isVisible: isSearchFocused)
+        })
         .overlay(alignment: .trailing) {
             if hasText {
-                UsageRequestSearchClearButton(
-                    helpText: l10n.usageRequestSearchClearHelp,
-                    isDark: isDark
-                ) {
-                    draftText = ""
-                    viewModel.clearRequestSearch()
+                UsageRequestSearchClearButton(helpText: l10n.usageRequestSearchClearHelp, isDark: isDark) {
+                    draftText = ""; viewModel.clearRequestSearch()
                 }
                 .padding(.trailing, 4)
             }
         }
-        .onAppear {
-            if draftText != viewModel.searchQueryText {
-                draftText = viewModel.searchQueryText
-            }
-        }
-        .onChange(of: draftText) { _, newValue in
-            if newValue != viewModel.searchQueryText {
-                viewModel.updateRequestSearchQuery(newValue)
-            }
-        }
-        .onChange(of: viewModel.searchQueryText) { _, externalValue in
-            if draftText != externalValue {
-                draftText = externalValue
-            }
-        }
+        .onAppear { if draftText != viewModel.searchQueryText { draftText = viewModel.searchQueryText } }
+        .onChange(of: draftText) { _, newValue in if newValue != viewModel.searchQueryText { viewModel.updateRequestSearchQuery(newValue) } }
+        .onChange(of: viewModel.searchQueryText) { _, external in if draftText != external { draftText = external } }
     }
 
     private func handleEscape() -> KeyPress.Result {
-        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), isSearchFocused else {
-            return .ignored
-        }
-        if !draftText.isEmpty {
-            draftText = ""
-            viewModel.clearRequestSearch()
-            return .handled
-        }
-        isSearchFocused = false
-        NSApp?.keyWindow?.makeFirstResponder(nil)
-        return .handled
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(), isSearchFocused else { return .ignored }
+        if !draftText.isEmpty { draftText = ""; viewModel.clearRequestSearch(); return .handled }
+        isSearchFocused = false; NSApp?.keyWindow?.makeFirstResponder(nil); return .handled
     }
 }
 
 private struct UsageRequestSearchClearButton: View {
-    let helpText: String
-    let isDark: Bool
-    let action: @MainActor () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
+    let helpText: String; let isDark: Bool; let action: @MainActor () -> Void
+    @State private var hoverPhase: UsageHoverPhase = .idle
+    @State private var focusPhase: UsageFocusPhase = .idle
     @FocusState private var isFocused: Bool
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
-
-        Button {
-            HimalayaHaptics.snap()
-            action()
-        } label: {
+        Button { HimalayaHaptics.snap(); action() } label: {
             HimalayaIcon("xmark.circle.fill", size: 12)
-                .foregroundStyle(
-                    isHovered
-                        ? HimalayaColor.textSecondary(isDark)
-                        : HimalayaColor.textTertiary(isDark)
-                )
+                .foregroundStyle(hoverPhase.isHovered ? HimalayaColor.textSecondary(isDark) : HimalayaColor.textTertiary(isDark))
                 .frame(width: 24, height: 24)
-                .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
-                .frame(minHeight: HimalayaHitTarget.minimum)
-                .contentShape(Rectangle())
+                .overlay(HimalayaFocusRing(shape: shape, isVisible: focusPhase.isKeyboard))
+                .frame(minHeight: HimalayaHitTarget.minimum).contentShape(Rectangle())
         }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .help(helpText)
-        .accessibilityLabel(helpText)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
+        .buttonStyle(.plain).focusEffectDisabled().focused($isFocused)
+        .help(helpText).accessibilityLabel(helpText)
+        .onHover { hoverPhase = $0 ? .hovered : .idle }
+        .onChange(of: isFocused) { _, f in focusPhase = (f && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()) ? .keyboard : .idle }
     }
 }

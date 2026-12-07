@@ -968,6 +968,7 @@ struct DesignSystemContractTests {
         let usageFilesByName = Dictionary(uniqueKeysWithValues: usageFiles.map { ($0.lastPathComponent, $0) })
 
         let expectedUsageFiles = [
+            "UsageAtelierPrimitives.swift",
             "UsageModuleView.swift",
             "UsageRootHeaderControls.swift",
             "UsageOverviewHeroSection.swift",
@@ -1035,6 +1036,7 @@ struct DesignSystemContractTests {
         #expect(nonisolatedShapeWitnesses >= 5, "Anti-false-green: expected >= 5 Usage chart/anatomy files with nonisolated Shape.path(in:)")
         #expect(sendableForEachWitnesses >= 8, "Anti-false-green: expected >= 8 Usage UI files with @Sendable ForEach closures")
 
+        let primitivesSource = try #require(usageSources["UsageAtelierPrimitives.swift"])
         let viewSource = try #require(usageSources["UsageModuleView.swift"])
         let headerControlsSource = try #require(usageSources["UsageRootHeaderControls.swift"])
         let overviewHeroSource = try #require(usageSources["UsageOverviewHeroSection.swift"])
@@ -1065,7 +1067,6 @@ struct DesignSystemContractTests {
         // DisplayLink nonisolated init & LazyVStack virtualization across split attribution/session rows
         let nonisolatedRowTargets: [(file: String, marker: String)] = [
             ("UsageWorkspacesView.swift", "private struct UsageAttributionCompactRowView"),
-            ("UsageWorkspacesView.swift", "private struct UsageWorkspaceRowView"),
             ("UsageSessionsView.swift", "private struct UsageSessionTreeNodeView"),
             ("UsageSessionDetailPageView.swift", "private struct UsageSessionTopStepRowView")
         ]
@@ -1075,6 +1076,29 @@ struct DesignSystemContractTests {
             #expect(block.contains("nonisolated init("), "\(target.marker) in \(target.file) must declare nonisolated init for DisplayLink safety")
         }
 
+        // Shared UsageAtelierInteractiveButton & UsageCompactSegmentedBar must uphold DisplayLink nonisolated init,
+        // visualHeight -> .background -> .overlay -> minHitHeight ordering, focus-ring pairing, and @Sendable ForEach
+        let sharedBtnBlock = try #require(
+            structBlock(named: "internal struct UsageAtelierInteractiveButton", in: primitivesSource),
+            "Missing UsageAtelierInteractiveButton in UsageAtelierPrimitives.swift"
+        )
+        #expect(sharedBtnBlock.contains("nonisolated init("), "UsageAtelierInteractiveButton must declare nonisolated init")
+        let sbfh = try #require(sharedBtnBlock.range(of: ".frame(height: visualHeight)")?.lowerBound)
+        let sbbg = try #require(sharedBtnBlock.range(of: ".background(")?.lowerBound)
+        let sbov = try #require(sharedBtnBlock.range(of: ".overlay(")?.lowerBound)
+        let sbht = try #require(sharedBtnBlock.range(of: ".frame(minHeight: minHitHeight)")?.lowerBound)
+        #expect(sbfh < sbbg && sbbg < sbov && sbov < sbht, "UsageAtelierInteractiveButton must preserve height -> background -> overlay -> minHitHeight order")
+        #expect(sharedBtnBlock.contains("HimalayaPressButtonStyle()"))
+        #expect(sharedBtnBlock.contains(".focusEffectDisabled()"))
+        #expect(sharedBtnBlock.contains("HimalayaFocusRing("))
+        #expect(sharedBtnBlock.contains("accessibilityReduceMotion"))
+
+        let sharedSegBlock = try #require(
+            structBlock(named: "internal struct UsageCompactSegmentedBar", in: primitivesSource),
+            "Missing UsageCompactSegmentedBar in UsageAtelierPrimitives.swift"
+        )
+        #expect(sharedSegBlock.contains("ForEach(options) { @Sendable"), "UsageCompactSegmentedBar must annotate ForEach @Sendable")
+        #expect(sharedSegBlock.contains("UsageAtelierInteractiveButton("), "UsageCompactSegmentedBar must delegate segment buttons to UsageAtelierInteractiveButton")
         // Strict 34pt -> .background -> .overlay -> 44pt modifier ordering + focus ring pairing on split interactive controls
         let interactiveTargets: [(file: String, marker: String)] = [
             ("UsageRootHeaderControls.swift", "internal struct UsagePricingStatusPopoverTrigger"),
@@ -1182,7 +1206,8 @@ struct DesignSystemContractTests {
         #expect(reqTableSource.contains("viewModel.isSearchPending"), "UsageRequestToolbarView must gate search indicator via isSearchPending")
         #expect(sessionDetailSource.contains("usageSessionDetailStepSpeedFirstTokenValue("), "UsageSessionDetailPageView Card 5 must expose B9 speed & TTFT")
         #expect(sessionDetailSource.contains("triggerCopyConfirmation("), "UsageSessionDetailPageView must route copy confirmation through 900ms Hitstop FSM")
-        #expect(reqSheetSource.contains("HimalayaSheetChrome("), "UsageRequestDetailSheet must use unified HimalayaSheetChrome")
+        #expect(reqSheetSource.contains("UsageRequestDetailPageView"), "UsageRequestDetailSheet.swift must host in-page UsageRequestDetailPageView")
+        #expect(reqSheetSource.contains("UsageDetailBreadcrumbBar"), "UsageRequestDetailSheet.swift must render UsageDetailBreadcrumbBar")
         #expect(reqSheetSource.contains("cacheWrite1hUSD"), "UsageRequestDetailSheet must preserve conditional 1h cache write cost row for conservation")
         #expect(reqSheetSource.contains("triggerCopyConfirmation("), "UsageRequestDetailSheet must route copy confirmation through 900ms Hitstop FSM")
         #expect(!viewSource.contains("UsageRefreshIntervalMenuView"), "UsageModuleView must not inline persistent refresh interval controls; configure in Settings")
@@ -2090,8 +2115,12 @@ struct DesignSystemContractTests {
         let usageCoreFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaCore/Usage", isDirectory: true))
         let usageInfraFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaInfra/Usage", isDirectory: true))
         let usageAppFiles = try swiftFilesRecursively(in: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage", isDirectory: true))
+        #expect(
+            usageAppFiles.contains { $0.lastPathComponent == "UsageAtelierPrimitives.swift" },
+            "Anti-false-green: UsageApp scan must include UsageAtelierPrimitives.swift"
+        )
         let allUsageFiles = usageCoreFiles + usageInfraFiles + usageAppFiles
-        #expect(allUsageFiles.count >= 28, "Anti-false-green: expected >= 28 Usage Swift files across Core/Infra/App, got \(allUsageFiles.count)")
+        #expect(allUsageFiles.count >= 29, "Anti-false-green: expected >= 29 Usage Swift files across Core/Infra/App, got \(allUsageFiles.count)")
 
         var emojiViolations: [String] = []
         for fileURL in allUsageFiles {
@@ -2120,24 +2149,43 @@ struct DesignSystemContractTests {
         }
         #expect(emojiViolations.isEmpty, "Usage Atelier zero-Emoji contract violated: \(emojiViolations.prefix(10).joined(separator: ", "))")
 
-        // 2. Usage UI custom controls focus-ring pairing (anti-false-green witness counts)
+        // 2. Usage UI custom controls focus-ring pairing (direct .focusEffectDisabled() + shared UsageAtelierInteractiveButton / UsageCompactSegmentedBar call sites)
+        let primitivesURL = repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage/UsageAtelierPrimitives.swift")
+        let primitivesCode = nonCommentLines(in: try String(contentsOf: primitivesURL, encoding: .utf8)).map(\.text).joined(separator: "\n")
+        #expect(
+            primitivesCode.contains(".focusEffectDisabled()") && primitivesCode.contains("HimalayaFocusRing("),
+            "UsageAtelierPrimitives.swift must pair .focusEffectDisabled() with HimalayaFocusRing("
+        )
+
         var usageFocusDisabledFiles = 0
         var usageFocusDisabledTotal = 0
         var focusViolations: [String] = []
         for fileURL in usageAppFiles {
+            let name = fileURL.lastPathComponent
             let source = try String(contentsOf: fileURL, encoding: .utf8)
             let codeOnly = nonCommentLines(in: source).map(\.text).joined(separator: "\n")
             let disabledCount = codeOnly.components(separatedBy: ".focusEffectDisabled()").count - 1
-            guard disabledCount > 0 else { continue }
-            usageFocusDisabledFiles += 1
-            usageFocusDisabledTotal += disabledCount
-            let ringCount = codeOnly.components(separatedBy: "HimalayaFocusRing(").count - 1
-            if ringCount < disabledCount {
-                focusViolations.append("\(fileURL.lastPathComponent): \(disabledCount) .focusEffectDisabled() vs \(ringCount) HimalayaFocusRing(")
+            if disabledCount > 0 {
+                let ringCount = codeOnly.components(separatedBy: "HimalayaFocusRing(").count - 1
+                if ringCount < disabledCount {
+                    focusViolations.append("\(name): \(disabledCount) .focusEffectDisabled() vs \(ringCount) HimalayaFocusRing(")
+                }
             }
+            let sharedControlSites: Int
+            if name == "UsageAtelierPrimitives.swift" {
+                sharedControlSites = 0
+            } else {
+                let sharedBtnCount = codeOnly.components(separatedBy: "UsageAtelierInteractiveButton(").count - 1
+                let sharedSegCount = codeOnly.components(separatedBy: "UsageCompactSegmentedBar(").count - 1
+                sharedControlSites = sharedBtnCount + sharedSegCount
+            }
+            let totalFileSites = disabledCount + sharedControlSites
+            guard totalFileSites > 0 else { continue }
+            usageFocusDisabledFiles += 1
+            usageFocusDisabledTotal += totalFileSites
         }
         #expect(usageFocusDisabledFiles >= 7, "Anti-false-green: expected >= 7 Usage UI files with custom focusable controls, got \(usageFocusDisabledFiles)")
-        #expect(usageFocusDisabledTotal >= 20, "Anti-false-green: expected >= 20 focusEffectDisabled sites across Usage UI, got \(usageFocusDisabledTotal)")
+        #expect(usageFocusDisabledTotal >= 20, "Anti-false-green: expected >= 20 focus-ring-paired control sites across Usage UI, got \(usageFocusDisabledTotal)")
         #expect(focusViolations.isEmpty, "Usage focus-ring pairing violated: \(focusViolations.joined(separator: "; "))")
 
         // 3. Direct runtime contract checks on UsageExploreGridLayoutMachine, UsageCustomDateDraftMachine,

@@ -11,81 +11,35 @@ import UniformTypeIdentifiers
 
 /// Coalesced user/lifecycle intent queued while single-flight disk hydration is in progress.
 public enum PendingActivationIntent: Sendable, Equatable, Hashable {
-    case automatic
-    case manualRescan
-    case manualRefreshPrices
-    case manualRescanAndAutoPricing
-    case autoScanAndManualRefreshPrices
-    case manualRescanAndManualRefreshPrices
+    case automatic, manualRescan, manualRefreshPrices
+    case manualRescanAndAutoPricing, autoScanAndManualRefreshPrices, manualRescanAndManualRefreshPrices
 
-    private enum ScanAxis: Equatable {
-        case none
-        case automatic
-        case manual
+    private enum ScanAxis: Equatable { case none, automatic, manual }
+    private enum PricingAxis: Equatable { case none, automatic, manualForce }
 
-        func merged(with other: ScanAxis) -> ScanAxis {
-            switch (self, other) {
-            case (.manual, _), (_, .manual): return .manual
-            case (.automatic, _), (_, .automatic): return .automatic
-            case (.none, .none): return .none
-            }
-        }
-    }
-
-    private enum PricingAxis: Equatable {
-        case none
-        case automatic
-        case manualForce
-
-        func merged(with other: PricingAxis) -> PricingAxis {
-            switch (self, other) {
-            case (.manualForce, _), (_, .manualForce): return .manualForce
-            case (.automatic, _), (_, .automatic): return .automatic
-            case (.none, .none): return .none
-            }
-        }
-    }
-
-    private var scanAxis: ScanAxis {
+    private var axes: (scan: ScanAxis, pricing: PricingAxis) {
         switch self {
-        case .automatic, .autoScanAndManualRefreshPrices:
-            return .automatic
-        case .manualRescan, .manualRescanAndAutoPricing, .manualRescanAndManualRefreshPrices:
-            return .manual
-        case .manualRefreshPrices:
-            return .none
-        }
-    }
-
-    private var pricingAxis: PricingAxis {
-        switch self {
-        case .automatic, .manualRescanAndAutoPricing:
-            return .automatic
-        case .manualRefreshPrices, .autoScanAndManualRefreshPrices, .manualRescanAndManualRefreshPrices:
-            return .manualForce
-        case .manualRescan:
-            return .none
+        case .automatic: (.automatic, .automatic)
+        case .manualRescan: (.manual, .none)
+        case .manualRefreshPrices: (.none, .manualForce)
+        case .manualRescanAndAutoPricing: (.manual, .automatic)
+        case .autoScanAndManualRefreshPrices: (.automatic, .manualForce)
+        case .manualRescanAndManualRefreshPrices: (.manual, .manualForce)
         }
     }
 
     public func coalesced(with incoming: PendingActivationIntent) -> PendingActivationIntent {
-        let mergedScan = scanAxis.merged(with: incoming.scanAxis)
-        let mergedPricing = pricingAxis.merged(with: incoming.pricingAxis)
-        switch (mergedScan, mergedPricing) {
-        case (.automatic, .automatic):
-            return .automatic
-        case (.manual, .none):
-            return .manualRescan
-        case (.none, .manualForce):
-            return .manualRefreshPrices
-        case (.manual, .automatic):
-            return .manualRescanAndAutoPricing
-        case (.automatic, .manualForce):
-            return .autoScanAndManualRefreshPrices
-        case (.manual, .manualForce):
-            return .manualRescanAndManualRefreshPrices
-        case (.automatic, .none), (.none, .automatic), (.none, .none):
-            return .automatic
+        let a = axes, b = incoming.axes
+        let scan: ScanAxis = (a.scan == .manual || b.scan == .manual) ? .manual : ((a.scan == .automatic || b.scan == .automatic) ? .automatic : .none)
+        let pricing: PricingAxis = (a.pricing == .manualForce || b.pricing == .manualForce) ? .manualForce : ((a.pricing == .automatic || b.pricing == .automatic) ? .automatic : .none)
+        switch (scan, pricing) {
+        case (.automatic, .automatic): return .automatic
+        case (.manual, .none): return .manualRescan
+        case (.none, .manualForce): return .manualRefreshPrices
+        case (.manual, .automatic): return .manualRescanAndAutoPricing
+        case (.automatic, .manualForce): return .autoScanAndManualRefreshPrices
+        case (.manual, .manualForce): return .manualRescanAndManualRefreshPrices
+        default: return .automatic
         }
     }
 }
@@ -105,102 +59,44 @@ public enum UsageScopeFilterChipKind: Sendable, Equatable, Hashable {
 }
 
 public struct UsageScopeFilterChipSnapshot: Identifiable, Sendable, Equatable, Hashable {
-    public let id: String
+    public let id, label: String
     public let kind: UsageScopeFilterChipKind
-    public let label: String
-
-    public nonisolated init(id: String, kind: UsageScopeFilterChipKind, label: String) {
-        self.id = id
-        self.kind = kind
-        self.label = label
-    }
 }
 
 public struct UsageHistoricalRhythmCellReadout: Sendable, Equatable {
-    public let id: String
-    public let col: Int
-    public let row: Int
-    public let primaryTitle: String
-    public let detailLine: String
-    public let copySummary: String
-    public let isActive: Bool
-    public let isInSelectedWindow: Bool
-    public let isUnpricedOnly: Bool
+    public let id, primaryTitle, detailLine, copySummary: String
+    public let col, row: Int
+    public let isActive, isInSelectedWindow, isUnpricedOnly: Bool
     public let drillFilter: UsageHeatmapDrillFilter
-
-    public nonisolated init(
-        id: String,
-        col: Int,
-        row: Int,
-        primaryTitle: String,
-        detailLine: String,
-        copySummary: String,
-        isActive: Bool,
-        isInSelectedWindow: Bool,
-        isUnpricedOnly: Bool,
-        drillFilter: UsageHeatmapDrillFilter
-    ) {
-        self.id = id
-        self.col = col
-        self.row = row
-        self.primaryTitle = primaryTitle
-        self.detailLine = detailLine
-        self.copySummary = copySummary
-        self.isActive = isActive
-        self.isInSelectedWindow = isInSelectedWindow
-        self.isUnpricedOnly = isUnpricedOnly
-        self.drillFilter = drillFilter
-    }
 }
 
 /// Pre-bucketed immutable full-history Activity Rhythm snapshot (7×12 weekday×2h matrix + 12-week calendar)
-/// with metric switching (`.cost` vs `.tokens`), amber unpriced coordinates, and O(1) drill lookup (C3/B4).
+/// with metric switching (`.cost` vs `.tokens`), amber unpriced coordinates, precomputed unpriced metadata, and O(1) drill lookup.
 public struct UsageHistoricalRhythmViewSnapshot: Sendable, Equatable {
     public static let pairMatrixColumnCount: Int = 12
     public static let calendarWeekCount: Int = 12
     public static let weekdayRowCount: Int = 7
 
     public let metric: UsageHeatmapMetric
-
-    // 7x12 matrix (cols=12 two-hour pairs 0..11, rows=7 weekdays Mon=0...Sun=6)
-    public let matrixEmpty: [UsageHeatmapGridCoord]
-    public let matrixOutsideWindowEmpty: [UsageHeatmapGridCoord]
-    public let matrixBucket1: [UsageHeatmapGridCoord]
-    public let matrixBucket2: [UsageHeatmapGridCoord]
-    public let matrixBucket3: [UsageHeatmapGridCoord]
-    public let matrixBucket4: [UsageHeatmapGridCoord]
-    public let matrixUnpricedAmber: [UsageHeatmapGridCoord]
+    public let matrixEmpty, matrixOutsideWindowEmpty, matrixBucket1, matrixBucket2, matrixBucket3, matrixBucket4, matrixUnpricedAmber, matrixPartialAmberCoords: [UsageHeatmapGridCoord]
     public let matrixReadoutsByID: [String: UsageHistoricalRhythmCellReadout]
-    public let matrixReadoutGrid: [UsageHistoricalRhythmCellReadout?] // 7 * 12 = 84 O(1) index `[row * 12 + col]`
+    public let matrixReadoutGrid: [UsageHistoricalRhythmCellReadout?]
     public let matrixSummaryText: String?
+    public let matrixUnpricedCountByID: [String: Int]
 
-    // 12-week calendar (cols=12 weeks 0...11, rows=7 weekdays Mon=0...Sun=6)
-    public let calendarEmpty: [UsageHeatmapGridCoord]
-    public let calendarOutsideWindowEmpty: [UsageHeatmapGridCoord]
-    public let calendarBucket1: [UsageHeatmapGridCoord]
-    public let calendarBucket2: [UsageHeatmapGridCoord]
-    public let calendarBucket3: [UsageHeatmapGridCoord]
-    public let calendarBucket4: [UsageHeatmapGridCoord]
-    public let calendarUnpricedAmber: [UsageHeatmapGridCoord]
+    public let calendarEmpty, calendarOutsideWindowEmpty, calendarBucket1, calendarBucket2, calendarBucket3, calendarBucket4, calendarUnpricedAmber, calendarPartialAmberCoords: [UsageHeatmapGridCoord]
     public let calendarReadoutsByID: [String: UsageHistoricalRhythmCellReadout]
-    public let calendarReadoutGrid: [UsageHistoricalRhythmCellReadout?] // 12 * 7 = 84 O(1) index `[col * 7 + row]`
+    public let calendarReadoutGrid: [UsageHistoricalRhythmCellReadout?]
     public let calendarActiveDays: Int
-    public let calendarSummaryText: String
-    public let calendarStartLabel: String
-    public let calendarMidLabel: String
-    public let calendarEndLabel: String
+    public let calendarSummaryText, calendarStartLabel, calendarMidLabel, calendarEndLabel: String
+    public let calendarUnpricedCountByID: [String: Int]
 
-    // Rolling 5h local burn rate & C4 cost isolation
     public let burnRateState: UsageBurnRateState
     public let burnRateDetail: UsageBurnRateDetail
-    public let hasPricedData: Bool
-    public let hasAnyTimestampedData: Bool
+    public let hasPricedData, hasAnyTimestampedData: Bool
 
     public nonisolated func readout(for mode: UsageActivityViewMode, id: String) -> UsageHistoricalRhythmCellReadout? {
-        switch mode {
-        case .weekdayHour: return matrixReadoutsByID[id]
-        case .calendar24Weeks: return calendarReadoutsByID[id]
-        }
+        mode == .weekdayHour ? matrixReadoutsByID[id] : calendarReadoutsByID[id]
     }
 
     public nonisolated func cell(for mode: UsageActivityViewMode, col: Int, row: Int) -> UsageHistoricalRhythmCellReadout? {
@@ -215,608 +111,156 @@ public struct UsageHistoricalRhythmViewSnapshot: Sendable, Equatable {
             return idx < calendarReadoutGrid.count ? calendarReadoutGrid[idx] : nil
         }
     }
-}
 
-public enum UsageCacheTone: Sendable, Equatable {
-    case warm
-    case partial
-    case cold
-    case unavailable
+    public nonisolated func partialAmberCoords(for mode: UsageActivityViewMode) -> [UsageHeatmapGridCoord] {
+        guard metric == .cost else { return [] }
+        return mode == .weekdayHour ? matrixPartialAmberCoords : calendarPartialAmberCoords
+    }
 
-    public static func classify(_ hitRate: Double?) -> UsageCacheTone {
-        guard let hitRate, hitRate.isFinite else {
-            return .unavailable
-        }
-        if hitRate >= 0.70 {
-            return .warm
-        }
-        if hitRate >= 0.10 {
-            return .partial
-        }
-        return .cold
+    public nonisolated func unpricedCountByID(for mode: UsageActivityViewMode) -> [String: Int] {
+        mode == .weekdayHour ? matrixUnpricedCountByID : calendarUnpricedCountByID
     }
 }
 
-public enum UsagePermissionMonitorState: Sendable, Equatable {
-    case inactive
-    case monitoring
+public enum UsageCacheTone: Sendable, Equatable {
+    case warm, partial, cold, unavailable
+    public static func classify(_ hitRate: Double?) -> UsageCacheTone {
+        guard let hitRate, hitRate.isFinite else { return .unavailable }
+        if hitRate >= 0.70 { return .warm }
+        return hitRate >= 0.10 ? .partial : .cold
+    }
 }
 
-public enum UsageAutoRefreshState: Sendable, Equatable {
-    case stopped
-    case running(intervalSeconds: Int, generation: UInt64)
-}
-
+public enum UsagePermissionMonitorState: Sendable, Equatable { case inactive, monitoring }
+public enum UsageAutoRefreshState: Sendable, Equatable { case stopped; case running(intervalSeconds: Int, generation: UInt64) }
 public enum UsageRequestQueryState: Sendable, Equatable {
     case synchronized
     case deferred(resetScroll: Bool)
     case filtering(generation: UInt64, resetScroll: Bool)
-
-    public var isFiltering: Bool {
-        if case .filtering = self {
-            return true
-        }
-        return false
-    }
+    public var isFiltering: Bool { if case .filtering = self { return true }; return false }
 }
 
 public struct UsageTrendPointSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let axisLabel: String
-    public let tooltipLabel: String
+    public let id, axisLabel, tooltipLabel, formattedValue, secondaryDetail: String
     public let value: Double
-    public let hasData: Bool
-    public let requestCount: Int
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
-    public let longContextRequestCount: Int
-    public let isAlert: Bool
-    public let formattedValue: String
-    public let secondaryDetail: String
-
-    public nonisolated var hasUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
-
-    public nonisolated var isCompletelyUnpriced: Bool {
-        requestCount > 0 && pricedRequestCount == 0
-    }
-
-    public nonisolated init(
-        id: String,
-        axisLabel: String,
-        tooltipLabel: String,
-        value: Double,
-        hasData: Bool,
-        requestCount: Int,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0,
-        longContextRequestCount: Int = 0,
-        isAlert: Bool = false,
-        formattedValue: String,
-        secondaryDetail: String
-    ) {
-        self.id = id
-        self.axisLabel = axisLabel
-        self.tooltipLabel = tooltipLabel
-        self.value = value
-        self.hasData = hasData
-        self.requestCount = requestCount
-        self.pricedRequestCount = max(0, pricedRequestCount)
-        self.unpricedRequestCount = max(0, unpricedRequestCount)
-        self.longContextRequestCount = max(0, longContextRequestCount)
-        self.isAlert = isAlert
-        self.formattedValue = formattedValue
-        self.secondaryDetail = secondaryDetail
-    }
+    public let hasData, isAlert: Bool
+    public let requestCount, pricedRequestCount, unpricedRequestCount, longContextRequestCount: Int
+    public nonisolated var hasUnpricedTurns: Bool { unpricedRequestCount > 0 }
+    public nonisolated var isCompletelyUnpriced: Bool { requestCount > 0 && pricedRequestCount == 0 }
 }
 
 public struct UsageTrendSeriesSnapshot: Sendable, Equatable {
     public let points: [UsageTrendPointSnapshot]
-    public let yMin: Double
-    public let yMax: Double
+    public let yMin, yMax: Double
     public let yTickLabels: [String]
-    public let isHourly: Bool
+    public let isHourly, hasAnyData, hasAlertBuckets, hasUnpricedBuckets: Bool
     public let metric: UsageOverviewMetric
-    public let hasAnyData: Bool
-    public let hasAlertBuckets: Bool
-    public let hasUnpricedBuckets: Bool
-
-    public nonisolated init(
-        points: [UsageTrendPointSnapshot],
-        yMin: Double,
-        yMax: Double,
-        yTickLabels: [String],
-        isHourly: Bool,
-        metric: UsageOverviewMetric,
-        hasAnyData: Bool,
-        hasAlertBuckets: Bool = false,
-        hasUnpricedBuckets: Bool = false
-    ) {
-        self.points = points
-        self.yMin = yMin
-        self.yMax = yMax
-        self.yTickLabels = yTickLabels
-        self.isHourly = isHourly
-        self.metric = metric
-        self.hasAnyData = hasAnyData
-        self.hasAlertBuckets = hasAlertBuckets
-        self.hasUnpricedBuckets = hasUnpricedBuckets
-    }
 }
 
 public struct UsageRequestModelFilterOption: Identifiable, Sendable, Equatable, Hashable {
     public var id: String { canonicalFamilyID }
-    public let canonicalFamilyID: String
-    public let displayName: String
+    public let canonicalFamilyID, displayName: String
     public let requestCount: Int
-
-    public nonisolated init(canonicalFamilyID: String, displayName: String, requestCount: Int) {
-        self.canonicalFamilyID = canonicalFamilyID
-        self.displayName = displayName
-        self.requestCount = requestCount
-    }
 }
 
-private enum UsageTriggerOrigin: Sendable, Equatable {
-    case none
-    case automatic
-    case manual
-}
+private enum UsageTriggerOrigin: Sendable, Equatable { case none, automatic, manual }
 
 // MARK: - Pre-Formatted Pure-Value Row Snapshots (DisplayLink-Safe & Memoized)
 
-public struct UsageRateLineSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let label: String
-    public let value: String
-
-    public nonisolated init(id: String? = nil, label: String, value: String) {
-        self.id = id ?? label
-        self.label = label
-        self.value = value
-    }
-}
-
-public struct UsageModelDetailSnapshot: Sendable, Equatable {
-    public let displayName: String
-    public let canonicalFamilyID: String
-    public let sourceLabel: String
-    public let sourceValue: String
-    public let unitRatesHeader: String
-    public let rateLines: [UsageRateLineSnapshot]
-    public let aboveTierLabel: String?
-    public let aboveTierValue: String?
-    public let unpricedHint: String?
-    public let telemetryHeader: String
-    public let requestsLabel: String
-    public let requestsValue: String
-    public let inputLabel: String
-    public let inputValue: String
-    public let outputLabel: String
-    public let outputValue: String
-    public let thinkingLabel: String?
-    public let thinkingValue: String?
-    public let cacheReadLabel: String
-    public let cacheReadValue: String
-    public let cacheWriteLabel: String?
-    public let cacheWriteValue: String?
-    public let decodeSpeedLabel: String
-    public let decodeSpeedValue: String
-    public let e2eSpeedLabel: String
-    public let e2eSpeedValue: String
-    public let ttftLabel: String
-    public let ttftValue: String
-
-    public init(
-        displayName: String,
-        canonicalFamilyID: String,
-        sourceLabel: String,
-        sourceValue: String,
-        unitRatesHeader: String,
-        rateLines: [UsageRateLineSnapshot],
-        aboveTierLabel: String?,
-        aboveTierValue: String?,
-        unpricedHint: String?,
-        telemetryHeader: String,
-        requestsLabel: String,
-        requestsValue: String,
-        inputLabel: String,
-        inputValue: String,
-        outputLabel: String,
-        outputValue: String,
-        thinkingLabel: String?,
-        thinkingValue: String?,
-        cacheReadLabel: String,
-        cacheReadValue: String,
-        cacheWriteLabel: String?,
-        cacheWriteValue: String?,
-        decodeSpeedLabel: String,
-        decodeSpeedValue: String,
-        e2eSpeedLabel: String,
-        e2eSpeedValue: String,
-        ttftLabel: String,
-        ttftValue: String
-    ) {
-        self.displayName = displayName
-        self.canonicalFamilyID = canonicalFamilyID
-        self.sourceLabel = sourceLabel
-        self.sourceValue = sourceValue
-        self.unitRatesHeader = unitRatesHeader
-        self.rateLines = rateLines
-        self.aboveTierLabel = aboveTierLabel
-        self.aboveTierValue = aboveTierValue
-        self.unpricedHint = unpricedHint
-        self.telemetryHeader = telemetryHeader
-        self.requestsLabel = requestsLabel
-        self.requestsValue = requestsValue
-        self.inputLabel = inputLabel
-        self.inputValue = inputValue
-        self.outputLabel = outputLabel
-        self.outputValue = outputValue
-        self.thinkingLabel = thinkingLabel
-        self.thinkingValue = thinkingValue
-        self.cacheReadLabel = cacheReadLabel
-        self.cacheReadValue = cacheReadValue
-        self.cacheWriteLabel = cacheWriteLabel
-        self.cacheWriteValue = cacheWriteValue
-        self.decodeSpeedLabel = decodeSpeedLabel
-        self.decodeSpeedValue = decodeSpeedValue
-        self.e2eSpeedLabel = e2eSpeedLabel
-        self.e2eSpeedValue = e2eSpeedValue
-        self.ttftLabel = ttftLabel
-        self.ttftValue = ttftValue
-    }
-}
-
 public struct UsageModelRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let displayName: String
-    public let requestsSubtitle: String
-    public let isUnpriced: Bool
-    public let unpricedShortLabel: String
-    public let hasHistoricalRateBadge: Bool
-    public let estimatedSpeedText: String
-    public let isPrimarySpeedBufferedFallback: Bool
-    public let speedTooltip: String
-    public let ttftText: String
-    public let ccSwitchTTFTText: String
-    public let cacheHitText: String
-    public let cacheFillFraction: Double?
-    public let cacheTone: UsageCacheTone
-    public let totalTokensText: String
-    public let tokenBreakdownText: String
-    public let costText: String
-    public let provenanceShortText: String
-    public let showTopDivider: Bool
-    public let detail: UsageModelDetailSnapshot
-
-    public init(
-        id: String,
-        displayName: String,
-        requestsSubtitle: String,
-        isUnpriced: Bool,
-        unpricedShortLabel: String,
-        hasHistoricalRateBadge: Bool,
-        decodeSpeedText: String = "—",
-        estimatedSpeedText: String = "—",
-        isPrimarySpeedBufferedFallback: Bool = false,
-        speedTooltip: String = "",
-        ttftText: String,
-        ccSwitchTTFTText: String = "—",
-        cacheHitText: String,
-        cacheFillFraction: Double?,
-        cacheTone: UsageCacheTone,
-        totalTokensText: String,
-        tokenBreakdownText: String,
-        costText: String,
-        provenanceShortText: String,
-        showTopDivider: Bool,
-        detail: UsageModelDetailSnapshot
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.requestsSubtitle = requestsSubtitle
-        self.isUnpriced = isUnpriced
-        self.unpricedShortLabel = unpricedShortLabel
-        self.hasHistoricalRateBadge = hasHistoricalRateBadge
-        _ = decodeSpeedText
-        self.estimatedSpeedText = estimatedSpeedText
-        self.isPrimarySpeedBufferedFallback = isPrimarySpeedBufferedFallback
-        self.speedTooltip = speedTooltip
-        self.ttftText = ttftText
-        self.ccSwitchTTFTText = ccSwitchTTFTText
-        self.cacheHitText = cacheHitText
-        self.cacheFillFraction = cacheFillFraction
-        self.cacheTone = cacheTone
-        self.totalTokensText = totalTokensText
-        self.tokenBreakdownText = tokenBreakdownText
-        self.costText = costText
-        self.provenanceShortText = provenanceShortText
-        self.showTopDivider = showTopDivider
-        self.detail = detail
-    }
+    public let id, displayName, requestsSubtitle, estimatedSpeedText, cacheHitText, costText: String
+    public let isUnpriced, showTopDivider: Bool
 }
 
-/// Compact scalar projection for the 4-metric hero strip & FinOps ledger so SwiftUI never diffs or retains
-/// `UsageAggregateSnapshot.requests` (up to 100k+ records) when evaluating hero strip updates.
+/// Compact scalar projection for the 4-metric hero strip & FinOps ledger so SwiftUI never diffs or retains `requests`.
 public struct UsageHeroMetricSnapshot: Sendable, Equatable {
     public let totalCostUSD: Decimal
-    public let totalRequests: Int
-    public let pricedRequests: Int
-    public let unpricedRequests: Int
-    public let totalTokens: Int64
-    public let totalInputTokens: Int64
-    public let totalOutputTokens: Int64
-    public let totalCacheReadTokens: Int64
-    public let totalCacheWriteTokens: Int64
-    public let overallCacheHitRate: Double?
-    public let weightedDecodeTokensPerSecond: Double?
-    public let weightedEstimatedTokensPerSecond: Double?
-    public let medianTTFTMs: Double?
+    public let totalRequests, pricedRequests, unpricedRequests, sessionCount: Int
+    public let totalTokens, totalInputTokens, totalOutputTokens, totalCacheReadTokens, totalCacheWriteTokens: Int64
+    public let overallCacheHitRate, weightedDecodeTokensPerSecond, weightedEstimatedTokensPerSecond, medianTTFTMs: Double?
     public let finOps: UsageFinOpsSummary
-    public let sessionCount: Int
     public let pricingCoverage: UsagePricingCoverageState
     public let metadataAvailability: UsageMetadataAvailability
 
-    public var hasUnpricedTurns: Bool {
-        unpricedRequests > 0
-    }
-
-    public var hasPricedData: Bool {
-        pricingCoverage.hasPricedData
-    }
-
-    public var hasConversationMetadata: Bool {
-        if case .available = metadataAvailability { return true }
-        return false
-    }
-
-    public nonisolated init(
-        totalCostUSD: Decimal,
-        totalRequests: Int,
-        pricedRequests: Int,
-        unpricedRequests: Int,
-        totalTokens: Int64,
-        totalInputTokens: Int64,
-        totalOutputTokens: Int64,
-        totalCacheReadTokens: Int64,
-        totalCacheWriteTokens: Int64,
-        overallCacheHitRate: Double?,
-        weightedDecodeTokensPerSecond: Double?,
-        weightedEstimatedTokensPerSecond: Double?,
-        medianTTFTMs: Double?,
-        finOps: UsageFinOpsSummary,
-        sessionCount: Int,
-        pricingCoverage: UsagePricingCoverageState,
-        metadataAvailability: UsageMetadataAvailability
-    ) {
-        self.totalCostUSD = totalCostUSD
-        self.totalRequests = totalRequests
-        self.pricedRequests = pricedRequests
-        self.unpricedRequests = unpricedRequests
-        self.totalTokens = totalTokens
-        self.totalInputTokens = totalInputTokens
-        self.totalOutputTokens = totalOutputTokens
-        self.totalCacheReadTokens = totalCacheReadTokens
-        self.totalCacheWriteTokens = totalCacheWriteTokens
-        self.overallCacheHitRate = overallCacheHitRate
-        self.weightedDecodeTokensPerSecond = weightedDecodeTokensPerSecond
-        self.weightedEstimatedTokensPerSecond = weightedEstimatedTokensPerSecond
-        self.medianTTFTMs = medianTTFTMs
-        self.finOps = finOps
-        self.sessionCount = sessionCount
-        self.pricingCoverage = pricingCoverage
-        self.metadataAvailability = metadataAvailability
-    }
+    public var hasUnpricedTurns: Bool { unpricedRequests > 0 }
+    public var hasPricedData: Bool { pricingCoverage.hasPricedData }
+    public var hasConversationMetadata: Bool { if case .available = metadataAvailability { return true }; return false }
 
     public nonisolated init(from snapshot: UsageAggregateSnapshot) {
-        self.totalCostUSD = snapshot.totalCostUSD
-        self.totalRequests = snapshot.totalRequests
-        self.pricedRequests = snapshot.pricedRequests
-        self.unpricedRequests = snapshot.unpricedRequests
-        self.totalTokens = snapshot.totalTokens
-        self.totalInputTokens = snapshot.totalInputTokens
-        self.totalOutputTokens = snapshot.totalOutputTokens
-        self.totalCacheReadTokens = snapshot.totalCacheReadTokens
-        self.totalCacheWriteTokens = snapshot.totalCacheWriteTokens
-        self.overallCacheHitRate = snapshot.overallCacheHitRate
+        self.totalCostUSD = snapshot.totalCostUSD; self.totalRequests = snapshot.totalRequests
+        self.pricedRequests = snapshot.pricedRequests; self.unpricedRequests = snapshot.unpricedRequests
+        self.totalTokens = snapshot.totalTokens; self.totalInputTokens = snapshot.totalInputTokens
+        self.totalOutputTokens = snapshot.totalOutputTokens; self.totalCacheReadTokens = snapshot.totalCacheReadTokens
+        self.totalCacheWriteTokens = snapshot.totalCacheWriteTokens; self.overallCacheHitRate = snapshot.overallCacheHitRate
         self.weightedDecodeTokensPerSecond = snapshot.weightedDecodeTokensPerSecond
         self.weightedEstimatedTokensPerSecond = snapshot.weightedEstimatedTokensPerSecond
-        self.medianTTFTMs = snapshot.medianTTFTMs
-        self.finOps = snapshot.finOps
-        self.sessionCount = snapshot.sessionTrees.count
-        self.pricingCoverage = snapshot.pricingCoverage
+        self.medianTTFTMs = snapshot.medianTTFTMs; self.finOps = snapshot.finOps
+        self.sessionCount = snapshot.sessionTrees.count; self.pricingCoverage = snapshot.pricingCoverage
         self.metadataAvailability = snapshot.metadataAvailability
     }
+
+    internal nonisolated init(
+        totalCostUSD: Decimal, totalRequests: Int, pricedRequests: Int, unpricedRequests: Int,
+        totalTokens: Int64, totalInputTokens: Int64, totalOutputTokens: Int64,
+        totalCacheReadTokens: Int64, totalCacheWriteTokens: Int64, overallCacheHitRate: Double?,
+        pricingCoverage: UsagePricingCoverageState, base: UsageHeroMetricSnapshot
+    ) {
+        self.totalCostUSD = totalCostUSD; self.totalRequests = totalRequests
+        self.pricedRequests = pricedRequests; self.unpricedRequests = unpricedRequests
+        self.totalTokens = totalTokens; self.totalInputTokens = totalInputTokens
+        self.totalOutputTokens = totalOutputTokens; self.totalCacheReadTokens = totalCacheReadTokens
+        self.totalCacheWriteTokens = totalCacheWriteTokens; self.overallCacheHitRate = overallCacheHitRate
+        self.weightedDecodeTokensPerSecond = base.weightedDecodeTokensPerSecond
+        self.weightedEstimatedTokensPerSecond = base.weightedEstimatedTokensPerSecond
+        self.medianTTFTMs = base.medianTTFTMs; self.finOps = base.finOps
+        self.sessionCount = base.sessionCount; self.pricingCoverage = pricingCoverage
+        self.metadataAvailability = base.metadataAvailability
+    }
 }
 
-// MARK: - Usage P1 Precomputed Immutable Row Snapshots (Zero Formatting / Zero NSDecimalNumber in SwiftUI Body)
-
-public enum UsageSignedValueTone: Sendable, Equatable, Hashable {
-    case positive
-    case negative
-    case neutral
-    case unavailable
-}
+public enum UsageSignedValueTone: Sendable, Equatable, Hashable { case positive, negative, neutral, unavailable }
 
 public struct UsageWorkspaceRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let workspaceID: String
-    public let displayTitle: String
+    public var id: String { workspaceID }
+    public let workspaceID, displayTitle, sessionCountText, requestCountText, costText, sharePctText, savingsText: String
     public let canonicalPath: String?
-    public let isUnassigned: Bool
-    public let sessionCountText: String
-    public let requestCountText: String
+    public let isUnassigned, showTopDivider: Bool
     public let longContextRequestCount: Int
-    public let costText: String
-    public let sharePctText: String
     public let clampedShare: Double
-    public let savingsText: String
     public let savingsTone: UsageSignedValueTone
-    public let showTopDivider: Bool
-
-    public nonisolated init(
-        workspaceID: String,
-        displayTitle: String,
-        canonicalPath: String?,
-        isUnassigned: Bool,
-        sessionCountText: String,
-        requestCountText: String = "0",
-        longContextRequestCount: Int = 0,
-        costText: String,
-        sharePctText: String,
-        clampedShare: Double,
-        savingsText: String,
-        savingsTone: UsageSignedValueTone,
-        showTopDivider: Bool
-    ) {
-        self.id = workspaceID
-        self.workspaceID = workspaceID
-        self.displayTitle = displayTitle
-        self.canonicalPath = canonicalPath
-        self.isUnassigned = isUnassigned
-        self.sessionCountText = sessionCountText
-        self.requestCountText = requestCountText
-        self.longContextRequestCount = max(0, longContextRequestCount)
-        self.costText = costText
-        self.sharePctText = sharePctText
-        self.clampedShare = clampedShare
-        self.savingsText = savingsText
-        self.savingsTone = savingsTone
-        self.showTopDivider = showTopDivider
-    }
 }
 
 public struct UsageSubagentRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let agentName: String
+    public let id, agentName, requestCountText, totalTokensText, costText: String
     public let clampedIndentLevel: Int
-    public let requestCountText: String
-    public let totalTokensText: String
-    public let costText: String
     public let costShareFraction: Double
-
-    public nonisolated init(
-        id: String,
-        agentName: String,
-        clampedIndentLevel: Int,
-        requestCountText: String,
-        totalTokensText: String,
-        costText: String,
-        costShareFraction: Double
-    ) {
-        self.id = id
-        self.agentName = agentName
-        self.clampedIndentLevel = clampedIndentLevel
-        self.requestCountText = requestCountText
-        self.totalTokensText = totalTokensText
-        self.costText = costText
-        self.costShareFraction = costShareFraction
-    }
 }
 
 public struct UsageSessionRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let rootConversationID: String
-    public let title: String
-    public let subtitle: String
+    public var id: String { rootConversationID }
+    public let rootConversationID, title, subtitle, requestCountText, totalTokensText, costText, amplificationText: String
     public let longContextRequestCount: Int
-    public let longContextHelpText: String?
-    public let canExpand: Bool
-    public let requestCountText: String
-    public let totalTokensText: String
-    public let costText: String
-    public let amplificationText: String
-    public let hasAmplification: Bool
-    public let showTopDivider: Bool
+    public let longContextHelpText, viewAllSubagentsLabel: String?
+    public let canExpand, hasAmplification, showTopDivider: Bool
     public let inlineSubagents: [UsageSubagentRowSnapshot]
-    public let viewAllSubagentsLabel: String?
-
-    public nonisolated init(
-        rootConversationID: String,
-        title: String,
-        subtitle: String,
-        longContextRequestCount: Int,
-        longContextHelpText: String?,
-        canExpand: Bool,
-        requestCountText: String,
-        totalTokensText: String,
-        costText: String,
-        amplificationText: String,
-        hasAmplification: Bool,
-        showTopDivider: Bool,
-        inlineSubagents: [UsageSubagentRowSnapshot],
-        viewAllSubagentsLabel: String?
-    ) {
-        self.id = rootConversationID
-        self.rootConversationID = rootConversationID
-        self.title = title
-        self.subtitle = subtitle
-        self.longContextRequestCount = longContextRequestCount
-        self.longContextHelpText = longContextHelpText
-        self.canExpand = canExpand
-        self.requestCountText = requestCountText
-        self.totalTokensText = totalTokensText
-        self.costText = costText
-        self.amplificationText = amplificationText
-        self.hasAmplification = hasAmplification
-        self.showTopDivider = showTopDivider
-        self.inlineSubagents = inlineSubagents
-        self.viewAllSubagentsLabel = viewAllSubagentsLabel
-    }
 }
 
 public struct UsageSessionsViewSnapshot: Sendable, Equatable {
     public let summary: UsageSessionsSummarySnapshot
     public let rows: [UsageSessionRowSnapshot]
-
-    public nonisolated init(summary: UsageSessionsSummarySnapshot, rows: [UsageSessionRowSnapshot]) {
-        self.summary = summary
-        self.rows = rows
-    }
 }
 
 // MARK: - Usage Cost Anatomy, Top Driver & Full-Width In-Page Session Detail Snapshots
 
 public enum UsageCostAnatomyBucketKind: String, Sendable, Equatable, Hashable, CaseIterable {
-    case outputAndThinking
-    case cacheWrite
-    case freshInput
-    case cacheRead
+    case outputAndThinking, cacheWrite, freshInput, cacheRead
 }
 
 public struct UsageCostAnatomyBucketSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
+    public var id: String { kind.rawValue }
     public let kind: UsageCostAnatomyBucketKind
-    public let label: String
-    public let costText: String
-    public let sharePctText: String
+    public let label, costText, sharePctText, compactTokensText, exactTokensText, helpText: String
     public let share: Double
-    public let compactTokensText: String
-    public let exactTokensText: String
-    public let helpText: String
-
-    public nonisolated init(
-        kind: UsageCostAnatomyBucketKind,
-        label: String,
-        costText: String,
-        sharePctText: String,
-        share: Double,
-        compactTokensText: String,
-        exactTokensText: String,
-        helpText: String
-    ) {
-        self.id = kind.rawValue
-        self.kind = kind
-        self.label = label
-        self.costText = costText
-        self.sharePctText = sharePctText
-        self.share = share
-        self.compactTokensText = compactTokensText
-        self.exactTokensText = exactTokensText
-        self.helpText = helpText
-    }
 }
 
 public struct UsageOverviewCostAnatomySnapshot: Sendable, Equatable {
@@ -824,530 +268,136 @@ public struct UsageOverviewCostAnatomySnapshot: Sendable, Equatable {
     public let totalTokens: Int64
     public let totalCostText: String
     public let buckets: [UsageCostAnatomyBucketSnapshot]
-    public let segmentShares: [Double]
-
-    public nonisolated init(
-        hasPricedData: Bool,
-        totalTokens: Int64,
-        totalCostText: String,
-        buckets: [UsageCostAnatomyBucketSnapshot]
-    ) {
-        self.hasPricedData = hasPricedData
-        self.totalTokens = totalTokens
-        self.totalCostText = totalCostText
-        self.buckets = buckets
-        self.segmentShares = buckets.map(\.share)
-    }
+    public var segmentShares: [Double] { buckets.map(\.share) }
 }
 
 public struct UsageAttributionTopDriverSnapshot: Sendable, Equatable {
-    public let rootConversationID: String
-    public let title: String
-    public let costText: String
-    public let sharePctText: String
+    public let rootConversationID, title, costText, sharePctText: String
     public let subagentShareNote: String?
     public let hasPricedData: Bool
-
-    public nonisolated init(
-        rootConversationID: String,
-        title: String,
-        costText: String,
-        sharePctText: String,
-        subagentShareNote: String?,
-        hasPricedData: Bool
-    ) {
-        self.rootConversationID = rootConversationID
-        self.title = title
-        self.costText = costText
-        self.sharePctText = sharePctText
-        self.subagentShareNote = subagentShareNote
-        self.hasPricedData = hasPricedData
-    }
 }
 
 public struct UsageSessionDetailKPISnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let label: String
-    public let value: String
+    public let id, label, value: String
     public let subtitle: String?
     public let subtitleTone: UsageSignedValueTone
-
-    public nonisolated init(
-        id: String,
-        label: String,
-        value: String,
-        subtitle: String? = nil,
-        subtitleTone: UsageSignedValueTone = .neutral
-    ) {
-        self.id = id
-        self.label = label
-        self.value = value
-        self.subtitle = subtitle
-        self.subtitleTone = subtitleTone
-    }
 }
 
 public struct UsageSessionModelSliceRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let displayName: String
-    public let effortLabel: String
-    public let isStandardEffort: Bool
-    public let requestCountText: String
-    public let totalTokensText: String
-    public let costText: String
-    public let sharePctText: String
+    public let id, displayName, effortLabel, requestCountText, totalTokensText, costText, sharePctText: String
+    public let isStandardEffort, showTopDivider: Bool
     public let clampedShare: Double
-    public let showTopDivider: Bool
-
-    public nonisolated init(
-        id: String,
-        displayName: String,
-        effortLabel: String,
-        isStandardEffort: Bool,
-        requestCountText: String,
-        totalTokensText: String,
-        costText: String,
-        sharePctText: String,
-        clampedShare: Double,
-        showTopDivider: Bool
-    ) {
-        self.id = id
-        self.displayName = displayName
-        self.effortLabel = effortLabel
-        self.isStandardEffort = isStandardEffort
-        self.requestCountText = requestCountText
-        self.totalTokensText = totalTokensText
-        self.costText = costText
-        self.sharePctText = sharePctText
-        self.clampedShare = clampedShare
-        self.showTopDivider = showTopDivider
-    }
 }
 
 public struct UsageSessionActorChipSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let actorID: String?
-    public let label: String
-    public let costText: String?
+    public let id, label: String
+    public let actorID, costText: String?
     public let isSelected: Bool
-
-    public nonisolated init(
-        id: String,
-        actorID: String?,
-        label: String,
-        costText: String?,
-        isSelected: Bool
-    ) {
-        self.id = id
-        self.actorID = actorID
-        self.label = label
-        self.costText = costText
-        self.isSelected = isSelected
-    }
 }
 
 public struct UsageSessionContextStepSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
+    public let id, actorID: String
     public let idx: Int
-    public let actorID: String
-    public let nx: CGFloat
-    public let ny: CGFloat
-    public let isSubagent: Bool
-    public let usedAboveThreshold: Bool
+    public let nx, ny: CGFloat
+    public let isSubagent, usedAboveThreshold: Bool
     public let step: UsageSessionStepPoint
-
-    public nonisolated init(
-        id: String,
-        idx: Int,
-        actorID: String,
-        nx: CGFloat,
-        ny: CGFloat,
-        isSubagent: Bool,
-        usedAboveThreshold: Bool,
-        step: UsageSessionStepPoint
-    ) {
-        self.id = id
-        self.idx = idx
-        self.actorID = actorID
-        self.nx = nx
-        self.ny = ny
-        self.isSubagent = isSubagent
-        self.usedAboveThreshold = usedAboveThreshold
-        self.step = step
-    }
 }
 
 public struct UsageSessionDetailSubagentRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
-    public let conversationID: String
-    public let agentName: String
+    public var id: String { conversationID }
+    public let conversationID, agentName, requestCountText, peakContextText, costText, sharePctText: String
     public let clampedIndentLevel: Int
-    public let requestCountText: String
-    public let peakContextText: String
-    public let costText: String
-    public let sharePctText: String
     public let costShareFraction: Double
-    public let isSelected: Bool
-    public let showTopDivider: Bool
-
-    public nonisolated init(
-        conversationID: String,
-        agentName: String,
-        clampedIndentLevel: Int,
-        requestCountText: String,
-        peakContextText: String,
-        costText: String,
-        sharePctText: String,
-        costShareFraction: Double,
-        isSelected: Bool,
-        showTopDivider: Bool
-    ) {
-        self.id = conversationID
-        self.conversationID = conversationID
-        self.agentName = agentName
-        self.clampedIndentLevel = clampedIndentLevel
-        self.requestCountText = requestCountText
-        self.peakContextText = peakContextText
-        self.costText = costText
-        self.sharePctText = sharePctText
-        self.costShareFraction = costShareFraction
-        self.isSelected = isSelected
-        self.showTopDivider = showTopDivider
-    }
+    public let isSelected, showTopDivider: Bool
 }
 
 public struct UsageSessionTopStepRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
+    public let id, actorID, actorLabel, modelDisplayName, promptTokensText, outputTokensText, costText, cacheHitText, timestampText: String
+    public let freshInputTokensText, cacheReadTokensText, cacheWriteTokensText, outputDetailTokensText, primarySpeedText, ttftText: String
+    public let effortLabel, thinkingTokensText: String?
     public let stepIndex: Int
-    public let actorID: String
-    public let actorLabel: String
-    public let isSubagent: Bool
-    public let modelDisplayName: String
-    public let effortLabel: String?
-    public let promptTokensText: String
-    public let outputTokensText: String
-    public let costText: String
-    public let cacheHitText: String
-    public let timestampText: String
-    public let usedAboveThreshold: Bool
+    public let isSubagent, usedAboveThreshold, showTopDivider: Bool
     public let miniAnatomy: UsageOverviewCostAnatomySnapshot
-    public let freshInputTokensText: String
-    public let cacheReadTokensText: String
-    public let cacheWriteTokensText: String
-    public let outputDetailTokensText: String
-    public let thinkingTokensText: String?
     public let primaryTokensPerSecond: Double?
     public let ttftMs: Int64?
-    public let primarySpeedText: String
-    public let ttftText: String
     public let step: UsageSessionStepPoint
-    public let showTopDivider: Bool
-
-    public nonisolated init(
-        id: String,
-        stepIndex: Int,
-        actorID: String,
-        actorLabel: String,
-        isSubagent: Bool,
-        modelDisplayName: String,
-        effortLabel: String?,
-        promptTokensText: String,
-        outputTokensText: String,
-        costText: String,
-        cacheHitText: String,
-        timestampText: String,
-        usedAboveThreshold: Bool,
-        miniAnatomy: UsageOverviewCostAnatomySnapshot,
-        freshInputTokensText: String,
-        cacheReadTokensText: String,
-        cacheWriteTokensText: String,
-        outputDetailTokensText: String,
-        thinkingTokensText: String?,
-        primaryTokensPerSecond: Double? = nil,
-        ttftMs: Int64? = nil,
-        primarySpeedText: String = "—",
-        ttftText: String = "—",
-        step: UsageSessionStepPoint,
-        showTopDivider: Bool
-    ) {
-        self.id = id
-        self.stepIndex = stepIndex
-        self.actorID = actorID
-        self.actorLabel = actorLabel
-        self.isSubagent = isSubagent
-        self.modelDisplayName = modelDisplayName
-        self.effortLabel = effortLabel
-        self.promptTokensText = promptTokensText
-        self.outputTokensText = outputTokensText
-        self.costText = costText
-        self.cacheHitText = cacheHitText
-        self.timestampText = timestampText
-        self.usedAboveThreshold = usedAboveThreshold
-        self.miniAnatomy = miniAnatomy
-        self.freshInputTokensText = freshInputTokensText
-        self.cacheReadTokensText = cacheReadTokensText
-        self.cacheWriteTokensText = cacheWriteTokensText
-        self.outputDetailTokensText = outputDetailTokensText
-        self.thinkingTokensText = thinkingTokensText
-        self.primaryTokensPerSecond = primaryTokensPerSecond
-        self.ttftMs = ttftMs
-        self.primarySpeedText = primarySpeedText
-        self.ttftText = ttftText
-        self.step = step
-        self.showTopDivider = showTopDivider
-    }
 }
 
 public struct UsageSessionDetailViewSnapshot: Sendable, Equatable {
-    public let rootConversationID: String
-    public let title: String
-    public let metadataLine: String
-    public let hasPricedData: Bool
+    public let rootConversationID, title, metadataLine: String
+    public let hasPricedData, show200KLine: Bool
     public let kpiItems: [UsageSessionDetailKPISnapshot]
     public let costAnatomy: UsageOverviewCostAnatomySnapshot
     public let anatomyFooterParts: [String]
     public let modelSlices: [UsageSessionModelSliceRowSnapshot]
     public let actorChips: [UsageSessionActorChipSnapshot]
-    public let selectedActorID: String?
-    public let selectedActorLabel: String?
+    public let selectedActorID, selectedActorLabel: String?
     public let contextSteps: [UsageSessionContextStepSnapshot]
     public let maxPromptTokens: Int64
     public let yMaxTokens: Double
-    public let show200KLine: Bool
     public let longContextRequestCount: Int
     public let firstLongContextStepIndex: Int?
     public let subagentRows: [UsageSessionDetailSubagentRowSnapshot]
     public let topStepsSort: UsageSessionTopStepSort
     public let topSteps: [UsageSessionTopStepRowSnapshot]
-
-    public nonisolated init(
-        rootConversationID: String,
-        title: String,
-        metadataLine: String,
-        hasPricedData: Bool,
-        kpiItems: [UsageSessionDetailKPISnapshot],
-        costAnatomy: UsageOverviewCostAnatomySnapshot,
-        anatomyFooterParts: [String],
-        modelSlices: [UsageSessionModelSliceRowSnapshot],
-        actorChips: [UsageSessionActorChipSnapshot],
-        selectedActorID: String?,
-        selectedActorLabel: String?,
-        contextSteps: [UsageSessionContextStepSnapshot],
-        maxPromptTokens: Int64,
-        yMaxTokens: Double,
-        show200KLine: Bool,
-        longContextRequestCount: Int,
-        firstLongContextStepIndex: Int?,
-        subagentRows: [UsageSessionDetailSubagentRowSnapshot],
-        topStepsSort: UsageSessionTopStepSort,
-        topSteps: [UsageSessionTopStepRowSnapshot]
-    ) {
-        self.rootConversationID = rootConversationID
-        self.title = title
-        self.metadataLine = metadataLine
-        self.hasPricedData = hasPricedData
-        self.kpiItems = kpiItems
-        self.costAnatomy = costAnatomy
-        self.anatomyFooterParts = anatomyFooterParts
-        self.modelSlices = modelSlices
-        self.actorChips = actorChips
-        self.selectedActorID = selectedActorID
-        self.selectedActorLabel = selectedActorLabel
-        self.contextSteps = contextSteps
-        self.maxPromptTokens = maxPromptTokens
-        self.yMaxTokens = yMaxTokens
-        self.show200KLine = show200KLine
-        self.longContextRequestCount = longContextRequestCount
-        self.firstLongContextStepIndex = firstLongContextStepIndex
-        self.subagentRows = subagentRows
-        self.topStepsSort = topStepsSort
-        self.topSteps = topSteps
-    }
 }
 
-// MARK: - Usage P2 Precomputed Immutable Row & Activity Heatmap Snapshots
-
 public struct UsageEffortRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
+    public var id: String { tier.rawValue }
     public let tier: UsageEffortTier
-    public let displayTitle: String
-    public let requestCountText: String
-    public let costText: String
-    public let sharePctText: String
+    public let displayTitle, requestCountText, costText, sharePctText, thinkingShareText, savingsText, helpText: String
     public let clampedShare: Double
-    public let thinkingShareText: String
     public let thinkingReportedRequestCount: Int
-    public let savingsText: String
     public let savingsTone: UsageSignedValueTone
-    public let helpText: String
     public let showTopDivider: Bool
-
-    public nonisolated init(
-        tier: UsageEffortTier,
-        displayTitle: String,
-        requestCountText: String,
-        costText: String,
-        sharePctText: String,
-        clampedShare: Double,
-        thinkingShareText: String,
-        thinkingReportedRequestCount: Int = 0,
-        savingsText: String,
-        savingsTone: UsageSignedValueTone,
-        helpText: String,
-        showTopDivider: Bool
-    ) {
-        self.id = tier.rawValue
-        self.tier = tier
-        self.displayTitle = displayTitle
-        self.requestCountText = requestCountText
-        self.costText = costText
-        self.sharePctText = sharePctText
-        self.clampedShare = clampedShare
-        self.thinkingShareText = thinkingShareText
-        self.thinkingReportedRequestCount = max(0, thinkingReportedRequestCount)
-        self.savingsText = savingsText
-        self.savingsTone = savingsTone
-        self.helpText = helpText
-        self.showTopDivider = showTopDivider
-    }
 }
 
 public struct UsageClientSurfaceRowSnapshot: Identifiable, Sendable, Equatable {
-    public let id: String
+    public var id: String { surface.rawValue }
     public let surface: UsageClientSurface
-    public let displayTitle: String
-    public let isUnknown: Bool
-    public let requestCountText: String
-    public let sessionCountText: String
+    public let displayTitle, requestCountText, sessionCountText, costText, sharePctText, savingsText, helpText: String
+    public let isUnknown, showTopDivider: Bool
     public let subagentCount: Int
-    public let costText: String
-    public let sharePctText: String
     public let clampedShare: Double
-    public let savingsText: String
     public let savingsTone: UsageSignedValueTone
-    public let helpText: String
-    public let showTopDivider: Bool
-
-    public nonisolated init(
-        surface: UsageClientSurface,
-        displayTitle: String,
-        isUnknown: Bool,
-        requestCountText: String,
-        sessionCountText: String = "0",
-        subagentCount: Int = 0,
-        costText: String,
-        sharePctText: String,
-        clampedShare: Double,
-        savingsText: String,
-        savingsTone: UsageSignedValueTone,
-        helpText: String,
-        showTopDivider: Bool
-    ) {
-        self.id = surface.rawValue
-        self.surface = surface
-        self.displayTitle = displayTitle
-        self.isUnknown = isUnknown
-        self.requestCountText = requestCountText
-        self.sessionCountText = sessionCountText
-        self.subagentCount = max(0, subagentCount)
-        self.costText = costText
-        self.sharePctText = sharePctText
-        self.clampedShare = clampedShare
-        self.savingsText = savingsText
-        self.savingsTone = savingsTone
-        self.helpText = helpText
-        self.showTopDivider = showTopDivider
-    }
 }
 
 /// Grid coordinate `(col, row)` for zero-`ForEach` nonisolated 5-layer heatmap `Shape` rendering.
 public struct UsageHeatmapGridCoord: Sendable, Equatable, Hashable {
-    public let col: Int
-    public let row: Int
-
-    public nonisolated init(col: Int, row: Int) {
-        self.col = col
-        self.row = row
-    }
+    public let col, row: Int
+    public nonisolated init(col: Int, row: Int) { self.col = col; self.row = row }
 }
 
 public struct UsageActivityCellReadout: Sendable, Equatable {
-    public let id: String
-    public let col: Int
-    public let row: Int
-    public let primaryTitle: String
-    public let detailLine: String
-    public let copySummary: String
-    public let isActive: Bool
-    public let isOutsideWindow: Bool
-
-    public nonisolated init(
-        id: String,
-        col: Int,
-        row: Int,
-        primaryTitle: String,
-        detailLine: String,
-        copySummary: String,
-        isActive: Bool,
-        isOutsideWindow: Bool
-    ) {
-        self.id = id
-        self.col = col
-        self.row = row
-        self.primaryTitle = primaryTitle
-        self.detailLine = detailLine
-        self.copySummary = copySummary
-        self.isActive = isActive
-        self.isOutsideWindow = isOutsideWindow
-    }
+    public let id, primaryTitle, detailLine, copySummary: String
+    public let col, row: Int
+    public let isActive, isOutsideWindow: Bool
 }
 
-/// Pre-bucketed 5-layer geometry + O(1) lookup tables for BOTH `7×24` Weekday×Hour and `24-Week` Calendar heatmaps.
 public struct UsageActivityHeatmapViewSnapshot: Sendable, Equatable {
     public static let matrixColumnCount: Int = 24
     public static let calendarWeekCount: Int = 24
     public static let weekdayRowCount: Int = 7
 
-    // 7x24 matrix (cols=24 hours 0...23, rows=7 weekdays Mon=0...Sun=6)
-    public let matrixOutside: [UsageHeatmapGridCoord]
-    public let matrixEmpty: [UsageHeatmapGridCoord]
-    public let matrixBucket1: [UsageHeatmapGridCoord]
-    public let matrixBucket2: [UsageHeatmapGridCoord]
-    public let matrixBucket3: [UsageHeatmapGridCoord]
-    public let matrixBucket4: [UsageHeatmapGridCoord]
+    public let matrixOutside, matrixEmpty, matrixBucket1, matrixBucket2, matrixBucket3, matrixBucket4: [UsageHeatmapGridCoord]
     public let matrixReadoutsByID: [String: UsageActivityCellReadout]
-    public let matrixReadoutGrid: [UsageActivityCellReadout?] // 7 * 24 = 168 O(1) index `[row * 24 + col]`
+    public let matrixReadoutGrid: [UsageActivityCellReadout?]
     public let matrixActiveCount: Int
     public let matrixSummaryText: String?
 
-    // 24-week calendar (cols=24 weeks 0...23, rows=7 weekdays Mon=0...Sun=6)
-    public let calendarOutside: [UsageHeatmapGridCoord]
-    public let calendarEmpty: [UsageHeatmapGridCoord]
-    public let calendarBucket1: [UsageHeatmapGridCoord]
-    public let calendarBucket2: [UsageHeatmapGridCoord]
-    public let calendarBucket3: [UsageHeatmapGridCoord]
-    public let calendarBucket4: [UsageHeatmapGridCoord]
+    public let calendarOutside, calendarEmpty, calendarBucket1, calendarBucket2, calendarBucket3, calendarBucket4: [UsageHeatmapGridCoord]
     public let calendarReadoutsByID: [String: UsageActivityCellReadout]
-    public let calendarReadoutGrid: [UsageActivityCellReadout?] // 24 * 7 = 168 O(1) index `[col * 7 + row]`
+    public let calendarReadoutGrid: [UsageActivityCellReadout?]
     public let calendarActiveDays: Int
-    public let calendarSummaryText: String
-    public let calendarStartLabel: String
-    public let calendarMidLabel: String
-    public let calendarEndLabel: String
+    public let calendarSummaryText, calendarStartLabel, calendarMidLabel, calendarEndLabel: String
 
-    // Rolling 5h local burn rate
     public let burnRateState: UsageBurnRateState
-    public let hasPricedData: Bool
-    public let hasAnyTimestampedData: Bool
+    public let hasPricedData, hasAnyTimestampedData: Bool
 
     public nonisolated func readout(for mode: UsageActivityViewMode, id: String) -> UsageActivityCellReadout? {
-        switch mode {
-        case .weekdayHour: return matrixReadoutsByID[id]
-        case .calendar24Weeks: return calendarReadoutsByID[id]
-        }
+        mode == .weekdayHour ? matrixReadoutsByID[id] : calendarReadoutsByID[id]
     }
 
-    /// O(1) direct arithmetic lookup from grid `(col, row)` with zero linear scan.
     public nonisolated func cell(for mode: UsageActivityViewMode, col: Int, row: Int) -> UsageActivityCellReadout? {
         switch mode {
         case .weekdayHour:
@@ -1363,483 +413,288 @@ public struct UsageActivityHeatmapViewSnapshot: Sendable, Equatable {
 }
 
 public struct UsageSessionsSummarySnapshot: Sendable, Equatable {
-    public let sessionCount: Int
-    public let totalSubagentCount: Int
+    public let sessionCount, totalSubagentCount: Int
     public let subagentCostShare: Double
     public let medianAmplificationRatio: Double?
     public let hasConversationMetadata: Bool
-
-    public nonisolated init(
-        sessionCount: Int,
-        totalSubagentCount: Int,
-        subagentCostShare: Double,
-        medianAmplificationRatio: Double?,
-        hasConversationMetadata: Bool
-    ) {
-        self.sessionCount = sessionCount
-        self.totalSubagentCount = totalSubagentCount
-        self.subagentCostShare = subagentCostShare
-        self.medianAmplificationRatio = medianAmplificationRatio
-        self.hasConversationMetadata = hasConversationMetadata
-    }
 }
 
-public enum UsageScatterDotLayer: Sendable, Equatable {
-    case normal
-    case amberOutlier
-    case redOutlier
-}
+public enum UsageScatterDotLayer: Sendable, Equatable { case normal, amberOutlier, redOutlier }
 
 public struct UsageScatterDotGeometry: Sendable, Equatable {
-    public let nx: CGFloat
-    public let ny: CGFloat
-    public let diameter: CGFloat
-
-    public nonisolated init(nx: CGFloat, ny: CGFloat, diameter: CGFloat) {
-        self.nx = nx
-        self.ny = ny
-        self.diameter = diameter
-    }
+    public let nx, ny, diameter: CGFloat
+    public nonisolated init(nx: CGFloat, ny: CGFloat, diameter: CGFloat) { self.nx = nx; self.ny = ny; self.diameter = diameter }
 }
 
 public struct UsageScatterAxisTick: Identifiable, Sendable, Equatable {
-    public let id: Int
+    public var id: Int { power10 }
     public let power10: Int
     public let t: CGFloat
     public let label: String
-
-    public nonisolated init(power10: Int, t: CGFloat, label: String) {
-        self.id = power10
-        self.power10 = power10
-        self.t = t
-        self.label = label
-    }
 }
 
 public struct UsageScatterIsoCostLine: Identifiable, Sendable, Equatable {
-    public let id: Double
+    public var id: Double { ratePerMillion }
     public let ratePerMillion: Double
     public let label: String
-    public let nx1: CGFloat
-    public let ny1: CGFloat
-    public let nx2: CGFloat
-    public let ny2: CGFloat
+    public let nx1, ny1, nx2, ny2: CGFloat
     public let exitsTop: Bool
 
     public nonisolated init(
-        ratePerMillion: Double,
-        label: String,
-        nx1: CGFloat,
-        ny1: CGFloat,
-        nx2: CGFloat,
-        ny2: CGFloat,
-        exitsTop: Bool
+        ratePerMillion: Double, label: String, nx1: CGFloat, ny1: CGFloat,
+        nx2: CGFloat, ny2: CGFloat, exitsTop: Bool
     ) {
-        self.id = ratePerMillion
-        self.ratePerMillion = ratePerMillion
-        self.label = label
-        self.nx1 = nx1
-        self.ny1 = ny1
-        self.nx2 = nx2
-        self.ny2 = ny2
-        self.exitsTop = exitsTop
+        self.ratePerMillion = ratePerMillion; self.label = label
+        self.nx1 = nx1; self.ny1 = ny1; self.nx2 = nx2; self.ny2 = ny2; self.exitsTop = exitsTop
     }
 }
 
 public struct UsageScatterRenderedPoint: Identifiable, Sendable, Equatable {
-    public let id: String
+    public var id: String { point.id }
     public let point: UsageScatterPoint
-    public let nx: CGFloat
-    public let ny: CGFloat
-    public let diameter: CGFloat
+    public let nx, ny, diameter: CGFloat
     public let layer: UsageScatterDotLayer
-
-    public nonisolated init(
-        point: UsageScatterPoint,
-        nx: CGFloat,
-        ny: CGFloat,
-        diameter: CGFloat,
-        layer: UsageScatterDotLayer
-    ) {
-        self.id = point.id
-        self.point = point
-        self.nx = nx
-        self.ny = ny
-        self.diameter = diameter
-        self.layer = layer
-    }
 }
 
-/// Precomputed double-log (`log10`) scatter plot geometry, iso-cost reference lines, 3-layer dot arrays,
-/// and X-sorted binary-search hit index cached by `(rowDataRevision, granularity)` on `UsageViewModel`.
+/// Precomputed double-log (`log10`) scatter plot geometry, iso-cost reference lines, C9 pre-bucketed 3-layer dot arrays,
+/// and X-sorted binary-search hit index cached by `(rowDataRevision, granularity, focusedBucketID)` on `UsageViewModel`.
 public struct UsageScatterPlotModel: Sendable, Equatable {
     public nonisolated static let maxRequestPoints: Int = 2_000
     public nonisolated static let isoCostRatesPerMillion: [Double] = [0.1, 0.3, 1.0, 3.0, 10.0, 30.0, 100.0]
     public nonisolated static let maxIsoCostLines: Int = 4
 
     public let granularity: UsageScatterGranularity
-    public let rawTotalCount: Int
-    public let plottedCount: Int
-    public let unpricedOrZeroOmittedCount: Int
-    public let isTruncated: Bool
-    public let xMinLog: Double
-    public let xMaxLog: Double
-    public let yMinLog: Double
-    public let yMaxLog: Double
-    public let xTicks: [UsageScatterAxisTick]
-    public let yTicks: [UsageScatterAxisTick]
+    public let rawTotalCount, plottedCount, unpricedOrZeroOmittedCount: Int
+    public let isTruncated, hasRedOutliers, hasAmberOutliers: Bool
+    public let xMinLog, xMaxLog, yMinLog, yMaxLog: Double
+    public let xTicks, yTicks: [UsageScatterAxisTick]
     public let isoCostLines: [UsageScatterIsoCostLine]
     public let pointsSortedByX: [UsageScatterRenderedPoint]
-    public let normalDots: [UsageScatterDotGeometry]
-    public let amberDots: [UsageScatterDotGeometry]
-    public let redDots: [UsageScatterDotGeometry]
-    public let hasRedOutliers: Bool
-    public let hasAmberOutliers: Bool
+    public let normalDots, amberDots, redDots: [UsageScatterDotGeometry]
 
-    public nonisolated var isEmpty: Bool {
-        pointsSortedByX.isEmpty
-    }
+    public nonisolated var outlierCount: Int { amberDots.count + redDots.count }
+    public nonisolated var isEmpty: Bool { pointsSortedByX.isEmpty }
+    public nonisolated func point(forID id: String) -> UsageScatterRenderedPoint? { pointsSortedByX.first { $0.id == id } }
 
-    public nonisolated func point(forID id: String) -> UsageScatterRenderedPoint? {
-        pointsSortedByX.first { $0.id == id }
-    }
-
-    /// O(log N) binary-search nearest-neighbor lookup in pixel coordinates with hysteresis
-    /// (acquire radius `max(12, r + 6)`; keep current until cursor > 20pt away or another point is ≥3pt closer).
-    public nonisolated func nearestPoint(
-        to location: CGPoint,
-        in size: CGSize,
-        currentHoveredID: String?
-    ) -> UsageScatterRenderedPoint? {
+    public nonisolated func nearestPoint(to location: CGPoint, in size: CGSize, currentHoveredID: String?) -> UsageScatterRenderedPoint? {
         let count = pointsSortedByX.count
-        guard count > 0,
-              location.x.isFinite, location.y.isFinite,
-              size.width.isFinite, size.height.isFinite,
-              size.width > 1, size.height > 1 else {
-            return nil
+        guard count > 0, location.x.isFinite, location.y.isFinite,
+              size.width.isFinite, size.height.isFinite, size.width > 1, size.height > 1 else { return nil }
+        let inset: CGFloat = 10, plotW = max(1, size.width - inset * 2), plotH = max(1, size.height - inset * 2)
+        @inline(__always) func center(_ item: UsageScatterRenderedPoint) -> CGPoint {
+            CGPoint(x: round(inset + item.nx * plotW), y: round(inset + (1.0 - item.ny) * plotH))
         }
-
-        let inset: CGFloat = 10
-        let plotW = max(1, size.width - inset * 2)
-        let plotH = max(1, size.height - inset * 2)
-
-        func pixelCenter(for item: UsageScatterRenderedPoint) -> CGPoint {
-            let px = round(inset + item.nx * plotW)
-            let py = round(inset + (1.0 - item.ny) * plotH)
-            return CGPoint(x: px, y: py)
-        }
-
-        var currentMatch: (item: UsageScatterRenderedPoint, dist: CGFloat)? = nil
+        var currentMatch: (item: UsageScatterRenderedPoint, dist: CGFloat)?
         if let currentHoveredID, let currentItem = point(forID: currentHoveredID) {
-            let c = pixelCenter(for: currentItem)
-            let dist = hypot(location.x - c.x, location.y - c.y)
-            if dist <= 20.0 {
-                currentMatch = (currentItem, dist)
-            }
+            let c = center(currentItem), d = hypot(location.x - c.x, location.y - c.y)
+            if d <= 20.0 { currentMatch = (currentItem, d) }
         }
-
-        // Binary search window: max possible acquire radius is max(12, 7 + 6) = 13pt, use 22pt margin.
         let searchMarginPx: CGFloat = 22.0
-        let minNX = max(0.0, (location.x - searchMarginPx - inset) / plotW)
-        let maxNX = min(1.0, (location.x + searchMarginPx - inset) / plotW)
+        let minNX = max(0.0, (location.x - searchMarginPx - inset) / plotW), maxNX = min(1.0, (location.x + searchMarginPx - inset) / plotW)
+        var lo = 0, hi = count
+        while lo < hi { let m = lo + (hi - lo) / 2; if pointsSortedByX[m].nx < minNX { lo = m + 1 } else { hi = m } }
 
-        var lo = 0
-        var hi = count
-        while lo < hi {
-            let mid = lo + (hi - lo) / 2
-            if pointsSortedByX[mid].nx < minNX {
-                lo = mid + 1
-            } else {
-                hi = mid
-            }
-        }
-
-        var best: (item: UsageScatterRenderedPoint, dist: CGFloat)? = nil
+        var best: (item: UsageScatterRenderedPoint, dist: CGFloat)?
         var idx = lo
         while idx < count {
-            let candidate = pointsSortedByX[idx]
-            if candidate.nx > maxNX { break }
-            let c = pixelCenter(for: candidate)
-            let dist = hypot(location.x - c.x, location.y - c.y)
-            let acquireRadius = max(12.0, candidate.diameter * 0.5 + 6.0)
-            if dist <= acquireRadius {
-                if let existing = best {
-                    if dist < existing.dist {
-                        best = (candidate, dist)
-                    }
-                } else {
-                    best = (candidate, dist)
-                }
-            }
+            let cand = pointsSortedByX[idx]
+            if cand.nx > maxNX { break }
+            let c = center(cand), dist = hypot(location.x - c.x, location.y - c.y)
+            if dist <= max(12.0, cand.diameter * 0.5 + 6.0), best == nil || dist < best!.dist { best = (cand, dist) }
             idx += 1
         }
-
         if let current = currentMatch {
-            if let candidate = best,
-               candidate.item.id != current.item.id,
-               candidate.dist + 3.0 < current.dist {
-                return candidate.item
-            }
+            if let cand = best, cand.item.id != current.item.id, cand.dist + 3.0 < current.dist { return cand.item }
             return current.item
         }
-
         return best?.item
     }
 
     public nonisolated static func build(
-        from snapshot: UsageAggregateSnapshot,
-        granularity: UsageScatterGranularity,
-        focusedBucketInterval: DateInterval? = nil
+        from snapshot: UsageAggregateSnapshot, granularity: UsageScatterGranularity, focusedBucketInterval: DateInterval? = nil
     ) -> UsageScatterPlotModel {
-        let rawPoints: [UsageScatterPoint]
-        let rawValidCount: Int
-        let omittedCount: Int
-
+        let rawPoints: [UsageScatterPoint], rawValidCount: Int, omittedCount: Int
         switch granularity {
         case .session:
-            let allSessions = focusedBucketInterval.map {
-                snapshot.sessionScatterPoints(overlappingBucketInterval: $0)
-            } ?? snapshot.sessionScatterPoints
-            let valid = allSessions.filter { $0.totalTokens > 0 && $0.totalCostUSD.isFinite && $0.totalCostUSD > 0 }
-            rawValidCount = valid.count
-            omittedCount = max(0, allSessions.count - valid.count)
-            rawPoints = valid
-
+            let all = focusedBucketInterval.map { snapshot.sessionScatterPoints(overlappingBucketInterval: $0) } ?? snapshot.sessionScatterPoints
+            let valid = all.filter { $0.totalTokens > 0 && $0.totalCostUSD.isFinite && $0.totalCostUSD > 0 }
+            rawValidCount = valid.count; omittedCount = max(0, all.count - valid.count); rawPoints = valid
         case .request:
-            let baseRequests = snapshot.scatterPoints(granularity: .request, limit: nil)
-            let scopedRequests: [UsageScatterPoint] = if let interval = focusedBucketInterval {
-                baseRequests.filter { pt in
-                    guard let ts = pt.timestamp else { return false }
-                    return ts >= interval.start && ts < interval.end
-                }
-            } else {
-                baseRequests
-            }
-            let allValid = scopedRequests
-                .filter { $0.totalTokens > 0 && $0.totalCostUSD.isFinite && $0.totalCostUSD > 0 }
-            rawValidCount = allValid.count
-            omittedCount = max(0, scopedRequests.count - allValid.count)
-            if allValid.count > maxRequestPoints {
-                // Keep ALL outliers, then fill remaining budget with most recent normal requests.
-                let outliers = allValid.filter(\.isOutlier).sorted { lhs, rhs in
-                    if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
-                    return lhs.id < rhs.id
-                }
-                if outliers.count >= maxRequestPoints {
-                    rawPoints = Array(outliers.prefix(maxRequestPoints))
-                } else {
-                    let budget = maxRequestPoints - outliers.count
-                    let normals = allValid.filter { !$0.isOutlier }.sorted { lhs, rhs in
-                        let lt = lhs.timestamp?.timeIntervalSince1970 ?? -.infinity
-                        let rt = rhs.timestamp?.timeIntervalSince1970 ?? -.infinity
-                        if lt != rt { return lt > rt }
-                        return lhs.id < rhs.id
-                    }
-                    var combined: [UsageScatterPoint] = []
-                    combined.reserveCapacity(maxRequestPoints)
-                    combined.append(contentsOf: outliers)
-                    combined.append(contentsOf: normals.prefix(budget))
-                    rawPoints = combined
-                }
-            } else {
-                rawPoints = allValid
-            }
+            (rawPoints, rawValidCount, omittedCount) = buildPrunedRequestScatterPoints(from: snapshot, focusedBucketInterval: focusedBucketInterval)
         }
 
         guard !rawPoints.isEmpty else {
             return UsageScatterPlotModel(
-                granularity: granularity,
-                rawTotalCount: rawValidCount,
-                plottedCount: 0,
-                unpricedOrZeroOmittedCount: omittedCount,
-                isTruncated: false,
-                xMinLog: 3,
-                xMaxLog: 5,
-                yMinLog: -2,
-                yMaxLog: 0,
-                xTicks: [],
-                yTicks: [],
-                isoCostLines: [],
-                pointsSortedByX: [],
-                normalDots: [],
-                amberDots: [],
-                redDots: [],
-                hasRedOutliers: false,
-                hasAmberOutliers: false
+                granularity: granularity, rawTotalCount: rawValidCount, plottedCount: 0, unpricedOrZeroOmittedCount: omittedCount,
+                isTruncated: false, hasRedOutliers: false, hasAmberOutliers: false,
+                xMinLog: 3, xMaxLog: 5, yMinLog: -2, yMaxLog: 0,
+                xTicks: [], yTicks: [], isoCostLines: [], pointsSortedByX: [], normalDots: [], amberDots: [], redDots: []
             )
         }
 
-        var minLogX = Double.infinity
-        var maxLogX = -Double.infinity
-        var minLogY = Double.infinity
-        var maxLogY = -Double.infinity
-        var maxReqCount = 1
-
+        var minLogX = Double.infinity, maxLogX = -Double.infinity, minLogY = Double.infinity, maxLogY = -Double.infinity, maxReqCount = 1
         for pt in rawPoints {
-            let lx = log10(Double(pt.totalTokens))
-            let ly = log10(pt.totalCostUSD)
-            if lx < minLogX { minLogX = lx }
-            if lx > maxLogX { maxLogX = lx }
-            if ly < minLogY { minLogY = ly }
-            if ly > maxLogY { maxLogY = ly }
+            let lx = log10(Double(pt.totalTokens)), ly = log10(pt.totalCostUSD)
+            if lx < minLogX { minLogX = lx }; if lx > maxLogX { maxLogX = lx }
+            if ly < minLogY { minLogY = ly }; if ly > maxLogY { maxLogY = ly }
             if pt.requestCount > maxReqCount { maxReqCount = pt.requestCount }
         }
+        var xMin = floor(minLogX), xMax = ceil(maxLogX)
+        if xMax - xMin < 2.0 { let n = 2.0 - (xMax - xMin), l = floor(n / 2.0); xMin -= l; xMax += n - l }
+        var yMin = floor(minLogY), yMax = ceil(maxLogY)
+        if yMax - yMin < 2.0 { let n = 2.0 - (yMax - yMin), b = floor(n / 2.0); yMin -= b; yMax += n - b }
+        let xSpan = max(1.0, xMax - xMin), ySpan = max(1.0, yMax - yMin)
 
-        var xMin = floor(minLogX)
-        var xMax = ceil(maxLogX)
-        if xMax - xMin < 2.0 {
-            let needed = 2.0 - (xMax - xMin)
-            let leftPad = floor(needed / 2.0)
-            let rightPad = needed - leftPad
-            xMin -= leftPad
-            xMax += rightPad
-        }
+        let xTicks = (Int(xMin)...Int(xMax)).map { UsageScatterAxisTick(power10: $0, t: CGFloat((Double($0) - xMin) / xSpan), label: UsageViewModel.formatLogTokenTick($0)) }
+        let yTicks = (Int(yMin)...Int(yMax)).map { UsageScatterAxisTick(power10: $0, t: CGFloat((Double($0) - yMin) / ySpan), label: UsageViewModel.formatLogDollarTick($0)) }
 
-        var yMin = floor(minLogY)
-        var yMax = ceil(maxLogY)
-        if yMax - yMin < 2.0 {
-            let needed = 2.0 - (yMax - yMin)
-            let bottomPad = floor(needed / 2.0)
-            let topPad = needed - bottomPad
-            yMin -= bottomPad
-            yMax += topPad
-        }
-
-        let xSpan = max(1.0, xMax - xMin)
-        let ySpan = max(1.0, yMax - yMin)
-
-        let xTicks: [UsageScatterAxisTick] = (Int(xMin)...Int(xMax)).map { p in
-            UsageScatterAxisTick(
-                power10: p,
-                t: CGFloat((Double(p) - xMin) / xSpan),
-                label: UsageViewModel.formatLogTokenTick(p)
-            )
-        }
-        let yTicks: [UsageScatterAxisTick] = (Int(yMin)...Int(yMax)).map { p in
-            UsageScatterAxisTick(
-                power10: p,
-                t: CGFloat((Double(p) - yMin) / ySpan),
-                label: UsageViewModel.formatLogDollarTick(p)
-            )
-        }
-
-        // Iso-cost lines: y = x + log10(rate) - 6, clipped to [xMin, xMax] x [yMin, yMax], max 4 lines.
         var intersectingLines: [UsageScatterIsoCostLine] = []
         for rate in isoCostRatesPerMillion {
-            let c = log10(rate) - 6.0
-            let tStart = max(xMin, yMin - c)
-            let tEnd = min(xMax, yMax - c)
+            let c = log10(rate) - 6.0, tStart = max(xMin, yMin - c), tEnd = min(xMax, yMax - c)
             guard tEnd - tStart > 0.18 else { continue }
-            let x1 = tStart
-            let y1 = tStart + c
-            let x2 = tEnd
             let y2 = tEnd + c
-            let nx1 = CGFloat(min(max((x1 - xMin) / xSpan, 0.0), 1.0))
-            let ny1 = CGFloat(min(max((y1 - yMin) / ySpan, 0.0), 1.0))
-            let nx2 = CGFloat(min(max((x2 - xMin) / xSpan, 0.0), 1.0))
-            let ny2 = CGFloat(min(max((y2 - yMin) / ySpan, 0.0), 1.0))
-            let exitsTop = abs(y2 - yMax) < 1e-6
-            let label = UsageViewModel.formatIsoCostLabel(rate)
-            intersectingLines.append(
-                UsageScatterIsoCostLine(
-                    ratePerMillion: rate,
-                    label: label,
-                    nx1: nx1,
-                    ny1: ny1,
-                    nx2: nx2,
-                    ny2: ny2,
-                    exitsTop: exitsTop
-                )
-            )
+            intersectingLines.append(UsageScatterIsoCostLine(
+                ratePerMillion: rate, label: UsageViewModel.formatIsoCostLabel(rate),
+                nx1: CGFloat(min(max((tStart - xMin) / xSpan, 0.0), 1.0)), ny1: CGFloat(min(max(((tStart + c) - yMin) / ySpan, 0.0), 1.0)),
+                nx2: CGFloat(min(max((tEnd - xMin) / xSpan, 0.0), 1.0)), ny2: CGFloat(min(max((y2 - yMin) / ySpan, 0.0), 1.0)),
+                exitsTop: abs(y2 - yMax) < 1e-6
+            ))
         }
-
-        let selectedIsoLines: [UsageScatterIsoCostLine]
-        if intersectingLines.count <= maxIsoCostLines {
-            selectedIsoLines = intersectingLines
-        } else {
-            var picked: [UsageScatterIsoCostLine] = []
-            picked.reserveCapacity(maxIsoCostLines)
-            let lastIdx = intersectingLines.count - 1
-            for step in 0..<maxIsoCostLines {
-                let idx = Int((Double(step) * Double(lastIdx) / Double(maxIsoCostLines - 1)).rounded())
-                let line = intersectingLines[idx]
-                if picked.last?.id != line.id {
-                    picked.append(line)
-                }
+        let selectedIsoLines: [UsageScatterIsoCostLine] = if intersectingLines.count <= maxIsoCostLines { intersectingLines } else {
+            (0..<maxIsoCostLines).reduce(into: [UsageScatterIsoCostLine]()) { picked, step in
+                let line = intersectingLines[Int((Double(step) * Double(intersectingLines.count - 1) / Double(maxIsoCostLines - 1)).rounded())]
+                if picked.last?.id != line.id { picked.append(line) }
             }
-            selectedIsoLines = picked
         }
 
-        let maxReqDouble = Double(max(1, maxReqCount))
-        var rendered: [UsageScatterRenderedPoint] = []
-        rendered.reserveCapacity(rawPoints.count)
-        var normalDots: [UsageScatterDotGeometry] = []
-        var amberDots: [UsageScatterDotGeometry] = []
-        var redDots: [UsageScatterDotGeometry] = []
-
+        let maxReqD = Double(max(1, maxReqCount))
+        var rendered: [UsageScatterRenderedPoint] = []; rendered.reserveCapacity(rawPoints.count)
+        var normalDots: [UsageScatterDotGeometry] = [], amberDots: [UsageScatterDotGeometry] = [], redDots: [UsageScatterDotGeometry] = []
         for pt in rawPoints {
-            let lx = log10(Double(pt.totalTokens))
-            let ly = log10(pt.totalCostUSD)
-            let nx = CGFloat(min(max((lx - xMin) / xSpan, 0.0), 1.0))
-            let ny = CGFloat(min(max((ly - yMin) / ySpan, 0.0), 1.0))
-            let diameter: CGFloat = switch granularity {
-            case .session:
-                min(14.0, max(5.0, CGFloat(5.0 + 9.0 * sqrt(Double(max(1, pt.requestCount)) / maxReqDouble))))
-            case .request:
-                5.0
-            }
-            let layer: UsageScatterDotLayer
-            if pt.isOutlier {
-                if pt.usedAboveThreshold || pt.outlierReason == .longContextSurcharge {
-                    layer = .redOutlier
-                } else {
-                    layer = .amberOutlier
-                }
-            } else {
-                layer = .normal
+            let nx = CGFloat(min(max((log10(Double(pt.totalTokens)) - xMin) / xSpan, 0.0), 1.0))
+            let ny = CGFloat(min(max((log10(pt.totalCostUSD) - yMin) / ySpan, 0.0), 1.0))
+            let diameter: CGFloat = granularity == .session ? min(14.0, max(5.0, CGFloat(5.0 + 9.0 * sqrt(Double(max(1, pt.requestCount)) / maxReqD)))) : 5.0
+            let layer: UsageScatterDotLayer = switch pt.outlierReason {
+            case .none: .normal
+            case .longContextSurcharge: .redOutlier
+            case .lowCacheEfficiency, .highBlendedRate, .highAbsoluteCost: .amberOutlier
             }
             let dot = UsageScatterDotGeometry(nx: nx, ny: ny, diameter: diameter)
-            switch layer {
-            case .normal: normalDots.append(dot)
-            case .amberOutlier: amberDots.append(dot)
-            case .redOutlier: redDots.append(dot)
-            }
-            rendered.append(
-                UsageScatterRenderedPoint(
-                    point: pt,
-                    nx: nx,
-                    ny: ny,
-                    diameter: diameter,
-                    layer: layer
-                )
-            )
+            switch layer { case .normal: normalDots.append(dot); case .amberOutlier: amberDots.append(dot); case .redOutlier: redDots.append(dot) }
+            rendered.append(UsageScatterRenderedPoint(point: pt, nx: nx, ny: ny, diameter: diameter, layer: layer))
         }
-
-        rendered.sort { lhs, rhs in
-            if lhs.nx != rhs.nx { return lhs.nx < rhs.nx }
-            return lhs.id < rhs.id
-        }
+        rendered.sort { $0.nx != $1.nx ? $0.nx < $1.nx : $0.id < $1.id }
 
         return UsageScatterPlotModel(
-            granularity: granularity,
-            rawTotalCount: rawValidCount,
-            plottedCount: rendered.count,
-            unpricedOrZeroOmittedCount: omittedCount,
-            isTruncated: granularity == .request && rawValidCount > rendered.count,
-            xMinLog: xMin,
-            xMaxLog: xMax,
-            yMinLog: yMin,
-            yMaxLog: yMax,
-            xTicks: xTicks,
-            yTicks: yTicks,
-            isoCostLines: selectedIsoLines,
-            pointsSortedByX: rendered,
-            normalDots: normalDots,
-            amberDots: amberDots,
-            redDots: redDots,
-            hasRedOutliers: !redDots.isEmpty,
-            hasAmberOutliers: !amberDots.isEmpty
+            granularity: granularity, rawTotalCount: rawValidCount, plottedCount: rendered.count,
+            unpricedOrZeroOmittedCount: omittedCount, isTruncated: granularity == .request && rawValidCount > rendered.count,
+            hasRedOutliers: !redDots.isEmpty, hasAmberOutliers: !amberDots.isEmpty,
+            xMinLog: xMin, xMaxLog: xMax, yMinLog: yMin, yMaxLog: yMax,
+            xTicks: xTicks, yTicks: yTicks, isoCostLines: selectedIsoLines, pointsSortedByX: rendered,
+            normalDots: normalDots, amberDots: amberDots, redDots: redDots
         )
+    }
+
+    private nonisolated static func buildPrunedRequestScatterPoints(
+        from snapshot: UsageAggregateSnapshot, focusedBucketInterval: DateInterval?
+    ) -> (points: [UsageScatterPoint], rawValidCount: Int, omittedCount: Int) {
+        let requests = snapshot.requests
+        guard !requests.isEmpty else { return ([], 0, 0) }
+        struct NumericRow {
+            let recordIdx: Int; let totalTokens: Int64; let costD, blended, timestampRef: Double
+            let cacheHitRate: Double?; let usedAboveThreshold: Bool
+        }
+        var rows: [NumericRow] = []; rows.reserveCapacity(min(requests.count, 4_096))
+        var posCosts: [Double] = [], posRates: [Double] = []
+        posCosts.reserveCapacity(requests.count); posRates.reserveCapacity(requests.count)
+        var scopedCount = 0
+
+        requests.withUnsafeBufferPointer { buf in
+            guard let base = buf.baseAddress else { return }
+            for i in 0..<buf.count {
+                let rec = base.advanced(by: i)
+                if let iv = focusedBucketInterval { guard let ts = rec.pointee.timestamp, ts >= iv.start && ts < iv.end else { continue } }
+                scopedCount += 1
+                guard rec.pointee.isPriced, rec.pointee.totalTokens > 0, let costUSD = rec.pointee.totalCostUSD else { continue }
+                let costD = UsageViewModel.decimalToDouble(costUSD)
+                guard costD.isFinite, costD > 0 else { continue }
+                let blended = costD / (Double(rec.pointee.totalTokens) / 1_000_000.0)
+                rows.append(NumericRow(recordIdx: i, totalTokens: rec.pointee.totalTokens, costD: costD, blended: blended,
+                                       timestampRef: rec.pointee.timestamp?.timeIntervalSince1970 ?? -.infinity,
+                                       cacheHitRate: rec.pointee.cacheHitRate, usedAboveThreshold: rec.pointee.costBreakdown.usedAboveThresholdRates))
+                posCosts.append(costD); if blended > 0 { posRates.append(blended) }
+            }
+        }
+        let rawValidCount = rows.count, omittedCount = max(0, scopedCount - rawValidCount)
+        guard !rows.isEmpty else { return ([], 0, omittedCount) }
+
+        func pct(_ s: [Double], q: Double) -> Double {
+            guard !s.isEmpty else { return 0 }; if s.count == 1 { return s[0] }
+            let p = min(max(q, 0.0), 1.0) * Double(s.count - 1), lo = Int(p.rounded(.down)), hi = Int(p.rounded(.up))
+            return lo == hi ? s[lo] : s[lo] + (s[hi] - s[lo]) * (p - Double(lo))
+        }
+        posCosts.sort(); posRates.sort()
+        let hasPeers = posCosts.count >= 4 && posRates.count >= 4
+        let cQ1 = pct(posCosts, q: 0.25), cMed = pct(posCosts, q: 0.50), cQ3 = pct(posCosts, q: 0.75)
+        let costFence = max(0, cQ3 - cQ1) > 0 ? (cQ3 + 1.5 * max(0, cQ3 - cQ1)) : (cMed * 2.5)
+        let rQ1 = pct(posRates, q: 0.25), rMed = pct(posRates, q: 0.50), rQ3 = pct(posRates, q: 0.75)
+        let rateFence = max(0, rQ3 - rQ1) > 0 ? (rQ3 + 1.5 * max(0, rQ3 - rQ1)) : (rMed * 2.0)
+
+        struct Classified { let rowIdx: Int; let reason: UsageScatterOutlierReason? }
+        var outliers: [Classified] = [], normals: [Classified] = []
+        normals.reserveCapacity(min(rows.count, maxRequestPoints))
+        for (idx, r) in rows.enumerated() {
+            var reason: UsageScatterOutlierReason? = nil
+            if r.usedAboveThreshold {
+                if (r.cacheHitRate ?? 0) < 0.65 || (hasPeers && (r.costD > costFence || r.blended > rateFence)) { reason = .longContextSurcharge }
+            } else if hasPeers {
+                if r.blended > rateFence && r.blended > rMed * 1.35 {
+                    if (r.cacheHitRate ?? 1) < 0.35 { reason = .lowCacheEfficiency }
+                    else if r.blended > rMed * 1.5 { reason = .highBlendedRate }
+                } else if r.costD > costFence && r.costD > cMed * 2.0 { reason = .highAbsoluteCost }
+            }
+            if reason != nil { outliers.append(Classified(rowIdx: idx, reason: reason)) } else { normals.append(Classified(rowIdx: idx, reason: nil)) }
+        }
+
+        @inline(__always) func compareID(_ lIdx: Int, _ rIdx: Int) -> Bool {
+            let l = requests[lIdx].turnKey, r = requests[rIdx].turnKey
+            return "\(l.conversationID)#\(l.stepIndex)" < "\(r.conversationID)#\(r.stepIndex)"
+        }
+        let selected: [Classified]
+        if rawValidCount > maxRequestPoints {
+            outliers.sort { let lc = rows[$0.rowIdx].costD, rc = rows[$1.rowIdx].costD; return lc != rc ? lc > rc : compareID(rows[$0.rowIdx].recordIdx, rows[$1.rowIdx].recordIdx) }
+            if outliers.count >= maxRequestPoints { selected = Array(outliers.prefix(maxRequestPoints)) }
+            else {
+                let budget = maxRequestPoints - outliers.count
+                normals.sort { let lt = rows[$0.rowIdx].timestampRef, rt = rows[$1.rowIdx].timestampRef; return lt != rt ? lt > rt : compareID(rows[$0.rowIdx].recordIdx, rows[$1.rowIdx].recordIdx) }
+                var combined: [Classified] = []; combined.reserveCapacity(maxRequestPoints)
+                combined.append(contentsOf: outliers); combined.append(contentsOf: normals.prefix(budget))
+                selected = combined
+            }
+        } else { selected = outliers + normals }
+
+        var ctxByConv: [String: (title: String, ws: String, agent: String?)] = [:]
+        ctxByConv.reserveCapacity(snapshot.sessionTrees.count * 2)
+        for t in snapshot.sessionTrees {
+            ctxByConv[t.rootConversationID] = (t.title, t.workspaceName, nil)
+            for s in t.subagents { ctxByConv[s.conversationID] = (t.title, t.workspaceName, s.agentName) }
+        }
+        let points = selected.map { item -> UsageScatterPoint in
+            let row = rows[item.rowIdx], rec = requests[row.recordIdx], convID = rec.turnKey.conversationID, stepIdx = rec.turnKey.stepIndex
+            let (label, subtitle): (String, String) = if let ctx = ctxByConv[convID] {
+                (ctx.agent.map { "\($0) · \(rec.displayName)" } ?? "\(rec.displayName) · Step #\(stepIdx)",
+                 ctx.agent != nil ? "\(ctx.ws) · \(ctx.title) · Step #\(stepIdx)" : "\(ctx.ws) · \(ctx.title)")
+            } else { ("\(rec.displayName) · Step #\(stepIdx)", "Step #\(stepIdx)") }
+            return UsageScatterPoint(
+                id: "req:\(convID)#\(stepIdx)", granularity: .request, label: label, subtitle: subtitle,
+                primaryModelFamilyID: rec.canonicalFamilyID, primaryModelName: rec.displayName, requestCount: 1,
+                totalTokens: rec.totalTokens, outputTokens: rec.outputTokens, totalPromptTokens: rec.totalPromptTokens,
+                totalCostUSD: row.costD, blendedUSDPerMillionTokens: row.blended, cacheHitRate: rec.cacheHitRate,
+                usedAboveThreshold: row.usedAboveThreshold, isOutlier: item.reason != nil, outlierReason: item.reason,
+                timestamp: rec.timestamp, conversationID: convID, stepIndex: stepIdx
+            )
+        }
+        return (points, rawValidCount, omittedCount)
     }
 }
 
@@ -1852,29 +707,13 @@ public final class UsageViewModel {
     private nonisolated static let posixLocale = Locale(identifier: "en_US_POSIX")
     private nonisolated static let usdSubMilliThreshold = Decimal(sign: .plus, exponent: -3, significand: 1)
     private nonisolated static let usdCentThreshold = Decimal(sign: .plus, exponent: -2, significand: 1)
+    private nonisolated static let usdSubTenthMilliThreshold = Decimal(sign: .plus, exponent: -4, significand: 1)
+    private nonisolated static let usdTenthDollarThreshold = Decimal(sign: .plus, exponent: -1, significand: 1)
 
     // Explicit formal state machines (zero loose boolean flags)
-    public private(set) var telemetryMachine: UsageTelemetryMachine {
-        didSet {
-            if telemetryMachine != oldValue {
-                syncSidebarBadgeTone()
-            }
-        }
-    }
-    public private(set) var pricingMachine: PricingCatalogMachine {
-        didSet {
-            if pricingMachine != oldValue {
-                syncSidebarBadgeTone()
-            }
-        }
-    }
-    public private(set) var activationState: UsageActivationState {
-        didSet {
-            if activationState != oldValue {
-                syncSidebarBadgeTone()
-            }
-        }
-    }
+    public private(set) var telemetryMachine: UsageTelemetryMachine { didSet { if telemetryMachine != oldValue { syncSidebarBadgeTone() } } }
+    public private(set) var pricingMachine: PricingCatalogMachine { didSet { if pricingMachine != oldValue { syncSidebarBadgeTone() } } }
+    public private(set) var activationState: UsageActivationState { didSet { if activationState != oldValue { syncSidebarBadgeTone() } } }
     public private(set) var hitstopMachine: UsageHitstopConfirmationMachine = UsageHitstopConfirmationMachine()
     public private(set) var customDateDraftMachine: UsageCustomDateDraftMachine = UsageCustomDateDraftMachine()
     public private(set) var searchMachine: UsageDebouncedSearchMachine = UsageDebouncedSearchMachine()
@@ -1885,11 +724,8 @@ public final class UsageViewModel {
     public private(set) var snapshot: UsageAggregateSnapshot
     public private(set) var heroMetrics: UsageHeroMetricSnapshot
     public private(set) var hasRequestsInWindow: Bool
-    /// Deduplicated sidebar status dot tone for `.usage` so `MainWorkspaceRootView` and `AppShellView`
-    /// never rebuild on time-range switches when the badge tone stays unchanged.
     public private(set) var sidebarBadgeTone: StatusDotTone?
     public private(set) var sortedModels: [ModelUsageSummary]
-    public private(set) var filteredRequests: [UsageRequestRecord] = []
     public private(set) var availableRequestModels: [UsageRequestModelFilterOption] = []
     public private(set) var catalog: PricingCatalog
     public private(set) var rowDataRevision: UInt64 = 0
@@ -1897,331 +733,131 @@ public final class UsageViewModel {
     public private(set) var requestScrollToTopToken: UInt64 = 0
     public private(set) var requestQueryState: UsageRequestQueryState = .synchronized
     public private(set) var lastPricingRefreshedAt: Date?
-    public private(set) var lastSyncedAt: Date?
     public private(set) var backoffUntil: Date?
     public private(set) var lastScanErrorMessage: String?
-    public private(set) var lastPricingErrorMessage: String?
-    public private(set) var lastCollectionResult: UsageCollectionResult?
-    /// Read-only 3-tier pricing chain diagnostic report (`models.dev -> LiteLLM -> bundledSnapshot`, C1).
     public private(set) var pricingTierReport: PricingTierAttemptReport
-
-    /// Explicit total FSM owning active tab, attribution lens, activity heatmap lens, explore lens,
-    /// heatmap metric, time-window selection, scope/diagnostic/attribution filters, workspace filter,
-    /// session sort, expanded session tree IDs, and mutually-exclusive in-page detail navigation.
     public private(set) var navigationMachine: UsageNavigationMachine = UsageNavigationMachine()
-
-    /// Explicit total single-flight export FSM with monotonic generation immunity.
     public private(set) var exportMachine: UsageExportMachine = UsageExportMachine()
 
-    public var isExporting: Bool {
-        exportMachine.isRunning
-    }
-
+    public var isExporting: Bool { exportMachine.isRunning }
     public var activeTab: UsageViewTab {
         get { navigationMachine.activeTab }
         set {
-            let oldValue = navigationMachine.activeTab
-            guard newValue != oldValue else { return }
+            guard newValue != navigationMachine.activeTab else { return }
             navigationMachine.transition(.selectTab(newValue))
             if newValue == .requests, case .deferred(let resetScroll) = requestQueryState {
                 refreshFilteredRequests(resetScroll: resetScroll, clearStaleOnAsyncStart: true)
             }
         }
     }
-
     public var attributionLens: UsageAttributionLens {
         get { navigationMachine.attributionLens }
-        set {
-            guard navigationMachine.attributionLens != newValue else { return }
-            navigationMachine.transition(.selectAttributionLens(newValue))
-        }
+        set { if navigationMachine.attributionLens != newValue { navigationMachine.transition(.selectAttributionLens(newValue)) } }
     }
-
     public var activityViewMode: UsageActivityViewMode {
         get { navigationMachine.activityViewMode }
-        set {
-            guard navigationMachine.activityViewMode != newValue else { return }
-            navigationMachine.transition(.selectActivityViewMode(newValue))
-        }
+        set { if navigationMachine.activityViewMode != newValue { navigationMachine.transition(.selectActivityViewMode(newValue)) } }
     }
-
     public var exploreLens: UsageExploreLens {
         get { navigationMachine.exploreLens }
-        set {
-            guard navigationMachine.exploreLens != newValue else { return }
-            navigationMachine.transition(.selectExploreLens(newValue))
-        }
+        set { if navigationMachine.exploreLens != newValue { navigationMachine.transition(.selectExploreLens(newValue)) } }
     }
-
     public var heatmapMetric: UsageHeatmapMetric {
         get { navigationMachine.heatmapMetric }
         set {
             guard navigationMachine.heatmapMetric != newValue else { return }
             navigationMachine.transition(.selectHeatmapMetric(newValue))
-            historicalRhythmSnapshotCache = nil
-            bumpRowDataRevision()
+            revisionCaches.historicalRhythm = nil; bumpRowDataRevision()
         }
     }
-
     public var scatterGranularity: UsageScatterGranularity = .session
-
     public var sessionSortKey: UsageSessionSortKey {
         get { navigationMachine.sessionSort }
-        set {
-            guard navigationMachine.sessionSort != newValue else { return }
-            navigationMachine.transition(.selectSessionSort(newValue))
-        }
+        set { if navigationMachine.sessionSort != newValue { navigationMachine.transition(.selectSessionSort(newValue)) } }
     }
-
-    public var workspaceFilterState: UsageWorkspaceFilterState {
-        navigationMachine.workspaceFilter
-    }
-
-    public var selectedWorkspaceFilterID: String? {
-        get { navigationMachine.workspaceFilter.workspaceID }
-        set {
-            if let id = newValue {
-                let name = resolvedWorkspaceDisplayName(for: id)
-                navigationMachine.transition(.drillIntoWorkspace(id: id, displayName: name))
-            } else {
-                navigationMachine.transition(.clearWorkspaceFilter)
-            }
-        }
-    }
-
-    public var expandedSessionIDs: Set<String> {
-        navigationMachine.expandedSessionIDs
-    }
+    public var workspaceFilterState: UsageWorkspaceFilterState { navigationMachine.workspaceFilter }
+    public var expandedSessionIDs: Set<String> { navigationMachine.expandedSessionIDs }
 
     // MARK: - Unified Time Window & Scope Projections
 
-    public var timeWindowSelection: UsageTimeWindowSelection {
-        navigationMachine.timeWindowSelection
-    }
-
-    public var selectedPresetSelection: UsageRangePreset? {
-        navigationMachine.selectedRangePreset
-    }
-
-    public var customDateRange: UsageCustomDateRange? {
-        navigationMachine.customDateRange
-    }
-
-    public var customDateDraft: UsageCustomDateDraftMachine.State {
-        customDateDraftMachine.state
-    }
-
-    // Compatibility projections for GUISmokeRunner & existing contract tests
-    public var selectedRangePreset: UsageRangePreset {
-        navigationMachine.selectedRangePreset ?? UsageRangePreset.from(navigationMachine.equivalentTimeRange)
-    }
-
-    public var selectedTimeRange: UsageTimeRange {
-        get { navigationMachine.equivalentTimeRange }
-        set {
-            let preset = UsageRangePreset.from(newValue)
-            selectRangePreset(preset)
-        }
-    }
-
-    public var focusedBucketID: String? {
-        navigationMachine.focusedBucketID
-    }
-
+    public var timeWindowSelection: UsageTimeWindowSelection { navigationMachine.timeWindowSelection }
+    public var selectedPresetSelection: UsageRangePreset? { navigationMachine.selectedRangePreset }
+    public var customDateRange: UsageCustomDateRange? { navigationMachine.customDateRange }
+    public var customDateDraft: UsageCustomDateDraftMachine.State { customDateDraftMachine.state }
+    public var selectedRangePreset: UsageRangePreset { navigationMachine.selectedRangePreset ?? UsageRangePreset.from(navigationMachine.equivalentTimeRange) }
+    public var selectedTimeRange: UsageTimeRange { get { navigationMachine.equivalentTimeRange } set { selectPresetRange(UsageRangePreset.from(newValue)) } }
+    public var focusedBucketID: String? { navigationMachine.focusedBucketID }
     public var focusedBucket: UsageTrendBucketFocus? {
-        guard let bucketID = navigationMachine.focusedBucketID else { return nil }
-        return snapshot.bucketFocus(
-            forBucketID: bucketID,
-            isHourly: navigationMachine.timeWindowSelection.isHourlyTrend,
-            calendar: .current
-        )
+        navigationMachine.focusedBucketID.flatMap { snapshot.bucketFocus(forBucketID: $0, isHourly: navigationMachine.timeWindowSelection.isHourlyTrend, calendar: .current) }
     }
-
-    public var heatmapDrillState: UsageHeatmapDrillState {
-        navigationMachine.heatmapDrillState
-    }
-
-    public var heatmapDrillFilter: UsageHeatmapDrillFilter? {
-        navigationMachine.heatmapDrillFilter
-    }
-
-    public var requestDiagnosticFilter: UsageRequestDiagnosticFilter {
-        navigationMachine.requestDiagnosticFilter
-    }
-
-    public var requestAttributionFilter: UsageRequestAttributionFilter? {
-        navigationMachine.requestAttributionFilter
-    }
-
-    public var hasActiveScopeFilters: Bool {
-        navigationMachine.hasActiveScopeFilters
-    }
-
-    public var searchQueryText: String {
-        searchMachine.activeQuery
-    }
-
-    public var appliedSearchQuery: String {
-        searchMachine.appliedQuery
-    }
-
-    public var isSearchPending: Bool {
-        searchMachine.isDebouncing || searchMachine.isApplying
-    }
+    public var heatmapDrillState: UsageHeatmapDrillState { navigationMachine.heatmapDrillState }
+    public var heatmapDrillFilter: UsageHeatmapDrillFilter? { navigationMachine.heatmapDrillFilter }
+    public var requestDiagnosticFilter: UsageRequestDiagnosticFilter { navigationMachine.requestDiagnosticFilter }
+    public var requestAttributionFilter: UsageRequestAttributionFilter? { navigationMachine.requestAttributionFilter }
+    public var hasActiveScopeFilters: Bool { navigationMachine.hasActiveScopeFilters }
+    public var searchQueryText: String { searchMachine.activeQuery }
+    public var appliedSearchQuery: String { searchMachine.appliedQuery }
+    public var isSearchPending: Bool { searchMachine.isDebouncing || searchMachine.isApplying }
 
     public var activeOverviewMetric: UsageOverviewMetric = .tokens
     public var trendChartStyle: UsageTrendChartStyle = .bar
     public var visibleRequestColumns: Set<UsageRequestColumnID> = UsageRequestColumnID.defaultVisibleSet
-
-    public var sortKey: UsageModelSortKey {
-        didSet {
-            guard sortKey != oldValue else { return }
-            resortInMemory()
-        }
-    }
-
-    public var requestSortKey: UsageRequestSortKey = .timeDescending {
-        didSet {
-            guard requestSortKey != oldValue else { return }
-            refreshFilteredRequests(resetScroll: true)
-        }
-    }
-
-    public var selectedRequestModelFilter: String? = nil {
-        didSet {
-            guard selectedRequestModelFilter != oldValue else { return }
-            refreshFilteredRequests(resetScroll: true)
-        }
-    }
-
-    public var requestTimingFilter: UsageRequestTimingFilter = .all {
-        didSet {
-            guard requestTimingFilter != oldValue else { return }
-            refreshFilteredRequests(resetScroll: true)
-        }
-    }
-
+    public var sortKey: UsageModelSortKey { didSet { if sortKey != oldValue { resortInMemory() } } }
+    public var requestSortKey: UsageRequestSortKey = .timeDescending { didSet { if requestSortKey != oldValue { refreshFilteredRequests(resetScroll: true) } } }
+    public var selectedRequestModelFilter: String? = nil { didSet { if selectedRequestModelFilter != oldValue { refreshFilteredRequests(resetScroll: true) } } }
+    public var requestTimingFilter: UsageRequestTimingFilter = .all { didSet { if requestTimingFilter != oldValue { refreshFilteredRequests(resetScroll: true) } } }
     public var selectedRequestKey: TurnKey? = nil
+    public var detailRoute: UsageDetailRoute { navigationMachine.detailRoute }
 
-    /// Explicit total in-page push navigation route backed by `UsageNavigationMachine` (zero modal popups).
-    public var detailRoute: UsageDetailRoute {
-        navigationMachine.detailRoute
-    }
-
-    /// Single mutually-exclusive inspection target projection backed by `UsageNavigationMachine`.
-    /// Simultaneous session + request inspection is compile-time and runtime impossible.
     public var inspectionTarget: UsageInspectionTarget? {
         get { navigationMachine.inspectionTarget }
-        set {
-            if let target = newValue {
-                navigationMachine.transition(.openInspection(target))
-            } else {
-                navigationMachine.transition(.popDetail)
-            }
-        }
+        set { if let t = newValue { navigationMachine.transition(.openInspection(t)) } else { navigationMachine.transition(.popDetail) } }
     }
-
     public var inspectedRequestKey: TurnKey? {
         get { navigationMachine.detailRoute.requestKey }
-        set {
-            if let key = newValue {
-                navigationMachine.transition(.pushRequestDetail(turnKey: key))
-            } else if case .requestDetail = navigationMachine.detailRoute {
-                navigationMachine.transition(.popDetail)
-            }
-        }
+        set { if let k = newValue { navigationMachine.transition(.pushRequestDetail(turnKey: k)) } else if case .requestDetail = navigationMachine.detailRoute { navigationMachine.transition(.popDetail) } }
     }
-
     public var inspectedSessionID: String? {
         get { navigationMachine.detailRoute.sessionID }
-        set {
-            if let id = newValue {
-                navigationMachine.transition(.pushSessionDetail(rootConversationID: id))
-            } else if case .sessionDetail = navigationMachine.detailRoute {
-                navigationMachine.transition(.popDetail)
-            }
-        }
+        set { if let id = newValue { navigationMachine.transition(.pushSessionDetail(rootConversationID: id)) } else if case .sessionDetail = navigationMachine.detailRoute { navigationMachine.transition(.popDetail) } }
     }
-
     public var refreshInterval: UsageRefreshInterval {
         didSet {
             guard refreshInterval != oldValue else { return }
-            if let preferencesController, preferencesController.usageRefreshInterval != refreshInterval {
-                preferencesController.usageRefreshInterval = refreshInterval
-            }
+            if let preferencesController, preferencesController.usageRefreshInterval != refreshInterval { preferencesController.usageRefreshInterval = refreshInterval }
             syncAutoRefreshLoop()
         }
     }
-
     public let enableIO: Bool
 
-    private struct PreparedCacheKey: Sendable, Equatable, Hashable {
-        let turnsGeneration: UInt64
-        let catalogGeneration: UInt64
-    }
-
-    private struct PrecomputedRangesCache: Sendable {
-        let key: PreparedCacheKey
-        let bundle: UsageTimeRangeSnapshotBundle
-        let modelOptionsByRange: [UsageTimeRange: [UsageRequestModelFilterOption]]
-    }
-
+    private struct PreparedCacheKey: Sendable, Equatable, Hashable { let turnsGeneration, catalogGeneration: UInt64 }
+    private struct PrecomputedRangesCache: Sendable { let key: PreparedCacheKey; let bundle: UsageTimeRangeSnapshotBundle }
     private struct RowSnapshotCacheKey: Hashable {
-        let snapshotKey: PreparedCacheKey
-        let windowRange: Range<Int>
-        let timeWindowSelection: UsageTimeWindowSelection
-        let sortKey: UsageModelSortKey
-        let language: ResolvedLanguage
+        let snapshotKey: PreparedCacheKey; let windowRange: Range<Int>; let timeWindowSelection: UsageTimeWindowSelection
+        let sortKey: UsageModelSortKey; let language: ResolvedLanguage
     }
-
-    private struct ResolvedPricingCacheKey: Hashable {
-        let catalogGeneration: UInt64
-        let canonicalFamilyID: String
-        let displayName: String
-        let timestampSeconds: Double?
-    }
-
     private struct RequestQueryCacheKey: Sendable, Hashable {
-        let snapshotKey: PreparedCacheKey
-        let windowRange: Range<Int>
-        let timeWindowSelection: UsageTimeWindowSelection
-        let modelFilter: String?
-        let timingFilter: UsageRequestTimingFilter
-        let focusedBucketID: String?
-        let heatmapDrillFilter: UsageHeatmapDrillFilter?
-        let diagnosticFilter: UsageRequestDiagnosticFilter
-        let attributionFilter: UsageRequestAttributionFilter?
-        let searchQuery: String
-        let sortKey: UsageRequestSortKey
+        let snapshotKey: PreparedCacheKey; let windowRange: Range<Int>; let timeWindowSelection: UsageTimeWindowSelection
+        let modelFilter: String?; let timingFilter: UsageRequestTimingFilter; let focusedBucketID: String?
+        let heatmapDrillFilter: UsageHeatmapDrillFilter?; let diagnosticFilter: UsageRequestDiagnosticFilter
+        let attributionFilter: UsageRequestAttributionFilter?; let searchQuery: String; let sortKey: UsageRequestSortKey
     }
-
-    private struct ResliceTarget: Equatable {
-        let key: PreparedCacheKey
-        let day24h: Int?
-        let days7: Int?
-        let days30: Int?
-        let all: Int?
-    }
-
-    private struct InFlightReslice: Equatable {
-        let target: ResliceTarget
-        let isInteractive: Bool
-    }
-
-    private struct PresetSnapshotCacheEntry: Sendable {
-        let key: PreparedCacheKey
-        let selection: UsageTimeWindowSelection
-        let windowRange: Range<Int>
-        let snapshot: UsageAggregateSnapshot
-        let modelOptions: [UsageRequestModelFilterOption]
-    }
-
-    private struct TrendSeriesCacheEntry {
-        let revision: UInt64
-        let metric: UsageOverviewMetric
-        let selection: UsageTimeWindowSelection
-        let language: ResolvedLanguage
-        let series: UsageTrendSeriesSnapshot
+    private struct ResliceTarget: Equatable { let key: PreparedCacheKey; let day24h, days7, days30, all: Int? }
+    private struct InFlightReslice: Equatable { let target: ResliceTarget; let isInteractive: Bool }
+    private struct PresetSnapshotCacheEntry: Sendable { let key: PreparedCacheKey; let selection: UsageTimeWindowSelection; let windowRange: Range<Int>; let snapshot: UsageAggregateSnapshot }
+    private struct TrendSeriesCacheEntry { let revision: UInt64; let metric: UsageOverviewMetric; let selection: UsageTimeWindowSelection; let language: ResolvedLanguage; let series: UsageTrendSeriesSnapshot }
+    private struct RevisionDerivedCaches {
+        var workspaceRows: (revision: UInt64, language: ResolvedLanguage, rows: [UsageWorkspaceRowSnapshot])?
+        var effortRows: (revision: UInt64, language: ResolvedLanguage, rows: [UsageEffortRowSnapshot])?
+        var clientSurfaceRows: (revision: UInt64, language: ResolvedLanguage, rows: [UsageClientSurfaceRowSnapshot])?
+        var activityHeatmap: (revision: UInt64, language: ResolvedLanguage, snapshot: UsageActivityHeatmapViewSnapshot)?
+        var historicalRhythm: (revision: UInt64, metric: UsageHeatmapMetric, language: ResolvedLanguage, snapshot: UsageHistoricalRhythmViewSnapshot)?
+        var overviewCostAnatomy: (revision: UInt64, language: ResolvedLanguage, snapshot: UsageOverviewCostAnatomySnapshot)?
+        var attributionTopDriver: (revision: UInt64, language: ResolvedLanguage, driver: UsageAttributionTopDriverSnapshot?)?
+        var sessionDetail: (revision: UInt64, sessionID: String, selectedActorID: String?, topStepsSort: UsageSessionTopStepSort, language: ResolvedLanguage, snapshot: UsageSessionDetailViewSnapshot)?
+        var sessionView: (revision: UInt64, workspaceFilter: UsageWorkspaceFilterState, focusedBucketID: String?, sortKey: UsageSessionSortKey, language: ResolvedLanguage, viewSnapshot: UsageSessionsViewSnapshot)?
+        var trendSeries: TrendSeriesCacheEntry?
+        var scatterPlot: (revision: UInt64, granularity: UsageScatterGranularity, focusedBucketID: String?, model: UsageScatterPlotModel)?
     }
 
     @ObservationIgnored private let proxyHub: ProxyHubViewModel?
@@ -2241,7 +877,7 @@ public final class UsageViewModel {
     @ObservationIgnored private var rawTurnsGeneration: UInt64 = 0
     @ObservationIgnored private var catalogGeneration: UInt64 = 0
     @ObservationIgnored private var lastHandledContentRevision: UInt64?
-    @ObservationIgnored private var activeSnapshotKey: PreparedCacheKey = PreparedCacheKey(turnsGeneration: 0, catalogGeneration: 0)
+    @ObservationIgnored private var activeSnapshotKey = PreparedCacheKey(turnsGeneration: 0, catalogGeneration: 0)
     @ObservationIgnored private var activeWindowRange: Range<Int> = 0..<0
     @ObservationIgnored private var activeTimeWindowSelection: UsageTimeWindowSelection = .preset(.all)
     @ObservationIgnored private var preparedIndex: (key: PreparedCacheKey, index: UsagePreparedIndex)?
@@ -2250,37 +886,18 @@ public final class UsageViewModel {
     @ObservationIgnored private var windowSelectionCacheOrder: [UsageTimeWindowSelection] = []
     @ObservationIgnored private var inFlightRebuildKey: PreparedCacheKey?
     @ObservationIgnored private var inFlightReslice: InFlightReslice?
-    @ObservationIgnored private var overrideRequestByKey: [TurnKey: UsageRequestRecord] = [:]
+    @ObservationIgnored private var overrideRequestByKey: [TurnKey: (record: UsageRequestRecord, index: Int)] = [:]
+    @ObservationIgnored private var activeFilteredIndices: [Int32]? = []
+    @ObservationIgnored private var lazyFilteredRequestsCache: (revision: UInt64, records: [UsageRequestRecord])?
+
     @ObservationIgnored private var rowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageModelRowSnapshot])?
-    @ObservationIgnored private var workspaceRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageWorkspaceRowSnapshot])?
-    @ObservationIgnored private var effortRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageEffortRowSnapshot])?
-    @ObservationIgnored private var clientSurfaceRowSnapshotCache: (revision: UInt64, language: ResolvedLanguage, rows: [UsageClientSurfaceRowSnapshot])?
-    @ObservationIgnored private var activityHeatmapSnapshotCache: (revision: UInt64, language: ResolvedLanguage, snapshot: UsageActivityHeatmapViewSnapshot)?
-    @ObservationIgnored private var historicalRhythmSnapshotCache: (revision: UInt64, metric: UsageHeatmapMetric, language: ResolvedLanguage, snapshot: UsageHistoricalRhythmViewSnapshot)?
-    @ObservationIgnored private var overviewCostAnatomyCache: (revision: UInt64, language: ResolvedLanguage, snapshot: UsageOverviewCostAnatomySnapshot)?
-    @ObservationIgnored private var attributionTopDriverCache: (revision: UInt64, language: ResolvedLanguage, driver: UsageAttributionTopDriverSnapshot?)?
-    @ObservationIgnored private var sessionDetailViewSnapshotCache: (
-        revision: UInt64,
-        sessionID: String,
-        selectedActorID: String?,
-        topStepsSort: UsageSessionTopStepSort,
-        language: ResolvedLanguage,
-        snapshot: UsageSessionDetailViewSnapshot
-    )?
-    @ObservationIgnored private var sessionViewSnapshotCache: (
-        revision: UInt64,
-        workspaceFilter: UsageWorkspaceFilterState,
-        focusedBucketID: String?,
-        sortKey: UsageSessionSortKey,
-        language: ResolvedLanguage,
-        viewSnapshot: UsageSessionsViewSnapshot
-    )?
-    @ObservationIgnored private var trendSeriesCache: TrendSeriesCacheEntry?
-    @ObservationIgnored private var scatterPlotCache: (revision: UInt64, granularity: UsageScatterGranularity, focusedBucketID: String?, model: UsageScatterPlotModel)?
     @ObservationIgnored private var rowSnapshotsByKey: [RowSnapshotCacheKey: [UsageModelRowSnapshot]] = [:]
-    @ObservationIgnored private var resolvedPricingCache: [ResolvedPricingCacheKey: ResolvedModelPricing?] = [:]
-    @ObservationIgnored private var requestQueryCache: [RequestQueryCacheKey: [UsageRequestRecord]] = [:]
+    @ObservationIgnored private var revisionCaches = RevisionDerivedCaches()
+    @ObservationIgnored private var requestQueryCache: [RequestQueryCacheKey: [Int32]] = [:]
     @ObservationIgnored private var requestQueryCacheOrder: [RequestQueryCacheKey] = []
+
+    @ObservationIgnored private var lastPricingErrorMessage: String?
+    @ObservationIgnored private var lastCollectionResult: UsageCollectionResult?
     @ObservationIgnored private var scanTriggerOrigin: UsageTriggerOrigin = .none
     @ObservationIgnored private var pricingTriggerOrigin: UsageTriggerOrigin = .none
     @ObservationIgnored private var nextScanTaskID: UInt64 = 0
@@ -2289,2977 +906,1178 @@ public final class UsageViewModel {
     @ObservationIgnored private var aggregationGeneration: UInt64 = 0
     @ObservationIgnored private var requestFilterGeneration: UInt64 = 0
     @ObservationIgnored private var autoRefreshGeneration: UInt64 = 0
-    @ObservationIgnored private var autoRefreshWatcherAttempted: Bool = false
+    @ObservationIgnored private var autoRefreshWatcherAttempted = false
     @ObservationIgnored private var hasLoggedPermissionDenied = false
 
     private enum ManagedTaskSlot: Hashable, Sendable {
-        case autoRefresh
-        case didBecomeActive
-        case scan
-        case pricing
-        case hydration
-        case aggregation
-        case requestFilter
-        case searchDebounce
-        case confirmation
-        case backoff
-        case export
+        case autoRefresh, didBecomeActive, scan, pricing, hydration, aggregation, requestFilter, searchDebounce, confirmation, backoff, export
     }
-
     @ObservationIgnored private let managedTasksLock = OSAllocatedUnfairLock<[ManagedTaskSlot: Task<Void, Never>]>(initialState: [:])
-    @ObservationIgnored private var confirmationTask: Task<Void, Never>?
-    @ObservationIgnored private var backoffTask: Task<Void, Never>?
-    @ObservationIgnored private var scanTask: Task<Void, Never>?
-    @ObservationIgnored private var pricingTask: Task<Void, Never>?
-    @ObservationIgnored private var hydrationTask: Task<Void, Never>?
-    @ObservationIgnored private var aggregationTask: Task<Void, Never>?
-    @ObservationIgnored private var requestFilterTask: Task<Void, Never>?
-    @ObservationIgnored private var searchDebounceTask: Task<Void, Never>?
     @ObservationIgnored private var permissionMonitorState: UsagePermissionMonitorState = .inactive
     @ObservationIgnored private var viewVisibilityState: UsageVisibilityState = .hidden
     @ObservationIgnored private var windowActivityState: UsageWindowActivityState = .active
-    public private(set) var lastValidSnapshotAt: Date?
+    @ObservationIgnored private var lastValidSnapshotAt: Date?
+    private enum UsageVisibilityState: Equatable { case hidden, visible }
+    private enum UsageWindowActivityState: Equatable { case inactive, active }
 
-    private enum UsageVisibilityState: Equatable {
-        case hidden
-        case visible
-    }
-
-    private enum UsageWindowActivityState: Equatable {
-        case inactive
-        case active
-    }
-
-    private nonisolated static let backgroundAggregationThreshold: Int = 500
-    private nonisolated static let backgroundResliceThreshold: Int = 2_000
-    private nonisolated static let asyncRequestSortThreshold: Int = 2_000
-    private nonisolated static let maxRequestQueryCacheEntries: Int = 8
-    private nonisolated static let maxRowSnapshotCacheEntries: Int = 16
-    private nonisolated static let maxWindowSelectionCacheEntries: Int = 12
-    private nonisolated static let watcherFallbackIntervalSeconds: Int = 60
+    private nonisolated static let backgroundAggregationThreshold = 500
+    private nonisolated static let backgroundResliceThreshold = 2_000
+    private nonisolated static let asyncRequestSortThreshold = 2_000
+    private nonisolated static let maxRequestQueryCacheEntries = 8
+    private nonisolated static let maxRowSnapshotCacheEntries = 16
+    private nonisolated static let maxWindowSelectionCacheEntries = 12
+    private nonisolated static let watcherFallbackIntervalSeconds = 60
     private nonisolated static let coldStartRecentWindowSeconds: TimeInterval = 7 * 86_400
-    private nonisolated static let usdSubTenthMilliThreshold = Decimal(sign: .plus, exponent: -4, significand: 1)
-    private nonisolated static let usdTenthDollarThreshold = Decimal(sign: .plus, exponent: -1, significand: 1)
 
     public init(
-        proxyHub: ProxyHubViewModel? = nil,
-        preferencesController: AppPreferencesController? = nil,
-        paths: AppSupportPaths = AppSupportPaths(),
-        enableIO: Bool = true,
-        collector: AntigravityUsageCollector? = nil,
-        pricingService: ModelPricingService? = nil,
-        overrideSnapshot: UsageAggregateSnapshot? = nil,
-        overridePricingBaseline: PricingCatalogMachine.Baseline? = nil,
-        overridePricingRefreshedAt: Date? = nil,
-        overrideReferenceDate: Date? = nil,
+        proxyHub: ProxyHubViewModel? = nil, preferencesController: AppPreferencesController? = nil,
+        paths: AppSupportPaths = AppSupportPaths(), enableIO: Bool = true,
+        collector: AntigravityUsageCollector? = nil, pricingService: ModelPricingService? = nil,
+        overrideSnapshot: UsageAggregateSnapshot? = nil, overridePricingBaseline: PricingCatalogMachine.Baseline? = nil,
+        overridePricingRefreshedAt: Date? = nil, overrideReferenceDate: Date? = nil,
         autoRefreshSleepProvider: (@Sendable (Int) async throws -> Void)? = nil,
-        scanTimeoutSeconds: TimeInterval = 30.0,
-        pricingRefreshTimeoutSeconds: TimeInterval = 20.0,
+        scanTimeoutSeconds: TimeInterval = 30.0, pricingRefreshTimeoutSeconds: TimeInterval = 20.0,
         collectOverride: (@Sendable (Date) async throws -> UsageCollectionResult)? = nil
     ) {
-        self.proxyHub = proxyHub
-        self.preferencesController = preferencesController
-        self.enableIO = enableIO
-        self.overrideSnapshot = overrideSnapshot
-        self.overrideReferenceDate = overrideReferenceDate ?? overrideSnapshot?.generatedAt
-        self.autoRefreshSleepProvider = autoRefreshSleepProvider
-        self.scanTimeoutSeconds = scanTimeoutSeconds
-        self.pricingRefreshTimeoutSeconds = pricingRefreshTimeoutSeconds
-        self.collectOverride = collectOverride
+        self.proxyHub = proxyHub; self.preferencesController = preferencesController; self.enableIO = enableIO
+        self.overrideSnapshot = overrideSnapshot; self.overrideReferenceDate = overrideReferenceDate ?? overrideSnapshot?.generatedAt
+        self.autoRefreshSleepProvider = autoRefreshSleepProvider; self.scanTimeoutSeconds = scanTimeoutSeconds
+        self.pricingRefreshTimeoutSeconds = pricingRefreshTimeoutSeconds; self.collectOverride = collectOverride
         self.refreshInterval = preferencesController?.usageRefreshInterval ?? .seconds60
 
-        // Zero disk or network IO in init(): actors and directory watcher only store paths until activated.
         let resolvedCollector = collector ?? AntigravityUsageCollector(
             roots: AntigravityUsageCollector.defaultRoots(),
             cacheFileURL: enableIO ? AntigravityUsageCollector.defaultCacheFileURL(paths: paths) : nil
         )
         self.collector = resolvedCollector
-        self.directoryWatcher = (enableIO && autoRefreshSleepProvider == nil)
-            ? UsageDirectoryWatcher(roots: resolvedCollector.roots, debounceInterval: 0.25)
-            : nil
-        self.pricingService = pricingService ?? ModelPricingService(
-            cacheDirectory: enableIO ? ModelPricingService.defaultCacheDirectory(paths: paths) : nil
-        )
+        self.directoryWatcher = (enableIO && autoRefreshSleepProvider == nil) ? UsageDirectoryWatcher(roots: resolvedCollector.roots, debounceInterval: 0.25) : nil
+        self.pricingService = pricingService ?? ModelPricingService(cacheDirectory: enableIO ? ModelPricingService.defaultCacheDirectory(paths: paths) : nil)
         self.catalog = BundledPricingSnapshot.defaultCatalog
         self.sortKey = .costDescending
 
         if let overrideSnapshot {
-            let presence: SnapshotPresence = overrideSnapshot.isEmpty ? .empty : .populated
-            let initialSelection = UsageTimeWindowSelection.timeRange(overrideSnapshot.timeRange)
+            let sel = UsageTimeWindowSelection.timeRange(overrideSnapshot.timeRange)
             let baseline = overridePricingBaseline ?? .remoteCached(source: .modelsDev, isStale: false)
-            self.navigationMachine = UsageNavigationMachine(
-                activeTab: .overview,
-                timeWindowSelection: initialSelection
-            )
-            self.activeWindowRange = 0..<overrideSnapshot.requests.count
-            self.activeTimeWindowSelection = initialSelection
-            self.snapshot = overrideSnapshot
-            self.heroMetrics = UsageHeroMetricSnapshot(from: overrideSnapshot)
-            self.hasRequestsInWindow = !overrideSnapshot.requests.isEmpty
-            self.sortedModels = overrideSnapshot.sortedModels(by: .costDescending)
-            self.telemetryMachine = UsageTelemetryMachine(initialState: .ready(presence: presence))
+            self.navigationMachine = UsageNavigationMachine(activeTab: .overview, timeWindowSelection: sel)
+            self.activeWindowRange = 0..<overrideSnapshot.requests.count; self.activeTimeWindowSelection = sel
+            self.snapshot = overrideSnapshot; self.heroMetrics = UsageHeroMetricSnapshot(from: overrideSnapshot)
+            self.hasRequestsInWindow = !overrideSnapshot.requests.isEmpty; self.sortedModels = overrideSnapshot.sortedModels(by: .costDescending)
+            self.telemetryMachine = UsageTelemetryMachine(initialState: .ready(presence: overrideSnapshot.isEmpty ? .empty : .populated))
             self.pricingMachine = PricingCatalogMachine(initialState: .idle(baseline))
             self.pricingTierReport = Self.resolveInitialTierReport(baseline: baseline)
             self.lastPricingRefreshedAt = overridePricingRefreshedAt ?? overrideSnapshot.generatedAt
-            self.lastSyncedAt = overrideSnapshot.generatedAt
             self.lastValidSnapshotAt = overrideSnapshot.isEmpty ? nil : overrideSnapshot.generatedAt
             self.activationState = .active
-            self.sidebarBadgeTone = Self.resolveSidebarBadgeTone(
-                telemetryMachine: self.telemetryMachine,
-                pricingMachine: self.pricingMachine,
-                activationState: self.activationState,
-                hasUnpricedTurns: overrideSnapshot.hasUnpricedTurns
-            )
+            self.sidebarBadgeTone = Self.resolveSidebarBadgeTone(telemetryMachine: self.telemetryMachine, pricingMachine: self.pricingMachine, activationState: self.activationState, hasUnpricedTurns: overrideSnapshot.hasUnpricedTurns)
             self.syncOverrideRequestIndexes(from: overrideSnapshot, resetScroll: false)
         } else {
-            let isLiveAppContext = (preferencesController != nil)
-            let initialPreset: UsageRangePreset = isLiveAppContext ? .today : .days7
-            let initialRange: UsageTimeRange = initialPreset.equivalentTimeRange
+            let initialPreset: UsageRangePreset = (preferencesController != nil) ? .today : .days7
             let baseline = overridePricingBaseline ?? .bundledOnly
-            self.navigationMachine = UsageNavigationMachine(
-                activeTab: .overview,
-                timeWindowSelection: .preset(initialPreset)
-            )
+            self.navigationMachine = UsageNavigationMachine(activeTab: .overview, timeWindowSelection: .preset(initialPreset))
             self.activeTimeWindowSelection = .preset(initialPreset)
-            let empty = UsageAggregateSnapshot.empty(timeRange: initialRange)
-            self.snapshot = empty
-            self.heroMetrics = UsageHeroMetricSnapshot(from: empty)
-            self.hasRequestsInWindow = false
-            self.sortedModels = []
+            let empty = UsageAggregateSnapshot.empty(timeRange: initialPreset.equivalentTimeRange)
+            self.snapshot = empty; self.heroMetrics = UsageHeroMetricSnapshot(from: empty)
+            self.hasRequestsInWindow = false; self.sortedModels = []
             self.telemetryMachine = UsageTelemetryMachine(initialState: .idle)
             self.pricingMachine = PricingCatalogMachine(initialState: .idle(baseline))
             self.pricingTierReport = Self.resolveInitialTierReport(baseline: baseline)
-            self.lastPricingRefreshedAt = overridePricingRefreshedAt
-            self.lastSyncedAt = nil
-            self.lastValidSnapshotAt = nil
-            self.activationState = .dormant
-            self.sidebarBadgeTone = Self.resolveSidebarBadgeTone(
-                telemetryMachine: self.telemetryMachine,
-                pricingMachine: self.pricingMachine,
-                activationState: self.activationState,
-                hasUnpricedTurns: false
-            )
+            self.lastPricingRefreshedAt = overridePricingRefreshedAt; self.activationState = .dormant
+            self.sidebarBadgeTone = Self.resolveSidebarBadgeTone(telemetryMachine: self.telemetryMachine, pricingMachine: self.pricingMachine, activationState: self.activationState, hasUnpricedTurns: false)
         }
     }
 
     deinit {
         directoryWatcher?.stop()
-        let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in
-            let active = Array(table.values)
-            table.removeAll()
-            return active
-        }
-        for task in tasks {
-            task.cancel()
-        }
+        let tasks = managedTasksLock.withLock { table -> [Task<Void, Never>] in let a = Array(table.values); table.removeAll(); return a }
+        for task in tasks { task.cancel() }
     }
 
     private func setManagedTask(_ task: Task<Void, Never>?, for slot: ManagedTaskSlot) {
         let previous = managedTasksLock.withLock { table -> Task<Void, Never>? in
-            let old = table[slot]
-            if let task {
-                table[slot] = task
-            } else {
-                table.removeValue(forKey: slot)
-            }
-            return old
+            let old = table[slot]; if let task { table[slot] = task } else { table.removeValue(forKey: slot) }; return old
         }
-        if let previous, previous != task {
-            previous.cancel()
+        if let previous, previous != task { previous.cancel() }
+    }
+    private func hasManagedTask(_ slot: ManagedTaskSlot) -> Bool { managedTasksLock.withLock { $0[slot] != nil } }
+    private static func nextNonZeroGen(_ value: inout UInt64) -> UInt64 { value &+= 1; if value == 0 { value = 1 }; return value }
+
+    // MARK: - Zero-Copy Request Ledger Access & Backward-Compatible Lazy Projection
+
+    private var activeBackingRecords: [UsageRequestRecord] {
+        if let prepared = preparedIndex, prepared.key == activeSnapshotKey { return prepared.index.records }
+        return snapshot.requests
+    }
+
+    public var filteredRequestCount: Int { _ = requestDataRevision; return activeFilteredIndices?.count ?? activeWindowRange.count }
+
+    public func filteredRequestIndex(at row: Int) -> Int32? {
+        _ = requestDataRevision
+        if let indices = activeFilteredIndices { return (row >= 0 && row < indices.count) ? indices[row] : nil }
+        return (row >= 0 && row < activeWindowRange.count) ? Int32(activeWindowRange.lowerBound + row) : nil
+    }
+
+    public func filteredRequestRecord(at row: Int) -> UsageRequestRecord? {
+        _ = requestDataRevision
+        let records = activeBackingRecords
+        let idx: Int
+        if let indices = activeFilteredIndices {
+            guard row >= 0, row < indices.count else { return nil }; idx = Int(indices[row])
+        } else {
+            guard row >= 0, row < activeWindowRange.count else { return nil }; idx = activeWindowRange.lowerBound + row
         }
+        return (idx >= 0 && idx < records.count) ? records[idx] : nil
+    }
+
+    public var filteredRequests: [UsageRequestRecord] {
+        let rev = requestDataRevision
+        guard let indices = activeFilteredIndices else { return snapshot.requests }
+        if indices.isEmpty { return [] }
+        if let cached = lazyFilteredRequestsCache, cached.revision == rev { return cached.records }
+        let records = activeBackingRecords
+        let materialized = indices.compactMap { i -> UsageRequestRecord? in let idx = Int(i); return (idx >= 0 && idx < records.count) ? records[idx] : nil }
+        lazyFilteredRequestsCache = (revision: rev, records: materialized)
+        return materialized
     }
 
     // MARK: - Derived Projections
 
-    public var isScanning: Bool {
-        telemetryMachine.isScanning
-    }
+    public var isScanning: Bool { telemetryMachine.isScanning }
+    public var isRefreshingPrices: Bool { pricingMachine.isRefreshing }
+    public var isScanConfirmed: Bool { hitstopMachine.isConfirmed(.rescan) }
+    public var isPricingRefreshConfirmed: Bool { hitstopMachine.isConfirmed(.refreshPrices) }
+    public func isCopyConfirmed(_ target: UsageHitstopTarget) -> Bool { hitstopMachine.isConfirmed(target) }
+    public var skippedBusyDatabases: Int { lastCollectionResult?.skippedBusyDatabases ?? 0 }
+    public var skippedBusySummaryDBs: Int { lastCollectionResult?.skippedBusySummaryDBs ?? 0 }
+    public var totalSkippedBusyDBs: Int { skippedBusyDatabases + skippedBusySummaryDBs }
+    public var pricingCoverage: UsagePricingCoverageState { heroMetrics.pricingCoverage }
+    public var hasUnpricedRequests: Bool { heroMetrics.unpricedRequests > 0 }
+    public var isPartiallyPriced: Bool { if case .partiallyPriced = heroMetrics.pricingCoverage { return true }; return false }
+    public var isAllUnpriced: Bool { heroMetrics.pricingCoverage == .completelyUnpriced }
+    public var pricedRequestCount: Int { heroMetrics.pricedRequests }
+    public var unpricedRequestCount: Int { heroMetrics.unpricedRequests }
+    public var hasConversationMetadata: Bool { heroMetrics.hasConversationMetadata }
+    public var historicalRhythm: UsageHistoricalRhythmSnapshot { snapshot.historicalRhythm }
+    public var rolling5hBurnRate: UsageBurnRateState { snapshot.rolling5hBurnRate }
+    public var rolling5hBurnRateDetail: UsageBurnRateDetail { snapshot.rolling5hBurnRateDetail }
+    public var effectiveReferenceDate: Date { overrideReferenceDate ?? Date() }
+    public var isPermissionDenied: Bool { telemetryMachine.errorKind == .permissionDenied }
 
-    public var isRefreshingPrices: Bool {
-        pricingMachine.isRefreshing
-    }
-
-    public var isScanConfirmed: Bool {
-        hitstopMachine.isConfirmed(.rescan)
-    }
-
-    public var isPricingRefreshConfirmed: Bool {
-        hitstopMachine.isConfirmed(.refreshPrices)
-    }
-
-    public func isCopyConfirmed(_ target: UsageHitstopTarget) -> Bool {
-        hitstopMachine.isConfirmed(target)
-    }
-
-    public var skippedBusyDatabases: Int {
-        lastCollectionResult?.skippedBusyDatabases ?? 0
-    }
-
-    public var skippedBusySummaryDBs: Int {
-        lastCollectionResult?.skippedBusySummaryDBs ?? 0
-    }
-
-    public var totalSkippedBusyDBs: Int {
-        skippedBusyDatabases + skippedBusySummaryDBs
-    }
-
-    public var pricingCoverage: UsagePricingCoverageState {
-        heroMetrics.pricingCoverage
-    }
-
-    public var hasUnpricedRequests: Bool {
-        heroMetrics.unpricedRequests > 0
-    }
-
-    public var isPartiallyPriced: Bool {
-        if case .partiallyPriced = heroMetrics.pricingCoverage { return true }
-        return false
-    }
-
-    public var isAllUnpriced: Bool {
-        heroMetrics.pricingCoverage == .completelyUnpriced
-    }
-
-    public var pricedRequestCount: Int {
-        heroMetrics.pricedRequests
-    }
-
-    public var unpricedRequestCount: Int {
-        heroMetrics.unpricedRequests
-    }
-
-    public var hasConversationMetadata: Bool {
-        heroMetrics.hasConversationMetadata
-    }
-
-    public var historicalRhythm: UsageHistoricalRhythmSnapshot {
-        snapshot.historicalRhythm
-    }
-
-    public var rolling5hBurnRate: UsageBurnRateState {
-        snapshot.rolling5hBurnRate
-    }
-
-    public var rolling5hBurnRateDetail: UsageBurnRateDetail {
-        snapshot.rolling5hBurnRateDetail
-    }
-
-    /// C6: Switches ONLY the 4 primary hero scalars and pricing coverage when a trend bucket is focused;
-    /// falls back cleanly to `heroMetrics` when no bucket is focused.
+    /// C6: Switches ONLY the 4 primary hero scalars and pricing coverage when a trend bucket is focused.
     public var focusedHeroMetrics: UsageHeroMetricSnapshot {
         guard let focus = focusedBucket else { return heroMetrics }
-        if focus.isHourly, let bucket = snapshot.hourlyBuckets.first(where: { $0.hourKey == focus.bucketID }) {
+        if focus.isHourly, let b = snapshot.hourlyBuckets.first(where: { $0.hourKey == focus.bucketID }) {
             return UsageHeroMetricSnapshot(
-                totalCostUSD: bucket.totalCostUSD,
-                totalRequests: bucket.requestCount,
-                pricedRequests: bucket.pricedRequestCount,
-                unpricedRequests: bucket.unpricedRequestCount,
-                totalTokens: bucket.totalTokens,
-                totalInputTokens: bucket.inputTokens,
-                totalOutputTokens: bucket.outputTokens,
-                totalCacheReadTokens: bucket.cacheReadTokens,
-                totalCacheWriteTokens: bucket.cacheWriteTokens,
-                overallCacheHitRate: bucket.cacheHitRate,
-                weightedDecodeTokensPerSecond: heroMetrics.weightedDecodeTokensPerSecond,
-                weightedEstimatedTokensPerSecond: heroMetrics.weightedEstimatedTokensPerSecond,
-                medianTTFTMs: heroMetrics.medianTTFTMs,
-                finOps: heroMetrics.finOps,
-                sessionCount: heroMetrics.sessionCount,
-                pricingCoverage: bucket.pricingCoverage,
-                metadataAvailability: heroMetrics.metadataAvailability
+                totalCostUSD: b.totalCostUSD, totalRequests: b.requestCount, pricedRequests: b.pricedRequestCount,
+                unpricedRequests: b.unpricedRequestCount, totalTokens: b.totalTokens, totalInputTokens: b.inputTokens,
+                totalOutputTokens: b.outputTokens, totalCacheReadTokens: b.cacheReadTokens, totalCacheWriteTokens: b.cacheWriteTokens,
+                overallCacheHitRate: b.cacheHitRate, pricingCoverage: b.pricingCoverage, base: heroMetrics
             )
         }
-        if !focus.isHourly, let bucket = snapshot.dailyBuckets.first(where: { $0.dayKey == focus.bucketID }) {
+        if !focus.isHourly, let b = snapshot.dailyBuckets.first(where: { $0.dayKey == focus.bucketID }) {
             return UsageHeroMetricSnapshot(
-                totalCostUSD: bucket.totalCostUSD,
-                totalRequests: bucket.requestCount,
-                pricedRequests: bucket.pricedRequestCount,
-                unpricedRequests: bucket.unpricedRequestCount,
-                totalTokens: bucket.totalTokens,
-                totalInputTokens: bucket.inputTokens,
-                totalOutputTokens: bucket.outputTokens,
-                totalCacheReadTokens: bucket.cacheReadTokens,
-                totalCacheWriteTokens: bucket.cacheWriteTokens,
-                overallCacheHitRate: bucket.cacheHitRate,
-                weightedDecodeTokensPerSecond: heroMetrics.weightedDecodeTokensPerSecond,
-                weightedEstimatedTokensPerSecond: heroMetrics.weightedEstimatedTokensPerSecond,
-                medianTTFTMs: heroMetrics.medianTTFTMs,
-                finOps: heroMetrics.finOps,
-                sessionCount: heroMetrics.sessionCount,
-                pricingCoverage: bucket.pricingCoverage,
-                metadataAvailability: heroMetrics.metadataAvailability
+                totalCostUSD: b.totalCostUSD, totalRequests: b.requestCount, pricedRequests: b.pricedRequestCount,
+                unpricedRequests: b.unpricedRequestCount, totalTokens: b.totalTokens, totalInputTokens: b.inputTokens,
+                totalOutputTokens: b.outputTokens, totalCacheReadTokens: b.cacheReadTokens, totalCacheWriteTokens: b.cacheWriteTokens,
+                overallCacheHitRate: b.cacheHitRate, pricingCoverage: b.pricingCoverage, base: heroMetrics
             )
         }
         return heroMetrics
     }
 
-    private nonisolated static func resolveInitialTierReport(
-        baseline: PricingCatalogMachine.Baseline
-    ) -> PricingTierAttemptReport {
-        switch baseline {
-        case .bundledOnly:
-            return .bundledOnly
-        case .remoteCached(let source, let isStale):
-            return .forHydratedCache(source: source, isStale: isStale)
-        }
+    private nonisolated static func resolveInitialTierReport(baseline: PricingCatalogMachine.Baseline) -> PricingTierAttemptReport {
+        switch baseline { case .bundledOnly: .bundledOnly; case .remoteCached(let s, let stale): .forHydratedCache(source: s, isStale: stale) }
     }
 
     private func syncSidebarBadgeTone() {
-        let next = Self.resolveSidebarBadgeTone(
-            telemetryMachine: telemetryMachine,
-            pricingMachine: pricingMachine,
-            activationState: activationState,
-            hasUnpricedTurns: snapshot.hasUnpricedTurns
-        )
-        if sidebarBadgeTone != next {
-            sidebarBadgeTone = next
-        }
+        let next = Self.resolveSidebarBadgeTone(telemetryMachine: telemetryMachine, pricingMachine: pricingMachine, activationState: activationState, hasUnpricedTurns: snapshot.hasUnpricedTurns)
+        if sidebarBadgeTone != next { sidebarBadgeTone = next }
     }
 
     private nonisolated static func resolveSidebarBadgeTone(
-        telemetryMachine: UsageTelemetryMachine,
-        pricingMachine: PricingCatalogMachine,
-        activationState: UsageActivationState,
-        hasUnpricedTurns: Bool
+        telemetryMachine: UsageTelemetryMachine, pricingMachine: PricingCatalogMachine, activationState: UsageActivationState, hasUnpricedTurns: Bool
     ) -> StatusDotTone? {
-        if telemetryMachine.errorKind != nil {
-            return .red
-        }
-        if hasUnpricedTurns || pricingMachine.backoffReason != nil {
-            return .amber
-        }
-        if telemetryMachine.snapshotPresence == .populated {
-            return .green
-        }
-        if activationState == .dormant {
-            return nil
-        }
-        return .neutral
+        if telemetryMachine.errorKind != nil { return .red }
+        if hasUnpricedTurns || pricingMachine.backoffReason != nil { return .amber }
+        if telemetryMachine.snapshotPresence == .populated { return .green }
+        return activationState == .dormant ? nil : .neutral
     }
 
     public var pricingBadgeTone: StatusDotTone {
-        if pricingMachine.backoffReason != nil {
-            return .amber
-        }
-        switch pricingMachine.baseline {
-        case .bundledOnly:
-            return .neutral
-        case .remoteCached(_, let isStale):
-            return isStale ? .amber : .green
-        }
-    }
-
-    public var effectiveReferenceDate: Date {
-        overrideReferenceDate ?? Date()
-    }
-
-    public var isPermissionDenied: Bool {
-        telemetryMachine.errorKind == .permissionDenied
+        if pricingMachine.backoffReason != nil { return .amber }
+        switch pricingMachine.baseline { case .bundledOnly: return .neutral; case .remoteCached(_, let stale): return stale ? .amber : .green }
     }
 
     public var isOfflineSnapshotDegraded: Bool {
-        guard telemetryMachine.snapshotPresence == .populated else {
-            return false
-        }
-        if telemetryMachine.errorKind != nil {
-            return true
-        }
-        if pricingMachine.backoffReason != nil {
-            return true
-        }
-        if activationState == .active, pricingMachine.baseline == .bundledOnly {
-            return true
-        }
-        return false
+        guard telemetryMachine.snapshotPresence == .populated else { return false }
+        return telemetryMachine.errorKind != nil || pricingMachine.backoffReason != nil || (activationState == .active && pricingMachine.baseline == .bundledOnly)
     }
 
     public func offlineSnapshotBadgeText(l10n: L10n) -> String {
-        if let snapshotTime = lastValidSnapshotAt {
-            let formatted = Self.formatShortClockTime(snapshotTime)
-            return l10n.usageOfflineSnapshotWithTime(formatted)
-        }
-        return l10n.usageOfflineSnapshotLabel
+        lastValidSnapshotAt.map { l10n.usageOfflineSnapshotWithTime(Self.formatShortClockTime($0)) } ?? l10n.usageOfflineSnapshotLabel
     }
 
-    public var hasRawRecordsAcrossAllRanges: Bool {
-        !rawTurns.isEmpty || (overrideSnapshot?.isEmpty == false)
-    }
-
-    /// Resolves the outbound network policy for public pricing catalog refreshes, honoring both
-    /// `ProxyConfig.routingMode` and `AppPreferences.updateProxyPolicy`.
-    ///
-    /// Privacy rule: NEVER silently bypasses system proxy via `.direct`; under `.appProxyOnly`,
-    /// unavailable/invalid proxies fail closed with `.blockedFailClosed`.
     public func resolvePricingNetworkPolicy() -> PricingNetworkPolicy {
         let updatePolicy = preferencesController?.preferences.updateProxyPolicy ?? .automatic
-        let probeReport: AppUpdateProxyProbeReport?
-        if case .completed(let report, _) = proxyHub?.probeState {
-            probeReport = AppUpdateProxyProbeReport(
-                socksReachable: report.socksReachable,
-                httpOnlyDetected: report.httpOnlyDetected,
-                httpsReachable: report.httpsReachable
-            )
-        } else {
-            probeReport = nil
-        }
-
-        let decision = AppUpdateRouteResolver.resolve(
-            policy: updatePolicy,
-            config: proxyHub?.config,
-            probeCompletedReport: probeReport
-        )
-        switch decision {
-        case .systemProxy:
-            return .systemProxy
-        case .appProxy(let resolvedConfig, let transport):
-            let mapped: AppProxyTransport = (transport == .socks5) ? .socks5 : .httpConnect
-            return .useProxy(resolvedConfig, transport: mapped)
-        case .blockedFailClosed:
-            return .blockedFailClosed
-        case .needsExternalProbe:
-            return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
+        let probeReport: AppUpdateProxyProbeReport? = if case .completed(let r, _) = proxyHub?.probeState {
+            AppUpdateProxyProbeReport(socksReachable: r.socksReachable, httpOnlyDetected: r.httpOnlyDetected, httpsReachable: r.httpsReachable)
+        } else { nil }
+        switch AppUpdateRouteResolver.resolve(policy: updatePolicy, config: proxyHub?.config, probeCompletedReport: probeReport) {
+        case .systemProxy: return .systemProxy
+        case .appProxy(let cfg, let transport): return .useProxy(cfg, transport: transport == .socks5 ? .socks5 : .httpConnect)
+        case .blockedFailClosed: return .blockedFailClosed
+        case .needsExternalProbe: return updatePolicy == .appProxyOnly ? .blockedFailClosed : .systemProxy
         }
     }
 
     private func resolveEffectivePricingRoutePreflightAsync() async -> AppUpdateRoutePreflightOutcome {
         await AppUpdateRouteCoordinator.resolve(
-            policyProvider: { [weak self] in
-                await MainActor.run {
-                    self?.preferencesController?.preferences.updateProxyPolicy ?? .automatic
-                }
-            },
-            configProvider: { [weak self] in
-                await MainActor.run {
-                    self?.proxyHub?.config
-                }
-            },
+            policyProvider: { [weak self] in await MainActor.run { self?.preferencesController?.preferences.updateProxyPolicy ?? .automatic } },
+            configProvider: { [weak self] in await MainActor.run { self?.proxyHub?.config } },
             probe: { [weak self] config, timeoutMs in
-                if let proxyHub = await MainActor.run(body: { self?.proxyHub }) {
-                    return await proxyHub.probeForGate(config: config, timeoutMs: timeoutMs)
-                }
+                if let proxyHub = await MainActor.run(body: { self?.proxyHub }) { return await proxyHub.probeForGate(config: config, timeoutMs: timeoutMs) }
                 return await ProxyHealthProbe.probe(config: config, timeoutMs: timeoutMs)
             },
-            timeoutMs: 1500
+            timeoutMs: 1_500
         )
     }
 
     private nonisolated static func pricingPolicy(from route: HTTPProxyRoute) -> PricingNetworkPolicy {
-        switch route {
-        case .direct:
-            return .direct
-        case .systemProxy:
-            return .systemProxy
-        case .appProxy(let config, let transport):
-            return .useProxy(config, transport: transport)
-        }
+        switch route { case .direct: .direct; case .systemProxy: .systemProxy; case .appProxy(let c, let t): .useProxy(c, transport: t) }
     }
 
-    // MARK: - Visibility, Window Activity, Auto-Refresh & Full Disk Access Auto-Recheck Loop
+    // MARK: - Visibility, Window Activity, Auto-Refresh & FDA Auto-Recheck
 
     public func setVisible(_ visible: Bool) {
         let next: UsageVisibilityState = visible ? .visible : .hidden
         guard viewVisibilityState != next else { return }
-        viewVisibilityState = next
-        syncPermissionRecheckMonitoring()
-        syncAutoRefreshLoop()
-        if visible,
-           enableIO,
-           activationState == .active,
-           telemetryMachine.errorKind == .permissionDenied,
-           !telemetryMachine.isScanning {
+        viewVisibilityState = next; syncPermissionRecheckMonitoring(); syncAutoRefreshLoop()
+        if visible, enableIO, activationState == .active, telemetryMachine.errorKind == .permissionDenied, !telemetryMachine.isScanning {
             requestScan(origin: .automatic)
         }
     }
-
     public func setWindowActive(_ active: Bool) {
         let next: UsageWindowActivityState = active ? .active : .inactive
         guard windowActivityState != next else { return }
-        windowActivityState = next
-        syncAutoRefreshLoop()
+        windowActivityState = next; syncAutoRefreshLoop()
     }
-
-    public func selectRefreshInterval(_ interval: UsageRefreshInterval) {
-        guard refreshInterval != interval else { return }
-        refreshInterval = interval
-    }
-
-    public func handleExternalRefreshIntervalChanged(_ interval: UsageRefreshInterval) {
-        guard refreshInterval != interval else { return }
-        refreshInterval = interval
-    }
-
-    public func resetTimeRangeFilter() {
-        selectPresetRange(.all)
-    }
-
-    /// Selects a CC Switch date range preset (`Today`, `24H`, `7D`, `14D`, `30D`, `All`) with O(1) cache lookup.
-    public func selectRangePreset(_ preset: UsageRangePreset) {
-        selectPresetRange(preset)
-    }
-
-    /// Unified preset selector wired directly to `UsageNavigationMachine` and `UsageTimeWindowSelection`.
-    public func selectPresetRange(_ preset: UsageRangePreset) {
-        selectTimeWindow(.preset(preset))
-    }
-
-    /// Selects an inclusive local civil custom date range (`yyyy-MM-dd`) wired to `UsageNavigationMachine`.
-    public func selectCustomDateRange(_ range: UsageCustomDateRange) {
-        selectTimeWindow(.custom(range))
-    }
+    public func selectRefreshInterval(_ interval: UsageRefreshInterval) { if refreshInterval != interval { refreshInterval = interval } }
+    public func handleExternalRefreshIntervalChanged(_ interval: UsageRefreshInterval) { if refreshInterval != interval { refreshInterval = interval } }
+    public func resetTimeRangeFilter() { selectPresetRange(.all) }
+    public func selectRangePreset(_ preset: UsageRangePreset) { selectPresetRange(preset) }
+    public func selectPresetRange(_ preset: UsageRangePreset) { selectTimeWindow(.preset(preset)) }
+    public func selectCustomDateRange(_ range: UsageCustomDateRange) { selectTimeWindow(.custom(range)) }
 
     public func selectTimeWindow(_ selection: UsageTimeWindowSelection) {
-        if customDateDraftMachine.isOpen {
-            customDateDraftMachine.transition(.cancel)
-        }
+        if customDateDraftMachine.isOpen { customDateDraftMachine.transition(.cancel) }
         guard navigationMachine.timeWindowSelection != selection else { return }
-        cancelSearchDebounceAndReset()
-        navigationMachine.transition(.selectTimeWindow(selection))
-        applySelectedTimeWindowChange()
+        cancelSearchDebounceAndReset(); navigationMachine.transition(.selectTimeWindow(selection)); applySelectedTimeWindowChange()
     }
 
     // MARK: - Custom Date Draft FSM Actions
 
-    private var currentMaxDayKey: String {
-        Self.localDayKey(for: effectiveReferenceDate)
-    }
-
+    private var currentMaxDayKey: String { Self.localDayKey(for: effectiveReferenceDate) }
     public func openCustomDateDraft() {
         let maxDay = currentMaxDayKey
-        let defaultEnd = maxDay
         let defaultStart: String = switch navigationMachine.timeWindowSelection {
-        case .custom(let range):
-            range.startDay
-        case .preset(let preset):
-            if let cutoff = preset.cutoffDate(relativeTo: effectiveReferenceDate, calendar: .current) {
-                Self.localDayKey(for: cutoff)
-            } else {
-                snapshot.dailyBuckets.first?.dayKey ?? maxDay
-            }
+        case .custom(let range): range.startDay
+        case .preset(let preset): preset.cutoffDate(relativeTo: effectiveReferenceDate, calendar: .current).map { Self.localDayKey(for: $0) } ?? snapshot.dailyBuckets.first?.dayKey ?? maxDay
         }
-        _ = customDateDraftMachine.transition(
-            .openFromSelection(
-                navigationMachine.timeWindowSelection,
-                defaultStartDay: defaultStart,
-                defaultEndDay: defaultEnd,
-                maxDay: maxDay
-            )
-        )
+        _ = customDateDraftMachine.transition(.openFromSelection(navigationMachine.timeWindowSelection, defaultStartDay: defaultStart, defaultEndDay: maxDay, maxDay: maxDay))
     }
-
-    public func updateCustomDateStart(_ day: String) {
-        _ = customDateDraftMachine.transition(.updateStartDay(day, maxDay: currentMaxDayKey))
-    }
-
-    public func updateCustomDateEnd(_ day: String) {
-        _ = customDateDraftMachine.transition(.updateEndDay(day, maxDay: currentMaxDayKey))
-    }
-
-    @discardableResult
-    public func applyQuickCustomDateRange(startDay: String, endDay: String) -> Bool {
-        let effects = customDateDraftMachine.transition(
-            .applyQuickRange(startDay: startDay, endDay: endDay, maxDay: currentMaxDayKey)
-        )
-        for effect in effects {
-            if case .commitRange(let range) = effect {
-                selectCustomDateRange(range)
-                return true
-            }
+    public func updateCustomDateStart(_ day: String) { _ = customDateDraftMachine.transition(.updateStartDay(day, maxDay: currentMaxDayKey)) }
+    public func updateCustomDateEnd(_ day: String) { _ = customDateDraftMachine.transition(.updateEndDay(day, maxDay: currentMaxDayKey)) }
+    @discardableResult public func applyQuickCustomDateRange(startDay: String, endDay: String) -> Bool {
+        for e in customDateDraftMachine.transition(.applyQuickRange(startDay: startDay, endDay: endDay, maxDay: currentMaxDayKey)) {
+            if case .commitRange(let r) = e { selectCustomDateRange(r); return true }
         }
         return false
     }
-
-    @discardableResult
-    public func commitCustomDateDraft() -> Bool {
-        let effects = customDateDraftMachine.transition(.commit(maxDay: currentMaxDayKey))
-        for effect in effects {
-            if case .commitRange(let range) = effect {
-                selectCustomDateRange(range)
-                return true
-            }
+    @discardableResult public func commitCustomDateDraft() -> Bool {
+        for e in customDateDraftMachine.transition(.commit(maxDay: currentMaxDayKey)) {
+            if case .commitRange(let r) = e { selectCustomDateRange(r); return true }
         }
         return false
     }
-
-    public func cancelCustomDateDraft() {
-        _ = customDateDraftMachine.transition(.cancel)
-    }
+    public func cancelCustomDateDraft() { _ = customDateDraftMachine.transition(.cancel) }
 
     // MARK: - Explore Lens, Bucket Focus, Heatmap Drill (C3), Diagnostics & Attribution Scope Filters
 
-    public func selectExploreLens(_ lens: UsageExploreLens) {
-        guard navigationMachine.exploreLens != lens else { return }
-        navigationMachine.transition(.selectExploreLens(lens))
-    }
-
+    public func selectExploreLens(_ lens: UsageExploreLens) { if navigationMachine.exploreLens != lens { navigationMachine.transition(.selectExploreLens(lens)) } }
     public func selectHeatmapMetric(_ metric: UsageHeatmapMetric) {
         guard navigationMachine.heatmapMetric != metric else { return }
-        navigationMachine.transition(.selectHeatmapMetric(metric))
-        historicalRhythmSnapshotCache = nil
-        bumpRowDataRevision()
+        navigationMachine.transition(.selectHeatmapMetric(metric)); revisionCaches.historicalRhythm = nil; bumpRowDataRevision()
     }
-
-    public func toggleFocusedBucket(_ bucketID: String) {
-        navigationMachine.transition(.toggleFocusedBucket(bucketID))
-        refreshFilteredRequests(resetScroll: true)
-        bumpRowDataRevision()
-    }
-
+    public func toggleFocusedBucket(_ bucketID: String) { navigationMachine.transition(.toggleFocusedBucket(bucketID)); refreshFilteredRequests(resetScroll: true); bumpRowDataRevision() }
     public func clearFocusedBucket() {
         guard navigationMachine.focusedBucketID != nil else { return }
-        navigationMachine.transition(.clearFocusedBucket)
-        refreshFilteredRequests(resetScroll: true)
-        bumpRowDataRevision()
+        navigationMachine.transition(.clearFocusedBucket); refreshFilteredRequests(resetScroll: true); bumpRowDataRevision()
     }
-
-    /// C3 Scheme A: Drills from any historical Activity Rhythm cell (12-week calendar or 7×12 matrix)
-    /// into the Requests tab, atomically switching the active time window to the target single day
-    /// (or `.all` for weekday×hour cells outside narrow windows) when the cell lies outside the current window.
     public func drillIntoHeatmapCell(_ filter: UsageHeatmapDrillFilter) {
         let switchedWindow = resolveHeatmapDrillTargetWindow(for: filter)
         if switchedWindow != nil {
-            if customDateDraftMachine.isOpen {
-                customDateDraftMachine.transition(.cancel)
-            }
+            if customDateDraftMachine.isOpen { customDateDraftMachine.transition(.cancel) }
             cancelSearchDebounceAndReset()
         }
         navigationMachine.transition(.drillIntoHeatmapCell(filter, timeWindow: switchedWindow))
-        if switchedWindow != nil {
-            applySelectedTimeWindowChange()
-        } else {
-            refreshFilteredRequests(resetScroll: true)
-            bumpRowDataRevision()
-        }
+        if switchedWindow != nil { applySelectedTimeWindowChange() }
+        else { refreshFilteredRequests(resetScroll: true); bumpRowDataRevision() }
     }
-
     public func clearHeatmapDrillFilter() {
         guard navigationMachine.heatmapDrillState.isActive else { return }
-        navigationMachine.transition(.clearHeatmapDrillFilter)
-        refreshFilteredRequests(resetScroll: true)
-        bumpRowDataRevision()
+        navigationMachine.transition(.clearHeatmapDrillFilter); refreshFilteredRequests(resetScroll: true); bumpRowDataRevision()
     }
-
     public func returnFromHeatmapDrill() {
         guard navigationMachine.heatmapDrillState.isActive else { return }
-        navigationMachine.transition(.returnFromHeatmapDrill)
-        refreshFilteredRequests(resetScroll: true)
-        bumpRowDataRevision()
+        navigationMachine.transition(.returnFromHeatmapDrill); refreshFilteredRequests(resetScroll: true); bumpRowDataRevision()
     }
 
     private func resolveHeatmapDrillTargetWindow(for filter: UsageHeatmapDrillFilter) -> UsageTimeWindowSelection? {
         let currentSelection = navigationMachine.timeWindowSelection
-        if case .preset(.all) = currentSelection {
-            return nil
+        if case .preset(.all) = currentSelection { return nil }
+        let hasMatches: Bool = if let prepared = preparedIndex, prepared.key == activeSnapshotKey {
+            !prepared.index.filterAndSortRequestIndices(in: activeWindowRange, calendar: .current, heatmapDrillFilter: filter).isEmpty
+        } else {
+            !UsageAggregator.filterAndSortRequests(snapshot.requests, assumePreSortedByTimeDescending: true, heatmapDrillFilter: filter, calendar: .current).isEmpty
         }
-        let hasMatchesInActiveWindow = !UsageAggregator.filterAndSortRequests(
-            snapshot.requests,
-            assumePreSortedByTimeDescending: true,
-            heatmapDrillFilter: filter,
-            calendar: .current
-        ).isEmpty
-        if hasMatchesInActiveWindow {
-            return nil
-        }
+        if hasMatches { return nil }
         switch filter {
         case .calendarDay(let dayKey):
             guard let targetRange = UsageCustomDateRange.singleDay(dayKey) else { return nil }
             let targetSelection = UsageTimeWindowSelection.custom(targetRange)
-            return (currentSelection == targetSelection) ? nil : targetSelection
-
-        case .weekdayHourPair:
-            return .preset(.all)
+            return currentSelection == targetSelection ? nil : targetSelection
+        case .weekdayHourPair: return .preset(.all)
         }
     }
 
     public func selectRequestDiagnosticFilter(_ filter: UsageRequestDiagnosticFilter) {
         guard navigationMachine.requestDiagnosticFilter != filter else { return }
-        navigationMachine.transition(.selectRequestDiagnosticFilter(filter))
-        refreshFilteredRequests(resetScroll: true)
+        navigationMachine.transition(.selectRequestDiagnosticFilter(filter)); refreshFilteredRequests(resetScroll: true)
     }
-
     public func drillIntoDiagnosticRequests(_ filter: UsageRequestDiagnosticFilter) {
         let changed = (navigationMachine.requestDiagnosticFilter != filter)
         navigationMachine.transition(.drillIntoDiagnosticRequests(filter))
-        if changed {
-            refreshFilteredRequests(resetScroll: true)
-        } else if case .deferred(let resetScroll) = requestQueryState {
-            refreshFilteredRequests(resetScroll: resetScroll, clearStaleOnAsyncStart: true)
-        } else {
-            requestScrollToTopToken &+= 1
-        }
+        if changed { refreshFilteredRequests(resetScroll: true) }
+        else if case .deferred(let r) = requestQueryState { refreshFilteredRequests(resetScroll: r, clearStaleOnAsyncStart: true) }
+        else { requestScrollToTopToken &+= 1 }
     }
-
     public func selectRequestAttributionFilter(_ filter: UsageRequestAttributionFilter?) {
         guard navigationMachine.requestAttributionFilter != filter else { return }
-        navigationMachine.transition(.selectRequestAttributionFilter(filter))
-        refreshFilteredRequests(resetScroll: true)
+        navigationMachine.transition(.selectRequestAttributionFilter(filter)); refreshFilteredRequests(resetScroll: true)
     }
-
     public func drillIntoAttributionRequests(_ filter: UsageRequestAttributionFilter) {
         let changed = (navigationMachine.requestAttributionFilter != filter)
         navigationMachine.transition(.drillIntoAttributionRequests(filter))
-        if changed {
-            refreshFilteredRequests(resetScroll: true)
-        } else if case .deferred(let resetScroll) = requestQueryState {
-            refreshFilteredRequests(resetScroll: resetScroll, clearStaleOnAsyncStart: true)
-        } else {
-            requestScrollToTopToken &+= 1
-        }
+        if changed { refreshFilteredRequests(resetScroll: true) }
+        else if case .deferred(let r) = requestQueryState { refreshFilteredRequests(resetScroll: r, clearStaleOnAsyncStart: true) }
+        else { requestScrollToTopToken &+= 1 }
     }
 
-    /// Unified read-only list of active scope filter chips for Track 2A/2B/2C bar rendering.
     public func activeScopeChips(l10n: L10n) -> [UsageScopeFilterChipSnapshot] {
         var chips: [UsageScopeFilterChipSnapshot] = []
-
         if let bucketID = navigationMachine.focusedBucketID {
             let label: String
             if bucketID.count >= 13, let tIdx = bucketID.firstIndex(of: "T") {
-                let hourPart = bucketID[bucketID.index(after: tIdx)...]
-                let hourInt = Int(hourPart) ?? 0
-                let nextHour = (hourInt + 1) % 24
-                let span = "\(Self.twoDigitString(hourInt)):00–\(Self.twoDigitString(nextHour)):00"
-                if let custom = navigationMachine.customDateRange, custom.dayCount > 1 {
-                    label = "\(bucketID[..<tIdx]) \(span)"
-                } else {
-                    label = span
-                }
-            } else {
-                label = bucketID
-            }
-            chips.append(
-                UsageScopeFilterChipSnapshot(
-                    id: "bucket:\(bucketID)",
-                    kind: .focusedBucket(id: bucketID),
-                    label: l10n.usageScopeChipFormatted(
-                        prefix: l10n.usageScopeChipPrefixFocus,
-                        value: label
-                    )
-                )
-            )
+                let h = Int(bucketID[bucketID.index(after: tIdx)...]) ?? 0
+                let span = "\(Self.twoDigitString(h)):00–\(Self.twoDigitString((h + 1) % 24)):00"
+                label = (navigationMachine.customDateRange?.dayCount ?? 0) > 1 ? "\(bucketID[..<tIdx]) \(span)" : span
+            } else { label = bucketID }
+            chips.append(UsageScopeFilterChipSnapshot(id: "bucket:\(bucketID)", label: l10n.usageScopeChipFormatted(prefix: l10n.usageScopeChipPrefixFocus, value: label), kind: .focusedBucket(id: bucketID)))
         }
-
         if let drill = navigationMachine.heatmapDrillFilter {
-            let drillValue = l10n.usageHeatmapDrillChipLabel(drill)
-            chips.append(
-                UsageScopeFilterChipSnapshot(
-                    id: "heatmap:\(drillValue)",
-                    kind: .heatmapDrill(drill),
-                    label: l10n.usageScopeChipFormatted(
-                        prefix: l10n.usageScopeChipPrefixRhythm,
-                        value: drillValue
-                    )
-                )
-            )
+            let v = l10n.usageHeatmapDrillChipLabel(drill)
+            chips.append(UsageScopeFilterChipSnapshot(id: "heatmap:\(v)", label: l10n.usageScopeChipFormatted(prefix: l10n.usageScopeChipPrefixRhythm, value: v), kind: .heatmapDrill(drill)))
         }
-
-        if let wsName = selectedWorkspaceFilterDisplayName(l10n: l10n),
-           let wsID = navigationMachine.workspaceFilter.workspaceID {
-            chips.append(
-                UsageScopeFilterChipSnapshot(
-                    id: "workspace:\(wsID)",
-                    kind: .workspace(id: wsID),
-                    label: l10n.usageScopeChipFormatted(
-                        prefix: l10n.usageScopeChipPrefixProject,
-                        value: wsName
-                    )
-                )
-            )
+        if let wsName = selectedWorkspaceFilterDisplayName(l10n: l10n), let wsID = navigationMachine.workspaceFilter.workspaceID {
+            chips.append(UsageScopeFilterChipSnapshot(id: "workspace:\(wsID)", label: l10n.usageScopeChipFormatted(prefix: l10n.usageScopeChipPrefixProject, value: wsName), kind: .workspace(id: wsID)))
         }
-
-        if let attribution = navigationMachine.requestAttributionFilter {
-            let prefix: String
-            let value: String
-            switch attribution {
-            case .modelFamily(let famID):
-                prefix = l10n.usageScopeChipPrefixModel
-                value = availableRequestModels.first(where: { $0.canonicalFamilyID == famID })?.displayName
-                    ?? snapshot.models.first(where: { $0.canonicalFamilyID == famID })?.displayName
-                    ?? famID
-            case .effortTier(let tier):
-                prefix = l10n.usageScopeChipPrefixEffort
-                value = l10n.usageEffortTierLabel(tier)
-            case .clientSurface(let surface):
-                prefix = l10n.usageScopeChipPrefixClient
-                value = l10n.usageClientSurfaceLabel(surface)
+        if let attr = navigationMachine.requestAttributionFilter {
+            let (prefix, val): (String, String) = switch attr {
+            case .modelFamily(let famID): (l10n.usageScopeChipPrefixModel, availableRequestModels.first(where: { $0.canonicalFamilyID == famID })?.displayName ?? snapshot.models.first(where: { $0.canonicalFamilyID == famID })?.displayName ?? famID)
+            case .effortTier(let tier): (l10n.usageScopeChipPrefixEffort, l10n.usageEffortTierLabel(tier))
+            case .clientSurface(let s): (l10n.usageScopeChipPrefixClient, l10n.usageClientSurfaceLabel(s))
             }
-            chips.append(
-                UsageScopeFilterChipSnapshot(
-                    id: "attribution:\(value)",
-                    kind: .attribution(attribution),
-                    label: l10n.usageScopeChipFormatted(prefix: prefix, value: value)
-                )
-            )
+            chips.append(UsageScopeFilterChipSnapshot(id: "attribution:\(val)", label: l10n.usageScopeChipFormatted(prefix: prefix, value: val), kind: .attribution(attr)))
         }
-
         if navigationMachine.requestDiagnosticFilter != .all {
             let diag = navigationMachine.requestDiagnosticFilter
-            chips.append(
-                UsageScopeFilterChipSnapshot(
-                    id: "diagnostic:\(diag.rawValue)",
-                    kind: .diagnostic(diag),
-                    label: l10n.usageScopeChipFormatted(
-                        prefix: l10n.usageScopeChipPrefixDiagnostic,
-                        value: l10n.usageRequestDiagnosticFilterLabel(diag)
-                    )
-                )
-            )
+            chips.append(UsageScopeFilterChipSnapshot(id: "diagnostic:\(diag.rawValue)", label: l10n.usageScopeChipFormatted(prefix: l10n.usageScopeChipPrefixDiagnostic, value: l10n.usageRequestDiagnosticFilterLabel(diag)), kind: .diagnostic(diag)))
         }
-
         return chips
     }
 
     public func removeScopeChip(_ kind: UsageScopeFilterChipKind) {
         switch kind {
-        case .focusedBucket:
-            clearFocusedBucket()
-        case .heatmapDrill:
-            clearHeatmapDrillFilter()
-        case .workspace:
-            clearWorkspaceFilter()
-        case .attribution:
-            selectRequestAttributionFilter(nil)
-        case .diagnostic:
-            selectRequestDiagnosticFilter(.all)
+        case .focusedBucket: clearFocusedBucket(); case .heatmapDrill: clearHeatmapDrillFilter()
+        case .workspace: clearWorkspaceFilter(); case .attribution: selectRequestAttributionFilter(nil); case .diagnostic: selectRequestDiagnosticFilter(.all)
         }
     }
 
     public func resetAllFilters() {
-        let hadScope = navigationMachine.hasActiveScopeFilters
-        let hadBucket = navigationMachine.focusedBucketID != nil
-        let hadSearch = !searchMachine.isIdle
-        let hadLegacy = (selectedRequestModelFilter != nil) || (requestTimingFilter != .all)
+        let hadScope = navigationMachine.hasActiveScopeFilters, hadBucket = navigationMachine.focusedBucketID != nil
+        let hadSearch = !searchMachine.isIdle, hadLegacy = (selectedRequestModelFilter != nil) || (requestTimingFilter != .all)
         navigationMachine.transition(.resetAllFilters)
-        selectedRequestModelFilter = nil
-        requestTimingFilter = .all
-        cancelSearchDebounceAndReset()
-        if hadBucket {
-            bumpRowDataRevision()
-        }
-        if hadScope || hadSearch || hadLegacy {
-            refreshFilteredRequests(resetScroll: true)
-        }
+        selectedRequestModelFilter = nil; requestTimingFilter = .all; cancelSearchDebounceAndReset()
+        if hadBucket { bumpRowDataRevision() }
+        if hadScope || hadSearch || hadLegacy { refreshFilteredRequests(resetScroll: true) }
     }
 
-    /// Handles `Esc` hierarchically: closes open custom date draft first, otherwise pops detail or
-    /// strips one active scope filter layer at a time via `UsageNavigationMachine`. Returns `true` if consumed.
-    @discardableResult
-    public func handleEscape() -> Bool {
-        if customDateDraftMachine.isOpen {
-            cancelCustomDateDraft()
-            return true
-        }
-        let previous = navigationMachine
-        navigationMachine.transition(.handleEscape)
-        guard navigationMachine != previous else { return false }
-        if previous.focusedBucketID != navigationMachine.focusedBucketID {
-            bumpRowDataRevision()
-        }
-        if previous.hasActiveScopeFilters != navigationMachine.hasActiveScopeFilters
-            || previous.heatmapDrillFilter != navigationMachine.heatmapDrillFilter
-            || previous.focusedBucketID != navigationMachine.focusedBucketID
-            || previous.requestAttributionFilter != navigationMachine.requestAttributionFilter
-            || previous.requestDiagnosticFilter != navigationMachine.requestDiagnosticFilter {
+    @discardableResult public func handleEscape() -> Bool {
+        if customDateDraftMachine.isOpen { cancelCustomDateDraft(); return true }
+        let prev = navigationMachine; navigationMachine.transition(.handleEscape)
+        guard navigationMachine != prev else { return false }
+        if prev.focusedBucketID != navigationMachine.focusedBucketID { bumpRowDataRevision() }
+        if prev.hasActiveScopeFilters != navigationMachine.hasActiveScopeFilters || prev.heatmapDrillFilter != navigationMachine.heatmapDrillFilter
+            || prev.focusedBucketID != navigationMachine.focusedBucketID || prev.requestAttributionFilter != navigationMachine.requestAttributionFilter
+            || prev.requestDiagnosticFilter != navigationMachine.requestDiagnosticFilter {
             refreshFilteredRequests(resetScroll: true)
         }
         return true
     }
 
-    /// Handles `1` / `2` / `3` root tab shortcuts (strictly ignored when in a pushed detail view).
-    @discardableResult
-    public func handleTabShortcut(_ keyNumber: Int) -> Bool {
-        let previous = navigationMachine
-        navigationMachine.transition(.handleTabShortcut(keyNumber))
-        guard navigationMachine != previous else { return false }
-        if navigationMachine.activeTab == .requests, case .deferred(let resetScroll) = requestQueryState {
-            refreshFilteredRequests(resetScroll: resetScroll, clearStaleOnAsyncStart: true)
-        }
+    @discardableResult public func handleTabShortcut(_ keyNumber: Int) -> Bool {
+        let prev = navigationMachine; navigationMachine.transition(.handleTabShortcut(keyNumber))
+        guard navigationMachine != prev else { return false }
+        if navigationMachine.activeTab == .requests, case .deferred(let r) = requestQueryState { refreshFilteredRequests(resetScroll: r, clearStaleOnAsyncStart: true) }
         return true
     }
 
-    // MARK: - 150ms Linearized Debounced Search
+    // MARK: - 150ms Linearized Debounced Search & View Actions
 
-    public func updateRequestSearchQuery(_ rawQuery: String) {
-        let effects = searchMachine.transition(.queryChanged(rawQuery))
-        applySearchEffects(effects)
-    }
-
-    public func submitRequestSearchImmediately(_ rawQuery: String) {
-        let effects = searchMachine.transition(.submitImmediate(rawQuery))
-        applySearchEffects(effects)
-    }
-
-    public func clearRequestSearch() {
-        let effects = searchMachine.transition(.clear)
-        applySearchEffects(effects)
-    }
-
-    private func cancelSearchDebounceAndReset() {
-        searchDebounceTask?.cancel()
-        searchDebounceTask = nil
-        setManagedTask(nil, for: .searchDebounce)
-        _ = searchMachine.transition(.reset)
-    }
+    public func updateRequestSearchQuery(_ rawQuery: String) { applySearchEffects(searchMachine.transition(.queryChanged(rawQuery))) }
+    public func submitRequestSearchImmediately(_ rawQuery: String) { applySearchEffects(searchMachine.transition(.submitImmediate(rawQuery))) }
+    public func clearRequestSearch() { applySearchEffects(searchMachine.transition(.clear)) }
+    private func cancelSearchDebounceAndReset() { setManagedTask(nil, for: .searchDebounce); _ = searchMachine.transition(.reset) }
 
     private func applySearchEffects(_ effects: [UsageDebouncedSearchMachine.Effect]) {
         for effect in effects {
             switch effect {
-            case .none:
-                break
-            case .cancelDebounce:
-                searchDebounceTask?.cancel()
-                searchDebounceTask = nil
-                setManagedTask(nil, for: .searchDebounce)
-            case .scheduleDebounce(_, let generation, let delayMs):
-                searchDebounceTask?.cancel()
-                let task = Task { @MainActor [weak self] in
-                    do {
-                        try await Task.sleep(for: .milliseconds(delayMs))
-                    } catch {
-                        return
-                    }
+            case .none: break
+            case .cancelDebounce: setManagedTask(nil, for: .searchDebounce)
+            case .scheduleDebounce(_, let gen, let delayMs):
+                setManagedTask(Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(delayMs)) } catch { return }
                     guard !Task.isCancelled, let self else { return }
-                    self.searchDebounceTask = nil
                     self.setManagedTask(nil, for: .searchDebounce)
-                    let fireEffects = self.searchMachine.transition(.debounceFired(generation: generation))
-                    self.applySearchEffects(fireEffects)
-                }
-                searchDebounceTask = task
-                setManagedTask(task, for: .searchDebounce)
-            case .cancelApply:
-                cancelPendingRequestFilter()
-            case .beginApply(_, let generation):
-                refreshFilteredRequests(resetScroll: true, searchGeneration: generation)
-            case .clearAppliedQuery:
-                refreshFilteredRequests(resetScroll: true)
+                    self.applySearchEffects(self.searchMachine.transition(.debounceFired(generation: gen)))
+                }, for: .searchDebounce)
+            case .cancelApply: cancelPendingRequestFilter()
+            case .beginApply(_, let gen): refreshFilteredRequests(resetScroll: true, searchGeneration: gen)
+            case .clearAppliedQuery: refreshFilteredRequests(resetScroll: true)
             }
         }
     }
 
-    public func selectOverviewMetric(_ metric: UsageOverviewMetric) {
-        guard activeOverviewMetric != metric else { return }
-        activeOverviewMetric = metric
-    }
-
-    public func selectTrendChartStyle(_ style: UsageTrendChartStyle) {
-        guard trendChartStyle != style else { return }
-        trendChartStyle = style
-    }
-
-    public func toggleRequestColumn(_ column: UsageRequestColumnID) {
-        guard column.isToggleable else { return }
-        if visibleRequestColumns.contains(column) {
-            visibleRequestColumns.remove(column)
-        } else {
-            visibleRequestColumns.insert(column)
-        }
-    }
-
-    public func resetRequestColumns() {
-        visibleRequestColumns = UsageRequestColumnID.defaultVisibleSet
-    }
-
-    /// Relative sync status label matching CC Switch (`刚刚同步`, `3 分钟前同步`, etc.).
-    public func syncStatusText(l10n: L10n) -> String {
-        guard let synced = lastSyncedAt else {
-            return l10n.rescan
-        }
-        let delta = max(0, effectiveReferenceDate.timeIntervalSince(synced))
-        let minutes = Int(delta / 60)
-        if minutes < 1 {
-            return l10n.usageSyncedJustNow
-        }
-        if minutes < 60 {
-            return l10n.usageSyncedMinutesAgo(minutes)
-        }
-        let hours = minutes / 60
-        if hours < 24 {
-            return l10n.usageSyncedHoursAgo(hours)
-        }
-        return l10n.usageSyncedDaysAgo(hours / 24)
-    }
-
-    // MARK: - Per-Request Inspection, Filtering, Sorting & Drill-Down
-
-    public var inspectedRequest: UsageRequestRecord? {
-        guard let key = inspectedRequestKey else { return nil }
-        return lookupRequestInActiveWindow(for: key)
-    }
-
-    public var hasActiveRequestFilters: Bool {
-        selectedRequestModelFilter != nil
-            || requestTimingFilter != .all
-            || navigationMachine.hasActiveScopeFilters
-            || !searchMachine.activeQuery.isEmpty
-    }
-
-    public func selectActiveTab(_ tab: UsageViewTab) {
-        guard activeTab != tab else { return }
-        activeTab = tab
-    }
-
-    public func selectRequestSortKey(_ key: UsageRequestSortKey) {
-        guard requestSortKey != key else { return }
-        requestSortKey = key
-    }
-
-    public func selectRequestModelFilter(_ canonicalFamilyID: String?) {
-        guard selectedRequestModelFilter != canonicalFamilyID else { return }
-        selectedRequestModelFilter = canonicalFamilyID
-    }
-
-    public func toggleTimedOnlyFilter() {
-        requestTimingFilter = (requestTimingFilter == .all) ? .timedOnly : .all
-    }
+    public func selectOverviewMetric(_ metric: UsageOverviewMetric) { if activeOverviewMetric != metric { activeOverviewMetric = metric } }
+    public func selectTrendChartStyle(_ style: UsageTrendChartStyle) { if trendChartStyle != style { trendChartStyle = style } }
+    public var inspectedRequest: UsageRequestRecord? { inspectedRequestKey.flatMap { lookupRequestInActiveWindow(for: $0) } }
+    public var hasActiveRequestFilters: Bool { selectedRequestModelFilter != nil || requestTimingFilter != .all || navigationMachine.hasActiveScopeFilters || !searchMachine.activeQuery.isEmpty }
+    public func selectActiveTab(_ tab: UsageViewTab) { if activeTab != tab { activeTab = tab } }
+    public func selectRequestSortKey(_ key: UsageRequestSortKey) { if requestSortKey != key { requestSortKey = key } }
+    public func selectRequestModelFilter(_ canonicalFamilyID: String?) { if selectedRequestModelFilter != canonicalFamilyID { selectedRequestModelFilter = canonicalFamilyID } }
+    public func toggleTimedOnlyFilter() { requestTimingFilter = (requestTimingFilter == .all) ? .timedOnly : .all }
 
     public func resetRequestFilters() {
-        let hadScope = navigationMachine.hasActiveScopeFilters
         let hadBucket = navigationMachine.focusedBucketID != nil
         navigationMachine.transition(.resetAllFilters)
-        var changed = hadScope
-        if selectedRequestModelFilter != nil {
-            selectedRequestModelFilter = nil
-            changed = true
-        }
-        if requestTimingFilter != .all {
-            requestTimingFilter = .all
-            changed = true
-        }
-        if !searchMachine.isIdle {
-            cancelSearchDebounceAndReset()
-            changed = true
-        }
-        if hadBucket {
-            bumpRowDataRevision()
-        }
-        if changed {
-            refreshFilteredRequests(resetScroll: true)
-        } else {
-            refreshFilteredRequests(resetScroll: true)
-        }
+        selectedRequestModelFilter = nil; requestTimingFilter = .all
+        if !searchMachine.isIdle { cancelSearchDebounceAndReset() }
+        if hadBucket { bumpRowDataRevision() }
+        refreshFilteredRequests(resetScroll: true)
     }
 
-    /// Jumps from the aggregated Models table directly into Per-Request telemetry filtered to the chosen model.
     public func inspectRequests(forModelFamilyID canonicalFamilyID: String) {
-        let filterChanged = (selectedRequestModelFilter != canonicalFamilyID)
-        let needsTabSwitch = (activeTab != .requests)
-
+        let filterChanged = (selectedRequestModelFilter != canonicalFamilyID), needsTabSwitch = (activeTab != .requests)
         if filterChanged {
-            selectedRequestModelFilter = canonicalFamilyID
-            if needsTabSwitch {
-                activeTab = .requests
-            }
+            selectedRequestModelFilter = canonicalFamilyID; if needsTabSwitch { activeTab = .requests }
         } else if needsTabSwitch {
-            if case .deferred = requestQueryState {
-                requestQueryState = .deferred(resetScroll: true)
-                activeTab = .requests
-            } else {
-                activeTab = .requests
-                requestScrollToTopToken &+= 1
-            }
-        } else {
-            requestScrollToTopToken &+= 1
-        }
+            if case .deferred = requestQueryState { requestQueryState = .deferred(resetScroll: true); activeTab = .requests }
+            else { activeTab = .requests; requestScrollToTopToken &+= 1 }
+        } else { requestScrollToTopToken &+= 1 }
     }
 
-    public func selectRequestRow(_ key: TurnKey?) {
-        selectedRequestKey = key
-    }
-
-    public func inspectRequest(_ key: TurnKey) {
-        selectedRequestKey = key
-        navigationMachine.transition(.pushRequestDetail(turnKey: key))
-    }
-
-    public func pushRequestDetail(_ key: TurnKey) {
-        inspectRequest(key)
-    }
-
-    public func dismissRequestDetail() {
-        if case .requestDetail = navigationMachine.detailRoute {
-            navigationMachine.transition(.popDetail)
-        }
-    }
-
-    // MARK: - Sessions, Workspaces & Scatter Plot In-Page Inspection (Zero Modal Popups + Cached Snapshots)
+    public func selectRequestRow(_ key: TurnKey?) { selectedRequestKey = key }
+    public func inspectRequest(_ key: TurnKey) { selectedRequestKey = key; navigationMachine.transition(.pushRequestDetail(turnKey: key)) }
+    public func pushRequestDetail(_ key: TurnKey) { inspectRequest(key) }
+    public func dismissRequestDetail() { if case .requestDetail = navigationMachine.detailRoute { navigationMachine.transition(.popDetail) } }
 
     public var inspectedSession: UsageSessionTreeSummary? {
-        guard let sessionID = navigationMachine.detailRoute.sessionID else { return nil }
-        return snapshot.sessionTrees.first { $0.rootConversationID == sessionID }
+        navigationMachine.detailRoute.sessionID.flatMap { id in snapshot.sessionTrees.first { $0.rootConversationID == id } }
     }
+    public func inspectSession(_ rootConversationID: String) { navigationMachine.transition(.pushSessionDetail(rootConversationID: rootConversationID)) }
+    public func pushSessionDetail(_ rootConversationID: String) { inspectSession(rootConversationID) }
+    public func popDetail() { navigationMachine.transition(.popDetail) }
+    public func dismissInspection() { navigationMachine.transition(.popDetail) }
+    public func selectDetailActorFilter(_ actorID: String?) { navigationMachine.transition(.selectDetailActorFilter(actorID)) }
+    public func selectDetailTopStepSort(_ sort: UsageSessionTopStepSort) { navigationMachine.transition(.selectDetailTopStepSort(sort)) }
+    public func toggleDetailExpandedStep(_ stepID: String) { navigationMachine.transition(.toggleDetailExpandedStep(stepID)) }
+    public func toggleSessionExpanded(_ rootConversationID: String) { navigationMachine.transition(.toggleSessionExpanded(rootConversationID: rootConversationID)) }
 
-    public func inspectSession(_ rootConversationID: String) {
-        navigationMachine.transition(.pushSessionDetail(rootConversationID: rootConversationID))
-    }
-
-    public func pushSessionDetail(_ rootConversationID: String) {
-        inspectSession(rootConversationID)
-    }
-
-    public func dismissSessionDetail() {
-        if case .sessionDetail = navigationMachine.detailRoute {
-            navigationMachine.transition(.popDetail)
-        }
-    }
-
-    public func popDetail() {
-        navigationMachine.transition(.popDetail)
-    }
-
-    public func dismissInspection() {
-        navigationMachine.transition(.popDetail)
-    }
-
-    public func selectDetailActorFilter(_ actorID: String?) {
-        navigationMachine.transition(.selectDetailActorFilter(actorID))
-    }
-
-    public func selectDetailTopStepSort(_ sort: UsageSessionTopStepSort) {
-        navigationMachine.transition(.selectDetailTopStepSort(sort))
-    }
-
-    public func toggleDetailExpandedStep(_ stepID: String) {
-        navigationMachine.transition(.toggleDetailExpandedStep(stepID))
-    }
-
-    public func toggleSessionExpanded(_ rootConversationID: String) {
-        navigationMachine.transition(.toggleSessionExpanded(rootConversationID: rootConversationID))
-    }
-
-    public func copySessionID(_ sessionID: String, l10n: L10n) {
-        copyToPasteboard(sessionID)
-        triggerCopyConfirmation(.copySessionID)
-        _ = HimalayaToastCenter.shared.show(l10n.usageSessionSheetIDCopied, tone: .success)
-    }
+    public func copySessionID(_ sessionID: String, l10n: L10n) { copyWithToast(sessionID, target: .copySessionID, message: l10n.usageSessionSheetIDCopied) }
 
     public func copySessionSummary(_ session: UsageSessionTreeSummary, l10n: L10n) {
-        let cost = heroMetrics.hasPricedData ? Self.formatCostUSD(session.totalCostUSD) : "—"
-        let rootCost = heroMetrics.hasPricedData ? Self.formatCostUSD(session.rootCostUSD) : "—"
-        let subCost = heroMetrics.hasPricedData ? Self.formatCostUSD(session.subagentCostUSD) : "—"
-        let amp = (heroMetrics.hasConversationMetadata && session.subagentCount > 0)
-            ? Self.formatAmplification(session.subagentAmplificationRatio)
-            : "—"
-        let hit = Self.formatCCSwitchHitRate(session.cacheHitRate)
-        let lines: [String] = [
+        let hasP = heroMetrics.hasPricedData
+        let amp = (heroMetrics.hasConversationMetadata && session.subagentCount > 0) ? Self.formatAmplification(session.subagentAmplificationRatio) : "—"
+        let text = [
             "Session: \(session.title) (\(session.rootConversationID))",
             "Project: \(session.workspacePath ?? l10n.usageWorkspaceUnassigned) | Model: \(session.primaryModelName) | Client: \(l10n.usageClientSurfaceLabel(session.clientSurface))",
-            "Cost: \(cost) (Main \(rootCost) / Subagents \(subCost), Amp \(amp))",
-            "Requests: \(session.requestCount) | Tokens: \(Self.formatCCSwitchTokens(session.totalTokens)) | Max Prompt: \(Self.formatCompactTokens(session.maxPromptTokens)) | Cache Hit: \(hit)"
-        ]
-        copyToPasteboard(lines.joined(separator: "\n"))
-        triggerCopyConfirmation(.copySessionSummary)
-        _ = HimalayaToastCenter.shared.show(l10n.usageSessionSheetSummaryCopied, tone: .success)
+            "Cost: \(hasP ? Self.formatCostUSD(session.totalCostUSD) : "—") (Main \(hasP ? Self.formatCostUSD(session.rootCostUSD) : "—") / Subagents \(hasP ? Self.formatCostUSD(session.subagentCostUSD) : "—"), Amp \(amp))",
+            "Requests: \(session.requestCount) | Tokens: \(Self.formatCCSwitchTokens(session.totalTokens)) | Max Prompt: \(Self.formatCompactTokens(session.maxPromptTokens)) | Cache Hit: \(Self.formatCCSwitchHitRate(session.cacheHitRate))"
+        ].joined(separator: "\n")
+        copyWithToast(text, target: .copySessionSummary, message: l10n.usageSessionSheetSummaryCopied)
     }
 
     public func copySessionStepSummary(_ step: UsageSessionStepPoint, l10n: L10n) {
-        let role = step.isSubagent
-            ? (step.agentName ?? l10n.usageSessionSheetSubagentCost)
-            : l10n.usageSessionSheetMainAgentLabel
-        let cost = heroMetrics.hasPricedData ? Self.formatCostUSD(step.costUSD) : "—"
-        let hit = Self.formatWholePercent(step.cacheHitRate)
-        let tier = step.usedAboveThreshold ? " [>200K]" : ""
-        let text = "#\(step.stepIndex) [\(role)] Prompt \(Self.formatCompactTokens(step.totalPromptTokens)) · Out \(Self.formatCompactTokens(step.outputTokens)) · \(cost) · Cache \(hit) · \(step.modelDisplayName)\(tier)"
-        copyToPasteboard(text)
-        triggerCopyConfirmation(.copyStepSummary)
-        _ = HimalayaToastCenter.shared.show(l10n.usageSessionSheetStepCopied, tone: .success)
+        let role = step.isSubagent ? (step.agentName ?? l10n.usageSessionSheetSubagentCost) : l10n.usageSessionSheetMainAgentLabel
+        let text = "#\(step.stepIndex) [\(role)] Prompt \(Self.formatCompactTokens(step.totalPromptTokens)) · Out \(Self.formatCompactTokens(step.outputTokens)) · \(heroMetrics.hasPricedData ? Self.formatCostUSD(step.costUSD) : "—") · Cache \(Self.formatWholePercent(step.cacheHitRate)) · \(step.modelDisplayName)\(step.usedAboveThreshold ? " [>200K]" : "")"
+        copyWithToast(text, target: .copyStepSummary, message: l10n.usageSessionSheetStepCopied)
     }
 
-    public func selectAttributionLens(_ lens: UsageAttributionLens) {
-        guard navigationMachine.attributionLens != lens else { return }
-        navigationMachine.transition(.selectAttributionLens(lens))
+    public func selectAttributionLens(_ lens: UsageAttributionLens) { if navigationMachine.attributionLens != lens { navigationMachine.transition(.selectAttributionLens(lens)) } }
+    public func selectActivityViewMode(_ mode: UsageActivityViewMode) { if navigationMachine.activityViewMode != mode { navigationMachine.transition(.selectActivityViewMode(mode)) } }
+    public func copyActivityCellSummary(_ summary: String, l10n: L10n) { copyWithToast(summary, target: .copyActivityCell, message: l10n.usageActivityCellCopied) }
+    public func triggerCopyConfirmation(_ target: UsageHitstopTarget) { applyHitstopEffects(hitstopMachine.transition(.trigger(target))) }
+
+    private func copyWithToast(_ text: String, target: UsageHitstopTarget, message: String) {
+        copyToPasteboard(text); triggerCopyConfirmation(target); _ = HimalayaToastCenter.shared.show(message, tone: .success)
     }
 
-    public func selectActivityViewMode(_ mode: UsageActivityViewMode) {
-        guard navigationMachine.activityViewMode != mode else { return }
-        navigationMachine.transition(.selectActivityViewMode(mode))
-    }
+    // MARK: - Structured CSV / JSON Export & Cached Attribution/Heatmap/Session Builders
 
-    public func copyActivityCellSummary(_ summary: String, l10n: L10n) {
-        copyToPasteboard(summary)
-        triggerCopyConfirmation(.copyActivityCell)
-        _ = HimalayaToastCenter.shared.show(l10n.usageActivityCellCopied, tone: .success)
-    }
-
-    /// Unified 900ms Hitstop checkmark confirmation trigger for copy/action targets.
-    public func triggerCopyConfirmation(_ target: UsageHitstopTarget) {
-        applyHitstopEffects(hitstopMachine.transition(.trigger(target)))
-    }
-
-    // MARK: - Structured CSV / JSON Export (Off-MainActor + AtomicFileStore + UsageExportMachine)
-
-    /// Opens an `NSSavePanel` and exports the active Usage snapshot off-main-actor via `UsageExporter` + `AtomicFileStore`.
-    public func promptAndExportUsageData(
-        scope: UsageExportScope,
-        format: UsageExportFormat,
-        l10n: L10n
-    ) {
+    public func promptAndExportUsageData(scope: UsageExportScope, format: UsageExportFormat, l10n: L10n) {
         guard !exportMachine.isRunning else { return }
-
-        let panel = NSSavePanel()
-        panel.canCreateDirectories = true
-        panel.isExtensionHidden = false
-        panel.nameFieldStringValue = Self.suggestedExportFilename(
-            scope: scope,
-            format: format,
-            selection: navigationMachine.timeWindowSelection,
-            referenceDate: effectiveReferenceDate
-        )
-        panel.allowedContentTypes = format == .csv ? [.commaSeparatedText] : [.json]
-
-        guard panel.runModal() == .OK, let destinationURL = panel.url else {
-            return
+        let panel = NSSavePanel(); panel.canCreateDirectories = true; panel.isExtensionHidden = false
+        let slug: String = switch navigationMachine.timeWindowSelection {
+        case .preset(.today): "today"; case .preset(.last24h): "24h"; case .preset(.days7): "7d"
+        case .preset(.days14): "14d"; case .preset(.days30): "30d"; case .preset(.all): "all"
+        case .custom(let r): "\(r.startDay)_\(r.endDay)"
         }
+        panel.nameFieldStringValue = "himalaya-usage-\(scope.rawValue)-\(slug)-\(Self.formatCompactUTCDateStamp(effectiveReferenceDate)).\(format.fileExtension)"
+        panel.allowedContentTypes = format == .csv ? [.commaSeparatedText] : [.json]
+        guard panel.runModal() == .OK, let destinationURL = panel.url else { return }
         exportUsageData(scope: scope, format: format, to: destinationURL, l10n: l10n)
     }
 
-    /// Runs `UsageExporter.export(...)` off-`@MainActor` and writes atomically via `AtomicFileStore`.
-    /// Guarded by `UsageExportMachine` single-flight + monotonic generation immunity.
-    /// Returns `true` when accepted and launched, or `false` when rejected by single-flight guard.
     @discardableResult
     public func exportUsageData(
-        scope: UsageExportScope,
-        format: UsageExportFormat,
-        to destinationURL: URL,
-        l10n: L10n,
-        toastCenter: HimalayaToastCenter = .shared
+        scope: UsageExportScope, format: UsageExportFormat, to destinationURL: URL,
+        l10n: L10n, toastCenter: HimalayaToastCenter = .shared
     ) -> Bool {
-        let effects = exportMachine.transition(.start(scope: scope, format: format))
         var activeGen: UInt64?
-        for effect in effects {
-            if case .beginExport(let gen, _, _) = effect {
-                activeGen = gen
-            }
-        }
+        for e in exportMachine.transition(.start(scope: scope, format: format)) { if case .beginExport(let g, _, _) = e { activeGen = g } }
         guard let generation = activeGen else { return false }
-
         let activeSnapshot = snapshot
         let exportTask = Task.detached(priority: .userInitiated) { [weak self] in
             do {
-                let doc = try UsageExporter.export(
-                    snapshot: activeSnapshot,
-                    scope: scope,
-                    format: format
-                )
+                let doc = try UsageExporter.export(snapshot: activeSnapshot, scope: scope, format: format)
                 guard !Task.isCancelled else {
-                    await MainActor.run { [weak self] in
-                        _ = self?.exportMachine.transition(.cancel(generation: generation))
-                        self?.setManagedTask(nil, for: .export)
-                    }
+                    await MainActor.run { [weak self] in _ = self?.exportMachine.transition(.cancel(generation: generation)); self?.setManagedTask(nil, for: .export) }
                     return
                 }
                 try AtomicFileStore.writeAtomically(doc.data, to: destinationURL, permissions: 0o644)
-                let filename = destinationURL.lastPathComponent
-                let rowCount = doc.rowCount
+                let filename = destinationURL.lastPathComponent, rowCount = doc.rowCount
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    guard self.exportMachine.phase.activeGeneration == generation else { return }
-                    _ = self.exportMachine.transition(.finish(generation: generation))
-                    self.setManagedTask(nil, for: .export)
-                    _ = toastCenter.show(
-                        l10n.usageExportSuccessToast(filename: filename, rows: rowCount),
-                        tone: .success
-                    )
+                    guard let self, self.exportMachine.phase.activeGeneration == generation else { return }
+                    _ = self.exportMachine.transition(.finish(generation: generation)); self.setManagedTask(nil, for: .export)
+                    _ = toastCenter.show(l10n.usageExportSuccessToast(filename: filename, rows: rowCount), tone: .success)
                 }
             } catch {
                 let detail = error.localizedDescription
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
-                    guard self.exportMachine.phase.activeGeneration == generation else { return }
-                    _ = self.exportMachine.transition(.fail(generation: generation))
-                    self.setManagedTask(nil, for: .export)
-                    _ = toastCenter.show(
-                        l10n.usageExportFailureToast(detail),
-                        tone: .error
-                    )
+                    guard let self, self.exportMachine.phase.activeGeneration == generation else { return }
+                    _ = self.exportMachine.transition(.fail(generation: generation)); self.setManagedTask(nil, for: .export)
+                    _ = toastCenter.show(l10n.usageExportFailureToast(detail), tone: .error)
                 }
             }
         }
-        setManagedTask(exportTask, for: .export)
-        return true
+        setManagedTask(exportTask, for: .export); return true
     }
 
     public func cancelActiveExport() {
         guard let gen = exportMachine.phase.activeGeneration else { return }
-        _ = exportMachine.transition(.cancel(generation: gen))
-        setManagedTask(nil, for: .export)
+        _ = exportMachine.transition(.cancel(generation: gen)); setManagedTask(nil, for: .export)
     }
 
-    public nonisolated static func suggestedExportFilename(
-        scope: UsageExportScope,
-        format: UsageExportFormat,
-        timeRange: UsageTimeRange,
-        referenceDate: Date
-    ) -> String {
-        let rangeSlug: String = switch timeRange {
-        case .day24h: "24h"
-        case .days7: "7d"
-        case .days30: "30d"
-        case .all: "all"
-        }
-        let dateStamp = formatCompactUTCDateStamp(referenceDate)
-        return "himalaya-usage-\(scope.rawValue)-\(rangeSlug)-\(dateStamp).\(format.fileExtension)"
+    private nonisolated static func signedSavings(_ value: Decimal, hasPricedData: Bool) -> (text: String, tone: UsageSignedValueTone) {
+        let text = formatSignedCostUSD(value, hasPricedData: hasPricedData, includeNegativeSign: true)
+        guard hasPricedData else { return (text, .unavailable) }
+        return value > .zero ? (text, .positive) : (value < .zero ? (text, .negative) : (text, .neutral))
     }
 
-    public nonisolated static func suggestedExportFilename(
-        scope: UsageExportScope,
-        format: UsageExportFormat,
-        selection: UsageTimeWindowSelection,
-        referenceDate: Date
-    ) -> String {
-        let rangeSlug: String = switch selection {
-        case .preset(.today): "today"
-        case .preset(.last24h): "24h"
-        case .preset(.days7): "7d"
-        case .preset(.days14): "14d"
-        case .preset(.days30): "30d"
-        case .preset(.all): "all"
-        case .custom(let range): "\(range.startDay)_\(range.endDay)"
-        }
-        let dateStamp = formatCompactUTCDateStamp(referenceDate)
-        return "himalaya-usage-\(scope.rawValue)-\(rangeSlug)-\(dateStamp).\(format.fileExtension)"
-    }
-
-    private nonisolated static func formatCompactUTCDateStamp(_ date: Date) -> String {
-        let floored = floor(date.timeIntervalSince1970)
-        guard floored.isFinite, floored >= minSafePosixEpochSeconds, floored <= maxSafePosixEpochSeconds else {
-            return "export"
-        }
-        var t = time_t(floored)
-        var utc = tm()
-        gmtime_r(&t, &utc)
-        let y = Int(utc.tm_year) + 1900
-        let m = Int(utc.tm_mon) + 1
-        let d = Int(utc.tm_mday)
-        let mStr = m < 10 ? "0\(m)" : "\(m)"
-        let dStr = d < 10 ? "0\(d)" : "\(d)"
-        return "\(y)\(mStr)\(dStr)"
-    }
-
-    /// Memoized immutable Effort Tier row snapshots cached by `(rowDataRevision, l10n.lang)`.
     public func effortRowSnapshots(l10n: L10n) -> [UsageEffortRowSnapshot] {
-        if let cached = effortRowSnapshotCache,
-           cached.revision == rowDataRevision,
-           cached.language == l10n.lang {
-            return cached.rows
-        }
+        if let c = revisionCaches.effortRows, c.revision == rowDataRevision, c.language == l10n.lang { return c.rows }
         let hasPriced = heroMetrics.hasPricedData
-        let rows: [UsageEffortRowSnapshot] = snapshot.effortTiers.enumerated().map { index, item in
-            let rowPriced = hasPriced && item.hasPricedTurns
-            let costText = rowPriced ? Self.formatCostUSD(item.estimatedCostUSD) : "—"
-            let sharePctText = rowPriced ? Self.formatWholePercent(item.costShare) : Self.formatWholePercent(item.tokenShare)
-            let effectiveShare = rowPriced ? item.costShare : item.tokenShare
-            let thinkingText = Self.formatWholePercent(item.thinkingShareOfOutput)
-            let savingsText = Self.formatSignedCostUSD(
-                item.cacheNetSavingsUSD,
-                hasPricedData: rowPriced,
-                includeNegativeSign: true
-            )
-            let tone: UsageSignedValueTone = {
-                guard rowPriced else { return .unavailable }
-                if item.cacheNetSavingsUSD > .zero { return .positive }
-                if item.cacheNetSavingsUSD < .zero { return .negative }
-                return .neutral
-            }()
-            let avgTokens = item.requestCount > 0 ? item.totalTokens / Int64(item.requestCount) : 0
-            let reqText = Self.formatExactInteger(Int64(item.requestCount))
-            let helpText = l10n.usageEffortRowHelp(
-                requests: reqText,
-                avgTokens: Self.formatCompactTokens(avgTokens),
-                thinkingPct: thinkingText
-            )
+        let rows = snapshot.effortTiers.enumerated().map { idx, item -> UsageEffortRowSnapshot in
+            let rp = hasPriced && item.hasPricedTurns, thinkText = Self.formatWholePercent(item.thinkingShareOfOutput)
+            let sav = Self.signedSavings(item.cacheNetSavingsUSD, hasPricedData: rp), reqText = Self.formatExactInteger(Int64(item.requestCount))
+            let avgTok = item.requestCount > 0 ? item.totalTokens / Int64(item.requestCount) : 0
             return UsageEffortRowSnapshot(
-                tier: item.tier,
-                displayTitle: l10n.usageEffortTierLabel(item.tier),
-                requestCountText: reqText,
-                costText: costText,
-                sharePctText: sharePctText,
-                clampedShare: min(max(effectiveShare, 0.0), 1.0),
-                thinkingShareText: thinkingText,
-                thinkingReportedRequestCount: item.thinkingReportedRequestCount,
-                savingsText: savingsText,
-                savingsTone: tone,
-                helpText: helpText,
-                showTopDivider: index > 0
+                tier: item.tier, displayTitle: l10n.usageEffortTierLabel(item.tier), requestCountText: reqText,
+                costText: rp ? Self.formatCostUSD(item.estimatedCostUSD) : "—", sharePctText: Self.formatWholePercent(rp ? item.costShare : item.tokenShare),
+                thinkingShareText: thinkText, savingsText: sav.text,
+                helpText: l10n.usageEffortRowHelp(requests: reqText, avgTokens: Self.formatCompactTokens(avgTok), thinkingPct: thinkText),
+                clampedShare: min(max(rp ? item.costShare : item.tokenShare, 0.0), 1.0),
+                thinkingReportedRequestCount: max(0, item.thinkingReportedRequestCount), savingsTone: sav.tone, showTopDivider: idx > 0
             )
         }
-        effortRowSnapshotCache = (revision: rowDataRevision, language: l10n.lang, rows: rows)
-        return rows
+        revisionCaches.effortRows = (rowDataRevision, l10n.lang, rows); return rows
     }
 
-    /// Memoized immutable Client Surface row snapshots cached by `(rowDataRevision, l10n.lang)`.
     public func clientSurfaceRowSnapshots(l10n: L10n) -> [UsageClientSurfaceRowSnapshot] {
-        if let cached = clientSurfaceRowSnapshotCache,
-           cached.revision == rowDataRevision,
-           cached.language == l10n.lang {
-            return cached.rows
-        }
+        if let c = revisionCaches.clientSurfaceRows, c.revision == rowDataRevision, c.language == l10n.lang { return c.rows }
         let hasPriced = heroMetrics.hasPricedData
-        let rows: [UsageClientSurfaceRowSnapshot] = snapshot.clientSurfaces.enumerated().map { index, item in
-            let rowPriced = hasPriced && item.hasPricedTurns
-            let costText = rowPriced ? Self.formatCostUSD(item.estimatedCostUSD) : "—"
-            let costShareText = rowPriced ? Self.formatWholePercent(item.costShare) : "—"
-            let tokenShareText = Self.formatWholePercent(item.tokenShare)
-            let sharePctText = rowPriced ? costShareText : tokenShareText
-            let effectiveShare = rowPriced ? item.costShare : item.tokenShare
-            let savingsText = Self.formatSignedCostUSD(
-                item.cacheNetSavingsUSD,
-                hasPricedData: rowPriced,
-                includeNegativeSign: true
-            )
-            let tone: UsageSignedValueTone = {
-                guard rowPriced else { return .unavailable }
-                if item.cacheNetSavingsUSD > .zero { return .positive }
-                if item.cacheNetSavingsUSD < .zero { return .negative }
-                return .neutral
-            }()
+        let rows = snapshot.clientSurfaces.enumerated().map { idx, item -> UsageClientSurfaceRowSnapshot in
+            let rp = hasPriced && item.hasPricedTurns, costShareText = rp ? Self.formatWholePercent(item.costShare) : "—"
+            let tokShareText = Self.formatWholePercent(item.tokenShare), sav = Self.signedSavings(item.cacheNetSavingsUSD, hasPricedData: rp)
             let reqText = Self.formatExactInteger(Int64(item.requestCount))
-            let sessText = Self.formatExactInteger(Int64(item.sessionCount))
-            let helpText = l10n.usageClientRowHelp(
-                requests: reqText,
-                tokenShare: tokenShareText,
-                costShare: costShareText
-            )
             return UsageClientSurfaceRowSnapshot(
-                surface: item.surface,
-                displayTitle: l10n.usageClientSurfaceLabel(item.surface),
-                isUnknown: item.surface == .unknown,
-                requestCountText: reqText,
-                sessionCountText: sessText,
-                subagentCount: item.subagentCount,
-                costText: costText,
-                sharePctText: sharePctText,
-                clampedShare: min(max(effectiveShare, 0.0), 1.0),
-                savingsText: savingsText,
-                savingsTone: tone,
-                helpText: helpText,
-                showTopDivider: index > 0
+                surface: item.surface, displayTitle: l10n.usageClientSurfaceLabel(item.surface), requestCountText: reqText,
+                sessionCountText: Self.formatExactInteger(Int64(item.sessionCount)), costText: rp ? Self.formatCostUSD(item.estimatedCostUSD) : "—",
+                sharePctText: rp ? costShareText : tokShareText, savingsText: sav.text,
+                helpText: l10n.usageClientRowHelp(requests: reqText, tokenShare: tokShareText, costShare: costShareText),
+                isUnknown: item.surface == .unknown, showTopDivider: idx > 0, subagentCount: max(0, item.subagentCount),
+                clampedShare: min(max(rp ? item.costShare : item.tokenShare, 0.0), 1.0), savingsTone: sav.tone
             )
         }
-        clientSurfaceRowSnapshotCache = (revision: rowDataRevision, language: l10n.lang, rows: rows)
-        return rows
+        revisionCaches.clientSurfaceRows = (rowDataRevision, l10n.lang, rows); return rows
     }
 
-    /// Pre-bucketed immutable Activity Rhythm snapshot (5-layer `Shape` coords + O(1) lookup grids)
-    /// cached by `(rowDataRevision, l10n.lang)`.
+    private nonisolated static func formatHeatmapDetail(tokens: Int64, cost: Decimal, reqs: Int, share: Double, showCost: Bool, l10n: L10n) -> String {
+        "\(formatCompactTokens(tokens)) tok · \(showCost ? formatCostUSD(cost) : "—") · \(formatExactInteger(Int64(reqs))) \(l10n.usageRequestsShort) · \(l10n.usageActivityShareOfPeak(formatWholePercent(share)))"
+    }
+
     public func activityHeatmapSnapshot(l10n: L10n) -> UsageActivityHeatmapViewSnapshot {
-        if let cached = activityHeatmapSnapshotCache,
-           cached.revision == rowDataRevision,
-           cached.language == l10n.lang {
-            return cached.snapshot
+        if let c = revisionCaches.activityHeatmap, c.revision == rowDataRevision, c.language == l10n.lang { return c.snapshot }
+        let hasPriced = heroMetrics.hasPricedData, matrix = snapshot.activityMatrix, calendar = snapshot.calendarHeatmap
+        struct GridInput {
+            let id: String; let col, row, reqs, gi: Int; let st: UsageHeatmapCellState
+            let tok: Int64; let cost: Decimal; let title: String
         }
-
-        let hasPriced = heroMetrics.hasPricedData
-        let matrix = snapshot.activityMatrix
-        let calendar = snapshot.calendarHeatmap
-
-        var mOutside: [UsageHeatmapGridCoord] = []
-        var mEmpty: [UsageHeatmapGridCoord] = []
-        var mB1: [UsageHeatmapGridCoord] = []
-        var mB2: [UsageHeatmapGridCoord] = []
-        var mB3: [UsageHeatmapGridCoord] = []
-        var mB4: [UsageHeatmapGridCoord] = []
-        var mReadoutsByID: [String: UsageActivityCellReadout] = [:]
-        mReadoutsByID.reserveCapacity(168)
-        var mGrid = Array<UsageActivityCellReadout?>(repeating: nil, count: 168)
-
-        let maxMatrixTokens = max(Int64(1), matrix.maxCellTokens)
-        var peakMatrixTitle: String? = nil
-
-        for cell in matrix.cells {
-            let coord = UsageHeatmapGridCoord(col: cell.hour, row: cell.weekdayIndex)
-            let isOutside: Bool
-            let isActive: Bool
-            switch cell.state {
-            case .outsideWindow:
-                mOutside.append(coord)
-                isOutside = true
-                isActive = false
-            case .empty:
-                mEmpty.append(coord)
-                isOutside = false
-                isActive = false
-            case .active(let bucket):
-                isOutside = false
-                isActive = true
-                switch bucket {
-                case 1: mB1.append(coord)
-                case 2: mB2.append(coord)
-                case 3: mB3.append(coord)
-                default: mB4.append(coord)
+        func buildGrid(inputs: [GridInput], size: Int, maxTok: Int64)
+            -> (out: [UsageHeatmapGridCoord], empty: [UsageHeatmapGridCoord], b1: [UsageHeatmapGridCoord], b2: [UsageHeatmapGridCoord], b3: [UsageHeatmapGridCoord], b4: [UsageHeatmapGridCoord], byID: [String: UsageActivityCellReadout], grid: [UsageActivityCellReadout?]) {
+            var out: [UsageHeatmapGridCoord] = [], empty: [UsageHeatmapGridCoord] = [], b1: [UsageHeatmapGridCoord] = [], b2: [UsageHeatmapGridCoord] = [], b3: [UsageHeatmapGridCoord] = [], b4: [UsageHeatmapGridCoord] = []
+            var byID: [String: UsageActivityCellReadout] = [:]; byID.reserveCapacity(size)
+            var grid = Array<UsageActivityCellReadout?>(repeating: nil, count: size); let denom = Double(max(Int64(1), maxTok))
+            for c in inputs {
+                let coord = UsageHeatmapGridCoord(col: c.col, row: c.row); let isOut: Bool, isAct: Bool
+                switch c.st {
+                case .outsideWindow: out.append(coord); isOut = true; isAct = false
+                case .empty: empty.append(coord); isOut = false; isAct = false
+                case .active(let b): isOut = false; isAct = true; switch b { case 1: b1.append(coord); case 2: b2.append(coord); case 3: b3.append(coord); default: b4.append(coord) }
                 }
+                let detail = isOut ? l10n.usageActivityOutsideWindowNote : (!isAct ? l10n.usageActivityNoRequestsInSlot : Self.formatHeatmapDetail(tokens: c.tok, cost: c.cost, reqs: c.reqs, share: Double(c.tok) / denom, showCost: hasPriced, l10n: l10n))
+                let r = UsageActivityCellReadout(id: c.id, primaryTitle: c.title, detailLine: detail, copySummary: "\(c.title) — \(detail)", col: c.col, row: c.row, isActive: isAct, isOutsideWindow: isOut)
+                byID[c.id] = r; if c.gi >= 0, c.gi < size { grid[c.gi] = r }
             }
-
-            let hStart = cell.hour < 10 ? "0\(cell.hour):00" : "\(cell.hour):00"
-            let nextH = (cell.hour + 1) % 24
-            let hEnd = nextH < 10 ? "0\(nextH):00" : "\(nextH):00"
-            let weekdayName = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
-            let title = "\(weekdayName) \(hStart)–\(hEnd)"
-            if cell.id == matrix.peakCellID {
-                peakMatrixTitle = "\(weekdayName) \(hStart)"
-            }
-
-            let detail: String
-            if isOutside {
-                detail = l10n.usageActivityOutsideWindowNote
-            } else if !isActive {
-                detail = l10n.usageActivityNoRequestsInSlot
-            } else {
-                let tok = Self.formatCompactTokens(cell.totalTokens)
-                let cost = hasPriced ? Self.formatCostUSD(cell.estimatedCostUSD) : "—"
-                let reqs = "\(Self.formatExactInteger(Int64(cell.requestCount))) \(l10n.usageRequestsShort)"
-                let peakShare = Double(cell.totalTokens) / Double(maxMatrixTokens)
-                let peakPct = l10n.usageActivityShareOfPeak(Self.formatWholePercent(peakShare))
-                detail = "\(tok) tok · \(cost) · \(reqs) · \(peakPct)"
-            }
-
-            let readout = UsageActivityCellReadout(
-                id: cell.id,
-                col: cell.hour,
-                row: cell.weekdayIndex,
-                primaryTitle: title,
-                detailLine: detail,
-                copySummary: "\(title) — \(detail)",
-                isActive: isActive,
-                isOutsideWindow: isOutside
-            )
-            mReadoutsByID[cell.id] = readout
-            if cell.weekdayIndex >= 0, cell.weekdayIndex < 7, cell.hour >= 0, cell.hour < 24 {
-                mGrid[cell.weekdayIndex * 24 + cell.hour] = readout
-            }
+            return (out, empty, b1, b2, b3, b4, byID, grid)
         }
-
-        let matrixSummary: String? = peakMatrixTitle.map { peak in
-            l10n.usageActivityMatrixSummary(activeCells: matrix.activeCellCount, peakLabel: peak)
+        var peakTitle: String?
+        let mInputs = matrix.cells.map { cell -> GridInput in
+            let hs = "\(Self.twoDigitString(cell.hour)):00", he = "\(Self.twoDigitString((cell.hour + 1) % 24)):00", w = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
+            if cell.id == matrix.peakCellID { peakTitle = "\(w) \(hs)" }
+            let gi = (cell.weekdayIndex >= 0 && cell.weekdayIndex < 7 && cell.hour >= 0 && cell.hour < 24) ? (cell.weekdayIndex * 24 + cell.hour) : -1
+            return GridInput(id: cell.id, col: cell.hour, row: cell.weekdayIndex, reqs: cell.requestCount, gi: gi, st: cell.state, tok: cell.totalTokens, cost: cell.estimatedCostUSD, title: "\(w) \(hs)–\(he)")
         }
-
-        let calendarWeekCount = UsageActivityHeatmapViewSnapshot.calendarWeekCount
-        let calendarGridSize = calendarWeekCount * UsageActivityHeatmapViewSnapshot.weekdayRowCount
-        var cOutside: [UsageHeatmapGridCoord] = []
-        var cEmpty: [UsageHeatmapGridCoord] = []
-        var cB1: [UsageHeatmapGridCoord] = []
-        var cB2: [UsageHeatmapGridCoord] = []
-        var cB3: [UsageHeatmapGridCoord] = []
-        var cB4: [UsageHeatmapGridCoord] = []
-        var cReadoutsByID: [String: UsageActivityCellReadout] = [:]
-        cReadoutsByID.reserveCapacity(calendarGridSize)
-        var cGrid = Array<UsageActivityCellReadout?>(repeating: nil, count: calendarGridSize)
-
-        let maxCalTokens = max(Int64(1), calendar.maxDayTokens)
-
-        for cell in calendar.cells {
-            let coord = UsageHeatmapGridCoord(col: cell.weekIndex, row: cell.weekdayIndex)
-            let isOutside: Bool
-            let isActive: Bool
-            switch cell.state {
-            case .outsideWindow:
-                cOutside.append(coord)
-                isOutside = true
-                isActive = false
-            case .empty:
-                cEmpty.append(coord)
-                isOutside = false
-                isActive = false
-            case .active(let bucket):
-                isOutside = false
-                isActive = true
-                switch bucket {
-                case 1: cB1.append(coord)
-                case 2: cB2.append(coord)
-                case 3: cB3.append(coord)
-                default: cB4.append(coord)
-                }
-            }
-
-            let weekdayName = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
-            let title = "\(cell.id) · \(weekdayName)"
-            let detail: String
-            if isOutside {
-                detail = l10n.usageActivityOutsideWindowNote
-            } else if !isActive {
-                detail = l10n.usageActivityNoRequestsInSlot
-            } else {
-                let tok = Self.formatCompactTokens(cell.totalTokens)
-                let cost = hasPriced ? Self.formatCostUSD(cell.estimatedCostUSD) : "—"
-                let reqs = "\(Self.formatExactInteger(Int64(cell.requestCount))) \(l10n.usageRequestsShort)"
-                let peakShare = Double(cell.totalTokens) / Double(maxCalTokens)
-                let peakPct = l10n.usageActivityShareOfPeak(Self.formatWholePercent(peakShare))
-                detail = "\(tok) tok · \(cost) · \(reqs) · \(peakPct)"
-            }
-
-            let readout = UsageActivityCellReadout(
-                id: cell.id,
-                col: cell.weekIndex,
-                row: cell.weekdayIndex,
-                primaryTitle: title,
-                detailLine: detail,
-                copySummary: "\(title) — \(detail)",
-                isActive: isActive,
-                isOutsideWindow: isOutside
-            )
-            cReadoutsByID[cell.id] = readout
-            if cell.weekIndex >= 0, cell.weekIndex < calendarWeekCount, cell.weekdayIndex >= 0, cell.weekdayIndex < 7 {
-                cGrid[cell.weekIndex * 7 + cell.weekdayIndex] = readout
-            }
+        let m = buildGrid(inputs: mInputs, size: 168, maxTok: matrix.maxCellTokens)
+        let cw = UsageActivityHeatmapViewSnapshot.calendarWeekCount
+        let calInputs = calendar.cells.map { cell -> GridInput in
+            let gi = (cell.weekIndex >= 0 && cell.weekIndex < cw && cell.weekdayIndex >= 0 && cell.weekdayIndex < 7) ? (cell.weekIndex * 7 + cell.weekdayIndex) : -1
+            return GridInput(id: cell.id, col: cell.weekIndex, row: cell.weekdayIndex, reqs: cell.requestCount, gi: gi, st: cell.state, tok: cell.totalTokens, cost: cell.estimatedCostUSD, title: "\(cell.id) · \(l10n.usageActivityWeekdayFull(cell.weekdayIndex))")
         }
-
-        let startLabel = calendar.cells.first.map { String($0.id.dropFirst(5)) } ?? ""
-        let midIndex = calendar.cells.count / 2
-        let midLabel = calendar.cells.indices.contains(midIndex) ? String(calendar.cells[midIndex].id.dropFirst(5)) : ""
-        let endLabel = (calendar.referenceDayID ?? calendar.cells.last?.id).map { String($0.dropFirst(5)) } ?? ""
-        let calendarSummary = l10n.usageActivityCalendarSummary(
-            activeDays: calendar.activeDayCount,
-            streak: calendar.currentStreakDays,
-            longest: calendar.longestStreakDays
-        )
-
+        let cal = buildGrid(inputs: calInputs, size: cw * 7, maxTok: calendar.maxDayTokens)
         let built = UsageActivityHeatmapViewSnapshot(
-            matrixOutside: mOutside,
-            matrixEmpty: mEmpty,
-            matrixBucket1: mB1,
-            matrixBucket2: mB2,
-            matrixBucket3: mB3,
-            matrixBucket4: mB4,
-            matrixReadoutsByID: mReadoutsByID,
-            matrixReadoutGrid: mGrid,
-            matrixActiveCount: matrix.activeCellCount,
-            matrixSummaryText: matrixSummary,
-            calendarOutside: cOutside,
-            calendarEmpty: cEmpty,
-            calendarBucket1: cB1,
-            calendarBucket2: cB2,
-            calendarBucket3: cB3,
-            calendarBucket4: cB4,
-            calendarReadoutsByID: cReadoutsByID,
-            calendarReadoutGrid: cGrid,
-            calendarActiveDays: calendar.activeDayCount,
-            calendarSummaryText: calendarSummary,
-            calendarStartLabel: startLabel,
-            calendarMidLabel: midLabel,
-            calendarEndLabel: endLabel,
-            burnRateState: snapshot.rolling5hBurnRate,
-            hasPricedData: hasPriced,
-            hasAnyTimestampedData: matrix.timestampedTurnCount > 0 || calendar.activeDayCount > 0
+            matrixOutside: m.out, matrixEmpty: m.empty, matrixBucket1: m.b1, matrixBucket2: m.b2, matrixBucket3: m.b3, matrixBucket4: m.b4,
+            matrixReadoutsByID: m.byID, matrixReadoutGrid: m.grid, matrixActiveCount: matrix.activeCellCount,
+            matrixSummaryText: peakTitle.map { l10n.usageActivityMatrixSummary(activeCells: matrix.activeCellCount, peakLabel: $0) },
+            calendarOutside: cal.out, calendarEmpty: cal.empty, calendarBucket1: cal.b1, calendarBucket2: cal.b2, calendarBucket3: cal.b3, calendarBucket4: cal.b4,
+            calendarReadoutsByID: cal.byID, calendarReadoutGrid: cal.grid, calendarActiveDays: calendar.activeDayCount,
+            calendarSummaryText: l10n.usageActivityCalendarSummary(activeDays: calendar.activeDayCount, streak: calendar.currentStreakDays, longest: calendar.longestStreakDays),
+            calendarStartLabel: calendar.cells.first.map { String($0.id.dropFirst(5)) } ?? "",
+            calendarMidLabel: calendar.cells.indices.contains(calendar.cells.count / 2) ? String(calendar.cells[calendar.cells.count / 2].id.dropFirst(5)) : "",
+            calendarEndLabel: (calendar.referenceDayID ?? calendar.cells.last?.id).map { String($0.dropFirst(5)) } ?? "",
+            burnRateState: snapshot.rolling5hBurnRate, hasPricedData: hasPriced, hasAnyTimestampedData: matrix.timestampedTurnCount > 0 || calendar.activeDayCount > 0
         )
-        activityHeatmapSnapshotCache = (revision: rowDataRevision, language: l10n.lang, snapshot: built)
-        return built
+        revisionCaches.activityHeatmap = (rowDataRevision, l10n.lang, built); return built
     }
 
-    /// Pre-bucketed full-history Activity Rhythm snapshot (7×12 weekday×2h matrix + 12-week calendar)
-    /// supporting `.cost` vs `.tokens` metric switching, amber unpriced cells, and O(1) drill lookup (C3/B4/C4).
-    public func historicalRhythmSnapshot(
-        metric: UsageHeatmapMetric? = nil,
-        l10n: L10n
-    ) -> UsageHistoricalRhythmViewSnapshot {
+    public func historicalRhythmSnapshot(metric: UsageHeatmapMetric? = nil, l10n: L10n) -> UsageHistoricalRhythmViewSnapshot {
         let targetMetric = metric ?? navigationMachine.heatmapMetric
-        if let cached = historicalRhythmSnapshotCache,
-           cached.revision == rowDataRevision,
-           cached.metric == targetMetric,
-           cached.language == l10n.lang {
-            return cached.snapshot
-        }
-
+        if let c = revisionCaches.historicalRhythm, c.revision == rowDataRevision, c.metric == targetMetric, c.language == l10n.lang { return c.snapshot }
         let rhythm = snapshot.historicalRhythm
         let hasPriced = heroMetrics.hasPricedData || rhythm.maxDayCostUSD12Weeks > .zero || rhythm.maxPairCostUSD > .zero
 
-        var mEmpty: [UsageHeatmapGridCoord] = []
-        var mOutsideEmpty: [UsageHeatmapGridCoord] = []
-        var mB1: [UsageHeatmapGridCoord] = []
-        var mB2: [UsageHeatmapGridCoord] = []
-        var mB3: [UsageHeatmapGridCoord] = []
-        var mB4: [UsageHeatmapGridCoord] = []
-        var mAmber: [UsageHeatmapGridCoord] = []
-        var mReadoutsByID: [String: UsageHistoricalRhythmCellReadout] = [:]
-        mReadoutsByID.reserveCapacity(UsageHistoricalRhythmSnapshot.pairMatrixCellCount)
-        var mGrid = Array<UsageHistoricalRhythmCellReadout?>(
-            repeating: nil,
-            count: UsageHistoricalRhythmSnapshot.pairMatrixCellCount
-        )
-
-        let maxPairTokens = max(Int64(1), rhythm.maxPairTokens)
-        let maxPairCost = Self.decimalToDouble(rhythm.maxPairCostUSD)
-        var peakMatrixTitle: String? = nil
-
-        for cell in rhythm.weekdayHourPairs {
-            let col = cell.hourPairStart / 2
-            let coord = UsageHeatmapGridCoord(col: col, row: cell.weekdayIndex)
-            let isActive = cell.requestCount > 0
-            let isUnpricedOnly = targetMetric == .cost && cell.isUnpricedOnly
-
-            if !isActive {
-                if cell.inSelectedWindow {
-                    mEmpty.append(coord)
-                } else {
-                    mOutsideEmpty.append(coord)
-                }
-            } else if isUnpricedOnly {
-                mAmber.append(coord)
-            } else {
-                switch cell.intensityBucket(for: targetMetric) {
-                case 1: mB1.append(coord)
-                case 2: mB2.append(coord)
-                case 3: mB3.append(coord)
-                case 4: mB4.append(coord)
-                default:
-                    if cell.inSelectedWindow {
-                        mEmpty.append(coord)
-                    } else {
-                        mOutsideEmpty.append(coord)
-                    }
-                }
-            }
-
-            let hStart = "\(Self.twoDigitString(cell.hourPairStart)):00"
-            let hEnd = "\(Self.twoDigitString((cell.hourPairStart + 2) % 24)):00"
-            let weekdayName = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
-            let title = "\(weekdayName) \(hStart)–\(hEnd)"
-            if cell.id == rhythm.peakPairID {
-                peakMatrixTitle = "\(weekdayName) \(hStart)"
-            }
-
-            let detail: String
-            if !isActive {
-                detail = l10n.usageActivityNoRequestsInSlot
-            } else {
-                let tok = Self.formatCompactTokens(cell.totalTokens)
-                let cost = cell.pricedRequestCount > 0 ? Self.formatCostUSD(cell.estimatedCostUSD) : "—"
-                let reqs = "\(Self.formatExactInteger(Int64(cell.requestCount))) \(l10n.usageRequestsShort)"
-                let peakShare: Double = switch targetMetric {
-                case .tokens:
-                    Double(cell.totalTokens) / Double(maxPairTokens)
-                case .cost:
-                    (cell.pricedRequestCount > 0 && maxPairCost > 0)
-                        ? Self.decimalToDouble(cell.estimatedCostUSD) / maxPairCost
-                        : 0.0
-                }
-                let peakPct = l10n.usageActivityShareOfPeak(Self.formatWholePercent(peakShare))
-                detail = "\(tok) tok · \(cost) · \(reqs) · \(peakPct)"
-            }
-
-            let readout = UsageHistoricalRhythmCellReadout(
-                id: cell.id,
-                col: col,
-                row: cell.weekdayIndex,
-                primaryTitle: title,
-                detailLine: detail,
-                copySummary: "\(title) — \(detail)",
-                isActive: isActive,
-                isInSelectedWindow: cell.inSelectedWindow,
-                isUnpricedOnly: cell.isUnpricedOnly,
-                drillFilter: cell.drillFilter
-            )
-            mReadoutsByID[cell.id] = readout
-            if cell.weekdayIndex >= 0, cell.weekdayIndex < 7, col >= 0, col < 12 {
-                mGrid[cell.weekdayIndex * 12 + col] = readout
-            }
+        struct RhythmInput {
+            let id: String; let col, row, reqs, priced, unpriced, bucket, gi: Int
+            let unpricedOnly, inWin: Bool; let tok: Int64; let cost: Decimal; let drill: UsageHeatmapDrillFilter; let title: String
         }
-
-        let activeMatrixCount = rhythm.weekdayHourPairs.reduce(0) { $0 + ($1.requestCount > 0 ? 1 : 0) }
-        let matrixSummary: String? = peakMatrixTitle.map { peak in
-            l10n.usageActivityMatrixSummary(activeCells: activeMatrixCount, peakLabel: peak)
+        func buildGrid(inputs: [RhythmInput], size: Int, maxTok: Int64, maxCost: Decimal)
+            -> (empty: [UsageHeatmapGridCoord], out: [UsageHeatmapGridCoord], b1: [UsageHeatmapGridCoord], b2: [UsageHeatmapGridCoord], b3: [UsageHeatmapGridCoord], b4: [UsageHeatmapGridCoord], amber: [UsageHeatmapGridCoord], pAmber: [UsageHeatmapGridCoord], uCounts: [String: Int], byID: [String: UsageHistoricalRhythmCellReadout], grid: [UsageHistoricalRhythmCellReadout?], active: Int) {
+            var empty: [UsageHeatmapGridCoord] = [], out: [UsageHeatmapGridCoord] = [], b1: [UsageHeatmapGridCoord] = [], b2: [UsageHeatmapGridCoord] = [], b3: [UsageHeatmapGridCoord] = [], b4: [UsageHeatmapGridCoord] = []
+            var amber: [UsageHeatmapGridCoord] = [], pAmber: [UsageHeatmapGridCoord] = [], uCounts: [String: Int] = [:], byID: [String: UsageHistoricalRhythmCellReadout] = [:]
+            byID.reserveCapacity(size); var grid = Array<UsageHistoricalRhythmCellReadout?>(repeating: nil, count: size)
+            let tokD = Double(max(Int64(1), maxTok)), maxCostD = Self.decimalToDouble(maxCost); var active = 0
+            for c in inputs {
+                let coord = UsageHeatmapGridCoord(col: c.col, row: c.row), isAct = c.reqs > 0
+                if isAct { active += 1 }
+                if c.unpriced > 0 { uCounts[c.id] = c.unpriced; if !c.unpricedOnly { pAmber.append(coord) } }
+                if !isAct { if c.inWin { empty.append(coord) } else { out.append(coord) } }
+                else if targetMetric == .cost && c.unpricedOnly { amber.append(coord) }
+                else { switch c.bucket { case 1: b1.append(coord); case 2: b2.append(coord); case 3: b3.append(coord); case 4: b4.append(coord); default: if c.inWin { empty.append(coord) } else { out.append(coord) } } }
+                let detail = !isAct ? l10n.usageActivityNoRequestsInSlot : Self.formatHeatmapDetail(
+                    tokens: c.tok, cost: c.cost, reqs: c.reqs,
+                    share: targetMetric == .tokens ? Double(c.tok) / tokD : ((c.priced > 0 && maxCostD > 0) ? Self.decimalToDouble(c.cost) / maxCostD : 0.0),
+                    showCost: c.priced > 0, l10n: l10n
+                )
+                let r = UsageHistoricalRhythmCellReadout(id: c.id, primaryTitle: c.title, detailLine: detail, copySummary: "\(c.title) — \(detail)", col: c.col, row: c.row, isActive: isAct, isInSelectedWindow: c.inWin, isUnpricedOnly: c.unpricedOnly, drillFilter: c.drill)
+                byID[c.id] = r; if c.gi >= 0, c.gi < size { grid[c.gi] = r }
+            }
+            return (empty, out, b1, b2, b3, b4, amber, pAmber, uCounts, byID, grid, active)
         }
-
-        let calendarWeekCount = UsageHistoricalRhythmViewSnapshot.calendarWeekCount
-        let calendarGridSize = calendarWeekCount * UsageHistoricalRhythmViewSnapshot.weekdayRowCount
-        var cEmpty: [UsageHeatmapGridCoord] = []
-        var cOutsideEmpty: [UsageHeatmapGridCoord] = []
-        var cB1: [UsageHeatmapGridCoord] = []
-        var cB2: [UsageHeatmapGridCoord] = []
-        var cB3: [UsageHeatmapGridCoord] = []
-        var cB4: [UsageHeatmapGridCoord] = []
-        var cAmber: [UsageHeatmapGridCoord] = []
-        var cReadoutsByID: [String: UsageHistoricalRhythmCellReadout] = [:]
-        cReadoutsByID.reserveCapacity(calendarGridSize)
-        var cGrid = Array<UsageHistoricalRhythmCellReadout?>(repeating: nil, count: calendarGridSize)
-
-        let maxCalTokens = max(Int64(1), rhythm.maxDayTokens12Weeks)
-        let maxCalCost = Self.decimalToDouble(rhythm.maxDayCostUSD12Weeks)
-
-        for cell in rhythm.calendar12Weeks {
-            let coord = UsageHeatmapGridCoord(col: cell.weekIndex, row: cell.weekdayIndex)
-            let isActive = cell.requestCount > 0
-            let isUnpricedOnly = targetMetric == .cost && cell.isUnpricedOnly
-
-            if !isActive {
-                if cell.inSelectedWindow {
-                    cEmpty.append(coord)
-                } else {
-                    cOutsideEmpty.append(coord)
-                }
-            } else if isUnpricedOnly {
-                cAmber.append(coord)
-            } else {
-                switch cell.intensityBucket(for: targetMetric) {
-                case 1: cB1.append(coord)
-                case 2: cB2.append(coord)
-                case 3: cB3.append(coord)
-                case 4: cB4.append(coord)
-                default:
-                    if cell.inSelectedWindow {
-                        cEmpty.append(coord)
-                    } else {
-                        cOutsideEmpty.append(coord)
-                    }
-                }
-            }
-
-            let weekdayName = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
-            let title = "\(cell.id) · \(weekdayName)"
-            let detail: String
-            if !isActive {
-                detail = l10n.usageActivityNoRequestsInSlot
-            } else {
-                let tok = Self.formatCompactTokens(cell.totalTokens)
-                let cost = cell.pricedRequestCount > 0 ? Self.formatCostUSD(cell.estimatedCostUSD) : "—"
-                let reqs = "\(Self.formatExactInteger(Int64(cell.requestCount))) \(l10n.usageRequestsShort)"
-                let peakShare: Double = switch targetMetric {
-                case .tokens:
-                    Double(cell.totalTokens) / Double(maxCalTokens)
-                case .cost:
-                    (cell.pricedRequestCount > 0 && maxCalCost > 0)
-                        ? Self.decimalToDouble(cell.estimatedCostUSD) / maxCalCost
-                        : 0.0
-                }
-                let peakPct = l10n.usageActivityShareOfPeak(Self.formatWholePercent(peakShare))
-                detail = "\(tok) tok · \(cost) · \(reqs) · \(peakPct)"
-            }
-
-            let readout = UsageHistoricalRhythmCellReadout(
-                id: cell.id,
-                col: cell.weekIndex,
-                row: cell.weekdayIndex,
-                primaryTitle: title,
-                detailLine: detail,
-                copySummary: "\(title) — \(detail)",
-                isActive: isActive,
-                isInSelectedWindow: cell.inSelectedWindow,
-                isUnpricedOnly: cell.isUnpricedOnly,
-                drillFilter: cell.drillFilter
-            )
-            cReadoutsByID[cell.id] = readout
-            if cell.weekIndex >= 0, cell.weekIndex < calendarWeekCount, cell.weekdayIndex >= 0, cell.weekdayIndex < 7 {
-                cGrid[cell.weekIndex * 7 + cell.weekdayIndex] = readout
-            }
+        var peakTitle: String?
+        let mInputs = rhythm.weekdayHourPairs.map { cell -> RhythmInput in
+            let col = cell.hourPairStart / 2, hs = "\(Self.twoDigitString(cell.hourPairStart)):00", he = "\(Self.twoDigitString((cell.hourPairStart + 2) % 24)):00", w = l10n.usageActivityWeekdayFull(cell.weekdayIndex)
+            if cell.id == rhythm.peakPairID { peakTitle = "\(w) \(hs)" }
+            let gi = (cell.weekdayIndex >= 0 && cell.weekdayIndex < 7 && col >= 0 && col < 12) ? (cell.weekdayIndex * 12 + col) : -1
+            return RhythmInput(id: cell.id, col: col, row: cell.weekdayIndex, reqs: cell.requestCount, priced: cell.pricedRequestCount, unpriced: cell.unpricedRequestCount, bucket: cell.intensityBucket(for: targetMetric), gi: gi, unpricedOnly: cell.isUnpricedOnly, inWin: cell.inSelectedWindow, tok: cell.totalTokens, cost: cell.estimatedCostUSD, drill: cell.drillFilter, title: "\(w) \(hs)–\(he)")
         }
-
-        let startLabel = rhythm.calendar12Weeks.first.map { String($0.id.dropFirst(5)) } ?? ""
-        let midIndex = rhythm.calendar12Weeks.count / 2
-        let midLabel = rhythm.calendar12Weeks.indices.contains(midIndex) ? String(rhythm.calendar12Weeks[midIndex].id.dropFirst(5)) : ""
-        let endLabel = (rhythm.referenceDayID ?? rhythm.calendar12Weeks.last?.id).map { String($0.dropFirst(5)) } ?? ""
-        let calendarSummary = l10n.usageActivityCalendarSummary(
-            activeDays: rhythm.activeDayCount12Weeks,
-            streak: rhythm.currentStreakDays,
-            longest: rhythm.longestStreakDays
-        )
-
+        let m = buildGrid(inputs: mInputs, size: UsageHistoricalRhythmSnapshot.pairMatrixCellCount, maxTok: rhythm.maxPairTokens, maxCost: rhythm.maxPairCostUSD)
+        let cw = UsageHistoricalRhythmViewSnapshot.calendarWeekCount
+        let calInputs = rhythm.calendar12Weeks.map { cell -> RhythmInput in
+            let gi = (cell.weekIndex >= 0 && cell.weekIndex < cw && cell.weekdayIndex >= 0 && cell.weekdayIndex < 7) ? (cell.weekIndex * 7 + cell.weekdayIndex) : -1
+            return RhythmInput(id: cell.id, col: cell.weekIndex, row: cell.weekdayIndex, reqs: cell.requestCount, priced: cell.pricedRequestCount, unpriced: cell.unpricedRequestCount, bucket: cell.intensityBucket(for: targetMetric), gi: gi, unpricedOnly: cell.isUnpricedOnly, inWin: cell.inSelectedWindow, tok: cell.totalTokens, cost: cell.estimatedCostUSD, drill: cell.drillFilter, title: "\(cell.id) · \(l10n.usageActivityWeekdayFull(cell.weekdayIndex))")
+        }
+        let cal = buildGrid(inputs: calInputs, size: cw * 7, maxTok: rhythm.maxDayTokens12Weeks, maxCost: rhythm.maxDayCostUSD12Weeks)
         let built = UsageHistoricalRhythmViewSnapshot(
-            metric: targetMetric,
-            matrixEmpty: mEmpty,
-            matrixOutsideWindowEmpty: mOutsideEmpty,
-            matrixBucket1: mB1,
-            matrixBucket2: mB2,
-            matrixBucket3: mB3,
-            matrixBucket4: mB4,
-            matrixUnpricedAmber: mAmber,
-            matrixReadoutsByID: mReadoutsByID,
-            matrixReadoutGrid: mGrid,
-            matrixSummaryText: matrixSummary,
-            calendarEmpty: cEmpty,
-            calendarOutsideWindowEmpty: cOutsideEmpty,
-            calendarBucket1: cB1,
-            calendarBucket2: cB2,
-            calendarBucket3: cB3,
-            calendarBucket4: cB4,
-            calendarUnpricedAmber: cAmber,
-            calendarReadoutsByID: cReadoutsByID,
-            calendarReadoutGrid: cGrid,
-            calendarActiveDays: rhythm.activeDayCount12Weeks,
-            calendarSummaryText: calendarSummary,
-            calendarStartLabel: startLabel,
-            calendarMidLabel: midLabel,
-            calendarEndLabel: endLabel,
-            burnRateState: snapshot.rolling5hBurnRate,
-            burnRateDetail: snapshot.rolling5hBurnRateDetail,
-            hasPricedData: hasPriced,
-            hasAnyTimestampedData: rhythm.timestampedTurnCount > 0 || rhythm.activeDayCount12Weeks > 0
+            metric: targetMetric, matrixEmpty: m.empty, matrixOutsideWindowEmpty: m.out,
+            matrixBucket1: m.b1, matrixBucket2: m.b2, matrixBucket3: m.b3, matrixBucket4: m.b4,
+            matrixUnpricedAmber: m.amber, matrixPartialAmberCoords: m.pAmber,
+            matrixReadoutsByID: m.byID, matrixReadoutGrid: m.grid,
+            matrixSummaryText: peakTitle.map { l10n.usageActivityMatrixSummary(activeCells: m.active, peakLabel: $0) },
+            matrixUnpricedCountByID: m.uCounts,
+            calendarEmpty: cal.empty, calendarOutsideWindowEmpty: cal.out,
+            calendarBucket1: cal.b1, calendarBucket2: cal.b2, calendarBucket3: cal.b3, calendarBucket4: cal.b4,
+            calendarUnpricedAmber: cal.amber, calendarPartialAmberCoords: cal.pAmber,
+            calendarReadoutsByID: cal.byID, calendarReadoutGrid: cal.grid, calendarActiveDays: rhythm.activeDayCount12Weeks,
+            calendarSummaryText: l10n.usageActivityCalendarSummary(activeDays: rhythm.activeDayCount12Weeks, streak: rhythm.currentStreakDays, longest: rhythm.longestStreakDays),
+            calendarStartLabel: rhythm.calendar12Weeks.first.map { String($0.id.dropFirst(5)) } ?? "",
+            calendarMidLabel: rhythm.calendar12Weeks.indices.contains(rhythm.calendar12Weeks.count / 2) ? String(rhythm.calendar12Weeks[rhythm.calendar12Weeks.count / 2].id.dropFirst(5)) : "",
+            calendarEndLabel: (rhythm.referenceDayID ?? rhythm.calendar12Weeks.last?.id).map { String($0.dropFirst(5)) } ?? "",
+            calendarUnpricedCountByID: cal.uCounts,
+            burnRateState: snapshot.rolling5hBurnRate, burnRateDetail: snapshot.rolling5hBurnRateDetail,
+            hasPricedData: hasPriced, hasAnyTimestampedData: rhythm.timestampedTurnCount > 0 || rhythm.activeDayCount12Weeks > 0
         )
-        historicalRhythmSnapshotCache = (revision: rowDataRevision, metric: targetMetric, language: l10n.lang, snapshot: built)
-        return built
+        revisionCaches.historicalRhythm = (rowDataRevision, targetMetric, l10n.lang, built); return built
     }
 
-    public func selectScatterGranularity(_ granularity: UsageScatterGranularity) {
-        guard scatterGranularity != granularity else { return }
-        scatterGranularity = granularity
-    }
-
-    public func selectSessionSortKey(_ key: UsageSessionSortKey) {
-        guard navigationMachine.sessionSort != key else { return }
-        navigationMachine.transition(.selectSessionSort(key))
-    }
-
+    public func selectSessionSortKey(_ key: UsageSessionSortKey) { if navigationMachine.sessionSort != key { navigationMachine.transition(.selectSessionSort(key)) } }
     public func inspectWorkspaceSessions(_ workspaceID: String) {
-        let name = resolvedWorkspaceDisplayName(for: workspaceID)
+        let name = snapshot.workspaces.first(where: { $0.workspaceID == workspaceID })?.displayName ?? workspaceID
         navigationMachine.transition(.drillIntoWorkspace(id: workspaceID, displayName: name))
     }
-
-    public func clearWorkspaceFilter() {
-        navigationMachine.transition(.clearWorkspaceFilter)
-    }
-
-    private func resolvedWorkspaceDisplayName(for workspaceID: String) -> String {
-        snapshot.workspaces.first(where: { $0.workspaceID == workspaceID })?.displayName ?? workspaceID
-    }
-
+    public func clearWorkspaceFilter() { navigationMachine.transition(.clearWorkspaceFilter) }
     public func selectedWorkspaceFilterDisplayName(l10n: L10n) -> String? {
-        guard case .workspace(let workspaceID, let fallbackName) = navigationMachine.workspaceFilter else {
-            return nil
-        }
-        if let ws = snapshot.workspaces.first(where: { $0.workspaceID == workspaceID }) {
-            return ws.isUnassigned ? l10n.usageWorkspaceUnassigned : ws.displayName
-        }
-        return fallbackName
+        guard case .workspace(let id, let fallback) = navigationMachine.workspaceFilter else { return nil }
+        return snapshot.workspaces.first(where: { $0.workspaceID == id }).map { $0.isUnassigned ? l10n.usageWorkspaceUnassigned : $0.displayName } ?? fallback
     }
-
     public func inspectScatterPoint(_ point: UsageScatterPoint) {
         switch point.granularity {
-        case .session:
-            if !point.conversationID.isEmpty {
-                inspectSession(point.conversationID)
-            }
-        case .request:
-            if !point.conversationID.isEmpty, let stepIndex = point.stepIndex {
-                inspectRequest(TurnKey(conversationID: point.conversationID, stepIndex: stepIndex))
-            }
+        case .session: if !point.conversationID.isEmpty { inspectSession(point.conversationID) }
+        case .request: if !point.conversationID.isEmpty, let step = point.stepIndex { inspectRequest(TurnKey(conversationID: point.conversationID, stepIndex: step)) }
         }
     }
-
     public func scatterPlotModel(granularity: UsageScatterGranularity? = nil) -> UsageScatterPlotModel {
-        let targetGranularity = granularity ?? scatterGranularity
-        let activeBucketID = navigationMachine.focusedBucketID
-        if let cached = scatterPlotCache,
-           cached.revision == rowDataRevision,
-           cached.granularity == targetGranularity,
-           cached.focusedBucketID == activeBucketID {
-            return cached.model
-        }
-        let built = UsageScatterPlotModel.build(
-            from: snapshot,
-            granularity: targetGranularity,
-            focusedBucketInterval: focusedBucket?.interval
-        )
-        scatterPlotCache = (
-            revision: rowDataRevision,
-            granularity: targetGranularity,
-            focusedBucketID: activeBucketID,
-            model: built
-        )
-        return built
+        let g = granularity ?? scatterGranularity, bid = navigationMachine.focusedBucketID
+        if let c = revisionCaches.scatterPlot, c.revision == rowDataRevision, c.granularity == g, c.focusedBucketID == bid { return c.model }
+        let built = UsageScatterPlotModel.build(from: snapshot, granularity: g, focusedBucketInterval: focusedBucket?.interval)
+        revisionCaches.scatterPlot = (rowDataRevision, g, bid, built); return built
     }
 
-    /// Pure-Swift zero-`NSDecimalNumber` Decimal -> Double conversion used only inside cached snapshot builders.
     public nonisolated static func decimalToDouble(_ value: Decimal) -> Double {
-        guard !value.isNaN else { return 0.0 }
-        var copy = value
-        return Double(NSDecimalString(&copy, nil)) ?? 0.0
+        if value.isNaN || value.isZero { return 0.0 }
+        let length = Int(value._length); guard length > 0 else { return 0.0 }
+        let m = value._mantissa; var acc = 0.0
+        switch length {
+        case 8: acc = acc * 65536.0 + Double(m.7); fallthrough; case 7: acc = acc * 65536.0 + Double(m.6); fallthrough
+        case 6: acc = acc * 65536.0 + Double(m.5); fallthrough; case 5: acc = acc * 65536.0 + Double(m.4); fallthrough
+        case 4: acc = acc * 65536.0 + Double(m.3); fallthrough; case 3: acc = acc * 65536.0 + Double(m.2); fallthrough
+        case 2: acc = acc * 65536.0 + Double(m.1); fallthrough; case 1: acc = acc * 65536.0 + Double(m.0)
+        default: return 0.0
+        }
+        let scaled = acc * pow(10.0, Double(value._exponent))
+        guard scaled.isFinite else { return 0.0 }
+        return value._isNegative != 0 ? -scaled : scaled
     }
 
-    /// Pure precomputed 4-bucket cost anatomy builder reused across Overview Card 1,
-    /// Session Detail Card 2, Top Step inline expansion, and Request Detail Page.
-    public nonisolated static func buildCostAnatomySnapshot(
-        from anatomy: UsageCostAnatomy,
-        hasPricedData: Bool,
-        l10n: L10n
-    ) -> UsageOverviewCostAnatomySnapshot {
-        let isPricedAndPositive = hasPricedData && anatomy.totalCostUSD > .zero
-        let totalCostText = hasPricedData ? formatCostUSD(anatomy.totalCostUSD) : "—"
-
-        func makeBucket(
-            kind: UsageCostAnatomyBucketKind,
-            label: String,
-            tokens: Int64,
-            cost: Decimal,
-            share: Double,
-            thinkingTokens: Int64? = nil
-        ) -> UsageCostAnatomyBucketSnapshot {
-            let clampedShare = isPricedAndPositive ? min(max(share.isFinite ? share : 0.0, 0.0), 1.0) : 0.0
-            let exactTokens = formatExactInteger(tokens)
-            let thinkingExact: String? = if let thinking = thinkingTokens, thinking > 0 {
-                formatExactInteger(thinking)
-            } else {
-                nil
-            }
+    public nonisolated static func buildCostAnatomySnapshot(from anatomy: UsageCostAnatomy, hasPricedData: Bool, l10n: L10n) -> UsageOverviewCostAnatomySnapshot {
+        let pricedPos = hasPricedData && anatomy.totalCostUSD > .zero
+        func bucket(_ kind: UsageCostAnatomyBucketKind, _ label: String, _ tokens: Int64, _ cost: Decimal, _ share: Double, thinking: Int64? = nil) -> UsageCostAnatomyBucketSnapshot {
+            let clamped = pricedPos ? min(max(share.isFinite ? share : 0.0, 0.0), 1.0) : 0.0, exact = formatExactInteger(tokens)
             return UsageCostAnatomyBucketSnapshot(
-                kind: kind,
-                label: label,
-                costText: hasPricedData ? formatCostUSD(cost) : "—",
-                sharePctText: isPricedAndPositive ? formatWholePercent(clampedShare) : "—",
-                share: clampedShare,
-                compactTokensText: formatCompactTokens(tokens),
-                exactTokensText: exactTokens,
-                helpText: l10n.usageCostAnatomyBucketHelp(
-                    label: label,
-                    exactTokens: exactTokens,
-                    thinkingTokens: thinkingExact
-                )
+                kind: kind, label: label, costText: hasPricedData ? formatCostUSD(cost) : "—",
+                sharePctText: pricedPos ? formatWholePercent(clamped) : "—", compactTokensText: formatCompactTokens(tokens), exactTokensText: exact,
+                helpText: l10n.usageCostAnatomyBucketHelp(label: label, exactTokens: exact, thinkingTokens: (thinking ?? 0) > 0 ? formatExactInteger(thinking!) : nil),
+                share: clamped
             )
         }
-
-        let buckets: [UsageCostAnatomyBucketSnapshot] = [
-            makeBucket(
-                kind: .outputAndThinking,
-                label: l10n.usageCostAnatomyOutputThinking,
-                tokens: anatomy.outputTokens,
-                cost: anatomy.outputCostUSD,
-                share: anatomy.outputShare,
-                thinkingTokens: anatomy.thinkingTokens
-            ),
-            makeBucket(
-                kind: .cacheWrite,
-                label: l10n.usageCostAnatomyCacheWrite,
-                tokens: anatomy.cacheWriteTokens,
-                cost: anatomy.cacheWriteCostUSD,
-                share: anatomy.cacheWriteShare
-            ),
-            makeBucket(
-                kind: .freshInput,
-                label: l10n.usageCostAnatomyFreshInput,
-                tokens: anatomy.freshInputTokens,
-                cost: anatomy.freshInputCostUSD,
-                share: anatomy.freshInputShare
-            ),
-            makeBucket(
-                kind: .cacheRead,
-                label: l10n.usageCostAnatomyCacheRead,
-                tokens: anatomy.cacheReadTokens,
-                cost: anatomy.cacheReadCostUSD,
-                share: anatomy.cacheReadShare
-            )
-        ]
-
         return UsageOverviewCostAnatomySnapshot(
-            hasPricedData: hasPricedData,
-            totalTokens: anatomy.totalTokens,
-            totalCostText: totalCostText,
-            buckets: buckets
+            hasPricedData: hasPricedData, totalTokens: anatomy.totalTokens, totalCostText: hasPricedData ? formatCostUSD(anatomy.totalCostUSD) : "—",
+            buckets: [
+                bucket(.outputAndThinking, l10n.usageCostAnatomyOutputThinking, anatomy.outputTokens, anatomy.outputCostUSD, anatomy.outputShare, thinking: anatomy.thinkingTokens),
+                bucket(.cacheWrite, l10n.usageCostAnatomyCacheWrite, anatomy.cacheWriteTokens, anatomy.cacheWriteCostUSD, anatomy.cacheWriteShare),
+                bucket(.freshInput, l10n.usageCostAnatomyFreshInput, anatomy.freshInputTokens, anatomy.freshInputCostUSD, anatomy.freshInputShare),
+                bucket(.cacheRead, l10n.usageCostAnatomyCacheRead, anatomy.cacheReadTokens, anatomy.cacheReadCostUSD, anatomy.cacheReadShare)
+            ]
         )
     }
 
-    public nonisolated static func requestCostAnatomySnapshot(
-        for record: UsageRequestRecord,
-        l10n: L10n
-    ) -> UsageOverviewCostAnatomySnapshot {
+    public nonisolated static func requestCostAnatomySnapshot(for record: UsageRequestRecord, l10n: L10n) -> UsageOverviewCostAnatomySnapshot {
         let cwCost = (record.costBreakdown.cacheWrite5mUSD ?? .zero) + (record.costBreakdown.cacheWrite1hUSD ?? .zero)
         let anatomy = UsageCostAnatomy(
-            freshInputTokens: record.inputTokens,
-            freshInputCostUSD: record.costBreakdown.inputUSD ?? .zero,
-            cacheReadTokens: record.cacheReadTokens,
-            cacheReadCostUSD: record.costBreakdown.cacheReadUSD ?? .zero,
-            cacheWriteTokens: record.cacheWriteTokens,
-            cacheWriteCostUSD: cwCost,
-            outputTokens: record.outputTokens,
-            outputCostUSD: record.costBreakdown.outputUSD ?? .zero,
-            thinkingTokens: record.thinkingTokens ?? 0
+            freshInputTokens: record.inputTokens, freshInputCostUSD: record.costBreakdown.inputUSD ?? .zero,
+            cacheReadTokens: record.cacheReadTokens, cacheReadCostUSD: record.costBreakdown.cacheReadUSD ?? .zero,
+            cacheWriteTokens: record.cacheWriteTokens, cacheWriteCostUSD: cwCost,
+            outputTokens: record.outputTokens, outputCostUSD: record.costBreakdown.outputUSD ?? .zero, thinkingTokens: record.thinkingTokens ?? 0
         )
         return buildCostAnatomySnapshot(from: anatomy, hasPricedData: record.isPriced, l10n: l10n)
     }
 
-    /// Memoized immutable Overview 4-bucket Cost Anatomy cached by `(rowDataRevision, l10n.lang)`.
     public func overviewCostAnatomySnapshot(l10n: L10n) -> UsageOverviewCostAnatomySnapshot {
-        if let cached = overviewCostAnatomyCache,
-           cached.revision == rowDataRevision,
-           cached.language == l10n.lang {
-            return cached.snapshot
-        }
-        // C5 Scheme A: under `partiallyPriced`, isolate unpriced turns so the 4-bucket cost
-        // spectrum uses strictly priced-only token denominators matching `totalCostUSD`.
-        let effectiveAnatomy = snapshot.costAnatomy.hasUnpricedTurns
-            ? snapshot.costAnatomy.pricedSubsetAnatomy
-            : snapshot.costAnatomy
-        let built = Self.buildCostAnatomySnapshot(
-            from: effectiveAnatomy,
-            hasPricedData: heroMetrics.hasPricedData,
-            l10n: l10n
-        )
-        overviewCostAnatomyCache = (revision: rowDataRevision, language: l10n.lang, snapshot: built)
-        return built
+        if let c = revisionCaches.overviewCostAnatomy, c.revision == rowDataRevision, c.language == l10n.lang { return c.snapshot }
+        let effective = snapshot.costAnatomy.hasUnpricedTurns ? snapshot.costAnatomy.pricedSubsetAnatomy : snapshot.costAnatomy
+        let built = Self.buildCostAnatomySnapshot(from: effective, hasPricedData: heroMetrics.hasPricedData, l10n: l10n)
+        revisionCaches.overviewCostAnatomy = (rowDataRevision, l10n.lang, built); return built
     }
 
-    /// Memoized single highest-cost session driver row for Overview Card 3 ("归属"),
-    /// cached by `(rowDataRevision, l10n.lang)`.
     public func attributionTopDriverSnapshot(l10n: L10n) -> UsageAttributionTopDriverSnapshot? {
-        if let cached = attributionTopDriverCache,
-           cached.revision == rowDataRevision,
-           cached.language == l10n.lang {
-            return cached.driver
-        }
-        guard let topSession = snapshot.sessionTrees.max(by: { lhs, rhs in
-            if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD < rhs.totalCostUSD }
-            if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens < rhs.totalTokens }
-            return lhs.rootConversationID > rhs.rootConversationID
-        }) else {
-            attributionTopDriverCache = (revision: rowDataRevision, language: l10n.lang, driver: nil)
-            return nil
-        }
-
-        let hasPriced = heroMetrics.hasPricedData
-        let totalWindowCost = Self.decimalToDouble(snapshot.totalCostUSD)
-        let sessionCost = Self.decimalToDouble(topSession.totalCostUSD)
-        let share: Double = (hasPriced && totalWindowCost > 0)
-            ? min(max(sessionCost / totalWindowCost, 0.0), 1.0)
-            : 0.0
-        let subagentNote: String? = {
-            guard heroMetrics.hasConversationMetadata,
-                  topSession.subagentCount > 0,
-                  topSession.subagentCostShare > 0 else {
-                return nil
-            }
-            return l10n.usageAttributionTopDriverSubagentShare(Self.formatWholePercent(topSession.subagentCostShare))
-        }()
-
+        if let c = revisionCaches.attributionTopDriver, c.revision == rowDataRevision, c.language == l10n.lang { return c.driver }
+        guard let top = snapshot.sessionTrees.max(by: {
+            if $0.totalCostUSD != $1.totalCostUSD { return $0.totalCostUSD < $1.totalCostUSD }
+            return $0.totalTokens != $1.totalTokens ? $0.totalTokens < $1.totalTokens : $0.rootConversationID > $1.rootConversationID
+        }) else { revisionCaches.attributionTopDriver = (rowDataRevision, l10n.lang, nil); return nil }
+        let hasPriced = heroMetrics.hasPricedData, totalCostD = Self.decimalToDouble(snapshot.totalCostUSD)
+        let share = (hasPriced && totalCostD > 0) ? min(max(Self.decimalToDouble(top.totalCostUSD) / totalCostD, 0.0), 1.0) : 0.0
+        let subNote = (heroMetrics.hasConversationMetadata && top.subagentCount > 0 && top.subagentCostShare > 0) ? l10n.usageAttributionTopDriverSubagentShare(Self.formatWholePercent(top.subagentCostShare)) : nil
         let driver = UsageAttributionTopDriverSnapshot(
-            rootConversationID: topSession.rootConversationID,
-            title: topSession.title,
-            costText: hasPriced ? Self.formatCostUSD(topSession.totalCostUSD) : "—",
+            rootConversationID: top.rootConversationID, title: top.title,
+            costText: hasPriced ? Self.formatCostUSD(top.totalCostUSD) : "—",
             sharePctText: hasPriced ? Self.formatWholePercent(share) : "—",
-            subagentShareNote: subagentNote,
-            hasPricedData: hasPriced
+            subagentShareNote: subNote, hasPricedData: hasPriced
         )
-        attributionTopDriverCache = (revision: rowDataRevision, language: l10n.lang, driver: driver)
-        return driver
+        revisionCaches.attributionTopDriver = (rowDataRevision, l10n.lang, driver); return driver
     }
 
-    /// Memoized immutable full-width Session Detail snapshot cached by
-    /// `(rowDataRevision, sessionID, selectedActorID, topStepsSort, l10n.lang)`.
     public func sessionDetailViewSnapshot(l10n: L10n) -> UsageSessionDetailViewSnapshot? {
-        guard case .sessionDetail(let rootID, _, let selectedActorID, let topStepsSort, _) = navigationMachine.detailRoute,
-              let session = snapshot.sessionTrees.first(where: { $0.rootConversationID == rootID }) else {
-            return nil
-        }
-        if let cached = sessionDetailViewSnapshotCache,
-           cached.revision == rowDataRevision,
-           cached.sessionID == rootID,
-           cached.selectedActorID == selectedActorID,
-           cached.topStepsSort == topStepsSort,
-           cached.language == l10n.lang {
-            return cached.snapshot
-        }
-
+        guard case .sessionDetail(let rootID, _, let actorID, let topSort, _) = navigationMachine.detailRoute,
+              let session = snapshot.sessionTrees.first(where: { $0.rootConversationID == rootID }) else { return nil }
+        if let c = revisionCaches.sessionDetail, c.revision == rowDataRevision, c.sessionID == rootID,
+           c.selectedActorID == actorID, c.topStepsSort == topSort, c.language == l10n.lang { return c.snapshot }
         let built = Self.buildSessionDetailViewSnapshot(
-            session: session,
-            selectedActorID: selectedActorID,
-            topStepsSort: topStepsSort,
-            hasPricedData: heroMetrics.hasPricedData,
-            hasConversationMetadata: heroMetrics.hasConversationMetadata,
-            requestLookup: { [self] key in
-                lookupRequestInActiveWindow(for: key)
-            },
-            l10n: l10n
+            session: session, selectedActorID: actorID, topStepsSort: topSort,
+            hasPricedData: heroMetrics.hasPricedData, hasConversationMetadata: heroMetrics.hasConversationMetadata,
+            requestLookup: { [self] in lookupRequestInActiveWindow(for: $0) }, l10n: l10n
         )
-        sessionDetailViewSnapshotCache = (
-            revision: rowDataRevision,
-            sessionID: rootID,
-            selectedActorID: selectedActorID,
-            topStepsSort: topStepsSort,
-            language: l10n.lang,
-            snapshot: built
-        )
-        return built
+        revisionCaches.sessionDetail = (rowDataRevision, rootID, actorID, topSort, l10n.lang, built); return built
     }
 
-    public static func buildSessionDetailViewSnapshot(
-        session: UsageSessionTreeSummary,
-        selectedActorID: String?,
-        topStepsSort: UsageSessionTopStepSort,
-        hasPricedData: Bool,
-        hasConversationMetadata: Bool,
-        requestLookup: (TurnKey) -> UsageRequestRecord?,
-        l10n: L10n
+    private static func buildSessionDetailViewSnapshot(
+        session: UsageSessionTreeSummary, selectedActorID: String?, topStepsSort: UsageSessionTopStepSort,
+        hasPricedData: Bool, hasConversationMetadata: Bool, requestLookup: (TurnKey) -> UsageRequestRecord?, l10n: L10n
     ) -> UsageSessionDetailViewSnapshot {
-        // Card 1: 6-KPI summary grid
-        let totalCostText = hasPricedData ? formatCostUSD(session.totalCostUSD) : "—"
-        let mainSubValue: String
-        let mainSubSubtitle: String?
-        if hasConversationMetadata && session.subagentCount > 0 && hasPricedData {
-            let rootShare = max(0.0, 1.0 - session.subagentCostShare)
-            mainSubValue = "\(formatCostUSD(session.rootCostUSD)) / \(formatCostUSD(session.subagentCostUSD))"
-            mainSubSubtitle = "\(l10n.usageSessionSheetMainAgentLabel) \(formatWholePercent(rootShare)) · \(l10n.usageSessionSheetSubagentCost) \(formatWholePercent(session.subagentCostShare))"
-        } else if hasPricedData {
-            mainSubValue = formatCostUSD(session.rootCostUSD)
-            mainSubSubtitle = "\(l10n.usageSessionSheetMainAgentLabel) 100%"
-        } else {
-            mainSubValue = "—"
-            mainSubSubtitle = nil
-        }
-
-        let ampValue: String = (hasConversationMetadata && session.subagentCount > 0)
-            ? formatAmplification(session.subagentAmplificationRatio)
-            : "—"
-        let ampSubtitle: String? = (hasConversationMetadata && session.subagentCount > 0)
-            ? l10n.usageSessionSubagentCount(session.subagentCount)
-            : nil
-
-        let reqValue = formatExactInteger(Int64(session.requestCount))
-        let reqSubtitle: String? = (hasConversationMetadata && session.subagentRequestCount > 0)
-            ? "\(l10n.usageSessionSheetMainAgentLabel) \(formatExactInteger(Int64(session.rootRequestCount))) · \(l10n.usageSessionSheetSubagentCost) \(formatExactInteger(Int64(session.subagentRequestCount)))"
-            : nil
-
-        let totalTokensValue = formatCCSwitchTokens(session.totalTokens)
-        let totalTokensSubtitle = "\(formatCompactTokens(session.totalPromptTokens)) in · \(formatCompactTokens(session.totalOutputTokens)) out"
-
-        let peakContextValue = formatCompactTokens(session.maxPromptTokens)
-        let cacheHitText = formatCCSwitchHitRate(session.cacheHitRate)
-        let peakSubtitle = "\(l10n.usageSessionSheetCacheHit) \(cacheHitText)"
-        let peakTone: UsageSignedValueTone = session.longContextRequestCount > 0
-            ? .negative
-            : (UsageCacheTone.classify(session.cacheHitRate) == .warm ? .positive : .neutral)
-
-        let kpiItems: [UsageSessionDetailKPISnapshot] = [
-            UsageSessionDetailKPISnapshot(
-                id: "totalCost",
-                label: l10n.usageSessionSheetTotalCost,
-                value: totalCostText
-            ),
-            UsageSessionDetailKPISnapshot(
-                id: "mainSub",
-                label: l10n.usageSessionDetailKPIMainSub,
-                value: mainSubValue,
-                subtitle: mainSubSubtitle
-            ),
-            UsageSessionDetailKPISnapshot(
-                id: "amplification",
-                label: l10n.usageSessionSheetAmplification,
-                value: ampValue,
-                subtitle: ampSubtitle
-            ),
-            UsageSessionDetailKPISnapshot(
-                id: "requests",
-                label: l10n.usageSessionSheetRequests,
-                value: reqValue,
-                subtitle: reqSubtitle
-            ),
-            UsageSessionDetailKPISnapshot(
-                id: "totalTokens",
-                label: l10n.usageSessionDetailKPITotalTokens,
-                value: totalTokensValue,
-                subtitle: totalTokensSubtitle
-            ),
-            UsageSessionDetailKPISnapshot(
-                id: "peakContext",
-                label: l10n.usageSessionDetailKPIPeakContext,
-                value: peakContextValue,
-                subtitle: peakSubtitle,
-                subtitleTone: peakTone
-            )
+        let hasSub = hasConversationMetadata && session.subagentCount > 0
+        let (mainSubVal, mainSubSub): (String, String?) = if hasSub && hasPricedData {
+            ("\(formatCostUSD(session.rootCostUSD)) / \(formatCostUSD(session.subagentCostUSD))",
+             "\(l10n.usageSessionSheetMainAgentLabel) \(formatWholePercent(max(0.0, 1.0 - session.subagentCostShare))) · \(l10n.usageSessionSheetSubagentCost) \(formatWholePercent(session.subagentCostShare))")
+        } else if hasPricedData { (formatCostUSD(session.rootCostUSD), "\(l10n.usageSessionSheetMainAgentLabel) 100%") } else { ("—", nil) }
+        let reqSub: String? = (hasConversationMetadata && session.subagentRequestCount > 0)
+            ? "\(l10n.usageSessionSheetMainAgentLabel) \(formatExactInteger(Int64(session.rootRequestCount))) · \(l10n.usageSessionSheetSubagentCost) \(formatExactInteger(Int64(session.subagentRequestCount)))" : nil
+        let peakTone: UsageSignedValueTone = session.longContextRequestCount > 0 ? .negative : (UsageCacheTone.classify(session.cacheHitRate) == .warm ? .positive : .neutral)
+        let kpiItems = [
+            UsageSessionDetailKPISnapshot(id: "totalCost", label: l10n.usageSessionSheetTotalCost, value: hasPricedData ? formatCostUSD(session.totalCostUSD) : "—", subtitle: nil, subtitleTone: .neutral),
+            UsageSessionDetailKPISnapshot(id: "mainSub", label: l10n.usageSessionDetailKPIMainSub, value: mainSubVal, subtitle: mainSubSub, subtitleTone: .neutral),
+            UsageSessionDetailKPISnapshot(id: "amplification", label: l10n.usageSessionSheetAmplification, value: hasSub ? formatAmplification(session.subagentAmplificationRatio) : "—", subtitle: hasSub ? l10n.usageSessionSubagentCount(session.subagentCount) : nil, subtitleTone: .neutral),
+            UsageSessionDetailKPISnapshot(id: "requests", label: l10n.usageSessionSheetRequests, value: formatExactInteger(Int64(session.requestCount)), subtitle: reqSub, subtitleTone: .neutral),
+            UsageSessionDetailKPISnapshot(id: "totalTokens", label: l10n.usageSessionDetailKPITotalTokens, value: formatCCSwitchTokens(session.totalTokens), subtitle: "\(formatCompactTokens(session.totalPromptTokens)) in · \(formatCompactTokens(session.totalOutputTokens)) out", subtitleTone: .neutral),
+            UsageSessionDetailKPISnapshot(id: "peakContext", label: l10n.usageSessionDetailKPIPeakContext, value: formatCompactTokens(session.maxPromptTokens), subtitle: "\(l10n.usageSessionSheetCacheHit) \(formatCCSwitchHitRate(session.cacheHitRate))", subtitleTone: peakTone)
         ]
-
-        let workspaceLabel = session.workspacePath ?? l10n.usageWorkspaceUnassigned
-        let clientLabel = l10n.usageClientSurfaceLabel(session.clientSurface)
-        let metadataLine = "\(workspaceLabel) · \(session.primaryModelName) · \(clientLabel)"
-
-        // Card 2: Cost anatomy & Model x Effort breakdown
-        let costAnatomy = buildCostAnatomySnapshot(
-            from: session.costAnatomy,
-            hasPricedData: hasPricedData,
-            l10n: l10n
-        )
 
         var footerParts: [String] = []
         if hasPricedData && session.costAnatomy.cacheReadTokens > 0 && session.costAnatomy.freshInputTokens > 0 {
             let freshPerTok = decimalToDouble(session.costAnatomy.freshInputCostUSD) / Double(session.costAnatomy.freshInputTokens)
             let readPerTok = decimalToDouble(session.costAnatomy.cacheReadCostUSD) / Double(session.costAnatomy.cacheReadTokens)
-            let baselinePromptCost = freshPerTok * Double(session.costAnatomy.cacheReadTokens + session.costAnatomy.cacheWriteTokens)
-            let actualCacheCost = readPerTok * Double(session.costAnatomy.cacheReadTokens) + decimalToDouble(session.costAnatomy.cacheWriteCostUSD)
-            let netSavings = baselinePromptCost - actualCacheCost
-            if netSavings.isFinite && abs(netSavings) >= 0.0005 {
-                let netDecimal = Decimal(netSavings)
-                let label = netSavings >= 0 ? l10n.usageFinOpsCacheNetSavings : l10n.usageFinOpsCacheNetLoss
-                let signed = formatSignedCostUSD(netDecimal, hasPricedData: true, includeNegativeSign: true)
-                footerParts.append("\(label) \(signed)")
+            let net = freshPerTok * Double(session.costAnatomy.cacheReadTokens + session.costAnatomy.cacheWriteTokens) - (readPerTok * Double(session.costAnatomy.cacheReadTokens) + decimalToDouble(session.costAnatomy.cacheWriteCostUSD))
+            if net.isFinite && abs(net) >= 0.0005 {
+                footerParts.append("\(net >= 0 ? l10n.usageFinOpsCacheNetSavings : l10n.usageFinOpsCacheNetLoss) \(formatSignedCostUSD(Decimal(net), hasPricedData: true, includeNegativeSign: true))")
             }
         }
-        if session.longContextRequestCount > 0 {
-            footerParts.append(l10n.usageSessionDetailFooterLongContext(session.longContextRequestCount))
-        }
-        if let thinkingShare = session.costAnatomy.thinkingShareOfOutput, session.costAnatomy.thinkingTokens > 0 {
-            footerParts.append(l10n.usageSessionDetailFooterThinking(formatWholePercent(thinkingShare)))
-        }
+        if session.longContextRequestCount > 0 { footerParts.append(l10n.usageSessionDetailFooterLongContext(session.longContextRequestCount)) }
+        if let ts = session.costAnatomy.thinkingShareOfOutput, session.costAnatomy.thinkingTokens > 0 { footerParts.append(l10n.usageSessionDetailFooterThinking(formatWholePercent(ts))) }
 
-        let modelSlices: [UsageSessionModelSliceRowSnapshot] = session.modelBreakdown.enumerated().map { idx, slice in
+        let modelSlices = session.modelBreakdown.enumerated().map { idx, s in
             UsageSessionModelSliceRowSnapshot(
-                id: slice.id,
-                displayName: slice.displayName,
-                effortLabel: l10n.usageEffortTierLabel(slice.effortTier),
-                isStandardEffort: slice.effortTier == .standard,
-                requestCountText: formatExactInteger(Int64(slice.requestCount)),
-                totalTokensText: formatCCSwitchTokens(slice.totalTokens),
-                costText: hasPricedData ? formatCostUSD(slice.estimatedCostUSD) : "—",
-                sharePctText: hasPricedData ? formatWholePercent(slice.costShare) : "—",
-                clampedShare: hasPricedData ? min(max(slice.costShare, 0.0), 1.0) : 0.0,
-                showTopDivider: idx > 0
+                id: s.id, displayName: s.displayName, effortLabel: l10n.usageEffortTierLabel(s.effortTier),
+                requestCountText: formatExactInteger(Int64(s.requestCount)), totalTokensText: formatCCSwitchTokens(s.totalTokens),
+                costText: hasPricedData ? formatCostUSD(s.estimatedCostUSD) : "—", sharePctText: hasPricedData ? formatWholePercent(s.costShare) : "—",
+                isStandardEffort: s.effortTier == .standard, showTopDivider: idx > 0, clampedShare: hasPricedData ? min(max(s.costShare, 0.0), 1.0) : 0.0
             )
         }
 
-        // Peak context per actor conversationID (for Card 4 subagent peak ctx column)
         var peakPromptByActor: [String: Int64] = [:]
-        for step in session.stepTrajectory {
-            let current = peakPromptByActor[step.conversationID] ?? 0
-            if step.totalPromptTokens > current {
-                peakPromptByActor[step.conversationID] = step.totalPromptTokens
-            }
-        }
-
-        // Card 4: ALL subagents sorted deterministically by cost desc
-        let parentCostDouble = decimalToDouble(session.totalCostUSD)
-        let sortedSubagents = session.subagents.sorted { lhs, rhs in
-            if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
-            if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
-            return lhs.conversationID < rhs.conversationID
-        }
-
-        let subagentRows: [UsageSessionDetailSubagentRowSnapshot] = sortedSubagents.enumerated().map { idx, sub in
-            let subCostDouble = decimalToDouble(sub.totalCostUSD)
-            let share: Double = (hasPricedData && parentCostDouble > 0)
-                ? min(max(subCostDouble / parentCostDouble, 0.0), 1.0)
-                : 0.0
-            let peakPrompt = peakPromptByActor[sub.conversationID] ?? 0
+        for step in session.stepTrajectory where step.totalPromptTokens > (peakPromptByActor[step.conversationID] ?? 0) { peakPromptByActor[step.conversationID] = step.totalPromptTokens }
+        let parentCostD = decimalToDouble(session.totalCostUSD)
+        let sortedSubagents = session.subagents.sorted { $0.totalCostUSD != $1.totalCostUSD ? $0.totalCostUSD > $1.totalCostUSD : ($0.totalTokens != $1.totalTokens ? $0.totalTokens > $1.totalTokens : $0.conversationID < $1.conversationID) }
+        let subagentRows = sortedSubagents.enumerated().map { idx, sub in
+            let share = (hasPricedData && parentCostD > 0) ? min(max(decimalToDouble(sub.totalCostUSD) / parentCostD, 0.0), 1.0) : 0.0
+            let peak = peakPromptByActor[sub.conversationID] ?? 0
             return UsageSessionDetailSubagentRowSnapshot(
-                conversationID: sub.conversationID,
-                agentName: sub.agentName,
-                clampedIndentLevel: min(max(0, sub.nestingDepth - 1), 1),
-                requestCountText: formatExactInteger(Int64(sub.requestCount)),
-                peakContextText: peakPrompt > 0 ? formatCompactTokens(peakPrompt) : "—",
-                costText: hasPricedData ? formatCostUSD(sub.totalCostUSD) : "—",
-                sharePctText: hasPricedData ? formatWholePercent(share) : "—",
-                costShareFraction: share,
-                isSelected: selectedActorID == sub.conversationID,
-                showTopDivider: idx > 0
+                conversationID: sub.conversationID, agentName: sub.agentName, requestCountText: formatExactInteger(Int64(sub.requestCount)),
+                peakContextText: peak > 0 ? formatCompactTokens(peak) : "—", costText: hasPricedData ? formatCostUSD(sub.totalCostUSD) : "—",
+                sharePctText: hasPricedData ? formatWholePercent(share) : "—", clampedIndentLevel: min(max(0, sub.nestingDepth - 1), 1),
+                costShareFraction: share, isSelected: selectedActorID == sub.conversationID, showTopDivider: idx > 0
             )
         }
 
-        // Card 3: Actor chips + Context Growth steps
-        var actorChips: [UsageSessionActorChipSnapshot] = [
-            UsageSessionActorChipSnapshot(
-                id: "all",
-                actorID: nil,
-                label: l10n.usageSessionDetailFilterAll,
-                costText: hasPricedData ? formatCostUSD(session.totalCostUSD) : nil,
-                isSelected: selectedActorID == nil
-            ),
-            UsageSessionActorChipSnapshot(
-                id: session.rootConversationID,
-                actorID: session.rootConversationID,
-                label: l10n.usageSessionSheetMainAgentLabel,
-                costText: hasPricedData ? formatCostUSD(session.rootCostUSD) : nil,
-                isSelected: selectedActorID == session.rootConversationID
-            )
-        ]
-        for sub in sortedSubagents {
-            actorChips.append(
-                UsageSessionActorChipSnapshot(
-                    id: sub.conversationID,
-                    actorID: sub.conversationID,
-                    label: sub.agentName,
-                    costText: hasPricedData ? formatCostUSD(sub.totalCostUSD) : nil,
-                    isSelected: selectedActorID == sub.conversationID
-                )
+        let actorChips = [
+            UsageSessionActorChipSnapshot(id: "all", label: l10n.usageSessionDetailFilterAll, actorID: nil, costText: hasPricedData ? formatCostUSD(session.totalCostUSD) : nil, isSelected: selectedActorID == nil),
+            UsageSessionActorChipSnapshot(id: session.rootConversationID, label: l10n.usageSessionSheetMainAgentLabel, actorID: session.rootConversationID, costText: hasPricedData ? formatCostUSD(session.rootCostUSD) : nil, isSelected: selectedActorID == session.rootConversationID)
+        ] + sortedSubagents.map {
+            UsageSessionActorChipSnapshot(id: $0.conversationID, label: $0.agentName, actorID: $0.conversationID, costText: hasPricedData ? formatCostUSD($0.totalCostUSD) : nil, isSelected: selectedActorID == $0.conversationID)
+        }
+        let selectedActorLabel = selectedActorID.flatMap { id in id == session.rootConversationID ? l10n.usageSessionSheetMainAgentLabel : sortedSubagents.first(where: { $0.conversationID == id })?.agentName }
+
+        let show200K = session.maxPromptTokens >= 150_000
+        let targetY = show200K ? max(Double(max(session.maxPromptTokens, 1_000)) * 1.10, 220_000.0) : Double(max(session.maxPromptTokens, 1_000)) * 1.12
+        let mag = pow(10.0, floor(log10(max(targetY, 1.0))))
+        let yMaxTokens = max(ceil(targetY / (mag * 0.5)) * (mag * 0.5), 1_000.0)
+        let denom = max(1, session.stepTrajectory.count - 1)
+        let contextSteps = session.stepTrajectory.enumerated().map { idx, step in
+            UsageSessionContextStepSnapshot(
+                id: step.id, actorID: step.conversationID, idx: idx,
+                nx: session.stepTrajectory.count == 1 ? 0.5 : CGFloat(idx) / CGFloat(denom),
+                ny: CGFloat(min(max(Double(step.totalPromptTokens) / yMaxTokens, 0.0), 1.0)),
+                isSubagent: step.isSubagent, usedAboveThreshold: step.usedAboveThreshold, step: step
             )
         }
 
-        let selectedActorLabel: String? = {
-            guard let selectedActorID else { return nil }
-            if selectedActorID == session.rootConversationID {
-                return l10n.usageSessionSheetMainAgentLabel
-            }
-            return sortedSubagents.first(where: { $0.conversationID == selectedActorID })?.agentName
-        }()
-
-        let show200KLine = session.maxPromptTokens >= 150_000
-        let yMaxTokens: Double = {
-            let peak = Double(max(session.maxPromptTokens, 1_000))
-            let target = show200KLine ? max(peak * 1.10, 220_000.0) : peak * 1.12
-            let magnitude = pow(10.0, floor(log10(max(target, 1.0))))
-            let nice = ceil(target / (magnitude * 0.5)) * (magnitude * 0.5)
-            return max(nice, 1_000.0)
-        }()
-
-        let stepCount = session.stepTrajectory.count
-        let denom = max(1, stepCount - 1)
-        let contextSteps: [UsageSessionContextStepSnapshot] = session.stepTrajectory.enumerated().map { idx, step in
-            let nx: CGFloat = stepCount == 1 ? 0.5 : CGFloat(idx) / CGFloat(denom)
-            let ny = CGFloat(min(max(Double(step.totalPromptTokens) / yMaxTokens, 0.0), 1.0))
-            return UsageSessionContextStepSnapshot(
-                id: step.id,
-                idx: idx,
-                actorID: step.conversationID,
-                nx: nx,
-                ny: ny,
-                isSubagent: step.isSubagent,
-                usedAboveThreshold: step.usedAboveThreshold,
-                step: step
-            )
-        }
-
-        // Card 5: Top 12 high-cost / high-context steps (actor-filtered)
-        let filteredSteps: [UsageSessionStepPoint] = if let selectedActorID {
-            session.stepTrajectory.filter { $0.conversationID == selectedActorID }
-        } else {
-            session.stepTrajectory
-        }
-
+        let filteredSteps = selectedActorID.map { id in session.stepTrajectory.filter { $0.conversationID == id } } ?? session.stepTrajectory
         let rankedSteps: [UsageSessionStepPoint] = switch topStepsSort {
         case .costDescending:
-            if selectedActorID == nil {
-                session.topStepsByCost(limit: 12)
-            } else {
-                Array(
-                    filteredSteps.sorted { lhs, rhs in
-                        if lhs.costUSD != rhs.costUSD { return lhs.costUSD > rhs.costUSD }
-                        if lhs.totalPromptTokens != rhs.totalPromptTokens { return lhs.totalPromptTokens > rhs.totalPromptTokens }
-                        if lhs.stepIndex != rhs.stepIndex { return lhs.stepIndex < rhs.stepIndex }
-                        return lhs.conversationID < rhs.conversationID
-                    }.prefix(12)
-                )
-            }
+            selectedActorID == nil ? session.topStepsByCost(limit: 12) : Array(filteredSteps.sorted {
+                if $0.costUSD != $1.costUSD { return $0.costUSD > $1.costUSD }
+                if $0.totalPromptTokens != $1.totalPromptTokens { return $0.totalPromptTokens > $1.totalPromptTokens }
+                return $0.stepIndex != $1.stepIndex ? $0.stepIndex < $1.stepIndex : $0.conversationID < $1.conversationID
+            }.prefix(12))
         case .promptDescending:
-            Array(
-                filteredSteps.sorted { lhs, rhs in
-                    if lhs.totalPromptTokens != rhs.totalPromptTokens { return lhs.totalPromptTokens > rhs.totalPromptTokens }
-                    if lhs.costUSD != rhs.costUSD { return lhs.costUSD > rhs.costUSD }
-                    if lhs.stepIndex != rhs.stepIndex { return lhs.stepIndex < rhs.stepIndex }
-                    return lhs.conversationID < rhs.conversationID
-                }.prefix(12)
-            )
+            Array(filteredSteps.sorted {
+                if $0.totalPromptTokens != $1.totalPromptTokens { return $0.totalPromptTokens > $1.totalPromptTokens }
+                if $0.costUSD != $1.costUSD { return $0.costUSD > $1.costUSD }
+                return $0.stepIndex != $1.stepIndex ? $0.stepIndex < $1.stepIndex : $0.conversationID < $1.conversationID
+            }.prefix(12))
         }
 
-        let topSteps: [UsageSessionTopStepRowSnapshot] = rankedSteps.enumerated().map { idx, step in
-            let turnKey = TurnKey(conversationID: step.conversationID, stepIndex: step.stepIndex)
-            let matchedRecord = requestLookup(turnKey)
-
-            let actorLabel = step.isSubagent
-                ? (step.agentName ?? l10n.usageSessionSheetSubagentCost)
-                : l10n.usageSessionSheetMainAgentLabel
-
-            let effortTier: UsageEffortTier = if let record = matchedRecord {
-                ModelIDNormalizer.extractEffortTier(rawModelID: record.rawModelID, displayLabel: record.displayName)
+        let topSteps = rankedSteps.enumerated().map { idx, step -> UsageSessionTopStepRowSnapshot in
+            let rec = requestLookup(TurnKey(conversationID: step.conversationID, stepIndex: step.stepIndex))
+            let effort = rec.map { ModelIDNormalizer.extractEffortTier(rawModelID: $0.rawModelID, displayLabel: $0.displayName) }
+                ?? ModelIDNormalizer.extractEffortTier(rawModelID: step.modelDisplayName, displayLabel: step.modelDisplayName)
+            let miniAnatomy: UsageOverviewCostAnatomySnapshot; let fTok, rTok, wTok, oTok, tTok: Int64
+            if let rec {
+                miniAnatomy = requestCostAnatomySnapshot(for: rec, l10n: l10n)
+                fTok = rec.inputTokens; rTok = rec.cacheReadTokens; wTok = rec.cacheWriteTokens; oTok = rec.outputTokens; tTok = rec.thinkingTokens ?? 0
             } else {
-                ModelIDNormalizer.extractEffortTier(rawModelID: step.modelDisplayName, displayLabel: step.modelDisplayName)
+                let approxR = Int64((Double(step.totalPromptTokens) * (step.cacheHitRate ?? 0.0)).rounded()), approxF = max(Int64(0), step.totalPromptTokens - approxR)
+                miniAnatomy = buildCostAnatomySnapshot(from: UsageCostAnatomy(freshInputTokens: approxF, freshInputCostUSD: step.costUSD, cacheReadTokens: approxR, cacheReadCostUSD: .zero, cacheWriteTokens: 0, cacheWriteCostUSD: .zero, outputTokens: step.outputTokens, outputCostUSD: .zero, thinkingTokens: 0), hasPricedData: hasPricedData, l10n: l10n)
+                fTok = approxF; rTok = approxR; wTok = 0; oTok = step.outputTokens; tTok = 0
             }
-            let effortLabel: String? = effortTier == .standard ? nil : l10n.usageEffortTierLabel(effortTier)
-
-            let miniAnatomy: UsageOverviewCostAnatomySnapshot
-            let freshTok: Int64
-            let readTok: Int64
-            let writeTok: Int64
-            let outTok: Int64
-            let thinkTok: Int64
-
-            if let record = matchedRecord {
-                miniAnatomy = requestCostAnatomySnapshot(for: record, l10n: l10n)
-                freshTok = record.inputTokens
-                readTok = record.cacheReadTokens
-                writeTok = record.cacheWriteTokens
-                outTok = record.outputTokens
-                thinkTok = record.thinkingTokens ?? 0
-            } else {
-                let approxRead = Int64((Double(step.totalPromptTokens) * (step.cacheHitRate ?? 0.0)).rounded())
-                let approxFresh = max(Int64(0), step.totalPromptTokens - approxRead)
-                let fallbackAnatomy = UsageCostAnatomy(
-                    freshInputTokens: approxFresh,
-                    freshInputCostUSD: step.costUSD,
-                    cacheReadTokens: approxRead,
-                    cacheReadCostUSD: .zero,
-                    cacheWriteTokens: 0,
-                    cacheWriteCostUSD: .zero,
-                    outputTokens: step.outputTokens,
-                    outputCostUSD: .zero,
-                    thinkingTokens: 0
-                )
-                miniAnatomy = buildCostAnatomySnapshot(from: fallbackAnatomy, hasPricedData: hasPricedData, l10n: l10n)
-                freshTok = approxFresh
-                readTok = approxRead
-                writeTok = 0
-                outTok = step.outputTokens
-                thinkTok = 0
-            }
-
-            // B9: Pass through native request throughput & TTFT (Fail-Closed nil for JSONL without native timing).
-            let primaryTPS = matchedRecord?.primaryTokensPerSecond
-            let recordTTFT = matchedRecord?.ttftMs
-            let primarySpeedText = matchedRecord.map { formatPrimaryRequestSpeed($0, l10n: l10n) } ?? "—"
-            let ttftText = recordTTFT.map { formatExactSeconds(Double($0)) } ?? "—"
-
             return UsageSessionTopStepRowSnapshot(
-                id: step.id,
-                stepIndex: step.stepIndex,
-                actorID: step.conversationID,
-                actorLabel: actorLabel,
-                isSubagent: step.isSubagent,
-                modelDisplayName: step.modelDisplayName,
-                effortLabel: effortLabel,
-                promptTokensText: formatCompactTokens(step.totalPromptTokens),
-                outputTokensText: formatCompactTokens(step.outputTokens),
-                costText: hasPricedData ? formatCostUSD(step.costUSD) : "—",
-                cacheHitText: formatWholePercent(step.cacheHitRate),
-                timestampText: formatRequestFullTime(step.timestamp),
-                usedAboveThreshold: step.usedAboveThreshold,
-                miniAnatomy: miniAnatomy,
-                freshInputTokensText: formatExactInteger(freshTok),
-                cacheReadTokensText: formatExactInteger(readTok),
-                cacheWriteTokensText: formatExactInteger(writeTok),
-                outputDetailTokensText: formatExactInteger(outTok),
-                thinkingTokensText: thinkTok > 0 ? formatExactInteger(thinkTok) : nil,
-                primaryTokensPerSecond: primaryTPS,
-                ttftMs: recordTTFT,
-                primarySpeedText: primarySpeedText,
-                ttftText: ttftText,
-                step: step,
-                showTopDivider: idx > 0
+                id: step.id, actorID: step.conversationID, actorLabel: step.isSubagent ? (step.agentName ?? l10n.usageSessionSheetSubagentCost) : l10n.usageSessionSheetMainAgentLabel,
+                modelDisplayName: step.modelDisplayName, promptTokensText: formatCompactTokens(step.totalPromptTokens), outputTokensText: formatCompactTokens(step.outputTokens),
+                costText: hasPricedData ? formatCostUSD(step.costUSD) : "—", cacheHitText: formatWholePercent(step.cacheHitRate), timestampText: formatRequestFullTime(step.timestamp),
+                freshInputTokensText: formatExactInteger(fTok), cacheReadTokensText: formatExactInteger(rTok), cacheWriteTokensText: formatExactInteger(wTok),
+                outputDetailTokensText: formatExactInteger(oTok), primarySpeedText: rec.map { formatPrimaryRequestSpeed($0, l10n: l10n) } ?? "—",
+                ttftText: (rec?.ttftMs).map { formatExactSeconds(Double($0)) } ?? "—",
+                effortLabel: effort == .standard ? nil : l10n.usageEffortTierLabel(effort), thinkingTokensText: tTok > 0 ? formatExactInteger(tTok) : nil,
+                stepIndex: step.stepIndex, isSubagent: step.isSubagent, usedAboveThreshold: step.usedAboveThreshold, showTopDivider: idx > 0,
+                miniAnatomy: miniAnatomy, primaryTokensPerSecond: rec?.primaryTokensPerSecond, ttftMs: rec?.ttftMs, step: step
             )
         }
 
         return UsageSessionDetailViewSnapshot(
-            rootConversationID: session.rootConversationID,
-            title: session.title,
-            metadataLine: metadataLine,
-            hasPricedData: hasPricedData,
-            kpiItems: kpiItems,
-            costAnatomy: costAnatomy,
-            anatomyFooterParts: footerParts,
-            modelSlices: modelSlices,
-            actorChips: actorChips,
-            selectedActorID: selectedActorID,
-            selectedActorLabel: selectedActorLabel,
-            contextSteps: contextSteps,
-            maxPromptTokens: session.maxPromptTokens,
-            yMaxTokens: yMaxTokens,
-            show200KLine: show200KLine,
-            longContextRequestCount: session.longContextRequestCount,
-            firstLongContextStepIndex: session.firstLongContextStepIndex,
-            subagentRows: subagentRows,
-            topStepsSort: topStepsSort,
-            topSteps: topSteps
+            rootConversationID: session.rootConversationID, title: session.title,
+            metadataLine: "\(session.workspacePath ?? l10n.usageWorkspaceUnassigned) · \(session.primaryModelName) · \(l10n.usageClientSurfaceLabel(session.clientSurface))",
+            hasPricedData: hasPricedData, show200KLine: show200K, kpiItems: kpiItems,
+            costAnatomy: buildCostAnatomySnapshot(from: session.costAnatomy, hasPricedData: hasPricedData, l10n: l10n),
+            anatomyFooterParts: footerParts, modelSlices: modelSlices, actorChips: actorChips,
+            selectedActorID: selectedActorID, selectedActorLabel: selectedActorLabel, contextSteps: contextSteps,
+            maxPromptTokens: session.maxPromptTokens, yMaxTokens: yMaxTokens,
+            longContextRequestCount: session.longContextRequestCount, firstLongContextStepIndex: session.firstLongContextStepIndex,
+            subagentRows: subagentRows, topStepsSort: topStepsSort, topSteps: topSteps
         )
     }
 
-    /// Memoized immutable workspace row snapshots cached by `(rowDataRevision, l10n.lang)`.
     public func workspaceRowSnapshots(l10n: L10n) -> [UsageWorkspaceRowSnapshot] {
-        if let cached = workspaceRowSnapshotCache,
-           cached.revision == rowDataRevision,
-           cached.language == l10n.lang {
-            return cached.rows
-        }
+        if let c = revisionCaches.workspaceRows, c.revision == rowDataRevision, c.language == l10n.lang { return c.rows }
         let hasPriced = heroMetrics.hasPricedData
-        let rows: [UsageWorkspaceRowSnapshot] = snapshot.workspaces.enumerated().map { index, ws in
-            let title = ws.isUnassigned ? l10n.usageWorkspaceUnassigned : ws.displayName
-            let costText = hasPriced ? Self.formatCostUSD(ws.totalCostUSD) : "—"
-            let sharePctText = hasPriced ? Self.formatWholePercent(ws.costShare) : "—"
-            let savingsText = Self.formatSignedCostUSD(
-                ws.cacheNetSavingsUSD,
-                hasPricedData: hasPriced,
-                includeNegativeSign: true
-            )
-            let tone: UsageSignedValueTone = {
-                guard hasPriced else { return .unavailable }
-                if ws.cacheNetSavingsUSD > .zero { return .positive }
-                if ws.cacheNetSavingsUSD < .zero { return .negative }
-                return .neutral
-            }()
+        let rows = snapshot.workspaces.enumerated().map { idx, ws -> UsageWorkspaceRowSnapshot in
+            let sav = Self.signedSavings(ws.cacheNetSavingsUSD, hasPricedData: hasPriced)
             return UsageWorkspaceRowSnapshot(
-                workspaceID: ws.workspaceID,
-                displayTitle: title,
-                canonicalPath: ws.canonicalPath,
-                isUnassigned: ws.isUnassigned,
-                sessionCountText: Self.formatExactInteger(Int64(ws.sessionCount)),
-                requestCountText: Self.formatExactInteger(Int64(ws.requestCount)),
-                longContextRequestCount: ws.longContextRequestCount,
-                costText: costText,
-                sharePctText: sharePctText,
-                clampedShare: min(max(ws.costShare, 0.0), 1.0),
-                savingsText: savingsText,
-                savingsTone: tone,
-                showTopDivider: index > 0
+                workspaceID: ws.workspaceID, displayTitle: ws.isUnassigned ? l10n.usageWorkspaceUnassigned : ws.displayName,
+                sessionCountText: Self.formatExactInteger(Int64(ws.sessionCount)), requestCountText: Self.formatExactInteger(Int64(ws.requestCount)),
+                costText: hasPriced ? Self.formatCostUSD(ws.totalCostUSD) : "—", sharePctText: hasPriced ? Self.formatWholePercent(ws.costShare) : "—",
+                savingsText: sav.text, canonicalPath: ws.canonicalPath, isUnassigned: ws.isUnassigned, showTopDivider: idx > 0,
+                longContextRequestCount: max(0, ws.longContextRequestCount), clampedShare: min(max(ws.costShare, 0.0), 1.0), savingsTone: sav.tone
             )
         }
-        workspaceRowSnapshotCache = (revision: rowDataRevision, language: l10n.lang, rows: rows)
-        return rows
+        revisionCaches.workspaceRows = (rowDataRevision, l10n.lang, rows); return rows
     }
 
-    /// Memoized immutable session summary + pre-formatted row snapshots cached by
-    /// `(rowDataRevision, workspaceFilter, focusedBucketID, sessionSort, l10n.lang)` for O(1) Sessions scrolling.
     public func sessionsViewSnapshot(l10n: L10n, maxInlineSubagents: Int = 6) -> UsageSessionsViewSnapshot {
-        let filter = navigationMachine.workspaceFilter
-        let activeBucketID = navigationMachine.focusedBucketID
-        let sort = navigationMachine.sessionSort
-        if let cached = sessionViewSnapshotCache,
-           cached.revision == rowDataRevision,
-           cached.workspaceFilter == filter,
-           cached.focusedBucketID == activeBucketID,
-           cached.sortKey == sort,
-           cached.language == l10n.lang {
-            return cached.viewSnapshot
-        }
-
-        let sessions = filteredAndSortedSessions()
-        let summary = computeSessionsSummary(from: sessions)
-        let hasPriced = heroMetrics.hasPricedData
-        let hasMetadata = summary.hasConversationMetadata
-        let refDate = effectiveReferenceDate
-
-        let rows: [UsageSessionRowSnapshot] = sessions.enumerated().map { index, session in
-            let canExpand = hasMetadata && !session.subagents.isEmpty
-            let costText = hasPriced ? Self.formatCostUSD(session.totalCostUSD) : "—"
-            let ampText: String = {
-                guard hasMetadata, session.subagentCount > 0 else { return "—" }
-                return Self.formatAmplification(session.subagentAmplificationRatio)
-            }()
-            let wsLabel = session.workspacePath == nil ? l10n.usageWorkspaceUnassigned : session.workspaceName
-            let relTime = Self.formatRelativeSessionTime(
-                session.lastActivityAt ?? session.startedAt,
-                referenceDate: refDate,
-                l10n: l10n
-            )
-            var parts: [String] = [wsLabel, session.primaryModelName]
-            if canExpand {
-                parts.append(l10n.usageSessionSubagentCount(session.subagentCount))
-            }
-            parts.append(relTime)
-            let subtitle = parts.joined(separator: " · ")
-
-            let sortedSubagents = Self.buildSubagentRowSnapshots(
-                from: session,
-                hasPricedData: hasPriced,
-                limit: maxInlineSubagents
-            )
-            let moreLabel: String? = (canExpand && session.subagents.count > maxInlineSubagents)
-                ? l10n.usageSessionViewAllSubagents(session.subagents.count)
-                : nil
-
+        let filter = navigationMachine.workspaceFilter, bucketID = navigationMachine.focusedBucketID, sort = navigationMachine.sessionSort
+        if let c = revisionCaches.sessionView, c.revision == rowDataRevision, c.workspaceFilter == filter,
+           c.focusedBucketID == bucketID, c.sortKey == sort, c.language == l10n.lang { return c.viewSnapshot }
+        let sessions = filteredAndSortedSessions(), summary = computeSessionsSummary(from: sessions)
+        let hasPriced = heroMetrics.hasPricedData, hasMeta = summary.hasConversationMetadata, refDate = effectiveReferenceDate
+        let rows = sessions.enumerated().map { idx, s -> UsageSessionRowSnapshot in
+            let canExpand = hasMeta && !s.subagents.isEmpty
+            let amp = (hasMeta && s.subagentCount > 0) ? Self.formatAmplification(s.subagentAmplificationRatio) : "—"
+            var parts = [s.workspacePath == nil ? l10n.usageWorkspaceUnassigned : s.workspaceName, s.primaryModelName]
+            if canExpand { parts.append(l10n.usageSessionSubagentCount(s.subagentCount)) }
+            parts.append(Self.formatRelativeSessionTime(s.lastActivityAt ?? s.startedAt, referenceDate: refDate, l10n: l10n))
+            let subs: [UsageSubagentRowSnapshot] = if canExpand {
+                s.subagents.sorted { $0.totalCostUSD != $1.totalCostUSD ? $0.totalCostUSD > $1.totalCostUSD : ($0.totalTokens != $1.totalTokens ? $0.totalTokens > $1.totalTokens : $0.conversationID < $1.conversationID) }
+                    .prefix(maxInlineSubagents).map { sub in
+                        let parentD = Self.decimalToDouble(s.totalCostUSD)
+                        return UsageSubagentRowSnapshot(
+                            id: sub.conversationID, agentName: sub.agentName, requestCountText: Self.formatExactInteger(Int64(sub.requestCount)),
+                            totalTokensText: Self.formatCCSwitchTokens(sub.totalTokens), costText: hasPriced ? Self.formatCostUSD(sub.totalCostUSD) : "—",
+                            clampedIndentLevel: min(max(0, sub.nestingDepth - 1), 1),
+                            costShareFraction: (hasPriced && parentD > 0) ? min(max(Self.decimalToDouble(sub.totalCostUSD) / parentD, 0.0), 1.0) : 0.0
+                        )
+                    }
+            } else { [] }
             return UsageSessionRowSnapshot(
-                rootConversationID: session.rootConversationID,
-                title: session.title,
-                subtitle: subtitle,
-                longContextRequestCount: session.longContextRequestCount,
-                longContextHelpText: session.longContextRequestCount > 0
-                    ? l10n.usageSessionLongContextHelp(session.longContextRequestCount)
-                    : nil,
-                canExpand: canExpand,
-                requestCountText: Self.formatExactInteger(Int64(session.requestCount)),
-                totalTokensText: Self.formatCCSwitchTokens(session.totalTokens),
-                costText: costText,
-                amplificationText: ampText,
-                hasAmplification: ampText != "—",
-                showTopDivider: index > 0,
-                inlineSubagents: canExpand ? sortedSubagents : [],
-                viewAllSubagentsLabel: moreLabel
+                rootConversationID: s.rootConversationID, title: s.title, subtitle: parts.joined(separator: " · "),
+                requestCountText: Self.formatExactInteger(Int64(s.requestCount)), totalTokensText: Self.formatCCSwitchTokens(s.totalTokens),
+                costText: hasPriced ? Self.formatCostUSD(s.totalCostUSD) : "—", amplificationText: amp,
+                longContextRequestCount: s.longContextRequestCount,
+                longContextHelpText: s.longContextRequestCount > 0 ? l10n.usageSessionLongContextHelp(s.longContextRequestCount) : nil,
+                viewAllSubagentsLabel: (canExpand && s.subagents.count > maxInlineSubagents) ? l10n.usageSessionViewAllSubagents(s.subagents.count) : nil,
+                canExpand: canExpand, hasAmplification: amp != "—", showTopDivider: idx > 0, inlineSubagents: subs
             )
         }
-
         let built = UsageSessionsViewSnapshot(summary: summary, rows: rows)
-        sessionViewSnapshotCache = (
-            revision: rowDataRevision,
-            workspaceFilter: filter,
-            focusedBucketID: activeBucketID,
-            sortKey: sort,
-            language: l10n.lang,
-            viewSnapshot: built
-        )
-        return built
-    }
-
-    public nonisolated static func buildSubagentRowSnapshots(
-        from session: UsageSessionTreeSummary,
-        hasPricedData: Bool,
-        limit: Int? = nil
-    ) -> [UsageSubagentRowSnapshot] {
-        guard !session.subagents.isEmpty else { return [] }
-        let parentCost = decimalToDouble(session.totalCostUSD)
-        let sorted = session.subagents.sorted { lhs, rhs in
-            if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
-            if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
-            return lhs.conversationID < rhs.conversationID
-        }
-        let slice = limit.map { Array(sorted.prefix($0)) } ?? sorted
-        return slice.map { sub in
-            let subCost = decimalToDouble(sub.totalCostUSD)
-            let share: Double = (hasPricedData && parentCost > 0)
-                ? min(max(subCost / parentCost, 0.0), 1.0)
-                : 0.0
-            return UsageSubagentRowSnapshot(
-                id: sub.conversationID,
-                agentName: sub.agentName,
-                clampedIndentLevel: min(max(0, sub.nestingDepth - 1), 1),
-                requestCountText: formatExactInteger(Int64(sub.requestCount)),
-                totalTokensText: formatCCSwitchTokens(sub.totalTokens),
-                costText: hasPricedData ? formatCostUSD(sub.totalCostUSD) : "—",
-                costShareFraction: share
-            )
-        }
+        revisionCaches.sessionView = (rowDataRevision, filter, bucketID, sort, l10n.lang, built); return built
     }
 
     public func filteredAndSortedSessions() -> [UsageSessionTreeSummary] {
-        let bucketScoped: [UsageSessionTreeSummary] = if let focus = focusedBucket {
-            snapshot.sessionTrees(overlappingBucketInterval: focus.interval)
-        } else {
-            snapshot.sessionTrees
-        }
-
+        let bucketScoped = focusedBucket.map { snapshot.sessionTrees(overlappingBucketInterval: $0.interval) } ?? snapshot.sessionTrees
         let base: [UsageSessionTreeSummary]
-        if case .workspace(let workspaceFilterID, _) = navigationMachine.workspaceFilter {
-            let matchedWorkspace = snapshot.workspaces.first { $0.workspaceID == workspaceFilterID }
-            base = bucketScoped.filter { session in
-                if let ws = matchedWorkspace {
-                    if ws.isUnassigned {
-                        return session.workspacePath == nil
-                    }
-                    if let wsPath = ws.canonicalPath, let sPath = session.workspacePath {
-                        return sPath == wsPath
-                    }
-                    return session.workspaceName == ws.displayName
-                }
-                return session.workspacePath == workspaceFilterID || session.workspaceName == workspaceFilterID
+        if case .workspace(let wsID, _) = navigationMachine.workspaceFilter {
+            let matched = snapshot.workspaces.first { $0.workspaceID == wsID }
+            base = bucketScoped.filter { s in
+                guard let ws = matched else { return s.workspacePath == wsID || s.workspaceName == wsID }
+                if ws.isUnassigned { return s.workspacePath == nil }
+                if let wp = ws.canonicalPath, let sp = s.workspacePath { return sp == wp }
+                return s.workspaceName == ws.displayName
             }
-        } else {
-            base = bucketScoped
-        }
-
+        } else { base = bucketScoped }
         let sort = navigationMachine.sessionSort
-        return base.sorted { lhs, rhs in
+        return base.sorted { l, r in
             switch sort {
-            case .costDescending:
-                if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
-                if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
-                return lhs.rootConversationID < rhs.rootConversationID
+            case .costDescending: return l.totalCostUSD != r.totalCostUSD ? l.totalCostUSD > r.totalCostUSD : (l.totalTokens != r.totalTokens ? l.totalTokens > r.totalTokens : l.rootConversationID < r.rootConversationID)
             case .recentDescending:
-                let lt = (lhs.lastActivityAt ?? lhs.startedAt)?.timeIntervalSince1970 ?? -.infinity
-                let rt = (rhs.lastActivityAt ?? rhs.startedAt)?.timeIntervalSince1970 ?? -.infinity
-                if lt != rt { return lt > rt }
-                return lhs.rootConversationID < rhs.rootConversationID
+                let lt = (l.lastActivityAt ?? l.startedAt)?.timeIntervalSince1970 ?? -.infinity, rt = (r.lastActivityAt ?? r.startedAt)?.timeIntervalSince1970 ?? -.infinity
+                return lt != rt ? lt > rt : l.rootConversationID < r.rootConversationID
             case .amplificationDescending:
-                let la = lhs.subagentAmplificationRatio ?? -1.0
-                let ra = rhs.subagentAmplificationRatio ?? -1.0
-                if la != ra { return la > ra }
-                if lhs.totalCostUSD != rhs.totalCostUSD { return lhs.totalCostUSD > rhs.totalCostUSD }
-                return lhs.rootConversationID < rhs.rootConversationID
-            case .tokensDescending:
-                if lhs.totalTokens != rhs.totalTokens { return lhs.totalTokens > rhs.totalTokens }
-                return lhs.rootConversationID < rhs.rootConversationID
+                let la = l.subagentAmplificationRatio ?? -1.0, ra = r.subagentAmplificationRatio ?? -1.0
+                return la != ra ? la > ra : (l.totalCostUSD != r.totalCostUSD ? l.totalCostUSD > r.totalCostUSD : l.rootConversationID < r.rootConversationID)
+            case .tokensDescending: return l.totalTokens != r.totalTokens ? l.totalTokens > r.totalTokens : l.rootConversationID < r.rootConversationID
             }
         }
-    }
-
-    public func sessionsSummaryMetrics() -> UsageSessionsSummarySnapshot {
-        computeSessionsSummary(from: filteredAndSortedSessions())
     }
 
     private func computeSessionsSummary(from sessions: [UsageSessionTreeSummary]) -> UsageSessionsSummarySnapshot {
-        let totalCost = sessions.reduce(Decimal(0)) { $0 + $1.totalCostUSD }
-        let subagentCost = sessions.reduce(Decimal(0)) { $0 + $1.subagentCostUSD }
-        let totalSubagents = sessions.reduce(0) { $0 + $1.subagentCount }
-        let totalCostDouble = Self.decimalToDouble(totalCost)
-        let subagentShare: Double = totalCostDouble > 0
-            ? Self.decimalToDouble(subagentCost) / totalCostDouble
-            : 0.0
-
-        let ratios = sessions
-            .filter { $0.subagentCount > 0 }
-            .compactMap(\.subagentAmplificationRatio)
-            .filter { $0.isFinite && $0 > 0 }
-            .sorted()
-
-        let medianAmp: Double?
-        if ratios.isEmpty {
-            medianAmp = nil
-        } else {
-            let mid = ratios.count / 2
-            if ratios.count % 2 == 1 {
-                medianAmp = ratios[mid]
-            } else {
-                medianAmp = (ratios[mid - 1] + ratios[mid]) / 2.0
-            }
-        }
-
+        let totalCostD = Self.decimalToDouble(sessions.reduce(Decimal(0)) { $0 + $1.totalCostUSD })
+        let subCostD = Self.decimalToDouble(sessions.reduce(Decimal(0)) { $0 + $1.subagentCostUSD })
+        let ratios = sessions.filter { $0.subagentCount > 0 }.compactMap(\.subagentAmplificationRatio).filter { $0.isFinite && $0 > 0 }.sorted()
+        let medianAmp: Double? = ratios.isEmpty ? nil : (ratios.count % 2 == 1 ? ratios[ratios.count / 2] : (ratios[ratios.count / 2 - 1] + ratios[ratios.count / 2]) / 2.0)
         return UsageSessionsSummarySnapshot(
-            sessionCount: sessions.count,
-            totalSubagentCount: totalSubagents,
-            subagentCostShare: min(max(subagentShare, 0.0), 1.0),
-            medianAmplificationRatio: medianAmp,
-            hasConversationMetadata: snapshot.hasConversationMetadata
+            sessionCount: sessions.count, totalSubagentCount: sessions.reduce(0) { $0 + $1.subagentCount },
+            subagentCostShare: min(max(totalCostD > 0 ? subCostD / totalCostD : 0.0, 0.0), 1.0),
+            medianAmplificationRatio: medianAmp, hasConversationMetadata: snapshot.hasConversationMetadata
         )
     }
 
     public func copyRequestSummary(_ record: UsageRequestRecord, l10n: L10n) {
-        let text = Self.formatRequestSummaryText(record)
-        copyToPasteboard(text)
-        triggerCopyConfirmation(.copyStepSummary)
-        _ = HimalayaToastCenter.shared.show(l10n.usageRequestSummaryCopied, tone: .success)
+        let text = "\(Self.formatRequestFullTime(record.timestamp)) | \(record.displayName) (#\(record.turnKey.stepIndex)) | \(Self.formatPrimaryRequestSpeed(record)) | TTFT \(Self.formatLatencyMs(record.ttftMs.map(Double.init))) | Tokens \(Self.formatExactInteger(record.totalTokens)) (in \(Self.formatExactInteger(record.inputTokens)) / out \(Self.formatExactInteger(record.outputTokens)) / cacheR \(Self.formatExactInteger(record.cacheReadTokens))) | Cost \(Self.formatDetailedCostUSD(record.totalCostUSD))"
+        copyWithToast(text, target: .copyStepSummary, message: l10n.usageRequestSummaryCopied)
     }
 
     public func copyRequestJSON(_ record: UsageRequestRecord, l10n: L10n) {
-        let text = Self.formatRequestJSON(record)
-        copyToPasteboard(text)
-        triggerCopyConfirmation(.copyRequestJSON)
-        _ = HimalayaToastCenter.shared.show(l10n.usageRequestJSONCopied, tone: .success)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        encoder.dateEncodingStrategy = .custom { d, enc in var c = enc.singleValueContainer(); try c.encode(UsageExporter.formatISO8601UTC(d)) }
+        copyWithToast((try? encoder.encode(record)).flatMap { String(data: $0, encoding: .utf8) } ?? "{}", target: .copyRequestJSON, message: l10n.usageRequestJSONCopied)
     }
 
-    public func copyRequestField(_ value: String, toastMessage: String) {
-        copyToPasteboard(value)
-        triggerCopyConfirmation(.copyRequestField)
-        _ = HimalayaToastCenter.shared.show(toastMessage, tone: .success)
-    }
-
-    private func copyToPasteboard(_ text: String) {
-        let pasteboard = NSPasteboard.general
-        pasteboard.clearContents()
-        pasteboard.setString(text, forType: .string)
-    }
-
-    /// Test-only read-only state exposing whether the FSEvents directory watcher is currently running.
-    internal var isDirectoryWatcherActiveForTesting: Bool {
-        directoryWatcher?.isRunning ?? false
-    }
+    public func copyRequestField(_ value: String, toastMessage: String) { copyWithToast(value, target: .copyRequestField, message: toastMessage) }
+    private func copyToPasteboard(_ text: String) { let pb = NSPasteboard.general; pb.clearContents(); pb.setString(text, forType: .string) }
+    internal var isDirectoryWatcherActiveForTesting: Bool { directoryWatcher?.isRunning ?? false }
 
     private func syncAutoRefreshLoop() {
-        let shouldRun = enableIO
-            && viewVisibilityState == .visible
-            && windowActivityState == .active
-            && telemetryMachine.errorKind != .permissionDenied
-
-        guard shouldRun, let seconds = refreshInterval.intervalSeconds else {
-            stopAutoRefreshLoop()
-            return
-        }
-
+        let shouldRun = enableIO && viewVisibilityState == .visible && windowActivityState == .active && telemetryMachine.errorKind != .permissionDenied
+        guard shouldRun, let seconds = refreshInterval.intervalSeconds else { stopAutoRefreshLoop(); return }
         let isWatcherRunning = (autoRefreshSleepProvider == nil) && (directoryWatcher?.isRunning == true)
         let expectedEffectiveSeconds = isWatcherRunning ? max(seconds, Self.watcherFallbackIntervalSeconds) : seconds
-
-        if case .running(let activeSeconds, _) = autoRefreshState,
-           activeSeconds == expectedEffectiveSeconds,
-           (isWatcherRunning || autoRefreshWatcherAttempted || autoRefreshSleepProvider != nil || directoryWatcher == nil) {
-            return
-        }
-
+        if case .running(let activeSeconds, _) = autoRefreshState, activeSeconds == expectedEffectiveSeconds,
+           (isWatcherRunning || autoRefreshWatcherAttempted || autoRefreshSleepProvider != nil || directoryWatcher == nil) { return }
         stopAutoRefreshLoop()
-        autoRefreshGeneration &+= 1
-        if autoRefreshGeneration == 0 {
-            autoRefreshGeneration = 1
-        }
-        let gen = autoRefreshGeneration
-
+        let gen = Self.nextNonZeroGen(&autoRefreshGeneration)
         var watcherActive = false
         if let watcher = directoryWatcher, autoRefreshSleepProvider == nil {
             autoRefreshWatcherAttempted = true
-            watcherActive = watcher.start { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    guard let self else { return }
-                    self.handleDirectoryWatcherChange(generation: gen)
-                }
-            }
+            watcherActive = watcher.start { [weak self] _ in Task { @MainActor [weak self] in self?.handleDirectoryWatcherChange(generation: gen) } }
         }
-
         let effectiveSeconds = watcherActive ? max(seconds, Self.watcherFallbackIntervalSeconds) : seconds
         autoRefreshState = .running(intervalSeconds: effectiveSeconds, generation: gen)
-
         let sleepProvider = autoRefreshSleepProvider
-        let loopTask = Task { @MainActor [weak self] in
+        setManagedTask(Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                do {
-                    if let sleepProvider {
-                        try await sleepProvider(effectiveSeconds)
-                    } else {
-                        try await Task.sleep(for: .seconds(effectiveSeconds))
-                    }
-                } catch {
-                    return
-                }
-                guard !Task.isCancelled, let self else { return }
-                guard case .running(_, let activeGen) = self.autoRefreshState, activeGen == gen else {
-                    return
-                }
-                guard self.viewVisibilityState == .visible,
-                      self.windowActivityState == .active,
-                      self.telemetryMachine.errorKind != .permissionDenied else {
-                    self.stopAutoRefreshLoop()
-                    return
-                }
+                do { if let sleepProvider { try await sleepProvider(effectiveSeconds) } else { try await Task.sleep(for: .seconds(effectiveSeconds)) } } catch { return }
+                guard !Task.isCancelled, let self, case .running(_, let activeGen) = self.autoRefreshState, activeGen == gen else { return }
+                guard self.viewVisibilityState == .visible, self.windowActivityState == .active, self.telemetryMachine.errorKind != .permissionDenied else { self.stopAutoRefreshLoop(); return }
                 if !self.telemetryMachine.isScanning && self.inFlightRebuildKey == nil {
-                    if self.activationState == .dormant {
-                        self.activateIfNeeded()
-                    } else if self.activationState == .active {
-                        self.requestScan(origin: .automatic)
-                    }
+                    if self.activationState == .dormant { self.activateIfNeeded() } else if self.activationState == .active { self.requestScan(origin: .automatic) }
                 }
             }
-        }
-        setManagedTask(loopTask, for: .autoRefresh)
+        }, for: .autoRefresh)
     }
 
     private func handleDirectoryWatcherChange(generation: UInt64) {
-        guard case .running(_, let activeGen) = autoRefreshState, activeGen == generation else {
-            return
-        }
-        guard enableIO,
-              viewVisibilityState == .visible,
-              windowActivityState == .active,
-              telemetryMachine.errorKind != .permissionDenied else {
-            stopAutoRefreshLoop()
-            return
-        }
-        guard !telemetryMachine.isScanning, inFlightRebuildKey == nil else {
-            return
-        }
-        if activationState == .dormant {
-            activateIfNeeded()
-        } else if activationState == .active {
-            requestScan(origin: .automatic)
-        }
+        guard case .running(_, let activeGen) = autoRefreshState, activeGen == generation else { return }
+        guard enableIO, viewVisibilityState == .visible, windowActivityState == .active, telemetryMachine.errorKind != .permissionDenied else { stopAutoRefreshLoop(); return }
+        guard !telemetryMachine.isScanning, inFlightRebuildKey == nil else { return }
+        if activationState == .dormant { activateIfNeeded() } else if activationState == .active { requestScan(origin: .automatic) }
     }
 
-    private func stopAutoRefreshLoop() {
-        directoryWatcher?.stop()
-        autoRefreshWatcherAttempted = false
-        autoRefreshState = .stopped
-        setManagedTask(nil, for: .autoRefresh)
-    }
+    private func stopAutoRefreshLoop() { directoryWatcher?.stop(); autoRefreshWatcherAttempted = false; autoRefreshState = .stopped; setManagedTask(nil, for: .autoRefresh) }
 
     private func syncPermissionRecheckMonitoring() {
-        let shouldMonitor = enableIO
-            && viewVisibilityState == .visible
-            && telemetryMachine.errorKind == .permissionDenied
-
-        if shouldMonitor {
-            guard permissionMonitorState == .inactive else { return }
-            permissionMonitorState = .monitoring
-            startPermissionRecheckLoop()
-        } else {
-            stopPermissionRecheckLoop()
+        guard enableIO && viewVisibilityState == .visible && telemetryMachine.errorKind == .permissionDenied else {
+            permissionMonitorState = .inactive; setManagedTask(nil, for: .didBecomeActive); return
         }
-    }
-
-    private func startPermissionRecheckLoop() {
-        stopPermissionRecheckLoop()
+        guard permissionMonitorState == .inactive else { return }
         permissionMonitorState = .monitoring
-
-        let activeTask = Self.makeDidBecomeActiveTask { [weak self] in
+        setManagedTask(Self.makeDidBecomeActiveTask { [weak self] in
             guard let self else { return false }
-            guard self.viewVisibilityState == .visible,
-                  self.telemetryMachine.errorKind == .permissionDenied
-            else {
-                self.stopPermissionRecheckLoop()
+            guard self.viewVisibilityState == .visible, self.telemetryMachine.errorKind == .permissionDenied else {
+                self.permissionMonitorState = .inactive
+                self.setManagedTask(nil, for: .didBecomeActive)
                 return false
             }
-            if !self.telemetryMachine.isScanning {
-                self.requestScan(origin: .automatic)
-            }
+            if !self.telemetryMachine.isScanning { self.requestScan(origin: .automatic) }
             return true
-        }
-        setManagedTask(activeTask, for: .didBecomeActive)
+        }, for: .didBecomeActive)
     }
 
-    private func stopPermissionRecheckLoop() {
-        permissionMonitorState = .inactive
-        setManagedTask(nil, for: .didBecomeActive)
-    }
-
-    private nonisolated static func makeDidBecomeActiveTask(
-        onActive: @escaping @MainActor @Sendable () -> Bool
-    ) -> Task<Void, Never> {
+    private nonisolated static func makeDidBecomeActiveTask(onActive: @escaping @MainActor @Sendable () -> Bool) -> Task<Void, Never> {
         Task {
             for await _ in NotificationCenter.default.notifications(named: NSApplication.didBecomeActiveNotification) {
                 if Task.isCancelled { break }
@@ -5270,3629 +2088,1175 @@ public final class UsageViewModel {
     }
 
     public nonisolated static func formatShortClockTime(_ date: Date) -> String {
-        let comps = Calendar.current.dateComponents([.hour, .minute], from: date)
-        let hour = comps.hour ?? 0
-        let minute = comps.minute ?? 0
-        return String(format: "%02d:%02d", locale: posixLocale, hour, minute)
+        let c = Calendar.current.dateComponents([.hour, .minute], from: date)
+        return "\(twoDigitString(c.hour ?? 0)):\(twoDigitString(c.minute ?? 0))"
     }
 
     // MARK: - Lifecycle & User Actions
 
-    /// Lazily activates telemetry scanning and pricing hydration/refresh when the user navigates to `.usage`.
-    /// Never called during app startup or `init()`.
     public func activateIfNeeded() {
         guard enableIO else { return }
-
         switch activationState {
-        case .dormant:
-            beginHydration(initialIntent: .automatic)
-        case .hydrating(let pendingIntent):
-            activationState = .hydrating(pendingIntent: pendingIntent.coalesced(with: .automatic))
-        case .active:
-            reconcileBackoffAndTTL(now: effectiveReferenceDate)
-            requestScan(origin: .automatic)
-            requestAutoPricingRefresh()
+        case .dormant: beginHydration(initialIntent: .automatic)
+        case .hydrating(let p): activationState = .hydrating(pendingIntent: p.coalesced(with: .automatic))
+        case .active: reconcileBackoffAndTTL(now: effectiveReferenceDate); requestScan(origin: .automatic); requestAutoPricingRefresh()
         }
     }
 
-    /// Manual user-triggered local telemetry rescan (shows 1.2s green `✓` on completion).
     public func manualRescan() {
-        guard enableIO else {
-            flashConfirmation(.rescan)
-            return
-        }
-        hasLoggedPermissionDenied = false
-        clearConfirmationIfShowing(.rescan)
+        guard enableIO else { flashConfirmation(.rescan); return }
+        hasLoggedPermissionDenied = false; clearConfirmationIfShowing(.rescan)
         switch activationState {
-        case .dormant:
-            beginHydration(initialIntent: .manualRescan)
-        case .hydrating(let pendingIntent):
-            activationState = .hydrating(pendingIntent: pendingIntent.coalesced(with: .manualRescan))
-        case .active:
-            requestScan(origin: .manual)
+        case .dormant: beginHydration(initialIntent: .manualRescan)
+        case .hydrating(let p): activationState = .hydrating(pendingIntent: p.coalesced(with: .manualRescan))
+        case .active: requestScan(origin: .manual)
         }
     }
 
-    /// Cancels any in-flight local telemetry scan and cleanly exits `.scanning` without recording a fake error.
     public func cancelActiveScan() {
-        scanGeneration &+= 1
-        if scanGeneration == 0 {
-            scanGeneration = 1
-        }
-        scanTask?.cancel()
-        scanTask = nil
-        setManagedTask(nil, for: .scan)
-        activeScanTaskID = 0
-        scanTriggerOrigin = .none
-        restoreTelemetryStateAfterCancellation()
+        _ = Self.nextNonZeroGen(&scanGeneration); setManagedTask(nil, for: .scan)
+        activeScanTaskID = 0; scanTriggerOrigin = .none; restoreTelemetryStateAfterCancellation()
     }
 
-    /// Manual user-triggered remote pricing refresh (bypasses backoff via `.forceRefreshRequested`).
     public func manualRefreshPrices() {
-        guard enableIO else {
-            flashConfirmation(.refreshPrices)
-            return
-        }
+        guard enableIO else { flashConfirmation(.refreshPrices); return }
         clearConfirmationIfShowing(.refreshPrices)
         switch activationState {
-        case .dormant:
-            beginHydration(initialIntent: .manualRefreshPrices)
-        case .hydrating(let pendingIntent):
-            activationState = .hydrating(pendingIntent: pendingIntent.coalesced(with: .manualRefreshPrices))
-        case .active:
-            executeManualRefreshPrices()
+        case .dormant: beginHydration(initialIntent: .manualRefreshPrices)
+        case .hydrating(let p): activationState = .hydrating(pendingIntent: p.coalesced(with: .manualRefreshPrices))
+        case .active: executeManualRefreshPrices()
         }
     }
 
-    /// Cancels any in-flight remote pricing refresh and cleanly exits `.refreshing` without triggering backoff.
     public func cancelActivePricingRefresh() {
-        pricingGeneration &+= 1
-        if pricingGeneration == 0 {
-            pricingGeneration = 1
-        }
-        pricingTask?.cancel()
-        pricingTask = nil
-        setManagedTask(nil, for: .pricing)
-        pricingTriggerOrigin = .none
-        restorePricingStateAfterCancellation()
+        _ = Self.nextNonZeroGen(&pricingGeneration); setManagedTask(nil, for: .pricing)
+        pricingTriggerOrigin = .none; restorePricingStateAfterCancellation()
     }
 
-    /// Selects a table sort column (instant pure in-memory re-sort).
-    public func selectSortKey(_ key: UsageModelSortKey) {
-        guard sortKey != key else { return }
-        sortKey = key
-    }
-
-    /// Resolves effective unit pricing rates for hover/click progressive disclosure on a model row,
-    /// anchored to the model's `latestPricedTimestamp` so historical rows display their exact billed rates.
-    public func resolvedPricing(for summary: ModelUsageSummary) -> ResolvedModelPricing? {
-        let key = ResolvedPricingCacheKey(
-            catalogGeneration: catalogGeneration,
-            canonicalFamilyID: summary.canonicalFamilyID,
-            displayName: summary.displayName,
-            timestampSeconds: summary.latestPricedTimestamp?.timeIntervalSinceReferenceDate
-        )
-        if let cached = resolvedPricingCache[key] {
-            return cached
-        }
-        let targetTimestamp = summary.latestPricedTimestamp ?? effectiveReferenceDate
-        let resolved: ResolvedModelPricing?
-        if let prepared = preparedIndex,
-           prepared.key.catalogGeneration == catalogGeneration,
-           let fastResolved = prepared.index.resolvePricing(
-               forFamilyID: summary.canonicalFamilyID,
-               at: targetTimestamp
-           ) {
-            resolved = fastResolved
-        } else {
-            resolved = catalog.resolvePricing(
-                for: summary.canonicalFamilyID,
-                displayLabel: summary.displayName,
-                at: targetTimestamp
-            )
-        }
-        if resolvedPricingCache.count >= 128 {
-            resolvedPricingCache.removeAll(keepingCapacity: true)
-        }
-        resolvedPricingCache[key] = resolved
-        return resolved
-    }
-
-    /// O(1) row index lookup in `filteredRequests` when the active query is default `.timeDescending`
-    /// with no filters (uses `UsagePreparedIndex.recordIndexByKey`), returning `nil` to signal fallback
-    /// when a filter or non-time sort is active.
     public func fastRowIndexInFilteredRequests(for key: TurnKey) -> Int? {
-        guard requestQueryState == .synchronized,
-              selectedRequestModelFilter == nil,
-              requestTimingFilter == .all,
-              !navigationMachine.hasActiveScopeFilters,
-              searchMachine.appliedQuery.isEmpty,
-              requestSortKey == .timeDescending,
-              let prepared = preparedIndex,
-              prepared.key == activeSnapshotKey,
-              let idx = prepared.index.recordIndexByKey[key],
-              activeWindowRange.contains(idx) else {
-            return nil
-        }
-        let localIdx = idx - activeWindowRange.lowerBound
-        return localIdx < filteredRequests.count ? localIdx : nil
+        guard requestQueryState == .synchronized, selectedRequestModelFilter == nil, requestTimingFilter == .all,
+              !navigationMachine.hasActiveScopeFilters, searchMachine.appliedQuery.isEmpty, requestSortKey == .timeDescending,
+              let prepared = preparedIndex, prepared.key == activeSnapshotKey,
+              let idx = prepared.index.recordIndexByKey[key], activeWindowRange.contains(idx) else { return nil }
+        return idx - activeWindowRange.lowerBound
     }
 
-    /// Returns memoized, pre-formatted pure-value row snapshots for `UsageModelsTableSectionView`.
-    /// Tracks ONLY `rowDataRevision` (and rebuilds lazily on revision or `l10n.lang` change) without
-    /// mutating any `@Observable` property during SwiftUI `body` evaluation.
     public func rowSnapshots(l10n: L10n) -> [UsageModelRowSnapshot] {
         let revision = rowDataRevision
-        if let cached = rowSnapshotCache,
-           cached.revision == revision,
-           cached.language == l10n.lang {
-            return cached.rows
-        }
-        let multiKey = RowSnapshotCacheKey(
-            snapshotKey: activeSnapshotKey,
-            windowRange: activeWindowRange,
-            timeWindowSelection: navigationMachine.timeWindowSelection,
-            sortKey: sortKey,
-            language: l10n.lang
-        )
-        if let memoized = rowSnapshotsByKey[multiKey] {
-            rowSnapshotCache = (revision: revision, language: l10n.lang, rows: memoized)
-            return memoized
-        }
+        if let c = rowSnapshotCache, c.revision == revision, c.language == l10n.lang { return c.rows }
+        let multiKey = RowSnapshotCacheKey(snapshotKey: activeSnapshotKey, windowRange: activeWindowRange, timeWindowSelection: navigationMachine.timeWindowSelection, sortKey: sortKey, language: l10n.lang)
+        if let memoized = rowSnapshotsByKey[multiKey] { rowSnapshotCache = (revision, l10n.lang, memoized); return memoized }
         let built = buildRowSnapshots(models: sortedModels, l10n: l10n)
-        if rowSnapshotsByKey.count >= Self.maxRowSnapshotCacheEntries {
-            rowSnapshotsByKey.removeAll(keepingCapacity: true)
-        }
-        rowSnapshotsByKey[multiKey] = built
-        rowSnapshotCache = (revision: revision, language: l10n.lang, rows: built)
+        if rowSnapshotsByKey.count >= Self.maxRowSnapshotCacheEntries { rowSnapshotsByKey.removeAll(keepingCapacity: true) }
+        rowSnapshotsByKey[multiKey] = built; rowSnapshotCache = (revision, l10n.lang, built)
         return built
     }
 
-    /// Returns memoized, pure-value trend chart series for `UsageTrendChartView`.
-    /// Recomputes lazily only when `(rowDataRevision, activeOverviewMetric, timeWindowSelection, l10n.lang)` changes.
     public func trendChartSeries(l10n: L10n) -> UsageTrendSeriesSnapshot {
-        let revision = rowDataRevision
-        let metric = activeOverviewMetric
-        let selection = navigationMachine.timeWindowSelection
-        if let cached = trendSeriesCache,
-           cached.revision == revision,
-           cached.metric == metric,
-           cached.selection == selection,
-           cached.language == l10n.lang {
-            return cached.series
-        }
-        let built = buildTrendChartSeries(
-            snapshot: snapshot,
-            metric: metric,
-            selection: selection,
-            referenceDate: effectiveReferenceDate,
-            l10n: l10n
-        )
-        trendSeriesCache = TrendSeriesCacheEntry(
-            revision: revision,
-            metric: metric,
-            selection: selection,
-            language: l10n.lang,
-            series: built
-        )
+        let rev = rowDataRevision, metric = activeOverviewMetric, sel = navigationMachine.timeWindowSelection
+        if let c = revisionCaches.trendSeries, c.revision == rev, c.metric == metric, c.selection == sel, c.language == l10n.lang { return c.series }
+        let built = buildTrendChartSeries(snapshot: snapshot, metric: metric, selection: sel, referenceDate: effectiveReferenceDate, l10n: l10n)
+        revisionCaches.trendSeries = TrendSeriesCacheEntry(revision: rev, metric: metric, selection: sel, language: l10n.lang, series: built)
         return built
     }
 
     private func buildTrendChartSeries(
-        snapshot: UsageAggregateSnapshot,
-        metric: UsageOverviewMetric,
-        selection: UsageTimeWindowSelection,
-        referenceDate: Date,
-        l10n: L10n
+        snapshot: UsageAggregateSnapshot, metric: UsageOverviewMetric, selection: UsageTimeWindowSelection, referenceDate: Date, l10n: L10n
     ) -> UsageTrendSeriesSnapshot {
         let calendar = Calendar.current
         let useHourly = selection.isHourlyTrend && (!snapshot.hourlyBuckets.isEmpty || snapshot.dailyBuckets.isEmpty)
-
-        struct RawPoint {
-            let id: String
-            let axisLabel: String
-            let tooltipLabel: String
-            let requests: Int
-            let pricedRequestCount: Int
-            let unpricedRequestCount: Int
-            let longContextRequestCount: Int
-            let isAlert: Bool
-            let totalTokens: Int64
-            let totalCostUSD: Decimal
-            let cacheHitRate: Double?
+        struct Slot {
+            let id, axis, tip: String; let reqs, priced, unpriced, longCtx: Int
+            let isAlert: Bool; let tokens: Int64; let cost: Decimal; let hitRate: Double?
+        }
+        func slot(_ id: String, _ axis: String, _ tip: String, _ r: Int, _ p: Int, _ u: Int, _ l: Int, _ a: Bool, _ t: Int64, _ c: Decimal, _ h: Double?) -> Slot {
+            Slot(id: id, axis: axis, tip: tip, reqs: r, priced: p, unpriced: u, longCtx: l, isAlert: a, tokens: t, cost: c, hitRate: h)
         }
 
-        var rawPoints: [RawPoint] = []
+        var slots: [Slot] = []
         if useHourly {
-            var byHourKey: [String: HourlyUsageBucket] = [:]
-            byHourKey.reserveCapacity(snapshot.hourlyBuckets.count)
-            for bucket in snapshot.hourlyBuckets {
-                byHourKey[bucket.hourKey] = bucket
-            }
-
+            let byHour = Dictionary(snapshot.hourlyBuckets.map { ($0.hourKey, $0) }, uniquingKeysWith: { _, l in l })
+            let startHour: Date, count: Int, showMidnightDate: Bool
             switch selection {
             case .preset(.today):
-                let dayStart = calendar.startOfDay(for: referenceDate)
-                let comps = calendar.dateComponents([.year, .month, .day], from: dayStart)
-                let dayKey = Self.formatCalendarDayKey(
-                    year: comps.year ?? 1970,
-                    month: comps.month ?? 1,
-                    day: comps.day ?? 1
-                )
-                rawPoints.reserveCapacity(24)
-                for hour in 0..<24 {
-                    let hh = Self.twoDigitString(hour)
-                    let hourKey = "\(dayKey)T\(hh)"
-                    let bucket = byHourKey[hourKey]
-                    let label = "\(hh):00"
-                    rawPoints.append(
-                        RawPoint(
-                            id: hourKey,
-                            axisLabel: label,
-                            tooltipLabel: "\(dayKey) \(label)",
-                            requests: bucket?.requestCount ?? 0,
-                            pricedRequestCount: bucket?.pricedRequestCount ?? 0,
-                            unpricedRequestCount: bucket?.unpricedRequestCount ?? 0,
-                            longContextRequestCount: bucket?.longContextRequestCount ?? 0,
-                            isAlert: bucket?.isAlert ?? false,
-                            totalTokens: bucket?.totalTokens ?? 0,
-                            totalCostUSD: bucket?.totalCostUSD ?? .zero,
-                            cacheHitRate: bucket?.cacheHitRate
-                        )
-                    )
-                }
-
-            case .custom(let customRange):
-                let dayCount = max(1, min(customRange.dayCount, 2))
-                let startDayDate = customRange.startDate(calendar: calendar) ?? calendar.startOfDay(for: referenceDate)
-                rawPoints.reserveCapacity(dayCount * 24)
-                for dayOffset in 0..<dayCount {
-                    let dayDate = calendar.date(byAdding: .day, value: dayOffset, to: startDayDate)
-                        ?? startDayDate.addingTimeInterval(Double(dayOffset) * 86_400)
-                    let comps = calendar.dateComponents([.year, .month, .day], from: dayDate)
-                    let mo = comps.month ?? 1
-                    let d = comps.day ?? 1
-                    let dayKey = Self.formatCalendarDayKey(
-                        year: comps.year ?? 1970,
-                        month: mo,
-                        day: d
-                    )
-                    for hour in 0..<24 {
-                        let hh = Self.twoDigitString(hour)
-                        let hourKey = "\(dayKey)T\(hh)"
-                        let bucket = byHourKey[hourKey]
-                        let axisLabel = (dayCount > 1 && hour == 0 && dayOffset > 0)
-                            ? "\(Self.twoDigitString(mo))-\(Self.twoDigitString(d))"
-                            : "\(hh):00"
-                        rawPoints.append(
-                            RawPoint(
-                                id: hourKey,
-                                axisLabel: axisLabel,
-                                tooltipLabel: "\(dayKey) \(hh):00",
-                                requests: bucket?.requestCount ?? 0,
-                                pricedRequestCount: bucket?.pricedRequestCount ?? 0,
-                                unpricedRequestCount: bucket?.unpricedRequestCount ?? 0,
-                                longContextRequestCount: bucket?.longContextRequestCount ?? 0,
-                                isAlert: bucket?.isAlert ?? false,
-                                totalTokens: bucket?.totalTokens ?? 0,
-                                totalCostUSD: bucket?.totalCostUSD ?? .zero,
-                                cacheHitRate: bucket?.cacheHitRate
-                            )
-                        )
-                    }
-                }
-
+                startHour = calendar.startOfDay(for: referenceDate); count = 24; showMidnightDate = false
+            case .custom(let r):
+                startHour = r.startDate(calendar: calendar) ?? calendar.startOfDay(for: referenceDate)
+                count = max(1, min(r.dayCount, 2)) * 24; showMidnightDate = r.dayCount > 1
             default:
-                // Rolling 24H ending at the current local hour
-                let currentHourStart = calendar.dateInterval(of: .hour, for: referenceDate)?.start ?? referenceDate
-                let startHour = calendar.date(byAdding: .hour, value: -23, to: currentHourStart) ?? currentHourStart.addingTimeInterval(-23 * 3_600)
-                rawPoints.reserveCapacity(24)
-                for offset in 0..<24 {
-                    let slotDate = calendar.date(byAdding: .hour, value: offset, to: startHour) ?? startHour.addingTimeInterval(Double(offset) * 3_600)
-                    let comps = calendar.dateComponents([.year, .month, .day, .hour], from: slotDate)
-                    let y = comps.year ?? 1970
-                    let mo = comps.month ?? 1
-                    let d = comps.day ?? 1
-                    let h = comps.hour ?? 0
-                    let dayKey = Self.formatCalendarDayKey(year: y, month: mo, day: d)
-                    let hh = Self.twoDigitString(h)
-                    let hourKey = "\(dayKey)T\(hh)"
-                    let bucket = byHourKey[hourKey]
-                    let axisLabel = (h == 0 && offset > 0)
-                        ? "\(Self.twoDigitString(mo))-\(Self.twoDigitString(d))"
-                        : "\(hh):00"
-                    rawPoints.append(
-                        RawPoint(
-                            id: hourKey,
-                            axisLabel: axisLabel,
-                            tooltipLabel: "\(dayKey) \(hh):00",
-                            requests: bucket?.requestCount ?? 0,
-                            pricedRequestCount: bucket?.pricedRequestCount ?? 0,
-                            unpricedRequestCount: bucket?.unpricedRequestCount ?? 0,
-                            longContextRequestCount: bucket?.longContextRequestCount ?? 0,
-                            isAlert: bucket?.isAlert ?? false,
-                            totalTokens: bucket?.totalTokens ?? 0,
-                            totalCostUSD: bucket?.totalCostUSD ?? .zero,
-                            cacheHitRate: bucket?.cacheHitRate
-                        )
-                    )
-                }
+                let cur = calendar.dateInterval(of: .hour, for: referenceDate)?.start ?? referenceDate
+                startHour = calendar.date(byAdding: .hour, value: -23, to: cur) ?? cur.addingTimeInterval(-23 * 3_600)
+                count = 24; showMidnightDate = true
+            }
+            slots.reserveCapacity(count)
+            for off in 0..<count {
+                let d = calendar.date(byAdding: .hour, value: off, to: startHour) ?? startHour.addingTimeInterval(Double(off) * 3_600)
+                let c = calendar.dateComponents([.year, .month, .day, .hour], from: d)
+                let mo = c.month ?? 1, day = c.day ?? 1, h = c.hour ?? 0
+                let dayKey = Self.formatCalendarDayKey(year: c.year ?? 1970, month: mo, day: day)
+                let hh = Self.twoDigitString(h), key = "\(dayKey)T\(hh)", b = byHour[key]
+                let axis = (showMidnightDate && h == 0 && off > 0) ? "\(Self.twoDigitString(mo))-\(Self.twoDigitString(day))" : "\(hh):00"
+                slots.append(slot(key, axis, "\(dayKey) \(hh):00", b?.requestCount ?? 0, b?.pricedRequestCount ?? 0, b?.unpricedRequestCount ?? 0, b?.longContextRequestCount ?? 0, b?.isAlert ?? false, b?.totalTokens ?? 0, b?.totalCostUSD ?? .zero, b?.cacheHitRate))
             }
         } else {
-            var byDayKey: [String: DailyUsageBucket] = [:]
-            byDayKey.reserveCapacity(snapshot.dailyBuckets.count)
-            for bucket in snapshot.dailyBuckets {
-                byDayKey[bucket.dayKey] = bucket
-            }
-
+            let byDay = Dictionary(snapshot.dailyBuckets.map { ($0.dayKey, $0) }, uniquingKeysWith: { _, l in l })
+            let dayRange: (start: Date, count: Int)?
             switch selection {
-            case .custom(let customRange):
-                let dayCount = max(1, customRange.dayCount)
-                let startDay = customRange.startDate(calendar: calendar) ?? calendar.startOfDay(for: referenceDate)
-                rawPoints.reserveCapacity(dayCount)
-                for offset in 0..<dayCount {
-                    let slotDate = calendar.date(byAdding: .day, value: offset, to: startDay)
-                        ?? startDay.addingTimeInterval(Double(offset) * 86_400)
-                    let comps = calendar.dateComponents([.year, .month, .day], from: slotDate)
-                    let y = comps.year ?? 1970
-                    let mo = comps.month ?? 1
-                    let d = comps.day ?? 1
-                    let dayKey = Self.formatCalendarDayKey(year: y, month: mo, day: d)
-                    let bucket = byDayKey[dayKey]
-                    let axisLabel = "\(Self.twoDigitString(mo))-\(Self.twoDigitString(d))"
-                    rawPoints.append(
-                        RawPoint(
-                            id: dayKey,
-                            axisLabel: axisLabel,
-                            tooltipLabel: dayKey,
-                            requests: bucket?.requestCount ?? 0,
-                            pricedRequestCount: bucket?.pricedRequestCount ?? 0,
-                            unpricedRequestCount: bucket?.unpricedRequestCount ?? 0,
-                            longContextRequestCount: bucket?.longContextRequestCount ?? 0,
-                            isAlert: bucket?.isAlert ?? false,
-                            totalTokens: bucket?.totalTokens ?? 0,
-                            totalCostUSD: bucket?.totalCostUSD ?? .zero,
-                            cacheHitRate: bucket?.cacheHitRate
-                        )
-                    )
-                }
-
-            case .preset(let preset) where preset == .days7 || preset == .days14 || preset == .days30:
-                let dayCount = switch preset {
-                case .days7: 7
-                case .days14: 14
-                default: 30
-                }
-                let todayStart = calendar.startOfDay(for: referenceDate)
-                let startDay = calendar.date(byAdding: .day, value: -(dayCount - 1), to: todayStart) ?? todayStart
-                rawPoints.reserveCapacity(dayCount)
-                for offset in 0..<dayCount {
-                    let slotDate = calendar.date(byAdding: .day, value: offset, to: startDay) ?? startDay.addingTimeInterval(Double(offset) * 86_400)
-                    let comps = calendar.dateComponents([.year, .month, .day], from: slotDate)
-                    let y = comps.year ?? 1970
-                    let mo = comps.month ?? 1
-                    let d = comps.day ?? 1
-                    let dayKey = Self.formatCalendarDayKey(year: y, month: mo, day: d)
-                    let bucket = byDayKey[dayKey]
-                    let axisLabel = "\(Self.twoDigitString(mo))-\(Self.twoDigitString(d))"
-                    rawPoints.append(
-                        RawPoint(
-                            id: dayKey,
-                            axisLabel: axisLabel,
-                            tooltipLabel: dayKey,
-                            requests: bucket?.requestCount ?? 0,
-                            pricedRequestCount: bucket?.pricedRequestCount ?? 0,
-                            unpricedRequestCount: bucket?.unpricedRequestCount ?? 0,
-                            longContextRequestCount: bucket?.longContextRequestCount ?? 0,
-                            isAlert: bucket?.isAlert ?? false,
-                            totalTokens: bucket?.totalTokens ?? 0,
-                            totalCostUSD: bucket?.totalCostUSD ?? .zero,
-                            cacheHitRate: bucket?.cacheHitRate
-                        )
-                    )
-                }
-
+            case .custom(let r):
+                dayRange = (r.startDate(calendar: calendar) ?? calendar.startOfDay(for: referenceDate), max(1, r.dayCount))
+            case .preset(let p) where p == .days7 || p == .days14 || p == .days30:
+                let n = (p == .days7 ? 7 : (p == .days14 ? 14 : 30)), today = calendar.startOfDay(for: referenceDate)
+                dayRange = (calendar.date(byAdding: .day, value: -(n - 1), to: today) ?? today, n)
             default:
-                rawPoints.reserveCapacity(snapshot.dailyBuckets.count)
-                for bucket in snapshot.dailyBuckets {
-                    let shortLabel = bucket.dayKey.count >= 10
-                        ? String(bucket.dayKey.dropFirst(5))
-                        : bucket.dayKey
-                    rawPoints.append(
-                        RawPoint(
-                            id: bucket.dayKey,
-                            axisLabel: shortLabel,
-                            tooltipLabel: bucket.dayKey,
-                            requests: bucket.requestCount,
-                            pricedRequestCount: bucket.pricedRequestCount,
-                            unpricedRequestCount: bucket.unpricedRequestCount,
-                            longContextRequestCount: bucket.longContextRequestCount,
-                            isAlert: bucket.isAlert,
-                            totalTokens: bucket.totalTokens,
-                            totalCostUSD: bucket.totalCostUSD,
-                            cacheHitRate: bucket.cacheHitRate
-                        )
-                    )
+                dayRange = nil
+            }
+            if let dayRange {
+                slots.reserveCapacity(dayRange.count)
+                for off in 0..<dayRange.count {
+                    let d = calendar.date(byAdding: .day, value: off, to: dayRange.start) ?? dayRange.start.addingTimeInterval(Double(off) * 86_400)
+                    let c = calendar.dateComponents([.year, .month, .day], from: d)
+                    let mo = c.month ?? 1, day = c.day ?? 1, key = Self.formatCalendarDayKey(year: c.year ?? 1970, month: mo, day: day), b = byDay[key]
+                    slots.append(slot(key, "\(Self.twoDigitString(mo))-\(Self.twoDigitString(day))", key, b?.requestCount ?? 0, b?.pricedRequestCount ?? 0, b?.unpricedRequestCount ?? 0, b?.longContextRequestCount ?? 0, b?.isAlert ?? false, b?.totalTokens ?? 0, b?.totalCostUSD ?? .zero, b?.cacheHitRate))
+                }
+            } else {
+                slots = snapshot.dailyBuckets.map { b in
+                    slot(b.dayKey, b.dayKey.count >= 10 ? String(b.dayKey.dropFirst(5)) : b.dayKey, b.dayKey, b.requestCount, b.pricedRequestCount, b.unpricedRequestCount, b.longContextRequestCount, b.isAlert, b.totalTokens, b.totalCostUSD, b.cacheHitRate)
                 }
             }
         }
 
-        var hasAnyData = false
-        var hasAlertBuckets = false
-        var hasUnpricedBuckets = false
-        var rawMax: Double = 0
-        var hitRates: [Double?] = []
-        if metric == .hitRate {
-            hitRates.reserveCapacity(rawPoints.count)
-        }
-
-        var points: [UsageTrendPointSnapshot] = []
-        points.reserveCapacity(rawPoints.count)
-
-        for pt in rawPoints {
-            let hasPointData = pt.requests > 0
-            if hasPointData {
-                hasAnyData = true
-            }
-            if pt.isAlert {
-                hasAlertBuckets = true
-            }
-            if pt.unpricedRequestCount > 0 {
-                hasUnpricedBuckets = true
-            }
-            let isCompletelyUnpriced = pt.requests > 0 && pt.pricedRequestCount == 0
-            let metricValue: Double
-            let formattedPrimary: String
+        var hasAny = false, hasAlert = false, hasUnpriced = false, rawMax = 0.0
+        var hitRates: [Double?] = []; if metric == .hitRate { hitRates.reserveCapacity(slots.count) }
+        var points: [UsageTrendPointSnapshot] = []; points.reserveCapacity(slots.count)
+        for s in slots {
+            let hasPt = s.reqs > 0; if hasPt { hasAny = true }; if s.isAlert { hasAlert = true }; if s.unpriced > 0 { hasUnpriced = true }
+            let unpricedOnly = s.reqs > 0 && s.priced == 0
+            let val: Double, fmt: String
             switch metric {
             case .cost:
-                let costVal = max(0.0, Self.decimalToDouble(pt.totalCostUSD))
-                metricValue = (costVal.isFinite && !isCompletelyUnpriced) ? costVal : 0.0
-                formattedPrimary = isCompletelyUnpriced ? "—" : Self.formatCostUSD(pt.totalCostUSD)
+                let c = max(0.0, Self.decimalToDouble(s.cost))
+                val = (c.isFinite && !unpricedOnly) ? c : 0.0
+                fmt = unpricedOnly ? "—" : Self.formatCostUSD(s.cost)
             case .requests:
-                metricValue = Double(max(0, pt.requests))
-                formattedPrimary = Self.formatExactInteger(Int64(pt.requests))
+                val = Double(max(0, s.reqs)); fmt = Self.formatExactInteger(Int64(s.reqs))
             case .tokens:
-                metricValue = Double(max(0, pt.totalTokens))
-                formattedPrimary = Self.formatCCSwitchTokens(pt.totalTokens)
+                val = Double(max(0, s.tokens)); fmt = Self.formatCCSwitchTokens(s.tokens)
             case .hitRate:
-                let rate = hasPointData ? pt.cacheHitRate : nil
-                hitRates.append(rate)
-                metricValue = rate ?? 0.0
-                formattedPrimary = Self.formatCCSwitchHitRate(rate)
+                let r = hasPt ? s.hitRate : nil; hitRates.append(r)
+                val = r ?? 0.0; fmt = Self.formatCCSwitchHitRate(r)
             }
-            if metricValue > rawMax {
-                rawMax = metricValue
-            }
-            let detailCost = isCompletelyUnpriced ? "—" : Self.formatCostUSD(pt.totalCostUSD)
-            let secondary = "\(Self.formatExactInteger(Int64(pt.requests))) \(l10n.usageRequestsShort) · \(detailCost)"
-            points.append(
-                UsageTrendPointSnapshot(
-                    id: pt.id,
-                    axisLabel: pt.axisLabel,
-                    tooltipLabel: pt.tooltipLabel,
-                    value: metricValue,
-                    hasData: metric == .hitRate ? (hasPointData && pt.cacheHitRate != nil) : hasPointData,
-                    requestCount: pt.requests,
-                    pricedRequestCount: pt.pricedRequestCount,
-                    unpricedRequestCount: pt.unpricedRequestCount,
-                    longContextRequestCount: pt.longContextRequestCount,
-                    isAlert: pt.isAlert,
-                    formattedValue: formattedPrimary,
-                    secondaryDetail: secondary
-                )
-            )
+            if val > rawMax { rawMax = val }
+            points.append(UsageTrendPointSnapshot(
+                id: s.id, axisLabel: s.axis, tooltipLabel: s.tip, formattedValue: fmt,
+                secondaryDetail: "\(Self.formatExactInteger(Int64(s.reqs))) \(l10n.usageRequestsShort) · \(unpricedOnly ? "—" : Self.formatCostUSD(s.cost))",
+                value: val, hasData: metric == .hitRate ? (hasPt && s.hitRate != nil) : hasPt, isAlert: s.isAlert,
+                requestCount: s.reqs, pricedRequestCount: s.priced, unpricedRequestCount: s.unpriced, longContextRequestCount: s.longCtx
+            ))
         }
 
-        let yMin: Double
-        let yMax: Double
-        let yTickLabels: [String]
+        let yMin: Double, yMax: Double, yTicks: [String]
         switch metric {
         case .hitRate:
-            yMin = Self.hitRateAxisFloor(hitRates)
-            yMax = 1.0
-            let mid = (yMin + yMax) / 2.0
-            yTickLabels = [
-                "100%",
-                Self.formatCCSwitchHitRate(mid),
-                "\(Int((yMin * 100.0).rounded()))%"
-            ]
+            let minR = hitRates.compactMap { ($0?.isFinite == true) ? $0 : nil }.min()
+            let f = minR.map { let s = floor(($0 - max((1.0 - $0) / 2.0, 0.02)) * 20.0 + 1e-9) / 20.0; return s < 0.5 ? 0.0 : min(s, 0.95) } ?? 0.0
+            yMin = f; yMax = 1.0
+            yTicks = ["100%", Self.formatCCSwitchHitRate((f + 1.0) / 2.0), "\(Int((f * 100.0).rounded()))%"]
         case .cost:
-            yMin = 0.0
-            yMax = Self.niceAxisCeiling(rawMax > 0 ? rawMax : 1.0)
-            yTickLabels = [
-                Self.formatAxisCostTick(yMax),
-                Self.formatAxisCostTick(yMax / 2.0),
-                "$0"
-            ]
-        case .requests:
-            yMin = 0.0
-            let ceilVal = max(1.0, Self.niceAxisCeiling(rawMax > 0 ? rawMax : 4.0))
-            yMax = ceilVal
-            yTickLabels = [
-                Self.formatCCSwitchTokens(Int64(ceilVal.rounded())),
-                Self.formatCCSwitchTokens(Int64((ceilVal / 2.0).rounded())),
-                "0"
-            ]
-        case .tokens:
-            yMin = 0.0
-            let ceilVal = max(1.0, Self.niceAxisCeiling(rawMax > 0 ? rawMax : 1_000.0))
-            yMax = ceilVal
-            yTickLabels = [
-                Self.formatCCSwitchTokens(Int64(ceilVal.rounded())),
-                Self.formatCCSwitchTokens(Int64((ceilVal / 2.0).rounded())),
-                "0"
-            ]
+            let ym = Self.niceAxisCeiling(rawMax > 0 ? rawMax : 1.0)
+            yMin = 0.0; yMax = ym; yTicks = [Self.formatAxisCostTick(ym), Self.formatAxisCostTick(ym / 2.0), "$0"]
+        case .requests, .tokens:
+            let ym = max(1.0, Self.niceAxisCeiling(rawMax > 0 ? rawMax : (metric == .requests ? 4.0 : 1_000.0)))
+            yMin = 0.0; yMax = ym; yTicks = [Self.formatCCSwitchTokens(Int64(ym.rounded())), Self.formatCCSwitchTokens(Int64((ym / 2.0).rounded())), "0"]
         }
-
-        return UsageTrendSeriesSnapshot(
-            points: points,
-            yMin: yMin,
-            yMax: yMax,
-            yTickLabels: yTickLabels,
-            isHourly: useHourly,
-            metric: metric,
-            hasAnyData: hasAnyData,
-            hasAlertBuckets: hasAlertBuckets,
-            hasUnpricedBuckets: hasUnpricedBuckets
-        )
+        return UsageTrendSeriesSnapshot(points: points, yMin: yMin, yMax: yMax, yTickLabels: yTicks, isHourly: useHourly, hasAnyData: hasAny, hasAlertBuckets: hasAlert, hasUnpricedBuckets: hasUnpriced, metric: metric)
     }
 
     private nonisolated static func niceAxisCeiling(_ value: Double) -> Double {
         guard value.isFinite, value > 0 else { return 1.0 }
-        let exp = floor(log10(value))
-        let base = pow(10.0, exp)
-        let norm = value / base
-        let nice: Double
-        if norm <= 1.0 {
-            nice = 1.0
-        } else if norm <= 1.5 {
-            nice = 1.5
-        } else if norm <= 2.0 {
-            nice = 2.0
-        } else if norm <= 3.0 {
-            nice = 3.0
-        } else if norm <= 5.0 {
-            nice = 5.0
-        } else if norm <= 8.0 {
-            nice = 8.0
-        } else {
-            nice = 10.0
-        }
+        let base = pow(10.0, floor(log10(value))), norm = value / base
+        let nice: Double = norm <= 1.0 ? 1.0 : (norm <= 1.5 ? 1.5 : (norm <= 2.0 ? 2.0 : (norm <= 3.0 ? 3.0 : (norm <= 5.0 ? 5.0 : (norm <= 8.0 ? 8.0 : 10.0)))))
         return nice * base
     }
 
     private nonisolated static func formatAxisCostTick(_ usd: Double) -> String {
         if usd <= 0 { return "$0" }
-        if usd >= 10 {
-            return "$\(formatExactInteger(Int64(usd.rounded())))"
-        }
-        if usd >= 1 {
-            let raw = formatPositiveFixedDecimal(usd, fractionDigits: 1, suffix: "")
-            return "$" + trimTrailingDecimalZeros(raw)
-        }
-        return formatCostUSD(Decimal(usd))
+        if usd >= 10 { return "$\(formatExactInteger(Int64(usd.rounded())))" }
+        return usd >= 1 ? "$" + trimTrailingDecimalZeros(formatPositiveFixedDecimal(usd, fractionDigits: 1, suffix: "")) : formatCostUSD(Decimal(usd))
     }
 
     private nonisolated static func formatCalendarDayKey(year: Int, month: Int, day: Int) -> String {
         let y = min(max(0, year), 9999)
-        let yStr: String
-        if y >= 1000 { yStr = "\(y)" }
-        else if y >= 100 { yStr = "0\(y)" }
-        else if y >= 10 { yStr = "00\(y)" }
-        else { yStr = "000\(y)" }
-        return "\(yStr)-\(twoDigitString(month))-\(twoDigitString(day))"
+        let ys = y >= 1000 ? "\(y)" : (y >= 100 ? "0\(y)" : (y >= 10 ? "00\(y)" : "000\(y)"))
+        return "\(ys)-\(twoDigitString(month))-\(twoDigitString(day))"
     }
 
-    private nonisolated static func twoDigitString(_ value: Int) -> String {
-        let clamped = min(max(0, value), 99)
-        return clamped >= 10 ? "\(clamped)" : "0\(clamped)"
-    }
+    private nonisolated static func twoDigitString(_ value: Int) -> String { let c = min(max(0, value), 99); return c >= 10 ? "\(c)" : "0\(c)" }
 
-    /// Localized error banner message (only scan failures disrupt the footer error slot;
-    /// pricing backoff stays calmly in the pricing status pill so local telemetry remains uninterrupted).
     public func localizedScanErrorBanner(l10n: L10n) -> String? {
-        guard let kind = telemetryMachine.errorKind else {
-            return nil
-        }
-        if let detail = lastScanErrorMessage, !detail.isEmpty {
-            return "\(l10n.usageScanErrorTitle(kind)) · \(detail)"
-        }
+        guard let kind = telemetryMachine.errorKind else { return nil }
+        if let detail = lastScanErrorMessage, !detail.isEmpty { return "\(l10n.usageScanErrorTitle(kind)) · \(detail)" }
         return l10n.usageScanErrorTitle(kind)
     }
 
-    /// Concise status pill label (`models.dev · 2m`, `LiteLLM · 5m`, `Offline`, `Fail-Closed`).
     public func pricingStatusPillText(l10n: L10n) -> String {
-        if pricingMachine.backoffReason == .proxyBlockedFailClosed {
-            return l10n.usagePricingFailClosed
-        }
+        if pricingMachine.backoffReason == .proxyBlockedFailClosed { return l10n.usagePricingFailClosed }
         switch pricingMachine.baseline {
-        case .bundledOnly:
-            return l10n.usagePricingOffline
+        case .bundledOnly: return l10n.usagePricingOffline
         case .remoteCached(let source, _):
-            let sourceName = Self.remoteSourceDisplayName(source)
-            if let age = formattedPricingAge(l10n: l10n) {
-                return "\(sourceName) · \(age)"
-            }
-            return sourceName
+            let name = source == .modelsDev ? "models.dev" : "LiteLLM"
+            return formattedPricingAge(l10n: l10n).map { "\(name) · \($0)" } ?? name
         }
     }
 
-    /// Detailed tooltip for the pricing status badge.
-    public func pricingStatusTooltip(l10n: L10n) -> String {
-        if let reason = pricingMachine.backoffReason {
-            let reasonText = l10n.usagePricingFailureReason(reason)
-            if let detail = lastPricingErrorMessage, !detail.isEmpty {
-                return "\(reasonText) — \(detail)"
-            }
-            return reasonText
-        }
-        switch pricingMachine.baseline {
-        case .bundledOnly:
-            return l10n.usagePricingBundledTooltip
-        case .remoteCached(let source, let isStale):
-            let sourceName = Self.remoteSourceDisplayName(source)
-            if isStale {
-                return l10n.usagePricingStaleTooltip(source: sourceName)
-            }
-            return l10n.usagePricingLiveTooltip(source: sourceName, modelCount: catalog.totalModelCount)
-        }
-    }
-
-    // MARK: - Formatting Helpers (Pure, POSIX Decimal, Monospaced-Safe)
-
-    public nonisolated static func remoteSourceDisplayName(_ source: RemotePricingSource) -> String {
-        switch source {
-        case .modelsDev:
-            return "models.dev"
-        case .liteLLM:
-            return "LiteLLM"
-        }
-    }
+    // MARK: - Formatting Helpers (Pure, POSIX Decimal, Zero-ICU)
 
     public nonisolated static func formatCostUSD(_ cost: Decimal?) -> String {
-        guard let cost, !cost.isNaN else {
-            return "—"
-        }
-        if cost <= .zero {
-            return "$0.00"
-        }
-        if cost < usdSubMilliThreshold {
-            return "<$0.001"
-        }
-        var source = cost
-        var rounded = Decimal()
-        if cost < usdCentThreshold {
-            NSDecimalRound(&rounded, &source, 3, .bankers)
-            return formatGroupedDecimalUSD(rounded, fractionDigits: 3)
-        }
-        NSDecimalRound(&rounded, &source, 2, .bankers)
-        return formatGroupedDecimalUSD(rounded, fractionDigits: 2)
+        guard let cost, !cost.isNaN else { return "—" }
+        if cost <= .zero { return "$0.00" }
+        if cost < usdSubMilliThreshold { return "<$0.001" }
+        var src = cost, rnd = Decimal(); let d = cost < usdCentThreshold ? 3 : 2
+        NSDecimalRound(&rnd, &src, d, .bankers); return formatDecimalUSD(rnd, fractionDigits: d, grouped: true)
+    }
+
+    public nonisolated static func formatDetailedCostUSD(_ cost: Decimal?) -> String {
+        guard let cost, !cost.isNaN else { return "—" }
+        if cost <= .zero { return "$0.0000" }
+        if cost < usdSubTenthMilliThreshold { return "<$0.0001" }
+        var src = cost, rnd = Decimal(); NSDecimalRound(&rnd, &src, 4, .bankers)
+        return formatDecimalUSD(rnd, fractionDigits: 4, grouped: true)
     }
 
     public nonisolated static func formatRatePerMillion(_ rate: Decimal) -> String {
         guard !rate.isNaN else { return "—" }
-        if rate == .zero {
-            return "$0"
-        }
-        var source = rate
-        var rounded = Decimal()
+        if rate == .zero { return "$0" }
+        var src = rate, rnd = Decimal()
         if rate > .zero && rate < usdTenthDollarThreshold {
-            NSDecimalRound(&rounded, &source, 3, .bankers)
-            let formatted = formatUngroupedDecimalUSD(rounded, fractionDigits: 3)
-            if formatted.hasSuffix("0") {
-                return String(formatted.dropLast())
-            }
-            return formatted
+            NSDecimalRound(&rnd, &src, 3, .bankers); let f = formatDecimalUSD(rnd, fractionDigits: 3, grouped: false)
+            return f.hasSuffix("0") ? String(f.dropLast()) : f
         }
-        NSDecimalRound(&rounded, &source, 2, .bankers)
-        return formatUngroupedDecimalUSD(rounded, fractionDigits: 2)
+        NSDecimalRound(&rnd, &src, 2, .bankers); return formatDecimalUSD(rnd, fractionDigits: 2, grouped: false)
     }
 
-    private nonisolated static func formatUngroupedDecimalUSD(_ rounded: Decimal, fractionDigits: Int) -> String {
-        var copy = rounded
-        let raw = NSDecimalString(&copy, nil)
-        let utf8 = raw.utf8
-        let isNegative = utf8.first == 0x2D // '-'
-        let bodyStart = isNegative ? utf8.index(after: utf8.startIndex) : utf8.startIndex
-        let body = utf8[bodyStart...]
-
-        let dotIndex = body.firstIndex(of: 0x2E) // '.'
-        let intSlice = dotIndex.map { body[..<$0] } ?? body[...]
-        let fracSlice = dotIndex.map { body[body.index(after: $0)...] } ?? body[body.endIndex..<body.endIndex]
-        let intCount = intSlice.isEmpty ? 1 : intSlice.count
-        let totalBytes = 1 + (isNegative ? 1 : 0) + intCount + 1 + fractionDigits
-
-        return String(unsafeUninitializedCapacity: totalBytes) { buffer in
-            var writeIdx = 0
-            buffer[writeIdx] = 0x24 // '$'
-            writeIdx += 1
-            if isNegative {
-                buffer[writeIdx] = 0x2D // '-'
-                writeIdx += 1
+    private nonisolated static func formatDecimalUSD(_ rounded: Decimal, fractionDigits: Int, grouped: Bool) -> String {
+        var copy = rounded; let raw = NSDecimalString(&copy, nil), utf8 = raw.utf8, isNeg = utf8.first == 0x2D
+        let body = utf8[(isNeg ? utf8.index(after: utf8.startIndex) : utf8.startIndex)...]
+        let dot = body.firstIndex(of: 0x2E), intS = dot.map { body[..<$0] } ?? body[...], fracS = dot.map { body[body.index(after: $0)...] } ?? body[body.endIndex..<body.endIndex]
+        let intC = intS.isEmpty ? 1 : intS.count, commas = (grouped && intC > 3) ? (intC - 1) / 3 : 0
+        return String(unsafeUninitializedCapacity: 1 + (isNeg ? 1 : 0) + intC + commas + 1 + fractionDigits) { buf in
+            var w = 0; buf[w] = 0x24; w += 1; if isNeg { buf[w] = 0x2D; w += 1 }
+            if intS.isEmpty { buf[w] = 0x30; w += 1 } else {
+                var off = 0; for b in intS { if grouped && off > 0 && (intC - off) % 3 == 0 { buf[w] = 0x2C; w += 1 }; buf[w] = b; w += 1; off += 1 }
             }
-            if intSlice.isEmpty {
-                buffer[writeIdx] = 0x30 // '0'
-                writeIdx += 1
-            } else {
-                for byte in intSlice {
-                    buffer[writeIdx] = byte
-                    writeIdx += 1
-                }
-            }
-            buffer[writeIdx] = 0x2E // '.'
-            writeIdx += 1
-            var fracWritten = 0
-            for byte in fracSlice {
-                if fracWritten >= fractionDigits { break }
-                buffer[writeIdx] = byte
-                writeIdx += 1
-                fracWritten += 1
-            }
-            while fracWritten < fractionDigits {
-                buffer[writeIdx] = 0x30 // '0'
-                writeIdx += 1
-                fracWritten += 1
-            }
-            return writeIdx
+            buf[w] = 0x2E; w += 1; var fw = 0
+            for b in fracS where fw < fractionDigits { buf[w] = b; w += 1; fw += 1 }
+            while fw < fractionDigits { buf[w] = 0x30; w += 1; fw += 1 }
+            return w
         }
     }
 
     public nonisolated static func formatCompactTokens(_ count: Int64) -> String {
-        let clamped = max(0, count)
-        if clamped < 1_000 {
-            return "\(clamped)"
-        }
-        if clamped < 100_000 {
-            return formatPositiveFixedDecimal(Double(clamped) / 1_000.0, fractionDigits: 1, suffix: "K")
-        }
-        if clamped < 1_000_000 {
-            let rounded = Int64((Double(clamped) / 1_000.0).rounded(.toNearestOrEven))
-            return "\(rounded)K"
-        }
-        if clamped < 100_000_000 {
-            return formatPositiveFixedDecimal(Double(clamped) / 1_000_000.0, fractionDigits: 2, suffix: "M")
-        }
-        if clamped < 1_000_000_000 {
-            return formatPositiveFixedDecimal(Double(clamped) / 1_000_000.0, fractionDigits: 1, suffix: "M")
-        }
-        return formatPositiveFixedDecimal(Double(clamped) / 1_000_000_000.0, fractionDigits: 2, suffix: "B")
+        let c = max(0, count)
+        if c < 1_000 { return "\(c)" }
+        if c < 100_000 { return formatPositiveFixedDecimal(Double(c) / 1_000.0, fractionDigits: 1, suffix: "K") }
+        if c < 1_000_000 { return "\(Int64((Double(c) / 1_000.0).rounded(.toNearestOrEven)))K" }
+        if c < 100_000_000 { return formatPositiveFixedDecimal(Double(c) / 1_000_000.0, fractionDigits: 2, suffix: "M") }
+        if c < 1_000_000_000 { return formatPositiveFixedDecimal(Double(c) / 1_000_000.0, fractionDigits: 1, suffix: "M") }
+        return formatPositiveFixedDecimal(Double(c) / 1_000_000_000.0, fractionDigits: 2, suffix: "B")
     }
 
     public nonisolated static func formatExactInteger(_ count: Int64) -> String {
-        let clamped = max(0, count)
-        if clamped == 0 {
-            return "0"
-        }
-        return formatGroupedUInt64(UInt64(clamped))
-    }
-
-    /// Pure-Swift zero-ICU ASCII thousand-separator formatter (`1,234,567`).
-    /// Uses inline SmallString storage with zero heap allocation for values up to `999,999,999,999`.
-    private nonisolated static func formatGroupedUInt64(_ value: UInt64) -> String {
-        var tmp = value
-        var digitCount = 0
-        while tmp > 0 {
-            tmp /= 10
-            digitCount += 1
-        }
-        let byteCount = digitCount + (digitCount - 1) / 3
-        return String(unsafeUninitializedCapacity: byteCount) { buffer in
-            var remaining = value
-            var writeIdx = byteCount
-            var groupDigits = 0
-            while remaining > 0 {
-                if groupDigits == 3 {
-                    writeIdx -= 1
-                    buffer[writeIdx] = 0x2C // ','
-                    groupDigits = 0
-                }
-                let digit = UInt8(remaining % 10)
-                remaining /= 10
-                writeIdx -= 1
-                buffer[writeIdx] = 0x30 &+ digit // '0' + digit
-                groupDigits += 1
-            }
-            return byteCount
-        }
-    }
-
-    /// Pure-Swift zero-ICU POSIX USD currency formatter with `,` grouping and exact fixed fractional digits.
-    private nonisolated static func formatGroupedDecimalUSD(_ rounded: Decimal, fractionDigits: Int) -> String {
-        var copy = rounded
-        let raw = NSDecimalString(&copy, nil)
-        let utf8 = raw.utf8
-
-        let dotIndex = utf8.firstIndex(of: 0x2E) // '.'
-        let intSlice = dotIndex.map { utf8[..<$0] } ?? utf8[...]
-        let fracSlice = dotIndex.map { utf8[utf8.index(after: $0)...] } ?? utf8[utf8.endIndex..<utf8.endIndex]
-
-        let hasIntDigits = !intSlice.isEmpty
-        let intCount = hasIntDigits ? intSlice.count : 1
-        let commaCount = intCount > 3 ? (intCount - 1) / 3 : 0
-        let totalBytes = 1 + intCount + commaCount + 1 + fractionDigits
-
-        return String(unsafeUninitializedCapacity: totalBytes) { buffer in
-            var writeIdx = 0
-            buffer[writeIdx] = 0x24 // '$'
-            writeIdx += 1
-
-            if hasIntDigits {
-                var digitOffset = 0
-                for byte in intSlice {
-                    if digitOffset > 0 && (intCount - digitOffset) % 3 == 0 {
-                        buffer[writeIdx] = 0x2C // ','
-                        writeIdx += 1
-                    }
-                    buffer[writeIdx] = byte
-                    writeIdx += 1
-                    digitOffset += 1
-                }
-            } else {
-                buffer[writeIdx] = 0x30 // '0'
-                writeIdx += 1
-            }
-
-            buffer[writeIdx] = 0x2E // '.'
-            writeIdx += 1
-
-            var fracWritten = 0
-            for byte in fracSlice {
-                if fracWritten >= fractionDigits { break }
-                buffer[writeIdx] = byte
-                writeIdx += 1
-                fracWritten += 1
-            }
-            while fracWritten < fractionDigits {
-                buffer[writeIdx] = 0x30 // '0'
-                writeIdx += 1
-                fracWritten += 1
-            }
-
-            return writeIdx
+        let clamped = max(0, count); if clamped == 0 { return "0" }
+        var tmp = UInt64(clamped), digits = 0; while tmp > 0 { tmp /= 10; digits += 1 }
+        let bytes = digits + (digits - 1) / 3
+        return String(unsafeUninitializedCapacity: bytes) { buf in
+            var rem = UInt64(clamped), w = bytes, grp = 0
+            while rem > 0 { if grp == 3 { w -= 1; buf[w] = 0x2C; grp = 0 }; w -= 1; buf[w] = 0x30 &+ UInt8(rem % 10); rem /= 10; grp += 1 }
+            return bytes
         }
     }
 
     public nonisolated static func formatCacheHitRate(_ rate: Double?) -> String {
-        guard let rate, rate.isFinite else {
-            return "—"
-        }
-        let clampedPct = min(max(rate * 100.0, 0.0), 100.0)
-        return formatPositiveFixedDecimal(clampedPct, fractionDigits: 1, suffix: "%")
+        guard let rate, rate.isFinite else { return "—" }
+        return formatPositiveFixedDecimal(min(max(rate * 100.0, 0.0), 100.0), fractionDigits: 1, suffix: "%")
     }
-
     public nonisolated static func formatSpeedNumber(_ tokPerSec: Double?) -> String {
-        guard let tokPerSec, tokPerSec.isFinite, tokPerSec > 0 else {
-            return "—"
-        }
-        return formatPositiveFixedDecimal(tokPerSec, fractionDigits: 1, suffix: "")
+        guard let t = tokPerSec, t.isFinite, t > 0 else { return "—" }; return formatPositiveFixedDecimal(t, fractionDigits: 1, suffix: "")
     }
-
     public nonisolated static func formatSpeedWithUnit(_ tokPerSec: Double?) -> String {
-        guard let tokPerSec, tokPerSec.isFinite, tokPerSec > 0 else {
-            return "—"
-        }
-        return formatPositiveFixedDecimal(tokPerSec, fractionDigits: 1, suffix: " tok/s")
+        guard let t = tokPerSec, t.isFinite, t > 0 else { return "—" }; return formatPositiveFixedDecimal(t, fractionDigits: 1, suffix: " tok/s")
     }
-
     public nonisolated static func formatLatencyMs(_ ms: Double?) -> String {
-        guard let ms, ms.isFinite, ms >= 0 else {
-            return "—"
-        }
-        if ms < 1_000.0 {
-            return "\(Int(ms.rounded()))ms"
-        }
-        return formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 2, suffix: "s")
+        guard let ms, ms.isFinite, ms >= 0 else { return "—" }
+        return ms < 1_000.0 ? "\(Int(ms.rounded()))ms" : formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 2, suffix: "s")
     }
 
-    // MARK: - CC Switch-Aligned Formatters (Pure Swift, Zero ICU)
-
-    /// CC Switch `formatTokensCompact`: exact grouped integer below `10,000` (`2,805`, `1,811`),
-    /// 3 significant digits with `K` / `M` / `B` at or above `10,000` (`48.2K`, `153K`, `112M`, `1.25B`).
     public nonisolated static func formatCCSwitchTokens(_ count: Int64) -> String {
-        let clamped = max(0, count)
-        if clamped < 10_000 {
-            return formatExactInteger(clamped)
-        }
-        let d = Double(clamped)
-        let units: [(Double, String)] = [
-            (1_000_000_000.0, "B"),
-            (1_000_000.0, "M"),
-            (1_000.0, "K")
-        ]
-        for idx in units.indices {
-            let (scale, suffix) = units[idx]
-            if d >= scale {
-                let raw = d / scale
-                if raw >= 999.5, idx > 0 {
-                    let (bigScale, bigSuffix) = units[idx - 1]
-                    return formatThreeSigFigs(d / bigScale) + bigSuffix
-                }
-                return formatThreeSigFigs(raw) + suffix
-            }
+        let clamped = max(0, count); if clamped < 10_000 { return formatExactInteger(clamped) }
+        let d = Double(clamped), units: [(Double, String)] = [(1_000_000_000.0, "B"), (1_000_000.0, "M"), (1_000.0, "K")]
+        for i in units.indices where d >= units[i].0 {
+            let raw = d / units[i].0
+            if raw >= 999.5, i > 0 { return formatThreeSigFigs(d / units[i - 1].0) + units[i - 1].1 }
+            return formatThreeSigFigs(raw) + units[i].1
         }
         return formatExactInteger(clamped)
     }
 
     private nonisolated static func formatThreeSigFigs(_ value: Double) -> String {
-        let v = max(0.0, value)
-        if v >= 99.95 {
-            return "\(Int64(v.rounded(.toNearestOrEven)))"
-        }
-        if v >= 9.995 {
-            let raw = formatPositiveFixedDecimal(v, fractionDigits: 1, suffix: "")
-            return trimTrailingDecimalZeros(raw)
-        }
-        let raw = formatPositiveFixedDecimal(v, fractionDigits: 2, suffix: "")
-        return trimTrailingDecimalZeros(raw)
+        let v = max(0.0, value); if v >= 99.95 { return "\(Int64(v.rounded(.toNearestOrEven)))" }
+        return trimTrailingDecimalZeros(formatPositiveFixedDecimal(v, fractionDigits: v >= 9.995 ? 1 : 2, suffix: ""))
     }
 
     private nonisolated static func trimTrailingDecimalZeros(_ raw: String) -> String {
         guard raw.contains(".") else { return raw }
         var end = raw.endIndex
-        while end > raw.startIndex {
-            let prev = raw.index(before: end)
-            if raw[prev] == "0" {
-                end = prev
-            } else if raw[prev] == "." {
-                end = prev
-                break
-            } else {
-                break
-            }
-        }
+        while end > raw.startIndex { let p = raw.index(before: end); if raw[p] == "0" { end = p } else if raw[p] == "." { end = p; break } else { break } }
         return String(raw[..<end])
     }
 
-    /// CC Switch `formatHitRatePercent`: `98.2%`; values rounding to `100.0` show `100%`.
     public nonisolated static func formatCCSwitchHitRate(_ rate: Double?) -> String {
-        guard let rate, rate.isFinite else {
-            return "—"
-        }
+        guard let rate, rate.isFinite else { return "—" }
         let pct = min(max(rate * 100.0, 0.0), 100.0)
-        if pct >= 99.95 {
-            return "100%"
-        }
-        return formatPositiveFixedDecimal(pct, fractionDigits: 1, suffix: "%")
+        return pct >= 99.95 ? "100%" : formatPositiveFixedDecimal(pct, fractionDigits: 1, suffix: "%")
     }
 
     private nonisolated static let maxSafeIntegerSpeedDouble: Double = Double(Int64.max / 2)
-
-    /// CC Switch estimated throughput: `≈60 tok/s` (`>= 1` integer, `< 1` 1 decimal).
-    /// Overflow-safe: rejects non-finite or extreme values (`>= Int64.max / 2`) without trapping.
-    public nonisolated static func formatCCSwitchEstimatedSpeed(_ tps: Double?) -> String {
-        guard let tps, tps.isFinite, tps > 0, tps < maxSafeIntegerSpeedDouble else {
-            return "—"
-        }
-        if tps >= 1.0 {
-            let rounded = Int64(tps.rounded(.toNearestOrEven))
-            return "≈\(formatExactInteger(rounded)) tok/s"
-        }
-        if tps < 0.05 {
-            return "≈<0.1 tok/s"
-        }
-        return "≈" + formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: " tok/s")
+    private nonisolated static func formatThroughput(_ tps: Double?, prefix: String, unit: String) -> String {
+        guard let tps, tps.isFinite, tps > 0, tps < maxSafeIntegerSpeedDouble else { return "—" }
+        if tps >= 1.0 { return "\(prefix)\(formatExactInteger(Int64(tps.rounded(.toNearestOrEven))))\(unit)" }
+        return tps < 0.05 ? "\(prefix)<0.1\(unit)" : "\(prefix)\(formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: ""))\(unit)"
     }
 
-    /// CC Switch estimated latency/first-token in seconds: `≈8.5s`, `≈30.4s`.
-    public nonisolated static func formatCCSwitchSeconds(_ ms: Double?) -> String {
-        guard let ms, ms.isFinite, ms >= 0 else {
-            return "—"
-        }
-        return "≈" + formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 1, suffix: "s")
-    }
+    public nonisolated static func formatCCSwitchEstimatedSpeed(_ tps: Double?) -> String { formatThroughput(tps, prefix: "≈", unit: " tok/s") }
+    public nonisolated static func formatExactSpeedInteger(_ tps: Double?) -> String { formatThroughput(tps, prefix: "", unit: " tok/s") }
+    public nonisolated static func formatBufferedE2ESpeed(_ tps: Double?, suffix: String = "E2E") -> String { formatThroughput(tps, prefix: "", unit: "/s \(suffix)") }
+    public nonisolated static func formatCCSwitchSeconds(_ ms: Double?) -> String { guard let ms, ms.isFinite, ms >= 0 else { return "—" }; return "≈" + formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 1, suffix: "s") }
+    public nonisolated static func formatExactSeconds(_ ms: Double?) -> String { guard let ms, ms.isFinite, ms >= 0 else { return "—" }; return formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 1, suffix: "s") }
 
-    /// Exact native protobuf duration in seconds (zero fake `≈`): `5.0s`, `43.2s`.
-    public nonisolated static func formatExactSeconds(_ ms: Double?) -> String {
-        guard let ms, ms.isFinite, ms >= 0 else {
-            return "—"
-        }
-        return formatPositiveFixedDecimal(ms / 1_000.0, fractionDigits: 1, suffix: "s")
-    }
-
-    /// Compact exact throughput without `≈`: `145 tok/s` (`>= 1` integer, `< 1` 1 decimal).
-    /// Overflow-safe: rejects `>= Int64.max / 2` without trapping.
-    public nonisolated static func formatExactSpeedInteger(_ tps: Double?) -> String {
-        guard let tps, tps.isFinite, tps > 0, tps < maxSafeIntegerSpeedDouble else {
-            return "—"
-        }
-        if tps >= 1.0 {
-            let rounded = Int64(tps.rounded(.toNearestOrEven))
-            return "\(formatExactInteger(rounded)) tok/s"
-        }
-        if tps < 0.05 {
-            return "<0.1 tok/s"
-        }
-        return formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: " tok/s")
-    }
-
-    /// Compact conserved E2E fallback throughput with localized suffix (`29/s 含首字` / `29/s E2E`).
-    /// Uses compact `/s` unit so the semantic badge never truncates in narrow table columns.
-    public nonisolated static func formatBufferedE2ESpeed(_ tps: Double?, suffix: String = "E2E") -> String {
-        guard let tps, tps.isFinite, tps > 0, tps < maxSafeIntegerSpeedDouble else {
-            return "—"
-        }
-        if tps >= 1.0 {
-            let rounded = Int64(tps.rounded(.toNearestOrEven))
-            return "\(formatExactInteger(rounded))/s \(suffix)"
-        }
-        if tps < 0.05 {
-            return "<0.1/s \(suffix)"
-        }
-        return formatPositiveFixedDecimal(tps, fractionDigits: 1, suffix: "/s ") + suffix
-    }
-
-    /// H-PATE v2 Scheme A primary request-row speed text (zero blank holes on native-timed rows).
     public nonisolated static func formatPrimaryRequestSpeed(_ record: UsageRequestRecord, l10n: L10n? = nil) -> String {
         switch record.speedMeasurementKind {
-        case .exactDecode:
-            return formatExactSpeedInteger(record.decodeTokensPerSecond)
-        case .bufferedE2E:
-            let suffix = l10n?.usageSpeedBufferedSuffix ?? "E2E"
-            return formatBufferedE2ESpeed(record.e2eTokensPerSecond, suffix: suffix)
-        case .unmeasured:
-            return "—"
+        case .exactDecode: formatExactSpeedInteger(record.decodeTokensPerSecond)
+        case .bufferedE2E: formatBufferedE2ESpeed(record.e2eTokensPerSecond, suffix: l10n?.usageSpeedBufferedSuffix ?? "E2E")
+        case .unmeasured: "—"
         }
     }
 
-    /// H-PATE v2 primary model-row speed text: pure weighted decode speed, falling back to conserved E2E only
-    /// when every turn for the model was server-buffered or stalled.
-    public nonisolated static func formatModelPrimarySpeed(_ model: ModelUsageSummary, l10n: L10n? = nil) -> String {
-        if let decode = model.decodeTokensPerSecond {
-            return formatExactSpeedInteger(decode)
-        }
-        if let e2e = model.e2eTokensPerSecond {
-            let suffix = l10n?.usageSpeedBufferedSuffix ?? "E2E"
-            return formatBufferedE2ESpeed(e2e, suffix: suffix)
-        }
-        return "—"
-    }
-
-    /// Tooltip explaining the exact physical basis of a request row's displayed speed.
     public nonisolated static func speedTooltip(for record: UsageRequestRecord, l10n: L10n) -> String {
         switch record.speedMeasurementKind {
-        case .exactDecode:
-            return l10n.usageSpeedTooltipExactDecode
-        case .bufferedE2E:
-            return l10n.usageSpeedTooltipBufferedE2E(record.speedExclusionReason)
-        case .unmeasured:
-            if let reason = record.speedExclusionReason {
-                return l10n.usageSpeedExclusionDetail(reason, hasE2EFallback: false)
-            }
-            return l10n.usageSpeedExclusionDetail(.noNativeTiming, hasE2EFallback: false)
+        case .exactDecode: l10n.usageSpeedTooltipExactDecode
+        case .bufferedE2E: l10n.usageSpeedTooltipBufferedE2E(record.speedExclusionReason)
+        case .unmeasured: l10n.usageSpeedExclusionDetail(record.speedExclusionReason ?? .noNativeTiming, hasE2EFallback: false)
         }
     }
 
-    /// CC Switch `hitRateAxisFloor`: zooms the cache-hit-rate Y-axis floor to 5% increments
-    /// when all data points sit well above 50% so 95%–99% variance remains readable.
-    public nonisolated static func hitRateAxisFloor(_ rates: [Double?]) -> Double {
-        var minRate: Double?
-        for rate in rates {
-            guard let r = rate, r.isFinite else { continue }
-            if let current = minRate {
-                if r < current { minRate = r }
-            } else {
-                minRate = r
-            }
-        }
-        guard let minVal = minRate else { return 0.0 }
-        let padded = minVal - max((1.0 - minVal) / 2.0, 0.02)
-        let stepped = floor(padded * 20.0 + 1e-9) / 20.0
-        return stepped < 0.5 ? 0.0 : min(stepped, 0.95)
+    public nonisolated static func formatSignedCostUSD(_ value: Decimal?, hasPricedData: Bool, includeNegativeSign: Bool = true) -> String {
+        guard hasPricedData, let value, !value.isNaN else { return "—" }
+        if value == .zero { return "$0" }
+        let isNeg = value < .zero, mag = formatCostUSD(isNeg ? -value : value)
+        return (isNeg && includeNegativeSign) ? "-\(mag)" : mag
     }
-
-    // MARK: - Usage P1 FinOps, Scatter & Session Formatters (Pure Swift, Zero ICU)
-
-    /// Formats a signed USD amount for FinOps & workspace columns.
-    /// Fails closed to `"—"` when `hasPricedData == false` or `value` is `nil`/NaN.
-    public nonisolated static func formatSignedCostUSD(
-        _ value: Decimal?,
-        hasPricedData: Bool,
-        includeNegativeSign: Bool = true
-    ) -> String {
-        guard hasPricedData, let value, !value.isNaN else {
-            return "—"
-        }
-        if value == .zero {
-            return "$0"
-        }
-        let isNegative = value < .zero
-        let magnitude = isNegative ? -value : value
-        let formattedMag = formatCostUSD(magnitude)
-        if isNegative && includeNegativeSign {
-            return "-\(formattedMag)"
-        }
-        return formattedMag
-    }
-
-    /// Formats a non-negative USD cost that shows `"$0"` when zero and `"—"` when unpriced.
     public nonisolated static func formatCompactDollarOrZero(_ value: Decimal, hasPricedData: Bool) -> String {
-        guard hasPricedData, !value.isNaN else {
-            return "—"
-        }
-        if value <= .zero {
-            return "$0"
-        }
-        return formatCostUSD(value)
+        guard hasPricedData, !value.isNaN else { return "—" }; return value <= .zero ? "$0" : formatCostUSD(value)
     }
-
-    /// Formats a session subagent amplification ratio (`2.4×`), or `"—"` when unavailable.
     public nonisolated static func formatAmplification(_ ratio: Double?) -> String {
-        guard let ratio, ratio.isFinite, ratio > 0 else {
-            return "—"
-        }
-        return formatPositiveFixedDecimal(ratio, fractionDigits: 1, suffix: "×")
+        guard let ratio, ratio.isFinite, ratio > 0 else { return "—" }; return formatPositiveFixedDecimal(ratio, fractionDigits: 1, suffix: "×")
     }
-
-    /// Formats a ratio `0.0...1.0` as an integer percentage (`31%`, `6%`), or `"—"` when nil.
     public nonisolated static func formatWholePercent(_ ratio: Double?) -> String {
-        guard let ratio, ratio.isFinite else {
-            return "—"
-        }
-        let pct = Int64(min(max(ratio * 100.0, 0.0), 100.0).rounded(.toNearestOrEven))
-        return "\(pct)%"
+        guard let ratio, ratio.isFinite else { return "—" }; return "\(Int64(min(max(ratio * 100.0, 0.0), 100.0).rounded(.toNearestOrEven)))%"
     }
-
-    /// Formats a decade power of 10 token tick (`10K`, `100K`, `1M`, `10M`).
     public nonisolated static func formatLogTokenTick(_ power10: Int) -> String {
-        switch power10 {
-        case ..<0: return "0"
-        case 0: return "1"
-        case 1: return "10"
-        case 2: return "100"
-        case 3: return "1K"
-        case 4: return "10K"
-        case 5: return "100K"
-        case 6: return "1M"
-        case 7: return "10M"
-        case 8: return "100M"
-        case 9: return "1B"
-        default: return "10^\(power10)"
-        }
+        switch power10 { case ..<0: "0"; case 0: "1"; case 1: "10"; case 2: "100"; case 3: "1K"; case 4: "10K"; case 5: "100K"; case 6: "1M"; case 7: "10M"; case 8: "100M"; case 9: "1B"; default: "10^\(power10)" }
     }
-
-    /// Formats a decade power of 10 USD tick (`$0.001`, `$0.01`, `$0.1`, `$1`, `$10`).
     public nonisolated static func formatLogDollarTick(_ power10: Int) -> String {
-        switch power10 {
-        case -4: return "$0.0001"
-        case -3: return "$0.001"
-        case -2: return "$0.01"
-        case -1: return "$0.1"
-        case 0: return "$1"
-        case 1: return "$10"
-        case 2: return "$100"
-        case 3: return "$1K"
-        case 4: return "$10K"
-        default:
-            if power10 < -4 { return "<$0.0001" }
-            return "$10^\(power10)"
-        }
+        switch power10 { case -4: "$0.0001"; case -3: "$0.001"; case -2: "$0.01"; case -1: "$0.1"; case 0: "$1"; case 1: "$10"; case 2: "$100"; case 3: "$1K"; case 4: "$10K"; default: power10 < -4 ? "<$0.0001" : "$10^\(power10)" }
     }
-
-    /// Formats an iso-cost reference label such as `"$0.1/1M"`, `"$3/1M"`, `"$100/1M"`.
     public nonisolated static func formatIsoCostLabel(_ ratePerMillion: Double) -> String {
-        if ratePerMillion < 1.0 {
-            return "$" + formatPositiveFixedDecimal(ratePerMillion, fractionDigits: 1, suffix: "/1M")
-        }
-        let rounded = Int64(ratePerMillion.rounded(.toNearestOrEven))
-        return "$\(rounded)/1M"
+        ratePerMillion < 1.0 ? "$" + formatPositiveFixedDecimal(ratePerMillion, fractionDigits: 1, suffix: "/1M") : "$\(Int64(ratePerMillion.rounded(.toNearestOrEven)))/1M"
     }
-
-    /// Formats a blended $/1M rate for the scatter readout bar (`$2.84/1M`).
     public nonisolated static func formatBlendedRatePerMillion(_ usdPerMillion: Double?) -> String {
-        guard let rate = usdPerMillion, rate.isFinite, rate >= 0 else {
-            return "—"
-        }
-        if rate == 0 { return "$0/1M" }
-        if rate < 0.1 {
-            return "$" + formatPositiveFixedDecimal(rate, fractionDigits: 2, suffix: "/1M")
-        }
-        if rate < 10.0 {
-            return "$" + formatPositiveFixedDecimal(rate, fractionDigits: 2, suffix: "/1M")
-        }
-        return "$" + formatPositiveFixedDecimal(rate, fractionDigits: 1, suffix: "/1M")
+        guard let r = usdPerMillion, r.isFinite, r >= 0 else { return "—" }; return r == 0 ? "$0/1M" : "$" + formatPositiveFixedDecimal(r, fractionDigits: r < 10.0 ? 2 : 1, suffix: "/1M")
     }
-
-    /// Formats relative session recency (`2 小时前` / `2h ago`) without ICU formatters.
-    public nonisolated static func formatRelativeSessionTime(
-        _ date: Date?,
-        referenceDate: Date,
-        l10n: L10n
-    ) -> String {
+    private nonisolated static func formatRelativeSessionTime(_ date: Date?, referenceDate: Date, l10n: L10n) -> String {
         guard let date else { return "—" }
-        let delta = max(0, referenceDate.timeIntervalSince(date))
-        let minutes = Int(delta / 60)
-        if minutes < 1 { return l10n.usageRelativeJustNow }
-        if minutes < 60 { return l10n.usageRelativeMinutesAgo(minutes) }
-        let hours = minutes / 60
-        if hours < 24 { return l10n.usageRelativeHoursAgo(hours) }
-        return l10n.usageRelativeDaysAgo(hours / 24)
+        let m = Int(max(0, referenceDate.timeIntervalSince(date)) / 60)
+        if m < 1 { return l10n.usageRelativeJustNow }; if m < 60 { return l10n.usageRelativeMinutesAgo(m) }
+        let h = m / 60; return h < 24 ? l10n.usageRelativeHoursAgo(h) : l10n.usageRelativeDaysAgo(h / 24)
     }
 
-    /// Pure-Swift zero-ObjC / zero-ICU positive fixed-decimal formatter (1 or 2 fractional digits).
-    /// Matches POSIX `printf` `.toNearestOrEven` rounding with inline SmallString storage.
-    private nonisolated static func formatPositiveFixedDecimal(
-        _ value: Double,
-        fractionDigits: Int,
-        suffix: StaticString
-    ) -> String {
-        let clamped = max(0.0, value)
-        let scale: Double = fractionDigits == 1 ? 10.0 : 100.0
-        let scaledDouble = (clamped * scale).rounded(.toNearestOrEven)
-        guard scaledDouble.isFinite, scaledDouble < Double(UInt64.max / 2) else {
+    private nonisolated static func formatPositiveFixedDecimal(_ value: Double, fractionDigits: Int, suffix: StaticString) -> String {
+        let clamped = max(0.0, value), scale: Double = fractionDigits == 1 ? 10.0 : 100.0
+        let scaledD = (clamped * scale).rounded(.toNearestOrEven)
+        guard scaledD.isFinite, scaledD < Double(UInt64.max / 2) else {
             return String(format: fractionDigits == 1 ? "%.1f%s" : "%.2f%s", locale: posixLocale, clamped, suffix.utf8Start)
         }
-        let scaledInt = UInt64(scaledDouble)
-        let divisor: UInt64 = fractionDigits == 1 ? 10 : 100
-        let intPart = scaledInt / divisor
-        let fracPart = scaledInt % divisor
-
-        var intDigits = 1
-        var tmp = intPart / 10
-        while tmp > 0 {
-            intDigits += 1
-            tmp /= 10
-        }
-
-        let suffixCount = suffix.utf8CodeUnitCount
-        let totalBytes = intDigits + 1 + fractionDigits + suffixCount
-        return String(unsafeUninitializedCapacity: totalBytes) { buf in
-            var remaining = intPart
-            var writeIdx = intDigits
-            repeat {
-                writeIdx -= 1
-                buf[writeIdx] = 0x30 &+ UInt8(remaining % 10)
-                remaining /= 10
-            } while remaining > 0
-
-            var cursor = intDigits
-            buf[cursor] = 0x2E // '.'
-            cursor += 1
-
-            if fractionDigits == 1 {
-                buf[cursor] = 0x30 &+ UInt8(fracPart)
-                cursor += 1
-            } else {
-                buf[cursor] = 0x30 &+ UInt8(fracPart / 10)
-                buf[cursor + 1] = 0x30 &+ UInt8(fracPart % 10)
-                cursor += 2
-            }
-
-            if suffixCount > 0 {
-                let start = suffix.utf8Start
-                for i in 0..<suffixCount {
-                    buf[cursor + i] = start[i]
-                }
-                cursor += suffixCount
-            }
-            return cursor
+        let scaledI = UInt64(scaledD), div: UInt64 = fractionDigits == 1 ? 10 : 100, intP = scaledI / div, fracP = scaledI % div
+        var intDigits = 1, tmp = intP / 10; while tmp > 0 { intDigits += 1; tmp /= 10 }
+        let sc = suffix.utf8CodeUnitCount
+        return String(unsafeUninitializedCapacity: intDigits + 1 + fractionDigits + sc) { buf in
+            var rem = intP, w = intDigits; repeat { w -= 1; buf[w] = 0x30 &+ UInt8(rem % 10); rem /= 10 } while rem > 0
+            var c = intDigits; buf[c] = 0x2E; c += 1
+            if fractionDigits == 1 { buf[c] = 0x30 &+ UInt8(fracP); c += 1 }
+            else { buf[c] = 0x30 &+ UInt8(fracP / 10); buf[c + 1] = 0x30 &+ UInt8(fracP % 10); c += 2 }
+            if sc > 0 { let s = suffix.utf8Start; for i in 0..<sc { buf[c + i] = s[i] }; c += sc }
+            return c
         }
     }
 
-    private nonisolated static let minSafePosixEpochSeconds: Double = -62_135_596_800.0 // 0001-01-01T00:00:00Z
-    private nonisolated static let maxSafePosixEpochSeconds: Double = 253_402_300_799.0 // 9999-12-31T23:59:59Z
+    private nonisolated static let minSafePosixEpochSeconds: Double = -62_135_596_800.0
+    private nonisolated static let maxSafePosixEpochSeconds: Double = 253_402_300_799.0
 
-    /// Extracts local POSIX `(tm_year, tm_yday)` once per reference date for zero-ICU row time formatting.
+    private nonisolated static func localTm(for date: Date) -> tm? {
+        let floored = floor(date.timeIntervalSince1970)
+        guard floored.isFinite, floored >= minSafePosixEpochSeconds, floored <= maxSafePosixEpochSeconds else { return nil }
+        var epochSec = time_t(floored), local = tm(); return localtime_r(&epochSec, &local) != nil ? local : nil
+    }
     public nonisolated static func localYearAndDay(for date: Date) -> (year: Int32, yearDay: Int32) {
-        let floored = floor(date.timeIntervalSince1970)
-        guard floored.isFinite,
-              floored >= minSafePosixEpochSeconds,
-              floored <= maxSafePosixEpochSeconds else {
-            return (70, 0)
-        }
-        var epochSec = time_t(floored)
-        var localTm = tm()
-        guard localtime_r(&epochSec, &localTm) != nil else {
-            return (70, 0)
-        }
-        return (localTm.tm_year, localTm.tm_yday)
+        localTm(for: date).map { ($0.tm_year, $0.tm_yday) } ?? (70, 0)
     }
 
-    /// Pure-POSIX zero-ICU local row timestamp (`HH:mm:ss` when same local calendar day, else `MM-dd HH:mm`).
-    /// Eliminates `Calendar.current` CFCalendar locks during NSTableView reloads and 120fps scrolling.
-    public nonisolated static func formatLocalRequestRowTime(
-        _ date: Date?,
-        referenceYear: Int32,
-        referenceYearDay: Int32
-    ) -> String {
-        guard let date else { return "—" }
-        let floored = floor(date.timeIntervalSince1970)
-        guard floored.isFinite,
-              floored >= minSafePosixEpochSeconds,
-              floored <= maxSafePosixEpochSeconds else {
-            return "—"
-        }
-        var epochSec = time_t(floored)
-        var localTm = tm()
-        guard localtime_r(&epochSec, &localTm) != nil else {
-            return "—"
-        }
-        let sameDay = localTm.tm_year == referenceYear && localTm.tm_yday == referenceYearDay
-        let hh = clampTwoDigits(Int(localTm.tm_hour))
-        let mm = clampTwoDigits(Int(localTm.tm_min))
-
+    private nonisolated static func formatCompactRowTimestamp(sameDay: Bool, month: Int, day: Int, hour: Int, minute: Int, second: Int) -> String {
+        let hh = clampTwoDigits(hour), mm = clampTwoDigits(minute)
         if sameDay {
-            let ss = clampTwoDigits(Int(localTm.tm_sec))
-            return String(unsafeUninitializedCapacity: 8) { buf in
-                writeTwoDigits(hh, into: buf, at: 0)
-                buf[2] = 0x3A // ':'
-                writeTwoDigits(mm, into: buf, at: 3)
-                buf[5] = 0x3A // ':'
-                writeTwoDigits(ss, into: buf, at: 6)
-                return 8
-            }
-        } else {
-            let mo = clampTwoDigits(Int(localTm.tm_mon) + 1)
-            let dd = clampTwoDigits(Int(localTm.tm_mday))
-            return String(unsafeUninitializedCapacity: 11) { buf in
-                writeTwoDigits(mo, into: buf, at: 0)
-                buf[2] = 0x2D // '-'
-                writeTwoDigits(dd, into: buf, at: 3)
-                buf[5] = 0x20 // ' '
-                writeTwoDigits(hh, into: buf, at: 6)
-                buf[8] = 0x3A // ':'
-                writeTwoDigits(mm, into: buf, at: 9)
-                return 11
-            }
+            let ss = clampTwoDigits(second)
+            return String(unsafeUninitializedCapacity: 8) { b in writeTwoDigits(hh, into: b, at: 0); b[2] = 0x3A; writeTwoDigits(mm, into: b, at: 3); b[5] = 0x3A; writeTwoDigits(ss, into: b, at: 6); return 8 }
         }
+        let mo = clampTwoDigits(month), dd = clampTwoDigits(day)
+        return String(unsafeUninitializedCapacity: 11) { b in writeTwoDigits(mo, into: b, at: 0); b[2] = 0x2D; writeTwoDigits(dd, into: b, at: 3); b[5] = 0x20; writeTwoDigits(hh, into: b, at: 6); b[8] = 0x3A; writeTwoDigits(mm, into: b, at: 9); return 11 }
     }
 
-    public nonisolated static func formatDetailedCostUSD(_ cost: Decimal?) -> String {
-        guard let cost, !cost.isNaN else {
-            return "—"
-        }
-        if cost <= .zero {
-            return "$0.0000"
-        }
-        if cost < usdSubTenthMilliThreshold {
-            return "<$0.0001"
-        }
-        var source = cost
-        var rounded = Decimal()
-        NSDecimalRound(&rounded, &source, 4, .bankers)
-        return formatGroupedDecimalUSD(rounded, fractionDigits: 4)
+    public nonisolated static func formatLocalRequestRowTime(_ date: Date?, referenceYear: Int32, referenceYearDay: Int32) -> String {
+        guard let date, let t = localTm(for: date) else { return "—" }
+        return formatCompactRowTimestamp(sameDay: t.tm_year == referenceYear && t.tm_yday == referenceYearDay, month: Int(t.tm_mon) + 1, day: Int(t.tm_mday), hour: Int(t.tm_hour), minute: Int(t.tm_min), second: Int(t.tm_sec))
     }
 
-    /// Pure-Swift zero-ICU compact row timestamp (`HH:mm:ss` when same local calendar day as `referenceDate`,
-    /// otherwise `MM-dd HH:mm`). Zero ICU formatter allocations.
-    public nonisolated static func formatRequestRowTime(
-        _ date: Date?,
-        referenceDate: Date,
-        calendar: Calendar = .current
-    ) -> String {
+    public nonisolated static func formatRequestRowTime(_ date: Date?, referenceDate: Date, calendar: Calendar = .current) -> String {
         guard let date else { return "—" }
-        let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let refComps = calendar.dateComponents([.year, .month, .day], from: referenceDate)
-        let sameDay = comps.year == refComps.year && comps.month == refComps.month && comps.day == refComps.day
-        let hh = clampTwoDigits(comps.hour ?? 0)
-        let mm = clampTwoDigits(comps.minute ?? 0)
-
-        if sameDay {
-            let ss = clampTwoDigits(comps.second ?? 0)
-            return String(unsafeUninitializedCapacity: 8) { buf in
-                writeTwoDigits(hh, into: buf, at: 0)
-                buf[2] = 0x3A // ':'
-                writeTwoDigits(mm, into: buf, at: 3)
-                buf[5] = 0x3A // ':'
-                writeTwoDigits(ss, into: buf, at: 6)
-                return 8
-            }
-        } else {
-            let mo = clampTwoDigits(comps.month ?? 1)
-            let dd = clampTwoDigits(comps.day ?? 1)
-            return String(unsafeUninitializedCapacity: 11) { buf in
-                writeTwoDigits(mo, into: buf, at: 0)
-                buf[2] = 0x2D // '-'
-                writeTwoDigits(dd, into: buf, at: 3)
-                buf[5] = 0x20 // ' '
-                writeTwoDigits(hh, into: buf, at: 6)
-                buf[8] = 0x3A // ':'
-                writeTwoDigits(mm, into: buf, at: 9)
-                return 11
-            }
-        }
+        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
+        let r = calendar.dateComponents([.year, .month, .day], from: referenceDate)
+        return formatCompactRowTimestamp(sameDay: c.year == r.year && c.month == r.month && c.day == r.day, month: c.month ?? 1, day: c.day ?? 1, hour: c.hour ?? 0, minute: c.minute ?? 0, second: c.second ?? 0)
     }
 
-    /// Pure-Swift zero-ICU full local timestamp (`yyyy-MM-dd HH:mm:ss`). Zero ICU formatter allocations.
-    public nonisolated static func formatRequestFullTime(
-        _ date: Date?,
-        calendar: Calendar = .current
-    ) -> String {
+    public nonisolated static func formatRequestFullTime(_ date: Date?, calendar: Calendar = .current) -> String {
         guard let date else { return "—" }
-        let comps = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date)
-        let year = min(max(0, comps.year ?? 1970), 9999)
-        let mo = clampTwoDigits(comps.month ?? 1)
-        let dd = clampTwoDigits(comps.day ?? 1)
-        let hh = clampTwoDigits(comps.hour ?? 0)
-        let mm = clampTwoDigits(comps.minute ?? 0)
-        let ss = clampTwoDigits(comps.second ?? 0)
-        return String(unsafeUninitializedCapacity: 19) { buf in
-            buf[0] = 0x30 &+ UInt8((year / 1000) % 10)
-            buf[1] = 0x30 &+ UInt8((year / 100) % 10)
-            buf[2] = 0x30 &+ UInt8((year / 10) % 10)
-            buf[3] = 0x30 &+ UInt8(year % 10)
-            buf[4] = 0x2D // '-'
-            writeTwoDigits(mo, into: buf, at: 5)
-            buf[7] = 0x2D // '-'
-            writeTwoDigits(dd, into: buf, at: 8)
-            buf[10] = 0x20 // ' '
-            writeTwoDigits(hh, into: buf, at: 11)
-            buf[13] = 0x3A // ':'
-            writeTwoDigits(mm, into: buf, at: 14)
-            buf[16] = 0x3A // ':'
-            writeTwoDigits(ss, into: buf, at: 17)
-            return 19
+        let c = calendar.dateComponents([.year, .month, .day, .hour, .minute, .second], from: date), y = min(max(0, c.year ?? 1970), 9999)
+        return String(unsafeUninitializedCapacity: 19) { b in
+            b[0] = 0x30 &+ UInt8((y / 1000) % 10); b[1] = 0x30 &+ UInt8((y / 100) % 10); b[2] = 0x30 &+ UInt8((y / 10) % 10); b[3] = 0x30 &+ UInt8(y % 10)
+            b[4] = 0x2D; writeTwoDigits(clampTwoDigits(c.month ?? 1), into: b, at: 5); b[7] = 0x2D; writeTwoDigits(clampTwoDigits(c.day ?? 1), into: b, at: 8)
+            b[10] = 0x20; writeTwoDigits(clampTwoDigits(c.hour ?? 0), into: b, at: 11); b[13] = 0x3A; writeTwoDigits(clampTwoDigits(c.minute ?? 0), into: b, at: 14)
+            b[16] = 0x3A; writeTwoDigits(clampTwoDigits(c.second ?? 0), into: b, at: 17); return 19
         }
     }
 
-    public nonisolated static func formatRequestSummaryText(_ record: UsageRequestRecord) -> String {
-        let time = formatRequestFullTime(record.timestamp)
-        let speed = formatPrimaryRequestSpeed(record)
-        let ttft = formatLatencyMs(record.ttftMs.map(Double.init))
-        let tokens = formatExactInteger(record.totalTokens)
-        let cost = formatDetailedCostUSD(record.totalCostUSD)
-        return "\(time) | \(record.displayName) (#\(record.turnKey.stepIndex)) | \(speed) | TTFT \(ttft) | Tokens \(tokens) (in \(formatExactInteger(record.inputTokens)) / out \(formatExactInteger(record.outputTokens)) / cacheR \(formatExactInteger(record.cacheReadTokens))) | Cost \(cost)"
+    private nonisolated static func formatCompactUTCDateStamp(_ date: Date) -> String {
+        let iso = UsageExporter.formatISO8601UTC(date); return iso.count >= 10 ? iso.prefix(10).replacingOccurrences(of: "-", with: "") : "export"
     }
-
-    public nonisolated static func formatRequestJSON(_ record: UsageRequestRecord) -> String {
-        let timestampJSON: String = record.timestamp.map { "\"\(UsageExporter.formatISO8601UTC($0))\"" } ?? "null"
-        let decodeStr = record.decodeTokensPerSecond
-            .flatMap { $0.isFinite ? String(format: "%.2f", locale: posixLocale, $0) : nil } ?? "null"
-        let e2eStr = record.e2eTokensPerSecond
-            .flatMap { $0.isFinite ? String(format: "%.2f", locale: posixLocale, $0) : nil } ?? "null"
-        let exclusionStr = record.speedExclusionReason.map { "\"\($0.rawValue)\"" } ?? "null"
-        let ttftStr = record.ttftMs.map(String.init) ?? "null"
-        let streamStr = record.streamingMs.map(String.init) ?? "null"
-        let totalDurStr = record.totalDurationMs.map(String.init) ?? "null"
-        let thinkingStr = record.thinkingTokens.map(String.init) ?? "null"
-        let costStr: String = {
-            guard var usd = record.totalCostUSD, !usd.isNaN else { return "null" }
-            return NSDecimalString(&usd, nil)
-        }()
-        let responseStr = record.responseID.map { "\"\(escapeJSONString($0))\"" } ?? "null"
-        return """
-        {
-          "conversationID": "\(escapeJSONString(record.turnKey.conversationID))",
-          "stepIndex": \(record.turnKey.stepIndex),
-          "responseID": \(responseStr),
-          "timestamp": \(timestampJSON),
-          "model": "\(escapeJSONString(record.rawModelID))",
-          "displayName": "\(escapeJSONString(record.displayName))",
-          "source": "\(record.source.rawValue)",
-          "inputTokens": \(record.inputTokens),
-          "outputTokens": \(record.outputTokens),
-          "thinkingTokens": \(thinkingStr),
-          "cacheReadTokens": \(record.cacheReadTokens),
-          "cacheWriteTokens": \(record.cacheWriteTokens),
-          "totalTokens": \(record.totalTokens),
-          "decodeTokensPerSecond": \(decodeStr),
-          "e2eTokensPerSecond": \(e2eStr),
-          "speedMeasurementKind": "\(record.speedMeasurementKind.rawValue)",
-          "speedExclusionReason": \(exclusionStr),
-          "ttftMs": \(ttftStr),
-          "streamingMs": \(streamStr),
-          "totalDurationMs": \(totalDurStr),
-          "totalCostUSD": \(costStr)
-        }
-        """
-    }
-
-    private nonisolated static func clampTwoDigits(_ value: Int) -> UInt8 {
-        UInt8(min(max(0, value), 99))
-    }
-
-    private nonisolated static func writeTwoDigits(
-        _ value: UInt8,
-        into buffer: UnsafeMutableBufferPointer<UInt8>,
-        at index: Int
-    ) {
-        buffer[index] = 0x30 &+ (value / 10)
-        buffer[index + 1] = 0x30 &+ (value % 10)
-    }
-
-    private nonisolated static func escapeJSONString(_ raw: String) -> String {
-        var out = ""
-        out.reserveCapacity(raw.count)
-        for ch in raw {
-            switch ch {
-            case "\\": out.append("\\\\")
-            case "\"": out.append("\\\"")
-            case "\n": out.append("\\n")
-            case "\r": out.append("\\r")
-            case "\t": out.append("\\t")
-            default: out.append(ch)
-            }
-        }
-        return out
-    }
+    private nonisolated static func clampTwoDigits(_ value: Int) -> UInt8 { UInt8(min(max(0, value), 99)) }
+    private nonisolated static func writeTwoDigits(_ value: UInt8, into b: UnsafeMutableBufferPointer<UInt8>, at i: Int) { b[i] = 0x30 &+ (value / 10); b[i + 1] = 0x30 &+ (value % 10) }
 
     // MARK: - Private Orchestration
 
     private func beginHydration(initialIntent: PendingActivationIntent) {
         activationState = .hydrating(pendingIntent: initialIntent)
-        hydrationTask?.cancel()
-        let referenceDate = effectiveReferenceDate
-        let task = Task { [weak self] in
+        let ref = effectiveReferenceDate
+        setManagedTask(Task { [weak self] in
             guard let self else { return }
-            defer {
-                self.hydrationTask = nil
-                self.setManagedTask(nil, for: .hydration)
-            }
-            let cached = await self.pricingService.loadCachedState(now: referenceDate)
+            defer { self.setManagedTask(nil, for: .hydration) }
+            let cached = await self.pricingService.loadCachedState(now: ref)
             guard !Task.isCancelled else { return }
-            self.completeHydration(
-                catalog: cached.catalog,
-                source: cached.source,
-                isStale: cached.isStale,
-                refreshedAt: cached.lastRefreshedAt
-            )
-        }
-        hydrationTask = task
-        setManagedTask(task, for: .hydration)
+            self.completeHydration(catalog: cached.catalog, source: cached.source, isStale: cached.isStale, refreshedAt: cached.lastRefreshedAt)
+        }, for: .hydration)
     }
 
-    private func completeHydration(
-        catalog hydratedCatalog: PricingCatalog,
-        source: RemotePricingSource?,
-        isStale: Bool,
-        refreshedAt: Date?
-    ) {
+    private func completeHydration(catalog hydratedCatalog: PricingCatalog, source: RemotePricingSource?, isStale: Bool, refreshedAt: Date?) {
         let pendingIntent: PendingActivationIntent
         switch activationState {
-        case .hydrating(let intent):
-            pendingIntent = intent
-        case .dormant:
-            pendingIntent = .automatic
-        case .active:
-            return
+        case .hydrating(let i): pendingIntent = i
+        case .dormant: pendingIntent = .automatic
+        case .active: return
         }
-
-        hydrationTask = nil
-        activationState = .active
-        applyHydratedPricing(
-            catalog: hydratedCatalog,
-            source: source,
-            isStale: isStale,
-            refreshedAt: refreshedAt
-        )
-
+        setManagedTask(nil, for: .hydration); activationState = .active
+        if !pricingMachine.baseline.isRemoteCached {
+            let changed = self.catalog != hydratedCatalog; self.catalog = hydratedCatalog; self.lastPricingRefreshedAt = refreshedAt
+            if let source { _ = pricingMachine.transition(event: .hydratedFromDisk(source: source, isStale: isStale)) }
+            self.pricingTierReport = PricingTierAttemptReport.forHydratedCache(source: source, isStale: isStale)
+            if changed { self.catalogGeneration &+= 1; clearDerivedDataCaches(); if !rawTurns.isEmpty { rebuildPreparedIndexAndApply() } else { bumpRowDataRevision() } }
+            else { bumpRowDataRevision() }
+        }
         switch pendingIntent {
-        case .automatic:
-            requestScan(origin: .automatic)
-            requestAutoPricingRefresh()
-        case .manualRescan:
-            requestScan(origin: .manual)
-        case .manualRefreshPrices:
-            executeManualRefreshPrices()
-        case .manualRescanAndAutoPricing:
-            requestScan(origin: .manual)
-            requestAutoPricingRefresh()
-        case .autoScanAndManualRefreshPrices:
-            requestScan(origin: .automatic)
-            executeManualRefreshPrices()
-        case .manualRescanAndManualRefreshPrices:
-            requestScan(origin: .manual)
-            executeManualRefreshPrices()
+        case .automatic: requestScan(origin: .automatic); requestAutoPricingRefresh()
+        case .manualRescan: requestScan(origin: .manual)
+        case .manualRefreshPrices: executeManualRefreshPrices()
+        case .manualRescanAndAutoPricing: requestScan(origin: .manual); requestAutoPricingRefresh()
+        case .autoScanAndManualRefreshPrices: requestScan(origin: .automatic); executeManualRefreshPrices()
+        case .manualRescanAndManualRefreshPrices: requestScan(origin: .manual); executeManualRefreshPrices()
         }
     }
 
     private func executeManualRefreshPrices() {
-        backoffTask?.cancel()
-        backoffTask = nil
-        setManagedTask(nil, for: .backoff)
-        backoffUntil = nil
-        pricingTriggerOrigin = .manual
-
-        let effect = pricingMachine.transition(event: .forceRefreshRequested)
-        if case .fetchRemote(let force) = effect {
-            launchPricingRefreshTask(force: force)
-        }
-    }
-
-    private func applyHydratedPricing(
-        catalog hydratedCatalog: PricingCatalog,
-        source: RemotePricingSource?,
-        isStale: Bool,
-        refreshedAt: Date?
-    ) {
-        // Never overwrite a newer live refresh if one already succeeded.
-        guard !pricingMachine.baseline.isRemoteCached else { return }
-        let catalogChanged = self.catalog != hydratedCatalog
-        self.catalog = hydratedCatalog
-        self.lastPricingRefreshedAt = refreshedAt
-        if let source {
-            _ = pricingMachine.transition(event: .hydratedFromDisk(source: source, isStale: isStale))
-        }
-        self.pricingTierReport = PricingTierAttemptReport.forHydratedCache(source: source, isStale: isStale)
-        if catalogChanged {
-            self.catalogGeneration &+= 1
-            invalidatePricingDerivedCaches()
-            if !rawTurns.isEmpty {
-                rebuildPreparedIndexAndApply()
-            } else {
-                bumpRowDataRevision()
-            }
-        } else {
-            bumpRowDataRevision()
-        }
+        setManagedTask(nil, for: .backoff); backoffUntil = nil; pricingTriggerOrigin = .manual
+        if case .fetchRemote(let force) = pricingMachine.transition(event: .forceRefreshRequested) { launchPricingRefreshTask(force: force) }
     }
 
     private func reconcileBackoffAndTTL(now: Date) {
-        if let until = backoffUntil, now >= until {
-            backoffTask?.cancel()
-            backoffTask = nil
-            setManagedTask(nil, for: .backoff)
-            backoffUntil = nil
-            _ = pricingMachine.transition(event: .backoffElapsed)
-        }
-        if let lastRefreshed = lastPricingRefreshedAt,
-           now.timeIntervalSince(lastRefreshed) >= pricingService.ttl {
-            _ = pricingMachine.transition(event: .cacheExpired)
-        }
+        if let until = backoffUntil, now >= until { setManagedTask(nil, for: .backoff); backoffUntil = nil; _ = pricingMachine.transition(event: .backoffElapsed) }
+        if let lastRefreshed = lastPricingRefreshedAt, now.timeIntervalSince(lastRefreshed) >= pricingService.ttl { _ = pricingMachine.transition(event: .cacheExpired) }
     }
 
     private func requestScan(origin: UsageTriggerOrigin) {
-        if origin == .manual {
-            scanTriggerOrigin = .manual
-        } else if scanTriggerOrigin == .none {
-            scanTriggerOrigin = .automatic
-        }
-
-        let effect = telemetryMachine.transition(event: .scanRequested)
-        if effect == .startScan {
-            launchScanTask()
-        }
+        if origin == .manual { scanTriggerOrigin = .manual } else if scanTriggerOrigin == .none { scanTriggerOrigin = .automatic }
+        if telemetryMachine.transition(event: .scanRequested) == .startScan { launchScanTask() }
     }
 
     private func requestAutoPricingRefresh() {
         reconcileBackoffAndTTL(now: effectiveReferenceDate)
-        if pricingTriggerOrigin == .none {
-            pricingTriggerOrigin = .automatic
-        }
+        if pricingTriggerOrigin == .none { pricingTriggerOrigin = .automatic }
         let effect = pricingMachine.transition(event: .autoRefreshRequested)
-        if case .fetchRemote(let force) = effect {
-            launchPricingRefreshTask(force: force)
-        } else if pricingTriggerOrigin == .automatic && !pricingMachine.isRefreshing {
-            pricingTriggerOrigin = .none
-        }
+        if case .fetchRemote(let force) = effect { launchPricingRefreshTask(force: force) }
+        else if pricingTriggerOrigin == .automatic && !pricingMachine.isRefreshing { pricingTriggerOrigin = .none }
     }
 
     private func launchScanTask(forcedScope: UsageCollectionScope? = nil) {
-        nextScanTaskID &+= 1
-        if nextScanTaskID == 0 {
-            nextScanTaskID = 1
-        }
-        scanGeneration &+= 1
-        if scanGeneration == 0 {
-            scanGeneration = 1
-        }
-        let gen = scanGeneration
+        _ = Self.nextNonZeroGen(&nextScanTaskID); let gen = Self.nextNonZeroGen(&scanGeneration)
         activeScanTaskID = nextScanTaskID
-        let referenceDate = effectiveReferenceDate
-        let timeoutSeconds = scanTimeoutSeconds
-        let collectorRef = collector
-        let overrideCollect = collectOverride
-        let scanScope: UsageCollectionScope = {
-            if let forcedScope {
-                return forcedScope
-            }
-            if enableIO && rawTurns.isEmpty && lastCollectionResult == nil {
-                return .recentPriority(windowSeconds: Self.coldStartRecentWindowSeconds)
-            }
-            return .full
-        }()
-
-        scanTask?.cancel()
-        let task = Task { [weak self] in
+        let ref = effectiveReferenceDate, timeout = scanTimeoutSeconds, collectorRef = collector, overrideCollect = collectOverride
+        let scope: UsageCollectionScope = forcedScope ?? (enableIO && rawTurns.isEmpty && lastCollectionResult == nil ? .recentPriority(windowSeconds: Self.coldStartRecentWindowSeconds) : .full)
+        setManagedTask(Task { [weak self] in
             guard let self else { return }
-            defer {
-                if self.scanGeneration == gen {
-                    self.scanTask = nil
-                    self.setManagedTask(nil, for: .scan)
-                }
-            }
+            defer { if self.scanGeneration == gen { self.setManagedTask(nil, for: .scan) } }
             do {
-                let result = try await Self.runWithTimeout(
-                    seconds: timeoutSeconds,
-                    timeoutError: .scanTimedOut(seconds: timeoutSeconds)
-                ) {
-                    if let overrideCollect {
-                        return try await overrideCollect(referenceDate)
-                    }
-                    return try await collectorRef.collect(now: referenceDate, scope: scanScope)
+                let result = try await Self.runWithTimeout(seconds: timeout, timeoutError: .scanTimedOut(seconds: timeout)) {
+                    if let overrideCollect { return try await overrideCollect(ref) }
+                    return try await collectorRef.collect(now: ref, scope: scope)
                 }
                 guard self.scanGeneration == gen else { return }
-                guard !Task.isCancelled else {
-                    self.activeScanTaskID = 0
-                    self.scanTriggerOrigin = .none
-                    self.restoreTelemetryStateAfterCancellation()
-                    return
-                }
-                self.handleScanSucceeded(result, completedScope: scanScope)
+                guard !Task.isCancelled else { self.activeScanTaskID = 0; self.scanTriggerOrigin = .none; self.restoreTelemetryStateAfterCancellation(); return }
+                self.handleScanSucceeded(result, completedScope: scope)
             } catch is CancellationError {
                 guard self.scanGeneration == gen else { return }
-                self.activeScanTaskID = 0
-                self.scanTriggerOrigin = .none
-                self.restoreTelemetryStateAfterCancellation()
+                self.activeScanTaskID = 0; self.scanTriggerOrigin = .none; self.restoreTelemetryStateAfterCancellation()
             } catch {
                 guard self.scanGeneration == gen else { return }
-                if Task.isCancelled {
-                    self.activeScanTaskID = 0
-                    self.scanTriggerOrigin = .none
-                    self.restoreTelemetryStateAfterCancellation()
-                    return
-                }
+                if Task.isCancelled { self.activeScanTaskID = 0; self.scanTriggerOrigin = .none; self.restoreTelemetryStateAfterCancellation(); return }
                 self.handleScanFailed(error)
             }
-        }
-        scanTask = task
-        setManagedTask(task, for: .scan)
+        }, for: .scan)
     }
 
     private func restoreTelemetryStateAfterCancellation() {
-        if case .scanning(let previous, _) = telemetryMachine.state {
-            switch previous {
-            case .none:
-                telemetryMachine = UsageTelemetryMachine(initialState: .idle)
-            case .empty, .populated:
-                telemetryMachine = UsageTelemetryMachine(initialState: .ready(presence: previous))
-            }
-            syncPermissionRecheckMonitoring()
-            syncAutoRefreshLoop()
+        if case .scanning(let prev, _) = telemetryMachine.state {
+            telemetryMachine = UsageTelemetryMachine(initialState: prev == .none ? .idle : .ready(presence: prev))
+            syncPermissionRecheckMonitoring(); syncAutoRefreshLoop()
         }
     }
 
-    private func handleScanSucceeded(
-        _ result: UsageCollectionResult,
-        completedScope: UsageCollectionScope = .full
-    ) {
-        activeScanTaskID = 0
-        hasLoggedPermissionDenied = false
-        let shouldIgnorePartialOverwrite = result.isPartialHydration
-            && !rawTurns.isEmpty
-            && (lastCollectionResult?.isPartialHydration == false)
-
-        if !shouldIgnorePartialOverwrite {
-            lastCollectionResult = result
-            lastScanErrorMessage = nil
-            lastSyncedAt = result.collectedAt
-            if !result.turns.isEmpty {
-                lastValidSnapshotAt = result.collectedAt
-            }
-
+    private func handleScanSucceeded(_ result: UsageCollectionResult, completedScope: UsageCollectionScope = .full) {
+        activeScanTaskID = 0; hasLoggedPermissionDenied = false
+        let ignorePartial = result.isPartialHydration && !rawTurns.isEmpty && (lastCollectionResult?.isPartialHydration == false)
+        if !ignorePartial {
+            lastCollectionResult = result; lastScanErrorMessage = nil
+            if !result.turns.isEmpty { lastValidSnapshotAt = result.collectedAt }
             let currentKey = currentPreparedCacheKey
-            // Evaluate turn content equality INDEPENDENTLY of `preparedIndex?.key == currentKey`
-            // so an overlapping 100%-cache-hit auto-refresh or manual click NEVER cancels and restarts
-            // an already running background index rebuild (eliminating the 5s refresh livelock).
-            let metadataUnchanged = (result.conversationMetadata == rawConversationMetadata)
-            let contentUnchanged: Bool = {
-                guard metadataUnchanged else { return false }
-                if let rev = result.contentRevision,
-                   let lastRev = lastHandledContentRevision,
-                   rev == lastRev,
-                   result.turns.count == rawTurns.count {
-                    return true
-                }
-                guard result.scannedDatabases == 0,
-                      result.scannedTranscripts == 0,
-                      result.turns.count == rawTurns.count else {
-                    return false
-                }
+            let unchanged: Bool = {
+                guard result.conversationMetadata == rawConversationMetadata else { return false }
+                if let rev = result.contentRevision, let lastRev = lastHandledContentRevision, rev == lastRev, result.turns.count == rawTurns.count { return true }
+                guard result.scannedDatabases == 0, result.scannedTranscripts == 0, result.turns.count == rawTurns.count else { return false }
                 return result.turns == rawTurns
             }()
-
-            if contentUnchanged {
+            if unchanged {
                 if let prepared = preparedIndex, prepared.key == currentKey {
-                    // 100% cache hit with identical turns & ready index: check exact O(log N) window boundaries.
                     let liveCounts = prepared.index.windowCounts(now: result.collectedAt)
-                    if let cached = precomputedRanges,
-                       cached.key == currentKey,
-                       cached.bundle.windowCounts == liveCounts {
-                        // Check non-precomputed selections (.today / .days14 / .custom) boundary as well.
-                        let activeSelection = navigationMachine.timeWindowSelection
-                        if activeSelection.preset?.directTimeRange == nil {
-                            let liveRange = prepared.index.windowRange(for: activeSelection, now: result.collectedAt)
-                            let cachedEntry = windowSelectionSnapshotCache[activeSelection]
-                            if cachedEntry?.key != currentKey
-                                || cachedEntry?.windowRange != liveRange
-                                || activeWindowRange != liveRange
-                                || activeTimeWindowSelection != activeSelection {
-                                commitSelectionFromPreparedIndex(
-                                    index: prepared.index,
-                                    cacheKey: currentKey,
-                                    selection: activeSelection,
-                                    now: result.collectedAt
-                                )
+                    if let cached = precomputedRanges, cached.key == currentKey, cached.bundle.windowCounts == liveCounts {
+                        let sel = navigationMachine.timeWindowSelection
+                        if sel.preset?.directTimeRange == nil {
+                            let liveRange = prepared.index.windowRange(for: sel, now: result.collectedAt), cachedEntry = windowSelectionSnapshotCache[sel]
+                            if cachedEntry?.key != currentKey || cachedEntry?.windowRange != liveRange || activeWindowRange != liveRange || activeTimeWindowSelection != sel {
+                                commitSelectionFromPreparedIndex(index: prepared.index, cacheKey: currentKey, selection: sel, now: result.collectedAt)
                             }
                         }
-                    } else {
-                        reslicePreparedIndexAndApply(
-                            index: prepared.index,
-                            cacheKey: currentKey,
-                            liveCounts: liveCounts,
-                            now: result.collectedAt,
-                            upTo: .days30,
-                            isInteractive: false
-                        )
-                    }
-                } else if aggregationTask != nil && inFlightRebuildKey == currentKey {
-                    // Identical turns & catalog are ALREADY rebuilding in the background — let it finish!
-                } else if !rawTurns.isEmpty {
-                    rebuildPreparedIndexAndApply(now: result.collectedAt)
-                }
+                    } else { reslicePreparedIndexAndApply(index: prepared.index, cacheKey: currentKey, liveCounts: liveCounts, now: result.collectedAt, upTo: .days30, isInteractive: false) }
+                } else if hasManagedTask(.aggregation) && inFlightRebuildKey == currentKey {
+                } else if !rawTurns.isEmpty { rebuildPreparedIndexAndApply(now: result.collectedAt) }
             } else {
-                let oldTurns = rawTurns
-                let oldMetadata = rawConversationMetadata
-                rawTurns = result.turns
-                rawConversationMetadata = result.conversationMetadata
-                releaseInBackground(oldTurns)
-                releaseInBackground(oldMetadata)
+                let oldT = rawTurns, oldM = rawConversationMetadata
+                rawTurns = result.turns; rawConversationMetadata = result.conversationMetadata
+                releaseInBackground(oldT); releaseInBackground(oldM)
                 lastHandledContentRevision = result.isPartialHydration ? nil : result.contentRevision
-                rawTurnsGeneration &+= 1
-                windowSelectionSnapshotCache.removeAll(keepingCapacity: true)
-                windowSelectionCacheOrder.removeAll(keepingCapacity: true)
+                rawTurnsGeneration &+= 1; windowSelectionSnapshotCache.removeAll(keepingCapacity: true); windowSelectionCacheOrder.removeAll(keepingCapacity: true)
                 rebuildPreparedIndexAndApply(now: result.collectedAt)
             }
         }
-
-        logApp(
-            .info,
-            "Usage scan completed (turns=\(result.turns.count), dbs=\(result.scannedDatabases), transcripts=\(result.scannedTranscripts), cacheHits=\(result.cacheHits), busySkipped=\(result.skippedBusyDatabases), busySummarySkipped=\(result.skippedBusySummaryDBs), partial=\(result.isPartialHydration))"
-        )
+        logApp(.info, "Usage scan completed (turns=\(result.turns.count), dbs=\(result.scannedDatabases), transcripts=\(result.scannedTranscripts), cacheHits=\(result.cacheHits), busySkipped=\(result.skippedBusyDatabases), busySummarySkipped=\(result.skippedBusySummaryDBs), partial=\(result.isPartialHydration))")
 
         let nextEffect = telemetryMachine.transition(event: .scanSucceeded(isEmpty: rawTurns.isEmpty))
-        syncPermissionRecheckMonitoring()
-        syncAutoRefreshLoop()
-        if nextEffect == .startScan {
-            launchScanTask(forcedScope: .full)
-            return
-        }
-
-        // Progressive cold-start pass 2: commit recent turns immediately, then hydrate full history once.
-        if result.isPartialHydration && completedScope != .full {
-            let followUpEffect = telemetryMachine.transition(event: .scanRequested)
-            if followUpEffect == .startScan {
-                launchScanTask(forcedScope: .full)
-                return
-            }
-        }
-
-        let completedOrigin = scanTriggerOrigin
-        scanTriggerOrigin = .none
-        if completedOrigin == .manual {
-            flashConfirmation(.rescan)
-        }
+        syncPermissionRecheckMonitoring(); syncAutoRefreshLoop()
+        if nextEffect == .startScan { launchScanTask(forcedScope: .full); return }
+        if result.isPartialHydration && completedScope != .full, telemetryMachine.transition(event: .scanRequested) == .startScan { launchScanTask(forcedScope: .full); return }
+        let completedOrigin = scanTriggerOrigin; scanTriggerOrigin = .none
+        if completedOrigin == .manual { flashConfirmation(.rescan) }
     }
 
     private func handleScanFailed(_ error: any Error) {
         activeScanTaskID = 0
-        let kind: UsageScanErrorKind = (error as? AntigravityUsageCollectorError)?.scanErrorKind ?? .ioFailure
+        let kind = (error as? AntigravityUsageCollectorError)?.scanErrorKind ?? .ioFailure
         lastScanErrorMessage = error.localizedDescription
-
         if kind == .permissionDenied && hasLoggedPermissionDenied && scanTriggerOrigin != .manual {
             logApp(.debug, "Usage telemetry scan retry still lacks Full Disk Access: \(error.localizedDescription)")
         } else {
-            if kind == .permissionDenied {
-                hasLoggedPermissionDenied = true
-            }
+            if kind == .permissionDenied { hasLoggedPermissionDenied = true }
             Self.logger.error("Usage telemetry scan failed (\(kind.rawValue, privacy: .public)): \(error.localizedDescription, privacy: .public)")
             logApp(.error, "Usage telemetry scan failed (\(kind.rawValue)): \(error.localizedDescription)")
         }
-
         let nextEffect = telemetryMachine.transition(event: .scanFailed(kind: kind))
-        syncPermissionRecheckMonitoring()
-        syncAutoRefreshLoop()
-        if nextEffect == .startScan {
-            launchScanTask()
-            return
-        }
+        syncPermissionRecheckMonitoring(); syncAutoRefreshLoop()
+        if nextEffect == .startScan { launchScanTask(); return }
         scanTriggerOrigin = .none
     }
 
     private func launchPricingRefreshTask(force: Bool) {
-        pricingGeneration &+= 1
-        if pricingGeneration == 0 {
-            pricingGeneration = 1
-        }
-        let gen = pricingGeneration
-        let referenceDate = effectiveReferenceDate
-        let timeoutSeconds = pricingRefreshTimeoutSeconds
-        let pricingServiceRef = pricingService
-        let origin = pricingTriggerOrigin
-
-        pricingTask?.cancel()
-        let task = Task { [weak self] in
+        let gen = Self.nextNonZeroGen(&pricingGeneration)
+        let ref = effectiveReferenceDate, timeout = pricingRefreshTimeoutSeconds, ps = pricingService, origin = pricingTriggerOrigin
+        setManagedTask(Task { [weak self] in
             guard let self else { return }
-            defer {
-                if self.pricingGeneration == gen {
-                    self.pricingTask = nil
-                    self.setManagedTask(nil, for: .pricing)
-                }
-            }
+            defer { if self.pricingGeneration == gen { self.setManagedTask(nil, for: .pricing) } }
             do {
-                let policy: PricingNetworkPolicy
                 let outcomeRoute = await self.resolveEffectivePricingRoutePreflightAsync()
                 guard self.pricingGeneration == gen else { return }
-                guard !Task.isCancelled else {
-                    self.pricingTriggerOrigin = .none
-                    self.restorePricingStateAfterCancellation()
-                    return
-                }
+                guard !Task.isCancelled else { self.pricingTriggerOrigin = .none; self.restorePricingStateAfterCancellation(); return }
+                let policy: PricingNetworkPolicy
                 switch outcomeRoute {
                 case .blockedFailClosed:
                     policy = .blockedFailClosed
-                case .route(let route, let fallbackNote):
-                    if let fallbackNote {
-                        self.logApp(origin == .manual ? .warning : .debug, fallbackNote)
-                    }
-                    policy = Self.pricingPolicy(from: route)
+                case .route(let r, let note):
+                    if let note { self.logApp(origin == .manual ? .warning : .debug, note) }
+                    policy = Self.pricingPolicy(from: r)
                 }
-
                 self.logApp(.debug, "Starting pricing refresh (force=\(force), policy=\(Self.policyDescription(policy)))")
-
-                let outcome = try await Self.runWithTimeout(
-                    seconds: timeoutSeconds,
-                    timeoutError: .pricingRefreshTimedOut(seconds: timeoutSeconds)
-                ) {
-                    try await pricingServiceRef.refreshRemote(policy: policy, now: referenceDate)
-                }
+                let outcome = try await Self.runWithTimeout(seconds: timeout, timeoutError: .pricingRefreshTimedOut(seconds: timeout)) { try await ps.refreshRemote(policy: policy, now: ref) }
                 guard self.pricingGeneration == gen else { return }
-                guard !Task.isCancelled else {
-                    self.pricingTriggerOrigin = .none
-                    self.restorePricingStateAfterCancellation()
-                    return
-                }
+                guard !Task.isCancelled else { self.pricingTriggerOrigin = .none; self.restorePricingStateAfterCancellation(); return }
                 self.handlePricingRefreshSucceeded(outcome)
             } catch is CancellationError {
                 guard self.pricingGeneration == gen else { return }
-                self.pricingTriggerOrigin = .none
-                self.restorePricingStateAfterCancellation()
+                self.pricingTriggerOrigin = .none; self.restorePricingStateAfterCancellation()
             } catch {
                 guard self.pricingGeneration == gen else { return }
-                if Task.isCancelled {
-                    self.pricingTriggerOrigin = .none
-                    self.restorePricingStateAfterCancellation()
-                    return
-                }
+                if Task.isCancelled { self.pricingTriggerOrigin = .none; self.restorePricingStateAfterCancellation(); return }
                 self.handlePricingRefreshFailed(error)
             }
-        }
-        pricingTask = task
-        setManagedTask(task, for: .pricing)
+        }, for: .pricing)
     }
 
     private func restorePricingStateAfterCancellation() {
-        if case .refreshing(let baseline, _) = pricingMachine.state {
-            pricingMachine = PricingCatalogMachine(initialState: .idle(baseline))
-        }
+        if case .refreshing(let baseline, _) = pricingMachine.state { pricingMachine = PricingCatalogMachine(initialState: .idle(baseline)) }
     }
 
     private func handlePricingRefreshSucceeded(_ outcome: PricingRefreshOutcome) {
-        backoffTask?.cancel()
-        backoffTask = nil
-        setManagedTask(nil, for: .backoff)
-        backoffUntil = nil
-        lastPricingErrorMessage = nil
-
-        let catalogChanged = !outcome.wasNotModified || catalog != outcome.catalog
-        catalog = outcome.catalog
-        lastPricingRefreshedAt = outcome.refreshedAt
-        pricingTierReport = outcome.tierReport
-        if catalogChanged {
-            catalogGeneration &+= 1
-            invalidatePricingDerivedCaches()
-            // Re-aggregate instantaneously in memory using updated catalog — ZERO disk rescan.
-            rebuildPreparedIndexAndApply()
-        } else {
-            bumpRowDataRevision()
-        }
-
-        logApp(
-            .info,
-            "Pricing catalog refreshed (source=\(outcome.source.rawValue), notModified=\(outcome.wasNotModified), models=\(outcome.catalog.totalModelCount))"
-        )
-
-        let event: PricingCatalogMachine.Event = outcome.wasNotModified
-            ? .refreshNotModified(source: outcome.source)
-            : .refreshSucceeded(source: outcome.source)
-        let nextEffect = pricingMachine.transition(event: event)
-        if case .fetchRemote(let nextForce) = nextEffect {
-            launchPricingRefreshTask(force: nextForce)
-            return
-        }
-
-        let completedOrigin = pricingTriggerOrigin
-        pricingTriggerOrigin = .none
-        if completedOrigin == .manual {
-            flashConfirmation(.refreshPrices)
-        }
+        setManagedTask(nil, for: .backoff); backoffUntil = nil; lastPricingErrorMessage = nil
+        let changed = !outcome.wasNotModified || catalog != outcome.catalog
+        catalog = outcome.catalog; lastPricingRefreshedAt = outcome.refreshedAt; pricingTierReport = outcome.tierReport
+        if changed { catalogGeneration &+= 1; clearDerivedDataCaches(); rebuildPreparedIndexAndApply() } else { bumpRowDataRevision() }
+        logApp(.info, "Pricing catalog refreshed (source=\(outcome.source.rawValue), notModified=\(outcome.wasNotModified), models=\(outcome.catalog.totalModelCount))")
+        let next = pricingMachine.transition(event: outcome.wasNotModified ? .refreshNotModified(source: outcome.source) : .refreshSucceeded(source: outcome.source))
+        if case .fetchRemote(let nf) = next { launchPricingRefreshTask(force: nf); return }
+        let origin = pricingTriggerOrigin; pricingTriggerOrigin = .none
+        if origin == .manual { flashConfirmation(.refreshPrices) }
     }
 
     private func handlePricingRefreshFailed(_ error: any Error) {
-        let pricingError = error as? PricingRefreshError
-        let reason: PricingRefreshFailureKind = pricingError?.failureKind ?? .networkError
+        let pe = error as? PricingRefreshError, reason: PricingRefreshFailureKind = pe?.failureKind ?? .networkError
         lastPricingErrorMessage = error.localizedDescription
-        pricingTierReport = pricingError?.tierReport ?? PricingTierAttemptReport.externalFailure(
-            reason,
-            hasRemoteCache: pricingMachine.baseline.isRemoteCached
-        )
-
+        pricingTierReport = pe?.tierReport ?? PricingTierAttemptReport.externalFailure(reason, hasRemoteCache: pricingMachine.baseline.isRemoteCached)
         Self.logger.warning("Pricing refresh failed (\(reason.rawValue, privacy: .public)): \(error.localizedDescription, privacy: .public)")
         logApp(.warning, "Pricing refresh failed (\(reason.rawValue)): \(error.localizedDescription)")
-
-        let nextEffect = pricingMachine.transition(event: .refreshFailed(reason: reason))
-        if case .fetchRemote(let nextForce) = nextEffect {
-            launchPricingRefreshTask(force: nextForce)
-            return
-        }
-
-        pricingTriggerOrigin = .none
-        scheduleBackoffTimer(from: effectiveReferenceDate)
+        if case .fetchRemote(let nf) = pricingMachine.transition(event: .refreshFailed(reason: reason)) { launchPricingRefreshTask(force: nf); return }
+        pricingTriggerOrigin = .none; scheduleBackoffTimer(from: effectiveReferenceDate)
     }
 
     private func scheduleBackoffTimer(from now: Date) {
-        backoffTask?.cancel()
-        let interval = pricingService.backoffInterval
-        let deadline = now.addingTimeInterval(interval)
-        backoffUntil = deadline
-
-        let task = Task { [weak self] in
-            if interval > 0 {
-                do {
-                    try await Task.sleep(for: .seconds(interval))
-                } catch {
-                    return
-                }
-            }
+        let interval = pricingService.backoffInterval; backoffUntil = now.addingTimeInterval(interval)
+        setManagedTask(Task { [weak self] in
+            if interval > 0 { do { try await Task.sleep(for: .seconds(interval)) } catch { return } }
             guard !Task.isCancelled, let self else { return }
-            self.backoffTask = nil
-            self.setManagedTask(nil, for: .backoff)
-            self.backoffUntil = nil
+            self.setManagedTask(nil, for: .backoff); self.backoffUntil = nil
             _ = self.pricingMachine.transition(event: .backoffElapsed)
-        }
-        backoffTask = task
-        setManagedTask(task, for: .backoff)
+        }, for: .backoff)
     }
 
-    private var currentPreparedCacheKey: PreparedCacheKey {
-        PreparedCacheKey(turnsGeneration: rawTurnsGeneration, catalogGeneration: catalogGeneration)
-    }
+    private var currentPreparedCacheKey: PreparedCacheKey { PreparedCacheKey(turnsGeneration: rawTurnsGeneration, catalogGeneration: catalogGeneration) }
 
-    /// Handles interactive `Today` / `24H` / `7D` / `14D` / `30D` / `All` / custom range switches
-    /// with O(1) synchronous lookup validated by exact O(log N) boundary ranges (`windowRange(for:now:)`),
-    /// eliminating prefix-count collisions across equal-sized custom date ranges.
     private func applySelectedTimeWindowChange() {
-        if rawTurns.isEmpty, let overrideSnapshot {
-            commitOverrideSnapshot(overrideSnapshot)
-            return
+        if rawTurns.isEmpty, let overrideSnapshot { commitOverrideSnapshot(overrideSnapshot); return }
+        let cacheKey = currentPreparedCacheKey, ref = effectiveReferenceDate, sel = navigationMachine.timeWindowSelection
+        if sel.preset?.directTimeRange == nil, let prepared = preparedIndex, prepared.key == cacheKey {
+            commitSelectionFromPreparedIndex(index: prepared.index, cacheKey: cacheKey, selection: sel, now: ref); return
         }
-
-        let cacheKey = currentPreparedCacheKey
-        let refDate = effectiveReferenceDate
-        let selection = navigationMachine.timeWindowSelection
-
-        // Non-precomputed selection fast path (`.today`, `.days14`, or `.custom`): O(1) cache hit validated by O(log N) `Range<Int>`.
-        if selection.preset?.directTimeRange == nil, let prepared = preparedIndex, prepared.key == cacheKey {
-            commitSelectionFromPreparedIndex(
-                index: prepared.index,
-                cacheKey: cacheKey,
-                selection: selection,
-                now: refDate
-            )
-            return
-        }
-
-        let targetRange = selection.equivalentTimeRange
-
-        // Fast path 1 (99.9%+ of clicks): O(log N) exact boundary verification against precomputed 4-range cache.
+        let targetRange = sel.equivalentTimeRange
         if let cached = precomputedRanges, cached.key == cacheKey {
             if overrideReferenceDate != nil {
-                let targetSnapshot = cached.bundle[targetRange]
-                let options = cached.modelOptionsByRange[targetRange] ?? []
-                commitActiveWindowSnapshot(
-                    targetSnapshot,
-                    windowRange: 0..<targetSnapshot.requests.count,
-                    preSortedModels: (sortKey == .costDescending) ? targetSnapshot.models : nil,
-                    modelOptions: options,
-                    resetScroll: false
-                )
-                return
+                let s = cached.bundle[targetRange]
+                commitActiveWindowSnapshot(s, windowRange: 0..<s.requests.count, preSortedModels: sortKey == .costDescending ? s.models : nil, resetScroll: false); return
             }
             if let prepared = preparedIndex, prepared.key == cacheKey {
-                let liveCounts = prepared.index.windowCounts(now: refDate)
-                if cached.bundle.windowCounts == liveCounts
-                    || cached.bundle.windowCounts[targetRange] == liveCounts[targetRange] {
-                    // The clicked range's exact record prefix is unchanged — zero reslice, O(1) instant commit.
-                    let targetSnapshot = cached.bundle[targetRange]
-                    let options = cached.modelOptionsByRange[targetRange] ?? []
-                    commitActiveWindowSnapshot(
-                        targetSnapshot,
-                        windowRange: 0..<targetSnapshot.requests.count,
-                        preSortedModels: (sortKey == .costDescending) ? targetSnapshot.models : nil,
-                        modelOptions: options,
-                        resetScroll: false
-                    )
-                    return
+                let liveCounts = prepared.index.windowCounts(now: ref)
+                if cached.bundle.windowCounts == liveCounts || cached.bundle.windowCounts[targetRange] == liveCounts[targetRange] {
+                    let s = cached.bundle[targetRange]
+                    commitActiveWindowSnapshot(s, windowRange: 0..<s.requests.count, preSortedModels: sortKey == .costDescending ? s.models : nil, resetScroll: false); return
                 }
-                reslicePreparedIndexAndApply(
-                    index: prepared.index,
-                    cacheKey: cacheKey,
-                    liveCounts: liveCounts,
-                    now: refDate,
-                    upTo: targetRange,
-                    isInteractive: true
-                )
-                return
+                reslicePreparedIndexAndApply(index: prepared.index, cacheKey: cacheKey, liveCounts: liveCounts, now: ref, upTo: targetRange, isInteractive: true); return
             }
         }
-
-        // Fast path 2: `preparedIndex` already built (zero dedup/pricing/Calendar/Decimal div), bundle absent.
         if let prepared = preparedIndex, prepared.key == cacheKey {
-            let liveCounts = prepared.index.windowCounts(now: refDate)
-            reslicePreparedIndexAndApply(
-                index: prepared.index,
-                cacheKey: cacheKey,
-                liveCounts: liveCounts,
-                now: refDate,
-                upTo: .all,
-                isInteractive: true
-            )
-            return
+            reslicePreparedIndexAndApply(index: prepared.index, cacheKey: cacheKey, liveCounts: prepared.index.windowCounts(now: ref), now: ref, upTo: .all, isInteractive: true); return
         }
-
-        // If an index build for the current `(turns, catalog)` is already running, let it finish and apply
-        // the live `navigationMachine.timeWindowSelection` upon completion instead of restarting.
-        if aggregationTask != nil {
-            return
-        }
-
-        rebuildPreparedIndexAndApply(now: refDate)
+        if hasManagedTask(.aggregation) { return }
+        rebuildPreparedIndexAndApply(now: ref)
     }
 
     private func cacheWindowSelectionSnapshot(_ entry: PresetSnapshotCacheEntry) {
-        if let existingIdx = windowSelectionCacheOrder.firstIndex(of: entry.selection) {
-            windowSelectionCacheOrder.remove(at: existingIdx)
-        }
-        windowSelectionCacheOrder.append(entry.selection)
-        windowSelectionSnapshotCache[entry.selection] = entry
+        if let idx = windowSelectionCacheOrder.firstIndex(of: entry.selection) { windowSelectionCacheOrder.remove(at: idx) }
+        windowSelectionCacheOrder.append(entry.selection); windowSelectionSnapshotCache[entry.selection] = entry
         while windowSelectionCacheOrder.count > Self.maxWindowSelectionCacheEntries {
-            let evicted = windowSelectionCacheOrder.removeFirst()
-            windowSelectionSnapshotCache.removeValue(forKey: evicted)
+            windowSelectionSnapshotCache.removeValue(forKey: windowSelectionCacheOrder.removeFirst())
         }
     }
 
-    private func commitSelectionFromPreparedIndex(
-        index: UsagePreparedIndex,
-        cacheKey: PreparedCacheKey,
-        selection: UsageTimeWindowSelection,
-        now refDate: Date
-    ) {
+    private func commitSelectionFromPreparedIndex(index: UsagePreparedIndex, cacheKey: PreparedCacheKey, selection: UsageTimeWindowSelection, now refDate: Date) {
         let liveRange = index.windowRange(for: selection, now: refDate)
-        if let cached = windowSelectionSnapshotCache[selection],
-           cached.key == cacheKey,
-           cached.windowRange == liveRange {
+        if let cached = windowSelectionSnapshotCache[selection], cached.key == cacheKey, cached.windowRange == liveRange {
             activeSnapshotKey = cacheKey
-            commitActiveWindowSnapshot(
-                cached.snapshot,
-                windowRange: liveRange,
-                preSortedModels: (sortKey == .costDescending) ? cached.snapshot.models : nil,
-                modelOptions: cached.modelOptions,
-                resetScroll: false
-            )
-            return
+            commitActiveWindowSnapshot(cached.snapshot, windowRange: liveRange, preSortedModels: sortKey == .costDescending ? cached.snapshot.models : nil, resetScroll: false); return
         }
         let computed = index.aggregate(selection: selection, now: refDate)
-        let options = Self.buildModelFilterOptions(from: computed.models)
-        cacheWindowSelectionSnapshot(
-            PresetSnapshotCacheEntry(
-                key: cacheKey,
-                selection: selection,
-                windowRange: liveRange,
-                snapshot: computed,
-                modelOptions: options
-            )
-        )
+        cacheWindowSelectionSnapshot(PresetSnapshotCacheEntry(key: cacheKey, selection: selection, windowRange: liveRange, snapshot: computed))
         activeSnapshotKey = cacheKey
-        commitActiveWindowSnapshot(
-            computed,
-            windowRange: liveRange,
-            preSortedModels: (sortKey == .costDescending) ? computed.models : nil,
-            modelOptions: options,
-            resetScroll: false
-        )
+        commitActiveWindowSnapshot(computed, windowRange: liveRange, preSortedModels: sortKey == .costDescending ? computed.models : nil, resetScroll: false)
     }
 
-    private func cancelPendingAggregation() {
-        aggregationTask?.cancel()
-        aggregationTask = nil
-        setManagedTask(nil, for: .aggregation)
-        inFlightRebuildKey = nil
-        inFlightReslice = nil
-        aggregationGeneration &+= 1
-        if aggregationGeneration == 0 {
-            aggregationGeneration = 1
+    private func cancelPendingAggregation() { setManagedTask(nil, for: .aggregation); inFlightRebuildKey = nil; inFlightReslice = nil; _ = Self.nextNonZeroGen(&aggregationGeneration) }
+    private func cancelPendingRequestFilter() { setManagedTask(nil, for: .requestFilter); _ = Self.nextNonZeroGen(&requestFilterGeneration) }
+
+    private nonisolated static func buildPreparedIndexAndBundle(
+        turns: [RawUsageTurn], metadata: [String: UsageConversationMetadata], catalog: PricingCatalog, previous: UsagePreparedIndex?, referenceDate: Date
+    ) -> (index: UsagePreparedIndex, bundle: UsageTimeRangeSnapshotBundle) {
+        let index: UsagePreparedIndex = if let previous {
+            UsageAggregator.updatePreparedIndex(previous: previous, turns: turns, pricingCatalog: catalog, calendar: .current, conversationMetadata: metadata).index
+        } else {
+            UsageAggregator.prepareIndex(turns: turns, catalog: catalog, assumeDeduplicated: true, conversationMetadata: metadata)
         }
+        return (index, index.aggregateAllRanges(now: referenceDate))
     }
 
-    private func cancelPendingRequestFilter() {
-        requestFilterTask?.cancel()
-        requestFilterTask = nil
-        setManagedTask(nil, for: .requestFilter)
-        requestFilterGeneration &+= 1
-        if requestFilterGeneration == 0 {
-            requestFilterGeneration = 1
+    private func applyBuiltPreparedBundle(
+        index: UsagePreparedIndex, bundle: UsageTimeRangeSnapshotBundle, cacheKey: PreparedCacheKey, referenceDate: Date,
+        preSelectionEntry: PresetSnapshotCacheEntry? = nil, expectedSelection: UsageTimeWindowSelection? = nil, expectedModelSort: UsageModelSortKey? = nil,
+        preSortedModels: [ModelUsageSummary]? = nil, preFiltered: (modelFilter: String?, timingFilter: UsageRequestTimingFilter, sortKey: UsageRequestSortKey, indices: [Int32]?)? = nil
+    ) {
+        replacePreparedIndex(with: (cacheKey, index)); replacePrecomputedRanges(with: PrecomputedRangesCache(key: cacheKey, bundle: bundle)); clearDerivedDataCaches()
+        if let preSelectionEntry { cacheWindowSelectionSnapshot(preSelectionEntry) }
+        activeSnapshotKey = cacheKey
+        let liveSel = navigationMachine.timeWindowSelection
+        if let expectedSelection, liveSel == expectedSelection, let expectedModelSort, sortKey == expectedModelSort {
+            let snap = preSelectionEntry?.snapshot ?? bundle[liveSel.equivalentTimeRange]
+            let wr = preSelectionEntry?.windowRange ?? (0..<snap.requests.count)
+            commitActiveWindowSnapshot(snap, windowRange: wr, preSortedModels: preSortedModels, preFilteredIndices: preFiltered, resetScroll: false)
+        } else if liveSel.preset?.directTimeRange == nil {
+            commitSelectionFromPreparedIndex(index: index, cacheKey: cacheKey, selection: liveSel, now: referenceDate)
+        } else {
+            let liveSnap = bundle[liveSel.equivalentTimeRange]
+            commitActiveWindowSnapshot(liveSnap, windowRange: 0..<liveSnap.requests.count, preSortedModels: sortKey == .costDescending ? liveSnap.models : nil, resetScroll: false)
         }
     }
 
     private func rebuildPreparedIndexAndApply(now: Date? = nil) {
         cancelPendingAggregation()
-
-        if rawTurns.isEmpty, let overrideSnapshot {
-            commitOverrideSnapshot(overrideSnapshot)
-            return
-        }
-
-        let turns = rawTurns
-        let metadata = rawConversationMetadata
-        let activeCatalog = catalog
-        let cacheKey = currentPreparedCacheKey
-        let referenceDate = now ?? effectiveReferenceDate
-        let previousIndexForDelta: UsagePreparedIndex? = {
-            guard let existing = preparedIndex,
-                  existing.key.catalogGeneration == cacheKey.catalogGeneration else {
-                return nil
-            }
-            return existing.index
-        }()
+        if rawTurns.isEmpty, let overrideSnapshot { commitOverrideSnapshot(overrideSnapshot); return }
+        let turns = rawTurns, metadata = rawConversationMetadata, activeCatalog = catalog
+        let cacheKey = currentPreparedCacheKey, ref = now ?? effectiveReferenceDate
+        let prevDelta: UsagePreparedIndex? = (preparedIndex?.key.catalogGeneration == cacheKey.catalogGeneration) ? preparedIndex?.index : nil
 
         if turns.isEmpty {
-            let empty = UsageAggregateSnapshot.empty(
-                timeRange: selectedTimeRange,
-                generatedAt: referenceDate,
-                hasConversationMetadata: !metadata.isEmpty
-            )
-            replacePreparedIndex(with: nil)
-            replacePrecomputedRanges(with: nil)
-            clearDerivedDataCaches()
-            activeSnapshotKey = cacheKey
-            commitActiveWindowSnapshot(empty, windowRange: 0..<0, modelOptions: [], resetScroll: false)
-            return
+            let empty = UsageAggregateSnapshot.empty(timeRange: selectedTimeRange, generatedAt: ref, hasConversationMetadata: !metadata.isEmpty)
+            replacePreparedIndex(with: nil); replacePrecomputedRanges(with: nil); clearDerivedDataCaches()
+            activeSnapshotKey = cacheKey; commitActiveWindowSnapshot(empty, windowRange: 0..<0, resetScroll: false); return
         }
 
-        // Offload large batch index + 4-range precomputation (500+ turns) off @MainActor while
-        // keeping small/test datasets synchronous and deterministic.
         if enableIO && turns.count >= Self.backgroundAggregationThreshold {
-            let gen = aggregationGeneration
-            let expectedSelection = navigationMachine.timeWindowSelection
-            let expectedRange = expectedSelection.equivalentTimeRange
-            let expectedTab = activeTab
-            let expectedModelSort = sortKey
-            let expectedModelFilter = selectedRequestModelFilter
-            let expectedTimingFilter = requestTimingFilter
-            let expectedReqSort = requestSortKey
-            let hasExtraScopes = hasActiveRequestLevelScopeFilters
+            let gen = aggregationGeneration, expSel = navigationMachine.timeWindowSelection, expTab = activeTab, expMSort = sortKey
+            let expMFilter = selectedRequestModelFilter, expTFilter = requestTimingFilter, expRSort = requestSortKey, hasExtra = hasActiveRequestLevelScopeFilters
             inFlightRebuildKey = cacheKey
-
-            let task = Task.detached(priority: .userInitiated) { [weak self] in
+            setManagedTask(Task.detached(priority: .userInitiated) { [weak self] in
                 guard !Task.isCancelled else { return }
-                let index: UsagePreparedIndex
-                if let previousIndexForDelta {
-                    index = UsageAggregator.updatePreparedIndex(
-                        previous: previousIndexForDelta,
-                        turns: turns,
-                        pricingCatalog: activeCatalog,
-                        calendar: .current,
-                        conversationMetadata: metadata
-                    ).index
-                } else {
-                    index = UsageAggregator.prepareIndex(
-                        turns: turns,
-                        catalog: activeCatalog,
-                        assumeDeduplicated: true,
-                        conversationMetadata: metadata
-                    )
-                }
+                let (index, bundle) = Self.buildPreparedIndexAndBundle(turns: turns, metadata: metadata, catalog: activeCatalog, previous: prevDelta, referenceDate: ref)
                 guard !Task.isCancelled else { return }
-                let bundle = index.aggregateAllRanges(now: referenceDate)
-                let optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
+                var preEntry: PresetSnapshotCacheEntry? = nil
+                let expSnap: UsageAggregateSnapshot, expWR: Range<Int>
+                if expSel.preset?.directTimeRange == nil {
+                    let s = index.aggregate(selection: expSel, now: ref), r = index.windowRange(for: expSel, now: ref)
+                    preEntry = PresetSnapshotCacheEntry(key: cacheKey, selection: expSel, windowRange: r, snapshot: s); expSnap = s; expWR = r
+                } else { expSnap = bundle[expSel.equivalentTimeRange]; expWR = 0..<expSnap.requests.count }
+                let preSorted = (expMSort == .costDescending) ? expSnap.models : expSnap.sortedModels(by: expMSort)
+                let preEff = expMFilter.flatMap { f in expSnap.models.contains(where: { $0.canonicalFamilyID == f }) ? f : nil }
+                let shouldPre = !hasExtra && ((expTab == .requests) || (preEff == nil && expTFilter == .all && expRSort == .timeDescending))
+                let preIdx: [Int32]? = (shouldPre && !(preEff == nil && expTFilter == .all && expRSort == .timeDescending))
+                    ? index.filterAndSortRequestIndices(in: expWR, calendar: .current, modelFamilyID: preEff, timingFilter: expTFilter, sortKey: expRSort) : nil
                 guard !Task.isCancelled else { return }
-
-                let preSelectionEntry: PresetSnapshotCacheEntry?
-                let expectedSnapshot: UsageAggregateSnapshot
-                let expectedWindowRange: Range<Int>
-                let preOptions: [UsageRequestModelFilterOption]
-                if expectedSelection.preset?.directTimeRange == nil {
-                    let selectionSnap = index.aggregate(selection: expectedSelection, now: referenceDate)
-                    let selectionOpts = Self.buildModelFilterOptions(from: selectionSnap.models)
-                    let selectionRange = index.windowRange(for: expectedSelection, now: referenceDate)
-                    preSelectionEntry = PresetSnapshotCacheEntry(
-                        key: cacheKey,
-                        selection: expectedSelection,
-                        windowRange: selectionRange,
-                        snapshot: selectionSnap,
-                        modelOptions: selectionOpts
-                    )
-                    expectedSnapshot = selectionSnap
-                    expectedWindowRange = selectionRange
-                    preOptions = selectionOpts
-                } else {
-                    preSelectionEntry = nil
-                    expectedSnapshot = bundle[expectedRange]
-                    expectedWindowRange = 0..<expectedSnapshot.requests.count
-                    preOptions = optionsByRange[expectedRange] ?? []
-                }
-
-                let preSortedModels = (expectedModelSort == .costDescending)
-                    ? expectedSnapshot.models
-                    : expectedSnapshot.sortedModels(by: expectedModelSort)
-                let preEffectiveFilter: String? = {
-                    guard let expectedModelFilter else { return nil }
-                    return preOptions.contains(where: { $0.canonicalFamilyID == expectedModelFilter }) ? expectedModelFilter : nil
-                }()
-                let shouldPrecomputeRequests = !hasExtraScopes && (
-                    (expectedTab == .requests)
-                        || (preEffectiveFilter == nil && expectedTimingFilter == .all && expectedReqSort == .timeDescending)
-                )
-                let preFilteredRequests: [UsageRequestRecord]? = shouldPrecomputeRequests
-                    ? UsageAggregator.filterAndSortRequests(
-                        expectedSnapshot.requests,
-                        modelFamilyID: preEffectiveFilter,
-                        timingFilter: expectedTimingFilter,
-                        sortKey: expectedReqSort,
-                        assumePreSortedByTimeDescending: true
-                    )
-                    : nil
-                let rangeCache = PrecomputedRangesCache(
-                    key: cacheKey,
-                    bundle: bundle,
-                    modelOptionsByRange: optionsByRange
-                )
-                guard !Task.isCancelled else { return }
-
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.aggregationGeneration == gen else { return }
-                    self.aggregationTask = nil
-                    self.setManagedTask(nil, for: .aggregation)
-                    self.inFlightRebuildKey = nil
-                    self.inFlightReslice = nil
-                    self.replacePreparedIndex(with: (key: cacheKey, index: index))
-                    self.replacePrecomputedRanges(with: rangeCache)
-                    self.clearDerivedDataCaches()
-                    if let preSelectionEntry {
-                        self.cacheWindowSelectionSnapshot(preSelectionEntry)
-                    }
-                    self.activeSnapshotKey = cacheKey
-
-                    let liveSelection = self.navigationMachine.timeWindowSelection
-                    if liveSelection == expectedSelection && self.sortKey == expectedModelSort {
-                        self.commitActiveWindowSnapshot(
-                            expectedSnapshot,
-                            windowRange: expectedWindowRange,
-                            preSortedModels: preSortedModels,
-                            modelOptions: preOptions,
-                            preFilteredRequests: preFilteredRequests.map { records in
-                                (
-                                    modelFilter: preEffectiveFilter,
-                                    timingFilter: expectedTimingFilter,
-                                    sortKey: expectedReqSort,
-                                    records: records
-                                )
-                            },
-                            resetScroll: false
-                        )
-                    } else if liveSelection.preset?.directTimeRange == nil {
-                        self.commitSelectionFromPreparedIndex(
-                            index: index,
-                            cacheKey: cacheKey,
-                            selection: liveSelection,
-                            now: referenceDate
-                        )
-                    } else {
-                        let liveRange = liveSelection.equivalentTimeRange
-                        let liveSnapshot = bundle[liveRange]
-                        let liveOptions = optionsByRange[liveRange] ?? []
-                        self.commitActiveWindowSnapshot(
-                            liveSnapshot,
-                            windowRange: 0..<liveSnapshot.requests.count,
-                            preSortedModels: (self.sortKey == .costDescending) ? liveSnapshot.models : nil,
-                            modelOptions: liveOptions,
-                            resetScroll: false
-                        )
-                    }
+                    self.setManagedTask(nil, for: .aggregation); self.inFlightRebuildKey = nil; self.inFlightReslice = nil
+                    self.applyBuiltPreparedBundle(
+                        index: index, bundle: bundle, cacheKey: cacheKey, referenceDate: ref, preSelectionEntry: preEntry,
+                        expectedSelection: expSel, expectedModelSort: expMSort, preSortedModels: preSorted,
+                        preFiltered: shouldPre ? (modelFilter: preEff, timingFilter: expTFilter, sortKey: expRSort, indices: preIdx) : nil
+                    )
                 }
-            }
-            aggregationTask = task
-            setManagedTask(task, for: .aggregation)
+            }, for: .aggregation)
             return
         }
+        let (index, bundle) = Self.buildPreparedIndexAndBundle(turns: turns, metadata: metadata, catalog: activeCatalog, previous: prevDelta, referenceDate: ref)
+        applyBuiltPreparedBundle(index: index, bundle: bundle, cacheKey: cacheKey, referenceDate: ref)
+    }
 
-        let index: UsagePreparedIndex
-        if let previousIndexForDelta {
-            index = UsageAggregator.updatePreparedIndex(
-                previous: previousIndexForDelta,
-                turns: turns,
-                pricingCatalog: activeCatalog,
-                calendar: .current,
-                conversationMetadata: metadata
-            ).index
-        } else {
-            index = UsageAggregator.prepareIndex(
-                turns: turns,
-                catalog: activeCatalog,
-                assumeDeduplicated: true,
-                conversationMetadata: metadata
-            )
-        }
-        let bundle = index.aggregateAllRanges(now: referenceDate)
-        let optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
-        replacePreparedIndex(with: (key: cacheKey, index: index))
-        replacePrecomputedRanges(
-            with: PrecomputedRangesCache(
-                key: cacheKey,
-                bundle: bundle,
-                modelOptionsByRange: optionsByRange
-            )
-        )
-        clearDerivedDataCaches()
+    private func applyReslicedBundle(index: UsagePreparedIndex, bundle: UsageTimeRangeSnapshotBundle, cacheKey: PreparedCacheKey, referenceDate: Date) {
+        replacePrecomputedRanges(with: PrecomputedRangesCache(key: cacheKey, bundle: bundle))
+        let sel = navigationMachine.timeWindowSelection
+        if sel.preset?.directTimeRange == nil { commitSelectionFromPreparedIndex(index: index, cacheKey: cacheKey, selection: sel, now: referenceDate); return }
+        let liveRange = sel.equivalentTimeRange, liveSnap = bundle[liveRange], liveWR = 0..<liveSnap.requests.count
+        let already = (activeSnapshotKey == cacheKey && snapshot.timeRange == liveRange && activeWindowRange == liveWR && activeTimeWindowSelection == sel)
         activeSnapshotKey = cacheKey
-        let liveSelection = navigationMachine.timeWindowSelection
-        if liveSelection.preset?.directTimeRange == nil {
-            commitSelectionFromPreparedIndex(
-                index: index,
-                cacheKey: cacheKey,
-                selection: liveSelection,
-                now: referenceDate
-            )
-        } else {
-            let liveRange = liveSelection.equivalentTimeRange
-            let initialSnapshot = bundle[liveRange]
-            commitActiveWindowSnapshot(
-                initialSnapshot,
-                windowRange: 0..<initialSnapshot.requests.count,
-                preSortedModels: (sortKey == .costDescending) ? initialSnapshot.models : nil,
-                modelOptions: optionsByRange[liveRange] ?? [],
-                resetScroll: false
-            )
-        }
+        if !already { commitActiveWindowSnapshot(liveSnap, windowRange: liveWR, preSortedModels: sortKey == .costDescending ? liveSnap.models : nil, resetScroll: false) }
     }
 
     private func reslicePreparedIndexAndApply(
-        index: UsagePreparedIndex,
-        cacheKey: PreparedCacheKey,
-        liveCounts: UsageTimeRangeWindowCounts,
-        now referenceDate: Date,
-        upTo maxRange: UsageTimeRange,
-        isInteractive: Bool
+        index: UsagePreparedIndex, cacheKey: PreparedCacheKey, liveCounts: UsageTimeRangeWindowCounts,
+        now referenceDate: Date, upTo maxRange: UsageTimeRange, isInteractive: Bool
     ) {
-        let previousCache: PrecomputedRangesCache? = (precomputedRanges?.key == cacheKey) ? precomputedRanges : nil
-        let target: ResliceTarget
-        let workCount: Int
-        if let previousCache {
-            let prev = previousCache.bundle.windowCounts
-            let need24h = (liveCounts.day24h != prev.day24h)
-            let need7d = (maxRange != .day24h) && (liveCounts.days7 != prev.days7)
-            let need30d = (maxRange == .days30 || maxRange == .all) && (liveCounts.days30 != prev.days30)
-            let needAll = (maxRange == .all) && (liveCounts.all != prev.all)
-            target = ResliceTarget(
-                key: cacheKey,
-                day24h: need24h ? liveCounts.day24h : nil,
-                days7: need7d ? liveCounts.days7 : nil,
-                days30: need30d ? liveCounts.days30 : nil,
-                all: needAll ? liveCounts.all : nil
-            )
-            workCount = UsagePreparedIndex.resliceWorkCount(
-                from: prev,
-                to: liveCounts,
-                upTo: maxRange
-            )
+        let prevCache = (precomputedRanges?.key == cacheKey) ? precomputedRanges : nil
+        let target: ResliceTarget, workCount: Int
+        if let prevCache {
+            let p = prevCache.bundle.windowCounts
+            target = ResliceTarget(key: cacheKey, day24h: liveCounts.day24h != p.day24h ? liveCounts.day24h : nil, days7: maxRange != .day24h && liveCounts.days7 != p.days7 ? liveCounts.days7 : nil, days30: (maxRange == .days30 || maxRange == .all) && liveCounts.days30 != p.days30 ? liveCounts.days30 : nil, all: maxRange == .all && liveCounts.all != p.all ? liveCounts.all : nil)
+            workCount = UsagePreparedIndex.resliceWorkCount(from: p, to: liveCounts, upTo: maxRange)
         } else {
-            target = ResliceTarget(
-                key: cacheKey,
-                day24h: liveCounts.day24h,
-                days7: liveCounts.days7,
-                days30: liveCounts.days30,
-                all: liveCounts.all
-            )
-            workCount = index.records.count
+            target = ResliceTarget(key: cacheKey, day24h: liveCounts.day24h, days7: liveCounts.days7, days30: liveCounts.days30, all: liveCounts.all); workCount = index.records.count
         }
+        if hasManagedTask(.aggregation), let active = inFlightReslice, active.target == target || (!isInteractive && active.isInteractive) { return }
 
-        if aggregationTask != nil, let active = inFlightReslice {
-            if active.target == target {
-                // Identical reslice already in flight — let it finish and commit the live selection.
-                return
-            }
-            if !isInteractive && active.isInteractive {
-                // Never allow a background auto-refresh tick to cancel a user's interactive range click.
-                return
-            }
-        }
-
-        // Background auto-refresh (`!isInteractive`) NEVER blocks `@MainActor` when `enableIO == true`;
-        // interactive clicks offload when `workCount >= backgroundResliceThreshold`.
-        let shouldRunInBackground = enableIO && (!isInteractive || workCount >= Self.backgroundResliceThreshold)
-        if shouldRunInBackground {
-            cancelPendingAggregation()
-            let gen = aggregationGeneration
-            inFlightReslice = InFlightReslice(target: target, isInteractive: isInteractive)
-            let taskPriority: TaskPriority = isInteractive ? .userInitiated : .utility
-
-            let task = Task.detached(priority: taskPriority) { [weak self] in
+        if enableIO && (!isInteractive || workCount >= Self.backgroundResliceThreshold) {
+            cancelPendingAggregation(); let gen = aggregationGeneration; inFlightReslice = InFlightReslice(target: target, isInteractive: isInteractive)
+            setManagedTask(Task.detached(priority: isInteractive ? .userInitiated : .utility) { [weak self] in
                 guard !Task.isCancelled else { return }
-                let bundle: UsageTimeRangeSnapshotBundle
-                let optionsByRange: [UsageTimeRange: [UsageRequestModelFilterOption]]
-                if let previousCache {
-                    bundle = index.resliceChangedRanges(
-                        from: previousCache.bundle,
-                        now: referenceDate,
-                        upTo: maxRange
-                    )
-                    optionsByRange = Self.mergeModelFilterOptionsByRange(
-                        previous: previousCache,
-                        updatedBundle: bundle
-                    )
-                } else {
-                    bundle = index.aggregateAllRanges(now: referenceDate)
-                    optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
-                }
-                let rangeCache = PrecomputedRangesCache(
-                    key: cacheKey,
-                    bundle: bundle,
-                    modelOptionsByRange: optionsByRange
-                )
+                let bundle = prevCache.map { index.resliceChangedRanges(from: $0.bundle, now: referenceDate, upTo: maxRange) } ?? index.aggregateAllRanges(now: referenceDate)
                 guard !Task.isCancelled else { return }
                 await MainActor.run { [weak self] in
                     guard !Task.isCancelled, let self, self.aggregationGeneration == gen else { return }
-                    self.aggregationTask = nil
-                    self.setManagedTask(nil, for: .aggregation)
-                    self.inFlightReslice = nil
-                    self.replacePrecomputedRanges(with: rangeCache)
-                    let liveSelection = self.navigationMachine.timeWindowSelection
-                    if liveSelection.preset?.directTimeRange == nil {
-                        self.commitSelectionFromPreparedIndex(
-                            index: index,
-                            cacheKey: cacheKey,
-                            selection: liveSelection,
-                            now: referenceDate
-                        )
-                        return
-                    }
-                    let liveRange = liveSelection.equivalentTimeRange
-                    let liveSnapshot = bundle[liveRange]
-                    let liveWindowRange = 0..<liveSnapshot.requests.count
-                    let alreadyShowingExactSnapshot = self.activeSnapshotKey == cacheKey
-                        && self.snapshot.timeRange == liveRange
-                        && self.activeWindowRange == liveWindowRange
-                        && self.activeTimeWindowSelection == liveSelection
-                    self.activeSnapshotKey = cacheKey
-                    if alreadyShowingExactSnapshot {
-                        return
-                    }
-                    self.commitActiveWindowSnapshot(
-                        liveSnapshot,
-                        windowRange: liveWindowRange,
-                        preSortedModels: (self.sortKey == .costDescending) ? liveSnapshot.models : nil,
-                        modelOptions: optionsByRange[liveRange] ?? [],
-                        resetScroll: false
-                    )
+                    self.setManagedTask(nil, for: .aggregation); self.inFlightReslice = nil
+                    self.applyReslicedBundle(index: index, bundle: bundle, cacheKey: cacheKey, referenceDate: referenceDate)
                 }
-            }
-            aggregationTask = task
-            setManagedTask(task, for: .aggregation)
+            }, for: .aggregation)
             return
         }
-
         cancelPendingAggregation()
-
-        let bundle: UsageTimeRangeSnapshotBundle
-        let optionsByRange: [UsageTimeRange: [UsageRequestModelFilterOption]]
-        if let previousCache {
-            bundle = index.resliceChangedRanges(
-                from: previousCache.bundle,
-                now: referenceDate,
-                upTo: maxRange
-            )
-            optionsByRange = Self.mergeModelFilterOptionsByRange(
-                previous: previousCache,
-                updatedBundle: bundle
-            )
-        } else {
-            bundle = index.aggregateAllRanges(now: referenceDate)
-            optionsByRange = Self.buildModelFilterOptionsByRange(from: bundle)
-        }
-        replacePrecomputedRanges(
-            with: PrecomputedRangesCache(
-                key: cacheKey,
-                bundle: bundle,
-                modelOptionsByRange: optionsByRange
-            )
-        )
-        let liveSelection = navigationMachine.timeWindowSelection
-        if liveSelection.preset?.directTimeRange == nil {
-            commitSelectionFromPreparedIndex(
-                index: index,
-                cacheKey: cacheKey,
-                selection: liveSelection,
-                now: referenceDate
-            )
-            return
-        }
-        let liveRange = liveSelection.equivalentTimeRange
-        let liveSnapshot = bundle[liveRange]
-        let liveWindowRange = 0..<liveSnapshot.requests.count
-        let alreadyShowingExactSnapshot = activeSnapshotKey == cacheKey
-            && snapshot.timeRange == liveRange
-            && activeWindowRange == liveWindowRange
-            && activeTimeWindowSelection == liveSelection
-        activeSnapshotKey = cacheKey
-        if alreadyShowingExactSnapshot {
-            return
-        }
-        commitActiveWindowSnapshot(
-            liveSnapshot,
-            windowRange: liveWindowRange,
-            preSortedModels: (sortKey == .costDescending) ? liveSnapshot.models : nil,
-            modelOptions: optionsByRange[liveRange] ?? [],
-            resetScroll: false
-        )
+        let bundle = prevCache.map { index.resliceChangedRanges(from: $0.bundle, now: referenceDate, upTo: maxRange) } ?? index.aggregateAllRanges(now: referenceDate)
+        applyReslicedBundle(index: index, bundle: bundle, cacheKey: cacheKey, referenceDate: referenceDate)
     }
 
-    /// Smoke/test helper for exercising real `UsageViewModel` ingestion & time-range switching
-    /// with deterministic synthetic turn sets without touching host disk paths.
-    internal func loadSyntheticTurnsForSmoke(
-        _ turns: [RawUsageTurn],
-        conversationMetadata: [String: UsageConversationMetadata] = [:],
-        collectedAt: Date
-    ) {
-        let deduped = UsageAggregator.deduplicateTurns(turns)
-        let nextRev: UInt64 = (lastHandledContentRevision ?? 0) &+ 1
-        handleScanSucceeded(
-            UsageCollectionResult(
-                turns: deduped,
-                scannedDatabases: 1,
-                scannedTranscripts: 0,
-                skippedBusyDatabases: 0,
-                cacheHits: 0,
-                collectedAt: collectedAt,
-                contentRevision: nextRev,
-                conversationMetadata: conversationMetadata
-            )
-        )
+    internal func loadSyntheticTurnsForSmoke(_ turns: [RawUsageTurn], conversationMetadata: [String: UsageConversationMetadata] = [:], collectedAt: Date) {
+        let rev = (lastHandledContentRevision ?? 0) &+ 1
+        handleScanSucceeded(UsageCollectionResult(turns: UsageAggregator.deduplicateTurns(turns), scannedDatabases: 1, scannedTranscripts: 0, skippedBusyDatabases: 0, cacheHits: 0, collectedAt: collectedAt, contentRevision: rev, conversationMetadata: conversationMetadata))
     }
-
-    /// Smoke/test helper simulating a 100% cache-hit auto-refresh scan at `collectedAt`.
     internal func simulateCacheHitAutoRefreshForSmoke(collectedAt: Date) {
-        handleScanSucceeded(
-            UsageCollectionResult(
-                turns: rawTurns,
-                scannedDatabases: 0,
-                scannedTranscripts: 0,
-                skippedBusyDatabases: 0,
-                cacheHits: 1,
-                collectedAt: collectedAt,
-                contentRevision: lastHandledContentRevision,
-                conversationMetadata: rawConversationMetadata
-            )
-        )
+        handleScanSucceeded(UsageCollectionResult(turns: rawTurns, scannedDatabases: 0, scannedTranscripts: 0, skippedBusyDatabases: 0, cacheHits: 1, collectedAt: collectedAt, contentRevision: lastHandledContentRevision, conversationMetadata: rawConversationMetadata))
     }
+    internal var hasPendingAsyncWorkForSmoke: Bool { hasManagedTask(.aggregation) || hasManagedTask(.requestFilter) }
+    internal var aggregationGenerationForSmoke: UInt64 { aggregationGeneration }
 
-    /// Smoke/test helper reflecting whether an async aggregation/reslice or filter task is still pending.
-    internal var hasPendingAsyncWorkForSmoke: Bool {
-        aggregationTask != nil || requestFilterTask != nil
-    }
-
-    /// Smoke/test helper exposing the current aggregation generation to verify cache-hit scans
-    /// never cancel an identical in-flight index rebuild.
-    internal var aggregationGenerationForSmoke: UInt64 {
-        aggregationGeneration
-    }
-
-    private func replacePreparedIndex(with next: (key: PreparedCacheKey, index: UsagePreparedIndex)?) {
-        let previous = preparedIndex
-        preparedIndex = next
-        if let previous {
-            releaseInBackground(previous.index)
-        }
-    }
-
-    private func replacePrecomputedRanges(with next: PrecomputedRangesCache?) {
-        let previous = precomputedRanges
-        precomputedRanges = next
-        if let previous {
-            releaseInBackground(previous)
-        }
-    }
-
-    private func invalidatePricingDerivedCaches() {
-        resolvedPricingCache.removeAll(keepingCapacity: true)
-        clearDerivedDataCaches()
-    }
+    private func replacePreparedIndex(with next: (key: PreparedCacheKey, index: UsagePreparedIndex)?) { let p = preparedIndex; preparedIndex = next; if let p { releaseInBackground(p.index) } }
+    private func replacePrecomputedRanges(with next: PrecomputedRangesCache?) { let p = precomputedRanges; precomputedRanges = next; if let p { releaseInBackground(p) } }
 
     private func clearDerivedDataCaches() {
-        rowSnapshotCache = nil
-        workspaceRowSnapshotCache = nil
-        effortRowSnapshotCache = nil
-        clientSurfaceRowSnapshotCache = nil
-        activityHeatmapSnapshotCache = nil
-        historicalRhythmSnapshotCache = nil
-        overviewCostAnatomyCache = nil
-        attributionTopDriverCache = nil
-        sessionDetailViewSnapshotCache = nil
-        sessionViewSnapshotCache = nil
-        trendSeriesCache = nil
-        scatterPlotCache = nil
-        windowSelectionSnapshotCache.removeAll(keepingCapacity: true)
-        windowSelectionCacheOrder.removeAll(keepingCapacity: true)
+        rowSnapshotCache = nil; revisionCaches = RevisionDerivedCaches()
+        windowSelectionSnapshotCache.removeAll(keepingCapacity: true); windowSelectionCacheOrder.removeAll(keepingCapacity: true)
         rowSnapshotsByKey.removeAll(keepingCapacity: true)
-        if !requestQueryCache.isEmpty {
-            let oldCache = requestQueryCache
-            requestQueryCache.removeAll(keepingCapacity: true)
-            requestQueryCacheOrder.removeAll(keepingCapacity: true)
-            releaseInBackground(oldCache)
-        }
+        if !requestQueryCache.isEmpty { let old = requestQueryCache; requestQueryCache.removeAll(keepingCapacity: true); requestQueryCacheOrder.removeAll(keepingCapacity: true); releaseInBackground(old) }
     }
 
-    private func cacheRequestQueryResult(_ records: [UsageRequestRecord], for key: RequestQueryCacheKey) {
-        if let existingIdx = requestQueryCacheOrder.firstIndex(of: key) {
-            requestQueryCacheOrder.remove(at: existingIdx)
-        }
-        requestQueryCacheOrder.append(key)
-        requestQueryCache[key] = records
-        while requestQueryCacheOrder.count > Self.maxRequestQueryCacheEntries {
-            let evictedKey = requestQueryCacheOrder.removeFirst()
-            if let evictedRecords = requestQueryCache.removeValue(forKey: evictedKey) {
-                releaseInBackground(evictedRecords)
-            }
-        }
+    private func cacheRequestQueryResult(_ indices: [Int32], for key: RequestQueryCacheKey) {
+        if let idx = requestQueryCacheOrder.firstIndex(of: key) { requestQueryCacheOrder.remove(at: idx) }
+        requestQueryCacheOrder.append(key); requestQueryCache[key] = indices
+        while requestQueryCacheOrder.count > Self.maxRequestQueryCacheEntries { requestQueryCache.removeValue(forKey: requestQueryCacheOrder.removeFirst()) }
     }
 
-    private func releaseInBackground<T: Sendable>(_ value: T) {
-        guard enableIO else { return }
-        Task.detached(priority: .utility) {
-            _ = value
-        }
-    }
+    private func releaseInBackground<T: Sendable>(_ value: T) { if enableIO { Task.detached(priority: .utility) { _ = value } } }
 
     private func commitOverrideSnapshot(_ overrideSnapshot: UsageAggregateSnapshot) {
-        activeTimeWindowSelection = navigationMachine.timeWindowSelection
-        snapshot = overrideSnapshot
-        let nextHero = UsageHeroMetricSnapshot(from: overrideSnapshot)
-        if heroMetrics != nextHero {
-            heroMetrics = nextHero
-        }
-        let nextHasReqs = !overrideSnapshot.requests.isEmpty
-        if hasRequestsInWindow != nextHasReqs {
-            hasRequestsInWindow = nextHasReqs
-        }
-        sortedModels = overrideSnapshot.sortedModels(by: sortKey)
-        syncSidebarBadgeTone()
-        syncOverrideRequestIndexes(from: overrideSnapshot, resetScroll: false)
-        bumpRowDataRevision()
+        activeTimeWindowSelection = navigationMachine.timeWindowSelection; snapshot = overrideSnapshot
+        let nextHero = UsageHeroMetricSnapshot(from: overrideSnapshot); if heroMetrics != nextHero { heroMetrics = nextHero }
+        let hasReqs = !overrideSnapshot.requests.isEmpty; if hasRequestsInWindow != hasReqs { hasRequestsInWindow = hasReqs }
+        sortedModels = overrideSnapshot.sortedModels(by: sortKey); syncSidebarBadgeTone()
+        syncOverrideRequestIndexes(from: overrideSnapshot, resetScroll: false); bumpRowDataRevision()
     }
 
     private var effectiveAppliedSearchQuery: String {
-        switch searchMachine.phase {
-        case .applying(let query, _), .applied(let query, _):
-            return query
-        case .idle, .debouncing:
-            return ""
-        }
+        switch searchMachine.phase { case .applying(let q, _), .applied(let q, _): q; case .idle, .debouncing: "" }
     }
-
     private var hasActiveRequestLevelScopeFilters: Bool {
-        navigationMachine.focusedBucketID != nil
-            || navigationMachine.heatmapDrillState.isActive
-            || navigationMachine.requestAttributionFilter != nil
-            || navigationMachine.requestDiagnosticFilter != .all
-            || !effectiveAppliedSearchQuery.isEmpty
+        navigationMachine.focusedBucketID != nil || navigationMachine.heatmapDrillState.isActive
+            || navigationMachine.requestAttributionFilter != nil || navigationMachine.requestDiagnosticFilter != .all || !effectiveAppliedSearchQuery.isEmpty
     }
 
     private func commitActiveWindowSnapshot(
-        _ updated: UsageAggregateSnapshot,
-        windowRange: Range<Int>,
-        preSortedModels: [ModelUsageSummary]? = nil,
-        modelOptions: [UsageRequestModelFilterOption],
-        preFilteredRequests: (
-            modelFilter: String?,
-            timingFilter: UsageRequestTimingFilter,
-            sortKey: UsageRequestSortKey,
-            records: [UsageRequestRecord]
-        )? = nil,
-        resetScroll: Bool
+        _ updated: UsageAggregateSnapshot, windowRange: Range<Int>, preSortedModels: [ModelUsageSummary]? = nil,
+        preFilteredIndices: (modelFilter: String?, timingFilter: UsageRequestTimingFilter, sortKey: UsageRequestSortKey, indices: [Int32]?)? = nil, resetScroll: Bool
     ) {
-        cancelPendingRequestFilter()
-
-        activeWindowRange = windowRange
-        activeTimeWindowSelection = navigationMachine.timeWindowSelection
-        snapshot = updated
-        let nextHero = UsageHeroMetricSnapshot(from: updated)
-        if heroMetrics != nextHero {
-            heroMetrics = nextHero
-        }
-        let nextHasReqs = !updated.requests.isEmpty
-        if hasRequestsInWindow != nextHasReqs {
-            hasRequestsInWindow = nextHasReqs
-        }
+        cancelPendingRequestFilter(); activeWindowRange = windowRange; activeTimeWindowSelection = navigationMachine.timeWindowSelection; snapshot = updated
+        let nextHero = UsageHeroMetricSnapshot(from: updated); if heroMetrics != nextHero { heroMetrics = nextHero }
+        let hasReqs = !updated.requests.isEmpty; if hasRequestsInWindow != hasReqs { hasRequestsInWindow = hasReqs }
         sortedModels = preSortedModels ?? updated.sortedModels(by: sortKey)
-        if availableRequestModels != modelOptions {
-            availableRequestModels = modelOptions
-        }
+        let modelOptions = Self.buildModelFilterOptions(from: updated.models); if availableRequestModels != modelOptions { availableRequestModels = modelOptions }
         syncSidebarBadgeTone()
-
-        // Validate the LIVE model filter against the active window's models (never clobber a valid user choice).
-        if let liveFilter = selectedRequestModelFilter,
-           !modelOptions.contains(where: { $0.canonicalFamilyID == liveFilter }) {
-            // `didSet` invokes `refreshFilteredRequests(resetScroll: true)` once.
-            selectedRequestModelFilter = nil
-            bumpRowDataRevision()
-            return
+        if let liveFilter = selectedRequestModelFilter, !modelOptions.contains(where: { $0.canonicalFamilyID == liveFilter }) {
+            selectedRequestModelFilter = nil; bumpRowDataRevision(); return
         }
-
-        if let preFiltered = preFilteredRequests,
-           !hasActiveRequestLevelScopeFilters,
-           selectedRequestModelFilter == preFiltered.modelFilter,
-           requestTimingFilter == preFiltered.timingFilter,
-           requestSortKey == preFiltered.sortKey {
-            if preFiltered.modelFilter != nil
-                || preFiltered.timingFilter != .all
-                || preFiltered.sortKey != .timeDescending {
-                let queryKey = RequestQueryCacheKey(
-                    snapshotKey: activeSnapshotKey,
-                    windowRange: windowRange,
-                    timeWindowSelection: navigationMachine.timeWindowSelection,
-                    modelFilter: preFiltered.modelFilter,
-                    timingFilter: preFiltered.timingFilter,
-                    focusedBucketID: nil,
-                    heatmapDrillFilter: nil,
-                    diagnosticFilter: .all,
-                    attributionFilter: nil,
-                    searchQuery: "",
-                    sortKey: preFiltered.sortKey
-                )
-                cacheRequestQueryResult(preFiltered.records, for: queryKey)
+        if let pre = preFilteredIndices, !hasActiveRequestLevelScopeFilters, selectedRequestModelFilter == pre.modelFilter, requestTimingFilter == pre.timingFilter, requestSortKey == pre.sortKey {
+            if let indices = pre.indices, (pre.modelFilter != nil || pre.timingFilter != .all || pre.sortKey != .timeDescending) {
+                cacheRequestQueryResult(indices, for: RequestQueryCacheKey(
+                    snapshotKey: activeSnapshotKey, windowRange: windowRange, timeWindowSelection: navigationMachine.timeWindowSelection,
+                    modelFilter: pre.modelFilter, timingFilter: pre.timingFilter, focusedBucketID: nil, heatmapDrillFilter: nil,
+                    diagnosticFilter: .all, attributionFilter: nil, searchQuery: "", sortKey: pre.sortKey
+                ))
             }
-            if requestQueryState != .synchronized {
-                requestQueryState = .synchronized
-            }
-            let oldFiltered = filteredRequests
-            filteredRequests = preFiltered.records
-            if oldFiltered.count >= 1_000 {
-                releaseInBackground(oldFiltered)
-            }
-            reconcileRequestSelections()
-            requestDataRevision &+= 1
-            if resetScroll {
-                requestScrollToTopToken &+= 1
-            }
-        } else {
-            refreshFilteredRequests(resetScroll: resetScroll)
-        }
+            commitFilteredRequestIndices(pre.indices, resetScroll: resetScroll, searchGeneration: nil)
+        } else { refreshFilteredRequests(resetScroll: resetScroll) }
         bumpRowDataRevision()
     }
 
     private func syncOverrideRequestIndexes(from snapshot: UsageAggregateSnapshot, resetScroll: Bool) {
-        var byKey: [TurnKey: UsageRequestRecord] = [:]
-        byKey.reserveCapacity(snapshot.requests.count)
-        for record in snapshot.requests {
-            byKey[record.turnKey] = record
-        }
-        overrideRequestByKey = byKey
-        activeWindowRange = 0..<snapshot.requests.count
-        let options = Self.buildModelFilterOptions(from: snapshot.models)
-        if availableRequestModels != options {
-            availableRequestModels = options
-        }
-        if let activeFilter = selectedRequestModelFilter,
-           !availableRequestModels.contains(where: { $0.canonicalFamilyID == activeFilter }) {
-            // `didSet` triggers `refreshFilteredRequests(resetScroll: true)` once.
-            selectedRequestModelFilter = nil
-            return
-        }
+        var byKey: [TurnKey: (record: UsageRequestRecord, index: Int)] = [:]; byKey.reserveCapacity(snapshot.requests.count)
+        for (i, r) in snapshot.requests.enumerated() { byKey[r.turnKey] = (r, i) }
+        overrideRequestByKey = byKey; activeWindowRange = 0..<snapshot.requests.count
+        let options = Self.buildModelFilterOptions(from: snapshot.models); if availableRequestModels != options { availableRequestModels = options }
+        if let f = selectedRequestModelFilter, !availableRequestModels.contains(where: { $0.canonicalFamilyID == f }) { selectedRequestModelFilter = nil; return }
         refreshFilteredRequests(resetScroll: resetScroll)
     }
 
-    private func refreshFilteredRequests(
-        resetScroll: Bool,
-        clearStaleOnAsyncStart: Bool = false,
-        searchGeneration: UInt64? = nil
-    ) {
+    private func commitFilteredRequestIndices(_ indices: [Int32]?, resetScroll: Bool, searchGeneration: UInt64?) {
+        if requestQueryState != .synchronized { requestQueryState = .synchronized }
+        activeFilteredIndices = indices; lazyFilteredRequestsCache = nil
+        if let searchGeneration { _ = searchMachine.transition(.applyCompleted(generation: searchGeneration)) }
+        reconcileRequestSelections(); requestDataRevision &+= 1
+        if resetScroll { requestScrollToTopToken &+= 1 }
+    }
+
+    private nonisolated static func computeFilteredIndices(
+        prepared: UsagePreparedIndex?, windowRange: Range<Int>, overrideRequests: [UsageRequestRecord], overrideIndexByKey: [TurnKey: Int],
+        modelFamilyID: String?, timingFilter: UsageRequestTimingFilter, sortKey: UsageRequestSortKey, focusedBucketInterval: DateInterval?,
+        heatmapDrillFilter: UsageHeatmapDrillFilter?, diagnosticFilter: UsageRequestDiagnosticFilter, requestAttributionFilter: UsageRequestAttributionFilter?,
+        searchQuery: String?, conversationMetadata: [String: UsageConversationMetadata]
+    ) -> [Int32] {
+        if let prepared {
+            return prepared.filterAndSortRequestIndices(in: windowRange, calendar: .current, modelFamilyID: modelFamilyID, timingFilter: timingFilter, sortKey: sortKey, focusedBucketInterval: focusedBucketInterval, heatmapDrillFilter: heatmapDrillFilter, diagnosticFilter: diagnosticFilter, requestAttributionFilter: requestAttributionFilter, searchQuery: searchQuery)
+        }
+        return UsageAggregator.filterAndSortRequests(overrideRequests, modelFamilyID: modelFamilyID, timingFilter: timingFilter, sortKey: sortKey, assumePreSortedByTimeDescending: true, focusedBucketInterval: focusedBucketInterval, heatmapDrillFilter: heatmapDrillFilter, diagnosticFilter: diagnosticFilter, requestAttributionFilter: requestAttributionFilter, searchQuery: searchQuery, conversationMetadata: conversationMetadata, calendar: .current)
+            .compactMap { overrideIndexByKey[$0.turnKey].map(Int32.init) }
+    }
+
+    private func refreshFilteredRequests(resetScroll: Bool, clearStaleOnAsyncStart: Bool = false, searchGeneration: UInt64? = nil) {
         cancelPendingRequestFilter()
+        let windowRange = activeWindowRange, modelFilter = selectedRequestModelFilter, timingFilter = requestTimingFilter
+        let focusedBucketID = navigationMachine.focusedBucketID, focusedInterval = focusedBucket?.interval
+        let heatmapDrill = navigationMachine.heatmapDrillFilter, diagnosticFilter = navigationMachine.requestDiagnosticFilter
+        let attributionFilter = navigationMachine.requestAttributionFilter, appliedQuery = effectiveAppliedSearchQuery
+        let conversationMetadata = rawConversationMetadata, reqSort = requestSortKey
 
-        let sourceRequests = snapshot.requests
-        let windowRange = activeWindowRange
-        let windowSelection = navigationMachine.timeWindowSelection
-        let modelFilter = selectedRequestModelFilter
-        let timingFilter = requestTimingFilter
-        let focusedBucketID = navigationMachine.focusedBucketID
-        let focusedInterval = focusedBucket?.interval
-        let heatmapDrill = navigationMachine.heatmapDrillFilter
-        let diagnosticFilter = navigationMachine.requestDiagnosticFilter
-        let attributionFilter = navigationMachine.requestAttributionFilter
-        let appliedQuery = effectiveAppliedSearchQuery
-        let conversationMetadata = rawConversationMetadata
-        let reqSort = requestSortKey
-
-        // Fast path 0: empty window (e.g. empty 24H) always clears `filteredRequests` immediately in O(1)
-        // so stale records from a wider range are never retained even while on the Models tab.
-        if sourceRequests.isEmpty {
-            if requestQueryState != .synchronized {
-                requestQueryState = .synchronized
-            }
-            let oldFiltered = filteredRequests
-            filteredRequests = []
-            if oldFiltered.count >= 1_000 {
-                releaseInBackground(oldFiltered)
-            }
-            if let searchGeneration {
-                _ = searchMachine.transition(.applyCompleted(generation: searchGeneration))
-            }
-            reconcileRequestSelections()
-            requestDataRevision &+= 1
-            if resetScroll {
-                requestScrollToTopToken &+= 1
-            }
-            return
+        if windowRange.isEmpty { commitFilteredRequestIndices([], resetScroll: resetScroll, searchGeneration: searchGeneration); return }
+        if modelFilter == nil, timingFilter == .all, focusedBucketID == nil, heatmapDrill == nil, diagnosticFilter == .all, attributionFilter == nil, appliedQuery.isEmpty, reqSort == .timeDescending {
+            commitFilteredRequestIndices(nil, resetScroll: resetScroll, searchGeneration: searchGeneration); return
         }
-
-        // Fast path 1: default `.timeDescending` with no filters or scope constraints is an O(1) zero-copy pass.
-        if modelFilter == nil,
-           timingFilter == .all,
-           focusedBucketID == nil,
-           heatmapDrill == nil,
-           diagnosticFilter == .all,
-           attributionFilter == nil,
-           appliedQuery.isEmpty,
-           reqSort == .timeDescending {
-            if requestQueryState != .synchronized {
-                requestQueryState = .synchronized
-            }
-            let oldFiltered = filteredRequests
-            filteredRequests = sourceRequests
-            if oldFiltered.count >= 1_000 {
-                releaseInBackground(oldFiltered)
-            }
-            if let searchGeneration {
-                _ = searchMachine.transition(.applyCompleted(generation: searchGeneration))
-            }
-            reconcileRequestSelections()
-            requestDataRevision &+= 1
-            if resetScroll {
-                requestScrollToTopToken &+= 1
-            }
-            return
-        }
-
-        // Fast path 2: O(1) hit in bounded multi-dimensional request query cache.
         let queryKey = RequestQueryCacheKey(
-            snapshotKey: activeSnapshotKey,
-            windowRange: windowRange,
-            timeWindowSelection: windowSelection,
-            modelFilter: modelFilter,
-            timingFilter: timingFilter,
-            focusedBucketID: focusedBucketID,
-            heatmapDrillFilter: heatmapDrill,
-            diagnosticFilter: diagnosticFilter,
-            attributionFilter: attributionFilter,
-            searchQuery: appliedQuery,
-            sortKey: reqSort
+            snapshotKey: activeSnapshotKey, windowRange: windowRange, timeWindowSelection: navigationMachine.timeWindowSelection,
+            modelFilter: modelFilter, timingFilter: timingFilter, focusedBucketID: focusedBucketID, heatmapDrillFilter: heatmapDrill,
+            diagnosticFilter: diagnosticFilter, attributionFilter: attributionFilter, searchQuery: appliedQuery, sortKey: reqSort
         )
-        if let cached = requestQueryCache[queryKey] {
-            if requestQueryState != .synchronized {
-                requestQueryState = .synchronized
-            }
-            let oldFiltered = filteredRequests
-            filteredRequests = cached
-            if oldFiltered.count >= 1_000 {
-                releaseInBackground(oldFiltered)
-            }
-            if let searchGeneration {
-                _ = searchMachine.transition(.applyCompleted(generation: searchGeneration))
-            }
-            reconcileRequestSelections()
-            requestDataRevision &+= 1
-            if resetScroll {
-                requestScrollToTopToken &+= 1
-            }
-            return
-        }
-
-        // Fast path 3: when viewing Overview/Sessions in live mode (`enableIO == true`) without an active
-        // search apply generation, defer uncached filter/sort work until opening the Requests tab.
+        if let cached = requestQueryCache[queryKey] { commitFilteredRequestIndices(cached, resetScroll: resetScroll, searchGeneration: searchGeneration); return }
         if enableIO && activeTab != .requests && searchGeneration == nil {
-            let mergedReset: Bool = if case .deferred(let existingReset) = requestQueryState {
-                existingReset || resetScroll
-            } else {
-                resetScroll
-            }
-            requestQueryState = .deferred(resetScroll: mergedReset)
-            reconcileRequestSelections()
-            return
+            let mergedReset = if case .deferred(let e) = requestQueryState { e || resetScroll } else { resetScroll }
+            requestQueryState = .deferred(resetScroll: mergedReset); reconcileRequestSelections(); return
         }
 
-        // Offload uncached filter/sort on large request sets while keeping Hero metrics & Models synchronous.
-        if enableIO && sourceRequests.count >= Self.asyncRequestSortThreshold {
-            let gen = requestFilterGeneration
-            requestQueryState = .filtering(generation: gen, resetScroll: resetScroll)
-            if clearStaleOnAsyncStart && !filteredRequests.isEmpty {
-                let oldFiltered = filteredRequests
-                filteredRequests = []
-                if oldFiltered.count >= 1_000 {
-                    releaseInBackground(oldFiltered)
-                }
-                requestDataRevision &+= 1
-            }
+        let activePrepared: UsagePreparedIndex? = (preparedIndex?.key == activeSnapshotKey) ? preparedIndex?.index : nil
+        let overrideReqs = activePrepared == nil ? snapshot.requests : []
+        let overrideIdxByKey = activePrepared == nil ? overrideRequestByKey.mapValues(\.index) : [:]
+        let queryStr = appliedQuery.isEmpty ? nil : appliedQuery
+
+        if enableIO && windowRange.count >= Self.asyncRequestSortThreshold {
+            let gen = requestFilterGeneration; requestQueryState = .filtering(generation: gen, resetScroll: resetScroll)
+            if clearStaleOnAsyncStart && filteredRequestCount > 0 { activeFilteredIndices = []; lazyFilteredRequestsCache = nil; requestDataRevision &+= 1 }
             reconcileRequestSelections()
-            let task = Task.detached(priority: .userInitiated) { [weak self] in
+            setManagedTask(Task.detached(priority: .userInitiated) { [weak self] in
                 guard !Task.isCancelled else {
-                    if let searchGeneration {
-                        await MainActor.run { [weak self] in
-                            _ = self?.searchMachine.transition(.applyFailedOrCancelled(generation: searchGeneration))
-                        }
-                    }
+                    if let searchGeneration { await MainActor.run { [weak self] in _ = self?.searchMachine.transition(.applyFailedOrCancelled(generation: searchGeneration)) } }
                     return
                 }
-                let computed = UsageAggregator.filterAndSortRequests(
-                    sourceRequests,
-                    modelFamilyID: modelFilter,
-                    timingFilter: timingFilter,
-                    sortKey: reqSort,
-                    assumePreSortedByTimeDescending: true,
-                    focusedBucketInterval: focusedInterval,
-                    heatmapDrillFilter: heatmapDrill,
-                    diagnosticFilter: diagnosticFilter,
-                    requestAttributionFilter: attributionFilter,
-                    searchQuery: appliedQuery.isEmpty ? nil : appliedQuery,
-                    conversationMetadata: conversationMetadata,
-                    calendar: .current
+                let computed = Self.computeFilteredIndices(
+                    prepared: activePrepared, windowRange: windowRange, overrideRequests: overrideReqs, overrideIndexByKey: overrideIdxByKey,
+                    modelFamilyID: modelFilter, timingFilter: timingFilter, sortKey: reqSort, focusedBucketInterval: focusedInterval,
+                    heatmapDrillFilter: heatmapDrill, diagnosticFilter: diagnosticFilter, requestAttributionFilter: attributionFilter,
+                    searchQuery: queryStr, conversationMetadata: conversationMetadata
                 )
                 guard !Task.isCancelled else {
-                    if let searchGeneration {
-                        await MainActor.run { [weak self] in
-                            _ = self?.searchMachine.transition(.applyFailedOrCancelled(generation: searchGeneration))
-                        }
-                    }
+                    if let searchGeneration { await MainActor.run { [weak self] in _ = self?.searchMachine.transition(.applyFailedOrCancelled(generation: searchGeneration)) } }
                     return
                 }
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     guard !Task.isCancelled, self.requestFilterGeneration == gen else {
-                        if let searchGeneration {
-                            _ = self.searchMachine.transition(.applyFailedOrCancelled(generation: searchGeneration))
-                        }
-                        return
+                        if let searchGeneration { _ = self.searchMachine.transition(.applyFailedOrCancelled(generation: searchGeneration)) }; return
                     }
-                    self.requestFilterTask = nil
                     self.setManagedTask(nil, for: .requestFilter)
-                    self.requestQueryState = .synchronized
-                    if self.activeSnapshotKey == queryKey.snapshotKey && self.activeWindowRange == queryKey.windowRange {
-                        self.cacheRequestQueryResult(computed, for: queryKey)
-                    }
-                    let oldFiltered = self.filteredRequests
-                    self.filteredRequests = computed
-                    if oldFiltered.count >= 1_000 {
-                        self.releaseInBackground(oldFiltered)
-                    }
-                    if let searchGeneration {
-                        _ = self.searchMachine.transition(.applyCompleted(generation: searchGeneration))
-                    }
-                    self.reconcileRequestSelections()
-                    self.requestDataRevision &+= 1
-                    if resetScroll {
-                        self.requestScrollToTopToken &+= 1
-                    }
+                    if self.activeSnapshotKey == queryKey.snapshotKey && self.activeWindowRange == queryKey.windowRange { self.cacheRequestQueryResult(computed, for: queryKey) }
+                    self.commitFilteredRequestIndices(computed, resetScroll: resetScroll, searchGeneration: searchGeneration)
                 }
-            }
-            requestFilterTask = task
-            setManagedTask(task, for: .requestFilter)
+            }, for: .requestFilter)
             return
         }
 
-        if requestQueryState != .synchronized {
-            requestQueryState = .synchronized
-        }
-        let computed = UsageAggregator.filterAndSortRequests(
-            sourceRequests,
-            modelFamilyID: modelFilter,
-            timingFilter: timingFilter,
-            sortKey: reqSort,
-            assumePreSortedByTimeDescending: true,
-            focusedBucketInterval: focusedInterval,
-            heatmapDrillFilter: heatmapDrill,
-            diagnosticFilter: diagnosticFilter,
-            requestAttributionFilter: attributionFilter,
-            searchQuery: appliedQuery.isEmpty ? nil : appliedQuery,
-            conversationMetadata: conversationMetadata,
-            calendar: .current
+        let computed = Self.computeFilteredIndices(
+            prepared: activePrepared, windowRange: windowRange, overrideRequests: overrideReqs, overrideIndexByKey: overrideIdxByKey,
+            modelFamilyID: modelFilter, timingFilter: timingFilter, sortKey: reqSort, focusedBucketInterval: focusedInterval,
+            heatmapDrillFilter: heatmapDrill, diagnosticFilter: diagnosticFilter, requestAttributionFilter: attributionFilter,
+            searchQuery: queryStr, conversationMetadata: conversationMetadata
         )
         cacheRequestQueryResult(computed, for: queryKey)
-        let oldFiltered = filteredRequests
-        filteredRequests = computed
-        if oldFiltered.count >= 1_000 {
-            releaseInBackground(oldFiltered)
-        }
-        if let searchGeneration {
-            _ = searchMachine.transition(.applyCompleted(generation: searchGeneration))
-        }
-        reconcileRequestSelections()
-        requestDataRevision &+= 1
-        if resetScroll {
-            requestScrollToTopToken &+= 1
-        }
+        commitFilteredRequestIndices(computed, resetScroll: resetScroll, searchGeneration: searchGeneration)
     }
 
     private func lookupRequestInActiveWindow(for key: TurnKey) -> UsageRequestRecord? {
-        if let prepared = preparedIndex, prepared.key == activeSnapshotKey {
-            return prepared.index.record(for: key, inRange: activeWindowRange)
-        }
-        return overrideRequestByKey[key]
+        if let prepared = preparedIndex, prepared.key == activeSnapshotKey { return prepared.index.record(for: key, inRange: activeWindowRange) }
+        return overrideRequestByKey[key]?.record
     }
 
     private func matchesActiveRequestFilters(_ record: UsageRequestRecord) -> Bool {
-        if let modelFilter = selectedRequestModelFilter, record.canonicalFamilyID != modelFilter {
-            return false
-        }
-        if requestTimingFilter == .timedOnly && record.primaryTokensPerSecond == nil {
-            return false
-        }
+        if let m = selectedRequestModelFilter, record.canonicalFamilyID != m { return false }
+        if requestTimingFilter == .timedOnly && record.primaryTokensPerSecond == nil { return false }
         if hasActiveRequestLevelScopeFilters {
-            let appliedQuery = effectiveAppliedSearchQuery
-            let matched = UsageAggregator.filterAndSortRequests(
-                [record],
-                modelFamilyID: selectedRequestModelFilter,
-                timingFilter: requestTimingFilter,
-                sortKey: .timeDescending,
-                assumePreSortedByTimeDescending: true,
-                focusedBucketInterval: focusedBucket?.interval,
-                heatmapDrillFilter: navigationMachine.heatmapDrillFilter,
-                diagnosticFilter: navigationMachine.requestDiagnosticFilter,
-                requestAttributionFilter: navigationMachine.requestAttributionFilter,
-                searchQuery: appliedQuery.isEmpty ? nil : appliedQuery,
-                conversationMetadata: rawConversationMetadata,
-                calendar: .current
-            )
-            return !matched.isEmpty
+            let q = effectiveAppliedSearchQuery
+            return !UsageAggregator.filterAndSortRequests(
+                [record], modelFamilyID: selectedRequestModelFilter, timingFilter: requestTimingFilter, sortKey: .timeDescending,
+                assumePreSortedByTimeDescending: true, focusedBucketInterval: focusedBucket?.interval,
+                heatmapDrillFilter: navigationMachine.heatmapDrillFilter, diagnosticFilter: navigationMachine.requestDiagnosticFilter,
+                requestAttributionFilter: navigationMachine.requestAttributionFilter, searchQuery: q.isEmpty ? nil : q,
+                conversationMetadata: rawConversationMetadata, calendar: .current
+            ).isEmpty
         }
         return true
     }
 
     private func reconcileRequestSelections() {
-        let validWorkspaceIDs = Set(snapshot.workspaces.map(\.workspaceID))
-        let validSessionIDs = Set(snapshot.sessionTrees.map(\.rootConversationID))
-        var workspaceNames: [String: String] = [:]
-        workspaceNames.reserveCapacity(snapshot.workspaces.count)
-        for ws in snapshot.workspaces {
-            workspaceNames[ws.workspaceID] = ws.displayName
+        let validWS = Set(snapshot.workspaces.map(\.workspaceID)), validSess = Set(snapshot.sessionTrees.map(\.rootConversationID))
+        let wsNames = Dictionary(uniqueKeysWithValues: snapshot.workspaces.map { ($0.workspaceID, $0.displayName) })
+        let validBuckets = navigationMachine.timeWindowSelection.isHourlyTrend ? Set(snapshot.hourlyBuckets.map(\.hourKey)) : Set(snapshot.dailyBuckets.map(\.dayKey))
+        var validDrills: Set<UsageHeatmapDrillFilter> = []
+        if let d = navigationMachine.heatmapDrillFilter {
+            let has = (preparedIndex?.key == activeSnapshotKey)
+                ? !(preparedIndex?.index.filterAndSortRequestIndices(in: activeWindowRange, calendar: .current, heatmapDrillFilter: d).isEmpty ?? true)
+                : !UsageAggregator.filterAndSortRequests(snapshot.requests, assumePreSortedByTimeDescending: true, heatmapDrillFilter: d, calendar: .current).isEmpty
+            if has { validDrills.insert(d) }
         }
-
-        let validBucketIDs: Set<String> = navigationMachine.timeWindowSelection.isHourlyTrend
-            ? Set(snapshot.hourlyBuckets.map(\.hourKey))
-            : Set(snapshot.dailyBuckets.map(\.dayKey))
-
-        var validHeatmapDrillFilters: Set<UsageHeatmapDrillFilter> = []
-        if let activeDrill = navigationMachine.heatmapDrillFilter {
-            let hasDrillMatches = !UsageAggregator.filterAndSortRequests(
-                snapshot.requests,
-                assumePreSortedByTimeDescending: true,
-                heatmapDrillFilter: activeDrill,
-                calendar: .current
-            ).isEmpty
-            if hasDrillMatches {
-                validHeatmapDrillFilters.insert(activeDrill)
-            }
+        var validAttrs: Set<UsageRequestAttributionFilter> = []
+        for m in snapshot.models { validAttrs.insert(.modelFamily(m.canonicalFamilyID)) }
+        for e in snapshot.effortTiers where e.requestCount > 0 { validAttrs.insert(.effortTier(e.tier)) }
+        for c in snapshot.clientSurfaces where c.requestCount > 0 { validAttrs.insert(.clientSurface(c.surface)) }
+        let validReqs: Set<TurnKey> = if case .requestDetail(let k, _) = navigationMachine.detailRoute, lookupRequestInActiveWindow(for: k) != nil { [k] } else { [] }
+        var validActors: Set<String> = [], validSteps: Set<String> = []
+        if case .sessionDetail(let rID, _, _, _, _) = navigationMachine.detailRoute, let s = snapshot.sessionTrees.first(where: { $0.rootConversationID == rID }) {
+            validActors.insert(s.rootConversationID); for sub in s.subagents { validActors.insert(sub.conversationID) }; for st in s.stepTrajectory { validSteps.insert(st.id) }
         }
-
-        var validAttributionFilters: Set<UsageRequestAttributionFilter> = []
-        validAttributionFilters.reserveCapacity(
-            snapshot.models.count + snapshot.effortTiers.count + snapshot.clientSurfaces.count
-        )
-        for model in snapshot.models {
-            validAttributionFilters.insert(.modelFamily(model.canonicalFamilyID))
-        }
-        for effort in snapshot.effortTiers where effort.requestCount > 0 {
-            validAttributionFilters.insert(.effortTier(effort.tier))
-        }
-        for client in snapshot.clientSurfaces where client.requestCount > 0 {
-            validAttributionFilters.insert(.clientSurface(client.surface))
-        }
-
-        let validRequestKeys: Set<TurnKey>
-        if case .requestDetail(let inspectedKey, _) = navigationMachine.detailRoute,
-           lookupRequestInActiveWindow(for: inspectedKey) != nil {
-            validRequestKeys = [inspectedKey]
-        } else {
-            validRequestKeys = []
-        }
-
-        var validDetailActorIDs: Set<String> = []
-        var validDetailStepIDs: Set<String> = []
-        if case .sessionDetail(let rootID, _, _, _, _) = navigationMachine.detailRoute,
-           let session = snapshot.sessionTrees.first(where: { $0.rootConversationID == rootID }) {
-            validDetailActorIDs.insert(session.rootConversationID)
-            for sub in session.subagents {
-                validDetailActorIDs.insert(sub.conversationID)
-            }
-            for step in session.stepTrajectory {
-                validDetailStepIDs.insert(step.id)
-            }
-        }
-
-        navigationMachine.transition(
-            .reconcileSnapshot(
-                validWorkspaceIDs: validWorkspaceIDs,
-                validSessionIDs: validSessionIDs,
-                validRequestKeys: validRequestKeys,
-                validDetailActorIDs: validDetailActorIDs,
-                validDetailStepIDs: validDetailStepIDs,
-                workspaceDisplayNames: workspaceNames,
-                validBucketIDs: validBucketIDs,
-                validHeatmapDrillFilters: validHeatmapDrillFilters,
-                validAttributionFilters: validAttributionFilters
-            )
-        )
-
-        if let selected = selectedRequestKey {
-            guard let record = lookupRequestInActiveWindow(for: selected),
-                  matchesActiveRequestFilters(record) else {
-                selectedRequestKey = nil
-                return
-            }
-        }
+        navigationMachine.transition(.reconcileSnapshot(
+            validWorkspaceIDs: validWS, validSessionIDs: validSess, validRequestKeys: validReqs, validDetailActorIDs: validActors,
+            validDetailStepIDs: validSteps, workspaceDisplayNames: wsNames, validBucketIDs: validBuckets, validHeatmapDrillFilters: validDrills, validAttributionFilters: validAttrs
+        ))
+        if let sel = selectedRequestKey, let rec = lookupRequestInActiveWindow(for: sel), matchesActiveRequestFilters(rec) { return }
+        if selectedRequestKey != nil { selectedRequestKey = nil }
     }
 
-    private nonisolated static func mergeModelFilterOptionsByRange(
-        previous: PrecomputedRangesCache,
-        updatedBundle: UsageTimeRangeSnapshotBundle
-    ) -> [UsageTimeRange: [UsageRequestModelFilterOption]] {
-        let prevCounts = previous.bundle.windowCounts
-        let nextCounts = updatedBundle.windowCounts
-        return [
-            .day24h: (prevCounts.day24h == nextCounts.day24h)
-                ? (previous.modelOptionsByRange[.day24h] ?? buildModelFilterOptions(from: updatedBundle.day24h.models))
-                : buildModelFilterOptions(from: updatedBundle.day24h.models),
-            .days7: (prevCounts.days7 == nextCounts.days7)
-                ? (previous.modelOptionsByRange[.days7] ?? buildModelFilterOptions(from: updatedBundle.days7.models))
-                : buildModelFilterOptions(from: updatedBundle.days7.models),
-            .days30: (prevCounts.days30 == nextCounts.days30)
-                ? (previous.modelOptionsByRange[.days30] ?? buildModelFilterOptions(from: updatedBundle.days30.models))
-                : buildModelFilterOptions(from: updatedBundle.days30.models),
-            .all: (prevCounts.all == nextCounts.all)
-                ? (previous.modelOptionsByRange[.all] ?? buildModelFilterOptions(from: updatedBundle.all.models))
-                : buildModelFilterOptions(from: updatedBundle.all.models)
-        ]
+    private nonisolated static func buildModelFilterOptions(from models: [ModelUsageSummary]) -> [UsageRequestModelFilterOption] {
+        models.sorted { $0.requestCount != $1.requestCount ? $0.requestCount > $1.requestCount : $0.canonicalFamilyID < $1.canonicalFamilyID }
+            .map { UsageRequestModelFilterOption(canonicalFamilyID: $0.canonicalFamilyID, displayName: $0.displayName, requestCount: $0.requestCount) }
     }
 
-    private nonisolated static func buildModelFilterOptionsByRange(
-        from bundle: UsageTimeRangeSnapshotBundle
-    ) -> [UsageTimeRange: [UsageRequestModelFilterOption]] {
-        [
-            .day24h: buildModelFilterOptions(from: bundle.day24h.models),
-            .days7: buildModelFilterOptions(from: bundle.days7.models),
-            .days30: buildModelFilterOptions(from: bundle.days30.models),
-            .all: buildModelFilterOptions(from: bundle.all.models)
-        ]
-    }
+    private func resortInMemory() { sortedModels = snapshot.sortedModels(by: sortKey); bumpRowDataRevision() }
+    private func bumpRowDataRevision() { rowDataRevision &+= 1; rowSnapshotCache = nil; revisionCaches = RevisionDerivedCaches() }
 
-    private nonisolated static func buildModelFilterOptions(
-        from models: [ModelUsageSummary]
-    ) -> [UsageRequestModelFilterOption] {
-        models
-            .sorted { lhs, rhs in
-                if lhs.requestCount != rhs.requestCount {
-                    return lhs.requestCount > rhs.requestCount
-                }
-                return lhs.canonicalFamilyID < rhs.canonicalFamilyID
-            }
-            .map {
-                UsageRequestModelFilterOption(
-                    canonicalFamilyID: $0.canonicalFamilyID,
-                    displayName: $0.displayName,
-                    requestCount: $0.requestCount
-                )
-            }
-    }
-
-    private func resortInMemory() {
-        sortedModels = snapshot.sortedModels(by: sortKey)
-        bumpRowDataRevision()
-    }
-
-    private func bumpRowDataRevision() {
-        rowDataRevision &+= 1
-        rowSnapshotCache = nil
-        workspaceRowSnapshotCache = nil
-        effortRowSnapshotCache = nil
-        clientSurfaceRowSnapshotCache = nil
-        activityHeatmapSnapshotCache = nil
-        historicalRhythmSnapshotCache = nil
-        overviewCostAnatomyCache = nil
-        attributionTopDriverCache = nil
-        sessionDetailViewSnapshotCache = nil
-        sessionViewSnapshotCache = nil
-        trendSeriesCache = nil
-        scatterPlotCache = nil
-    }
-
-    /// Pre-computes all formatted strings, fractions, tones, and hover-detail snapshots on `@MainActor`
-    /// once per `(rowDataRevision, l10n.lang)` before entering `ForEach`, guaranteeing zero per-body
-    /// string allocations and zero `@MainActor` executor checks on the DisplayLink thread.
     private func buildRowSnapshots(models: [ModelUsageSummary], l10n: L10n) -> [UsageModelRowSnapshot] {
-        var result: [UsageModelRowSnapshot] = []
-        result.reserveCapacity(models.count)
-
-        for (index, model) in models.enumerated() {
-            let resolvedPricing = resolvedPricing(for: model)
-            let isUnpriced = !model.costProvenance.isPriced || model.totalCostUSD == nil
-            let provenanceShort: String = if let tier = model.costProvenance.sourceTier {
-                l10n.usageSourceTierShort(tier)
-            } else {
-                l10n.usageUnpricedShort
-            }
-            let provenanceFull: String = if let tier = model.costProvenance.sourceTier {
-                l10n.usageSourceTierLabel(tier)
-            } else {
-                l10n.usageUnpricedShort
-            }
-
-            let cacheTone = UsageCacheTone.classify(model.cacheHitRate)
-            let cacheFraction: Double? = model.cacheHitRate.map { min(max($0, 0.0), 1.0) }
-            let ttftFormatted = Self.formatLatencyMs(model.medianTTFTMs)
-            let ttftDisplay = model.medianTTFTMs != nil ? "TTFT \(ttftFormatted)" : "—"
-
-            let inCompact = Self.formatCompactTokens(model.inputTokens)
-            let outCompact = Self.formatCompactTokens(model.outputTokens)
-            let cacheRCompact = Self.formatCompactTokens(model.cacheReadTokens)
-
-            let rateItems = buildRateLines(resolvedPricing: resolvedPricing, l10n: l10n)
-            let aboveTierSummary = buildAboveTierSummary(resolvedPricing: resolvedPricing)
-
-            let detail = UsageModelDetailSnapshot(
-                displayName: model.displayName,
-                canonicalFamilyID: model.canonicalFamilyID,
-                sourceLabel: l10n.usageDetailSource,
-                sourceValue: provenanceFull,
-                unitRatesHeader: l10n.usageDetailUnitRates,
-                rateLines: rateItems,
-                aboveTierLabel: aboveTierSummary != nil ? l10n.usageDetailAboveTier : nil,
-                aboveTierValue: aboveTierSummary,
-                unpricedHint: isUnpriced ? l10n.usageDetailUnpricedHint : nil,
-                telemetryHeader: l10n.usageDetailTelemetry,
-                requestsLabel: l10n.usageColRequests,
-                requestsValue: Self.formatExactInteger(Int64(model.requestCount)),
-                inputLabel: l10n.usageDetailInput,
-                inputValue: Self.formatExactInteger(model.inputTokens),
-                outputLabel: l10n.usageDetailOutput,
-                outputValue: Self.formatExactInteger(model.outputTokens),
-                thinkingLabel: model.thinkingTokens > 0 ? l10n.usageDetailThinking : nil,
-                thinkingValue: model.thinkingTokens > 0
-                    ? Self.formatExactInteger(model.thinkingTokens)
-                    : nil,
-                cacheReadLabel: l10n.usageDetailCacheRead,
-                cacheReadValue: Self.formatExactInteger(model.cacheReadTokens),
-                cacheWriteLabel: model.cacheWriteTokens > 0 ? l10n.usageDetailCacheWrite5m : nil,
-                cacheWriteValue: model.cacheWriteTokens > 0
-                    ? Self.formatExactInteger(model.cacheWriteTokens)
-                    : nil,
-                decodeSpeedLabel: l10n.usageMethodologyDecodeTitle,
-                decodeSpeedValue: {
-                    let base = Self.formatSpeedWithUnit(model.decodeTokensPerSecond)
-                    if model.decodeTokensPerSecond != nil && model.requestCount > 0 && model.speedSampleCount < model.requestCount {
-                        return "\(base) (\(model.speedSampleCount)/\(model.requestCount))"
-                    }
-                    return base
-                }(),
-                e2eSpeedLabel: l10n.usageDetailE2ESpeed,
-                e2eSpeedValue: Self.formatSpeedWithUnit(model.e2eTokensPerSecond),
-                ttftLabel: l10n.usageMethodologyTTFTTitle,
-                ttftValue: ttftFormatted
-            )
-
-            let row = UsageModelRowSnapshot(
-                id: model.canonicalFamilyID,
-                displayName: model.displayName,
-                requestsSubtitle: "\(model.requestCount) \(l10n.usageRequestsShort)",
-                isUnpriced: isUnpriced,
-                unpricedShortLabel: l10n.usageUnpricedShort,
-                hasHistoricalRateBadge: model.costProvenance.sourceTier == .rateSchedule,
-                estimatedSpeedText: Self.formatModelPrimarySpeed(model, l10n: l10n),
-                isPrimarySpeedBufferedFallback: model.isPrimarySpeedBufferedFallback,
-                speedTooltip: l10n.usageModelSpeedTooltip(
-                    isFallback: model.isPrimarySpeedBufferedFallback,
-                    sampleCount: model.speedSampleCount,
-                    total: model.requestCount
-                ),
-                ttftText: ttftDisplay,
-                ccSwitchTTFTText: Self.formatExactSeconds(model.medianTTFTMs),
-                cacheHitText: Self.formatCCSwitchHitRate(model.cacheHitRate),
-                cacheFillFraction: cacheFraction,
-                cacheTone: cacheTone,
-                totalTokensText: Self.formatCCSwitchTokens(model.totalTokens),
-                tokenBreakdownText: "\(inCompact) / \(outCompact) / \(cacheRCompact)",
-                costText: Self.formatCostUSD(model.totalCostUSD),
-                provenanceShortText: provenanceShort,
-                showTopDivider: index > 0,
-                detail: detail
-            )
-            result.append(row)
-        }
-
-        return result
-    }
-
-    private func buildRateLines(
-        resolvedPricing: ResolvedModelPricing?,
-        l10n: L10n
-    ) -> [UsageRateLineSnapshot] {
-        guard let pricing = resolvedPricing else {
-            return []
-        }
-        let rates = pricing.baseRates
-        var lines: [UsageRateLineSnapshot] = [
-            UsageRateLineSnapshot(
-                label: l10n.usageDetailInput,
-                value: Self.formatRatePerMillion(rates.inputPerMillion)
-            ),
-            UsageRateLineSnapshot(
-                label: l10n.usageDetailOutput,
-                value: Self.formatRatePerMillion(rates.outputPerMillion)
-            )
-        ]
-        if let cacheRead = rates.cacheReadPerMillion {
-            lines.append(
-                UsageRateLineSnapshot(
-                    label: l10n.usageDetailCacheRead,
-                    value: Self.formatRatePerMillion(cacheRead)
-                )
+        models.enumerated().map { idx, m in
+            let speed = m.decodeTokensPerSecond.map { Self.formatExactSpeedInteger($0) }
+                ?? m.e2eTokensPerSecond.map { Self.formatBufferedE2ESpeed($0, suffix: l10n.usageSpeedBufferedSuffix) } ?? "—"
+            return UsageModelRowSnapshot(
+                id: m.canonicalFamilyID, displayName: m.displayName, requestsSubtitle: "\(m.requestCount) \(l10n.usageRequestsShort)",
+                estimatedSpeedText: speed, cacheHitText: Self.formatCCSwitchHitRate(m.cacheHitRate), costText: Self.formatCostUSD(m.totalCostUSD),
+                isUnpriced: !m.costProvenance.isPriced || m.totalCostUSD == nil, showTopDivider: idx > 0
             )
         }
-        if let cacheWrite5m = rates.cacheWrite5mPerMillion {
-            lines.append(
-                UsageRateLineSnapshot(
-                    label: l10n.usageDetailCacheWrite5m,
-                    value: Self.formatRatePerMillion(cacheWrite5m)
-                )
-            )
-        }
-        if let cacheWrite1h = rates.cacheWrite1hPerMillion {
-            lines.append(
-                UsageRateLineSnapshot(
-                    label: l10n.usageDetailCacheWrite1h,
-                    value: Self.formatRatePerMillion(cacheWrite1h)
-                )
-            )
-        }
-        return lines
-    }
-
-    private func buildAboveTierSummary(resolvedPricing: ResolvedModelPricing?) -> String? {
-        guard let pricing = resolvedPricing, let above = pricing.aboveThreshold else {
-            return nil
-        }
-        let threshold = pricing.contextThresholdTokens ?? UsageAggregator.defaultContextThresholdTokens
-        let thresholdLabel = Self.formatCompactTokens(threshold)
-        let inRate = Self.formatRatePerMillion(above.inputPerMillion)
-        let outRate = Self.formatRatePerMillion(above.outputPerMillion)
-        return ">\(thresholdLabel): \(inRate) / \(outRate)"
     }
 
     private nonisolated static func localDayKey(for date: Date, calendar: Calendar = .current) -> String {
-        let comps = calendar.dateComponents([.year, .month, .day], from: date)
-        return formatCalendarDayKey(
-            year: comps.year ?? 1970,
-            month: comps.month ?? 1,
-            day: comps.day ?? 1
-        )
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        return formatCalendarDayKey(year: c.year ?? 1970, month: c.month ?? 1, day: c.day ?? 1)
     }
 
-    private func clearConfirmationIfShowing(_ target: UsageHitstopTarget) {
-        applyHitstopEffects(hitstopMachine.transition(.clearTarget(target)))
-    }
-
-    private func flashConfirmation(_ target: UsageHitstopTarget) {
-        applyHitstopEffects(hitstopMachine.transition(.trigger(target)))
-    }
-
+    private func clearConfirmationIfShowing(_ target: UsageHitstopTarget) { applyHitstopEffects(hitstopMachine.transition(.clearTarget(target))) }
+    private func flashConfirmation(_ target: UsageHitstopTarget) { applyHitstopEffects(hitstopMachine.transition(.trigger(target))) }
     private func applyHitstopEffects(_ effects: [UsageHitstopConfirmationMachine.Effect]) {
-        for effect in effects {
-            switch effect {
-            case .none:
-                break
-            case .cancelTimer:
-                confirmationTask?.cancel()
-                confirmationTask = nil
-                setManagedTask(nil, for: .confirmation)
-            case .scheduleTimer(let generation, let durationMs):
-                confirmationTask?.cancel()
-                let task = Task { @MainActor [weak self] in
-                    do {
-                        try await Task.sleep(for: .milliseconds(durationMs))
-                    } catch {
-                        return
-                    }
+        for e in effects {
+            switch e {
+            case .none: break
+            case .cancelTimer: setManagedTask(nil, for: .confirmation)
+            case .scheduleTimer(let gen, let ms):
+                setManagedTask(Task { @MainActor [weak self] in
+                    do { try await Task.sleep(for: .milliseconds(ms)) } catch { return }
                     guard !Task.isCancelled, let self else { return }
-                    self.confirmationTask = nil
                     self.setManagedTask(nil, for: .confirmation)
-                    let fireEffects = self.hitstopMachine.transition(.timerFired(generation: generation))
-                    self.applyHitstopEffects(fireEffects)
-                }
-                confirmationTask = task
-                setManagedTask(task, for: .confirmation)
+                    self.applyHitstopEffects(self.hitstopMachine.transition(.timerFired(generation: gen)))
+                }, for: .confirmation)
             }
         }
     }
 
     private enum UsageOperationTimeoutError: LocalizedError, Sendable {
-        case scanTimedOut(seconds: TimeInterval)
-        case pricingRefreshTimedOut(seconds: TimeInterval)
-
+        case scanTimedOut(seconds: TimeInterval), pricingRefreshTimedOut(seconds: TimeInterval)
         var errorDescription: String? {
-            switch self {
-            case .scanTimedOut(let seconds):
-                return "Usage telemetry scan timed out after \(Int(ceil(seconds)))s"
-            case .pricingRefreshTimedOut(let seconds):
-                return "Model pricing refresh timed out after \(Int(ceil(seconds)))s"
-            }
+            switch self { case .scanTimedOut(let s): "Usage telemetry scan timed out after \(Int(ceil(s)))s"; case .pricingRefreshTimedOut(let s): "Model pricing refresh timed out after \(Int(ceil(s)))s" }
         }
     }
 
     private nonisolated static func runWithTimeout<T: Sendable>(
-        seconds: TimeInterval,
-        timeoutError: UsageOperationTimeoutError,
-        operation: @escaping @Sendable () async throws -> T
+        seconds: TimeInterval, timeoutError: UsageOperationTimeoutError, operation: @escaping @Sendable () async throws -> T
     ) async throws -> T {
-        guard seconds > 0 else {
-            return try await operation()
-        }
-        return try await withThrowingTaskGroup(of: T.self) { group in
-            group.addTask {
-                try await operation()
-            }
-            group.addTask {
-                try await Task.sleep(for: .seconds(seconds))
-                try Task.checkCancellation()
-                throw timeoutError
-            }
-            defer { group.cancelAll() }
-            guard let firstResult = try await group.next() else {
-                throw CancellationError()
-            }
-            return firstResult
+        guard seconds > 0 else { return try await operation() }
+        return try await withThrowingTaskGroup(of: T.self) { g in
+            g.addTask { try await operation() }
+            g.addTask { try await Task.sleep(for: .seconds(seconds)); try Task.checkCancellation(); throw timeoutError }
+            defer { g.cancelAll() }
+            guard let first = try await g.next() else { throw CancellationError() }
+            return first
         }
     }
 
     private func formattedPricingAge(l10n: L10n) -> String? {
-        guard let refreshedAt = lastPricingRefreshedAt else {
-            return nil
-        }
-        let delta = max(0, effectiveReferenceDate.timeIntervalSince(refreshedAt))
-        if delta < 60 {
-            return l10n.usageAgeJustNow
-        }
-        let minutes = Int(delta / 60)
-        if minutes < 60 {
-            return "\(minutes)m"
-        }
-        let hours = Int(delta / 3_600)
-        if hours < 24 {
-            return "\(hours)h"
-        }
-        let days = Int(delta / 86_400)
-        return "\(days)d"
+        guard let r = lastPricingRefreshedAt else { return nil }
+        let d = max(0, effectiveReferenceDate.timeIntervalSince(r))
+        if d < 60 { return l10n.usageAgeJustNow }
+        let m = Int(d / 60); if m < 60 { return "\(m)m" }
+        let h = Int(d / 3_600); return h < 24 ? "\(h)h" : "\(Int(d / 86_400))d"
     }
 
     private static func policyDescription(_ policy: PricingNetworkPolicy) -> String {
         switch policy {
-        case .useProxy(let config, let transport):
-            let port = (transport == .httpConnect) ? config.effectiveHttpsPort : config.effectiveSocksPort
-            return "proxy(\(transport.rawValue):\(config.normalizedHost):\(port))"
-        case .systemProxy:
-            return "systemProxy"
-        case .direct:
-            return "direct"
-        case .blockedFailClosed:
-            return "blockedFailClosed"
+        case .useProxy(let c, let t): "proxy(\(t.rawValue):\(c.normalizedHost):\(t == .httpConnect ? c.effectiveHttpsPort : c.effectiveSocksPort))"
+        case .systemProxy: "systemProxy"; case .direct: "direct"; case .blockedFailClosed: "blockedFailClosed"
         }
     }
 
     private func logApp(_ level: AppLogLevel, _ message: String) {
-        guard enableIO else { return }
-        AppLogCenter.shared.log(level, category: .antigravity, source: "UsageViewModel", message)
+        if enableIO { AppLogCenter.shared.log(level, category: .antigravity, source: "UsageViewModel", message) }
     }
 }
