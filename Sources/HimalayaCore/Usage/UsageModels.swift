@@ -22,6 +22,7 @@ public enum UsageTokenLimits {
     }
 
     /// Saturating `Int64` addition clamped to `[Int64.min, Int64.max]`.
+    @inline(__always)
     public static func saturatingAdd(_ lhs: Int64, _ rhs: Int64) -> Int64 {
         let (sum, overflow) = lhs.addingReportingOverflow(rhs)
         if overflow {
@@ -29,6 +30,26 @@ public enum UsageTokenLimits {
         }
         return sum
     }
+
+    /// Saturating sum over multiple `Int64` token counters.
+    @inline(__always)
+    public static func saturatingSum(_ first: Int64, _ second: Int64, _ rest: Int64...) -> Int64 {
+        var acc = saturatingAdd(first, second)
+        for v in rest { acc = saturatingAdd(acc, v) }
+        return acc
+    }
+}
+
+@inline(__always) private func clampUnitShare(_ value: Double) -> Double {
+    value.isFinite ? min(max(value, 0.0), 1.0) : 0.0
+}
+
+@inline(__always) private func clampFiniteNonNegative(_ value: Double?) -> Double? {
+    value.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+}
+
+@inline(__always) private func clampPositiveDouble(_ value: Double?) -> Double? {
+    value.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
 }
 
 /// Unique cross-source deduplication key for a single Antigravity planner response turn.
@@ -134,42 +155,22 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
     public let stepIndex: Int
     public let timestamp: Date?
     public let rawModelID: String
-    public let displayLabel: String?
-    public let inputTokens: Int64
-    public let outputTokens: Int64
-    public let thinkingTokens: Int64?
-    public let cacheReadTokens: Int64
-    public let cacheWriteTokens: Int64
-    public let cacheWrite1hTokens: Int64
-    public let ttftMs: Int64?
-    public let streamingMs: Int64?
-    public let hasNativeTiming: Bool
-    public let hasExplicitCacheFields: Bool
+    public let displayLabel, responseID: String?
+    public let inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, cacheWrite1hTokens: Int64
+    public let thinkingTokens, ttftMs, streamingMs: Int64?
+    public let hasNativeTiming, hasExplicitCacheFields: Bool
     public let source: UsageTelemetrySource
-    public let responseID: String?
     public let generationIndex: Int?
     public let clientSurface: UsageClientSurface?
 
     public init(
-        conversationID: String,
-        stepIndex: Int,
-        timestamp: Date?,
-        rawModelID: String,
-        displayLabel: String? = nil,
-        inputTokens: Int64,
-        outputTokens: Int64,
-        thinkingTokens: Int64? = nil,
-        cacheReadTokens: Int64 = 0,
-        cacheWriteTokens: Int64 = 0,
-        cacheWrite1hTokens: Int64 = 0,
-        ttftMs: Int64? = nil,
-        streamingMs: Int64? = nil,
-        hasNativeTiming: Bool = false,
-        hasExplicitCacheFields: Bool = false,
-        source: UsageTelemetrySource = .sqliteProtobuf,
-        responseID: String? = nil,
-        generationIndex: Int? = nil,
-        clientSurface: UsageClientSurface? = nil
+        conversationID: String, stepIndex: Int, timestamp: Date?, rawModelID: String,
+        displayLabel: String? = nil, inputTokens: Int64, outputTokens: Int64,
+        thinkingTokens: Int64? = nil, cacheReadTokens: Int64 = 0, cacheWriteTokens: Int64 = 0,
+        cacheWrite1hTokens: Int64 = 0, ttftMs: Int64? = nil, streamingMs: Int64? = nil,
+        hasNativeTiming: Bool = false, hasExplicitCacheFields: Bool = false,
+        source: UsageTelemetrySource = .sqliteProtobuf, responseID: String? = nil,
+        generationIndex: Int? = nil, clientSurface: UsageClientSurface? = nil
     ) {
         self.conversationID = conversationID
         self.stepIndex = stepIndex
@@ -178,7 +179,7 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
         self.displayLabel = displayLabel
         self.inputTokens = UsageTokenLimits.clampField(inputTokens)
         self.outputTokens = UsageTokenLimits.clampField(outputTokens)
-        self.thinkingTokens = thinkingTokens.map { UsageTokenLimits.clampField($0) }
+        self.thinkingTokens = thinkingTokens.map(UsageTokenLimits.clampField)
         self.cacheReadTokens = UsageTokenLimits.clampField(cacheReadTokens)
         self.cacheWriteTokens = UsageTokenLimits.clampField(cacheWriteTokens)
         self.cacheWrite1hTokens = UsageTokenLimits.clampField(cacheWrite1hTokens)
@@ -192,14 +193,15 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
         self.clientSurface = clientSurface
     }
 
-    public var turnKey: TurnKey {
-        TurnKey(conversationID: conversationID, stepIndex: stepIndex)
-    }
+    public var turnKey: TurnKey { TurnKey(conversationID: conversationID, stepIndex: stepIndex) }
 
     public var totalPromptTokens: Int64 {
-        let a = UsageTokenLimits.saturatingAdd(UsageTokenLimits.clampField(inputTokens), UsageTokenLimits.clampField(cacheReadTokens))
-        let b = UsageTokenLimits.saturatingAdd(UsageTokenLimits.clampField(cacheWriteTokens), UsageTokenLimits.clampField(cacheWrite1hTokens))
-        return UsageTokenLimits.saturatingAdd(a, b)
+        UsageTokenLimits.saturatingSum(
+            UsageTokenLimits.clampField(inputTokens),
+            UsageTokenLimits.clampField(cacheReadTokens),
+            UsageTokenLimits.clampField(cacheWriteTokens),
+            UsageTokenLimits.clampField(cacheWrite1hTokens)
+        )
     }
 
     public var totalTokens: Int64 {
@@ -207,11 +209,7 @@ public struct RawUsageTurn: Sendable, Equatable, Hashable, Codable {
     }
 
     public var isEmptyUsage: Bool {
-        inputTokens <= 0
-            && outputTokens <= 0
-            && cacheReadTokens <= 0
-            && cacheWriteTokens <= 0
-            && cacheWrite1hTokens <= 0
+        inputTokens <= 0 && outputTokens <= 0 && cacheReadTokens <= 0 && cacheWriteTokens <= 0 && cacheWrite1hTokens <= 0
     }
 }
 
@@ -290,27 +288,15 @@ public enum UsageRangePreset: String, Sendable, Equatable, Hashable, Codable, Ca
     }
 
     /// Exact lower bound cutoff matching CC Switch `usageRange.ts`:
-    /// - `.today`: local start-of-day (`00:00:00`)
-    /// - `.last24h`: rolling `now - 24h`
-    /// - `.days7` / `.days14` / `.days30`: local calendar midnight `(N - 1)` days ago
-    /// - `.all`: `nil` (unbounded)
+    /// `.today` -> local 00:00:00, `.last24h` -> now - 24h, `.days7/14/30` -> midnight `(N - 1)` days ago, `.all` -> nil.
     public func cutoffDate(relativeTo now: Date, calendar: Calendar = .current) -> Date? {
         switch self {
-        case .today:
-            return calendar.startOfDay(for: now)
-        case .last24h:
-            return now.addingTimeInterval(-86_400)
-        case .days7:
-            let todayStart = calendar.startOfDay(for: now)
-            return calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-7 * 86_400)
-        case .days14:
-            let todayStart = calendar.startOfDay(for: now)
-            return calendar.date(byAdding: .day, value: -13, to: todayStart) ?? now.addingTimeInterval(-14 * 86_400)
-        case .days30:
-            let todayStart = calendar.startOfDay(for: now)
-            return calendar.date(byAdding: .day, value: -29, to: todayStart) ?? now.addingTimeInterval(-30 * 86_400)
-        case .all:
-            return nil
+        case .today: return calendar.startOfDay(for: now)
+        case .last24h: return now.addingTimeInterval(-86_400)
+        case .days7: return calendar.date(byAdding: .day, value: -6, to: calendar.startOfDay(for: now)) ?? now.addingTimeInterval(-7 * 86_400)
+        case .days14: return calendar.date(byAdding: .day, value: -13, to: calendar.startOfDay(for: now)) ?? now.addingTimeInterval(-14 * 86_400)
+        case .days30: return calendar.date(byAdding: .day, value: -29, to: calendar.startOfDay(for: now)) ?? now.addingTimeInterval(-30 * 86_400)
+        case .all: return nil
         }
     }
 }
@@ -382,9 +368,7 @@ public struct UsageCustomDateRange: Sendable, Equatable, Hashable, Codable {
         let end = try container.decode(String.self, forKey: .endDay)
         guard let validated = UsageCustomDateRange(startDay: start, endDay: end) else {
             throw DecodingError.dataCorruptedError(
-                forKey: .endDay,
-                in: container,
-                debugDescription: "Invalid UsageCustomDateRange: \(start)...\(end)"
+                forKey: .endDay, in: container, debugDescription: "Invalid UsageCustomDateRange: \(start)...\(end)"
             )
         }
         self = validated
@@ -396,73 +380,38 @@ public struct UsageCustomDateRange: Sendable, Equatable, Hashable, Codable {
         try container.encode(endDay, forKey: .endDay)
     }
 
-    internal static func parseCivilDay(_ key: String) -> Int64? {
+    private static func parseYearMonthDay(_ key: String) -> (year: Int, month: Int, day: Int, civilDay: Int64)? {
         let parts = key.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 3,
-              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
-              let year = Int(parts[0]),
-              let month = Int(parts[1]),
-              let day = Int(parts[2]),
-              year >= 1970, year <= 9999,
-              month >= 1, month <= 12,
-              day >= 1, day <= daysInMonth(year: year, month: month) else {
+        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              let year = Int(parts[0]), let month = Int(parts[1]), let day = Int(parts[2]),
+              year >= 1970, year <= 9999, month >= 1, month <= 12 else {
             return nil
         }
-        return unixDaysFromCivilDate(year: year, month: month, day: day)
-    }
-
-    private static func daysInMonth(year: Int, month: Int) -> Int {
+        let maxDay: Int
         switch month {
-        case 1, 3, 5, 7, 8, 10, 12: return 31
-        case 4, 6, 9, 11: return 30
-        case 2:
-            let isLeap = (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
-            return isLeap ? 29 : 28
-        default: return 0
+        case 1, 3, 5, 7, 8, 10, 12: maxDay = 31
+        case 4, 6, 9, 11: maxDay = 30
+        default: maxDay = ((year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)) ? 29 : 28
         }
+        guard day >= 1, day <= maxDay else { return nil }
+        return (year, month, day, UsageAggregator.unixDaysFromCivilDate(year: year, month: month, day: day))
     }
 
-    private static func unixDaysFromCivilDate(year: Int, month: Int, day: Int) -> Int64 {
-        var y = Int64(year)
-        let m = Int64(month)
-        let d = Int64(day)
-        y -= (m <= 2 ? 1 : 0)
-        let era = (y >= 0 ? y : y - 399) / 400
-        let yoe = y - era * 400
-        let doy = (153 * (m + (m > 2 ? -3 : 9)) + 2) / 5 + d - 1
-        let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy
-        return era * 146_097 + doe - 719_468
+    internal static func parseCivilDay(_ key: String) -> Int64? {
+        parseYearMonthDay(key)?.civilDay
     }
 
     internal static func formatDayKey(_ date: Date, calendar: Calendar) -> String {
-        let comps = calendar.dateComponents([.year, .month, .day], from: date)
-        let y = comps.year ?? 1970
-        let m = comps.month ?? 1
-        let d = comps.day ?? 1
-        let yStr = y >= 1000 ? "\(y)" : String(format: "%04d", max(0, y))
-        let mStr = m >= 10 ? "\(m)" : "0\(max(0, m))"
-        let dStr = d >= 10 ? "\(d)" : "0\(max(0, d))"
-        return "\(yStr)-\(mStr)-\(dStr)"
+        let c = calendar.dateComponents([.year, .month, .day], from: date)
+        let y = max(0, c.year ?? 1970), m = max(0, c.month ?? 1), d = max(0, c.day ?? 1)
+        let yStr = y >= 1000 ? "\(y)" : String(format: "%04d", y)
+        return "\(yStr)-\(m >= 10 ? "\(m)" : "0\(m)")-\(d >= 10 ? "\(d)" : "0\(d)")"
     }
 
     private static func dateFromDayKey(_ key: String, calendar: Calendar) -> Date? {
-        let parts = key.split(separator: "-", omittingEmptySubsequences: false)
-        guard parts.count == 3,
-              let year = Int(parts[0]),
-              let month = Int(parts[1]),
-              let day = Int(parts[2]),
-              parseCivilDay(key) != nil else {
-            return nil
-        }
-        var comps = DateComponents()
-        comps.calendar = calendar
-        comps.timeZone = calendar.timeZone
-        comps.year = year
-        comps.month = month
-        comps.day = day
-        comps.hour = 0
-        comps.minute = 0
-        comps.second = 0
+        guard let parsed = parseYearMonthDay(key) else { return nil }
+        let comps = DateComponents(calendar: calendar, timeZone: calendar.timeZone,
+                                   year: parsed.year, month: parsed.month, day: parsed.day, hour: 0, minute: 0, second: 0)
         return calendar.date(from: comps)
     }
 }
@@ -608,99 +557,42 @@ public enum UsageTrendChartStyle: String, Sendable, Equatable, Hashable, Codable
 
 /// Columns available in the CC Switch-style Request Log table.
 public enum UsageRequestColumnID: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case time
-    case model
-    case cost
-    case freshInput
-    case output
-    case cacheRead
-    case cacheWrite
-    case hitRate
-    case speed
-    case firstToken
-    case duration
-
+    case time, model, cost, freshInput, output, cacheRead, cacheWrite, hitRate, speed, firstToken, duration
     public var id: String { rawValue }
-
     /// Locked columns cannot be hidden (time and model are primary row anchors).
-    public var isLocked: Bool {
-        self == .time || self == .model
-    }
-
-    public var isToggleable: Bool {
-        !isLocked
-    }
-
-    public var isDefaultVisible: Bool {
-        switch self {
-        case .cacheWrite:
-            return false
-        default:
-            return true
-        }
-    }
-
-    public static var defaultVisibleSet: Set<UsageRequestColumnID> {
-        Set(allCases.filter(\.isDefaultVisible))
-    }
-
-    public static var toggleableColumns: [UsageRequestColumnID] {
-        allCases.filter { !$0.isLocked }
-    }
+    public var isLocked: Bool { self == .time || self == .model }
+    public var isToggleable: Bool { !isLocked }
+    public var isDefaultVisible: Bool { self != .cacheWrite }
+    public static var defaultVisibleSet: Set<UsageRequestColumnID> { Set(allCases.filter(\.isDefaultVisible)) }
+    public static var toggleableColumns: [UsageRequestColumnID] { allCases.filter { !$0.isLocked } }
 }
 
 /// Remote pricing data feeds supported by the dynamic pricing engine.
-public enum RemotePricingSource: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
-    case modelsDev
-    case liteLLM
-}
-
+public enum RemotePricingSource: String, Sendable, Equatable, Hashable, Codable, CaseIterable { case modelsDev, liteLLM }
 /// Origin tier of an applied model rate.
-public enum PricingSourceTier: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
-    case modelsDev
-    case liteLLM
-    case bundled
-    case rateSchedule
-}
+public enum PricingSourceTier: String, Sendable, Equatable, Hashable, Codable, CaseIterable { case modelsDev, liteLLM, bundled, rateSchedule }
 
 /// Audit provenance describing how a turn or model summary was priced.
 public enum CostProvenance: Sendable, Equatable, Hashable, Codable {
     case priced(PricingSourceTier)
     case unpriced
 
-    public var isPriced: Bool {
-        if case .priced = self { return true }
-        return false
-    }
-
-    public var sourceTier: PricingSourceTier? {
-        if case .priced(let tier) = self { return tier }
-        return nil
-    }
+    public var isPriced: Bool { if case .priced = self { return true }; return false }
+    public var sourceTier: PricingSourceTier? { if case .priced(let t) = self { return t }; return nil }
 }
 
 /// Token pricing rates in exact `Decimal` USD per 1,000,000 tokens.
 public struct ModelPricingTierRates: Sendable, Equatable, Hashable, Codable {
-    public let inputPerMillion: Decimal
-    public let outputPerMillion: Decimal
-    public let cacheReadPerMillion: Decimal?
-    public let cacheWrite5mPerMillion: Decimal?
-    public let cacheWrite1hPerMillion: Decimal?
+    public let inputPerMillion, outputPerMillion: Decimal
+    public let cacheReadPerMillion, cacheWrite5mPerMillion, cacheWrite1hPerMillion: Decimal?
 
     private enum CodingKeys: String, CodingKey {
-        case inputPerMillion = "in"
-        case outputPerMillion = "out"
-        case cacheReadPerMillion = "cr"
-        case cacheWrite5mPerMillion = "cw5"
-        case cacheWrite1hPerMillion = "cw1h"
+        case inputPerMillion = "in", outputPerMillion = "out", cacheReadPerMillion = "cr", cacheWrite5mPerMillion = "cw5", cacheWrite1hPerMillion = "cw1h"
     }
 
     public init(
-        inputPerMillion: Decimal,
-        outputPerMillion: Decimal,
-        cacheReadPerMillion: Decimal? = nil,
-        cacheWrite5mPerMillion: Decimal? = nil,
-        cacheWrite1hPerMillion: Decimal? = nil
+        inputPerMillion: Decimal, outputPerMillion: Decimal,
+        cacheReadPerMillion: Decimal? = nil, cacheWrite5mPerMillion: Decimal? = nil, cacheWrite1hPerMillion: Decimal? = nil
     ) {
         self.inputPerMillion = inputPerMillion
         self.outputPerMillion = outputPerMillion
@@ -711,42 +603,30 @@ public struct ModelPricingTierRates: Sendable, Equatable, Hashable, Codable {
 
     /// True iff all present rates are finite (`!isNaN`) and non-negative (`>= 0`).
     public var isValid: Bool {
-        guard !inputPerMillion.isNaN, inputPerMillion >= 0,
-              !outputPerMillion.isNaN, outputPerMillion >= 0 else {
-            return false
-        }
-        if let cr = cacheReadPerMillion, cr.isNaN || cr < 0 { return false }
-        if let cw5 = cacheWrite5mPerMillion, cw5.isNaN || cw5 < 0 { return false }
-        if let cw1h = cacheWrite1hPerMillion, cw1h.isNaN || cw1h < 0 { return false }
-        return true
+        !inputPerMillion.isNaN && inputPerMillion >= 0
+            && !outputPerMillion.isNaN && outputPerMillion >= 0
+            && (cacheReadPerMillion.map { !$0.isNaN && $0 >= 0 } ?? true)
+            && (cacheWrite5mPerMillion.map { !$0.isNaN && $0 >= 0 } ?? true)
+            && (cacheWrite1hPerMillion.map { !$0.isNaN && $0 >= 0 } ?? true)
     }
 
     /// True iff all specified rates are zero (used to reject $0 subscription/free entries).
     public var isZeroPriced: Bool {
-        inputPerMillion == 0
-            && outputPerMillion == 0
-            && (cacheReadPerMillion ?? 0) == 0
-            && (cacheWrite5mPerMillion ?? 0) == 0
-            && (cacheWrite1hPerMillion ?? 0) == 0
+        inputPerMillion == 0 && outputPerMillion == 0
+            && (cacheReadPerMillion ?? 0) == 0 && (cacheWrite5mPerMillion ?? 0) == 0 && (cacheWrite1hPerMillion ?? 0) == 0
     }
 }
 
 /// Effective-date rate window for models with scheduled or historical price changes.
 public struct EffectiveDateRateSchedule: Sendable, Equatable, Hashable, Codable {
-    /// Inclusive lower bound (`nil` = unbounded past).
-    public let effectiveFrom: Date?
-    /// Exclusive upper bound (`nil` = unbounded future).
-    public let effectiveUntil: Date?
+    public let effectiveFrom, effectiveUntil: Date?
     public let baseRates: ModelPricingTierRates
     public let contextThresholdTokens: Int64?
     public let aboveThreshold: ModelPricingTierRates?
 
     public init(
-        effectiveFrom: Date? = nil,
-        effectiveUntil: Date? = nil,
-        baseRates: ModelPricingTierRates,
-        contextThresholdTokens: Int64? = nil,
-        aboveThreshold: ModelPricingTierRates? = nil
+        effectiveFrom: Date? = nil, effectiveUntil: Date? = nil,
+        baseRates: ModelPricingTierRates, contextThresholdTokens: Int64? = nil, aboveThreshold: ModelPricingTierRates? = nil
     ) {
         self.effectiveFrom = effectiveFrom
         self.effectiveUntil = effectiveUntil
@@ -756,51 +636,30 @@ public struct EffectiveDateRateSchedule: Sendable, Equatable, Hashable, Codable 
     }
 
     public func matches(timestamp: Date) -> Bool {
-        if let from = effectiveFrom, timestamp < from {
-            return false
-        }
-        if let until = effectiveUntil, timestamp >= until {
-            return false
-        }
-        return true
+        (effectiveFrom.map { timestamp >= $0 } ?? true) && (effectiveUntil.map { timestamp < $0 } ?? true)
     }
 }
 
 /// Full pricing specification for a single provider-scoped model entry.
 /// All monetary rates are stored as exact `Decimal` USD per 1,000,000 tokens.
 public struct ModelPricingEntry: Sendable, Equatable, Hashable, Codable {
-    public let providerID: String
-    public let modelID: String
+    public let providerID, modelID: String
     public let displayName: String?
     public let baseRates: ModelPricingTierRates
-    public let contextThresholdTokens: Int64?
+    public let contextThresholdTokens, contextWindowTokens: Int64?
     public let aboveThreshold: ModelPricingTierRates?
-    public let contextWindowTokens: Int64?
     public let effectiveDateSchedules: [EffectiveDateRateSchedule]
     public let sourceTier: PricingSourceTier
 
     private enum CodingKeys: String, CodingKey {
-        case providerID = "p"
-        case modelID = "m"
-        case displayName = "n"
-        case baseRates = "r"
-        case contextThresholdTokens = "th"
-        case aboveThreshold = "ab"
-        case contextWindowTokens = "ctx"
-        case effectiveDateSchedules = "sc"
-        case sourceTier = "s"
+        case providerID = "p", modelID = "m", displayName = "n", baseRates = "r", contextThresholdTokens = "th"
+        case aboveThreshold = "ab", contextWindowTokens = "ctx", effectiveDateSchedules = "sc", sourceTier = "s"
     }
 
     public init(
-        providerID: String,
-        modelID: String,
-        displayName: String? = nil,
-        baseRates: ModelPricingTierRates,
-        contextThresholdTokens: Int64? = nil,
-        aboveThreshold: ModelPricingTierRates? = nil,
-        contextWindowTokens: Int64? = nil,
-        effectiveDateSchedules: [EffectiveDateRateSchedule] = [],
-        sourceTier: PricingSourceTier
+        providerID: String, modelID: String, displayName: String? = nil, baseRates: ModelPricingTierRates,
+        contextThresholdTokens: Int64? = nil, aboveThreshold: ModelPricingTierRates? = nil,
+        contextWindowTokens: Int64? = nil, effectiveDateSchedules: [EffectiveDateRateSchedule] = [], sourceTier: PricingSourceTier
     ) {
         self.providerID = providerID
         self.modelID = modelID
@@ -814,39 +673,35 @@ public struct ModelPricingEntry: Sendable, Equatable, Hashable, Codable {
     }
 
     public init(from decoder: any Decoder) throws {
-        let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.providerID = try container.decode(String.self, forKey: .providerID)
-        self.modelID = try container.decode(String.self, forKey: .modelID)
-        self.displayName = try container.decodeIfPresent(String.self, forKey: .displayName)
-        self.baseRates = try container.decode(ModelPricingTierRates.self, forKey: .baseRates)
-        self.contextThresholdTokens = try container.decodeIfPresent(Int64.self, forKey: .contextThresholdTokens)
-        self.aboveThreshold = try container.decodeIfPresent(ModelPricingTierRates.self, forKey: .aboveThreshold)
-        self.contextWindowTokens = try container.decodeIfPresent(Int64.self, forKey: .contextWindowTokens)
-        self.effectiveDateSchedules = try container.decodeIfPresent([EffectiveDateRateSchedule].self, forKey: .effectiveDateSchedules) ?? []
-        self.sourceTier = try container.decode(PricingSourceTier.self, forKey: .sourceTier)
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.providerID = try c.decode(String.self, forKey: .providerID)
+        self.modelID = try c.decode(String.self, forKey: .modelID)
+        self.displayName = try c.decodeIfPresent(String.self, forKey: .displayName)
+        self.baseRates = try c.decode(ModelPricingTierRates.self, forKey: .baseRates)
+        self.contextThresholdTokens = try c.decodeIfPresent(Int64.self, forKey: .contextThresholdTokens)
+        self.aboveThreshold = try c.decodeIfPresent(ModelPricingTierRates.self, forKey: .aboveThreshold)
+        self.contextWindowTokens = try c.decodeIfPresent(Int64.self, forKey: .contextWindowTokens)
+        self.effectiveDateSchedules = try c.decodeIfPresent([EffectiveDateRateSchedule].self, forKey: .effectiveDateSchedules) ?? []
+        self.sourceTier = try c.decode(PricingSourceTier.self, forKey: .sourceTier)
     }
 
     public func encode(to encoder: any Encoder) throws {
-        var container = encoder.container(keyedBy: CodingKeys.self)
-        try container.encode(providerID, forKey: .providerID)
-        try container.encode(modelID, forKey: .modelID)
-        try container.encodeIfPresent(displayName, forKey: .displayName)
-        try container.encode(baseRates, forKey: .baseRates)
-        try container.encodeIfPresent(contextThresholdTokens, forKey: .contextThresholdTokens)
-        try container.encodeIfPresent(aboveThreshold, forKey: .aboveThreshold)
-        try container.encodeIfPresent(contextWindowTokens, forKey: .contextWindowTokens)
-        if !effectiveDateSchedules.isEmpty {
-            try container.encode(effectiveDateSchedules, forKey: .effectiveDateSchedules)
-        }
-        try container.encode(sourceTier, forKey: .sourceTier)
+        var c = encoder.container(keyedBy: CodingKeys.self)
+        try c.encode(providerID, forKey: .providerID)
+        try c.encode(modelID, forKey: .modelID)
+        try c.encodeIfPresent(displayName, forKey: .displayName)
+        try c.encode(baseRates, forKey: .baseRates)
+        try c.encodeIfPresent(contextThresholdTokens, forKey: .contextThresholdTokens)
+        try c.encodeIfPresent(aboveThreshold, forKey: .aboveThreshold)
+        try c.encodeIfPresent(contextWindowTokens, forKey: .contextWindowTokens)
+        if !effectiveDateSchedules.isEmpty { try c.encode(effectiveDateSchedules, forKey: .effectiveDateSchedules) }
+        try c.encode(sourceTier, forKey: .sourceTier)
     }
 }
 
 /// Resolved effective pricing for a specific model and timestamp.
 public struct ResolvedModelPricing: Sendable, Equatable, Hashable {
-    public let canonicalFamilyID: String
-    public let matchedProviderID: String
-    public let matchedModelID: String
+    public let canonicalFamilyID, matchedProviderID, matchedModelID: String
     public let displayName: String?
     public let baseRates: ModelPricingTierRates
     public let contextThresholdTokens: Int64?
@@ -854,14 +709,9 @@ public struct ResolvedModelPricing: Sendable, Equatable, Hashable {
     public let provenance: CostProvenance
 
     public init(
-        canonicalFamilyID: String,
-        matchedProviderID: String,
-        matchedModelID: String,
-        displayName: String?,
-        baseRates: ModelPricingTierRates,
-        contextThresholdTokens: Int64?,
-        aboveThreshold: ModelPricingTierRates?,
-        provenance: CostProvenance
+        canonicalFamilyID: String, matchedProviderID: String, matchedModelID: String,
+        displayName: String?, baseRates: ModelPricingTierRates, contextThresholdTokens: Int64?,
+        aboveThreshold: ModelPricingTierRates?, provenance: CostProvenance
     ) {
         self.canonicalFamilyID = canonicalFamilyID
         self.matchedProviderID = matchedProviderID
@@ -876,24 +726,14 @@ public struct ResolvedModelPricing: Sendable, Equatable, Hashable {
 
 /// Per-turn exact USD cost breakdown.
 public struct TurnCostBreakdown: Sendable, Equatable, Hashable, Codable {
-    public let totalUSD: Decimal?
-    public let inputUSD: Decimal?
-    public let outputUSD: Decimal?
-    public let cacheReadUSD: Decimal?
-    public let cacheWrite5mUSD: Decimal?
-    public let cacheWrite1hUSD: Decimal?
+    public let totalUSD, inputUSD, outputUSD, cacheReadUSD, cacheWrite5mUSD, cacheWrite1hUSD: Decimal?
     public let usedAboveThresholdRates: Bool
     public let provenance: CostProvenance
 
     public init(
-        totalUSD: Decimal?,
-        inputUSD: Decimal?,
-        outputUSD: Decimal?,
-        cacheReadUSD: Decimal?,
-        cacheWrite5mUSD: Decimal?,
-        cacheWrite1hUSD: Decimal?,
-        usedAboveThresholdRates: Bool,
-        provenance: CostProvenance
+        totalUSD: Decimal?, inputUSD: Decimal?, outputUSD: Decimal?,
+        cacheReadUSD: Decimal?, cacheWrite5mUSD: Decimal?, cacheWrite1hUSD: Decimal?,
+        usedAboveThresholdRates: Bool, provenance: CostProvenance
     ) {
         self.totalUSD = totalUSD
         self.inputUSD = inputUSD
@@ -906,14 +746,8 @@ public struct TurnCostBreakdown: Sendable, Equatable, Hashable, Codable {
     }
 
     public static let unpriced = TurnCostBreakdown(
-        totalUSD: nil,
-        inputUSD: nil,
-        outputUSD: nil,
-        cacheReadUSD: nil,
-        cacheWrite5mUSD: nil,
-        cacheWrite1hUSD: nil,
-        usedAboveThresholdRates: false,
-        provenance: .unpriced
+        totalUSD: nil, inputUSD: nil, outputUSD: nil, cacheReadUSD: nil,
+        cacheWrite5mUSD: nil, cacheWrite1hUSD: nil, usedAboveThresholdRates: false, provenance: .unpriced
     )
 }
 
@@ -995,31 +829,17 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
 
     public let turnKey: TurnKey
     public let timestamp: Date?
-    public let canonicalFamilyID: String
-    public let displayName: String
-    public let rawModelID: String
+    public let canonicalFamilyID, displayName, rawModelID: String
     /// Concrete tiered model ID displayed in the CC Switch-style request log (e.g. `gemini-4-carbon-medium`).
-    public let displayModelID: String?
-    public let inputTokens: Int64
-    public let outputTokens: Int64
-    public let thinkingTokens: Int64?
-    public let cacheReadTokens: Int64
-    public let cacheWrite5mTokens: Int64
-    public let cacheWrite1hTokens: Int64
-    public let totalPromptTokens: Int64
-    public let totalTokens: Int64
-    public let cacheHitRate: Double?
-    public let ttftMs: Int64?
-    public let streamingMs: Int64?
-    public let totalDurationMs: Int64?
-    public let decodeTokensPerSecond: Double?
-    public let e2eTokensPerSecond: Double?
-    public let estimatedSpeedExclusionReason: UsageSpeedExclusionReason?
-    public let speedExclusionReason: UsageSpeedExclusionReason?
+    public let displayModelID, responseID: String?
+    public let inputTokens, outputTokens, cacheReadTokens, cacheWrite5mTokens, cacheWrite1hTokens: Int64
+    public let totalPromptTokens, totalTokens: Int64
+    public let thinkingTokens, ttftMs, streamingMs, totalDurationMs: Int64?
+    public let cacheHitRate, decodeTokensPerSecond, e2eTokensPerSecond: Double?
+    public let estimatedSpeedExclusionReason, speedExclusionReason: UsageSpeedExclusionReason?
     public let speedMeasurementKind: UsageSpeedMeasurementKind
     public let costBreakdown: TurnCostBreakdown
     public let source: UsageTelemetrySource
-    public let responseID: String?
     public let clientSurface: UsageClientSurface?
     public let effortTier: UsageEffortTier
 
@@ -1027,35 +847,16 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
     public var estimatedTokensPerSecond: Double? { e2eTokensPerSecond }
 
     public init(
-        turnKey: TurnKey,
-        timestamp: Date?,
-        canonicalFamilyID: String,
-        displayName: String,
-        rawModelID: String,
-        displayModelID: String? = nil,
-        inputTokens: Int64,
-        outputTokens: Int64,
-        thinkingTokens: Int64?,
-        cacheReadTokens: Int64,
-        cacheWrite5mTokens: Int64,
-        cacheWrite1hTokens: Int64,
-        totalPromptTokens: Int64,
-        totalTokens: Int64,
-        cacheHitRate: Double?,
-        ttftMs: Int64?,
-        streamingMs: Int64?,
-        totalDurationMs: Int64?,
-        decodeTokensPerSecond: Double?,
-        e2eTokensPerSecond: Double?,
-        estimatedTokensPerSecond: Double? = nil,
+        turnKey: TurnKey, timestamp: Date?, canonicalFamilyID: String, displayName: String,
+        rawModelID: String, displayModelID: String? = nil, inputTokens: Int64, outputTokens: Int64,
+        thinkingTokens: Int64?, cacheReadTokens: Int64, cacheWrite5mTokens: Int64, cacheWrite1hTokens: Int64,
+        totalPromptTokens: Int64, totalTokens: Int64, cacheHitRate: Double?, ttftMs: Int64?,
+        streamingMs: Int64?, totalDurationMs: Int64?, decodeTokensPerSecond: Double?,
+        e2eTokensPerSecond: Double?, estimatedTokensPerSecond: Double? = nil,
         estimatedSpeedExclusionReason: UsageSpeedExclusionReason? = nil,
-        speedExclusionReason: UsageSpeedExclusionReason?,
-        speedMeasurementKind: UsageSpeedMeasurementKind? = nil,
-        costBreakdown: TurnCostBreakdown,
-        source: UsageTelemetrySource,
-        responseID: String?,
-        clientSurface: UsageClientSurface? = nil,
-        effortTier: UsageEffortTier = .standard
+        speedExclusionReason: UsageSpeedExclusionReason?, speedMeasurementKind: UsageSpeedMeasurementKind? = nil,
+        costBreakdown: TurnCostBreakdown, source: UsageTelemetrySource, responseID: String?,
+        clientSurface: UsageClientSurface? = nil, effortTier: UsageEffortTier = .standard
     ) {
         self.turnKey = turnKey
         self.timestamp = timestamp
@@ -1075,8 +876,8 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         self.ttftMs = ttftMs
         self.streamingMs = streamingMs
         self.totalDurationMs = totalDurationMs
-        let validDecode = decodeTokensPerSecond.flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
-        let resolvedE2E = (e2eTokensPerSecond ?? estimatedTokensPerSecond).flatMap { ($0.isFinite && $0 > 0) ? $0 : nil }
+        let validDecode = clampPositiveDouble(decodeTokensPerSecond)
+        let resolvedE2E = clampPositiveDouble(e2eTokensPerSecond ?? estimatedTokensPerSecond)
         self.decodeTokensPerSecond = validDecode
         self.e2eTokensPerSecond = resolvedE2E
         self.estimatedSpeedExclusionReason = estimatedSpeedExclusionReason
@@ -1101,17 +902,16 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         case turnKey, timestamp, canonicalFamilyID, displayName, rawModelID, displayModelID
         case inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWrite5mTokens, cacheWrite1hTokens
         case totalPromptTokens, totalTokens, cacheHitRate, ttftMs, streamingMs, totalDurationMs
-        case decodeTokensPerSecond, e2eTokensPerSecond, estimatedTokensPerSecond
+        case decodeTokensPerSecond, e2eTokensPerSecond
         case estimatedSpeedExclusionReason, speedExclusionReason, speedMeasurementKind
         case costBreakdown, source, responseID, clientSurface, effortTier
     }
 
+    private enum LegacyCodingKeys: String, CodingKey { case estimatedTokensPerSecond }
+
     public init(from decoder: any Decoder) throws {
         let c = try decoder.container(keyedBy: CodingKeys.self)
-        let decodeTPS = try c.decodeIfPresent(Double.self, forKey: .decodeTokensPerSecond)
-        let e2eTPS = try c.decodeIfPresent(Double.self, forKey: .e2eTokensPerSecond)
-        let legacyEstTPS = try c.decodeIfPresent(Double.self, forKey: .estimatedTokensPerSecond)
-        let kind = try c.decodeIfPresent(UsageSpeedMeasurementKind.self, forKey: .speedMeasurementKind)
+        let legacy = try decoder.container(keyedBy: LegacyCodingKeys.self)
         let decodedRawModelID = try c.decode(String.self, forKey: .rawModelID)
         let decodedDisplayModelID = try c.decodeIfPresent(String.self, forKey: .displayModelID)
         let decodedEffort = try c.decodeIfPresent(UsageEffortTier.self, forKey: .effortTier)
@@ -1135,12 +935,12 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
             ttftMs: try c.decodeIfPresent(Int64.self, forKey: .ttftMs),
             streamingMs: try c.decodeIfPresent(Int64.self, forKey: .streamingMs),
             totalDurationMs: try c.decodeIfPresent(Int64.self, forKey: .totalDurationMs),
-            decodeTokensPerSecond: decodeTPS,
-            e2eTokensPerSecond: e2eTPS,
-            estimatedTokensPerSecond: legacyEstTPS,
+            decodeTokensPerSecond: try c.decodeIfPresent(Double.self, forKey: .decodeTokensPerSecond),
+            e2eTokensPerSecond: try c.decodeIfPresent(Double.self, forKey: .e2eTokensPerSecond),
+            estimatedTokensPerSecond: try legacy.decodeIfPresent(Double.self, forKey: .estimatedTokensPerSecond),
             estimatedSpeedExclusionReason: try c.decodeIfPresent(UsageSpeedExclusionReason.self, forKey: .estimatedSpeedExclusionReason),
             speedExclusionReason: try c.decodeIfPresent(UsageSpeedExclusionReason.self, forKey: .speedExclusionReason),
-            speedMeasurementKind: kind,
+            speedMeasurementKind: try c.decodeIfPresent(UsageSpeedMeasurementKind.self, forKey: .speedMeasurementKind),
             costBreakdown: try c.decode(TurnCostBreakdown.self, forKey: .costBreakdown),
             source: try c.decode(UsageTelemetrySource.self, forKey: .source),
             responseID: try c.decodeIfPresent(String.self, forKey: .responseID),
@@ -1149,94 +949,35 @@ public struct UsageRequestRecord: Sendable, Equatable, Hashable, Codable, Identi
         )
     }
 
-    public func encode(to encoder: any Encoder) throws {
-        var c = encoder.container(keyedBy: CodingKeys.self)
-        try c.encode(turnKey, forKey: .turnKey)
-        try c.encodeIfPresent(timestamp, forKey: .timestamp)
-        try c.encode(canonicalFamilyID, forKey: .canonicalFamilyID)
-        try c.encode(displayName, forKey: .displayName)
-        try c.encode(rawModelID, forKey: .rawModelID)
-        try c.encodeIfPresent(displayModelID, forKey: .displayModelID)
-        try c.encode(inputTokens, forKey: .inputTokens)
-        try c.encode(outputTokens, forKey: .outputTokens)
-        try c.encodeIfPresent(thinkingTokens, forKey: .thinkingTokens)
-        try c.encode(cacheReadTokens, forKey: .cacheReadTokens)
-        try c.encode(cacheWrite5mTokens, forKey: .cacheWrite5mTokens)
-        try c.encode(cacheWrite1hTokens, forKey: .cacheWrite1hTokens)
-        try c.encode(totalPromptTokens, forKey: .totalPromptTokens)
-        try c.encode(totalTokens, forKey: .totalTokens)
-        try c.encodeIfPresent(cacheHitRate, forKey: .cacheHitRate)
-        try c.encodeIfPresent(ttftMs, forKey: .ttftMs)
-        try c.encodeIfPresent(streamingMs, forKey: .streamingMs)
-        try c.encodeIfPresent(totalDurationMs, forKey: .totalDurationMs)
-        try c.encodeIfPresent(decodeTokensPerSecond, forKey: .decodeTokensPerSecond)
-        try c.encodeIfPresent(e2eTokensPerSecond, forKey: .e2eTokensPerSecond)
-        try c.encodeIfPresent(estimatedSpeedExclusionReason, forKey: .estimatedSpeedExclusionReason)
-        try c.encodeIfPresent(speedExclusionReason, forKey: .speedExclusionReason)
-        try c.encode(speedMeasurementKind, forKey: .speedMeasurementKind)
-        try c.encode(costBreakdown, forKey: .costBreakdown)
-        try c.encode(source, forKey: .source)
-        try c.encodeIfPresent(responseID, forKey: .responseID)
-        try c.encodeIfPresent(clientSurface, forKey: .clientSurface)
-        try c.encode(effortTier, forKey: .effortTier)
-    }
-
     /// Primary display throughput under H-PATE Scheme A:
     /// - `.exactDecode`: pure decode speed `(N - 1) / (streamingMs / 1000)`
     /// - `.bufferedE2E`: conserved E2E speed `N / (totalDurationMs / 1000)`
     /// - `.unmeasured`: `nil`
     public var primaryTokensPerSecond: Double? {
         switch speedMeasurementKind {
-        case .exactDecode:
-            return decodeTokensPerSecond
-        case .bufferedE2E:
-            return e2eTokensPerSecond
-        case .unmeasured:
-            return nil
+        case .exactDecode: return decodeTokensPerSecond
+        case .bufferedE2E: return e2eTokensPerSecond
+        case .unmeasured: return nil
         }
     }
 
-    public var effectiveDisplayModelID: String {
-        displayModelID ?? rawModelID
-    }
-
-    public var cacheWriteTokens: Int64 {
-        UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, cacheWrite1hTokens)
-    }
-
-    public var totalCostUSD: Decimal? {
-        costBreakdown.totalUSD
-    }
-
-    public var isPriced: Bool {
-        costBreakdown.provenance.isPriced && costBreakdown.totalUSD != nil
-    }
+    public var effectiveDisplayModelID: String { displayModelID ?? rawModelID }
+    public var cacheWriteTokens: Int64 { UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, cacheWrite1hTokens) }
+    public var totalCostUSD: Decimal? { costBreakdown.totalUSD }
+    public var isPriced: Bool { costBreakdown.provenance.isPriced && costBreakdown.totalUSD != nil }
 }
 
 /// Aggregated per-model usage, speed, latency, and cost summary keyed by `canonicalFamilyID`.
 public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: String { canonicalFamilyID }
 
-    public let canonicalFamilyID: String
-    public let displayName: String
+    public let canonicalFamilyID, displayName: String
     public let providerID: String?
-    public let requestCount: Int
-    public let inputTokens: Int64
-    public let outputTokens: Int64
-    public let thinkingTokens: Int64
-    public let cacheReadTokens: Int64
-    public let cacheWrite5mTokens: Int64
-    public let cacheWrite1hTokens: Int64
-    public let cacheHitRate: Double?
-    public let decodeTokensPerSecond: Double?
-    public let e2eTokensPerSecond: Double?
-    public let medianTTFTMs: Double?
-    public let speedSampleCount: Int
-    public let estimatedSpeedSampleCount: Int
-    public let ttftSampleCount: Int
+    public let requestCount, speedSampleCount, estimatedSpeedSampleCount, ttftSampleCount: Int
+    public let pricedRequestCount, unpricedRequestCount: Int
+    public let inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWrite5mTokens, cacheWrite1hTokens: Int64
+    public let cacheHitRate, decodeTokensPerSecond, e2eTokensPerSecond, medianTTFTMs: Double?
     public let totalCostUSD: Decimal?
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
     public let costProvenance: CostProvenance
     /// Timestamp of the latest priced turn included in this model summary within the active window,
     /// enabling unit-rate disclosures to match the exact point-in-time schedule used for billing.
@@ -1246,29 +987,13 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
     public var estimatedTokensPerSecond: Double? { e2eTokensPerSecond }
 
     public init(
-        canonicalFamilyID: String,
-        displayName: String,
-        providerID: String?,
-        requestCount: Int,
-        inputTokens: Int64,
-        outputTokens: Int64,
-        thinkingTokens: Int64,
-        cacheReadTokens: Int64,
-        cacheWrite5mTokens: Int64,
-        cacheWrite1hTokens: Int64,
-        cacheHitRate: Double?,
-        decodeTokensPerSecond: Double?,
-        e2eTokensPerSecond: Double?,
-        estimatedTokensPerSecond: Double? = nil,
-        medianTTFTMs: Double?,
-        speedSampleCount: Int,
-        estimatedSpeedSampleCount: Int = 0,
-        ttftSampleCount: Int,
-        totalCostUSD: Decimal?,
-        pricedRequestCount: Int,
-        unpricedRequestCount: Int,
-        costProvenance: CostProvenance,
-        latestPricedTimestamp: Date? = nil
+        canonicalFamilyID: String, displayName: String, providerID: String?, requestCount: Int,
+        inputTokens: Int64, outputTokens: Int64, thinkingTokens: Int64, cacheReadTokens: Int64,
+        cacheWrite5mTokens: Int64, cacheWrite1hTokens: Int64, cacheHitRate: Double?,
+        decodeTokensPerSecond: Double?, e2eTokensPerSecond: Double?, estimatedTokensPerSecond: Double? = nil,
+        medianTTFTMs: Double?, speedSampleCount: Int, estimatedSpeedSampleCount: Int = 0, ttftSampleCount: Int,
+        totalCostUSD: Decimal?, pricedRequestCount: Int, unpricedRequestCount: Int,
+        costProvenance: CostProvenance, latestPricedTimestamp: Date? = nil
     ) {
         self.canonicalFamilyID = canonicalFamilyID
         self.displayName = displayName
@@ -1294,63 +1019,62 @@ public struct ModelUsageSummary: Sendable, Equatable, Hashable, Codable, Identif
         self.latestPricedTimestamp = latestPricedTimestamp
     }
 
-    public var cacheWriteTokens: Int64 {
-        UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, cacheWrite1hTokens)
-    }
-
+    public var cacheWriteTokens: Int64 { UsageTokenLimits.saturatingAdd(cacheWrite5mTokens, cacheWrite1hTokens) }
     /// Primary display speed for the model summary table: pure weighted decode speed,
     /// gracefully falling back to conserved weighted E2E speed when all turns were server-buffered.
-    public var primaryTokensPerSecond: Double? {
-        decodeTokensPerSecond ?? e2eTokensPerSecond
-    }
-
+    public var primaryTokensPerSecond: Double? { decodeTokensPerSecond ?? e2eTokensPerSecond }
     /// True when the model's primary display speed falls back to conserved E2E throughput.
-    public var isPrimarySpeedBufferedFallback: Bool {
-        decodeTokensPerSecond == nil && e2eTokensPerSecond != nil
-    }
-
+    public var isPrimarySpeedBufferedFallback: Bool { decodeTokensPerSecond == nil && e2eTokensPerSecond != nil }
     public var totalPromptTokens: Int64 {
-        let promptA = UsageTokenLimits.saturatingAdd(inputTokens, cacheReadTokens)
-        return UsageTokenLimits.saturatingAdd(promptA, cacheWriteTokens)
+        UsageTokenLimits.saturatingSum(inputTokens, cacheReadTokens, cacheWriteTokens)
     }
+    public var totalTokens: Int64 { UsageTokenLimits.saturatingAdd(totalPromptTokens, outputTokens) }
+}
 
-    public var totalTokens: Int64 {
-        UsageTokenLimits.saturatingAdd(totalPromptTokens, outputTokens)
+/// Shared contract for hourly and daily usage trend buckets.
+public protocol UsageTrendBucketProtocol: Sendable, Equatable, Hashable, Codable, Identifiable {
+    var requestCount: Int { get }
+    var inputTokens: Int64 { get }
+    var outputTokens: Int64 { get }
+    var cacheReadTokens: Int64 { get }
+    var cacheWriteTokens: Int64 { get }
+    var totalTokens: Int64 { get }
+    var totalCostUSD: Decimal { get }
+    var pricedRequestCount: Int { get }
+    var unpricedRequestCount: Int { get }
+    var longContextRequestCount: Int { get }
+}
+
+public extension UsageTrendBucketProtocol {
+    var cacheHitRate: Double? {
+        let cacheable = UsageTokenLimits.saturatingSum(inputTokens, cacheWriteTokens, cacheReadTokens)
+        return cacheable > 0 ? Double(cacheReadTokens) / Double(cacheable) : nil
     }
+    var isAlert: Bool {
+        UsageDiagnosticThresholds.isTrendAlert(longContextRequestCount: longContextRequestCount, cacheHitRate: cacheHitRate)
+    }
+    var pricingCoverage: UsagePricingCoverageState {
+        UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
+    }
+    var hasUnpricedTurns: Bool { unpricedRequestCount > 0 }
+    var isCompletelyUnpriced: Bool { requestCount > 0 && pricedRequestCount == 0 }
 }
 
 /// Hourly aggregated bucket keyed by local `"YYYY-MM-DDTHH"` for `当天` / `24H` / `<=2d` trend charts.
-public struct HourlyUsageBucket: Sendable, Equatable, Hashable, Codable, Identifiable {
+public struct HourlyUsageBucket: UsageTrendBucketProtocol {
     public var id: String { hourKey }
 
     public let hourKey: String
     public let hourStart: Date
-    public let hourOfDay: Int
-    public let requestCount: Int
-    public let inputTokens: Int64
-    public let outputTokens: Int64
-    public let cacheReadTokens: Int64
-    public let cacheWriteTokens: Int64
-    public let totalTokens: Int64
+    public let hourOfDay, requestCount, pricedRequestCount, unpricedRequestCount, longContextRequestCount: Int
+    public let inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens: Int64
     public let totalCostUSD: Decimal
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
-    public let longContextRequestCount: Int
 
     public init(
-        hourKey: String,
-        hourStart: Date,
-        hourOfDay: Int,
-        requestCount: Int,
-        inputTokens: Int64,
-        outputTokens: Int64,
-        cacheReadTokens: Int64,
-        cacheWriteTokens: Int64,
-        totalTokens: Int64,
-        totalCostUSD: Decimal,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0,
-        longContextRequestCount: Int = 0
+        hourKey: String, hourStart: Date, hourOfDay: Int, requestCount: Int,
+        inputTokens: Int64, outputTokens: Int64, cacheReadTokens: Int64, cacheWriteTokens: Int64,
+        totalTokens: Int64, totalCostUSD: Decimal,
+        pricedRequestCount: Int = 0, unpricedRequestCount: Int = 0, longContextRequestCount: Int = 0
     ) {
         self.hourKey = hourKey
         self.hourStart = hourStart
@@ -1367,34 +1091,6 @@ public struct HourlyUsageBucket: Sendable, Equatable, Hashable, Codable, Identif
         self.longContextRequestCount = max(0, longContextRequestCount)
     }
 
-    public var cacheHitRate: Double? {
-        let cacheable = UsageTokenLimits.saturatingAdd(
-            UsageTokenLimits.saturatingAdd(inputTokens, cacheWriteTokens),
-            cacheReadTokens
-        )
-        guard cacheable > 0 else { return nil }
-        return Double(cacheReadTokens) / Double(cacheable)
-    }
-
-    public var isAlert: Bool {
-        UsageDiagnosticThresholds.isTrendAlert(
-            longContextRequestCount: longContextRequestCount,
-            cacheHitRate: cacheHitRate
-        )
-    }
-
-    public var pricingCoverage: UsagePricingCoverageState {
-        UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
-    }
-
-    public var hasUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
-
-    public var isCompletelyUnpriced: Bool {
-        requestCount > 0 && pricedRequestCount == 0
-    }
-
     public func focusInterval(calendar: Calendar = .current) -> DateInterval {
         let end = calendar.date(byAdding: .hour, value: 1, to: hourStart) ?? hourStart.addingTimeInterval(3_600)
         return DateInterval(start: hourStart, end: max(hourStart.addingTimeInterval(1), end))
@@ -1402,35 +1098,20 @@ public struct HourlyUsageBucket: Sendable, Equatable, Hashable, Codable, Identif
 }
 
 /// Daily aggregated bucket keyed by `"YYYY-MM-DD"`.
-public struct DailyUsageBucket: Sendable, Equatable, Hashable, Codable, Identifiable {
+public struct DailyUsageBucket: UsageTrendBucketProtocol {
     public var id: String { dayKey }
 
     public let dayKey: String
     public let dayStart: Date
-    public let requestCount: Int
-    public let inputTokens: Int64
-    public let outputTokens: Int64
-    public let cacheReadTokens: Int64
-    public let cacheWriteTokens: Int64
-    public let totalTokens: Int64
+    public let requestCount, pricedRequestCount, unpricedRequestCount, longContextRequestCount: Int
+    public let inputTokens, outputTokens, cacheReadTokens, cacheWriteTokens, totalTokens: Int64
     public let totalCostUSD: Decimal
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
-    public let longContextRequestCount: Int
 
     public init(
-        dayKey: String,
-        dayStart: Date,
-        requestCount: Int,
-        inputTokens: Int64,
-        outputTokens: Int64,
-        cacheReadTokens: Int64,
-        cacheWriteTokens: Int64,
-        totalTokens: Int64,
-        totalCostUSD: Decimal,
-        pricedRequestCount: Int,
-        unpricedRequestCount: Int,
-        longContextRequestCount: Int = 0
+        dayKey: String, dayStart: Date, requestCount: Int,
+        inputTokens: Int64, outputTokens: Int64, cacheReadTokens: Int64, cacheWriteTokens: Int64,
+        totalTokens: Int64, totalCostUSD: Decimal,
+        pricedRequestCount: Int, unpricedRequestCount: Int, longContextRequestCount: Int = 0
     ) {
         self.dayKey = dayKey
         self.dayStart = dayStart
@@ -1444,34 +1125,6 @@ public struct DailyUsageBucket: Sendable, Equatable, Hashable, Codable, Identifi
         self.pricedRequestCount = max(0, pricedRequestCount)
         self.unpricedRequestCount = max(0, unpricedRequestCount)
         self.longContextRequestCount = max(0, longContextRequestCount)
-    }
-
-    public var cacheHitRate: Double? {
-        let cacheable = UsageTokenLimits.saturatingAdd(
-            UsageTokenLimits.saturatingAdd(inputTokens, cacheWriteTokens),
-            cacheReadTokens
-        )
-        guard cacheable > 0 else { return nil }
-        return Double(cacheReadTokens) / Double(cacheable)
-    }
-
-    public var isAlert: Bool {
-        UsageDiagnosticThresholds.isTrendAlert(
-            longContextRequestCount: longContextRequestCount,
-            cacheHitRate: cacheHitRate
-        )
-    }
-
-    public var pricingCoverage: UsagePricingCoverageState {
-        UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
-    }
-
-    public var hasUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
-
-    public var isCompletelyUnpriced: Bool {
-        requestCount > 0 && pricedRequestCount == 0
     }
 
     public func focusInterval(calendar: Calendar = .current) -> DateInterval {
@@ -1538,64 +1191,27 @@ public enum UsagePricingCoverageState: Sendable, Equatable, Hashable, Codable {
 
 /// FinOps & cache economics summary computed with exact `Decimal` arithmetic.
 public struct UsageFinOpsSummary: Sendable, Equatable, Hashable, Codable {
-    /// Explicit pricing coverage state for fail-closed FinOps ledger display.
     public let pricingCoverage: UsagePricingCoverageState
-    /// Signed net USD saved by prompt caching:
-    /// baseline uncached prompt cost at each turn's effective input rate minus actual prompt cost
-    /// (`inputUSD + cacheReadUSD + cacheWrite5mUSD + cacheWrite1hUSD`).
-    /// May be negative when cache write overhead outweighs cache read savings.
+    /// Signed net USD saved by prompt caching (`baseline uncached - actual prompt`; may be negative).
     public let cacheNetSavingsUSD: Decimal
-    /// Exact extra USD paid due to `>200K` (above-threshold) tiered rates relative to base-tier rates.
+    /// Exact extra USD paid due to `>200K` tiered rates relative to base-tier rates.
     public let longContextSurchargeUSD: Decimal
-    /// Count of requests billed under above-threshold (`usedAboveThresholdRates == true`) rates.
-    public let longContextRequestCount: Int
-    /// Share of requests in the active window billed under above-threshold rates (`0...1`).
-    public let longContextRequestShare: Double
-    /// Total reasoning/thinking tokens (already included inside `outputTokens`; never double-billed).
-    public let thinkingTokens: Int64
-    /// Visible non-thinking output tokens (`max(0, totalOutputTokens - thinkingTokens)`).
-    public let visibleOutputTokens: Int64
-    /// Share of total output tokens spent on reasoning/thinking (`nil` when `totalOutputTokens == 0` or `thinkingReportedRequestCount == 0`).
-    public let thinkingShareOfOutput: Double?
-    /// Exact USD itemized across fresh input, output, cache reads, and cache writes (5m + 1h).
-    public let freshInputUSD: Decimal
-    public let outputUSD: Decimal
-    public let cacheReadUSD: Decimal
-    public let cacheWriteUSD: Decimal
-    /// Peak single-request prompt token count in the active window and its root session ID (B6).
-    public let maxPromptTokens: Int64
+    public let longContextRequestCount, totalSubagentCount, thinkingReportedRequestCount, pricedRequestCount, unpricedRequestCount: Int
+    public let longContextRequestShare, subagentCostShare: Double
+    /// Note: `outputTokens` already includes `thinkingTokens`; `thinkingTokens` is informational only and never double-billed.
+    public let thinkingTokens, visibleOutputTokens, maxPromptTokens: Int64
+    public let thinkingShareOfOutput, subagentAmplificationRatio: Double?
+    public let freshInputUSD, outputUSD, cacheReadUSD, cacheWriteUSD: Decimal
     public let peakPromptSessionID: String?
-    /// Window-wide subagent rollup metrics for Habit Track 3 (B6).
-    public let totalSubagentCount: Int
-    public let subagentCostShare: Double
-    public let subagentAmplificationRatio: Double?
-    /// Count of requests that explicitly reported `thinkingTokens != nil` (C7).
-    public let thinkingReportedRequestCount: Int
-    /// Exact priced/unpriced counts for C5 Scheme A Fail-Closed isolation.
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
 
     public init(
-        cacheNetSavingsUSD: Decimal = 0,
-        longContextSurchargeUSD: Decimal = 0,
-        longContextRequestCount: Int = 0,
-        longContextRequestShare: Double = 0,
-        thinkingTokens: Int64 = 0,
-        visibleOutputTokens: Int64 = 0,
-        thinkingShareOfOutput: Double? = nil,
-        freshInputUSD: Decimal = 0,
-        outputUSD: Decimal = 0,
-        cacheReadUSD: Decimal = 0,
-        cacheWriteUSD: Decimal = 0,
-        pricingCoverage: UsagePricingCoverageState = .empty,
-        maxPromptTokens: Int64 = 0,
-        peakPromptSessionID: String? = nil,
-        totalSubagentCount: Int = 0,
-        subagentCostShare: Double = 0,
-        subagentAmplificationRatio: Double? = nil,
-        thinkingReportedRequestCount: Int = 0,
-        pricedRequestCount: Int? = nil,
-        unpricedRequestCount: Int? = nil
+        cacheNetSavingsUSD: Decimal = 0, longContextSurchargeUSD: Decimal = 0,
+        longContextRequestCount: Int = 0, longContextRequestShare: Double = 0,
+        thinkingTokens: Int64 = 0, visibleOutputTokens: Int64 = 0, thinkingShareOfOutput: Double? = nil,
+        freshInputUSD: Decimal = 0, outputUSD: Decimal = 0, cacheReadUSD: Decimal = 0, cacheWriteUSD: Decimal = 0,
+        pricingCoverage: UsagePricingCoverageState = .empty, maxPromptTokens: Int64 = 0, peakPromptSessionID: String? = nil,
+        totalSubagentCount: Int = 0, subagentCostShare: Double = 0, subagentAmplificationRatio: Double? = nil,
+        thinkingReportedRequestCount: Int = 0, pricedRequestCount: Int? = nil, unpricedRequestCount: Int? = nil
     ) {
         self.pricingCoverage = pricingCoverage
         self.cacheNetSavingsUSD = cacheNetSavingsUSD
@@ -1612,20 +1228,13 @@ public struct UsageFinOpsSummary: Sendable, Equatable, Hashable, Codable {
         self.maxPromptTokens = max(0, maxPromptTokens)
         self.peakPromptSessionID = peakPromptSessionID
         self.totalSubagentCount = max(0, totalSubagentCount)
-        self.subagentCostShare = subagentCostShare.isFinite ? min(max(subagentCostShare, 0.0), 1.0) : 0.0
-        self.subagentAmplificationRatio = subagentAmplificationRatio.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.subagentCostShare = clampUnitShare(subagentCostShare)
+        self.subagentAmplificationRatio = clampFiniteNonNegative(subagentAmplificationRatio)
         self.thinkingReportedRequestCount = max(0, thinkingReportedRequestCount)
-        switch pricingCoverage {
-        case .partiallyPriced(let p, let u):
+        if case .partiallyPriced(let p, let u) = pricingCoverage {
             self.pricedRequestCount = pricedRequestCount ?? p
             self.unpricedRequestCount = unpricedRequestCount ?? u
-        case .allPriced:
-            self.pricedRequestCount = pricedRequestCount ?? 0
-            self.unpricedRequestCount = unpricedRequestCount ?? 0
-        case .completelyUnpriced:
-            self.pricedRequestCount = pricedRequestCount ?? 0
-            self.unpricedRequestCount = unpricedRequestCount ?? 0
-        case .empty:
+        } else {
             self.pricedRequestCount = pricedRequestCount ?? 0
             self.unpricedRequestCount = unpricedRequestCount ?? 0
         }
@@ -1634,96 +1243,48 @@ public struct UsageFinOpsSummary: Sendable, Equatable, Hashable, Codable {
     public static let empty = UsageFinOpsSummary()
 
     /// C5 Scheme A: True when any unpriced turn is present (`partiallyPriced` or `completelyUnpriced`).
-    public var hasUnpricedIsolation: Bool {
-        switch pricingCoverage {
-        case .partiallyPriced, .completelyUnpriced:
-            return true
-        case .allPriced, .empty:
-            return false
-        }
-    }
-
+    public var hasUnpricedIsolation: Bool { pricingCoverage == .completelyUnpriced || pricingCoverage != .allPriced && pricingCoverage != .empty }
     /// C5 Scheme A Fail-Closed cache net savings (`nil` unless `.allPriced`).
-    public var effectiveCacheNetSavingsUSD: Decimal? {
-        pricingCoverage == .allPriced ? cacheNetSavingsUSD : nil
-    }
-
+    public var effectiveCacheNetSavingsUSD: Decimal? { pricingCoverage == .allPriced ? cacheNetSavingsUSD : nil }
     /// C5 Scheme A Fail-Closed >200K surcharge (`nil` unless `.allPriced`).
-    public var effectiveLongContextSurchargeUSD: Decimal? {
-        pricingCoverage == .allPriced ? longContextSurchargeUSD : nil
-    }
-
+    public var effectiveLongContextSurchargeUSD: Decimal? { pricingCoverage == .allPriced ? longContextSurchargeUSD : nil }
     /// C7 Fail-Closed thinking share (`nil` when `thinkingReportedRequestCount == 0`).
-    public var effectiveThinkingShareOfOutput: Double? {
-        thinkingReportedRequestCount > 0 ? thinkingShareOfOutput : nil
-    }
+    public var effectiveThinkingShareOfOutput: Double? { thinkingReportedRequestCount > 0 ? thinkingShareOfOutput : nil }
 }
 
 /// Exact 4-bucket cost & token anatomy (`freshInput`, `cacheRead`, `cacheWrite`, `output` + `thinkingTokens`).
-///
-/// Conservation invariant:
-/// `freshInputCostUSD + cacheReadCostUSD + cacheWriteCostUSD + outputCostUSD == totalCostUSD`.
-/// Under `partiallyPriced` (C5 Scheme A), `priced*Tokens` isolate strictly the priced subset so the
-/// 4-bucket cost spectrum matches `totalCostUSD` with consistent priced-only token denominators.
-/// Note: `outputTokens` already includes `thinkingTokens` under Antigravity's additive token contract;
-/// `thinkingTokens` is exposed strictly as an informational subset and is never double-billed.
+/// Conservation invariant: `freshInputCostUSD + cacheReadCostUSD + cacheWriteCostUSD + outputCostUSD == totalCostUSD`.
 public struct UsageCostAnatomy: Sendable, Equatable, Hashable, Codable {
-    public let freshInputTokens: Int64
-    public let freshInputCostUSD: Decimal
-    public let cacheReadTokens: Int64
-    public let cacheReadCostUSD: Decimal
-    public let cacheWriteTokens: Int64
-    public let cacheWriteCostUSD: Decimal
-    public let outputTokens: Int64
-    public let outputCostUSD: Decimal
-    public let thinkingTokens: Int64
-    public let totalCostUSD: Decimal
-    public let pricedFreshInputTokens: Int64
-    public let pricedCacheReadTokens: Int64
-    public let pricedCacheWriteTokens: Int64
-    public let pricedOutputTokens: Int64
-    public let pricedThinkingTokens: Int64
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
+    public let freshInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens, thinkingTokens: Int64
+    public let pricedFreshInputTokens, pricedCacheReadTokens, pricedCacheWriteTokens, pricedOutputTokens, pricedThinkingTokens: Int64
+    public let freshInputCostUSD, cacheReadCostUSD, cacheWriteCostUSD, outputCostUSD, totalCostUSD: Decimal
+    public let pricedRequestCount, unpricedRequestCount: Int
 
     public init(
-        freshInputTokens: Int64 = 0,
-        freshInputCostUSD: Decimal = 0,
-        cacheReadTokens: Int64 = 0,
-        cacheReadCostUSD: Decimal = 0,
-        cacheWriteTokens: Int64 = 0,
-        cacheWriteCostUSD: Decimal = 0,
-        outputTokens: Int64 = 0,
-        outputCostUSD: Decimal = 0,
-        thinkingTokens: Int64 = 0,
-        pricedFreshInputTokens: Int64? = nil,
-        pricedCacheReadTokens: Int64? = nil,
-        pricedCacheWriteTokens: Int64? = nil,
-        pricedOutputTokens: Int64? = nil,
-        pricedThinkingTokens: Int64? = nil,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0
+        freshInputTokens: Int64 = 0, freshInputCostUSD: Decimal = 0,
+        cacheReadTokens: Int64 = 0, cacheReadCostUSD: Decimal = 0,
+        cacheWriteTokens: Int64 = 0, cacheWriteCostUSD: Decimal = 0,
+        outputTokens: Int64 = 0, outputCostUSD: Decimal = 0, thinkingTokens: Int64 = 0,
+        pricedFreshInputTokens: Int64? = nil, pricedCacheReadTokens: Int64? = nil,
+        pricedCacheWriteTokens: Int64? = nil, pricedOutputTokens: Int64? = nil,
+        pricedThinkingTokens: Int64? = nil, pricedRequestCount: Int = 0, unpricedRequestCount: Int = 0
     ) {
-        let clampedFresh = max(0, freshInputTokens)
-        let clampedCR = max(0, cacheReadTokens)
-        let clampedCW = max(0, cacheWriteTokens)
-        let clampedOut = max(0, outputTokens)
-        let clampedThink = max(0, thinkingTokens)
-
-        self.freshInputTokens = clampedFresh
+        let cf = max(0, freshInputTokens), ccr = max(0, cacheReadTokens)
+        let ccw = max(0, cacheWriteTokens), co = max(0, outputTokens), cth = max(0, thinkingTokens)
+        self.freshInputTokens = cf
         self.freshInputCostUSD = freshInputCostUSD
-        self.cacheReadTokens = clampedCR
+        self.cacheReadTokens = ccr
         self.cacheReadCostUSD = cacheReadCostUSD
-        self.cacheWriteTokens = clampedCW
+        self.cacheWriteTokens = ccw
         self.cacheWriteCostUSD = cacheWriteCostUSD
-        self.outputTokens = clampedOut
+        self.outputTokens = co
         self.outputCostUSD = outputCostUSD
-        self.thinkingTokens = clampedThink
-        self.pricedFreshInputTokens = max(0, pricedFreshInputTokens ?? clampedFresh)
-        self.pricedCacheReadTokens = max(0, pricedCacheReadTokens ?? clampedCR)
-        self.pricedCacheWriteTokens = max(0, pricedCacheWriteTokens ?? clampedCW)
-        self.pricedOutputTokens = max(0, pricedOutputTokens ?? clampedOut)
-        self.pricedThinkingTokens = max(0, pricedThinkingTokens ?? clampedThink)
+        self.thinkingTokens = cth
+        self.pricedFreshInputTokens = max(0, pricedFreshInputTokens ?? cf)
+        self.pricedCacheReadTokens = max(0, pricedCacheReadTokens ?? ccr)
+        self.pricedCacheWriteTokens = max(0, pricedCacheWriteTokens ?? ccw)
+        self.pricedOutputTokens = max(0, pricedOutputTokens ?? co)
+        self.pricedThinkingTokens = max(0, pricedThinkingTokens ?? cth)
         self.pricedRequestCount = max(0, pricedRequestCount)
         self.unpricedRequestCount = max(0, unpricedRequestCount)
         var sum = freshInputCostUSD
@@ -1738,103 +1299,57 @@ public struct UsageCostAnatomy: Sendable, Equatable, Hashable, Codable {
     public var pricingCoverage: UsagePricingCoverageState {
         UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
     }
-
-    public var hasUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
-
+    public var hasUnpricedTurns: Bool { unpricedRequestCount > 0 }
     public var pricedTotalTokens: Int64 {
-        let promptA = UsageTokenLimits.saturatingAdd(pricedFreshInputTokens, pricedCacheReadTokens)
-        let prompt = UsageTokenLimits.saturatingAdd(promptA, pricedCacheWriteTokens)
-        return UsageTokenLimits.saturatingAdd(prompt, pricedOutputTokens)
+        UsageTokenLimits.saturatingSum(pricedFreshInputTokens, pricedCacheReadTokens, pricedCacheWriteTokens, pricedOutputTokens)
     }
 
     /// Priced-only 4-bucket anatomy view for C5 Scheme A spectrum rendering (`partiallyPriced` isolates unpriced tokens).
     public var pricedSubsetAnatomy: UsageCostAnatomy {
         UsageCostAnatomy(
-            freshInputTokens: pricedFreshInputTokens,
-            freshInputCostUSD: freshInputCostUSD,
-            cacheReadTokens: pricedCacheReadTokens,
-            cacheReadCostUSD: cacheReadCostUSD,
-            cacheWriteTokens: pricedCacheWriteTokens,
-            cacheWriteCostUSD: cacheWriteCostUSD,
-            outputTokens: pricedOutputTokens,
-            outputCostUSD: outputCostUSD,
-            thinkingTokens: pricedThinkingTokens,
-            pricedFreshInputTokens: pricedFreshInputTokens,
-            pricedCacheReadTokens: pricedCacheReadTokens,
-            pricedCacheWriteTokens: pricedCacheWriteTokens,
-            pricedOutputTokens: pricedOutputTokens,
-            pricedThinkingTokens: pricedThinkingTokens,
-            pricedRequestCount: pricedRequestCount,
-            unpricedRequestCount: 0
+            freshInputTokens: pricedFreshInputTokens, freshInputCostUSD: freshInputCostUSD,
+            cacheReadTokens: pricedCacheReadTokens, cacheReadCostUSD: cacheReadCostUSD,
+            cacheWriteTokens: pricedCacheWriteTokens, cacheWriteCostUSD: cacheWriteCostUSD,
+            outputTokens: pricedOutputTokens, outputCostUSD: outputCostUSD, thinkingTokens: pricedThinkingTokens,
+            pricedFreshInputTokens: pricedFreshInputTokens, pricedCacheReadTokens: pricedCacheReadTokens,
+            pricedCacheWriteTokens: pricedCacheWriteTokens, pricedOutputTokens: pricedOutputTokens,
+            pricedThinkingTokens: pricedThinkingTokens, pricedRequestCount: pricedRequestCount, unpricedRequestCount: 0
         )
     }
 
     public var totalTokens: Int64 {
-        let promptA = UsageTokenLimits.saturatingAdd(freshInputTokens, cacheReadTokens)
-        let prompt = UsageTokenLimits.saturatingAdd(promptA, cacheWriteTokens)
-        return UsageTokenLimits.saturatingAdd(prompt, outputTokens)
+        UsageTokenLimits.saturatingSum(freshInputTokens, cacheReadTokens, cacheWriteTokens, outputTokens)
     }
-
-    public var visibleOutputTokens: Int64 {
-        max(Int64(0), outputTokens - thinkingTokens)
-    }
-
+    public var visibleOutputTokens: Int64 { max(Int64(0), outputTokens - thinkingTokens) }
     public var thinkingShareOfOutput: Double? {
-        guard outputTokens > 0 else { return nil }
-        return min(1.0, max(0.0, Double(thinkingTokens) / Double(outputTokens)))
+        outputTokens > 0 ? min(1.0, max(0.0, Double(thinkingTokens) / Double(outputTokens))) : nil
     }
-
-    public var freshInputShare: Double {
-        Self.share(of: freshInputCostUSD, in: totalCostUSD)
-    }
-
-    public var cacheReadShare: Double {
-        Self.share(of: cacheReadCostUSD, in: totalCostUSD)
-    }
-
-    public var cacheWriteShare: Double {
-        Self.share(of: cacheWriteCostUSD, in: totalCostUSD)
-    }
-
-    public var outputShare: Double {
-        Self.share(of: outputCostUSD, in: totalCostUSD)
-    }
+    public var freshInputShare: Double { Self.share(of: freshInputCostUSD, in: totalCostUSD) }
+    public var cacheReadShare: Double { Self.share(of: cacheReadCostUSD, in: totalCostUSD) }
+    public var cacheWriteShare: Double { Self.share(of: cacheWriteCostUSD, in: totalCostUSD) }
+    public var outputShare: Double { Self.share(of: outputCostUSD, in: totalCostUSD) }
 
     private static func share(of part: Decimal, in total: Decimal) -> Double {
         let totalDouble = UsageAggregator.decimalToDouble(total)
         guard totalDouble > 0 else { return 0.0 }
-        let partDouble = UsageAggregator.decimalToDouble(part)
-        let raw = partDouble / totalDouble
-        guard raw.isFinite else { return 0.0 }
-        return min(max(raw, 0.0), 1.0)
+        let raw = UsageAggregator.decimalToDouble(part) / totalDouble
+        return clampUnitShare(raw)
     }
 }
 
 /// Per-session attribution slice grouped by `(canonicalModelID, effortTier)`.
 public struct UsageSessionModelSlice: Sendable, Equatable, Hashable, Codable, Identifiable {
-    public let id: String
-    public let canonicalModelID: String
-    public let displayName: String
+    public let id, canonicalModelID, displayName: String
     public let effortTier: UsageEffortTier
     public let requestCount: Int
-    public let totalTokens: Int64
+    public let totalTokens, thinkingTokens, outputTokens: Int64
     public let estimatedCostUSD: Decimal
     public let costShare: Double
-    public let thinkingTokens: Int64
-    public let outputTokens: Int64
 
     public init(
-        canonicalModelID: String,
-        displayName: String,
-        effortTier: UsageEffortTier,
-        requestCount: Int,
-        totalTokens: Int64,
-        estimatedCostUSD: Decimal,
-        costShare: Double,
-        thinkingTokens: Int64,
-        outputTokens: Int64
+        canonicalModelID: String, displayName: String, effortTier: UsageEffortTier,
+        requestCount: Int, totalTokens: Int64, estimatedCostUSD: Decimal,
+        costShare: Double, thinkingTokens: Int64, outputTokens: Int64
     ) {
         self.id = "\(canonicalModelID)|\(effortTier.rawValue)"
         self.canonicalModelID = canonicalModelID
@@ -1843,7 +1358,7 @@ public struct UsageSessionModelSlice: Sendable, Equatable, Hashable, Codable, Id
         self.requestCount = max(0, requestCount)
         self.totalTokens = max(0, totalTokens)
         self.estimatedCostUSD = estimatedCostUSD
-        self.costShare = costShare.isFinite ? min(max(costShare, 0.0), 1.0) : 0.0
+        self.costShare = clampUnitShare(costShare)
         self.thinkingTokens = max(0, thinkingTokens)
         self.outputTokens = max(0, outputTokens)
     }
@@ -1853,30 +1368,19 @@ public struct UsageSessionModelSlice: Sendable, Equatable, Hashable, Codable, Id
 public struct UsageSessionStepPoint: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: String { "\(conversationID)#\(stepIndex)" }
 
-    public let conversationID: String
+    public let conversationID, modelDisplayName: String
     public let stepIndex: Int
     public let timestamp: Date?
-    public let totalPromptTokens: Int64
-    public let outputTokens: Int64
+    public let totalPromptTokens, outputTokens: Int64
     public let costUSD: Decimal
     public let cacheHitRate: Double?
-    public let usedAboveThreshold: Bool
-    public let modelDisplayName: String
-    public let isSubagent: Bool
+    public let usedAboveThreshold, isSubagent: Bool
     public let agentName: String?
 
     public init(
-        conversationID: String,
-        stepIndex: Int,
-        timestamp: Date?,
-        totalPromptTokens: Int64,
-        outputTokens: Int64,
-        costUSD: Decimal,
-        cacheHitRate: Double?,
-        usedAboveThreshold: Bool,
-        modelDisplayName: String,
-        isSubagent: Bool,
-        agentName: String? = nil
+        conversationID: String, stepIndex: Int, timestamp: Date?, totalPromptTokens: Int64,
+        outputTokens: Int64, costUSD: Decimal, cacheHitRate: Double?, usedAboveThreshold: Bool,
+        modelDisplayName: String, isSubagent: Bool, agentName: String? = nil
     ) {
         self.conversationID = conversationID
         self.stepIndex = stepIndex
@@ -1896,24 +1400,16 @@ public struct UsageSessionStepPoint: Sendable, Equatable, Hashable, Codable, Ide
 public struct UsageSubagentNode: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: String { conversationID }
 
-    public let conversationID: String
-    public let agentName: String
-    public let nestingDepth: Int
-    public let requestCount: Int
+    public let conversationID, agentName: String
+    public let nestingDepth, requestCount: Int
     public let totalTokens: Int64
     public let totalCostUSD: Decimal
     public let cacheHitRate: Double?
     public let modelsUsed: [String]
 
     public init(
-        conversationID: String,
-        agentName: String,
-        nestingDepth: Int,
-        requestCount: Int,
-        totalTokens: Int64,
-        totalCostUSD: Decimal,
-        cacheHitRate: Double?,
-        modelsUsed: [String]
+        conversationID: String, agentName: String, nestingDepth: Int, requestCount: Int,
+        totalTokens: Int64, totalCostUSD: Decimal, cacheHitRate: Double?, modelsUsed: [String]
     ) {
         self.conversationID = conversationID
         self.agentName = agentName
@@ -1930,80 +1426,38 @@ public struct UsageSubagentNode: Sendable, Equatable, Hashable, Codable, Identif
 public struct UsageSessionTreeSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: String { rootConversationID }
 
-    public let rootConversationID: String
-    public let title: String
-    public let workspaceName: String
+    public let rootConversationID, title, workspaceName, primaryModelFamilyID, primaryModelName: String
     public let workspacePath: String?
     public let clientSurface: UsageClientSurface
-    public let startedAt: Date?
-    public let lastActivityAt: Date?
+    public let startedAt, lastActivityAt: Date?
     public let activeDurationSeconds: TimeInterval
-    public let requestCount: Int
-    public let rootRequestCount: Int
-    public let subagentCount: Int
-    public let subagentRequestCount: Int
-    public let totalTokens: Int64
-    public let totalPromptTokens: Int64
-    public let totalOutputTokens: Int64
-    public let totalThinkingTokens: Int64
-    public let cacheHitRate: Double?
-    public let totalCostUSD: Decimal
-    public let rootCostUSD: Decimal
-    public let subagentCostUSD: Decimal
-    public let subagentCostShare: Double
-    public let subagentAmplificationRatio: Double?
-    public let longContextRequestCount: Int
+    public let requestCount, rootRequestCount, subagentCount, subagentRequestCount, longContextRequestCount, pricedRequestCount: Int
     public let firstLongContextStepIndex: Int?
-    public let maxPromptTokens: Int64
-    public let primaryModelFamilyID: String
-    public let primaryModelName: String
+    public let totalTokens, totalPromptTokens, totalOutputTokens, totalThinkingTokens, maxPromptTokens: Int64
+    public let cacheWriteTokens, freshInputTokens, thinkingTokens: Int64
+    public let cacheHitRate, subagentAmplificationRatio: Double?
+    public let subagentCostShare: Double
+    public let totalCostUSD, rootCostUSD, subagentCostUSD: Decimal
     public let modelsUsed: [String]
     public let subagents: [UsageSubagentNode]
     public let stepTrajectory: [UsageSessionStepPoint]
     public let costAnatomy: UsageCostAnatomy
     public let modelBreakdown: [UsageSessionModelSlice]
-    public let cacheWriteTokens: Int64
-    public let freshInputTokens: Int64
-    public let thinkingTokens: Int64
-    public let pricedRequestCount: Int
 
     public init(
-        rootConversationID: String,
-        title: String,
-        workspaceName: String,
-        workspacePath: String?,
-        clientSurface: UsageClientSurface,
-        startedAt: Date?,
-        lastActivityAt: Date?,
-        activeDurationSeconds: TimeInterval,
-        requestCount: Int,
-        rootRequestCount: Int,
-        subagentCount: Int,
-        subagentRequestCount: Int,
-        totalTokens: Int64,
-        totalPromptTokens: Int64,
-        totalOutputTokens: Int64,
-        totalThinkingTokens: Int64,
-        cacheHitRate: Double?,
-        totalCostUSD: Decimal,
-        rootCostUSD: Decimal,
-        subagentCostUSD: Decimal,
-        subagentCostShare: Double,
-        subagentAmplificationRatio: Double?,
-        longContextRequestCount: Int,
-        firstLongContextStepIndex: Int? = nil,
-        maxPromptTokens: Int64,
-        primaryModelFamilyID: String,
-        primaryModelName: String,
-        modelsUsed: [String],
-        subagents: [UsageSubagentNode],
-        stepTrajectory: [UsageSessionStepPoint],
-        costAnatomy: UsageCostAnatomy = .zero,
-        modelBreakdown: [UsageSessionModelSlice] = [],
-        cacheWriteTokens: Int64 = 0,
-        freshInputTokens: Int64 = 0,
-        thinkingTokens: Int64? = nil,
-        pricedRequestCount: Int = 0
+        rootConversationID: String, title: String, workspaceName: String, workspacePath: String?,
+        clientSurface: UsageClientSurface, startedAt: Date?, lastActivityAt: Date?,
+        activeDurationSeconds: TimeInterval, requestCount: Int, rootRequestCount: Int,
+        subagentCount: Int, subagentRequestCount: Int, totalTokens: Int64, totalPromptTokens: Int64,
+        totalOutputTokens: Int64, totalThinkingTokens: Int64, cacheHitRate: Double?,
+        totalCostUSD: Decimal, rootCostUSD: Decimal, subagentCostUSD: Decimal,
+        subagentCostShare: Double, subagentAmplificationRatio: Double?,
+        longContextRequestCount: Int, firstLongContextStepIndex: Int? = nil, maxPromptTokens: Int64,
+        primaryModelFamilyID: String, primaryModelName: String, modelsUsed: [String],
+        subagents: [UsageSubagentNode], stepTrajectory: [UsageSessionStepPoint],
+        costAnatomy: UsageCostAnatomy = .zero, modelBreakdown: [UsageSessionModelSlice] = [],
+        cacheWriteTokens: Int64 = 0, freshInputTokens: Int64 = 0,
+        thinkingTokens: Int64? = nil, pricedRequestCount: Int = 0
     ) {
         self.rootConversationID = rootConversationID
         self.title = title
@@ -2043,21 +1497,18 @@ public struct UsageSessionTreeSummary: Sendable, Equatable, Hashable, Codable, I
         self.pricedRequestCount = max(0, pricedRequestCount)
     }
 
-    public var unpricedRequestCount: Int {
-        max(0, requestCount - pricedRequestCount)
-    }
+    public var unpricedRequestCount: Int { max(0, requestCount - pricedRequestCount) }
 
     /// Returns the highest-cost steps in this session deterministically (sorted by `costUSD` desc,
     /// `totalPromptTokens` desc, `stepIndex` asc, `conversationID` asc).
     public func topStepsByCost(limit: Int = 5) -> [UsageSessionStepPoint] {
         guard limit > 0, !stepTrajectory.isEmpty else { return [] }
-        let sorted = stepTrajectory.sorted { lhs, rhs in
+        return Array(stepTrajectory.sorted { lhs, rhs in
             if lhs.costUSD != rhs.costUSD { return lhs.costUSD > rhs.costUSD }
             if lhs.totalPromptTokens != rhs.totalPromptTokens { return lhs.totalPromptTokens > rhs.totalPromptTokens }
             if lhs.stepIndex != rhs.stepIndex { return lhs.stepIndex < rhs.stepIndex }
             return lhs.conversationID < rhs.conversationID
-        }
-        return Array(sorted.prefix(limit))
+        }.prefix(limit))
     }
 }
 
@@ -2065,40 +1516,21 @@ public struct UsageSessionTreeSummary: Sendable, Equatable, Hashable, Codable, I
 public struct UsageWorkspaceSummary: Sendable, Equatable, Hashable, Codable, Identifiable {
     public var id: String { workspaceID }
 
-    public let workspaceID: String
-    public let displayName: String
-    public let canonicalPath: String?
+    public let workspaceID, displayName: String
+    public let canonicalPath, topModelName: String?
     public let isUnassigned: Bool
-    public let sessionCount: Int
-    public let subagentCount: Int
-    public let requestCount: Int
+    public let sessionCount, subagentCount, requestCount, longContextRequestCount, pricedRequestCount, unpricedRequestCount: Int
     public let totalTokens: Int64
-    public let totalCostUSD: Decimal
+    public let totalCostUSD, cacheNetSavingsUSD: Decimal
     public let cacheHitRate: Double?
-    public let cacheNetSavingsUSD: Decimal
-    public let topModelName: String?
     public let costShare: Double
-    public let longContextRequestCount: Int
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
 
     public init(
-        workspaceID: String,
-        displayName: String,
-        canonicalPath: String?,
-        isUnassigned: Bool = false,
-        sessionCount: Int,
-        subagentCount: Int,
-        requestCount: Int,
-        totalTokens: Int64,
-        totalCostUSD: Decimal,
-        cacheHitRate: Double?,
-        cacheNetSavingsUSD: Decimal,
-        topModelName: String?,
-        costShare: Double,
-        longContextRequestCount: Int = 0,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0
+        workspaceID: String, displayName: String, canonicalPath: String?, isUnassigned: Bool = false,
+        sessionCount: Int, subagentCount: Int, requestCount: Int, totalTokens: Int64,
+        totalCostUSD: Decimal, cacheHitRate: Double?, cacheNetSavingsUSD: Decimal,
+        topModelName: String?, costShare: Double, longContextRequestCount: Int = 0,
+        pricedRequestCount: Int = 0, unpricedRequestCount: Int = 0
     ) {
         self.workspaceID = workspaceID
         self.displayName = displayName
@@ -2123,60 +1555,35 @@ public struct UsageWorkspaceSummary: Sendable, Equatable, Hashable, Codable, Ide
 public enum UsageScatterGranularity: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
     case session
     case request
-
     public var id: String { rawValue }
 }
 
 /// Deterministic statistical classification explaining why a scatter point is flagged as an outlier.
 public enum UsageScatterOutlierReason: String, Sendable, Equatable, Hashable, Codable, CaseIterable {
-    case longContextSurcharge
-    case lowCacheEfficiency
-    case highBlendedRate
-    case highAbsoluteCost
+    case longContextSurcharge, lowCacheEfficiency, highBlendedRate, highAbsoluteCost
 }
 
 /// Single point in the Usage × Cost scatter / bubble plot (either a root session tree or a request).
 public struct UsageScatterPoint: Sendable, Equatable, Hashable, Codable, Identifiable {
-    public let id: String
-    public let granularity: UsageScatterGranularity
-    public let label: String
+    public let id, label, primaryModelFamilyID, primaryModelName, conversationID: String
     public let subtitle: String?
-    public let primaryModelFamilyID: String
-    public let primaryModelName: String
+    public let granularity: UsageScatterGranularity
     public let requestCount: Int
-    public let totalTokens: Int64
-    public let outputTokens: Int64
-    public let totalPromptTokens: Int64
+    public let stepIndex: Int?
+    public let totalTokens, outputTokens, totalPromptTokens: Int64
     public let totalCostUSD: Double
-    public let blendedUSDPerMillionTokens: Double?
-    public let cacheHitRate: Double?
-    public let usedAboveThreshold: Bool
-    public let isOutlier: Bool
+    public let blendedUSDPerMillionTokens, cacheHitRate: Double?
+    public let usedAboveThreshold, isOutlier: Bool
     public let outlierReason: UsageScatterOutlierReason?
     public let timestamp: Date?
-    public let conversationID: String
-    public let stepIndex: Int?
 
     public init(
-        id: String,
-        granularity: UsageScatterGranularity,
-        label: String,
-        subtitle: String?,
-        primaryModelFamilyID: String,
-        primaryModelName: String,
-        requestCount: Int = 1,
-        totalTokens: Int64,
-        outputTokens: Int64,
-        totalPromptTokens: Int64,
-        totalCostUSD: Double,
-        blendedUSDPerMillionTokens: Double?,
-        cacheHitRate: Double?,
-        usedAboveThreshold: Bool,
-        isOutlier: Bool,
-        outlierReason: UsageScatterOutlierReason?,
-        timestamp: Date?,
-        conversationID: String,
-        stepIndex: Int?
+        id: String, granularity: UsageScatterGranularity, label: String, subtitle: String?,
+        primaryModelFamilyID: String, primaryModelName: String, requestCount: Int = 1,
+        totalTokens: Int64, outputTokens: Int64, totalPromptTokens: Int64,
+        totalCostUSD: Double, blendedUSDPerMillionTokens: Double?, cacheHitRate: Double?,
+        usedAboveThreshold: Bool, isOutlier: Bool, outlierReason: UsageScatterOutlierReason?,
+        timestamp: Date?, conversationID: String, stepIndex: Int?
     ) {
         self.id = id
         self.granularity = granularity
@@ -2189,8 +1596,8 @@ public struct UsageScatterPoint: Sendable, Equatable, Hashable, Codable, Identif
         self.outputTokens = max(0, outputTokens)
         self.totalPromptTokens = max(0, totalPromptTokens)
         self.totalCostUSD = (totalCostUSD.isFinite && totalCostUSD >= 0) ? totalCostUSD : 0.0
-        self.blendedUSDPerMillionTokens = blendedUSDPerMillionTokens.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
-        self.cacheHitRate = cacheHitRate.flatMap { $0.isFinite ? min(max($0, 0.0), 1.0) : nil }
+        self.blendedUSDPerMillionTokens = clampFiniteNonNegative(blendedUSDPerMillionTokens)
+        self.cacheHitRate = cacheHitRate.flatMap { $0.isFinite ? clampUnitShare($0) : nil }
         self.usedAboveThreshold = usedAboveThreshold
         self.isOutlier = isOutlier
         self.outlierReason = outlierReason
@@ -2203,14 +1610,8 @@ public struct UsageScatterPoint: Sendable, Equatable, Hashable, Codable, Identif
 /// Effort tier extracted from Antigravity model identifiers or picker labels.
 /// Never fabricated: models without an explicit effort suffix/tag map to `.standard`.
 public enum UsageEffortTier: String, Sendable, Equatable, Hashable, Codable, CaseIterable, Identifiable {
-    case xhigh
-    case high
-    case medium
-    case low
-    case standard
-
+    case xhigh, high, medium, low, standard
     public var id: String { rawValue }
-
     internal var slotIndex: UInt8 {
         switch self {
         case .xhigh: return 0
@@ -2220,15 +1621,8 @@ public enum UsageEffortTier: String, Sendable, Equatable, Hashable, Codable, Cas
         case .standard: return 4
         }
     }
-
     internal static func fromSlotIndex(_ index: UInt8) -> UsageEffortTier {
-        switch index {
-        case 0: return .xhigh
-        case 1: return .high
-        case 2: return .medium
-        case 3: return .low
-        default: return .standard
-        }
+        index < 4 ? allCases[Int(index)] : .standard
     }
 }
 
@@ -2237,38 +1631,18 @@ public struct UsageEffortSummary: Sendable, Equatable, Hashable, Codable, Identi
     public var id: String { tier.rawValue }
 
     public let tier: UsageEffortTier
-    public let requestCount: Int
-    public let totalTokens: Int64
-    public let inputTokens: Int64
-    public let outputTokens: Int64
-    public let thinkingTokens: Int64
-    public let cacheReadTokens: Int64
-    public let cacheWriteTokens: Int64
-    public let estimatedCostUSD: Decimal
-    public let cacheNetSavingsUSD: Decimal
-    public let costShare: Double
-    public let tokenShare: Double
+    public let requestCount, longContextRequestCount, thinkingReportedRequestCount: Int
+    public let totalTokens, inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWriteTokens: Int64
+    public let estimatedCostUSD, cacheNetSavingsUSD: Decimal
+    public let costShare, tokenShare: Double
     public let thinkingShareOfOutput: Double?
-    public let longContextRequestCount: Int
     public let hasPricedTurns: Bool
-    public let thinkingReportedRequestCount: Int
 
     public init(
-        tier: UsageEffortTier,
-        requestCount: Int,
-        totalTokens: Int64,
-        inputTokens: Int64,
-        outputTokens: Int64,
-        thinkingTokens: Int64,
-        cacheReadTokens: Int64,
-        cacheWriteTokens: Int64,
-        estimatedCostUSD: Decimal,
-        cacheNetSavingsUSD: Decimal,
-        costShare: Double,
-        tokenShare: Double,
-        thinkingShareOfOutput: Double?,
-        longContextRequestCount: Int,
-        hasPricedTurns: Bool,
+        tier: UsageEffortTier, requestCount: Int, totalTokens: Int64, inputTokens: Int64,
+        outputTokens: Int64, thinkingTokens: Int64, cacheReadTokens: Int64, cacheWriteTokens: Int64,
+        estimatedCostUSD: Decimal, cacheNetSavingsUSD: Decimal, costShare: Double, tokenShare: Double,
+        thinkingShareOfOutput: Double?, longContextRequestCount: Int, hasPricedTurns: Bool,
         thinkingReportedRequestCount: Int = 0
     ) {
         self.tier = tier
@@ -2295,47 +1669,21 @@ public struct UsageClientSurfaceSummary: Sendable, Equatable, Hashable, Codable,
     public var id: String { surface.rawValue }
 
     public let surface: UsageClientSurface
-    public let requestCount: Int
-    public let totalTokens: Int64
-    public let inputTokens: Int64
-    public let outputTokens: Int64
-    public let thinkingTokens: Int64
-    public let cacheReadTokens: Int64
-    public let cacheWriteTokens: Int64
-    public let estimatedCostUSD: Decimal
-    public let cacheNetSavingsUSD: Decimal
-    public let costShare: Double
-    public let tokenShare: Double
+    public let requestCount, longContextRequestCount, sessionCount, subagentCount: Int
+    public let thinkingReportedRequestCount, pricedRequestCount, unpricedRequestCount: Int
+    public let totalTokens, inputTokens, outputTokens, thinkingTokens, cacheReadTokens, cacheWriteTokens: Int64
+    public let estimatedCostUSD, cacheNetSavingsUSD: Decimal
+    public let costShare, tokenShare: Double
     public let thinkingShareOfOutput: Double?
-    public let longContextRequestCount: Int
     public let hasPricedTurns: Bool
-    public let sessionCount: Int
-    public let subagentCount: Int
-    public let thinkingReportedRequestCount: Int
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
 
     public init(
-        surface: UsageClientSurface,
-        requestCount: Int,
-        totalTokens: Int64,
-        inputTokens: Int64,
-        outputTokens: Int64,
-        thinkingTokens: Int64,
-        cacheReadTokens: Int64,
-        cacheWriteTokens: Int64,
-        estimatedCostUSD: Decimal,
-        cacheNetSavingsUSD: Decimal,
-        costShare: Double,
-        tokenShare: Double,
-        thinkingShareOfOutput: Double?,
-        longContextRequestCount: Int,
-        hasPricedTurns: Bool,
-        sessionCount: Int = 0,
-        subagentCount: Int = 0,
-        thinkingReportedRequestCount: Int = 0,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0
+        surface: UsageClientSurface, requestCount: Int, totalTokens: Int64, inputTokens: Int64,
+        outputTokens: Int64, thinkingTokens: Int64, cacheReadTokens: Int64, cacheWriteTokens: Int64,
+        estimatedCostUSD: Decimal, cacheNetSavingsUSD: Decimal, costShare: Double, tokenShare: Double,
+        thinkingShareOfOutput: Double?, longContextRequestCount: Int, hasPricedTurns: Bool,
+        sessionCount: Int = 0, subagentCount: Int = 0, thinkingReportedRequestCount: Int = 0,
+        pricedRequestCount: Int = 0, unpricedRequestCount: Int = 0
     ) {
         self.surface = surface
         self.requestCount = requestCount
@@ -2362,38 +1710,60 @@ public struct UsageClientSurfaceSummary: Sendable, Equatable, Hashable, Codable,
 
 /// Explicit total cell state for both 7×24 activity matrix and 13-week calendar heatmaps.
 public enum UsageHeatmapCellState: Sendable, Equatable, Hashable, Codable {
-    case outsideWindow
-    case empty
-    case active(intensityBucket: Int)
+    case outsideWindow, empty, active(intensityBucket: Int)
+}
+
+/// Shared contract for activity matrix, 2-hour pair, and calendar heatmap cells.
+public protocol UsageHeatmapCellProtocol: Sendable, Equatable, Hashable, Codable, Identifiable {
+    var requestCount: Int { get }
+    var totalTokens: Int64 { get }
+    var estimatedCostUSD: Decimal { get }
+    var state: UsageHeatmapCellState { get }
+    var pricedRequestCount: Int { get }
+    var unpricedRequestCount: Int { get }
+    var costIntensityBucket: Int { get }
+    var inSelectedWindow: Bool { get }
+}
+
+public extension UsageHeatmapCellProtocol {
+    var isUnpricedOnly: Bool { unpricedRequestCount > 0 && pricedRequestCount == 0 }
+    var hasUnpricedTurns: Bool { unpricedRequestCount > 0 }
+    var pricingCoverage: UsagePricingCoverageState {
+        UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
+    }
+    func intensityBucket(for metric: UsageHeatmapMetric) -> Int {
+        switch metric {
+        case .tokens:
+            if case .active(let bucket) = state { return bucket }
+            return 0
+        case .cost:
+            return pricedRequestCount > 0 ? costIntensityBucket : 0
+        }
+    }
+}
+
+private enum UsageHeatmapIDTables {
+    static let hourCellIDs: [String] = (0..<7).flatMap { wd in (0..<24).map { "w\(wd)-h\($0)" } }
+    static let pairCellIDs: [String] = (0..<7).flatMap { wd in (0..<12).map { "w\(wd)-hp\($0 * 2)" } }
 }
 
 /// Single weekday × hour bucket (`weekdayIndex: 0 = Mon ... 6 = Sun`, `hour: 0...23`).
-public struct UsageWeekdayHourCell: Sendable, Equatable, Hashable, Codable, Identifiable {
+public struct UsageWeekdayHourCell: UsageHeatmapCellProtocol {
     public let id: String
-    public let weekdayIndex: Int
-    public let hour: Int
-    public let requestCount: Int
+    public let weekdayIndex, hour, requestCount, pricedRequestCount, unpricedRequestCount, costIntensityBucket: Int
     public let totalTokens: Int64
     public let estimatedCostUSD: Decimal
     public let state: UsageHeatmapCellState
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
-    public let costIntensityBucket: Int
     public let inSelectedWindow: Bool
 
     public init(
-        weekdayIndex: Int,
-        hour: Int,
-        requestCount: Int,
-        totalTokens: Int64,
-        estimatedCostUSD: Decimal,
-        state: UsageHeatmapCellState,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0,
-        costIntensityBucket: Int = 0,
-        inSelectedWindow: Bool = true
+        weekdayIndex: Int, hour: Int, requestCount: Int, totalTokens: Int64, estimatedCostUSD: Decimal,
+        state: UsageHeatmapCellState, pricedRequestCount: Int = 0, unpricedRequestCount: Int = 0,
+        costIntensityBucket: Int = 0, inSelectedWindow: Bool = true
     ) {
-        self.id = Self.cachedID(weekdayIndex: weekdayIndex, hour: hour)
+        self.id = (0..<7 ~= weekdayIndex && 0..<24 ~= hour)
+            ? UsageHeatmapIDTables.hourCellIDs[weekdayIndex * 24 + hour]
+            : "w\(weekdayIndex)-h\(hour)"
         self.weekdayIndex = weekdayIndex
         self.hour = hour
         self.requestCount = requestCount
@@ -2405,77 +1775,25 @@ public struct UsageWeekdayHourCell: Sendable, Equatable, Hashable, Codable, Iden
         self.costIntensityBucket = min(max(0, costIntensityBucket), 4)
         self.inSelectedWindow = inSelectedWindow
     }
-
-    private static let precomputedIDs: [String] = {
-        var ids: [String] = []
-        ids.reserveCapacity(168)
-        for wd in 0..<7 {
-            for hr in 0..<24 {
-                ids.append("w\(wd)-h\(hr)")
-            }
-        }
-        return ids
-    }()
-
-    @inline(__always)
-    private static func cachedID(weekdayIndex: Int, hour: Int) -> String {
-        if weekdayIndex >= 0 && weekdayIndex < 7 && hour >= 0 && hour < 24 {
-            return precomputedIDs[weekdayIndex * 24 + hour]
-        }
-        return "w\(weekdayIndex)-h\(hour)"
-    }
-
-    public var isUnpricedOnly: Bool {
-        unpricedRequestCount > 0 && pricedRequestCount == 0
-    }
-
-    public var hasUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
-
-    public var pricingCoverage: UsagePricingCoverageState {
-        UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
-    }
-
-    public func intensityBucket(for metric: UsageHeatmapMetric) -> Int {
-        switch metric {
-        case .tokens:
-            if case .active(let bucket) = state { return bucket }
-            return 0
-        case .cost:
-            guard pricedRequestCount > 0 else { return 0 }
-            return costIntensityBucket
-        }
-    }
 }
 
 /// Single weekday × 2-hour-pair bucket (`weekdayIndex: 0 = Mon ... 6 = Sun`, `hourPairStart: 0, 2, ..., 22`).
-public struct UsageWeekdayHourPairCell: Sendable, Equatable, Hashable, Codable, Identifiable {
+public struct UsageWeekdayHourPairCell: UsageHeatmapCellProtocol {
     public let id: String
-    public let weekdayIndex: Int
-    public let hourPairStart: Int
-    public let requestCount: Int
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
+    public let weekdayIndex, hourPairStart, requestCount, pricedRequestCount, unpricedRequestCount, costIntensityBucket: Int
     public let totalTokens: Int64
     public let estimatedCostUSD: Decimal
     public let state: UsageHeatmapCellState
-    public let costIntensityBucket: Int
-    public let inSelectedWindow: Bool
+    public private(set) var inSelectedWindow: Bool
 
     public init(
-        weekdayIndex: Int,
-        hourPairStart: Int,
-        requestCount: Int,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0,
-        totalTokens: Int64,
-        estimatedCostUSD: Decimal,
-        state: UsageHeatmapCellState,
-        costIntensityBucket: Int = 0,
-        inSelectedWindow: Bool = true
+        weekdayIndex: Int, hourPairStart: Int, requestCount: Int, pricedRequestCount: Int = 0,
+        unpricedRequestCount: Int = 0, totalTokens: Int64, estimatedCostUSD: Decimal,
+        state: UsageHeatmapCellState, costIntensityBucket: Int = 0, inSelectedWindow: Bool = true
     ) {
-        self.id = Self.cachedID(weekdayIndex: weekdayIndex, hourPairStart: hourPairStart)
+        self.id = (0..<7 ~= weekdayIndex && 0..<24 ~= hourPairStart && (hourPairStart & 1) == 0)
+            ? UsageHeatmapIDTables.pairCellIDs[weekdayIndex * 12 + (hourPairStart >> 1)]
+            : "w\(weekdayIndex)-hp\(hourPairStart)"
         self.weekdayIndex = weekdayIndex
         self.hourPairStart = hourPairStart
         self.requestCount = max(0, requestCount)
@@ -2488,68 +1806,15 @@ public struct UsageWeekdayHourPairCell: Sendable, Equatable, Hashable, Codable, 
         self.inSelectedWindow = inSelectedWindow
     }
 
-    private init(copying base: UsageWeekdayHourPairCell, inSelectedWindow: Bool) {
-        self.id = base.id
-        self.weekdayIndex = base.weekdayIndex
-        self.hourPairStart = base.hourPairStart
-        self.requestCount = base.requestCount
-        self.pricedRequestCount = base.pricedRequestCount
-        self.unpricedRequestCount = base.unpricedRequestCount
-        self.totalTokens = base.totalTokens
-        self.estimatedCostUSD = base.estimatedCostUSD
-        self.state = base.state
-        self.costIntensityBucket = base.costIntensityBucket
-        self.inSelectedWindow = inSelectedWindow
-    }
-
     internal func withInSelectedWindow(_ flag: Bool) -> UsageWeekdayHourPairCell {
-        inSelectedWindow == flag ? self : UsageWeekdayHourPairCell(copying: self, inSelectedWindow: flag)
-    }
-
-    private static let precomputedIDs: [String] = {
-        var ids: [String] = []
-        ids.reserveCapacity(84)
-        for wd in 0..<7 {
-            for pair in 0..<12 {
-                ids.append("w\(wd)-hp\(pair * 2)")
-            }
-        }
-        return ids
-    }()
-
-    @inline(__always)
-    private static func cachedID(weekdayIndex: Int, hourPairStart: Int) -> String {
-        if weekdayIndex >= 0 && weekdayIndex < 7 && hourPairStart >= 0 && hourPairStart < 24 && (hourPairStart & 1) == 0 {
-            return precomputedIDs[weekdayIndex * 12 + (hourPairStart >> 1)]
-        }
-        return "w\(weekdayIndex)-hp\(hourPairStart)"
-    }
-
-    public var isUnpricedOnly: Bool {
-        unpricedRequestCount > 0 && pricedRequestCount == 0
-    }
-
-    public var hasUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
-
-    public var pricingCoverage: UsagePricingCoverageState {
-        UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
+        guard inSelectedWindow != flag else { return self }
+        var copy = self
+        copy.inSelectedWindow = flag
+        return copy
     }
 
     public var drillFilter: UsageHeatmapDrillFilter {
         .weekdayHourPair(weekday: weekdayIndex, hourPairStart: hourPairStart)
-    }
-
-    public func intensityBucket(for metric: UsageHeatmapMetric) -> Int {
-        switch metric {
-        case .tokens:
-            if case .active(let bucket) = state { return bucket }
-            return 0
-        case .cost:
-            guard pricedRequestCount > 0 else { return 0 }
-            return costIntensityBucket
-        }
     }
 }
 
@@ -2558,16 +1823,9 @@ public struct UsageActivityMatrixSnapshot: Sendable, Equatable, Hashable, Codabl
     public let cells: [UsageWeekdayHourCell]
     public let peakCellID: String?
     public let maxCellTokens: Int64
-    public let activeCellCount: Int
-    public let timestampedTurnCount: Int
+    public let activeCellCount, timestampedTurnCount: Int
 
-    public init(
-        cells: [UsageWeekdayHourCell],
-        peakCellID: String?,
-        maxCellTokens: Int64,
-        activeCellCount: Int,
-        timestampedTurnCount: Int
-    ) {
+    public init(cells: [UsageWeekdayHourCell], peakCellID: String?, maxCellTokens: Int64, activeCellCount: Int, timestampedTurnCount: Int) {
         self.cells = cells
         self.peakCellID = peakCellID
         self.maxCellTokens = maxCellTokens
@@ -2575,60 +1833,30 @@ public struct UsageActivityMatrixSnapshot: Sendable, Equatable, Hashable, Codabl
         self.timestampedTurnCount = timestampedTurnCount
     }
 
-    public static let empty: UsageActivityMatrixSnapshot = {
-        var cells: [UsageWeekdayHourCell] = []
-        cells.reserveCapacity(168)
-        for weekday in 0..<7 {
-            for hour in 0..<24 {
-                cells.append(
-                    UsageWeekdayHourCell(
-                        weekdayIndex: weekday,
-                        hour: hour,
-                        requestCount: 0,
-                        totalTokens: 0,
-                        estimatedCostUSD: 0,
-                        state: .empty
-                    )
-                )
+    public static let empty = UsageActivityMatrixSnapshot(
+        cells: (0..<7).flatMap { wd in
+            (0..<24).map { hr in
+                UsageWeekdayHourCell(weekdayIndex: wd, hour: hr, requestCount: 0, totalTokens: 0, estimatedCostUSD: 0, state: .empty)
             }
-        }
-        return UsageActivityMatrixSnapshot(
-            cells: cells,
-            peakCellID: nil,
-            maxCellTokens: 0,
-            activeCellCount: 0,
-            timestampedTurnCount: 0
-        )
-    }()
+        },
+        peakCellID: nil, maxCellTokens: 0, activeCellCount: 0, timestampedTurnCount: 0
+    )
 }
 
 /// Single day cell inside the 24-week (168-day) or 12-week (84-day) Monday-to-Sunday calendar heatmap.
-public struct UsageCalendarDayCell: Sendable, Equatable, Hashable, Codable, Identifiable {
+public struct UsageCalendarDayCell: UsageHeatmapCellProtocol {
     public let id: String
     public let dayStart: Date
-    public let weekIndex: Int
-    public let weekdayIndex: Int
-    public let requestCount: Int
+    public let weekIndex, weekdayIndex, requestCount, pricedRequestCount, unpricedRequestCount, costIntensityBucket: Int
     public let totalTokens: Int64
     public let estimatedCostUSD: Decimal
     public let state: UsageHeatmapCellState
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
-    public let costIntensityBucket: Int
-    public let inSelectedWindow: Bool
+    public private(set) var inSelectedWindow: Bool
 
     public init(
-        id: String,
-        dayStart: Date,
-        weekIndex: Int,
-        weekdayIndex: Int,
-        requestCount: Int,
-        totalTokens: Int64,
-        estimatedCostUSD: Decimal,
-        state: UsageHeatmapCellState,
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0,
-        costIntensityBucket: Int = 0,
+        id: String, dayStart: Date, weekIndex: Int, weekdayIndex: Int, requestCount: Int,
+        totalTokens: Int64, estimatedCostUSD: Decimal, state: UsageHeatmapCellState,
+        pricedRequestCount: Int = 0, unpricedRequestCount: Int = 0, costIntensityBucket: Int = 0,
         inSelectedWindow: Bool = true
     ) {
         self.id = id
@@ -2645,77 +1873,30 @@ public struct UsageCalendarDayCell: Sendable, Equatable, Hashable, Codable, Iden
         self.inSelectedWindow = inSelectedWindow
     }
 
-    private init(copying base: UsageCalendarDayCell, inSelectedWindow: Bool) {
-        self.id = base.id
-        self.dayStart = base.dayStart
-        self.weekIndex = base.weekIndex
-        self.weekdayIndex = base.weekdayIndex
-        self.requestCount = base.requestCount
-        self.totalTokens = base.totalTokens
-        self.estimatedCostUSD = base.estimatedCostUSD
-        self.state = base.state
-        self.pricedRequestCount = base.pricedRequestCount
-        self.unpricedRequestCount = base.unpricedRequestCount
-        self.costIntensityBucket = base.costIntensityBucket
-        self.inSelectedWindow = inSelectedWindow
-    }
-
     internal func withInSelectedWindow(_ flag: Bool) -> UsageCalendarDayCell {
-        inSelectedWindow == flag ? self : UsageCalendarDayCell(copying: self, inSelectedWindow: flag)
+        guard inSelectedWindow != flag else { return self }
+        var copy = self
+        copy.inSelectedWindow = flag
+        return copy
     }
 
-    public var isUnpricedOnly: Bool {
-        unpricedRequestCount > 0 && pricedRequestCount == 0
-    }
-
-    public var hasUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
-
-    public var pricingCoverage: UsagePricingCoverageState {
-        UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
-    }
-
-    public var drillFilter: UsageHeatmapDrillFilter {
-        .calendarDay(dayKey: id)
-    }
-
-    public func intensityBucket(for metric: UsageHeatmapMetric) -> Int {
-        switch metric {
-        case .tokens:
-            if case .active(let bucket) = state { return bucket }
-            return 0
-        case .cost:
-            guard pricedRequestCount > 0 else { return 0 }
-            return costIntensityBucket
-        }
-    }
+    public var drillFilter: UsageHeatmapDrillFilter { .calendarDay(dayKey: id) }
 }
 
 /// Complete 24-week (168-day, 24 cols × 7 rows) Monday-anchored calendar heatmap snapshot.
 public struct UsageCalendarHeatmapSnapshot: Sendable, Equatable, Hashable, Codable {
-    public static let weekCount: Int = 24
-    public static let cellCount: Int = 168
+    public static let weekCount = 24
+    public static let cellCount = 168
 
     public let cells: [UsageCalendarDayCell]
-    public let activeDayCount: Int
-    public let currentStreakDays: Int
-    public let longestStreakDays: Int
-    public let peakDayID: String?
+    public let activeDayCount, currentStreakDays, longestStreakDays: Int
+    public let peakDayID, referenceDayID: String?
     public let maxDayTokens: Int64
     public let windowStartDate: Date?
-    /// Exact local civil date (`yyyy-MM-dd`) of the snapshot's `referenceNow` (never a padded future Sunday).
-    public let referenceDayID: String?
 
     public init(
-        cells: [UsageCalendarDayCell],
-        activeDayCount: Int,
-        currentStreakDays: Int,
-        longestStreakDays: Int,
-        peakDayID: String?,
-        maxDayTokens: Int64,
-        windowStartDate: Date?,
-        referenceDayID: String? = nil
+        cells: [UsageCalendarDayCell], activeDayCount: Int, currentStreakDays: Int, longestStreakDays: Int,
+        peakDayID: String?, maxDayTokens: Int64, windowStartDate: Date?, referenceDayID: String? = nil
     ) {
         self.cells = cells
         self.activeDayCount = activeDayCount
@@ -2727,59 +1908,36 @@ public struct UsageCalendarHeatmapSnapshot: Sendable, Equatable, Hashable, Codab
         self.referenceDayID = referenceDayID
     }
 
-    public static func empty(
-        referenceNow: Date = Date(timeIntervalSince1970: 0),
-        calendar: Calendar = .current
-    ) -> UsageCalendarHeatmapSnapshot {
+    public static func empty(referenceNow: Date = Date(timeIntervalSince1970: 0), calendar: Calendar = .current) -> UsageCalendarHeatmapSnapshot {
         UsageAggregator.buildEmptyCalendarHeatmap(referenceNow: referenceNow, calendar: calendar)
     }
 
     public static let empty: UsageCalendarHeatmapSnapshot = {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
-        return UsageAggregator.buildEmptyCalendarHeatmap(
-            referenceNow: Date(timeIntervalSince1970: 0),
-            calendar: utc
-        )
+        return UsageAggregator.buildEmptyCalendarHeatmap(referenceNow: Date(timeIntervalSince1970: 0), calendar: utc)
     }()
 }
 
-/// Full-history Activity Rhythm snapshot (C3 Scheme A & B4):
-/// Always reads the full historical index for 7×12 2-hour weekday matrix + 12-week (84-day) calendar,
-/// marking `inSelectedWindow` per cell while keeping all historical active cells clickable for drill-down.
+/// Full-history Activity Rhythm snapshot (7×12 2-hour weekday matrix + 12-week calendar heatmap).
 public struct UsageHistoricalRhythmSnapshot: Sendable, Equatable, Hashable, Codable {
-    public static let calendarWeekCount: Int = 12
-    public static let calendarCellCount: Int = 84
-    public static let pairMatrixCellCount: Int = 84
+    public static let calendarWeekCount = 12
+    public static let calendarCellCount = 84
+    public static let pairMatrixCellCount = 84
 
     public let weekdayHourPairs: [UsageWeekdayHourPairCell]
     public let calendar12Weeks: [UsageCalendarDayCell]
-    public let activeDayCount12Weeks: Int
-    public let currentStreakDays: Int
-    public let longestStreakDays: Int
-    public let peakDayID12Weeks: String?
-    public let maxDayTokens12Weeks: Int64
-    public let maxDayCostUSD12Weeks: Decimal
-    public let peakPairID: String?
-    public let maxPairTokens: Int64
-    public let maxPairCostUSD: Decimal
-    public let timestampedTurnCount: Int
-    public let referenceDayID: String?
+    public let activeDayCount12Weeks, currentStreakDays, longestStreakDays, timestampedTurnCount: Int
+    public let peakDayID12Weeks, peakPairID, referenceDayID: String?
+    public let maxDayTokens12Weeks, maxPairTokens: Int64
+    public let maxDayCostUSD12Weeks, maxPairCostUSD: Decimal
 
     public init(
-        weekdayHourPairs: [UsageWeekdayHourPairCell],
-        calendar12Weeks: [UsageCalendarDayCell],
-        activeDayCount12Weeks: Int,
-        currentStreakDays: Int,
-        longestStreakDays: Int,
-        peakDayID12Weeks: String?,
-        maxDayTokens12Weeks: Int64,
-        maxDayCostUSD12Weeks: Decimal,
-        peakPairID: String?,
-        maxPairTokens: Int64,
-        maxPairCostUSD: Decimal,
-        timestampedTurnCount: Int,
-        referenceDayID: String?
+        weekdayHourPairs: [UsageWeekdayHourPairCell], calendar12Weeks: [UsageCalendarDayCell],
+        activeDayCount12Weeks: Int, currentStreakDays: Int, longestStreakDays: Int,
+        peakDayID12Weeks: String?, maxDayTokens12Weeks: Int64, maxDayCostUSD12Weeks: Decimal,
+        peakPairID: String?, maxPairTokens: Int64, maxPairCostUSD: Decimal,
+        timestampedTurnCount: Int, referenceDayID: String?
     ) {
         self.weekdayHourPairs = weekdayHourPairs
         self.calendar12Weeks = calendar12Weeks
@@ -2799,10 +1957,7 @@ public struct UsageHistoricalRhythmSnapshot: Sendable, Equatable, Hashable, Coda
     public static let empty: UsageHistoricalRhythmSnapshot = {
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
-        return UsageAggregator.buildEmptyHistoricalRhythm(
-            referenceNow: Date(timeIntervalSince1970: 0),
-            calendar: utc
-        )
+        return UsageAggregator.buildEmptyHistoricalRhythm(referenceNow: Date(timeIntervalSince1970: 0), calendar: utc)
     }()
 }
 
@@ -2841,72 +1996,45 @@ public enum UsageBurnRateState: Sendable, Equatable, Hashable, Codable {
 /// - Current 5-hour window with `pricedRequestCount == 0` exposes `windowCostUSD == nil` (no false `$0.00`).
 /// - Current 5-hour window with any `unpricedRequestCount > 0` fails closed (`ratioToP90Cost == nil`, `isAboveP90Cost == false`).
 public struct UsageBurnRateDetail: Sendable, Equatable, Hashable, Codable {
-    public let pricedRequestCount: Int
-    public let unpricedRequestCount: Int
-    public let windowCostUSD: Decimal?
-    public let costPerHourUSD: Decimal?
-    public let historicalFullyPricedWindowCount: Int
-    public let p90CostUSD: Double?
-    public let peakCostUSD: Double?
-    public let ratioToP90Cost: Double?
+    public let pricedRequestCount, unpricedRequestCount, historicalFullyPricedWindowCount: Int
+    public let windowCostUSD, costPerHourUSD: Decimal?
+    public let p90CostUSD, peakCostUSD, ratioToP90Cost: Double?
     public let isAboveP90Cost: Bool
 
     public init(
-        pricedRequestCount: Int = 0,
-        unpricedRequestCount: Int = 0,
-        windowCostUSD: Decimal? = nil,
-        costPerHourUSD: Decimal? = nil,
-        historicalFullyPricedWindowCount: Int = 0,
-        p90CostUSD: Double? = nil,
-        peakCostUSD: Double? = nil,
-        ratioToP90Cost: Double? = nil,
-        isAboveP90Cost: Bool = false
+        pricedRequestCount: Int = 0, unpricedRequestCount: Int = 0,
+        windowCostUSD: Decimal? = nil, costPerHourUSD: Decimal? = nil,
+        historicalFullyPricedWindowCount: Int = 0, p90CostUSD: Double? = nil, peakCostUSD: Double? = nil,
+        ratioToP90Cost: Double? = nil, isAboveP90Cost: Bool = false
     ) {
         self.pricedRequestCount = max(0, pricedRequestCount)
         self.unpricedRequestCount = max(0, unpricedRequestCount)
         self.windowCostUSD = windowCostUSD
         self.costPerHourUSD = costPerHourUSD
         self.historicalFullyPricedWindowCount = max(0, historicalFullyPricedWindowCount)
-        self.p90CostUSD = p90CostUSD.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
-        self.peakCostUSD = peakCostUSD.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.p90CostUSD = clampFiniteNonNegative(p90CostUSD)
+        self.peakCostUSD = clampFiniteNonNegative(peakCostUSD)
         let failClosed = unpricedRequestCount > 0 || self.p90CostUSD == nil
-        self.ratioToP90Cost = failClosed ? nil : ratioToP90Cost.flatMap { ($0.isFinite && $0 >= 0) ? $0 : nil }
+        self.ratioToP90Cost = failClosed ? nil : clampFiniteNonNegative(ratioToP90Cost)
         self.isAboveP90Cost = failClosed ? false : isAboveP90Cost
     }
 
     public static let unavailable = UsageBurnRateDetail()
-
     public var pricingCoverage: UsagePricingCoverageState {
         UsagePricingCoverageState.derive(pricedCount: pricedRequestCount, unpricedCount: unpricedRequestCount)
     }
-
-    public var isCompletelyUnpriced: Bool {
-        pricedRequestCount == 0 && unpricedRequestCount > 0
-    }
-
-    public var hasAnyUnpricedTurns: Bool {
-        unpricedRequestCount > 0
-    }
+    public var isCompletelyUnpriced: Bool { pricedRequestCount == 0 && unpricedRequestCount > 0 }
+    public var hasAnyUnpricedTurns: Bool { unpricedRequestCount > 0 }
 }
 
 /// Complete immutable usage aggregation snapshot consumed by UI views and smoke harnesses.
 public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     public let timeRange: UsageTimeRange
     public let generatedAt: Date
-    public let totalRequests: Int
-    public let pricedRequests: Int
-    public let unpricedRequests: Int
-    public let totalInputTokens: Int64
-    public let totalOutputTokens: Int64
-    public let totalThinkingTokens: Int64
-    public let totalCacheReadTokens: Int64
-    public let totalCacheWrite5mTokens: Int64
-    public let totalCacheWrite1hTokens: Int64
-    public let overallCacheHitRate: Double?
-    public let weightedDecodeTokensPerSecond: Double?
-    public let weightedE2ETokensPerSecond: Double?
-    public let weightedEstimatedTokensPerSecond: Double?
-    public let medianTTFTMs: Double?
+    public let totalRequests, pricedRequests, unpricedRequests: Int
+    public let totalInputTokens, totalOutputTokens, totalThinkingTokens: Int64
+    public let totalCacheReadTokens, totalCacheWrite5mTokens, totalCacheWrite1hTokens: Int64
+    public let overallCacheHitRate, weightedDecodeTokensPerSecond, weightedE2ETokensPerSecond, weightedEstimatedTokensPerSecond, medianTTFTMs: Double?
     public let totalCostUSD: Decimal
     public let models: [ModelUsageSummary]
     public let dailyBuckets: [DailyUsageBucket]
@@ -2928,51 +2056,29 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
     public let metadataAvailability: UsageMetadataAvailability
 
     /// Pure derived convenience property backed strictly by `metadataAvailability`.
-    public var hasConversationMetadata: Bool {
-        metadataAvailability.isAvailable
-    }
-
+    public var hasConversationMetadata: Bool { metadataAvailability.isAvailable }
     /// Explicit fail-closed pricing coverage state derived strictly from priced/unpriced request counts.
     public var pricingCoverage: UsagePricingCoverageState {
         UsagePricingCoverageState.derive(pricedCount: pricedRequests, unpricedCount: unpricedRequests)
     }
 
     public init(
-        timeRange: UsageTimeRange,
-        generatedAt: Date,
-        totalRequests: Int,
-        pricedRequests: Int,
-        unpricedRequests: Int,
-        totalInputTokens: Int64,
-        totalOutputTokens: Int64,
-        totalThinkingTokens: Int64,
-        totalCacheReadTokens: Int64,
-        totalCacheWrite5mTokens: Int64,
-        totalCacheWrite1hTokens: Int64,
-        overallCacheHitRate: Double?,
-        weightedDecodeTokensPerSecond: Double?,
-        weightedE2ETokensPerSecond: Double?,
-        weightedEstimatedTokensPerSecond: Double? = nil,
-        medianTTFTMs: Double?,
-        totalCostUSD: Decimal,
-        models: [ModelUsageSummary],
-        dailyBuckets: [DailyUsageBucket],
-        hourlyBuckets: [HourlyUsageBucket] = [],
-        requests: [UsageRequestRecord] = [],
-        finOps: UsageFinOpsSummary = .empty,
-        costAnatomy: UsageCostAnatomy = .zero,
-        sessionTrees: [UsageSessionTreeSummary] = [],
-        workspaces: [UsageWorkspaceSummary] = [],
-        sessionScatterPoints: [UsageScatterPoint] = [],
-        effortTiers: [UsageEffortSummary] = [],
-        clientSurfaces: [UsageClientSurfaceSummary] = [],
-        activityMatrix: UsageActivityMatrixSnapshot = .empty,
-        calendarHeatmap: UsageCalendarHeatmapSnapshot = .empty,
-        historicalRhythm: UsageHistoricalRhythmSnapshot = .empty,
-        rolling5hBurnRate: UsageBurnRateState = .unavailable,
-        rolling5hBurnRateDetail: UsageBurnRateDetail = .unavailable,
-        metadataAvailability: UsageMetadataAvailability? = nil,
-        hasConversationMetadata: Bool = false
+        timeRange: UsageTimeRange, generatedAt: Date,
+        totalRequests: Int, pricedRequests: Int, unpricedRequests: Int,
+        totalInputTokens: Int64, totalOutputTokens: Int64, totalThinkingTokens: Int64,
+        totalCacheReadTokens: Int64, totalCacheWrite5mTokens: Int64, totalCacheWrite1hTokens: Int64,
+        overallCacheHitRate: Double?, weightedDecodeTokensPerSecond: Double?,
+        weightedE2ETokensPerSecond: Double?, weightedEstimatedTokensPerSecond: Double? = nil,
+        medianTTFTMs: Double?, totalCostUSD: Decimal,
+        models: [ModelUsageSummary], dailyBuckets: [DailyUsageBucket],
+        hourlyBuckets: [HourlyUsageBucket] = [], requests: [UsageRequestRecord] = [],
+        finOps: UsageFinOpsSummary = .empty, costAnatomy: UsageCostAnatomy = .zero,
+        sessionTrees: [UsageSessionTreeSummary] = [], workspaces: [UsageWorkspaceSummary] = [],
+        sessionScatterPoints: [UsageScatterPoint] = [], effortTiers: [UsageEffortSummary] = [],
+        clientSurfaces: [UsageClientSurfaceSummary] = [], activityMatrix: UsageActivityMatrixSnapshot = .empty,
+        calendarHeatmap: UsageCalendarHeatmapSnapshot = .empty, historicalRhythm: UsageHistoricalRhythmSnapshot = .empty,
+        rolling5hBurnRate: UsageBurnRateState = .unavailable, rolling5hBurnRateDetail: UsageBurnRateDetail = .unavailable,
+        metadataAvailability: UsageMetadataAvailability? = nil, hasConversationMetadata: Bool = false
     ) {
         self.timeRange = timeRange
         self.generatedAt = generatedAt
@@ -3007,59 +2113,28 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
         self.historicalRhythm = historicalRhythm
         self.rolling5hBurnRate = rolling5hBurnRate
         self.rolling5hBurnRateDetail = rolling5hBurnRateDetail
-        if let metadataAvailability {
-            self.metadataAvailability = metadataAvailability
-        } else if hasConversationMetadata {
-            self.metadataAvailability = .available(summaryCount: max(1, sessionTrees.count))
-        } else {
-            self.metadataAvailability = .unavailable
-        }
+        self.metadataAvailability = metadataAvailability
+            ?? (hasConversationMetadata ? .available(summaryCount: max(1, sessionTrees.count)) : .unavailable)
     }
 
-    /// Resolves a focused trend bucket ID (`hourKey` or `dayKey`) to an exact `DateInterval` (C6).
-    public func bucketFocus(
-        forBucketID bucketID: String,
-        isHourly: Bool,
-        calendar: Calendar = .current
-    ) -> UsageTrendBucketFocus? {
+    public func bucketFocus(forBucketID bucketID: String, isHourly: Bool, calendar: Calendar = .current) -> UsageTrendBucketFocus? {
         if isHourly {
-            guard let bucket = hourlyBuckets.first(where: { $0.hourKey == bucketID }) else { return nil }
-            return UsageTrendBucketFocus(
-                bucketID: bucketID,
-                interval: bucket.focusInterval(calendar: calendar),
-                isHourly: true
-            )
-        } else {
-            guard let bucket = dailyBuckets.first(where: { $0.dayKey == bucketID }) else { return nil }
-            return UsageTrendBucketFocus(
-                bucketID: bucketID,
-                interval: bucket.focusInterval(calendar: calendar),
-                isHourly: false
-            )
+            guard let b = hourlyBuckets.first(where: { $0.hourKey == bucketID }) else { return nil }
+            return UsageTrendBucketFocus(bucketID: bucketID, interval: b.focusInterval(calendar: calendar), isHourly: true)
         }
+        guard let b = dailyBuckets.first(where: { $0.dayKey == bucketID }) else { return nil }
+        return UsageTrendBucketFocus(bucketID: bucketID, interval: b.focusInterval(calendar: calendar), isHourly: false)
     }
 
-    /// Returns session trees that have at least one step falling inside `interval` (`stepTrajectory` check, C6).
     public func sessionTrees(overlappingBucketInterval interval: DateInterval) -> [UsageSessionTreeSummary] {
         UsageAggregator.filterSessionTrees(sessionTrees, focusedBucketInterval: interval)
     }
 
-    /// Returns session scatter points belonging to sessions active inside `interval` (C6).
     public func sessionScatterPoints(overlappingBucketInterval interval: DateInterval) -> [UsageScatterPoint] {
-        UsageAggregator.filterSessionScatterPoints(
-            sessionScatterPoints,
-            sessions: sessionTrees,
-            focusedBucketInterval: interval
-        )
+        UsageAggregator.filterSessionScatterPoints(sessionScatterPoints, sessions: sessionTrees, focusedBucketInterval: interval)
     }
 
-    /// Returns scatter plot points for the requested granularity.
-    /// `.session` returns precomputed `sessionScatterPoints` in O(1); `.request` builds points on demand
-    /// from `requests` enriched with session titles and workspaces from `sessionTrees`.
-    public func scatterPoints(
-        granularity: UsageScatterGranularity,
-        limit: Int? = nil
-    ) -> [UsageScatterPoint] {
+    public func scatterPoints(granularity: UsageScatterGranularity, limit: Int? = nil) -> [UsageScatterPoint] {
         switch granularity {
         case .session:
             if let limit, limit > 0, sessionScatterPoints.count > limit {
@@ -3067,474 +2142,90 @@ public struct UsageAggregateSnapshot: Sendable, Equatable, Hashable, Codable {
             }
             return sessionScatterPoints
         case .request:
-            return UsageAggregator.buildRequestScatterPoints(
-                from: requests,
-                sessionTrees: sessionTrees,
-                limit: limit
-            )
+            return UsageAggregator.buildRequestScatterPoints(from: requests, sessionTrees: sessionTrees, limit: limit)
         }
     }
 
-    public var totalCacheWriteTokens: Int64 {
-        UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, totalCacheWrite1hTokens)
-    }
-
-    public var totalPromptTokens: Int64 {
-        let promptA = UsageTokenLimits.saturatingAdd(totalInputTokens, totalCacheReadTokens)
-        return UsageTokenLimits.saturatingAdd(promptA, totalCacheWriteTokens)
-    }
-
-    public var totalTokens: Int64 {
-        UsageTokenLimits.saturatingAdd(totalPromptTokens, totalOutputTokens)
-    }
-
-    public var isEmpty: Bool {
-        totalRequests == 0
-    }
-
-    public var hasUnpricedTurns: Bool {
-        unpricedRequests > 0
-    }
-
-    public func sortedModels(by sortKey: UsageModelSortKey) -> [ModelUsageSummary] {
-        UsageAggregator.sortModels(models, by: sortKey)
-    }
+    public var totalCacheWriteTokens: Int64 { UsageTokenLimits.saturatingAdd(totalCacheWrite5mTokens, totalCacheWrite1hTokens) }
+    public var totalPromptTokens: Int64 { UsageTokenLimits.saturatingSum(totalInputTokens, totalCacheReadTokens, totalCacheWriteTokens) }
+    public var totalTokens: Int64 { UsageTokenLimits.saturatingAdd(totalPromptTokens, totalOutputTokens) }
+    public var isEmpty: Bool { totalRequests == 0 }
+    public var hasUnpricedTurns: Bool { unpricedRequests > 0 }
+    public func sortedModels(by sortKey: UsageModelSortKey) -> [ModelUsageSummary] { UsageAggregator.sortModels(models, by: sortKey) }
 
     public static func empty(
-        timeRange: UsageTimeRange = .days7,
-        generatedAt: Date = Date(timeIntervalSince1970: 0),
-        calendar: Calendar = .current,
-        rolling5hBurnRate: UsageBurnRateState = .unavailable,
+        timeRange: UsageTimeRange = .days7, generatedAt: Date = Date(timeIntervalSince1970: 0),
+        calendar: Calendar = .current, rolling5hBurnRate: UsageBurnRateState = .unavailable,
         rolling5hBurnRateDetail: UsageBurnRateDetail = .unavailable,
         historicalRhythm: UsageHistoricalRhythmSnapshot? = nil,
-        metadataAvailability: UsageMetadataAvailability? = nil,
-        hasConversationMetadata: Bool = false
+        metadataAvailability: UsageMetadataAvailability? = nil, hasConversationMetadata: Bool = false
     ) -> UsageAggregateSnapshot {
         UsageAggregateSnapshot(
-            timeRange: timeRange,
-            generatedAt: generatedAt,
-            totalRequests: 0,
-            pricedRequests: 0,
-            unpricedRequests: 0,
-            totalInputTokens: 0,
-            totalOutputTokens: 0,
-            totalThinkingTokens: 0,
-            totalCacheReadTokens: 0,
-            totalCacheWrite5mTokens: 0,
-            totalCacheWrite1hTokens: 0,
-            overallCacheHitRate: nil,
-            weightedDecodeTokensPerSecond: nil,
-            weightedE2ETokensPerSecond: nil,
-            medianTTFTMs: nil,
-            totalCostUSD: 0,
-            models: [],
-            dailyBuckets: [],
-            costAnatomy: .zero,
-            effortTiers: [],
-            clientSurfaces: [],
+            timeRange: timeRange, generatedAt: generatedAt, totalRequests: 0, pricedRequests: 0, unpricedRequests: 0,
+            totalInputTokens: 0, totalOutputTokens: 0, totalThinkingTokens: 0, totalCacheReadTokens: 0,
+            totalCacheWrite5mTokens: 0, totalCacheWrite1hTokens: 0, overallCacheHitRate: nil,
+            weightedDecodeTokensPerSecond: nil, weightedE2ETokensPerSecond: nil, medianTTFTMs: nil,
+            totalCostUSD: 0, models: [], dailyBuckets: [], costAnatomy: .zero, effortTiers: [], clientSurfaces: [],
             activityMatrix: .empty,
             calendarHeatmap: UsageCalendarHeatmapSnapshot.empty(referenceNow: generatedAt, calendar: calendar),
             historicalRhythm: historicalRhythm ?? UsageAggregator.buildEmptyHistoricalRhythm(referenceNow: generatedAt, calendar: calendar),
-            rolling5hBurnRate: rolling5hBurnRate,
-            rolling5hBurnRateDetail: rolling5hBurnRateDetail,
-            metadataAvailability: metadataAvailability,
-            hasConversationMetadata: hasConversationMetadata
+            rolling5hBurnRate: rolling5hBurnRate, rolling5hBurnRateDetail: rolling5hBurnRateDetail,
+            metadataAvailability: metadataAvailability, hasConversationMetadata: hasConversationMetadata
         )
     }
 
     /// Deterministic offline sample snapshot for `--gui-smoke` and `SnapshotRenderer` (zero disk/network IO).
-    /// Includes 3 projects (`Himalaya`, `ColabFleet`, `ShaderLab`), a 4-worker Swarm session tree with
-    /// temporary worktrees rolled into `Himalaya`, a `>200K` long-context surcharge outlier, and multi-model turns.
     public static var smokeSample: UsageAggregateSnapshot {
-        // Fixed deterministic Sunday reference timestamp: 2026-11-29T12:00:00Z
-        // Aligns dailyBuckets (11-23..11-29), 24-week calendarHeatmap end (11-29), activityMatrix,
-        // rolling5hBurnRate, and historical pre-2026-12-01 rateSchedule turns onto ONE anchor date.
-        let anchor = Date(timeIntervalSince1970: 1_795_953_600)
+        let anchor = Date(timeIntervalSince1970: 1_795_953_600) // 2026-11-29T12:00:00Z
         var utc = Calendar(identifier: .gregorian)
         utc.timeZone = TimeZone(secondsFromGMT: 0) ?? .gmt
 
-        let metadata: [String: UsageConversationMetadata] = [
-            "smoke-swarm-root": UsageConversationMetadata(
-                conversationID: "smoke-swarm-root",
-                title: "Usage FinOps & Scatter Plot Prototype",
-                workspaceURI: "file:///workspace/Projects/Himalaya",
-                parentConversationID: nil,
-                nestingDepth: 0,
-                agentName: nil,
-                clientSurface: .antigravity
-            ),
-            "smoke-swarm-core": UsageConversationMetadata(
-                conversationID: "smoke-swarm-core",
-                title: "Core FinOps & Session Tree Engine",
-                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-core-infra-dev",
-                parentConversationID: "smoke-swarm-root",
-                nestingDepth: 1,
-                agentName: "core-infra-dev",
-                clientSurface: .antigravity
-            ),
-            "smoke-swarm-design": UsageConversationMetadata(
-                conversationID: "smoke-swarm-design",
-                title: "Spatial Design & Motion Spec",
-                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-design-advisor",
-                parentConversationID: "smoke-swarm-root",
-                nestingDepth: 1,
-                agentName: "design-advisor",
-                clientSurface: .antigravity
-            ),
-            "smoke-swarm-ui": UsageConversationMetadata(
-                conversationID: "smoke-swarm-ui",
-                title: "SwiftUI Scatter & Tree Inspector",
-                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-ui-builder",
-                parentConversationID: "smoke-swarm-root",
-                nestingDepth: 1,
-                agentName: "ui-builder",
-                clientSurface: .antigravity
-            ),
-            "smoke-swarm-verify": UsageConversationMetadata(
-                conversationID: "smoke-swarm-verify",
-                title: "Property Tests & DisplayLink Audit",
-                workspaceURI: "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-verifier",
-                parentConversationID: "smoke-swarm-root",
-                nestingDepth: 1,
-                agentName: "verifier",
-                clientSurface: .antigravity
-            ),
-            "smoke-conv-1": UsageConversationMetadata(
-                conversationID: "smoke-conv-1",
-                title: "Proxy Tunnel Zero-Drop Handshake",
-                workspaceURI: "file:///workspace/Projects/Himalaya",
-                parentConversationID: nil,
-                nestingDepth: 0,
-                agentName: nil,
-                clientSurface: .antigravity
-            ),
-            "smoke-conv-2": UsageConversationMetadata(
-                conversationID: "smoke-conv-2",
-                title: "ColabFleet Multi-Node Scheduler Audit",
-                workspaceURI: "file:///workspace/Projects/ColabFleet",
-                parentConversationID: nil,
-                nestingDepth: 0,
-                agentName: nil,
-                clientSurface: .antigravityCLI
-            ),
-            "smoke-conv-2-sub": UsageConversationMetadata(
-                conversationID: "smoke-conv-2-sub",
-                title: "Worker Lease Stress Probe",
-                workspaceURI: "file:///workspace/.gemini/antigravity-cli/worktrees/smoke-conv-2/swarm-probe",
-                parentConversationID: "smoke-conv-2",
-                nestingDepth: 1,
-                agentName: "lease-auditor",
-                clientSurface: .antigravityCLI
-            ),
-            "smoke-conv-3": UsageConversationMetadata(
-                conversationID: "smoke-conv-3",
-                title: "Metal PBR Path Tracer Kernel",
-                workspaceURI: "file:///workspace/Projects/ShaderLab",
-                parentConversationID: nil,
-                nestingDepth: 0,
-                agentName: nil,
-                clientSurface: .antigravityIDE
-            ),
-            "smoke-conv-outlier": UsageConversationMetadata(
-                conversationID: "smoke-conv-outlier",
-                title: "Full-Repo Monolith Context Dump (>200K)",
-                workspaceURI: "file:///workspace/Projects/ColabFleet",
-                parentConversationID: nil,
-                nestingDepth: 0,
-                agentName: nil,
-                clientSurface: .antigravityCLI
-            )
+        let metaRows: [(String, String, String, String?, Int, String?, UsageClientSurface)] = [
+            ("smoke-swarm-root", "Usage FinOps & Scatter Plot Prototype", "file:///workspace/Projects/Himalaya", nil, 0, nil, .antigravity),
+            ("smoke-swarm-core", "Core FinOps & Session Tree Engine", "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-core-infra-dev", "smoke-swarm-root", 1, "core-infra-dev", .antigravity),
+            ("smoke-swarm-design", "Spatial Design & Motion Spec", "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-design-advisor", "smoke-swarm-root", 1, "design-advisor", .antigravity),
+            ("smoke-swarm-ui", "SwiftUI Scatter & Tree Inspector", "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-ui-builder", "smoke-swarm-root", 1, "ui-builder", .antigravity),
+            ("smoke-swarm-verify", "Property Tests & DisplayLink Audit", "file:///workspace/.gemini/antigravity/worktrees/smoke-swarm-root/swarm-verifier", "smoke-swarm-root", 1, "verifier", .antigravity),
+            ("smoke-conv-1", "Proxy Tunnel Zero-Drop Handshake", "file:///workspace/Projects/Himalaya", nil, 0, nil, .antigravity),
+            ("smoke-conv-2", "ColabFleet Multi-Node Scheduler Audit", "file:///workspace/Projects/ColabFleet", nil, 0, nil, .antigravityCLI),
+            ("smoke-conv-2-sub", "Worker Lease Stress Probe", "file:///workspace/.gemini/antigravity-cli/worktrees/smoke-conv-2/swarm-probe", "smoke-conv-2", 1, "lease-auditor", .antigravityCLI),
+            ("smoke-conv-3", "Metal PBR Path Tracer Kernel", "file:///workspace/Projects/ShaderLab", nil, 0, nil, .antigravityIDE),
+            ("smoke-conv-outlier", "Full-Repo Monolith Context Dump (>200K)", "file:///workspace/Projects/ColabFleet", nil, 0, nil, .antigravityCLI)
         ]
+        let metadata = Dictionary(uniqueKeysWithValues: metaRows.map { r in
+            (r.0, UsageConversationMetadata(conversationID: r.0, title: r.1, workspaceURI: r.2, parentConversationID: r.3, nestingDepth: r.4, agentName: r.5, clientSurface: r.6))
+        })
 
-        let turns: [RawUsageTurn] = [
-            // Day -6 (2026-11-25): Himalaya — Gemini 4 Argon (pre-doubling historical rateSchedule)
-            RawUsageTurn(
-                conversationID: "smoke-conv-1",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-6 * 86_400 + 2 * 3_600),
-                rawModelID: "gemini-4-argon-high",
-                displayLabel: "Gemini 4 Argon (High)",
-                inputTokens: 42_000,
-                outputTokens: 3_200,
-                thinkingTokens: 1_400,
-                cacheReadTokens: 210_000,
-                cacheWriteTokens: 0,
-                ttftMs: 1_820,
-                streamingMs: 26_500,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            // Day -5 (2026-11-26): Himalaya — Gemini 4 Carbon (pre-doubling historical rateSchedule)
-            RawUsageTurn(
-                conversationID: "smoke-conv-1",
-                stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-5 * 86_400 - 3 * 3_600),
-                rawModelID: "gemini-4-carbon",
-                displayLabel: "Gemini 4 Carbon (High)",
-                inputTokens: 31_500,
-                outputTokens: 2_600,
-                thinkingTokens: 1_100,
-                cacheReadTokens: 165_000,
-                cacheWriteTokens: 0,
-                ttftMs: 2_140,
-                streamingMs: 22_800,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            // Day -4 (2026-11-27): ColabFleet — Claude Opus 4.6 + subagent
-            RawUsageTurn(
-                conversationID: "smoke-conv-2",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-4 * 86_400 + 4 * 3_600),
-                rawModelID: "claude-opus-4-6-thinking",
-                displayLabel: "Claude Opus 4.6 (Thinking)",
-                inputTokens: 18_400,
-                outputTokens: 2_100,
-                thinkingTokens: 900,
-                cacheReadTokens: 145_000,
-                cacheWriteTokens: 14_000,
-                ttftMs: 2_450,
-                streamingMs: 29_000,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravityCLI
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-conv-2-sub",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-4 * 86_400 + 4 * 3_600 + 480),
-                rawModelID: "claude-sonnet-4-6",
-                displayLabel: "Claude Sonnet 4.6",
-                inputTokens: 16_000,
-                outputTokens: 1_900,
-                thinkingTokens: 700,
-                cacheReadTokens: 98_000,
-                cacheWriteTokens: 12_000,
-                ttftMs: 1_380,
-                streamingMs: 17_400,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravityCLI
-            ),
-            // Day -3 (2026-11-28): ColabFleet — follow-up
-            RawUsageTurn(
-                conversationID: "smoke-conv-2",
-                stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-3 * 86_400 - 1 * 3_600),
-                rawModelID: "claude-sonnet-4-6",
-                displayLabel: "Claude Sonnet 4.6",
-                inputTokens: 22_000,
-                outputTokens: 1_850,
-                thinkingTokens: 650,
-                cacheReadTokens: 120_000,
-                cacheWriteTokens: 11_000,
-                ttftMs: 1_490,
-                streamingMs: 19_200,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravityCLI
-            ),
-            // Day -2 (2026-11-29): ShaderLab — Gemini 4 Hydrogen fast turns (Medium + Low effort)
-            RawUsageTurn(
-                conversationID: "smoke-conv-3",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-2 * 86_400 + 7 * 3_600),
-                rawModelID: "gemini-4-hydrogen-tiered-medium",
-                displayLabel: "Gemini 4 Hydrogen (Medium)",
-                inputTokens: 38_000,
-                outputTokens: 2_400,
-                thinkingTokens: 800,
-                cacheReadTokens: 195_000,
-                cacheWriteTokens: 0,
-                ttftMs: 780,
-                streamingMs: 12_400,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravityIDE
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-conv-3",
-                stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-2 * 86_400 + 7 * 3_600 + 1_200),
-                rawModelID: "gemini-4-hydrogen-tiered-low",
-                displayLabel: "Gemini 4 Hydrogen (Low)",
-                inputTokens: 24_000,
-                outputTokens: 3_100,
-                thinkingTokens: 1_050,
-                cacheReadTokens: 240_000,
-                cacheWriteTokens: 0,
-                ttftMs: 710,
-                streamingMs: 14_800,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravityIDE
-            ),
-            // Day -1 (2026-11-30): ColabFleet — >200K Long-Context Outlier (Claude Sonnet 4.5 aboveThreshold)
-            RawUsageTurn(
-                conversationID: "smoke-conv-outlier",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-1 * 86_400 + 3 * 3_600),
-                rawModelID: "claude-sonnet-4-5",
-                displayLabel: "Claude Sonnet 4.5",
-                inputTokens: 148_000,
-                outputTokens: 5_400,
-                thinkingTokens: 2_600,
-                cacheReadTokens: 72_000,
-                cacheWriteTokens: 45_000,
-                ttftMs: 3_420,
-                streamingMs: 41_000,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravityCLI
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-conv-outlier",
-                stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-1 * 86_400 + 3 * 3_600 + 600),
-                rawModelID: "gemini-3.1-pro-preview",
-                displayLabel: "Gemini 3.1 Pro",
-                inputTokens: 125_000,
-                outputTokens: 4_100,
-                thinkingTokens: 1_900,
-                cacheReadTokens: 110_000,
-                cacheWriteTokens: 0,
-                ttftMs: 2_890,
-                streamingMs: 32_500,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravityCLI
-            ),
-            // Day 0 (2026-12-01): Himalaya — Swarm Session Tree (root + 4 named subagents)
-            RawUsageTurn(
-                conversationID: "smoke-swarm-root",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-7_200),
-                rawModelID: "gemini-4-neon-xhigh",
-                displayLabel: "Gemini 4 Neon (XHigh)",
-                inputTokens: 28_000,
-                outputTokens: 2_900,
-                thinkingTokens: 1_300,
-                cacheReadTokens: 110_000,
-                cacheWriteTokens: 0,
-                ttftMs: 1_780,
-                streamingMs: 21_400,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-swarm-design",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-6_600),
-                rawModelID: "claude-opus-4-6-thinking",
-                displayLabel: "Claude Opus 4.6 (Thinking)",
-                inputTokens: 24_000,
-                outputTokens: 4_200,
-                thinkingTokens: 2_100,
-                cacheReadTokens: 160_000,
-                cacheWriteTokens: 18_000,
-                ttftMs: 2_310,
-                streamingMs: 36_000,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-swarm-core",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-5_800),
-                rawModelID: "gemini-4-neon-xhigh",
-                displayLabel: "Gemini 4 Neon (XHigh)",
-                inputTokens: 36_000,
-                outputTokens: 4_800,
-                thinkingTokens: 2_200,
-                cacheReadTokens: 245_000,
-                cacheWriteTokens: 0,
-                ttftMs: 1_960,
-                streamingMs: 34_200,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-swarm-core",
-                stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-4_900),
-                rawModelID: "gemini-4-neon",
-                displayLabel: "Gemini 4 Neon (High)",
-                inputTokens: 19_500,
-                outputTokens: 3_600,
-                thinkingTokens: 1_450,
-                cacheReadTokens: 320_000,
-                cacheWriteTokens: 0,
-                ttftMs: 1_640,
-                streamingMs: 24_500,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-swarm-ui",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-3_600),
-                rawModelID: "gemini-4-neon",
-                displayLabel: "Gemini 4 Neon (High)",
-                inputTokens: 28_500,
-                outputTokens: 3_900,
-                thinkingTokens: 1_500,
-                cacheReadTokens: 260_000,
-                cacheWriteTokens: 0,
-                ttftMs: 1_580,
-                streamingMs: 26_100,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-swarm-verify",
-                stepIndex: 1,
-                timestamp: anchor.addingTimeInterval(-2_400),
-                rawModelID: "gemini-4-hydrogen-tiered-high",
-                displayLabel: "Gemini 4 Hydrogen (High)",
-                inputTokens: 21_000,
-                outputTokens: 2_200,
-                thinkingTokens: 780,
-                cacheReadTokens: 185_000,
-                cacheWriteTokens: 0,
-                ttftMs: 840,
-                streamingMs: 11_900,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            ),
-            RawUsageTurn(
-                conversationID: "smoke-swarm-root",
-                stepIndex: 2,
-                timestamp: anchor.addingTimeInterval(-1_200),
-                rawModelID: "gemini-4-neon",
-                displayLabel: "Gemini 4 Neon (High)",
-                inputTokens: 18_000,
-                outputTokens: 2_400,
-                thinkingTokens: 920,
-                cacheReadTokens: 295_000,
-                cacheWriteTokens: 0,
-                ttftMs: 1_480,
-                streamingMs: 18_600,
-                hasNativeTiming: true,
-                hasExplicitCacheFields: true,
-                clientSurface: .antigravity
-            )
+        let turnRows: [(String, Int, TimeInterval, String, String, Int64, Int64, Int64, Int64, Int64, Int64, Int64, UsageClientSurface)] = [
+            ("smoke-conv-1", 1, -6 * 86_400 + 2 * 3_600, "gemini-4-argon-high", "Gemini 4 Argon (High)", 42_000, 3_200, 1_400, 210_000, 0, 1_820, 26_500, .antigravity),
+            ("smoke-conv-1", 2, -5 * 86_400 - 3 * 3_600, "gemini-4-carbon", "Gemini 4 Carbon (High)", 31_500, 2_600, 1_100, 165_000, 0, 2_140, 22_800, .antigravity),
+            ("smoke-conv-2", 1, -4 * 86_400 + 4 * 3_600, "claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)", 18_400, 2_100, 900, 145_000, 14_000, 2_450, 29_000, .antigravityCLI),
+            ("smoke-conv-2-sub", 1, -4 * 86_400 + 4 * 3_600 + 480, "claude-sonnet-4-6", "Claude Sonnet 4.6", 16_000, 1_900, 700, 98_000, 12_000, 1_380, 17_400, .antigravityCLI),
+            ("smoke-conv-2", 2, -3 * 86_400 - 1 * 3_600, "claude-sonnet-4-6", "Claude Sonnet 4.6", 22_000, 1_850, 650, 120_000, 11_000, 1_490, 19_200, .antigravityCLI),
+            ("smoke-conv-3", 1, -2 * 86_400 + 7 * 3_600, "gemini-4-hydrogen-tiered-medium", "Gemini 4 Hydrogen (Medium)", 38_000, 2_400, 800, 195_000, 0, 780, 12_400, .antigravityIDE),
+            ("smoke-conv-3", 2, -2 * 86_400 + 7 * 3_600 + 1_200, "gemini-4-hydrogen-tiered-low", "Gemini 4 Hydrogen (Low)", 24_000, 3_100, 1_050, 240_000, 0, 710, 14_800, .antigravityIDE),
+            ("smoke-conv-outlier", 1, -1 * 86_400 + 3 * 3_600, "claude-sonnet-4-5", "Claude Sonnet 4.5", 148_000, 5_400, 2_600, 72_000, 45_000, 3_420, 41_000, .antigravityCLI),
+            ("smoke-conv-outlier", 2, -1 * 86_400 + 3 * 3_600 + 600, "gemini-3.1-pro-preview", "Gemini 3.1 Pro", 125_000, 4_100, 1_900, 110_000, 0, 2_890, 32_500, .antigravityCLI),
+            ("smoke-swarm-root", 1, -7_200, "gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", 28_000, 2_900, 1_300, 110_000, 0, 1_780, 21_400, .antigravity),
+            ("smoke-swarm-design", 1, -6_600, "claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)", 24_000, 4_200, 2_100, 160_000, 18_000, 2_310, 36_000, .antigravity),
+            ("smoke-swarm-core", 1, -5_800, "gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", 36_000, 4_800, 2_200, 245_000, 0, 1_960, 34_200, .antigravity),
+            ("smoke-swarm-core", 2, -4_900, "gemini-4-neon", "Gemini 4 Neon (High)", 19_500, 3_600, 1_450, 320_000, 0, 1_640, 24_500, .antigravity),
+            ("smoke-swarm-ui", 1, -3_600, "gemini-4-neon", "Gemini 4 Neon (High)", 28_500, 3_900, 1_500, 260_000, 0, 1_580, 26_100, .antigravity),
+            ("smoke-swarm-verify", 1, -2_400, "gemini-4-hydrogen-tiered-high", "Gemini 4 Hydrogen (High)", 21_000, 2_200, 780, 185_000, 0, 840, 11_900, .antigravity),
+            ("smoke-swarm-root", 2, -1_200, "gemini-4-neon", "Gemini 4 Neon (High)", 18_000, 2_400, 920, 295_000, 0, 1_480, 18_600, .antigravity)
         ]
-
+        let turns = turnRows.map { r in
+            RawUsageTurn(
+                conversationID: r.0, stepIndex: r.1, timestamp: anchor.addingTimeInterval(r.2),
+                rawModelID: r.3, displayLabel: r.4, inputTokens: r.5, outputTokens: r.6,
+                thinkingTokens: r.7, cacheReadTokens: r.8, cacheWriteTokens: r.9,
+                ttftMs: r.10, streamingMs: r.11, hasNativeTiming: true, hasExplicitCacheFields: true,
+                clientSurface: r.12
+            )
+        }
         return UsageAggregator.aggregate(
-            turns: turns,
-            catalog: BundledPricingSnapshot.defaultCatalog,
-            timeRange: .days7,
-            now: anchor,
-            calendar: utc,
-            conversationMetadata: metadata
+            turns: turns, catalog: BundledPricingSnapshot.defaultCatalog,
+            timeRange: .days7, now: anchor, calendar: utc, conversationMetadata: metadata
         )
     }
 }

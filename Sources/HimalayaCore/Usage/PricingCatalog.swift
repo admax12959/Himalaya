@@ -48,9 +48,8 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
     /// Anti-shrinkage sanity gate: a remote catalog refresh is ONLY plausible when BOTH
     /// Anthropic and Google first-party providers contain at least one valid, non-zero priced model.
     public func isPlausibleRefresh() -> Bool {
-        let anthropicCount = countValidPricedModels(in: ["anthropic", "google-vertex-anthropic"])
-        let googleCount = countValidPricedModels(in: ["google", "google-vertex"])
-        return anthropicCount >= 1 && googleCount >= 1
+        countValidPricedModels(in: ["anthropic", "google-vertex-anthropic"]) >= 1
+            && countValidPricedModels(in: ["google", "google-vertex"]) >= 1
     }
 
     /// Merges fallback entries (e.g. previous cached catalog or `BundledPricingSnapshot.defaultCatalog`)
@@ -63,145 +62,73 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
             var providerBucket = merged[providerID] ?? [:]
 
             for (modelKey, fallbackEntry) in fallbackModels {
-                if let existing = providerBucket[modelKey] {
-                    let mergedSchedules: [EffectiveDateRateSchedule]
-                    if existing.effectiveDateSchedules.isEmpty {
-                        if existing.sourceTier == .bundled {
-                            mergedSchedules = fallbackEntry.effectiveDateSchedules
-                        } else {
-                            // Carry over ONLY already-occurred historical windows (`effectiveUntil != nil && effectiveUntil <= generatedAt`)
-                            // so future bundled schedules never hijack live remote pricing catalogs.
-                            mergedSchedules = fallbackEntry.effectiveDateSchedules.filter { schedule in
-                                guard let until = schedule.effectiveUntil else { return false }
-                                return until <= generatedAt
-                            }
-                        }
-                    } else {
-                        mergedSchedules = existing.effectiveDateSchedules
-                    }
-
-                    let mergedDisplayName = existing.displayName ?? fallbackEntry.displayName
-
-                    // Carry over 1h cache write rate ONLY when base input & 5m write rates match exactly
-                    // (e.g. models.dev lacks `cache_write_1h` while LiteLLM / bundled have it).
-                    let mergedBaseRates: ModelPricingTierRates = {
-                        guard existing.baseRates.cacheWrite1hPerMillion == nil,
-                              let fallback1h = fallbackEntry.baseRates.cacheWrite1hPerMillion,
-                              existing.baseRates.inputPerMillion == fallbackEntry.baseRates.inputPerMillion,
-                              existing.baseRates.cacheWrite5mPerMillion == fallbackEntry.baseRates.cacheWrite5mPerMillion else {
-                            return existing.baseRates
-                        }
-                        return ModelPricingTierRates(
-                            inputPerMillion: existing.baseRates.inputPerMillion,
-                            outputPerMillion: existing.baseRates.outputPerMillion,
-                            cacheReadPerMillion: existing.baseRates.cacheReadPerMillion,
-                            cacheWrite5mPerMillion: existing.baseRates.cacheWrite5mPerMillion,
-                            cacheWrite1hPerMillion: fallback1h
-                        )
-                    }()
-
-                    if mergedSchedules != existing.effectiveDateSchedules
-                        || mergedDisplayName != existing.displayName
-                        || mergedBaseRates != existing.baseRates {
-                        providerBucket[modelKey] = ModelPricingEntry(
-                            providerID: existing.providerID,
-                            modelID: existing.modelID,
-                            displayName: mergedDisplayName,
-                            baseRates: mergedBaseRates,
-                            contextThresholdTokens: existing.contextThresholdTokens,
-                            aboveThreshold: existing.aboveThreshold,
-                            contextWindowTokens: existing.contextWindowTokens ?? fallbackEntry.contextWindowTokens,
-                            effectiveDateSchedules: mergedSchedules,
-                            sourceTier: existing.sourceTier
-                        )
-                    }
-                } else {
+                guard let existing = providerBucket[modelKey] else {
                     providerBucket[modelKey] = fallbackEntry
+                    continue
+                }
+
+                let mergedSchedules: [EffectiveDateRateSchedule]
+                if !existing.effectiveDateSchedules.isEmpty { mergedSchedules = existing.effectiveDateSchedules }
+                else if existing.sourceTier == .bundled { mergedSchedules = fallbackEntry.effectiveDateSchedules }
+                else {
+                    // Carry over ONLY already-occurred historical windows (`effectiveUntil != nil && effectiveUntil <= generatedAt`)
+                    // so future bundled schedules never hijack live remote pricing catalogs.
+                    mergedSchedules = fallbackEntry.effectiveDateSchedules.filter { ($0.effectiveUntil ?? .distantFuture) <= generatedAt }
+                }
+
+                let mergedDisplayName = existing.displayName ?? fallbackEntry.displayName
+                var mergedBaseRates = existing.baseRates
+                if existing.baseRates.cacheWrite1hPerMillion == nil,
+                   let fallback1h = fallbackEntry.baseRates.cacheWrite1hPerMillion,
+                   existing.baseRates.inputPerMillion == fallbackEntry.baseRates.inputPerMillion,
+                   existing.baseRates.cacheWrite5mPerMillion == fallbackEntry.baseRates.cacheWrite5mPerMillion {
+                    mergedBaseRates = ModelPricingTierRates(
+                        inputPerMillion: existing.baseRates.inputPerMillion, outputPerMillion: existing.baseRates.outputPerMillion,
+                        cacheReadPerMillion: existing.baseRates.cacheReadPerMillion,
+                        cacheWrite5mPerMillion: existing.baseRates.cacheWrite5mPerMillion, cacheWrite1hPerMillion: fallback1h
+                    )
+                }
+
+                if mergedSchedules != existing.effectiveDateSchedules || mergedDisplayName != existing.displayName || mergedBaseRates != existing.baseRates {
+                    providerBucket[modelKey] = ModelPricingEntry(
+                        providerID: existing.providerID, modelID: existing.modelID, displayName: mergedDisplayName,
+                        baseRates: mergedBaseRates, contextThresholdTokens: existing.contextThresholdTokens,
+                        aboveThreshold: existing.aboveThreshold, contextWindowTokens: existing.contextWindowTokens ?? fallbackEntry.contextWindowTokens,
+                        effectiveDateSchedules: mergedSchedules, sourceTier: existing.sourceTier
+                    )
                 }
             }
-
             merged[providerID] = providerBucket
         }
-
-        return PricingCatalog(
-            schemaVersion: schemaVersion,
-            generatedAt: generatedAt,
-            primarySource: primarySource,
-            entriesByProvider: merged
-        )
+        return PricingCatalog(schemaVersion: schemaVersion, generatedAt: generatedAt, primarySource: primarySource, entriesByProvider: merged)
     }
 
     /// Pre-resolved effective per-1M token rates for a single pricing tier (base or above-threshold),
     /// with proportional cache fallbacks and `1.6x` 1h cache write fallbacks computed once per model.
     internal struct EffectiveTierRates: Sendable {
-        let inputRate: Decimal
-        let outputRate: Decimal
-        let cacheReadRate: Decimal
-        let cacheWrite5mRate: Decimal
-        let cacheWrite1hRate: Decimal
+        let inputRate, outputRate, cacheReadRate, cacheWrite5mRate, cacheWrite1hRate: Decimal
 
         static func base(from base: ModelPricingTierRates) -> EffectiveTierRates {
             let cw5 = base.cacheWrite5mPerMillion ?? 0
-            let cw1h: Decimal
-            if let explicit1h = base.cacheWrite1hPerMillion {
-                cw1h = explicit1h
-            } else if cw5 > 0 {
-                cw1h = cw5 * UsageAggregator.cacheWrite1hFallbackMultiplier
-            } else {
-                cw1h = 0
-            }
+            let cw1h = base.cacheWrite1hPerMillion ?? (cw5 > 0 ? cw5 * UsageAggregator.cacheWrite1hFallbackMultiplier : 0)
             return EffectiveTierRates(
-                inputRate: base.inputPerMillion,
-                outputRate: base.outputPerMillion,
-                cacheReadRate: base.cacheReadPerMillion ?? 0,
-                cacheWrite5mRate: cw5,
-                cacheWrite1hRate: cw1h
+                inputRate: base.inputPerMillion, outputRate: base.outputPerMillion,
+                cacheReadRate: base.cacheReadPerMillion ?? 0, cacheWrite5mRate: cw5, cacheWrite1hRate: cw1h
             )
         }
 
-        static func aboveThreshold(
-            base: ModelPricingTierRates,
-            above: ModelPricingTierRates
-        ) -> EffectiveTierRates {
-            let inputRatio: Decimal? = base.inputPerMillion > 0
-                ? (above.inputPerMillion / base.inputPerMillion)
-                : nil
-
-            let cacheReadRate: Decimal
-            if let aboveCR = above.cacheReadPerMillion {
-                cacheReadRate = aboveCR
-            } else if let baseCR = base.cacheReadPerMillion {
-                cacheReadRate = inputRatio.map { baseCR * $0 } ?? baseCR
-            } else {
-                cacheReadRate = 0
+        static func aboveThreshold(base: ModelPricingTierRates, above: ModelPricingTierRates) -> EffectiveTierRates {
+            let ratio: Decimal? = base.inputPerMillion > 0 ? (above.inputPerMillion / base.inputPerMillion) : nil
+            func scale(_ aboveVal: Decimal?, _ baseVal: Decimal?) -> Decimal {
+                aboveVal ?? baseVal.map { b in ratio.map { r in b * r } ?? b } ?? 0
             }
-
-            let cacheWrite5mRate: Decimal
-            if let aboveCW5 = above.cacheWrite5mPerMillion {
-                cacheWrite5mRate = aboveCW5
-            } else if let baseCW5 = base.cacheWrite5mPerMillion {
-                cacheWrite5mRate = inputRatio.map { baseCW5 * $0 } ?? baseCW5
-            } else {
-                cacheWrite5mRate = 0
-            }
-
-            let cacheWrite1hRate: Decimal
-            if let aboveCW1h = above.cacheWrite1hPerMillion {
-                cacheWrite1hRate = aboveCW1h
-            } else if cacheWrite5mRate > 0 {
-                cacheWrite1hRate = cacheWrite5mRate * UsageAggregator.cacheWrite1hFallbackMultiplier
-            } else if let baseCW1h = base.cacheWrite1hPerMillion {
-                cacheWrite1hRate = inputRatio.map { baseCW1h * $0 } ?? baseCW1h
-            } else {
-                cacheWrite1hRate = 0
-            }
-
+            let cw5 = scale(above.cacheWrite5mPerMillion, base.cacheWrite5mPerMillion)
+            let cw1h = above.cacheWrite1hPerMillion
+                ?? (cw5 > 0 ? cw5 * UsageAggregator.cacheWrite1hFallbackMultiplier : scale(nil, base.cacheWrite1hPerMillion))
             return EffectiveTierRates(
-                inputRate: above.inputPerMillion,
-                outputRate: above.outputPerMillion,
-                cacheReadRate: cacheReadRate,
-                cacheWrite5mRate: cacheWrite5mRate,
-                cacheWrite1hRate: cacheWrite1hRate
+                inputRate: above.inputPerMillion, outputRate: above.outputPerMillion,
+                cacheReadRate: scale(above.cacheReadPerMillion, base.cacheReadPerMillion),
+                cacheWrite5mRate: cw5, cacheWrite1hRate: cw1h
             )
         }
     }
@@ -260,77 +187,50 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
         }
 
         let canonicalKey = normalized.canonicalFamilyID
-
         var matchedEntry: ModelPricingEntry?
         for provider in normalized.preferredProviders {
             guard let models = entriesByProvider[provider] else { continue }
-            if let exact = models[canonicalKey], exact.baseRates.isValid, !exact.baseRates.isZeroPriced {
-                matchedEntry = exact
-                break
+            for key in [canonicalKey, "\(canonicalKey)@default"] {
+                if let candidate = models[key], candidate.baseRates.isValid, !candidate.baseRates.isZeroPriced {
+                    matchedEntry = candidate
+                    break
+                }
             }
-            if let defaultTagged = models["\(canonicalKey)@default"],
-               defaultTagged.baseRates.isValid,
-               !defaultTagged.baseRates.isZeroPriced {
-                matchedEntry = defaultTagged
-                break
-            }
+            if matchedEntry != nil { break }
         }
-
-        guard let entry = matchedEntry else {
-            return nil
-        }
+        guard let entry = matchedEntry else { return nil }
 
         let rawSchedules = entry.effectiveDateSchedules.isEmpty
             ? (fallbackSchedules[canonicalKey] ?? [])
             : entry.effectiveDateSchedules
-
         let resolvedDisplayName = entry.displayName ?? normalized.canonicalDisplayName
-        var preparedSchedules: [PreparedScheduleEntry] = []
-        if !rawSchedules.isEmpty {
-            preparedSchedules.reserveCapacity(rawSchedules.count)
-            for schedule in rawSchedules {
-                if schedule.effectiveUntil == nil {
-                    guard entry.sourceTier == .bundled else { continue }
-                } else if entry.sourceTier != .bundled, let until = schedule.effectiveUntil, until > generatedAt {
-                    continue
-                }
-                guard schedule.baseRates.isValid else { continue }
-                let schedResolved = ResolvedModelPricing(
-                    canonicalFamilyID: canonicalKey,
-                    matchedProviderID: entry.providerID,
-                    matchedModelID: entry.modelID,
-                    displayName: resolvedDisplayName,
-                    baseRates: schedule.baseRates,
-                    contextThresholdTokens: schedule.contextThresholdTokens ?? entry.contextThresholdTokens,
-                    aboveThreshold: schedule.aboveThreshold ?? entry.aboveThreshold,
-                    provenance: .priced(.rateSchedule)
-                )
-                preparedSchedules.append(
-                    PreparedScheduleEntry(
-                        schedule: schedule,
-                        outcome: PreparedPricingOutcome(resolved: schedResolved)
-                    )
-                )
-            }
+        func makeResolved(
+            _ rates: ModelPricingTierRates, _ threshold: Int64?, _ above: ModelPricingTierRates?, _ tier: PricingSourceTier
+        ) -> PreparedPricingOutcome {
+            PreparedPricingOutcome(resolved: ResolvedModelPricing(
+                canonicalFamilyID: canonicalKey, matchedProviderID: entry.providerID, matchedModelID: entry.modelID,
+                displayName: resolvedDisplayName, baseRates: rates,
+                contextThresholdTokens: threshold, aboveThreshold: above, provenance: .priced(tier)
+            ))
         }
 
-        let defaultResolved = ResolvedModelPricing(
-            canonicalFamilyID: canonicalKey,
-            matchedProviderID: entry.providerID,
-            matchedModelID: entry.modelID,
-            displayName: resolvedDisplayName,
-            baseRates: entry.baseRates,
-            contextThresholdTokens: entry.contextThresholdTokens,
-            aboveThreshold: entry.aboveThreshold,
-            provenance: .priced(entry.sourceTier)
-        )
+        let preparedSchedules: [PreparedScheduleEntry] = rawSchedules.compactMap { schedule in
+            if schedule.effectiveUntil == nil {
+                guard entry.sourceTier == .bundled else { return nil }
+            } else if entry.sourceTier != .bundled, let until = schedule.effectiveUntil, until > generatedAt {
+                return nil
+            }
+            guard schedule.baseRates.isValid else { return nil }
+            return PreparedScheduleEntry(schedule: schedule, outcome: makeResolved(
+                schedule.baseRates, schedule.contextThresholdTokens ?? entry.contextThresholdTokens,
+                schedule.aboveThreshold ?? entry.aboveThreshold, .rateSchedule
+            ))
+        }
 
         return PreparedModelPricing(
-            canonicalKey: canonicalKey,
-            entry: entry,
-            displayName: resolvedDisplayName,
+            canonicalKey: canonicalKey, entry: entry, displayName: resolvedDisplayName,
             preparedSchedules: preparedSchedules,
-            defaultOutcome: PreparedPricingOutcome(resolved: defaultResolved)
+            defaultOutcome: makeResolved(entry.baseRates, entry.contextThresholdTokens, entry.aboveThreshold, entry.sourceTier)
         )
     }
 
@@ -354,17 +254,7 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
         _ data: Data,
         generatedAt: Date = Date()
     ) throws -> PricingCatalog {
-        guard !data.isEmpty else {
-            throw PricingCatalogParseError.emptyPayload
-        }
-
-        let decoded: ModelsDevRootPayload
-        do {
-            decoded = try JSONDecoder().decode(ModelsDevRootPayload.self, from: data)
-        } catch {
-            throw PricingCatalogParseError.invalidJSON
-        }
-
+        let decoded: ModelsDevRootPayload = try decodeCatalogPayload(data)
         var entriesByProvider: [String: [String: ModelPricingEntry]] = [:]
 
         for (providerID, providerPayload) in decoded.providers {
@@ -376,60 +266,31 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
                 guard !lowerKey.isEmpty,
                       !ModelIDNormalizer.isSubscriptionOrFreeKey(lowerKey),
                       !ModelIDNormalizer.hasRegionalMarkupPrefix(lowerKey),
-                      let cost = modelPayload.cost else {
-                    continue
-                }
-
-                guard let baseRates = buildRates(
-                    input: cost.input,
-                    output: cost.output,
-                    cacheRead: cost.cacheRead,
-                    cacheWrite5m: cost.cacheWrite,
-                    cacheWrite1h: nil
-                ), !baseRates.isZeroPriced else {
+                      let cost = modelPayload.cost,
+                      let baseRates = buildRates(
+                          input: cost.input, output: cost.output,
+                          cacheRead: cost.cacheRead, cacheWrite5m: cost.cacheWrite, cacheWrite1h: nil
+                      ),
+                      !baseRates.isZeroPriced else {
                     continue
                 }
 
                 let (thresholdTokens, aboveRates) = extractModelsDevAboveThreshold(cost: cost)
                 let contextWindow = modelPayload.limit?.context.flatMap { $0 > 0 ? $0 : nil }
-
-                let storageKey: String = {
-                    if lowerKey.hasSuffix("@default") {
-                        let stripped = String(lowerKey.dropLast("@default".count))
-                        return stripped.isEmpty ? lowerKey : stripped
-                    }
-                    return lowerKey
-                }()
-
-                let entry = ModelPricingEntry(
-                    providerID: providerID,
-                    modelID: storageKey,
-                    displayName: modelPayload.name,
-                    baseRates: baseRates,
-                    contextThresholdTokens: thresholdTokens,
-                    aboveThreshold: aboveRates,
-                    contextWindowTokens: contextWindow,
-                    effectiveDateSchedules: [],
-                    sourceTier: .modelsDev
-                )
+                let storageKey = lowerKey.hasSuffix("@default") && lowerKey.count > 8 ? String(lowerKey.dropLast(8)) : lowerKey
 
                 // Exact non-@default keys win over `@default`-derived keys.
                 if !lowerKey.hasSuffix("@default") || providerBucket[storageKey] == nil {
-                    providerBucket[storageKey] = entry
+                    providerBucket[storageKey] = ModelPricingEntry(
+                        providerID: providerID, modelID: storageKey, displayName: modelPayload.name,
+                        baseRates: baseRates, contextThresholdTokens: thresholdTokens, aboveThreshold: aboveRates,
+                        contextWindowTokens: contextWindow, effectiveDateSchedules: [], sourceTier: .modelsDev
+                    )
                 }
             }
-
-            if !providerBucket.isEmpty {
-                entriesByProvider[providerID] = providerBucket
-            }
+            if !providerBucket.isEmpty { entriesByProvider[providerID] = providerBucket }
         }
-
-        return PricingCatalog(
-            schemaVersion: currentSchemaVersion,
-            generatedAt: generatedAt,
-            primarySource: .modelsDev,
-            entriesByProvider: entriesByProvider
-        )
+        return PricingCatalog(schemaVersion: currentSchemaVersion, generatedAt: generatedAt, primarySource: .modelsDev, entriesByProvider: entriesByProvider)
     }
 
     // MARK: - LiteLLM Whitelisted Parser
@@ -437,171 +298,104 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
     /// Decodes `LiteLLM` `model_prices_and_context_window.json` filtering strictly to whitelisted
     /// first-party `litellm_provider`s, rejecting regional markup and `$0` subscription keys,
     /// stripping `gemini/` & `vertex_ai/` prefixes, and converting per-token USD to exact per-1M `Decimal`.
-    public static func parseLiteLLMJSON(
-        _ data: Data,
-        generatedAt: Date = Date()
-    ) throws -> PricingCatalog {
-        guard !data.isEmpty else {
-            throw PricingCatalogParseError.emptyPayload
-        }
-
-        let decoded: [String: LiteLLMRawEntry]
-        do {
-            decoded = try JSONDecoder().decode([String: LiteLLMRawEntry].self, from: data)
-        } catch {
-            throw PricingCatalogParseError.invalidJSON
-        }
-
+    public static func parseLiteLLMJSON(_ data: Data, generatedAt: Date = Date()) throws -> PricingCatalog {
+        let decoded: [String: LiteLLMRawEntry] = try decodeCatalogPayload(data)
         let perMillion = Decimal(1_000_000)
         var entriesByProvider: [String: [String: ModelPricingEntry]] = [:]
         // Track keys inserted as canonical date-stripped aliases so exact undated keys always win.
         var aliasInsertedKeys: Set<String> = []
 
         for (rawKey, payload) in decoded {
-            let trimmedKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines)
-            let lowerKey = trimmedKey.lowercased()
-            guard !lowerKey.isEmpty,
-                  lowerKey != "sample_spec",
+            let lowerKey = rawKey.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard !lowerKey.isEmpty, lowerKey != "sample_spec", !lowerKey.hasPrefix("global."),
                   !ModelIDNormalizer.isSubscriptionOrFreeKey(lowerKey),
                   !ModelIDNormalizer.hasRegionalMarkupPrefix(lowerKey),
                   let rawProvider = payload.litellmProvider?.lowercased(),
-                  let canonicalProvider = mapLiteLLMProvider(rawProvider) else {
-                continue
-            }
-
-            // Reject global.* cross-region keys in LiteLLM as well.
-            if lowerKey.hasPrefix("global.") {
-                continue
-            }
-
-            guard let baseRates = buildScaledRates(
-                input: payload.inputCostPerToken,
-                output: payload.outputCostPerToken,
-                cacheRead: payload.cacheReadInputTokenCost,
-                cacheWrite5m: payload.cacheCreationInputTokenCost,
-                cacheWrite1h: payload.cacheCreationInputTokenCostAbove1hr,
-                scale: perMillion
-            ), !baseRates.isZeroPriced else {
-                continue
-            }
-
-            let (thresholdTokens, aboveRates) = extractLiteLLMAboveThreshold(
-                payload: payload,
-                scale: perMillion
-            )
+                  let canonicalProvider = liteLLMProviderMap[rawProvider],
+                  let baseRates = buildRates(payload.baseFields, scale: perMillion),
+                  !baseRates.isZeroPriced else { continue }
 
             let normalizedModelKey = normalizeLiteLLMKey(lowerKey)
-            guard !normalizedModelKey.isEmpty,
-                  !ModelIDNormalizer.denylist.contains(normalizedModelKey) else {
-                continue
-            }
+            guard !normalizedModelKey.isEmpty, !ModelIDNormalizer.denylist.contains(normalizedModelKey) else { continue }
 
+            let aboveTuple = payload.thresholdFields.lazy.compactMap { threshold, fields in
+                buildRates(fields, scale: perMillion).map { (threshold, $0) }
+            }.first
             let contextWindow = payload.maxInputTokens.flatMap { $0 > 0 ? $0 : nil }
-
-            let entry = ModelPricingEntry(
-                providerID: canonicalProvider,
-                modelID: normalizedModelKey,
-                displayName: nil,
-                baseRates: baseRates,
-                contextThresholdTokens: thresholdTokens,
-                aboveThreshold: aboveRates,
-                contextWindowTokens: contextWindow,
-                effectiveDateSchedules: [],
-                sourceTier: .liteLLM
-            )
+            func makeEntry(_ modelID: String, _ displayName: String?) -> ModelPricingEntry {
+                ModelPricingEntry(
+                    providerID: canonicalProvider, modelID: modelID, displayName: displayName,
+                    baseRates: baseRates, contextThresholdTokens: aboveTuple?.0, aboveThreshold: aboveTuple?.1,
+                    contextWindowTokens: contextWindow, effectiveDateSchedules: [], sourceTier: .liteLLM
+                )
+            }
 
             var providerBucket = entriesByProvider[canonicalProvider] ?? [:]
             let compoundExactID = "\(canonicalProvider)|\(normalizedModelKey)"
-
             // Exact keys overwrite alias-derived keys, never the other way around.
             if providerBucket[normalizedModelKey] == nil || aliasInsertedKeys.contains(compoundExactID) {
-                providerBucket[normalizedModelKey] = entry
+                providerBucket[normalizedModelKey] = makeEntry(normalizedModelKey, nil)
                 aliasInsertedKeys.remove(compoundExactID)
             }
 
-            // Also index date-stripped canonical family (e.g. `claude-sonnet-4-5-20250929` -> `claude-sonnet-4-5`)
-            // when no exact undated key exists yet.
+            // Index date-stripped canonical family (`claude-sonnet-4-5-20250929` -> `claude-sonnet-4-5`) when undated is absent.
             let family = ModelIDNormalizer.normalize(normalizedModelKey)
-            if !family.isDenylisted,
-               family.canonicalFamilyID != normalizedModelKey,
-               providerBucket[family.canonicalFamilyID] == nil {
-                // Only promote pure dated variants (avoid letting `-cyber-permissive` overwrite base).
-                if normalizedModelKey.hasPrefix(family.canonicalFamilyID + "-20") {
-                    providerBucket[family.canonicalFamilyID] = ModelPricingEntry(
-                        providerID: canonicalProvider,
-                        modelID: family.canonicalFamilyID,
-                        displayName: family.canonicalDisplayName,
-                        baseRates: baseRates,
-                        contextThresholdTokens: thresholdTokens,
-                        aboveThreshold: aboveRates,
-                        contextWindowTokens: contextWindow,
-                        effectiveDateSchedules: [],
-                        sourceTier: .liteLLM
-                    )
-                    aliasInsertedKeys.insert("\(canonicalProvider)|\(family.canonicalFamilyID)")
-                }
+            if !family.isDenylisted, family.canonicalFamilyID != normalizedModelKey,
+               providerBucket[family.canonicalFamilyID] == nil,
+               normalizedModelKey.hasPrefix(family.canonicalFamilyID + "-20") {
+                providerBucket[family.canonicalFamilyID] = makeEntry(family.canonicalFamilyID, family.canonicalDisplayName)
+                aliasInsertedKeys.insert("\(canonicalProvider)|\(family.canonicalFamilyID)")
             }
 
             entriesByProvider[canonicalProvider] = providerBucket
         }
 
-        return PricingCatalog(
-            schemaVersion: currentSchemaVersion,
-            generatedAt: generatedAt,
-            primarySource: .liteLLM,
-            entriesByProvider: entriesByProvider
-        )
+        return PricingCatalog(schemaVersion: currentSchemaVersion, generatedAt: generatedAt, primarySource: .liteLLM, entriesByProvider: entriesByProvider)
     }
 
     // MARK: - Private Helpers
 
-    private func countValidPricedModels(in providers: [String]) -> Int {
-        var count = 0
-        for provider in providers {
-            guard let models = entriesByProvider[provider] else { continue }
-            for entry in models.values where entry.baseRates.isValid && !entry.baseRates.isZeroPriced {
-                count += 1
-            }
+    private static let liteLLMProviderMap: [String: String] = [
+        "anthropic": "anthropic",
+        "gemini": "google",
+        "vertex_ai": "google-vertex",
+        "vertex_ai-language-models": "google-vertex",
+        "vertex_ai-anthropic_models": "google-vertex-anthropic",
+        "openai": "openai"
+    ]
+
+    private static func decodeCatalogPayload<T: Decodable>(_ data: Data) throws -> T {
+        guard !data.isEmpty else { throw PricingCatalogParseError.emptyPayload }
+        do {
+            return try JSONDecoder().decode(T.self, from: data)
+        } catch {
+            throw PricingCatalogParseError.invalidJSON
         }
-        return count
     }
 
-    private static func mapLiteLLMProvider(_ rawProvider: String) -> String? {
-        switch rawProvider {
-        case "anthropic":
-            return "anthropic"
-        case "gemini":
-            return "google"
-        case "vertex_ai", "vertex_ai-language-models":
-            return "google-vertex"
-        case "vertex_ai-anthropic_models":
-            return "google-vertex-anthropic"
-        case "openai":
-            return "openai"
-        default:
-            return nil
+    private func countValidPricedModels(in providers: [String]) -> Int {
+        providers.reduce(into: 0) { count, provider in
+            guard let models = entriesByProvider[provider] else { return }
+            count += models.values.count(where: { $0.baseRates.isValid && !$0.baseRates.isZeroPriced })
         }
     }
 
     private static func normalizeLiteLLMKey(_ lowerKey: String) -> String {
-        if lowerKey.hasPrefix("gemini/") {
-            return String(lowerKey.dropFirst("gemini/".count))
+        for prefix in ["gemini/", "vertex_ai/", "anthropic/"] where lowerKey.hasPrefix(prefix) {
+            return String(lowerKey.dropFirst(prefix.count))
         }
-        if lowerKey.hasPrefix("vertex_ai/") {
-            // Preserves `openai/gpt-oss-120b-maas` from `vertex_ai/openai/gpt-oss-120b-maas`.
-            return String(lowerKey.dropFirst("vertex_ai/".count))
-        }
-        if lowerKey.hasPrefix("anthropic/") {
-            return String(lowerKey.dropFirst("anthropic/".count))
-        }
-        if lowerKey.hasPrefix("openai/") {
-            // Preserve `openai/gpt-oss-120b-maas`; strip `openai/` for standard OpenAI keys.
-            if lowerKey == "openai/gpt-oss-120b-maas" {
-                return lowerKey
-            }
+        if lowerKey.hasPrefix("openai/") && lowerKey != "openai/gpt-oss-120b-maas" {
             return String(lowerKey.dropFirst("openai/".count))
         }
         return lowerKey
+    }
+
+    private static func buildRates(_ fields: LiteLLMRateFields, scale: Decimal) -> ModelPricingTierRates? {
+        buildRates(
+            input: fields.input, output: fields.output,
+            cacheRead: fields.cacheRead, cacheWrite5m: fields.cacheWrite5m, cacheWrite1h: fields.cacheWrite1h,
+            scale: scale
+        )
     }
 
     private static func buildRates(
@@ -609,40 +403,12 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
         output: JSONDecimalValue?,
         cacheRead: JSONDecimalValue?,
         cacheWrite5m: JSONDecimalValue?,
-        cacheWrite1h: JSONDecimalValue?
-    ) -> ModelPricingTierRates? {
-        guard let inVal = extractValidNonNegative(input),
-              let outVal = extractValidNonNegative(output) else {
-            return nil
-        }
-        guard let crVal = extractOptionalValidNonNegative(cacheRead),
-              let cw5Val = extractOptionalValidNonNegative(cacheWrite5m),
-              let cw1hVal = extractOptionalValidNonNegative(cacheWrite1h) else {
-            return nil
-        }
-        let rates = ModelPricingTierRates(
-            inputPerMillion: inVal,
-            outputPerMillion: outVal,
-            cacheReadPerMillion: crVal,
-            cacheWrite5mPerMillion: cw5Val,
-            cacheWrite1hPerMillion: cw1hVal
-        )
-        return rates.isValid ? rates : nil
-    }
-
-    private static func buildScaledRates(
-        input: JSONDecimalValue?,
-        output: JSONDecimalValue?,
-        cacheRead: JSONDecimalValue?,
-        cacheWrite5m: JSONDecimalValue?,
         cacheWrite1h: JSONDecimalValue?,
-        scale: Decimal
+        scale: Decimal = 1
     ) -> ModelPricingTierRates? {
         guard let inVal = extractValidNonNegative(input),
-              let outVal = extractValidNonNegative(output) else {
-            return nil
-        }
-        guard let crVal = extractOptionalValidNonNegative(cacheRead),
+              let outVal = extractValidNonNegative(output),
+              let crVal = extractOptionalValidNonNegative(cacheRead),
               let cw5Val = extractOptionalValidNonNegative(cacheWrite5m),
               let cw1hVal = extractOptionalValidNonNegative(cacheWrite1h) else {
             return nil
@@ -658,104 +424,30 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
     }
 
     private static func extractValidNonNegative(_ value: JSONDecimalValue?) -> Decimal? {
-        guard let value else { return nil }
-        switch value {
-        case .decimal(let d):
-            return (!d.isNaN && d >= 0) ? d : nil
-        case .invalid:
-            return nil
-        }
+        guard case .decimal(let d) = value, !d.isNaN, d >= 0 else { return nil }
+        return d
     }
 
     /// Returns `.some(nil)` when absent, `.some(d)` when valid, or `nil` (reject entire entry!) when present & invalid/negative/NaN.
     private static func extractOptionalValidNonNegative(_ value: JSONDecimalValue?) -> Decimal?? {
         guard let value else { return .some(nil) }
-        switch value {
-        case .decimal(let d):
-            guard !d.isNaN, d >= 0 else { return nil }
-            return .some(d)
-        case .invalid:
-            return nil
-        }
+        guard case .decimal(let d) = value, !d.isNaN, d >= 0 else { return nil }
+        return .some(d)
     }
 
-    private static func extractModelsDevAboveThreshold(
-        cost: ModelsDevCostPayload
-    ) -> (Int64?, ModelPricingTierRates?) {
+    private static func buildRates(_ t: ModelsDevTierEntry) -> ModelPricingTierRates? {
+        buildRates(input: t.input, output: t.output, cacheRead: t.cacheRead, cacheWrite5m: t.cacheWrite, cacheWrite1h: nil)
+    }
+
+    private static func extractModelsDevAboveThreshold(cost: ModelsDevCostPayload) -> (Int64?, ModelPricingTierRates?) {
         // Priority 1: Structured `tiers` array (`tier.type == "context"`).
-        if let tiers = cost.tiers {
-            let contextTiers = tiers
-                .compactMap { entry -> (Int64, ModelPricingTierRates)? in
-                    guard let meta = entry.tier,
-                          meta.type?.lowercased() == "context",
-                          let size = meta.size, size > 0,
-                          let rates = buildRates(
-                              input: entry.input,
-                              output: entry.output,
-                              cacheRead: entry.cacheRead,
-                              cacheWrite5m: entry.cacheWrite,
-                              cacheWrite1h: nil
-                          ) else {
-                        return nil
-                    }
-                    return (size, rates)
-                }
-                .sorted { $0.0 < $1.0 }
-
-            if let first = contextTiers.first {
-                return (first.0, first.1)
-            }
-        }
-
+        if let first = cost.tiers?.compactMap({ entry -> (Int64, ModelPricingTierRates)? in
+            guard let meta = entry.tier, meta.type?.lowercased() == "context",
+                  let size = meta.size, size > 0, let rates = buildRates(entry) else { return nil }
+            return (size, rates)
+        }).min(by: { $0.0 < $1.0 }) { return first }
         // Priority 2: Legacy `context_over_200k` object.
-        if let over200k = cost.contextOver200k,
-           let rates = buildRates(
-               input: over200k.input,
-               output: over200k.output,
-               cacheRead: over200k.cacheRead,
-               cacheWrite5m: over200k.cacheWrite,
-               cacheWrite1h: nil
-           ) {
-            return (200_000, rates)
-        }
-
-        return (nil, nil)
-    }
-
-    private static func extractLiteLLMAboveThreshold(
-        payload: LiteLLMRawEntry,
-        scale: Decimal
-    ) -> (Int64?, ModelPricingTierRates?) {
-        if let rates = buildScaledRates(
-            input: payload.inputCostPerTokenAbove200k,
-            output: payload.outputCostPerTokenAbove200k,
-            cacheRead: payload.cacheReadInputTokenCostAbove200k,
-            cacheWrite5m: payload.cacheCreationInputTokenCostAbove200k,
-            cacheWrite1h: payload.cacheCreationInputTokenCostAbove1hrAbove200k,
-            scale: scale
-        ) {
-            return (200_000, rates)
-        }
-        if let rates = buildScaledRates(
-            input: payload.inputCostPerTokenAbove100k,
-            output: payload.outputCostPerTokenAbove100k,
-            cacheRead: payload.cacheReadInputTokenCostAbove100k,
-            cacheWrite5m: payload.cacheCreationInputTokenCostAbove100k,
-            cacheWrite1h: payload.cacheCreationInputTokenCostAbove1hrAbove100k,
-            scale: scale
-        ) {
-            return (100_000, rates)
-        }
-        if let rates = buildScaledRates(
-            input: payload.inputCostPerTokenAbove272k,
-            output: payload.outputCostPerTokenAbove272k,
-            cacheRead: payload.cacheReadInputTokenCostAbove272k,
-            cacheWrite5m: payload.cacheCreationInputTokenCostAbove272k,
-            cacheWrite1h: nil,
-            scale: scale
-        ) {
-            return (272_000, rates)
-        }
+        if let over200k = cost.contextOver200k, let rates = buildRates(over200k) { return (200_000, rates) }
         return (nil, nil)
     }
 }
@@ -763,44 +455,28 @@ public struct PricingCatalog: Sendable, Equatable, Hashable, Codable {
 // MARK: - Private Selective JSON Decoders (Zero Double Conversion)
 
 private enum JSONDecimalValue: Decodable {
-    case decimal(Decimal)
-    case invalid
+    case decimal(Decimal), invalid
 
     init(from decoder: any Decoder) throws {
         let container = try decoder.singleValueContainer()
-        if container.decodeNil() {
-            self = .invalid
-            return
-        }
-        // Native Foundation Decimal decoding parses JSON numeric tokens directly without Double conversion.
-        if let dec = try? container.decode(Decimal.self) {
-            self = dec.isNaN ? .invalid : .decimal(dec)
-            return
-        }
-        if let str = try? container.decode(String.self) {
-            let trimmed = str.trimmingCharacters(in: .whitespacesAndNewlines)
-            if let dec = Decimal(string: trimmed, locale: Locale(identifier: "en_US_POSIX")), !dec.isNaN {
-                self = .decimal(dec)
-                return
-            }
+        if container.decodeNil() { self = .invalid; return }
+        if let dec = try? container.decode(Decimal.self) { self = dec.isNaN ? .invalid : .decimal(dec); return }
+        if let str = try? container.decode(String.self),
+           let dec = Decimal(string: str.trimmingCharacters(in: .whitespacesAndNewlines), locale: Locale(identifier: "en_US_POSIX")),
+           !dec.isNaN {
+            self = .decimal(dec); return
         }
         self = .invalid
     }
 }
 
-/// Selective top-level decoder for `models.dev/api.json`.
-/// Only the 5 static `AllowedProviderKey` cases are decoded; all ~319 other providers are skipped by JSONDecoder.
+/// Selective top-level decoder for `models.dev/api.json` (only the 5 first-party providers).
 private struct ModelsDevRootPayload: Decodable {
     enum AllowedProviderKey: String, CodingKey, CaseIterable {
-        case anthropic = "anthropic"
-        case google = "google"
-        case googleVertex = "google-vertex"
-        case googleVertexAnthropic = "google-vertex-anthropic"
-        case openai = "openai"
+        case anthropic = "anthropic", google = "google", googleVertex = "google-vertex"
+        case googleVertexAnthropic = "google-vertex-anthropic", openai = "openai"
     }
-
     let providers: [String: ModelsDevProviderPayload]
-
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: AllowedProviderKey.self)
         var result: [String: ModelsDevProviderPayload] = [:]
@@ -813,184 +489,68 @@ private struct ModelsDevRootPayload: Decodable {
     }
 }
 
-private struct ModelsDevProviderPayload: Decodable {
-    let models: [String: ModelsDevModelPayload]?
-}
+private struct ModelsDevProviderPayload: Decodable { let models: [String: ModelsDevModelPayload]? }
+private struct ModelsDevLimitPayload: Decodable { let context: Int64? }
+private struct ModelsDevTierMetadata: Decodable { let type: String?; let size: Int64? }
 
 private struct ModelsDevModelPayload: Decodable {
-    let name: String?
-    let cost: ModelsDevCostPayload?
-    let limit: ModelsDevLimitPayload?
-
-    private enum CodingKeys: String, CodingKey {
-        case name, cost, limit
-    }
-
+    let name: String?; let cost: ModelsDevCostPayload?; let limit: ModelsDevLimitPayload?
+    private enum CodingKeys: String, CodingKey { case name, cost, limit }
     init(from decoder: any Decoder) throws {
         let container = try decoder.container(keyedBy: CodingKeys.self)
-        self.name = try? container.decodeIfPresent(String.self, forKey: .name)
-        self.cost = try? container.decodeIfPresent(ModelsDevCostPayload.self, forKey: .cost)
-        self.limit = try? container.decodeIfPresent(ModelsDevLimitPayload.self, forKey: .limit)
+        name = try? container.decodeIfPresent(String.self, forKey: .name)
+        cost = try? container.decodeIfPresent(ModelsDevCostPayload.self, forKey: .cost)
+        limit = try? container.decodeIfPresent(ModelsDevLimitPayload.self, forKey: .limit)
     }
-}
-
-private struct ModelsDevLimitPayload: Decodable {
-    let context: Int64?
 }
 
 private struct ModelsDevCostPayload: Decodable {
-    let input: JSONDecimalValue?
-    let output: JSONDecimalValue?
-    let cacheRead: JSONDecimalValue?
-    let cacheWrite: JSONDecimalValue?
-    let contextOver200k: ModelsDevRatesSubset?
-    let tiers: [ModelsDevTierEntry]?
-
+    let input, output, cacheRead, cacheWrite: JSONDecimalValue?
+    let contextOver200k: ModelsDevTierEntry?; let tiers: [ModelsDevTierEntry]?
     private enum CodingKeys: String, CodingKey {
-        case input
-        case output
-        case cacheRead = "cache_read"
-        case cacheWrite = "cache_write"
-        case contextOver200k = "context_over_200k"
-        case tiers
-    }
-}
-
-private struct ModelsDevRatesSubset: Decodable {
-    let input: JSONDecimalValue?
-    let output: JSONDecimalValue?
-    let cacheRead: JSONDecimalValue?
-    let cacheWrite: JSONDecimalValue?
-
-    private enum CodingKeys: String, CodingKey {
-        case input
-        case output
-        case cacheRead = "cache_read"
-        case cacheWrite = "cache_write"
+        case input, output, tiers, cacheRead = "cache_read", cacheWrite = "cache_write", contextOver200k = "context_over_200k"
     }
 }
 
 private struct ModelsDevTierEntry: Decodable {
     let tier: ModelsDevTierMetadata?
-    let input: JSONDecimalValue?
-    let output: JSONDecimalValue?
-    let cacheRead: JSONDecimalValue?
-    let cacheWrite: JSONDecimalValue?
-
-    private enum CodingKeys: String, CodingKey {
-        case tier
-        case input
-        case output
-        case cacheRead = "cache_read"
-        case cacheWrite = "cache_write"
-    }
+    let input, output, cacheRead, cacheWrite: JSONDecimalValue?
+    private enum CodingKeys: String, CodingKey { case tier, input, output, cacheRead = "cache_read", cacheWrite = "cache_write" }
 }
 
-private struct ModelsDevTierMetadata: Decodable {
-    let type: String?
-    let size: Int64?
+private struct LiteLLMRateFields {
+    let input, output, cacheRead, cacheWrite5m, cacheWrite1h: JSONDecimalValue?
 }
 
 private struct LiteLLMRawEntry: Decodable {
-    let litellmProvider: String?
-    let maxInputTokens: Int64?
-    let inputCostPerToken: JSONDecimalValue?
-    let outputCostPerToken: JSONDecimalValue?
-    let cacheReadInputTokenCost: JSONDecimalValue?
-    let cacheCreationInputTokenCost: JSONDecimalValue?
-    let cacheCreationInputTokenCostAbove1hr: JSONDecimalValue?
+    let litellmProvider: String?; let maxInputTokens: Int64?
+    let baseFields: LiteLLMRateFields; let thresholdFields: [(Int64, LiteLLMRateFields)]
 
-    let inputCostPerTokenAbove200k: JSONDecimalValue?
-    let outputCostPerTokenAbove200k: JSONDecimalValue?
-    let cacheReadInputTokenCostAbove200k: JSONDecimalValue?
-    let cacheCreationInputTokenCostAbove200k: JSONDecimalValue?
-    let cacheCreationInputTokenCostAbove1hrAbove200k: JSONDecimalValue?
-
-    let inputCostPerTokenAbove100k: JSONDecimalValue?
-    let outputCostPerTokenAbove100k: JSONDecimalValue?
-    let cacheReadInputTokenCostAbove100k: JSONDecimalValue?
-    let cacheCreationInputTokenCostAbove100k: JSONDecimalValue?
-    let cacheCreationInputTokenCostAbove1hrAbove100k: JSONDecimalValue?
-
-    let inputCostPerTokenAbove272k: JSONDecimalValue?
-    let outputCostPerTokenAbove272k: JSONDecimalValue?
-    let cacheReadInputTokenCostAbove272k: JSONDecimalValue?
-    let cacheCreationInputTokenCostAbove272k: JSONDecimalValue?
-
-    private enum CodingKeys: String, CodingKey {
-        case litellmProvider = "litellm_provider"
-        case maxInputTokens = "max_input_tokens"
-        case inputCostPerToken = "input_cost_per_token"
-        case outputCostPerToken = "output_cost_per_token"
-        case cacheReadInputTokenCost = "cache_read_input_token_cost"
-        case cacheCreationInputTokenCost = "cache_creation_input_token_cost"
-        case cacheCreationInputTokenCostAbove1hr = "cache_creation_input_token_cost_above_1hr"
-        case inputCostPerTokenAbove200k = "input_cost_per_token_above_200k_tokens"
-        case outputCostPerTokenAbove200k = "output_cost_per_token_above_200k_tokens"
-        case cacheReadInputTokenCostAbove200k = "cache_read_input_token_cost_above_200k_tokens"
-        case cacheCreationInputTokenCostAbove200k = "cache_creation_input_token_cost_above_200k_tokens"
-        case cacheCreationInputTokenCostAbove1hrAbove200k = "cache_creation_input_token_cost_above_1hr_above_200k_tokens"
-        case inputCostPerTokenAbove100k = "input_cost_per_token_above_100k_tokens"
-        case outputCostPerTokenAbove100k = "output_cost_per_token_above_100k_tokens"
-        case cacheReadInputTokenCostAbove100k = "cache_read_input_token_cost_above_100k_tokens"
-        case cacheCreationInputTokenCostAbove100k = "cache_creation_input_token_cost_above_100k_tokens"
-        case cacheCreationInputTokenCostAbove1hrAbove100k = "cache_creation_input_token_cost_above_1hr_above_100k_tokens"
-        case inputCostPerTokenAbove272k = "input_cost_per_token_above_272k_tokens"
-        case outputCostPerTokenAbove272k = "output_cost_per_token_above_272k_tokens"
-        case cacheReadInputTokenCostAbove272k = "cache_read_input_token_cost_above_272k_tokens"
-        case cacheCreationInputTokenCostAbove272k = "cache_creation_input_token_cost_above_272k_tokens"
+    private struct DynamicKey: CodingKey {
+        var stringValue: String; var intValue: Int? { nil }
+        init?(stringValue: String) { self.stringValue = stringValue }
+        init?(intValue: Int) { nil }
+        init(_ string: String) { self.stringValue = string }
     }
 
     init(from decoder: any Decoder) throws {
-        // Tolerate non-object top-level values (if any) cleanly without aborting the entire catalog.
-        guard let container = try? decoder.container(keyedBy: CodingKeys.self) else {
-            self.litellmProvider = nil
-            self.maxInputTokens = nil
-            self.inputCostPerToken = nil
-            self.outputCostPerToken = nil
-            self.cacheReadInputTokenCost = nil
-            self.cacheCreationInputTokenCost = nil
-            self.cacheCreationInputTokenCostAbove1hr = nil
-            self.inputCostPerTokenAbove200k = nil
-            self.outputCostPerTokenAbove200k = nil
-            self.cacheReadInputTokenCostAbove200k = nil
-            self.cacheCreationInputTokenCostAbove200k = nil
-            self.cacheCreationInputTokenCostAbove1hrAbove200k = nil
-            self.inputCostPerTokenAbove100k = nil
-            self.outputCostPerTokenAbove100k = nil
-            self.cacheReadInputTokenCostAbove100k = nil
-            self.cacheCreationInputTokenCostAbove100k = nil
-            self.cacheCreationInputTokenCostAbove1hrAbove100k = nil
-            self.inputCostPerTokenAbove272k = nil
-            self.outputCostPerTokenAbove272k = nil
-            self.cacheReadInputTokenCostAbove272k = nil
-            self.cacheCreationInputTokenCostAbove272k = nil
-            return
+        guard let c = try? decoder.container(keyedBy: DynamicKey.self) else {
+            litellmProvider = nil; maxInputTokens = nil
+            baseFields = LiteLLMRateFields(input: nil, output: nil, cacheRead: nil, cacheWrite5m: nil, cacheWrite1h: nil)
+            thresholdFields = []; return
         }
-
-        self.litellmProvider = try? container.decodeIfPresent(String.self, forKey: .litellmProvider)
-        self.maxInputTokens = try? container.decodeIfPresent(Int64.self, forKey: .maxInputTokens)
-        self.inputCostPerToken = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .inputCostPerToken)
-        self.outputCostPerToken = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .outputCostPerToken)
-        self.cacheReadInputTokenCost = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheReadInputTokenCost)
-        self.cacheCreationInputTokenCost = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheCreationInputTokenCost)
-        self.cacheCreationInputTokenCostAbove1hr = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheCreationInputTokenCostAbove1hr)
-
-        self.inputCostPerTokenAbove200k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .inputCostPerTokenAbove200k)
-        self.outputCostPerTokenAbove200k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .outputCostPerTokenAbove200k)
-        self.cacheReadInputTokenCostAbove200k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheReadInputTokenCostAbove200k)
-        self.cacheCreationInputTokenCostAbove200k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheCreationInputTokenCostAbove200k)
-        self.cacheCreationInputTokenCostAbove1hrAbove200k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheCreationInputTokenCostAbove1hrAbove200k)
-
-        self.inputCostPerTokenAbove100k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .inputCostPerTokenAbove100k)
-        self.outputCostPerTokenAbove100k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .outputCostPerTokenAbove100k)
-        self.cacheReadInputTokenCostAbove100k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheReadInputTokenCostAbove100k)
-        self.cacheCreationInputTokenCostAbove100k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheCreationInputTokenCostAbove100k)
-        self.cacheCreationInputTokenCostAbove1hrAbove100k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheCreationInputTokenCostAbove1hrAbove100k)
-
-        self.inputCostPerTokenAbove272k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .inputCostPerTokenAbove272k)
-        self.outputCostPerTokenAbove272k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .outputCostPerTokenAbove272k)
-        self.cacheReadInputTokenCostAbove272k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheReadInputTokenCostAbove272k)
-        self.cacheCreationInputTokenCostAbove272k = try? container.decodeIfPresent(JSONDecimalValue.self, forKey: .cacheCreationInputTokenCostAbove272k)
+        func dec(_ key: String) -> JSONDecimalValue? { try? c.decodeIfPresent(JSONDecimalValue.self, forKey: DynamicKey(key)) }
+        func tier(_ suffix: String, include1h: Bool) -> LiteLLMRateFields {
+            LiteLLMRateFields(
+                input: dec("input_cost_per_token\(suffix)"), output: dec("output_cost_per_token\(suffix)"),
+                cacheRead: dec("cache_read_input_token_cost\(suffix)"), cacheWrite5m: dec("cache_creation_input_token_cost\(suffix)"),
+                cacheWrite1h: include1h ? dec("cache_creation_input_token_cost_above_1hr\(suffix)") : nil
+            )
+        }
+        litellmProvider = try? c.decodeIfPresent(String.self, forKey: DynamicKey("litellm_provider"))
+        maxInputTokens = try? c.decodeIfPresent(Int64.self, forKey: DynamicKey("max_input_tokens"))
+        baseFields = tier("", include1h: true)
+        thresholdFields = [(200_000, "_above_200k_tokens", true), (100_000, "_above_100k_tokens", true), (272_000, "_above_272k_tokens", false)]
+            .map { ($0.0, tier($0.1, include1h: $0.2)) }
     }
 }

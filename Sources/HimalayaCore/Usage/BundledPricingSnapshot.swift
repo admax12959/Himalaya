@@ -21,30 +21,13 @@ public enum BundledPricingSnapshot {
     /// Consulted even when live remote feeds (`models.dev` / `LiteLLM`) provide the base entry
     /// so historical turns prior to `effectiveUntil` retain exact point-in-time pricing.
     /// MUST contain ONLY closed historical windows (`effectiveUntil != nil`).
-    public static let historicalRateSchedules: [String: [EffectiveDateRateSchedule]] = [
-        "gemini-4-argon": [
-            EffectiveDateRateSchedule(
-                effectiveFrom: nil,
-                effectiveUntil: gemini4DoublingEffectiveDate,
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("2"),
-                    outputPerMillion: dec("10"),
-                    cacheReadPerMillion: dec("0.10")
-                )
-            )
-        ],
-        "gemini-4-carbon": [
-            EffectiveDateRateSchedule(
-                effectiveFrom: nil,
-                effectiveUntil: gemini4DoublingEffectiveDate,
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("2"),
-                    outputPerMillion: dec("10"),
-                    cacheReadPerMillion: dec("0.10")
-                )
-            )
-        ]
-    ]
+    public static let historicalRateSchedules: [String: [EffectiveDateRateSchedule]] = {
+        let g4Prior = EffectiveDateRateSchedule(
+            effectiveFrom: nil, effectiveUntil: gemini4DoublingEffectiveDate,
+            baseRates: rates("2", "10", "0.10")
+        )
+        return ["gemini-4-argon": [g4Prior], "gemini-4-carbon": [g4Prior]]
+    }()
 
     /// Forward-looking bundled-only rate schedules (`effectiveUntil == nil`) for announced future
     /// price transitions. Applied EXCLUSIVELY when `entry.sourceTier == .bundled` so offline users
@@ -52,327 +35,77 @@ public enum BundledPricingSnapshot {
     public static let bundledFutureRateSchedules: [String: [EffectiveDateRateSchedule]] = [
         "gemini-3.8-flash": [
             EffectiveDateRateSchedule(
-                effectiveFrom: gemini38FlashDoublingEffectiveDate,
-                effectiveUntil: nil,
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("1.50"),
-                    outputPerMillion: dec("7.50"),
-                    cacheReadPerMillion: dec("0.15")
-                )
+                effectiveFrom: gemini38FlashDoublingEffectiveDate, effectiveUntil: nil,
+                baseRates: rates("1.50", "7.50", "0.15")
             )
         ]
     ]
 
     /// Curated offline first-party pricing catalog covering all current Antigravity, Gemini, Claude, and GPT models.
     public static let defaultCatalog: PricingCatalog = {
-        let googleModels: [String: ModelPricingEntry] = [
-            "gemini-4-neon": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-4-neon",
-                displayName: "Gemini 4 Neon",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("3"),
-                    outputPerMillion: dec("15"),
-                    cacheReadPerMillion: dec("0.15")
-                ),
-                contextWindowTokens: 1_048_576,
-                sourceTier: .bundled
-            ),
-            "gemini-4-argon": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-4-argon",
-                displayName: "Gemini 4 Argon",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("4"),
-                    outputPerMillion: dec("20"),
-                    cacheReadPerMillion: dec("0.20")
-                ),
-                contextWindowTokens: 1_048_576,
-                effectiveDateSchedules: historicalRateSchedules["gemini-4-argon"] ?? [],
-                sourceTier: .bundled
-            ),
-            "gemini-4-carbon": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-4-carbon",
-                displayName: "Gemini 4 Carbon",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("4"),
-                    outputPerMillion: dec("20"),
-                    cacheReadPerMillion: dec("0.20")
-                ),
-                contextWindowTokens: 1_048_576,
-                effectiveDateSchedules: historicalRateSchedules["gemini-4-carbon"] ?? [],
-                sourceTier: .bundled
-            ),
-            "gemini-4-hydrogen": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-4-hydrogen",
-                displayName: "Gemini 4 Hydrogen",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("1.50"),
-                    outputPerMillion: dec("7.50"),
-                    cacheReadPerMillion: dec("0.075")
-                ),
-                contextWindowTokens: 1_048_576,
-                sourceTier: .bundled
-            ),
-            "gemini-3.8-flash": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-3.8-flash",
-                displayName: "Gemini 3.8 Flash",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("0.75"),
-                    outputPerMillion: dec("3.75"),
-                    cacheReadPerMillion: dec("0.075")
-                ),
-                contextWindowTokens: 1_048_576,
-                effectiveDateSchedules: bundledFutureRateSchedules["gemini-3.8-flash"] ?? [],
-                sourceTier: .bundled
-            ),
-            "gemini-3.5-flash": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-3.5-flash",
-                displayName: "Gemini 3.5 Flash",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("1.50"),
-                    outputPerMillion: dec("9"),
-                    cacheReadPerMillion: dec("0.15")
-                ),
-                contextWindowTokens: 1_048_576,
-                sourceTier: .bundled
-            ),
-            "gemini-3.5-flash-lite": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-3.5-flash-lite",
-                displayName: "Gemini 3.5 Flash Lite",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("0.30"),
-                    outputPerMillion: dec("2.50"),
-                    cacheReadPerMillion: dec("0.03")
-                ),
-                contextWindowTokens: 1_048_576,
-                sourceTier: .bundled
-            ),
-            "gemini-3.1-pro-preview": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-3.1-pro-preview",
-                displayName: "Gemini 3.1 Pro",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("2"),
-                    outputPerMillion: dec("12"),
-                    cacheReadPerMillion: dec("0.20")
-                ),
-                contextThresholdTokens: 200_000,
-                aboveThreshold: ModelPricingTierRates(
-                    inputPerMillion: dec("4"),
-                    outputPerMillion: dec("18"),
-                    cacheReadPerMillion: dec("0.40")
-                ),
-                contextWindowTokens: 1_048_576,
-                sourceTier: .bundled
-            ),
-            "gemini-3.1-flash-lite": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-3.1-flash-lite",
-                displayName: "Gemini 3.1 Flash Lite",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("0.25"),
-                    outputPerMillion: dec("1.50"),
-                    cacheReadPerMillion: dec("0.025")
-                ),
-                contextWindowTokens: 1_048_576,
-                sourceTier: .bundled
-            ),
-            "gemini-3-flash-preview": ModelPricingEntry(
-                providerID: "google",
-                modelID: "gemini-3-flash-preview",
-                displayName: "Gemini 3 Flash",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("0.50"),
-                    outputPerMillion: dec("3"),
-                    cacheReadPerMillion: dec("0.05")
-                ),
-                contextWindowTokens: 1_048_576,
-                sourceTier: .bundled
-            )
+        let rows: [(provider: String, id: String, name: String, base: ModelPricingTierRates, threshold: Int64?, above: ModelPricingTierRates?, ctx: Int64, schedules: [EffectiveDateRateSchedule])] = [
+            // Google
+            ("google", "gemini-4-neon", "Gemini 4 Neon", rates("3", "15", "0.15"), nil, nil, 1_048_576, []),
+            ("google", "gemini-4-argon", "Gemini 4 Argon", rates("4", "20", "0.20"), nil, nil, 1_048_576, historicalRateSchedules["gemini-4-argon"] ?? []),
+            ("google", "gemini-4-carbon", "Gemini 4 Carbon", rates("4", "20", "0.20"), nil, nil, 1_048_576, historicalRateSchedules["gemini-4-carbon"] ?? []),
+            ("google", "gemini-4-hydrogen", "Gemini 4 Hydrogen", rates("1.50", "7.50", "0.075"), nil, nil, 1_048_576, []),
+            ("google", "gemini-3.8-flash", "Gemini 3.8 Flash", rates("0.75", "3.75", "0.075"), nil, nil, 1_048_576, bundledFutureRateSchedules["gemini-3.8-flash"] ?? []),
+            ("google", "gemini-3.5-flash", "Gemini 3.5 Flash", rates("1.50", "9", "0.15"), nil, nil, 1_048_576, []),
+            ("google", "gemini-3.5-flash-lite", "Gemini 3.5 Flash Lite", rates("0.30", "2.50", "0.03"), nil, nil, 1_048_576, []),
+            ("google", "gemini-3.1-pro-preview", "Gemini 3.1 Pro", rates("2", "12", "0.20"), 200_000, rates("4", "18", "0.40"), 1_048_576, []),
+            ("google", "gemini-3.1-flash-lite", "Gemini 3.1 Flash Lite", rates("0.25", "1.50", "0.025"), nil, nil, 1_048_576, []),
+            ("google", "gemini-3-flash-preview", "Gemini 3 Flash", rates("0.50", "3", "0.05"), nil, nil, 1_048_576, []),
+            // Google Vertex
+            ("google-vertex", "openai/gpt-oss-120b-maas", "GPT-OSS 120B", rates("0.09", "0.36"), nil, nil, 131_072, []),
+            // Anthropic
+            ("anthropic", "claude-haiku-4-5", "Claude Haiku 4.5", rates("1", "5", "0.10", "1.25", "2"), nil, nil, 200_000, []),
+            ("anthropic", "claude-sonnet-4-5", "Claude Sonnet 4.5", rates("3", "15", "0.30", "3.75", "6"), 200_000, rates("6", "22.50", "0.60", "7.50", "12"), 200_000, []),
+            ("anthropic", "claude-opus-4-6", "Claude Opus 4.6", rates("5", "25", "0.50", "6.25", "10"), nil, nil, 1_000_000, []),
+            ("anthropic", "claude-sonnet-4-6", "Claude Sonnet 4.6", rates("3", "15", "0.30", "3.75", "6"), nil, nil, 1_000_000, []),
+            ("anthropic", "claude-opus-5", "Claude Opus 5", rates("5", "25", "0.50", "6.25", "10"), nil, nil, 1_000_000, []),
+            ("anthropic", "claude-sonnet-5", "Claude Sonnet 5", rates("2", "10", "0.20", "2.50", "4"), nil, nil, 1_000_000, []),
+            ("anthropic", "claude-opus-5-5", "Claude Opus 5.5", rates("4", "20", "0.20", "5", "8"), nil, nil, 1_000_000, []),
+            ("anthropic", "claude-sonnet-5-5", "Claude Sonnet 5.5", rates("2", "10", "0.10", "2.50", "4"), nil, nil, 1_000_000, []),
+            // OpenAI
+            ("openai", "gpt-5", "GPT-5", rates("1.25", "10", "0.125"), nil, nil, 400_000, []),
+            ("openai", "gpt-5-mini", "GPT-5 Mini", rates("0.25", "2", "0.025"), nil, nil, 400_000, [])
         ]
 
-        let googleVertexModels: [String: ModelPricingEntry] = [
-            "openai/gpt-oss-120b-maas": ModelPricingEntry(
-                providerID: "google-vertex",
-                modelID: "openai/gpt-oss-120b-maas",
-                displayName: "GPT-OSS 120B",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("0.09"),
-                    outputPerMillion: dec("0.36")
-                ),
-                contextWindowTokens: 131_072,
+        var byProvider: [String: [String: ModelPricingEntry]] = [:]
+        for row in rows {
+            byProvider[row.provider, default: [:]][row.id] = ModelPricingEntry(
+                providerID: row.provider,
+                modelID: row.id,
+                displayName: row.name,
+                baseRates: row.base,
+                contextThresholdTokens: row.threshold,
+                aboveThreshold: row.above,
+                contextWindowTokens: row.ctx,
+                effectiveDateSchedules: row.schedules,
                 sourceTier: .bundled
             )
-        ]
-
-        let anthropicModels: [String: ModelPricingEntry] = [
-            "claude-haiku-4-5": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-haiku-4-5",
-                displayName: "Claude Haiku 4.5",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("1"),
-                    outputPerMillion: dec("5"),
-                    cacheReadPerMillion: dec("0.10"),
-                    cacheWrite5mPerMillion: dec("1.25"),
-                    cacheWrite1hPerMillion: dec("2")
-                ),
-                contextWindowTokens: 200_000,
-                sourceTier: .bundled
-            ),
-            "claude-sonnet-4-5": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-sonnet-4-5",
-                displayName: "Claude Sonnet 4.5",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("3"),
-                    outputPerMillion: dec("15"),
-                    cacheReadPerMillion: dec("0.30"),
-                    cacheWrite5mPerMillion: dec("3.75"),
-                    cacheWrite1hPerMillion: dec("6")
-                ),
-                contextThresholdTokens: 200_000,
-                aboveThreshold: ModelPricingTierRates(
-                    inputPerMillion: dec("6"),
-                    outputPerMillion: dec("22.50"),
-                    cacheReadPerMillion: dec("0.60"),
-                    cacheWrite5mPerMillion: dec("7.50"),
-                    cacheWrite1hPerMillion: dec("12")
-                ),
-                contextWindowTokens: 200_000,
-                sourceTier: .bundled
-            ),
-            "claude-opus-4-6": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-opus-4-6",
-                displayName: "Claude Opus 4.6",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("5"),
-                    outputPerMillion: dec("25"),
-                    cacheReadPerMillion: dec("0.50"),
-                    cacheWrite5mPerMillion: dec("6.25"),
-                    cacheWrite1hPerMillion: dec("10")
-                ),
-                contextWindowTokens: 1_000_000,
-                sourceTier: .bundled
-            ),
-            "claude-sonnet-4-6": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-sonnet-4-6",
-                displayName: "Claude Sonnet 4.6",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("3"),
-                    outputPerMillion: dec("15"),
-                    cacheReadPerMillion: dec("0.30"),
-                    cacheWrite5mPerMillion: dec("3.75"),
-                    cacheWrite1hPerMillion: dec("6")
-                ),
-                contextWindowTokens: 1_000_000,
-                sourceTier: .bundled
-            ),
-            "claude-opus-5": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-opus-5",
-                displayName: "Claude Opus 5",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("5"),
-                    outputPerMillion: dec("25"),
-                    cacheReadPerMillion: dec("0.50"),
-                    cacheWrite5mPerMillion: dec("6.25"),
-                    cacheWrite1hPerMillion: dec("10")
-                ),
-                contextWindowTokens: 1_000_000,
-                sourceTier: .bundled
-            ),
-            "claude-sonnet-5": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-sonnet-5",
-                displayName: "Claude Sonnet 5",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("2"),
-                    outputPerMillion: dec("10"),
-                    cacheReadPerMillion: dec("0.20"),
-                    cacheWrite5mPerMillion: dec("2.50"),
-                    cacheWrite1hPerMillion: dec("4")
-                ),
-                contextWindowTokens: 1_000_000,
-                sourceTier: .bundled
-            ),
-            "claude-opus-5-5": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-opus-5-5",
-                displayName: "Claude Opus 5.5",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("4"),
-                    outputPerMillion: dec("20"),
-                    cacheReadPerMillion: dec("0.20"),
-                    cacheWrite5mPerMillion: dec("5"),
-                    cacheWrite1hPerMillion: dec("8")
-                ),
-                contextWindowTokens: 1_000_000,
-                sourceTier: .bundled
-            ),
-            "claude-sonnet-5-5": ModelPricingEntry(
-                providerID: "anthropic",
-                modelID: "claude-sonnet-5-5",
-                displayName: "Claude Sonnet 5.5",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("2"),
-                    outputPerMillion: dec("10"),
-                    cacheReadPerMillion: dec("0.10"),
-                    cacheWrite5mPerMillion: dec("2.50"),
-                    cacheWrite1hPerMillion: dec("4")
-                ),
-                contextWindowTokens: 1_000_000,
-                sourceTier: .bundled
-            )
-        ]
-
-        let openaiModels: [String: ModelPricingEntry] = [
-            "gpt-5": ModelPricingEntry(
-                providerID: "openai",
-                modelID: "gpt-5",
-                displayName: "GPT-5",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("1.25"),
-                    outputPerMillion: dec("10"),
-                    cacheReadPerMillion: dec("0.125")
-                ),
-                contextWindowTokens: 400_000,
-                sourceTier: .bundled
-            ),
-            "gpt-5-mini": ModelPricingEntry(
-                providerID: "openai",
-                modelID: "gpt-5-mini",
-                displayName: "GPT-5 Mini",
-                baseRates: ModelPricingTierRates(
-                    inputPerMillion: dec("0.25"),
-                    outputPerMillion: dec("2"),
-                    cacheReadPerMillion: dec("0.025")
-                ),
-                contextWindowTokens: 400_000,
-                sourceTier: .bundled
-            )
-        ]
+        }
 
         return PricingCatalog(
             schemaVersion: PricingCatalog.currentSchemaVersion,
             generatedAt: snapshotDate,
             primarySource: .bundled,
-            entriesByProvider: [
-                "google": googleModels,
-                "google-vertex": googleVertexModels,
-                "anthropic": anthropicModels,
-                "openai": openaiModels
-            ]
+            entriesByProvider: byProvider
         )
     }()
+
+    private static func rates(
+        _ input: String, _ output: String, _ cacheRead: String? = nil,
+        _ cacheWrite5m: String? = nil, _ cacheWrite1h: String? = nil
+    ) -> ModelPricingTierRates {
+        ModelPricingTierRates(
+            inputPerMillion: dec(input),
+            outputPerMillion: dec(output),
+            cacheReadPerMillion: cacheRead.map(dec),
+            cacheWrite5mPerMillion: cacheWrite5m.map(dec),
+            cacheWrite1hPerMillion: cacheWrite1h.map(dec)
+        )
+    }
 
     private static func dec(_ literal: String) -> Decimal {
         guard let value = Decimal(string: literal, locale: Locale(identifier: "en_US_POSIX")) else {
