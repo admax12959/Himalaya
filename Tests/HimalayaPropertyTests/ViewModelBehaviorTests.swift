@@ -3538,7 +3538,8 @@ struct ViewModelBehaviorTests {
 
         let l10n = L10n(.en)
         let chips = vm.activeScopeChips(l10n: l10n)
-        #expect(chips.count == 3)
+        // Diagnostic filter is already surfaced by the inline segmented control and must not emit a redundant scope chip.
+        #expect(chips.count == 2)
 
         // 5. Layered Escape: pops detail first, then peels one scope layer per Esc press
         let reqKey = try #require(vm.filteredRequests.first?.turnKey)
