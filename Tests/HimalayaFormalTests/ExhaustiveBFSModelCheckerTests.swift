@@ -3819,6 +3819,9 @@ struct ExhaustiveBFSModelCheckerTests {
             var verifiedStopTimeoutPreservedPID = false
             var verifiedStaleGenRejected = false
             var verifiedStalePIDRejected = false
+            var verifiedReattachFromIdle = false
+            var verifiedReattachInvalidPIDRejected = false
+            var verifiedReattachRejectedOutsideIdle = false
 
             while head < queue.count {
                 let current = queue[head]
@@ -3842,6 +3845,8 @@ struct ExhaustiveBFSModelCheckerTests {
                     .launchFailed(generation: staleGen, message: "stale spawn failed"),
                     .launchTimedOut(generation: activeGen),
                     .launchTimedOut(generation: staleGen),
+                    .reattachManagedProcess(pid: 100, ignitedAt: baseTime),
+                    .reattachManagedProcess(pid: 0, ignitedAt: baseTime),
                     .requestStop(now: withinCoyote),
                     .requestStop(now: afterCoyote),
                     .requestStop(now: backwardSkew),
@@ -3917,8 +3922,39 @@ struct ExhaustiveBFSModelCheckerTests {
                             }
                             return false
                         }()
-                        if !validFromLaunching && !validFromStopping {
+                        let validFromReattach: Bool = {
+                            if current.isIdle,
+                               case .reattachManagedProcess(let pid, _) = event,
+                               pid > 0,
+                               case .running(let nextPID, _) = after,
+                               nextPID == pid,
+                               effects == [.none]
+                            {
+                                return true
+                            }
+                            return false
+                        }()
+                        if !validFromLaunching && !validFromStopping && !validFromReattach {
                             violations += 1
+                        }
+                    }
+
+                    if case .reattachManagedProcess(let pid, _) = event {
+                        if current.isIdle && pid > 0 {
+                            verifiedReattachFromIdle = true
+                            if after != .running(pid: pid, ignitedAt: baseTime) || effects != [.none] {
+                                violations += 1
+                            }
+                        } else if current.isIdle && pid <= 0 {
+                            verifiedReattachInvalidPIDRejected = true
+                            if after != .idle || effects != [.none] {
+                                violations += 1
+                            }
+                        } else {
+                            verifiedReattachRejectedOutsideIdle = true
+                            if after != current.state || effects != [.none] {
+                                violations += 1
+                            }
                         }
                     }
 
@@ -4077,6 +4113,9 @@ struct ExhaustiveBFSModelCheckerTests {
             #expect(verifiedStopTimeoutPreservedPID)
             #expect(verifiedStaleGenRejected)
             #expect(verifiedStalePIDRejected)
+            #expect(verifiedReattachFromIdle)
+            #expect(verifiedReattachInvalidPIDRejected)
+            #expect(verifiedReattachRejectedOutsideIdle)
 
             // Direct continuity check: stopTimedOut / stopFailed preserve exact original ignitedAt
             // and allow immediate retry of Stop without re-arming Coyote Time.

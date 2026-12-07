@@ -416,10 +416,22 @@ private struct SettingsDataAndLogsCardView: View {
 
 // MARK: - Card 04 · App Updates (Constant Single-Line Zero-Jump Status Row, P0-2)
 
+private enum ReleaseNotesSheetPhase: Sendable, Equatable {
+    case hidden
+    case presented
+
+    var isPresented: Bool {
+        get { self == .presented }
+        set { self = newValue ? .presented : .hidden }
+    }
+}
+
 private struct SettingsUpdatesCardView: View {
     @Bindable var preferencesController: AppPreferencesController
     let viewModel: AppUpdateViewModel
     let l10n: L10n
+
+    @State private var releaseNotesSheetPhase: ReleaseNotesSheetPhase = .hidden
 
     private var visibleUpdateError: String? {
         guard !viewModel.isChecking,
@@ -445,7 +457,10 @@ private struct SettingsUpdatesCardView: View {
             ConcentricCard {
                 SettingsUpdateStatusRowView(
                     viewModel: viewModel,
-                    l10n: l10n
+                    l10n: l10n,
+                    onOpenReleaseNotes: {
+                        releaseNotesSheetPhase = .presented
+                    }
                 )
 
                 HimalayaRowDivider()
@@ -488,6 +503,15 @@ private struct SettingsUpdatesCardView: View {
                 .padding(.top, 8)
             }
         }
+        .sheet(isPresented: $releaseNotesSheetPhase.isPresented) {
+            ReleaseNotesSheet(
+                viewModel: viewModel,
+                l10n: l10n,
+                onClose: {
+                    releaseNotesSheetPhase = .hidden
+                }
+            )
+        }
     }
 }
 
@@ -522,6 +546,7 @@ private enum SettingsUpdateRowWidthTier: Equatable, Sendable {
 private struct SettingsUpdateStatusRowView: View {
     let viewModel: AppUpdateViewModel
     let l10n: L10n
+    let onOpenReleaseNotes: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
@@ -698,10 +723,10 @@ private struct SettingsUpdateStatusRowView: View {
                     .smokeLayoutReport(.settingsUpdateAction, using: smokeLayoutProbe)
 
                     HimalayaIconButton(
-                        systemImage: "arrow.up.right.square",
-                        helpText: l10n.openReleaseNotes
+                        systemImage: "doc.text",
+                        helpText: l10n.releaseNotesTitle
                     ) {
-                        viewModel.openReleasePage()
+                        onOpenReleaseNotes()
                     }
                 }
                 .fixedSize(horizontal: true, vertical: false)

@@ -122,9 +122,7 @@ public struct ProxyHubExternalCard: View {
                     isExpanded: isAdvancedExpanded,
                     isDark: isDark
                 ) {
-                    withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-                        isAdvancedExpanded.toggle()
-                    }
+                    isAdvancedExpanded.toggle()
                 }
 
                 if isAdvancedExpanded {
@@ -827,9 +825,7 @@ private struct ExternalPortModeRowView: View {
                 let onSelect: @MainActor @Sendable (ProxyPortMode) -> Void = { mode in
                     guard !isDisabled, viewModel.portMode != mode else { return }
                     HimalayaHaptics.snap()
-                    withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
-                        viewModel.portMode = mode
-                    }
+                    viewModel.portMode = mode
                 }
 
                 VStack(alignment: .leading, spacing: 8) {

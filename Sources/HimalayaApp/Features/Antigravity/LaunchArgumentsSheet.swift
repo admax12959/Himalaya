@@ -338,8 +338,6 @@ public struct LaunchArgumentsSheet: View {
     @Environment(\.himalayaTheme) private var theme
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
-    @Namespace private var tabIndicatorNamespace
-
     @State private var activeTab: LaunchParametersTab = .routing
     @State private var draft: LaunchParametersDraft
     @State private var compiledNoProxy: NoProxyCompiledState
@@ -441,6 +439,14 @@ public struct LaunchArgumentsSheet: View {
             cancelTitle: isEditable ? l10n.cancel : l10n.close,
             closeHelpText: l10n.close,
             onClose: onClose,
+            subheader: {
+                sheetSubheader(
+                    isDark: isDark,
+                    isDirty: isDirty,
+                    hasRoutingError: hasRoutingError,
+                    hasRuntimeError: hasRuntimeError
+                )
+            },
             leadingFooter: {
                 if onResetDefaults != nil {
                     HimalayaDestructiveButton(
@@ -467,14 +473,7 @@ public struct LaunchArgumentsSheet: View {
                 }
             }
         ) {
-            VStack(alignment: .leading, spacing: 24) {
-                sheetSubheader(
-                    isDark: isDark,
-                    isDirty: isDirty,
-                    hasRoutingError: hasRoutingError,
-                    hasRuntimeError: hasRuntimeError
-                )
-
+            VStack(alignment: .leading, spacing: 20) {
                 switch activeTab {
                 case .routing:
                     routingTabContent(
@@ -498,28 +497,16 @@ public struct LaunchArgumentsSheet: View {
             }
             .padding(.horizontal, 4)
             .padding(.bottom, 6)
-            .background(alignment: .top) {
-                if activeTab == .routing {
-                    RadialGradient(
-                        colors: [
-                            theme.accent.opacity(isDark ? 0.075 : 0.045),
-                            Color.clear
-                        ],
-                        center: UnitPoint(x: 0.5, y: 0.0),
-                        startRadius: 8,
-                        endRadius: 240
-                    )
-                    .frame(height: 180)
-                    .allowsHitTesting(false)
-                }
-            }
+        }
+        .onChange(of: activeTab) { _, _ in
+            flushRawNoProxyIfPending()
         }
         .onDisappear {
             applyNoProxyEditorEffects(noProxyEditorMachine.transition(.disappear))
         }
     }
 
-    // MARK: - Quiet Subheader (Endpoint Whisper + Underline Tab Navigation)
+    // MARK: - Pinned Subheader (Standard Segmented Control + Endpoint Whisper)
 
     @ViewBuilder
     private func sheetSubheader(
@@ -534,31 +521,18 @@ public struct LaunchArgumentsSheet: View {
         case .externalProxy:
             "socks5://\(baseConfig.formattedHostForURL):\(baseConfig.effectiveSocksPort)"
         }
-        let currentTab = activeTab
-        let indicatorNamespace = tabIndicatorNamespace
-        let onSelectTab: @MainActor @Sendable (LaunchParametersTab) -> Void = { newTab in
-            guard activeTab != newTab else { return }
-            flushRawNoProxyIfPending()
-            HimalayaHaptics.snap()
-            withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
-                activeTab = newTab
-            }
-        }
-        let tabItems: [(tab: LaunchParametersTab, title: String, hasIssue: Bool)] = [
-            (.routing, l10n.agParamsTabRouting, hasRoutingError),
-            (.runtime, l10n.agParamsTabRuntime, hasRuntimeError),
-            (.effectiveCommands, l10n.agParamsTabCommand, false)
+        let tabOptions: [HimalayaSegmentedOption<LaunchParametersTab>] = [
+            HimalayaSegmentedOption(.routing, title: hasRoutingError ? "\(l10n.agParamsTabRouting) !" : l10n.agParamsTabRouting),
+            HimalayaSegmentedOption(.runtime, title: hasRuntimeError ? "\(l10n.agParamsTabRuntime) !" : l10n.agParamsTabRuntime),
+            HimalayaSegmentedOption(.effectiveCommands, title: l10n.agParamsTabCommand)
         ]
 
         HStack(alignment: .center, spacing: 12) {
-            HStack(spacing: 8) {
-                Text(verbatim: endpointText)
-                    .font(.system(size: 11.5, weight: .regular, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-                    .lineLimit(1)
-                    .truncationMode(.middle)
+            HimalayaSegmentedControl(options: tabOptions, selection: $activeTab)
 
+            Spacer(minLength: 12)
+
+            HStack(spacing: 8) {
                 if isDirty {
                     HStack(spacing: 5) {
                         Circle()
@@ -571,25 +545,15 @@ public struct LaunchArgumentsSheet: View {
                             .lineLimit(1)
                     }
                 }
-            }
 
-            Spacer(minLength: 12)
-
-            HStack(spacing: 22) {
-                ForEach(tabItems, id: \.tab) { @Sendable item in
-                    SpatialUnderlineTabButton(
-                        tab: item.tab,
-                        title: item.title,
-                        isSelected: currentTab == item.tab,
-                        hasIssue: item.hasIssue,
-                        isDark: isDark,
-                        namespace: indicatorNamespace,
-                        onSelect: onSelectTab
-                    )
-                }
+                Text(verbatim: endpointText)
+                    .font(.system(size: 11.5, weight: .regular, design: .monospaced))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .lineLimit(1)
+                    .truncationMode(.middle)
             }
         }
-        .padding(.bottom, 2)
     }
 
     // MARK: - Tab 1: Routing (Airy, Zero Nested Cards, Strictly Isolated Subviews)
@@ -729,9 +693,7 @@ public struct LaunchArgumentsSheet: View {
             ) {
                 flushRawNoProxyIfPending()
                 HimalayaHaptics.snap()
-                withAnimation(HimalayaMotion.standard(reduceMotion: reduceMotion)) {
-                    activeTab = .effectiveCommands
-                }
+                activeTab = .effectiveCommands
             }
         }
     }
@@ -1613,10 +1575,8 @@ private struct LiveRouteWhisperView: View {
     var body: some View {
         let verdict = evaluateVerdict()
         let activeSample = probeHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
-        let barShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        let barFill = isDark
-            ? Color.white.opacity(0.036)
-            : Color.black.opacity(0.028)
+        let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let barFill = HimalayaColor.cardSurface(isDark)
         let dotColor: Color = switch verdict.tone {
         case .neutral:
             HimalayaColor.textTertiary(isDark)
@@ -1671,9 +1631,7 @@ private struct LiveRouteWhisperView: View {
                     barShape.strokeBorder(
                         isFocused
                             ? theme.accent.opacity(0.45)
-                            : (increasedContrast
-                                ? HimalayaColor.borderSubtle(isDark, increasedContrast: true)
-                                : Color.clear),
+                            : HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                         lineWidth: 1
                     )
                     HimalayaFocusRing(shape: barShape, isVisible: isFocused)
@@ -1754,10 +1712,8 @@ private struct CopyableCommandBlockView: View {
     @State private var copyResetTask: Task<Void, Never>?
 
     var body: some View {
-        let codeShape = RoundedRectangle(cornerRadius: 14, style: .continuous)
-        let tonalFill = isDark
-            ? Color.white.opacity(0.036)
-            : Color.black.opacity(0.028)
+        let codeShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
+        let tonalFill = HimalayaColor.cardSurface(isDark)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1790,9 +1746,7 @@ private struct CopyableCommandBlockView: View {
             .background(tonalFill, in: codeShape)
             .overlay(
                 codeShape.strokeBorder(
-                    increasedContrast
-                        ? HimalayaColor.borderSubtle(isDark, increasedContrast: true)
-                        : Color.clear,
+                    HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                     lineWidth: 1
                 )
             )
@@ -2064,97 +2018,7 @@ private struct AdvancedOverridesSection: View {
     }
 }
 
-// MARK: - Spatial Minimalist Subviews (DisplayLink-Safe, Focus-Ring Paired)
-
-private struct SpatialUnderlineTabButton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    let tab: LaunchParametersTab
-    let title: String
-    let isSelected: Bool
-    let hasIssue: Bool
-    let isDark: Bool
-    let namespace: Namespace.ID
-    let onSelect: @MainActor @Sendable (LaunchParametersTab) -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
-
-    nonisolated init(
-        tab: LaunchParametersTab,
-        title: String,
-        isSelected: Bool,
-        hasIssue: Bool,
-        isDark: Bool,
-        namespace: Namespace.ID,
-        onSelect: @escaping @MainActor @Sendable (LaunchParametersTab) -> Void
-    ) {
-        self.tab = tab
-        self.title = title
-        self.isSelected = isSelected
-        self.hasIssue = hasIssue
-        self.isDark = isDark
-        self.namespace = namespace
-        self.onSelect = onSelect
-    }
-
-    var body: some View {
-        let focusShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-
-        Button {
-            onSelect(tab)
-        } label: {
-            VStack(spacing: 6) {
-                HStack(spacing: 4) {
-                    Text(title)
-                        .font(.system(size: 12.5, weight: isSelected ? .semibold : .medium))
-                        .foregroundStyle(
-                            (isSelected || isHovered)
-                                ? HimalayaColor.textPrimary(isDark)
-                                : HimalayaColor.textSecondary(isDark)
-                        )
-                        .fixedSize(horizontal: true, vertical: false)
-
-                    if hasIssue {
-                        Circle()
-                            .fill(HimalayaColor.statusRed(isDark))
-                            .frame(width: 5, height: 5)
-                            .accessibilityHidden(true)
-                    }
-                }
-
-                ZStack {
-                    Color.clear.frame(height: 1.5)
-                    if isSelected {
-                        Capsule(style: .circular)
-                            .fill(HimalayaColor.textPrimary(isDark))
-                            .frame(height: 1.5)
-                            .matchedGeometryEffect(id: "spatialLaunchTabUnderline", in: namespace)
-                    }
-                }
-            }
-            .padding(.horizontal, 4)
-            .padding(.top, 4)
-            .overlay(
-                HimalayaFocusRing(shape: focusShape, isVisible: isKeyboardFocused)
-            )
-            .frame(minHeight: 32)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .accessibilityAddTraits(isSelected ? .isSelected : [])
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
-    }
-}
+// MARK: - Clean Surface Subviews (DisplayLink-Safe, Focus-Ring Paired)
 
 private struct SpatialStrategyModeCard: View {
     @Environment(\.himalayaTheme) private var theme
@@ -2173,25 +2037,23 @@ private struct SpatialStrategyModeCard: View {
     @FocusState private var isFocused: Bool
 
     var body: some View {
-        let cardShape = RoundedRectangle(cornerRadius: 16, style: .continuous)
+        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
         let effectiveHovered = isHovered && !isDisabled
-        let inactiveFill = isDark
-            ? Color.white.opacity(effectiveHovered ? 0.048 : 0.026)
-            : Color.black.opacity(effectiveHovered ? 0.042 : 0.022)
-        let activeBaseFill = theme.accent.opacity(isDark ? 0.095 : 0.055)
-        let auraColor = theme.accent.opacity(isDark ? 0.17 : 0.13)
+        let inactiveFill = effectiveHovered
+            ? HimalayaColor.controlSurfaceHover(isDark)
+            : HimalayaColor.cardSurface(isDark)
+        let activeBaseFill = theme.accent.opacity(isDark ? 0.14 : 0.08)
         let borderColor: Color = if isActive {
-            theme.accent.opacity(increasedContrast ? 0.70 : 0.44)
+            theme.accent.opacity(increasedContrast ? 0.72 : 0.45)
         } else {
-            HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
-                .opacity(increasedContrast ? 1.0 : 0.72)
+            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
         }
 
         Button(action: action) {
-            VStack(alignment: .leading, spacing: 7) {
+            VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(title)
-                        .font(.system(size: 13.5, weight: .medium))
+                        .font(.system(size: 13.5, weight: .semibold))
                         .foregroundStyle(HimalayaColor.textPrimary(isDark))
                         .lineLimit(1)
 
@@ -2209,24 +2071,10 @@ private struct SpatialStrategyModeCard: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 16)
+            .padding(.horizontal, 16)
+            .padding(.vertical, 14)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(
-                ZStack {
-                    cardShape.fill(isActive ? activeBaseFill : inactiveFill)
-                    if isActive {
-                        cardShape.fill(
-                            RadialGradient(
-                                colors: [auraColor, Color.clear],
-                                center: UnitPoint(x: 0.18, y: 0.0),
-                                startRadius: 6,
-                                endRadius: 165
-                            )
-                        )
-                    }
-                }
-            )
+            .background(isActive ? activeBaseFill : inactiveFill, in: cardShape)
             .overlay(
                 ZStack {
                     cardShape.strokeBorder(borderColor, lineWidth: 1)
@@ -2290,15 +2138,20 @@ private struct BypassRuleTokenChip: View {
     var body: some View {
         let capsule = Capsule(style: .circular)
         let fill: Color = if isLoopback {
-            isDark
-                ? Color.white.opacity(isHovered ? 0.095 : 0.055)
-                : Color.black.opacity(isHovered ? 0.075 : 0.042)
+            isHovered
+                ? HimalayaColor.controlSurfaceHover(isDark)
+                : HimalayaColor.controlSurface(isDark)
         } else {
             theme.accent.opacity(
                 isDark
-                    ? (isHovered ? 0.19 : 0.125)
-                    : (isHovered ? 0.135 : 0.085)
+                    ? (isHovered ? 0.19 : 0.13)
+                    : (isHovered ? 0.14 : 0.09)
             )
+        }
+        let borderColor: Color = if isLoopback {
+            HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
+        } else {
+            theme.accent.opacity(increasedContrast ? 0.50 : 0.24)
         }
 
         HStack(spacing: 6) {
@@ -2342,12 +2195,7 @@ private struct BypassRuleTokenChip: View {
         .frame(height: 27)
         .background(fill, in: capsule)
         .overlay(
-            capsule.strokeBorder(
-                increasedContrast
-                    ? HimalayaColor.borderSubtle(isDark, increasedContrast: true)
-                    : Color.clear,
-                lineWidth: 1
-            )
+            capsule.strokeBorder(borderColor, lineWidth: 1)
         )
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .onHover { hovering in
@@ -2373,9 +2221,9 @@ private struct OverflowRulesPillButton: View {
     var body: some View {
         let capsule = Capsule(style: .circular)
         let effectiveHovered = isHovered && isEditable
-        let fill = isDark
-            ? Color.white.opacity(effectiveHovered ? 0.11 : 0.065)
-            : Color.black.opacity(effectiveHovered ? 0.085 : 0.05)
+        let fill = effectiveHovered
+            ? HimalayaColor.controlSurfaceHover(isDark)
+            : HimalayaColor.controlSurface(isDark)
 
         Button(action: action) {
             Text(title)
@@ -2389,9 +2237,7 @@ private struct OverflowRulesPillButton: View {
                 .overlay(
                     ZStack {
                         capsule.strokeBorder(
-                            increasedContrast
-                                ? HimalayaColor.borderSubtle(isDark, increasedContrast: true)
-                                : Color.clear,
+                            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
                             lineWidth: 1
                         )
                         HimalayaFocusRing(shape: capsule, isVisible: isKeyboardFocused)
@@ -2427,7 +2273,7 @@ private struct RawNoProxyEditorBox: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let fill = isDark ? Color.white.opacity(0.036) : Color.black.opacity(0.028)
+        let fill = HimalayaColor.inputSurface(isDark)
         let strokeColor: Color = if hasError {
             HimalayaColor.statusRed(isDark).opacity(0.75)
         } else if isFocused {
@@ -2630,9 +2476,9 @@ private struct AdvancedOverridesDisclosureRow: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let bgFill = isDark
-            ? Color.white.opacity(isHovered ? 0.055 : 0.03)
-            : Color.black.opacity(isHovered ? 0.045 : 0.024)
+        let bgFill = isHovered
+            ? HimalayaColor.controlSurfaceHover(isDark)
+            : HimalayaColor.cardSurface(isDark)
 
         Button(action: action) {
             HStack(spacing: 10) {
@@ -2670,9 +2516,7 @@ private struct AdvancedOverridesDisclosureRow: View {
             .overlay(
                 ZStack {
                     shape.strokeBorder(
-                        increasedContrast
-                            ? HimalayaColor.borderSubtle(isDark, increasedContrast: true)
-                            : Color.clear,
+                        HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                         lineWidth: 1
                     )
                     HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
@@ -2761,9 +2605,9 @@ private struct QuickAppFlagChip: View {
         let increasedContrast = colorSchemeContrast == .increased
         let shape = Capsule(style: .circular)
         let effectiveHovered = isHovered && !isAdded
-        let fill = isDark
-            ? Color.white.opacity(effectiveHovered ? 0.095 : 0.055)
-            : Color.black.opacity(effectiveHovered ? 0.075 : 0.042)
+        let fill = effectiveHovered
+            ? HimalayaColor.controlSurfaceHover(isDark)
+            : HimalayaColor.controlSurface(isDark)
 
         Button {
             HimalayaHaptics.tap()
@@ -2778,9 +2622,7 @@ private struct QuickAppFlagChip: View {
                 .overlay(
                     ZStack {
                         shape.strokeBorder(
-                            increasedContrast
-                                ? HimalayaColor.borderControl(isDark, increasedContrast: true)
-                                : Color.clear,
+                            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
                             lineWidth: 1
                         )
                         HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
@@ -2826,7 +2668,7 @@ private struct RemovableKeyValueRow: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let fill = isDark ? Color.white.opacity(0.036) : Color.black.opacity(0.028)
+        let fill = HimalayaColor.cardSurface(isDark)
 
         HStack(spacing: 8) {
             Text(verbatim: text)
@@ -2848,9 +2690,7 @@ private struct RemovableKeyValueRow: View {
         .background(fill, in: shape)
         .overlay(
             shape.strokeBorder(
-                increasedContrast
-                    ? HimalayaColor.borderSubtle(isDark, increasedContrast: true)
-                    : Color.clear,
+                HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
                 lineWidth: 1
             )
         )

@@ -867,3 +867,278 @@ public struct AppUpdateMachine: Sendable, Equatable, Hashable {
         }
     }
 }
+
+// MARK: - In-App Release Notes Feed Model, Parser & Explicit FSM
+
+/// Single published release entry displayed in the in-app Release Notes viewer.
+public struct ReleaseNoteEntry: Codable, Sendable, Equatable, Hashable, Identifiable {
+    public let tagName: String
+    public let version: AppSemanticVersion
+    public let title: String
+    public let notes: String
+    public let htmlURL: URL
+    public let publishedAt: String?
+    public let isPrerelease: Bool
+
+    public var id: String { tagName }
+
+    public init(
+        tagName: String,
+        version: AppSemanticVersion,
+        title: String,
+        notes: String,
+        htmlURL: URL,
+        publishedAt: String? = nil,
+        isPrerelease: Bool = false
+    ) {
+        self.tagName = tagName
+        self.version = version
+        self.title = title
+        self.notes = notes
+        self.htmlURL = htmlURL
+        self.publishedAt = publishedAt
+        self.isPrerelease = isPrerelease
+    }
+
+    public init(from release: GitHubReleaseInfo) {
+        self.init(
+            tagName: release.tagName,
+            version: release.version,
+            title: release.title,
+            notes: release.notes,
+            htmlURL: release.htmlURL,
+            publishedAt: release.publishedAt,
+            isPrerelease: release.version.prerelease != nil
+        )
+    }
+
+    /// Compact ISO date prefix (`YYYY-MM-DD`) extracted without ICU formatters.
+    public var publishedDayLabel: String? {
+        guard let publishedAt, publishedAt.count >= 10 else { return nil }
+        let prefix = String(publishedAt.prefix(10))
+        let parts = prefix.split(separator: "-")
+        guard parts.count == 3, parts[0].count == 4, parts[1].count == 2, parts[2].count == 2 else {
+            return nil
+        }
+        return prefix
+    }
+}
+
+/// Structured line extracted from GitHub Release markdown notes for crisp native display.
+public struct ReleaseNoteLine: Sendable, Equatable, Hashable, Identifiable {
+    public enum Kind: Sendable, Equatable, Hashable {
+        case sectionHeading
+        case bullet
+        case paragraph
+    }
+
+    public let id: String
+    public let kind: Kind
+    public let text: String
+
+    public init(id: String, kind: Kind, text: String) {
+        self.id = id
+        self.kind = kind
+        self.text = text
+    }
+}
+
+/// Pure, zero-ICU parser that extracts user-facing release highlights from GitHub Release markdown
+/// while stripping boilerplate checksum, quarantine-clearance, and metadata-table blocks.
+public enum ReleaseNoteSectionParser {
+    private static let skippedHeadingKeywords: [String] = [
+        "sha-256",
+        "checksum",
+        "隔离放行",
+        "quarantine",
+        "验证门禁",
+        "verification gate"
+    ]
+
+    public static func extractDisplayLines(from rawNotes: String) -> [ReleaseNoteLine] {
+        let normalized = rawNotes.replacingOccurrences(of: "\r\n", with: "\n")
+        let rawLines = normalized.split(separator: "\n", omittingEmptySubsequences: false).map(String.init)
+
+        var results: [ReleaseNoteLine] = []
+        var skippingBoilerplateSection = false
+        var insideCodeFence = false
+        var index = 0
+
+        for line in rawLines {
+            let trimmed = line.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.hasPrefix("```") {
+                insideCodeFence.toggle()
+                continue
+            }
+            if insideCodeFence || trimmed.isEmpty || trimmed == "---" || trimmed == "***" {
+                continue
+            }
+            // Skip GitHub markdown metadata tables (`| Item | Value |`)
+            if trimmed.hasPrefix("|") && trimmed.hasSuffix("|") {
+                continue
+            }
+
+            if trimmed.hasPrefix("#") {
+                let heading = stripHeadingPrefix(trimmed)
+                let lower = heading.lowercased()
+                if skippedHeadingKeywords.contains(where: { lower.contains($0) }) {
+                    skippingBoilerplateSection = true
+                    continue
+                }
+                skippingBoilerplateSection = false
+                // Skip redundant top-level version banner (`## Himalaya v0.11.1`) or wrapper heading (`### 更新内容 / What's New`)
+                if lower.hasPrefix("himalaya v") || lower.contains("what's new") || lower.contains("更新内容") {
+                    continue
+                }
+                if !heading.isEmpty {
+                    results.append(ReleaseNoteLine(id: "h-\(index)", kind: .sectionHeading, text: cleanInlineMarkdown(heading)))
+                    index += 1
+                }
+                continue
+            }
+
+            guard !skippingBoilerplateSection else { continue }
+            if trimmed.hasPrefix(">") {
+                continue
+            }
+
+            if trimmed.hasPrefix("- ") || trimmed.hasPrefix("* ") {
+                let body = cleanInlineMarkdown(String(trimmed.dropFirst(2)))
+                if !body.isEmpty {
+                    results.append(ReleaseNoteLine(id: "b-\(index)", kind: .bullet, text: body))
+                    index += 1
+                }
+            } else {
+                let body = cleanInlineMarkdown(trimmed)
+                if !body.isEmpty {
+                    results.append(ReleaseNoteLine(id: "p-\(index)", kind: .paragraph, text: body))
+                    index += 1
+                }
+            }
+        }
+
+        return results
+    }
+
+    private static func stripHeadingPrefix(_ line: String) -> String {
+        var cursor = line[...]
+        while cursor.first == "#" {
+            cursor = cursor.dropFirst()
+        }
+        return cursor.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private static func cleanInlineMarkdown(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "**", with: "")
+            .replacingOccurrences(of: "__", with: "")
+            .replacingOccurrences(of: "`", with: "")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+}
+
+/// Explicit total finite state machine for the in-app Release Notes sheet.
+/// Guarantees monotonic generation linearizability, user-exposed cancellation liveness,
+/// and last-known-good preservation on offline/network failures.
+public struct ReleaseNotesFeedMachine: Sendable, Equatable, Hashable {
+    public enum State: Sendable, Equatable, Hashable {
+        case idle
+        case loading(generation: UInt64)
+        case loaded(generation: UInt64, entries: [ReleaseNoteEntry], fetchedAt: Date)
+        case failed(generation: UInt64, message: String, fallbackEntries: [ReleaseNoteEntry])
+
+        public var isLoading: Bool {
+            if case .loading = self { return true }
+            return false
+        }
+
+        public var activeGeneration: UInt64 {
+            switch self {
+            case .idle:
+                return 0
+            case .loading(let gen), .loaded(let gen, _, _), .failed(let gen, _, _):
+                return gen
+            }
+        }
+
+        public var entries: [ReleaseNoteEntry] {
+            switch self {
+            case .loaded(_, let entries, _):
+                return entries
+            case .failed(_, _, let fallback):
+                return fallback
+            case .idle, .loading:
+                return []
+            }
+        }
+
+        public var errorMessage: String? {
+            if case .failed(_, let message, _) = self {
+                return message
+            }
+            return nil
+        }
+    }
+
+    public enum Event: Sendable, Equatable, Hashable {
+        case requestLoad
+        case loadSucceeded(generation: UInt64, entries: [ReleaseNoteEntry], fetchedAt: Date)
+        case loadFailed(generation: UInt64, message: String, fallbackEntries: [ReleaseNoteEntry])
+        case cancel(fallbackEntries: [ReleaseNoteEntry], fetchedAt: Date?)
+    }
+
+    public enum Effect: Sendable, Equatable, Hashable {
+        case none
+        case fetch(generation: UInt64)
+        case cancelFetch
+    }
+
+    public private(set) var state: State
+    public private(set) var nextGeneration: UInt64
+
+    public init(initialState: State = .idle, nextGeneration: UInt64 = 1) {
+        self.state = initialState
+        self.nextGeneration = nextGeneration == 0 ? 1 : nextGeneration
+    }
+
+    @discardableResult
+    public mutating func transition(_ event: Event) -> Effect {
+        switch event {
+        case .requestLoad:
+            let gen = allocateGeneration()
+            state = .loading(generation: gen)
+            return .fetch(generation: gen)
+
+        case .loadSucceeded(let generation, let entries, let fetchedAt):
+            guard case .loading(let activeGen) = state, activeGen == generation else {
+                return .none
+            }
+            state = .loaded(generation: generation, entries: entries, fetchedAt: fetchedAt)
+            return .none
+
+        case .loadFailed(let generation, let message, let fallbackEntries):
+            guard case .loading(let activeGen) = state, activeGen == generation else {
+                return .none
+            }
+            state = .failed(generation: generation, message: message, fallbackEntries: fallbackEntries)
+            return .none
+
+        case .cancel(let fallbackEntries, let fetchedAt):
+            guard case .loading(let activeGen) = state else {
+                return .none
+            }
+            if !fallbackEntries.isEmpty, let fetchedAt {
+                state = .loaded(generation: activeGen, entries: fallbackEntries, fetchedAt: fetchedAt)
+            } else {
+                state = .idle
+            }
+            return .cancelFetch
+        }
+    }
+
+    private mutating func allocateGeneration() -> UInt64 {
+        let allocated = nextGeneration == 0 ? 1 : nextGeneration
+        nextGeneration = allocated == UInt64.max ? 1 : (allocated + 1)
+        return allocated
+    }
+}

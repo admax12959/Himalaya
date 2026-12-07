@@ -230,37 +230,83 @@ internal struct UsageSessionDetailPageView: View {
         }
     }
 
-    // MARK: - Card 3: 220pt Interactive Context Growth Chart + Actor Chips
+    // MARK: - Card 3: 220pt Interactive Context Growth Chart + Convergent Actor Chips
 
     private func contextGrowthCard(isDark: Bool) -> some View {
         let chips = snapshot.actorChips, selectActor = onSelectActor, accent = theme.accent
+        let partitioned = UsageSessionActorChipPartition.partition(chips)
+        let visibleChips = partitioned.visible
+        let overflowChips = partitioned.overflow
+        let moreTitle = overflowChips.isEmpty ? "" : l10n.usageSessionDetailMoreActors(overflowChips.count)
+
         return sectionCard(l10n.usageSessionSheetContextGrowthTitle) {
             VStack(alignment: .leading, spacing: 12) {
                 if chips.count > 2 {
-                    HimalayaScrollView(.horizontal, indicators: .hidden) {
-                        HStack(spacing: 6) {
-                            ForEach(chips) { @Sendable chip in
-                                UsageAtelierInteractiveButton(
-                                    shape: Capsule(style: .continuous), visualHeight: 28, horizontalPadding: 10, haptic: .snap, isSelected: chip.isSelected,
-                                    background: { chip.isSelected ? accent.opacity(isDark ? 0.24 : 0.16) : ($0 ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.inputSurface(isDark)) },
-                                    border: { _ in chip.isSelected ? accent.opacity(0.65) : HimalayaColor.borderSubtle(isDark) },
-                                    action: { selectActor(chip.actorID) }
-                                ) { _ in
-                                    HStack(spacing: 5) {
-                                        Text(verbatim: chip.label).font(.system(size: 11.5, weight: chip.isSelected ? .semibold : .medium))
-                                            .foregroundStyle(chip.isSelected ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark)).lineLimit(1)
+                    HStack(spacing: 6) {
+                        HimalayaScrollView(.horizontal, indicators: .hidden) {
+                            HStack(spacing: 6) {
+                                ForEach(visibleChips) { @Sendable chip in
+                                    UsageAtelierInteractiveButton(
+                                        shape: Capsule(style: .continuous), visualHeight: 28, horizontalPadding: 10, haptic: .snap, isSelected: chip.isSelected,
+                                        background: { chip.isSelected ? accent.opacity(isDark ? 0.24 : 0.16) : ($0 ? HimalayaColor.hoverNeutral(isDark) : HimalayaColor.inputSurface(isDark)) },
+                                        border: { _ in chip.isSelected ? accent.opacity(0.65) : HimalayaColor.borderSubtle(isDark) },
+                                        action: { selectActor(chip.actorID) }
+                                    ) { _ in
+                                        HStack(spacing: 5) {
+                                            Text(verbatim: chip.label).font(.system(size: 11.5, weight: chip.isSelected ? .semibold : .medium))
+                                                .foregroundStyle(chip.isSelected ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark)).lineLimit(1)
+                                            if let cost = chip.costText {
+                                                Text(verbatim: cost).font(.system(size: 10.5)).monospacedDigit()
+                                                    .foregroundStyle(HimalayaColor.textTertiary(isDark)).lineLimit(1)
+                                            }
+                                        }
+                                    }
+                                    .accessibilityLabel(chip.label)
+                                }
+                            }
+                            .padding(.vertical, 2)
+                        }
+                        .frame(height: 36)
+
+                        if !overflowChips.isEmpty {
+                            let pillShape = Capsule(style: .continuous)
+                            Menu {
+                                ForEach(overflowChips) { @Sendable chip in
+                                    Button {
+                                        HimalayaHaptics.snap()
+                                        selectActor(chip.actorID)
+                                    } label: {
                                         if let cost = chip.costText {
-                                            Text(verbatim: cost).font(.system(size: 10.5)).monospacedDigit()
-                                                .foregroundStyle(HimalayaColor.textTertiary(isDark)).lineLimit(1)
+                                            Text(verbatim: "\(chip.label) · \(cost)")
+                                        } else {
+                                            Text(verbatim: chip.label)
                                         }
                                     }
                                 }
-                                .accessibilityLabel(chip.label)
+                            } label: {
+                                HStack(spacing: 4) {
+                                    Text(verbatim: moreTitle)
+                                        .font(.system(size: 11.5, weight: .medium))
+                                        .monospacedDigit()
+                                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                        .lineLimit(1)
+                                    HimalayaIcon("chevron.down", size: 9)
+                                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                                        .accessibilityHidden(true)
+                                }
+                                .padding(.horizontal, 10)
+                                .frame(height: 28)
+                                .background(HimalayaColor.controlSurface(isDark), in: pillShape)
+                                .overlay(pillShape.strokeBorder(HimalayaColor.borderControl(isDark), lineWidth: 1))
                             }
+                            .menuStyle(.button)
+                            .menuIndicator(.hidden)
+                            .buttonStyle(HimalayaPressButtonStyle())
+                            .fixedSize(horizontal: true, vertical: false)
+                            .help(moreTitle)
+                            .accessibilityLabel(moreTitle)
                         }
-                        .padding(.vertical, 2)
                     }
-                    .frame(height: 36)
                 }
 
                 UsageSessionContextGrowthChartView(
@@ -829,5 +875,35 @@ private struct UsageContextDotsShape: Shape {
             path.addEllipse(in: CGRect(x: round(rect.minX + inset + pt.nx * plotW) - r, y: round(rect.minY + inset + (1.0 - pt.ny) * plotH) - r, width: d, height: d))
         }
         return path
+    }
+}
+
+internal struct UsageSessionActorChipPartition: Sendable, Equatable {
+    let visible: [UsageSessionActorChipSnapshot]
+    let overflow: [UsageSessionActorChipSnapshot]
+
+    /// Partitions `[All, Main, subagent_1, subagent_2, ...]` so the primary bar shows at most
+    /// `2 + maxInlineSubagents` chips (`All` + `Main` + Top N highest-cost subagents).
+    /// When the active selection falls in the overflow tail, it is dynamically promoted into the
+    /// last visible slot so the active filter always stays visible.
+    nonisolated static func partition(
+        _ chips: [UsageSessionActorChipSnapshot],
+        maxInlineSubagents: Int = 4
+    ) -> UsageSessionActorChipPartition {
+        let baseLimit = 2 + max(0, maxInlineSubagents)
+        guard chips.count > baseLimit else {
+            return UsageSessionActorChipPartition(visible: chips, overflow: [])
+        }
+        var visible = Array(chips.prefix(baseLimit))
+        var overflow = Array(chips.dropFirst(baseLimit))
+        if let selectedOverflowIndex = overflow.firstIndex(where: \.isSelected),
+           maxInlineSubagents > 0
+        {
+            let promoted = overflow.remove(at: selectedOverflowIndex)
+            let displaced = visible.removeLast()
+            visible.append(promoted)
+            overflow.insert(displaced, at: 0)
+        }
+        return UsageSessionActorChipPartition(visible: visible, overflow: overflow)
     }
 }

@@ -25,6 +25,10 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("proxy-sentinel-history.json", isDirectory: false)
     }
 
+    public var managedSessionsURL: URL {
+        rootURL.appendingPathComponent("managed-sessions.json", isDirectory: false)
+    }
+
     public var logsDirectoryURL: URL {
         rootURL.appendingPathComponent("logs", isDirectory: true)
     }

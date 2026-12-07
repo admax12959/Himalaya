@@ -556,7 +556,46 @@ internal struct UsageQuietTimeRangeStrip: View {
     }
 }
 
-// MARK: - Pessimistic Custom Date Popover Card (Strictly Bound to `UsageCustomDateDraftMachine`)
+// MARK: - Pessimistic Custom Date Popover Card (Native Graphical Calendar + `UsageCustomDateDraftMachine`)
+
+private enum CustomDateCalendarField: Sendable, Equatable {
+    case start
+    case end
+}
+
+internal enum UsageCustomDateCalendarHelper {
+    nonisolated static func parseDay(_ raw: String, calendar: Calendar = .current) -> Date? {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parts = trimmed.split(separator: "-", omittingEmptySubsequences: false)
+        guard parts.count == 3,
+              parts[0].count == 4, parts[1].count == 2, parts[2].count == 2,
+              let year = Int(parts[0]),
+              let month = Int(parts[1]),
+              let day = Int(parts[2]),
+              (1...12).contains(month),
+              (1...31).contains(day)
+        else {
+            return nil
+        }
+        var comps = DateComponents()
+        comps.calendar = calendar
+        comps.year = year
+        comps.month = month
+        comps.day = day
+        guard let date = calendar.date(from: comps) else { return nil }
+        let verified = calendar.dateComponents([.year, .month, .day], from: date)
+        guard verified.year == year, verified.month == month, verified.day == day else { return nil }
+        return calendar.startOfDay(for: date)
+    }
+
+    nonisolated static func formatDay(_ date: Date, calendar: Calendar = .current) -> String {
+        let comps = calendar.dateComponents([.year, .month, .day], from: date)
+        let y = comps.year ?? 1970
+        let m = comps.month ?? 1
+        let d = comps.day ?? 1
+        return String(format: "%04d-%02d-%02d", y, m, d)
+    }
+}
 
 private struct UsageCustomDatePopoverCard: View {
     let viewModel: UsageViewModel
@@ -564,9 +603,13 @@ private struct UsageCustomDatePopoverCard: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
+    @Environment(\.himalayaTheme) private var theme
 
     @State private var startDayInput: String = ""
     @State private var endDayInput: String = ""
+    @State private var activeField: CustomDateCalendarField = .start
+    @State private var calendarSelection: Date = Date()
+    @FocusState private var focusedField: CustomDateCalendarField?
 
     private struct QuickDateOption: Identifiable, Sendable, Equatable {
         let id: String; let title: String; let startDay: String; let endDay: String
@@ -575,7 +618,7 @@ private struct UsageCustomDatePopoverCard: View {
     private func quickDateOptions() -> [QuickDateOption] {
         let cal = Calendar.current
         let today = cal.startOfDay(for: viewModel.effectiveReferenceDate)
-        func key(_ date: Date) -> String { String(UsageViewModel.formatRequestFullTime(date, calendar: cal).prefix(10)) }
+        func key(_ date: Date) -> String { UsageCustomDateCalendarHelper.formatDay(date, calendar: cal) }
         let yesterday = cal.date(byAdding: .day, value: -1, to: today) ?? today
         let threeDaysAgo = cal.date(byAdding: .day, value: -2, to: today) ?? today
         let lastWeekStart = cal.date(byAdding: .day, value: -7, to: today) ?? yesterday
@@ -591,22 +634,75 @@ private struct UsageCustomDatePopoverCard: View {
         ]
     }
 
+    private func syncCalendarSelectionFromActiveField() {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: viewModel.effectiveReferenceDate)
+        let raw = activeField == .start ? startDayInput : endDayInput
+        let parsed = UsageCustomDateCalendarHelper.parseDay(raw, calendar: cal) ?? today
+        let target = min(parsed, today)
+        if !cal.isDate(calendarSelection, inSameDayAs: target) {
+            calendarSelection = target
+        }
+    }
+
+    private func handleCalendarPickedDate(_ pickedDate: Date) {
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: viewModel.effectiveReferenceDate)
+        let clamped = min(cal.startOfDay(for: pickedDate), today)
+        let formatted = UsageCustomDateCalendarHelper.formatDay(clamped, calendar: cal)
+        let currentRaw = activeField == .start ? startDayInput : endDayInput
+        guard formatted != currentRaw else { return }
+
+        HimalayaHaptics.snap()
+        switch activeField {
+        case .start:
+            startDayInput = formatted
+            viewModel.updateCustomDateStart(formatted)
+            if let currentEnd = UsageCustomDateCalendarHelper.parseDay(endDayInput, calendar: cal),
+               clamped > currentEnd
+            {
+                endDayInput = formatted
+                viewModel.updateCustomDateEnd(formatted)
+            }
+            activeField = .end
+        case .end:
+            if let currentStart = UsageCustomDateCalendarHelper.parseDay(startDayInput, calendar: cal),
+               clamped < currentStart
+            {
+                startDayInput = formatted
+                endDayInput = formatted
+                viewModel.updateCustomDateStart(formatted)
+                viewModel.updateCustomDateEnd(formatted)
+            } else {
+                endDayInput = formatted
+                viewModel.updateCustomDateEnd(formatted)
+            }
+        }
+    }
+
     var body: some View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
         let draft = viewModel.customDateDraft
         let validationMessage = draft.validation.flatMap { l10n.usageCustomDateValidationMessage($0) }
         let inputShape = RoundedRectangle(cornerRadius: 8, style: .continuous)
-        let borderStroke = validationMessage != nil
+        let calendarCardShape = RoundedRectangle(cornerRadius: 10, style: .continuous)
+        let defaultStroke = HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+        let startBorderStroke = validationMessage != nil
             ? HimalayaColor.statusRed(isDark).opacity(0.65)
-            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+            : (activeField == .start ? theme.accent.opacity(0.75) : defaultStroke)
+        let endBorderStroke = validationMessage != nil
+            ? HimalayaColor.statusRed(isDark).opacity(0.65)
+            : (activeField == .end ? theme.accent.opacity(0.75) : defaultStroke)
         let options = quickDateOptions()
         let onSelectQuick: @MainActor @Sendable (String, String) -> Void = { start, end in
             _ = viewModel.applyQuickCustomDateRange(startDay: start, endDay: end)
         }
         let chipShape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let cal = Calendar.current
+        let today = cal.startOfDay(for: viewModel.effectiveReferenceDate)
 
-        VStack(alignment: .leading, spacing: 14) {
+        VStack(alignment: .leading, spacing: 12) {
             Text(l10n.usageCustomDatePopoverTitle).font(.system(size: 13, weight: .semibold)).foregroundStyle(HimalayaColor.textPrimary(isDark))
 
             HStack(spacing: 6) {
@@ -625,26 +721,51 @@ private struct UsageCustomDatePopoverCard: View {
 
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.usageCustomDateStartLabel).font(.system(size: 11, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    Text(l10n.usageCustomDateStartLabel)
+                        .font(.system(size: 11, weight: activeField == .start ? .semibold : .medium))
+                        .foregroundStyle(activeField == .start ? theme.accent : HimalayaColor.textSecondary(isDark))
                     TextField(l10n.usageCustomDateFormatPlaceholder, text: $startDayInput)
                         .textFieldStyle(.plain).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
                         .padding(.horizontal, 9).frame(height: HimalayaControlHeight.standard)
                         .background(HimalayaColor.inputSurface(isDark), in: inputShape)
-                        .overlay(inputShape.strokeBorder(borderStroke, lineWidth: 1))
+                        .overlay(inputShape.strokeBorder(startBorderStroke, lineWidth: activeField == .start ? 1.5 : 1))
+                        .focused($focusedField, equals: .start)
                         .accessibilityLabel(l10n.usageCustomDateStartLabel)
+                        .onTapGesture { activeField = .start }
                         .onSubmit { if viewModel.customDateDraft.canCommit { _ = viewModel.commitCustomDateDraft() } }
                 }
                 VStack(alignment: .leading, spacing: 4) {
-                    Text(l10n.usageCustomDateEndLabel).font(.system(size: 11, weight: .medium)).foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    Text(l10n.usageCustomDateEndLabel)
+                        .font(.system(size: 11, weight: activeField == .end ? .semibold : .medium))
+                        .foregroundStyle(activeField == .end ? theme.accent : HimalayaColor.textSecondary(isDark))
                     TextField(l10n.usageCustomDateFormatPlaceholder, text: $endDayInput)
                         .textFieldStyle(.plain).font(.system(size: 12, weight: .medium, design: .monospaced)).monospacedDigit()
                         .padding(.horizontal, 9).frame(height: HimalayaControlHeight.standard)
                         .background(HimalayaColor.inputSurface(isDark), in: inputShape)
-                        .overlay(inputShape.strokeBorder(borderStroke, lineWidth: 1))
+                        .overlay(inputShape.strokeBorder(endBorderStroke, lineWidth: activeField == .end ? 1.5 : 1))
+                        .focused($focusedField, equals: .end)
                         .accessibilityLabel(l10n.usageCustomDateEndLabel)
+                        .onTapGesture { activeField = .end }
                         .onSubmit { if viewModel.customDateDraft.canCommit { _ = viewModel.commitCustomDateDraft() } }
                 }
             }
+
+            HStack {
+                Spacer(minLength: 0)
+                DatePicker(
+                    activeField == .start ? l10n.usageCustomDateStartLabel : l10n.usageCustomDateEndLabel,
+                    selection: $calendarSelection,
+                    in: ...today,
+                    displayedComponents: .date
+                )
+                .datePickerStyle(.graphical)
+                .labelsHidden()
+                Spacer(minLength: 0)
+            }
+            .padding(.vertical, 6)
+            .padding(.horizontal, 8)
+            .background(HimalayaColor.cardSurface(isDark), in: calendarCardShape)
+            .overlay(calendarCardShape.strokeBorder(HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast), lineWidth: 1))
 
             if let validationMessage {
                 HStack(spacing: 6) {
@@ -664,12 +785,30 @@ private struct UsageCustomDatePopoverCard: View {
         .onAppear {
             startDayInput = viewModel.customDateDraft.startDay ?? ""
             endDayInput = viewModel.customDateDraft.endDay ?? ""
+            activeField = .start
+            syncCalendarSelectionFromActiveField()
         }
-        .onChange(of: startDayInput) { _, val in if viewModel.customDateDraft.startDay != val { viewModel.updateCustomDateStart(val) } }
-        .onChange(of: endDayInput) { _, val in if viewModel.customDateDraft.endDay != val { viewModel.updateCustomDateEnd(val) } }
+        .onChange(of: focusedField) { _, next in
+            if let next { activeField = next }
+        }
+        .onChange(of: activeField) { _, _ in
+            syncCalendarSelectionFromActiveField()
+        }
+        .onChange(of: calendarSelection) { _, picked in
+            handleCalendarPickedDate(picked)
+        }
+        .onChange(of: startDayInput) { _, val in
+            if viewModel.customDateDraft.startDay != val { viewModel.updateCustomDateStart(val) }
+            if activeField == .start { syncCalendarSelectionFromActiveField() }
+        }
+        .onChange(of: endDayInput) { _, val in
+            if viewModel.customDateDraft.endDay != val { viewModel.updateCustomDateEnd(val) }
+            if activeField == .end { syncCalendarSelectionFromActiveField() }
+        }
         .onChange(of: viewModel.customDateDraft) { _, newDraft in
             if let s = newDraft.startDay, s != startDayInput { startDayInput = s }
             if let e = newDraft.endDay, e != endDayInput { endDayInput = e }
+            syncCalendarSelectionFromActiveField()
         }
     }
 }
