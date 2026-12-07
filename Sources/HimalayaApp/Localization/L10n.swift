@@ -1024,6 +1024,24 @@ public struct L10n: Sendable, Equatable {
     public var updateReadyToRelaunch: String { t(en: "Relaunching…", zhHans: "即将重启更新…", zhHant: "即將重啟更新…", ja: "再起動しています…", de: "Neustart…") }
     public var updateInstallerOpened: String { t(en: "Verified DMG revealed in Finder", zhHans: "已在 Finder 中定位校验后的安装包", zhHant: "已在 Finder 中定位驗證後的安裝包", ja: "検証済み DMG を Finder で表示しました", de: "Geprüfte DMG im Finder angezeigt") }
     public var openReleaseNotes: String { t(en: "Open GitHub Releases", zhHans: "打开 GitHub 发布页", zhHant: "開啟 GitHub 發佈頁", ja: "GitHub リリースを開く", de: "GitHub-Releases öffnen") }
+    public var releaseNotesTitle: String { t(en: "Release Notes", zhHans: "发布日志", zhHant: "發佈日誌", ja: "リリースノート", de: "Versionshinweise") }
+    public var releaseNotesLoading: String { t(en: "Loading release history…", zhHans: "正在加载发布日志…", zhHant: "正在載入發佈日誌…", ja: "リリース履歴を読み込み中…", de: "Versionshinweise werden geladen…") }
+    public var releaseNotesEmpty: String { t(en: "No published releases found yet.", zhHans: "暂无已发布的版本记录。", zhHant: "尚無已發佈的版本記錄。", ja: "公開済みのリリースはまだありません。", de: "Noch keine veröffentlichten Versionen gefunden.") }
+    public var releaseNotesCurrentBadge: String { t(en: "Current", zhHans: "当前版本", zhHant: "目前版本", ja: "現在", de: "Aktuell") }
+    public var releaseNotesLatestBadge: String { t(en: "Latest", zhHans: "最新", zhHant: "最新", ja: "最新", de: "Neu") }
+    public var releaseNotesPrereleaseBadge: String { t(en: "Prerelease", zhHans: "预发布", zhHant: "預發佈", ja: "プレリリース", de: "Vorabversion") }
+    public var releaseNotesRefresh: String { t(en: "Refresh", zhHans: "刷新", zhHant: "重新整理", ja: "更新", de: "Aktualisieren") }
+    public var releaseNotesOpenVersionHelp: String { t(en: "View this release on GitHub", zhHans: "在 GitHub 查看此版本", zhHant: "在 GitHub 檢視此版本", ja: "GitHub でこのリリースを見る", de: "Diese Version auf GitHub ansehen") }
+    public var releaseNotesNoDetails: String { t(en: "View full details on GitHub Releases.", zhHans: "完整说明请前往 GitHub 发布页查看。", zhHant: "完整說明請前往 GitHub 發佈頁檢視。", ja: "詳細は GitHub リリースページをご確認ください。", de: "Vollständige Details finden Sie auf GitHub Releases.") }
+    public func releaseNotesCountLabel(_ count: Int) -> String {
+        t(
+            en: "\(count) releases",
+            zhHans: "共 \(count) 个版本",
+            zhHant: "共 \(count) 個版本",
+            ja: "\(count) 件のリリース",
+            de: "\(count) Versionen"
+        )
+    }
     public var cancelUpdate: String { t(en: "Cancel Update", zhHans: "取消更新", zhHant: "取消更新", ja: "更新をキャンセル", de: "Update abbrechen") }
     public var updateProgressAccessibilityLabel: String { t(en: "Update progress", zhHans: "更新进度", zhHant: "更新進度", ja: "アップデート進捗", de: "Update-Fortschritt") }
     public var updateStagedArtifactMissing: String {
@@ -2596,6 +2614,15 @@ public struct L10n: Sendable, Equatable {
     }
     public var usageSessionDetailFilterAll: String {
         t(en: "All", zhHans: "全部", zhHant: "全部", ja: "すべて", de: "Alle")
+    }
+    public func usageSessionDetailMoreActors(_ count: Int) -> String {
+        t(
+            en: "More +\(count)",
+            zhHans: "更多 +\(count)",
+            zhHant: "更多 +\(count)",
+            ja: "その他 +\(count)",
+            de: "Mehr +\(count)"
+        )
     }
     public var usageSessionDetailClearActorFilter: String {
         t(en: "Clear Filter", zhHans: "清除筛选", zhHant: "清除篩選", ja: "フィルタ解除", de: "Filter löschen")

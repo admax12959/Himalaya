@@ -48,6 +48,7 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
             }
         }
         .padding(.horizontal, 2)
+        .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: selectedValue)
         .background {
             trackShape
                 .fill(HimalayaColor.segmentedTrack(isDark))
@@ -65,13 +66,10 @@ public struct HimalayaSegmentedControl<Value: Hashable & Sendable>: View {
 
     private func makeSelectAction() -> @MainActor @Sendable (Value) -> Void {
         let binding = $selection
-        let reduce = reduceMotion
         return { @MainActor newValue in
             guard binding.wrappedValue != newValue else { return }
             HimalayaHaptics.snap()
-            withAnimation(HimalayaMotion.standard(reduceMotion: reduce)) {
-                binding.wrappedValue = newValue
-            }
+            binding.wrappedValue = newValue
         }
     }
 }

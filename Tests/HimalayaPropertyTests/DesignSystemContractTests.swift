@@ -2239,4 +2239,58 @@ struct DesignSystemContractTests {
         _ = hitstop.transition(.timerFired(generation: secondGen))
         #expect(hitstop.phase == .idle)
     }
+
+    @Test("Fixed-height anti-flicker sheet chrome, isolated segmented control animation, keyboard-only focus origin whitelist, standardized LaunchArgumentsSheet, and graphical Usage calendar")
+    @MainActor
+    func verifySheetStabilityFocusWhitelistAndStandardizedControls() throws {
+        // 1. Fixed sheet dimensions eliminate macOS sheet window resize flicker
+        #expect(HimalayaSheetSize.standard.height == 460)
+        #expect(HimalayaSheetSize.standard.minHeight == HimalayaSheetSize.standard.maxHeight)
+        #expect(HimalayaSheetSize.editor.height == 580)
+        #expect(HimalayaSheetSize.editor.minHeight == HimalayaSheetSize.editor.maxHeight)
+
+        // 2. Focus origin whitelist prevents phantom blue focus ring on window activation / sheet close / mouse events
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.keyDown) == true)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.keyUp) == true)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(nil) == false)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.appKitDefined) == false)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.systemDefined) == false)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.mouseMoved) == false)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.leftMouseDown) == false)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.leftMouseUp) == false)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(.scrollWheel) == false)
+        #expect(HimalayaFocusOrigin.isKeyboardFocusEvent(nil, voiceOverEnabled: true) == true)
+
+        // 3. HimalayaSegmentedControl must not wrap selection binding in global withAnimation
+        let segmentedSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaDesign/Components/HimalayaSegmentedControl.swift"),
+            encoding: .utf8
+        )
+        #expect(!segmentedSource.contains("withAnimation("), "HimalayaSegmentedControl must scope animation locally to avoid leaking spring transitions into downstream forms/sheets")
+
+        // 4. LaunchArgumentsSheet uses standard HimalayaSegmentedControl and zero RadialGradient wash
+        let launchSheetSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Antigravity/LaunchArgumentsSheet.swift"),
+            encoding: .utf8
+        )
+        #expect(launchSheetSource.contains("HimalayaSegmentedControl("), "LaunchArgumentsSheet must adopt standard HimalayaSegmentedControl for tabs")
+        #expect(!launchSheetSource.contains("SpatialUnderlineTabButton"), "LaunchArgumentsSheet must remove non-standard underline tab button")
+        #expect(!launchSheetSource.contains("RadialGradient("), "LaunchArgumentsSheet must not paint muddy RadialGradient washes over canvas")
+
+        // 5. UsageRootHeaderControls custom date popover embeds native macOS graphical DatePicker
+        let usageHeaderSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Usage/UsageRootHeaderControls.swift"),
+            encoding: .utf8
+        )
+        #expect(usageHeaderSource.contains(".datePickerStyle(.graphical)"), "UsageCustomDatePopoverCard must provide a native graphical DatePicker")
+
+        // 6. ReleaseNotesSheet adopts HimalayaSheetChrome, LeadingIndicatorSlot, and @Sendable ForEach
+        let releaseNotesSheetSource = try String(
+            contentsOf: repoRoot.appendingPathComponent("Sources/HimalayaApp/Features/Settings/ReleaseNotesSheet.swift"),
+            encoding: .utf8
+        )
+        #expect(releaseNotesSheetSource.contains("HimalayaSheetChrome("), "ReleaseNotesSheet must adopt HimalayaSheetChrome")
+        #expect(releaseNotesSheetSource.contains("LeadingIndicatorSlot("), "ReleaseNotesSheet must use 150ms-gated LeadingIndicatorSlot")
+        #expect(releaseNotesSheetSource.contains("{ @Sendable "), "ReleaseNotesSheet must use @Sendable ForEach closures")
+    }
 }

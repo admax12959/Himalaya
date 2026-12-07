@@ -64,6 +64,9 @@ public final class AppUpdateViewModel {
     public private(set) var stagedManifest: StagedUpdateManifest? = nil
     public private(set) var stagedAppURL: URL? = nil
     public private(set) var errorMessage: String? = nil
+    public private(set) var releaseNotesMachine: ReleaseNotesFeedMachine = ReleaseNotesFeedMachine()
+    public private(set) var lastReleaseNotesEntries: [ReleaseNoteEntry] = []
+    public private(set) var lastReleaseNotesFetchedAt: Date? = nil
 
     public let currentVersion: String
     public let currentBuild: String
@@ -75,7 +78,9 @@ public final class AppUpdateViewModel {
     @ObservationIgnored private let repository: String
     @ObservationIgnored private let currentBundleURL: URL
     @ObservationIgnored private let l10nProvider: (@MainActor () -> L10n)?
+    @ObservationIgnored private let releaseNotesFetcher: (@Sendable (String, HTTPProxyRoute) async throws -> [ReleaseNoteEntry])?
     @ObservationIgnored private var activeTask: Task<Void, Never>?
+    @ObservationIgnored private var releaseNotesTask: Task<Void, Never>?
     @ObservationIgnored private var upToDateConfirmationTask: Task<Void, Never>?
     @ObservationIgnored private var jobGeneration: UInt64 = 0
     @ObservationIgnored private var bootstrapPhase: BootstrapPhase = .pending
@@ -84,6 +89,7 @@ public final class AppUpdateViewModel {
 
     private enum ManagedTaskSlot: Hashable, Sendable {
         case active
+        case releaseNotes
         case upToDateConfirmation
         case bootstrap
     }
@@ -101,7 +107,8 @@ public final class AppUpdateViewModel {
         overrideAvailableRelease: GitHubReleaseInfo? = nil,
         overrideStagedManifest: StagedUpdateManifest? = nil,
         service: AppUpdateService? = nil,
-        currentBundleURL: URL = Bundle.main.bundleURL
+        currentBundleURL: URL = Bundle.main.bundleURL,
+        releaseNotesFetcher: (@Sendable (String, HTTPProxyRoute) async throws -> [ReleaseNoteEntry])? = nil
     ) {
         self.proxyHub = proxyHub
         self.preferencesController = preferencesController
@@ -109,6 +116,7 @@ public final class AppUpdateViewModel {
         self.currentBundleURL = currentBundleURL
         self.enableIO = enableIO
         self.l10nProvider = l10nProvider
+        self.releaseNotesFetcher = releaseNotesFetcher
         self.service = service ?? AppUpdateService(paths: paths, repository: repository)
         self.lastObservedProxyPolicy = preferencesController?.updateProxyPolicy ?? .automatic
         self.currentVersion = overrideVersion
@@ -662,6 +670,7 @@ public final class AppUpdateViewModel {
     /// Synchronously performs same-volume APFS atomic replacement if a verified staged bundle
     /// is ready and the system is NOT powering off.
     public func handleApplicationWillTerminate(isSystemPoweringOff: Bool) {
+        cancelReleaseNotesLoad()
         guard enableIO else { return }
         let effect = machine.transition(event: .appWillTerminate(isPoweringOff: isSystemPoweringOff))
         syncSidebarBadgeTone()
@@ -739,19 +748,149 @@ public final class AppUpdateViewModel {
     }
 
     public func openReleasePage() {
-        guard enableIO else { return }
         let fallbackURL = URL(string: "https://github.com/\(repository)/releases")
-        let candidateURL = displayedRelease?.htmlURL ?? fallbackURL
-        guard let targetURL = candidateURL,
-              targetURL.scheme?.lowercased() == "https",
-              let host = targetURL.host?.lowercased(),
+        guard let candidateURL = displayedRelease?.htmlURL ?? fallbackURL else { return }
+        openReleaseURL(candidateURL)
+    }
+
+    public func openReleaseURL(_ candidateURL: URL) {
+        guard enableIO else { return }
+        guard candidateURL.scheme?.lowercased() == "https",
+              let host = candidateURL.host?.lowercased(),
               GitHubReleaseUpdater.allowedGitHubHosts.contains(host)
         else {
-            logApp(.warning, "Refused untrusted or invalid GitHub Releases URL: \(candidateURL?.absoluteString ?? "<nil>")")
+            logApp(.warning, "Refused untrusted or invalid GitHub Releases URL: \(candidateURL.absoluteString)")
             return
         }
-        logApp(.info, "Opened GitHub Releases page: \(targetURL.absoluteString)")
-        NSWorkspace.shared.open(targetURL)
+        logApp(.info, "Opened GitHub Releases page: \(candidateURL.absoluteString)")
+        NSWorkspace.shared.open(candidateURL)
+    }
+
+    // MARK: - In-App Release Notes Feed
+
+    /// Best available release entries for display (live loaded list, or last-known-good / staged / available fallback).
+    public var displayedReleaseNotes: [ReleaseNoteEntry] {
+        let stateEntries = releaseNotesMachine.state.entries
+        if !stateEntries.isEmpty {
+            return stateEntries
+        }
+        return fallbackReleaseNotesEntries()
+    }
+
+    private func fallbackReleaseNotesEntries() -> [ReleaseNoteEntry] {
+        if !lastReleaseNotesEntries.isEmpty {
+            return lastReleaseNotesEntries
+        }
+        var entries: [ReleaseNoteEntry] = []
+        if let available = availableRelease {
+            entries.append(ReleaseNoteEntry(from: available))
+        }
+        if let staged = stagedManifest?.release,
+           !entries.contains(where: { $0.tagName == staged.tagName })
+        {
+            entries.append(ReleaseNoteEntry(from: staged))
+        }
+        return entries.sorted { $0.version > $1.version }
+    }
+
+    public func loadReleaseNotes(force: Bool = false) {
+        if !force, case .loaded = releaseNotesMachine.state, !lastReleaseNotesEntries.isEmpty {
+            return
+        }
+        guard enableIO || releaseNotesFetcher != nil else {
+            let fallback = fallbackReleaseNotesEntries()
+            if !fallback.isEmpty {
+                let effect = releaseNotesMachine.transition(.requestLoad)
+                if case .fetch(let gen) = effect {
+                    _ = releaseNotesMachine.transition(.loadSucceeded(generation: gen, entries: fallback, fetchedAt: Date()))
+                }
+            }
+            return
+        }
+
+        let effect = releaseNotesMachine.transition(.requestLoad)
+        guard case .fetch(let generation) = effect else { return }
+
+        releaseNotesTask?.cancel()
+        let repo = repository
+        let customFetcher = releaseNotesFetcher
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.releaseNotesMachine.state.activeGeneration == generation {
+                    self.releaseNotesTask = nil
+                    self.setManagedTask(nil, for: .releaseNotes)
+                }
+            }
+
+            let resolvedRoute: HTTPProxyRoute
+            if customFetcher != nil && !self.enableIO {
+                resolvedRoute = .direct
+            } else {
+                let preflight = await self.resolveEffectiveRoutePreflightAsync()
+                guard !Task.isCancelled else { return }
+                switch preflight {
+                case .route(let route, _):
+                    resolvedRoute = route
+                case .blockedFailClosed:
+                    let l10n = self.l10nProvider?() ?? L10n(.system)
+                    let fallback = self.fallbackReleaseNotesEntries()
+                    _ = self.releaseNotesMachine.transition(
+                        .loadFailed(
+                            generation: generation,
+                            message: l10n.updateProxyBlockedError,
+                            fallbackEntries: fallback
+                        )
+                    )
+                    return
+                }
+            }
+
+            do {
+                let entries: [ReleaseNoteEntry]
+                if let customFetcher {
+                    entries = try await customFetcher(repo, resolvedRoute)
+                } else {
+                    entries = try await GitHubReleaseUpdater.fetchReleaseNotes(
+                        repository: repo,
+                        route: resolvedRoute,
+                        limit: 12
+                    )
+                }
+                guard !Task.isCancelled else { return }
+                let now = Date()
+                if !entries.isEmpty {
+                    self.lastReleaseNotesEntries = entries
+                    self.lastReleaseNotesFetchedAt = now
+                }
+                _ = self.releaseNotesMachine.transition(
+                    .loadSucceeded(generation: generation, entries: entries, fetchedAt: now)
+                )
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled else { return }
+                let fallback = self.fallbackReleaseNotesEntries()
+                _ = self.releaseNotesMachine.transition(
+                    .loadFailed(
+                        generation: generation,
+                        message: error.localizedDescription,
+                        fallbackEntries: fallback
+                    )
+                )
+            }
+        }
+        releaseNotesTask = task
+        setManagedTask(task, for: .releaseNotes)
+    }
+
+    public func cancelReleaseNotesLoad() {
+        releaseNotesTask?.cancel()
+        releaseNotesTask = nil
+        setManagedTask(nil, for: .releaseNotes)
+        _ = releaseNotesMachine.transition(
+            .cancel(fallbackEntries: lastReleaseNotesEntries, fetchedAt: lastReleaseNotesFetchedAt)
+        )
     }
 
     // MARK: - Effect Execution

@@ -3797,4 +3797,434 @@ struct ViewModelBehaviorTests {
         #expect(vm.filteredRequests.count == 5_000)
         #expect(vm.filteredRequests.allSatisfy { UsageDiagnosticThresholds.isLowCache(cacheHitRate: $0.cacheHitRate) })
     }
+
+    @Test("ManagedLaunchSessionStore & ManagedProcessInspector prove anti-PID-reuse, KERN_PROCARGS2 parsing, and fail-closed legacy fallback")
+    func verifyManagedSessionStoreAndInspectorContracts() async throws {
+        // 1. KERN_PROCARGS2 buffer decoding & fail-closed guards
+        var buf = Data()
+        var argc: Int32 = 3
+        withUnsafeBytes(of: &argc) { buf.append(contentsOf: $0) }
+        buf.append(contentsOf: "/Applications/MockTarget.app/Contents/MacOS/Antigravity\0\0\0".utf8)
+        buf.append(contentsOf: "/Applications/MockTarget.app/Contents/MacOS/Antigravity\0".utf8)
+        buf.append(contentsOf: "--proxy-server=socks5://127.0.0.1:2081\0".utf8)
+        buf.append(contentsOf: "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE localhost\0".utf8)
+        buf.append(contentsOf: "HOME=/var/empty\0".utf8)
+
+        let parsed = try #require(ManagedProcessInspector.parseKernProcArgs2(buf))
+        #expect(parsed.count == 3)
+        #expect(ManagedProcessInspector.isHimalayaManagedAppArgv(parsed))
+        #expect(ManagedProcessInspector.parseKernProcArgs2(Data()) == nil)
+        #expect(!ManagedProcessInspector.isHimalayaManagedAppArgv(["/Applications/MockTarget.app/Contents/MacOS/Antigravity"]))
+        #expect(!ManagedProcessInspector.isHimalayaManagedAppArgv(["--proxy-server=socks5://127.0.0.1:2081"]))
+        #expect(!ManagedProcessInspector.isHimalayaManagedAppArgv(["--host-resolver-rules=MAP * ~NOTFOUND"]))
+
+        // 2. Anti-PID-reuse verification (exact PID + UID + kernel startTimestamp + executablePath)
+        let tsOriginal = ProcessStartTimestamp(tvSec: 1_796_600_000, tvUsec: 123_456)
+        let tsReused = ProcessStartTimestamp(tvSec: 1_796_600_999, tvUsec: 654_321)
+        let mockExec = "/tmp/MockTarget.app/Contents/MacOS/Antigravity"
+        let record = ManagedLaunchSessionRecord(
+            target: .app,
+            pid: 42420,
+            startTimestamp: tsOriginal,
+            ignitedAt: tsOriginal.asDate,
+            executablePath: mockExec,
+            bundleIdentifier: "dev.himalaya.mock.antigravity"
+        )
+
+        let matchingInspector = ManagedProcessInspector(
+            inspectIdentity: { pid in
+                guard pid == 42420 else { return nil }
+                return ProcessIdentitySnapshot(pid: 42420, uid: 501, startTimestamp: tsOriginal, executablePath: mockExec)
+            },
+            readArguments: { _ in nil },
+            runningAppsProvider: { [] },
+            currentUIDProvider: { 501 }
+        )
+        #expect(matchingInspector.verifyPersistedRecord(record))
+
+        let reusedPIDInspector = ManagedProcessInspector(
+            inspectIdentity: { _ in
+                ProcessIdentitySnapshot(pid: 42420, uid: 501, startTimestamp: tsReused, executablePath: mockExec)
+            },
+            readArguments: { _ in nil },
+            runningAppsProvider: { [] },
+            currentUIDProvider: { 501 }
+        )
+        #expect(!reusedPIDInspector.verifyPersistedRecord(record))
+
+        let wrongUIDInspector = ManagedProcessInspector(
+            inspectIdentity: { _ in
+                ProcessIdentitySnapshot(pid: 42420, uid: 502, startTimestamp: tsOriginal, executablePath: mockExec)
+            },
+            readArguments: { _ in nil },
+            runningAppsProvider: { [] },
+            currentUIDProvider: { 501 }
+        )
+        #expect(!wrongUIDInspector.verifyPersistedRecord(record))
+
+        // 3. Atomic 0600 store round-trip & empty-ledger cleanup in isolated temp directory
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-session-store-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let store = ManagedLaunchSessionStore(paths: AppSupportPaths(rootURL: tempRoot))
+
+        store.saveAsync(ManagedLaunchSessionLedger(app: record))
+        await store.flush()
+        let loaded = store.loadSync()
+        #expect(loaded.app == record)
+
+        store.saveAsync(ManagedLaunchSessionLedger())
+        await store.flush()
+        #expect(!FileManager.default.fileExists(atPath: store.fileURL.path))
+    }
+
+    @Test("AntigravityViewModel persists launched PID, reattaches across restart, monitors external exit, and enforces fail-closed upgrade fallback")
+    @MainActor
+    func verifyAntigravityRestartReattachAndExternalExit() async throws {
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-reattach-vm-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+        let paths = AppSupportPaths(rootURL: tempRoot)
+        let store = ManagedLaunchSessionStore(paths: paths)
+        struct InstantPassDiagnostics: NetworkDiagnosticsProbing, Sendable {
+            func runDiagnostics(
+                context: NetworkDiagnosticsContext,
+                onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+                onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+            ) async throws -> NetworkDiagnosticsRunOutput {
+                var rows: [DiagnosticProbeResult] = []
+                for probe in DiagnosticProbeID.allCases {
+                    await onProbeStarted(probe)
+                    let row = DiagnosticProbeResult(
+                        probe: probe,
+                        severity: .pass,
+                        summary: "ok",
+                        targetReadiness: probe == .singleInstance
+                            ? DiagnosticTargetReadiness(app: .pass, cli: .pass)
+                            : nil
+                    )
+                    rows.append(row)
+                    await onProbeCompleted(row)
+                }
+                return NetworkDiagnosticsRunOutput(rows: rows, endpointSummary: "127.0.0.1:2081", elapsedMs: 10)
+            }
+        }
+
+        let mockApp = DiscoveredApp(
+            name: "MockTarget",
+            path: tempRoot.appendingPathComponent("MockTarget.app", isDirectory: true).path,
+            bundleIdentifier: "dev.himalaya.mock.antigravity",
+            version: "1.0"
+        )
+        let mockExecPath = mockApp.url.appendingPathComponent("Contents/MacOS/Antigravity").standardizedFileURL.path
+        let ts = ProcessStartTimestamp(tvSec: 1_796_610_000, tvUsec: 55_000)
+        let aliveBox = OSAllocatedUnfairLock(initialState: true)
+
+        let inspector = ManagedProcessInspector(
+            inspectIdentity: { pid in
+                guard pid == 43210, aliveBox.withLock({ $0 }) else { return nil }
+                return ProcessIdentitySnapshot(pid: 43210, uid: 501, startTimestamp: ts, executablePath: mockExecPath)
+            },
+            readArguments: { _ in nil },
+            runningAppsProvider: { [] },
+            currentUIDProvider: { 501 }
+        )
+
+        // Phase 1: Launch in session #1 and verify managed-sessions.json is persisted
+        let hub1 = ProxyHubViewModel(paths: paths, enableIO: false, autoStartTasks: false)
+        let vm1 = AntigravityViewModel(
+            proxyHub: hub1,
+            paths: paths,
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: tempRoot.appendingPathComponent("SingletonLock"),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            diagnosticsService: InstantPassDiagnostics(),
+            enableIO: false,
+            overrideDiscoveredApps: [mockApp],
+            autoStartTasks: false,
+            appLauncher: { _, _ in 43210 },
+            managedSessionStore: store,
+            managedProcessInspector: inspector,
+            appMonitorPollInterval: .milliseconds(25)
+        )
+        vm1.requestLaunch(target: .app, l10n: L10n(.en))
+        let launched = await waitUntil(timeoutMs: 2_000) { vm1.appLifecycle.managedPID == 43210 }
+        #expect(launched)
+        await store.flush()
+        #expect(store.loadSync().app?.pid == 43210)
+
+        // Phase 2: Simulate Himalaya upgrade/restart (new VM instance, same AppSupportPaths)
+        let hub2 = ProxyHubViewModel(paths: paths, enableIO: false, autoStartTasks: false)
+        let vm2 = AntigravityViewModel(
+            proxyHub: hub2,
+            paths: paths,
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: tempRoot.appendingPathComponent("SingletonLock"),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            diagnosticsService: InstantPassDiagnostics(),
+            enableIO: false,
+            overrideDiscoveredApps: [mockApp],
+            autoStartTasks: false,
+            managedSessionStore: store,
+            managedProcessInspector: inspector,
+            appMonitorPollInterval: .milliseconds(25)
+        )
+        #expect(vm2.appLifecycle.isIdle)
+        await vm2.restoreManagedSessionsIfAlive()
+        #expect(vm2.appLifecycle.isRunning)
+        #expect(vm2.appLifecycle.managedPID == 43210)
+        if case .running(let runningPID) = vm2.processState {
+            #expect(runningPID == 43210)
+        } else {
+            Issue.record("Expected vm2.processState == .running(pid: 43210)")
+        }
+
+        // Phase 3: Simulate external quit of Antigravity -> app monitor transitions back to .idle and clears ledger
+        aliveBox.withLock { $0 = false }
+        let exited = await waitUntil(timeoutMs: 2_000) { vm2.appLifecycle.isIdle }
+        #expect(exited)
+        await store.flush()
+        #expect(store.loadSync().app == nil)
+
+        // Phase 4: First-hop upgrade fallback (no ledger yet) adopts ONLY Himalaya-proxied argv, rejects unproxied user app
+        let unproxiedInspector = ManagedProcessInspector(
+            inspectIdentity: { pid in
+                guard pid == 55001 else { return nil }
+                return ProcessIdentitySnapshot(pid: 55001, uid: 501, startTimestamp: ts, executablePath: mockExecPath)
+            },
+            readArguments: { _ in [mockExecPath] },
+            runningAppsProvider: {
+                [RunningAppSnapshot(pid: 55001, bundleIdentifier: mockApp.bundleIdentifier, bundleURL: mockApp.url, executableURL: URL(fileURLWithPath: mockExecPath))]
+            },
+            currentUIDProvider: { 501 }
+        )
+        let vmUnproxied = AntigravityViewModel(
+            proxyHub: hub2,
+            paths: paths,
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: tempRoot.appendingPathComponent("SingletonLock"),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            diagnosticsService: InstantPassDiagnostics(),
+            enableIO: false,
+            overrideDiscoveredApps: [mockApp],
+            autoStartTasks: false,
+            managedSessionStore: store,
+            managedProcessInspector: unproxiedInspector
+        )
+        await vmUnproxied.restoreManagedSessionsIfAlive()
+        #expect(vmUnproxied.appLifecycle.isIdle)
+
+        let proxiedInspector = ManagedProcessInspector(
+            inspectIdentity: { pid in
+                guard pid == 55002 else { return nil }
+                return ProcessIdentitySnapshot(pid: 55002, uid: 501, startTimestamp: ts, executablePath: mockExecPath)
+            },
+            readArguments: { _ in
+                [mockExecPath, "--proxy-server=socks5://127.0.0.1:2081", "--host-resolver-rules=MAP * ~NOTFOUND,EXCLUDE localhost"]
+            },
+            runningAppsProvider: {
+                [RunningAppSnapshot(pid: 55002, bundleIdentifier: mockApp.bundleIdentifier, bundleURL: mockApp.url, executableURL: URL(fileURLWithPath: mockExecPath))]
+            },
+            currentUIDProvider: { 501 }
+        )
+        let vmLegacyUpgrade = AntigravityViewModel(
+            proxyHub: hub2,
+            paths: paths,
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: tempRoot.appendingPathComponent("SingletonLock"),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            diagnosticsService: InstantPassDiagnostics(),
+            enableIO: false,
+            overrideDiscoveredApps: [mockApp],
+            autoStartTasks: false,
+            managedSessionStore: store,
+            managedProcessInspector: proxiedInspector
+        )
+        await vmLegacyUpgrade.restoreManagedSessionsIfAlive()
+        #expect(vmLegacyUpgrade.appLifecycle.isRunning)
+        #expect(vmLegacyUpgrade.appLifecycle.managedPID == 55002)
+        await store.flush()
+        #expect(store.loadSync().app?.pid == 55002)
+        vmLegacyUpgrade.handleApplicationWillTerminate()
+    }
+
+    @Test("UsageSessionActorChipPartition caps inline subagent chips to Top 4, promotes active overflow selection, and UsageCustomDateCalendarHelper validates calendar dates")
+    func verifyUsageChipPartitionAndCalendarHelper() throws {
+        func makeChip(_ id: String, actorID: String?, selected: Bool = false) -> UsageSessionActorChipSnapshot {
+            UsageSessionActorChipSnapshot(id: id, label: id, actorID: actorID, costText: "$1.00", isSelected: selected)
+        }
+
+        // <= 6 chips (All + Main + 4 subagents) -> no overflow
+        let six = [
+            makeChip("all", actorID: nil, selected: true),
+            makeChip("main", actorID: "main"),
+            makeChip("s1", actorID: "s1"),
+            makeChip("s2", actorID: "s2"),
+            makeChip("s3", actorID: "s3"),
+            makeChip("s4", actorID: "s4")
+        ]
+        let pSix = UsageSessionActorChipPartition.partition(six)
+        #expect(pSix.visible.count == 6)
+        #expect(pSix.overflow.isEmpty)
+
+        // 10 chips with overflow selection (s7) -> s7 promoted into visible slot 6, s4 moved to overflow head
+        let ten = [
+            makeChip("all", actorID: nil),
+            makeChip("main", actorID: "main"),
+            makeChip("s1", actorID: "s1"),
+            makeChip("s2", actorID: "s2"),
+            makeChip("s3", actorID: "s3"),
+            makeChip("s4", actorID: "s4"),
+            makeChip("s5", actorID: "s5"),
+            makeChip("s6", actorID: "s6"),
+            makeChip("s7", actorID: "s7", selected: true),
+            makeChip("s8", actorID: "s8")
+        ]
+        let pTen = UsageSessionActorChipPartition.partition(ten)
+        #expect(pTen.visible.map(\.id) == ["all", "main", "s1", "s2", "s3", "s7"])
+        #expect(pTen.overflow.map(\.id) == ["s4", "s5", "s6", "s8"])
+
+        // Calendar date parser round-trip & fail-closed invalid dates
+        let valid = try #require(UsageCustomDateCalendarHelper.parseDay("2026-12-06"))
+        #expect(UsageCustomDateCalendarHelper.formatDay(valid) == "2026-12-06")
+        #expect(UsageCustomDateCalendarHelper.parseDay("2026-02-30") == nil)
+        #expect(UsageCustomDateCalendarHelper.parseDay("not-a-date") == nil)
+    }
+
+    @Test("ReleaseNotesFeedMachine, ReleaseNoteSectionParser, GitHubReleaseUpdater.parseReleaseNotesList, and AppUpdateViewModel release notes feed preserve liveness, linearizability, and offline fallback")
+    @MainActor
+    func verifyReleaseNotesFeatureEndToEnd() async throws {
+        // 1. Markdown highlight parser strips boilerplate checksum / quarantine / tables while keeping real highlights
+        let sampleNotes = """
+        ## Himalaya v0.11.1
+
+        ### 更新内容 / What's New
+
+        ### 新增 / Added
+        - **应用内发布日志**：在设置页直接查看版本历史。
+        - 原生图形化月历选择器。
+
+        ---
+
+        | Item | Value |
+        | --- | --- |
+        | **Release Tag** | `v0.11.1` |
+
+        ### SHA-256 校验 / Checksum Verification
+        ```text
+        deadbeef  Himalaya.dmg
+        ```
+
+        ### 安装与 macOS 隔离放行步骤（简体中文）
+        1. `xattr -dr com.apple.quarantine /Applications/Himalaya.app`
+        """
+        let lines = ReleaseNoteSectionParser.extractDisplayLines(from: sampleNotes)
+        #expect(lines.count == 3)
+        #expect(lines[0].kind == .sectionHeading && lines[0].text == "新增 / Added")
+        #expect(lines[1].kind == .bullet && lines[1].text.contains("应用内发布日志"))
+        #expect(lines[2].kind == .bullet && lines[2].text.contains("原生图形化月历选择器"))
+
+        // 2. GitHub /releases list parser skips drafts & untrusted URLs and sorts SemVer descending
+        let json = """
+        [
+          {
+            "tag_name": "v0.11.0",
+            "name": "Himalaya v0.11.0",
+            "body": "- Usage Atelier redesign",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.11.0",
+            "published_at": "2026-12-06T20:00:00Z",
+            "draft": false,
+            "prerelease": false,
+            "assets": []
+          },
+          {
+            "tag_name": "v0.12.0-draft",
+            "name": "Draft",
+            "body": "should be skipped",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.12.0-draft",
+            "draft": true,
+            "prerelease": false,
+            "assets": []
+          },
+          {
+            "tag_name": "v9.9.9",
+            "name": "Untrusted",
+            "body": "evil",
+            "html_url": "https://evil.example.com/releases/v9.9.9",
+            "draft": false,
+            "prerelease": false,
+            "assets": []
+          },
+          {
+            "tag_name": "v0.11.1",
+            "name": "Himalaya v0.11.1",
+            "body": "- In-app release notes",
+            "html_url": "https://github.com/admax12959/Himalaya/releases/tag/v0.11.1",
+            "published_at": "2026-12-07T03:00:00Z",
+            "draft": false,
+            "prerelease": false,
+            "assets": []
+          }
+        ]
+        """
+        let parsed = try GitHubReleaseUpdater.parseReleaseNotesList(from: Data(json.utf8))
+        #expect(parsed.map(\.tagName) == ["v0.11.1", "v0.11.0"])
+        #expect(parsed[0].publishedDayLabel == "2026-12-07")
+
+        // 3. ReleaseNotesFeedMachine linearizability (drops stale generations) & cancel liveness
+        var feedFSM = ReleaseNotesFeedMachine()
+        #expect(feedFSM.transition(.requestLoad) == .fetch(generation: 1))
+        #expect(feedFSM.transition(.requestLoad) == .fetch(generation: 2))
+        // Stale gen 1 ignored
+        _ = feedFSM.transition(.loadSucceeded(generation: 1, entries: [parsed[1]], fetchedAt: Date()))
+        #expect(feedFSM.state.isLoading)
+        // Fresh gen 2 accepted
+        let now = Date()
+        _ = feedFSM.transition(.loadSucceeded(generation: 2, entries: parsed, fetchedAt: now))
+        #expect(feedFSM.state.entries.map(\.tagName) == ["v0.11.1", "v0.11.0"])
+        // Next load cancelled -> cleanly restores last-known-good entries
+        #expect(feedFSM.transition(.requestLoad) == .fetch(generation: 3))
+        #expect(feedFSM.transition(.cancel(fallbackEntries: parsed, fetchedAt: now)) == .cancelFetch)
+        #expect(feedFSM.state.entries.map(\.tagName) == ["v0.11.1", "v0.11.0"])
+
+        // 4. AppUpdateViewModel load -> offline failure preserves last-known-good entries
+        let shouldFail = OSAllocatedUnfairLock(initialState: false)
+        let tempRoot = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-release-notes-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tempRoot) }
+
+        let updateVM = AppUpdateViewModel(
+            paths: AppSupportPaths(rootURL: tempRoot),
+            enableIO: false,
+            overrideVersion: "0.11.1",
+            releaseNotesFetcher: { _, _ in
+                if shouldFail.withLock({ $0 }) {
+                    throw GitHubReleaseUpdaterError.networkFailed("offline")
+                }
+                return parsed
+            }
+        )
+        updateVM.loadReleaseNotes(force: true)
+        let loadedOK = await waitUntil(timeoutMs: 2_000) {
+            !updateVM.releaseNotesMachine.state.isLoading && updateVM.displayedReleaseNotes.count == 2
+        }
+        #expect(loadedOK)
+        #expect(updateVM.displayedReleaseNotes.map(\.tagName) == ["v0.11.1", "v0.11.0"])
+
+        shouldFail.withLock { $0 = true }
+        updateVM.loadReleaseNotes(force: true)
+        let failedWithFallback = await waitUntil(timeoutMs: 2_000) {
+            !updateVM.releaseNotesMachine.state.isLoading && updateVM.releaseNotesMachine.state.errorMessage != nil
+        }
+        #expect(failedWithFallback)
+        #expect(updateVM.displayedReleaseNotes.map(\.tagName) == ["v0.11.1", "v0.11.0"])
+    }
 }

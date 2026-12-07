@@ -16,7 +16,8 @@ public enum AntigravityLaunchTarget: String, CaseIterable, Sendable, Equatable, 
 /// 1. **Mandatory pre-launch gate (anti-bypass)**: `.launching` is reachable exclusively from
 ///    `.gating(generation:)` upon a matching `.gatePassed(generation:)`; `.running` is reachable
 ///    exclusively from `.launching(generation:)` upon a matching `.launchSucceeded(generation:pid:ignitedAt:)`
-///    with strictly positive `pid > 0`.
+///    with strictly positive `pid > 0`, from `.stopping(pid:)` on stop failure/timeout (live-PID continuity),
+///    or from `.idle` via verified post-restart `.reattachManagedProcess(pid:ignitedAt:)` with `pid > 0`.
 /// 2. **Managed-PID-only graceful stop & 800ms Coyote Time**: `.terminateManagedProcess` is emitted
 ///    exclusively when transitioning from `.running(pid:ignitedAt:)` to `.stopping(pid:)` after
 ///    `stopCoyoteGuardInterval` (800ms) has elapsed (with negative clock skew failing open to preserve liveness).
@@ -164,6 +165,7 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
         case launchSucceeded(generation: UInt64, pid: Int32, ignitedAt: Date)
         case launchFailed(generation: UInt64, message: String)
         case launchTimedOut(generation: UInt64)
+        case reattachManagedProcess(pid: Int32, ignitedAt: Date)
         case requestStop(now: Date)
         case stopCompleted(pid: Int32)
         case stopFailed(pid: Int32, message: String)
@@ -312,6 +314,15 @@ public struct AntigravityTargetLifecycleMachine: Sendable, Equatable, Hashable {
             lastStopFailureMessage = nil
             state = .failed(message: "Launch timed out")
             return [.cancelLaunch(target: target, generation: activeGen)]
+
+        case .reattachManagedProcess(let pid, let ignitedAt):
+            guard case .idle = state, pid > 0 else {
+                return [.none]
+            }
+            lastIgnitedAt = ignitedAt
+            lastStopFailureMessage = nil
+            state = .running(pid: pid, ignitedAt: ignitedAt)
+            return [.none]
 
         case .requestStop(let now):
             guard case .running(let pid, let ignitedAt) = state else {

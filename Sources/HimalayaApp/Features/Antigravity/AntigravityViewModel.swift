@@ -97,6 +97,9 @@ public final class AntigravityViewModel {
     private let appDiscoveryProvider: @Sendable () -> [DiscoveredApp]
     private let agyCLIDiscoveryProvider: @Sendable () -> DiscoveredAgyCLI?
     private let homebrewAvailabilityProvider: @Sendable () -> Bool
+    private let managedSessionStore: ManagedLaunchSessionStore?
+    private let managedProcessInspector: ManagedProcessInspector?
+    private let appMonitorPollInterval: Duration
     private let hasOverrideDiscoveredApps: Bool
     private let hasOverrideDiscoveredAgyCLI: Bool
     private let hasOverrideHomebrewAvailable: Bool
@@ -130,6 +133,7 @@ public final class AntigravityViewModel {
         case launch(AntigravityLaunchTarget)
         case stop(AntigravityLaunchTarget)
         case settle(AntigravityLaunchTarget)
+        case appMonitor
         case cliMonitor
         case agyFeedbackReset
         case homebrew
@@ -142,6 +146,7 @@ public final class AntigravityViewModel {
     @ObservationIgnored private var targetLaunchTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
     @ObservationIgnored private var targetStopTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
     @ObservationIgnored private var targetSettleTasks: [AntigravityLaunchTarget: Task<Void, Never>] = [:]
+    @ObservationIgnored private var appMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var cliMonitorTask: Task<Void, Never>?
     @ObservationIgnored private var agyFeedbackResetTask: Task<Void, Never>?
     @ObservationIgnored private var homebrewTask: Task<Void, Never>?
@@ -154,6 +159,7 @@ public final class AntigravityViewModel {
     @ObservationIgnored private var discoveryGeneration: UInt64 = 0
     @ObservationIgnored private var homebrewGeneration: UInt64 = 0
     @ObservationIgnored private var cliActivePIDFileURL: URL?
+    @ObservationIgnored private var persistedSessionLedger: ManagedLaunchSessionLedger = ManagedLaunchSessionLedger()
 
     public init(
         proxyHub: ProxyHubViewModel,
@@ -176,7 +182,10 @@ public final class AntigravityViewModel {
         nowProvider: @escaping @Sendable () -> Date = { Date() },
         appDiscoveryProvider: (@Sendable () -> [DiscoveredApp])? = nil,
         agyCLIDiscoveryProvider: (@Sendable () -> DiscoveredAgyCLI?)? = nil,
-        homebrewAvailabilityProvider: (@Sendable () -> Bool)? = nil
+        homebrewAvailabilityProvider: (@Sendable () -> Bool)? = nil,
+        managedSessionStore: ManagedLaunchSessionStore? = nil,
+        managedProcessInspector: ManagedProcessInspector? = nil,
+        appMonitorPollInterval: Duration = .milliseconds(1500)
     ) {
         self.proxyHub = proxyHub
         self.paths = paths
@@ -203,6 +212,9 @@ public final class AntigravityViewModel {
         self.appDiscoveryProvider = appDiscoveryProvider ?? { AppDiscovery.discoverAntigravityApps() }
         self.agyCLIDiscoveryProvider = agyCLIDiscoveryProvider ?? { AgyCLIDiscovery.discover() }
         self.homebrewAvailabilityProvider = homebrewAvailabilityProvider ?? { AntigravityInstaller.detectHomebrewPath() != nil }
+        self.managedSessionStore = managedSessionStore ?? (enableIO ? ManagedLaunchSessionStore(paths: paths) : nil)
+        self.managedProcessInspector = managedProcessInspector ?? (enableIO ? .live() : nil)
+        self.appMonitorPollInterval = appMonitorPollInterval
         self.hasOverrideDiscoveredApps = overrideDiscoveredApps != nil
         self.hasOverrideDiscoveredAgyCLI = overrideDiscoveredAgyCLI != nil
         self.hasOverrideHomebrewAvailable = overrideHomebrewAvailable != nil
@@ -383,7 +395,122 @@ public final class AntigravityViewModel {
 
     public func bootstrap() async {
         guard enableIO, autoStartTasks else { return }
+        await restoreManagedSessionsIfAlive()
         await refreshInstalledAppsAsync(includeHomebrew: true)
+    }
+
+    /// Reattaches live Himalaya-managed Antigravity App / CLI sessions after Himalaya restarts or upgrades.
+    /// Strictly fail-closed: validates `(pid, uid, startTimestamp, executablePath)` against live Darwin process
+    /// metadata and clears stale/dead entries automatically.
+    public func restoreManagedSessionsIfAlive() async {
+        guard let inspector = managedProcessInspector else { return }
+        let store = managedSessionStore
+        let selectedAppSnapshot = selectedSourceApp
+
+        let outcome = await Task.detached(priority: .userInitiated) { () -> (
+            ledger: ManagedLaunchSessionLedger,
+            ledgerDirty: Bool,
+            reattachedApp: ManagedLaunchSessionRecord?,
+            reattachedCLI: ManagedLaunchSessionRecord?,
+            recoveredViaLegacyArgv: Bool
+        ) in
+            var ledger = store?.loadSync() ?? ManagedLaunchSessionLedger()
+            var dirty = false
+            var verifiedApp: ManagedLaunchSessionRecord?
+            var verifiedCLI: ManagedLaunchSessionRecord?
+            var usedLegacyFallback = false
+
+            if let appRecord = ledger.app {
+                if inspector.verifyPersistedRecord(appRecord) {
+                    verifiedApp = appRecord
+                } else {
+                    ledger.app = nil
+                    dirty = true
+                }
+            }
+
+            if verifiedApp == nil,
+               let legacyApp = inspector.discoverLegacyHimalayaApp(selectedSourceApp: selectedAppSnapshot)
+            {
+                verifiedApp = legacyApp
+                ledger.app = legacyApp
+                dirty = true
+                usedLegacyFallback = true
+            }
+
+            if let cliRecord = ledger.cli {
+                if inspector.verifyPersistedRecord(cliRecord) {
+                    verifiedCLI = cliRecord
+                } else {
+                    ledger.cli = nil
+                    dirty = true
+                }
+            }
+
+            return (ledger, dirty, verifiedApp, verifiedCLI, usedLegacyFallback)
+        }.value
+
+        persistedSessionLedger = outcome.ledger
+        if outcome.ledgerDirty {
+            store?.saveAsync(outcome.ledger)
+        }
+
+        if let appRecord = outcome.reattachedApp, appLifecycle.isIdle {
+            _ = mutateLifecycle(
+                for: .app,
+                event: .reattachManagedProcess(pid: appRecord.pid, ignitedAt: appRecord.ignitedAt)
+            )
+            startAppMonitor(for: appRecord.pid, expectedStartTimestamp: appRecord.startTimestamp)
+            logApp(
+                .info,
+                "Reattached live Himalaya-managed Antigravity App (PID \(appRecord.pid), legacyFallback=\(outcome.recoveredViaLegacyArgv))"
+            )
+        }
+
+        if let cliRecord = outcome.reattachedCLI, cliLifecycle.isIdle {
+            if let pidFilePath = cliRecord.pidFilePath, !pidFilePath.isEmpty {
+                cliActivePIDFileURL = URL(fileURLWithPath: pidFilePath)
+            }
+            _ = mutateLifecycle(
+                for: .cli,
+                event: .reattachManagedProcess(pid: cliRecord.pid, ignitedAt: cliRecord.ignitedAt)
+            )
+            startCLIMonitor(for: cliRecord.pid)
+            logApp(.info, "Reattached live Himalaya-managed agy CLI (PID \(cliRecord.pid))")
+        }
+    }
+
+    private func recordPersistedManagedSession(
+        target: AntigravityLaunchTarget,
+        pid: Int32,
+        ignitedAt: Date,
+        executablePath: String?,
+        bundleIdentifier: String?,
+        pidFilePath: String?
+    ) {
+        guard pid > 0, let store = managedSessionStore else { return }
+        let identity = managedProcessInspector?.inspect(pid: pid)
+        let startTimestamp = identity?.startTimestamp ?? ProcessStartTimestamp(
+            tvSec: Int64(ignitedAt.timeIntervalSince1970),
+            tvUsec: 0
+        )
+        let record = ManagedLaunchSessionRecord(
+            target: target,
+            pid: pid,
+            startTimestamp: startTimestamp,
+            ignitedAt: ignitedAt,
+            executablePath: identity?.executablePath ?? executablePath,
+            bundleIdentifier: bundleIdentifier,
+            pidFilePath: pidFilePath
+        )
+        persistedSessionLedger.setRecord(record, for: target)
+        store.saveAsync(persistedSessionLedger)
+    }
+
+    private func clearPersistedManagedSession(for target: AntigravityLaunchTarget) {
+        guard persistedSessionLedger.record(for: target) != nil else { return }
+        persistedSessionLedger.setRecord(nil, for: target)
+        managedSessionStore?.saveAsync(persistedSessionLedger)
     }
 
     /// App termination hook (`HimalayaApp.swift`): cancels only pending Swift async tasks.
@@ -411,6 +538,8 @@ public final class AntigravityViewModel {
             task.cancel()
         }
         targetSettleTasks.removeAll()
+        appMonitorTask?.cancel()
+        appMonitorTask = nil
         cliMonitorTask?.cancel()
         cliMonitorTask = nil
         agyFeedbackResetTask?.cancel()
@@ -908,8 +1037,12 @@ public final class AntigravityViewModel {
     /// External notification hook (for process watchers & tests) when a tracked PID exits on its own.
     public func notifyProcessExited(target: AntigravityLaunchTarget, pid: Int32) {
         _ = mutateLifecycle(for: target, event: .processExited(pid: pid))
-        if target == .cli, cliLifecycle.managedPID == nil {
+        if target == .app, appLifecycle.managedPID == nil {
+            stopAppMonitor()
+            clearPersistedManagedSession(for: .app)
+        } else if target == .cli, cliLifecycle.managedPID == nil {
             stopCLIMonitor()
+            clearPersistedManagedSession(for: .cli)
             if let pidFile = cliActivePIDFileURL {
                 AgyCLILauncher.removePIDFile(at: pidFile)
                 cliActivePIDFileURL = nil
@@ -1482,6 +1615,14 @@ public final class AntigravityViewModel {
                         for: .app,
                         event: .launchSucceeded(generation: generation, pid: pid, ignitedAt: ignitedAt)
                     )
+                    self.recordPersistedManagedSession(
+                        target: .app,
+                        pid: pid,
+                        ignitedAt: ignitedAt,
+                        executablePath: plan.executableURL.path,
+                        bundleIdentifier: sourceApp.bundleIdentifier,
+                        pidFilePath: nil
+                    )
                     self.resetLegacyLaunchGateIfNeeded()
                     self.setErrorMessage(nil, for: .app)
                     self.flashTargetSettle(.justIgnited(pid: pid), for: .app, durationMs: 680)
@@ -1524,7 +1665,7 @@ public final class AntigravityViewModel {
             let exitCode = terminated.terminationStatus
             Task { @MainActor [weak self] in
                 guard let self else { return }
-                _ = self.mutateLifecycle(for: .app, event: .processExited(pid: exitedPID))
+                self.notifyProcessExited(target: .app, pid: exitedPID)
                 self.logApp(.info, "Direct-launched Antigravity process exited (PID \(exitedPID), status \(exitCode))")
             }
         }
@@ -1536,6 +1677,14 @@ public final class AntigravityViewModel {
             _ = mutateLifecycle(
                 for: .app,
                 event: .launchSucceeded(generation: generation, pid: pid, ignitedAt: ignitedAt)
+            )
+            recordPersistedManagedSession(
+                target: .app,
+                pid: pid,
+                ignitedAt: ignitedAt,
+                executablePath: plan.executableURL.path,
+                bundleIdentifier: sourceApp.bundleIdentifier,
+                pidFilePath: nil
             )
             resetLegacyLaunchGateIfNeeded()
             setErrorMessage(nil, for: .app)
@@ -1667,6 +1816,14 @@ public final class AntigravityViewModel {
                     for: .cli,
                     event: .launchSucceeded(generation: generation, pid: pid, ignitedAt: ignitedAt)
                 )
+                self.recordPersistedManagedSession(
+                    target: .cli,
+                    pid: pid,
+                    ignitedAt: ignitedAt,
+                    executablePath: resolvedPath,
+                    bundleIdentifier: nil,
+                    pidFilePath: pidFileURL.path
+                )
                 self.setErrorMessage(nil, for: .cli)
                 self.flashAgyCLIFeedback(.launched)
                 self.flashTargetSettle(.justIgnited(pid: pid), for: .cli, durationMs: 680)
@@ -1697,6 +1854,39 @@ public final class AntigravityViewModel {
         }
         targetLaunchTasks[.cli] = task
         setManagedTask(task, for: .launch(.cli))
+    }
+
+    private func startAppMonitor(for pid: Int32, expectedStartTimestamp: ProcessStartTimestamp?) {
+        stopAppMonitor()
+        guard let inspector = managedProcessInspector else { return }
+        let pollInterval = appMonitorPollInterval
+        let task = Task { [weak self] in
+            while !Task.isCancelled {
+                do {
+                    try await Task.sleep(for: pollInterval)
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                guard self.appLifecycle.managedPID == pid else { return }
+                let running = await Task.detached(priority: .utility) {
+                    inspector.isSameProcessAlive(pid: pid, expectedStartTimestamp: expectedStartTimestamp)
+                }.value
+                guard !Task.isCancelled else { return }
+                if !running {
+                    self.notifyProcessExited(target: .app, pid: pid)
+                    return
+                }
+            }
+        }
+        appMonitorTask = task
+        setManagedTask(task, for: .appMonitor)
+    }
+
+    private func stopAppMonitor() {
+        appMonitorTask?.cancel()
+        appMonitorTask = nil
+        setManagedTask(nil, for: .appMonitor)
     }
 
     private func startCLIMonitor(for pid: Int32) {
@@ -1736,7 +1926,9 @@ public final class AntigravityViewModel {
         pid: Int32,
         l10n: L10n
     ) {
-        if target == .cli {
+        if target == .app {
+            stopAppMonitor()
+        } else if target == .cli {
             stopCLIMonitor()
         }
 
@@ -1775,6 +1967,7 @@ public final class AntigravityViewModel {
                     if target == .cli {
                         self.cliActivePIDFileURL = nil
                     }
+                    self.clearPersistedManagedSession(for: target)
                     _ = self.mutateLifecycle(for: target, event: .stopCompleted(pid: pid))
                     self.setErrorMessage(nil, for: target)
                     self.flashTargetSettle(.justStopped, for: target, durationMs: 900)

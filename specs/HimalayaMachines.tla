@@ -2197,6 +2197,22 @@ TargetLaunchTimedOut(gen) ==
     ELSE
         TargetNoOp("launchTimedOut", gen, 0, FALSE)
 
+TargetReattachManagedProcess(pid) ==
+    IF targetState = "idle" /\ pid \in TargetValidPIDs THEN
+        /\ RecordTargetPrev
+        /\ targetState' = "running"
+        /\ targetActiveGen' = 0
+        /\ targetNextGen' = targetNextGen
+        /\ targetPID' = pid
+        /\ targetBlockReason' = "none"
+        /\ targetLastEffect' = "none"
+        /\ targetLastEvent' = "reattachManagedProcess"
+        /\ targetLastEventGen' = 0
+        /\ targetLastEventPID' = pid
+        /\ targetLastCoyoteActive' = FALSE
+    ELSE
+        TargetNoOp("reattachManagedProcess", 0, pid, FALSE)
+
 TargetRequestStop(coyoteActive) ==
     IF targetState = "running" /\ ~coyoteActive /\ targetPID \in TargetValidPIDs THEN
         /\ RecordTargetPrev
@@ -2342,6 +2358,7 @@ TargetNext ==
     \/ \E g \in TargetGenerations, p \in TargetCandidatePIDs : TargetLaunchSucceeded(g, p)
     \/ \E g \in TargetGenerations : TargetLaunchFailed(g)
     \/ \E g \in TargetGenerations : TargetLaunchTimedOut(g)
+    \/ \E p \in TargetCandidatePIDs : TargetReattachManagedProcess(p)
     \/ \E c \in BOOLEAN : TargetRequestStop(c)
     \/ \E p \in TargetCandidatePIDs : TargetStopCompleted(p)
     \/ \E p \in TargetCandidatePIDs : TargetStopFailed(p)
@@ -2368,7 +2385,10 @@ TargetSafetyInvariant ==
         => (targetPrevState = "gating" /\ targetLastEvent = "gatePassed" /\ targetLastEffect = "launchTarget"))
     /\ ((targetState = "running" /\ targetPrevState /= "running")
         => (   (targetPrevState = "launching" /\ targetLastEvent = "launchSucceeded" /\ targetPID \in TargetValidPIDs)
-            \/ (targetPrevState = "stopping" /\ targetLastEvent \in {"stopFailed", "stopTimedOut"} /\ targetPID = targetPrevPID /\ targetPID \in TargetValidPIDs)))
+            \/ (targetPrevState = "stopping" /\ targetLastEvent \in {"stopFailed", "stopTimedOut"} /\ targetPID = targetPrevPID /\ targetPID \in TargetValidPIDs)
+            \/ (targetPrevState = "idle" /\ targetLastEvent = "reattachManagedProcess" /\ targetPID \in TargetValidPIDs /\ targetLastEffect = "none")))
+    /\ ((targetLastEvent = "reattachManagedProcess" /\ (targetPrevState /= "idle" \/ targetLastEventPID = 0))
+        => (targetState = targetPrevState /\ targetActiveGen = targetPrevActiveGen /\ targetPID = targetPrevPID /\ targetLastEffect = "none"))
     /\ ((targetPrevState = "launching" /\ targetLastEvent = "launchSucceeded" /\ targetLastEventGen = targetPrevActiveGen /\ targetLastEventPID = 0)
         => (targetState = "failed" /\ targetPID = 0))
     (* 3. 800ms Coyote Time guard & managed-PID-only graceful termination *)

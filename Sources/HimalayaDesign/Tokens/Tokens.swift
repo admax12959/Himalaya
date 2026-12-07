@@ -168,19 +168,32 @@ public enum HimalayaKeyboardSafety {
     }
 }
 
-/// Evaluates whether the active focus transition originated from keyboard/accessibility navigation rather than a pointer click.
+/// Evaluates whether the active focus transition originated from explicit keyboard navigation
+/// (or VoiceOver) rather than pointer clicks or automatic AppKit first-responder restoration
+/// on window activation / sheet dismissal / view teardown.
 public enum HimalayaFocusOrigin {
-    @MainActor
-    public static func isKeyboardOrProgrammaticFocus() -> Bool {
-        guard let eventType = NSApp?.currentEvent?.type else { return true }
-        switch eventType {
-        case .leftMouseDown, .leftMouseUp,
-             .rightMouseDown, .rightMouseUp,
-             .otherMouseDown, .otherMouseUp:
-            return false
-        default:
+    public nonisolated static func isKeyboardFocusEvent(
+        _ eventType: NSEvent.EventType?,
+        voiceOverEnabled: Bool = false
+    ) -> Bool {
+        if voiceOverEnabled {
             return true
         }
+        guard let eventType else { return false }
+        switch eventType {
+        case .keyDown, .keyUp:
+            return true
+        default:
+            return false
+        }
+    }
+
+    @MainActor
+    public static func isKeyboardOrProgrammaticFocus() -> Bool {
+        isKeyboardFocusEvent(
+            NSApp?.currentEvent?.type,
+            voiceOverEnabled: NSWorkspace.shared.isVoiceOverEnabled
+        )
     }
 }
 

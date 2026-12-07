@@ -65,6 +65,18 @@ internal struct ProbeTargetCatalogSheet: View {
             cancelTitle: l10n.close,
             closeHelpText: l10n.close,
             onClose: onClose,
+            subheader: {
+                HStack(spacing: 10) {
+                    HimalayaSegmentedControl(options: tabOptions, selection: $activeTab)
+
+                    Spacer(minLength: 8)
+
+                    Text(verbatim: "\(enabledCount) / \(allTargets.count)")
+                        .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                        .monospacedDigit()
+                        .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                }
+            },
             leadingFooter: {
                 HimalayaSecondaryButton(
                     l10n.sentinelTargetResetPresets,
@@ -76,18 +88,6 @@ internal struct ProbeTargetCatalogSheet: View {
             },
             primaryFooter: { EmptyView() }
         ) {
-            // Top Tab Bar + Enabled Counter
-            HStack(spacing: 10) {
-                HimalayaSegmentedControl(options: tabOptions, selection: $activeTab)
-
-                Spacer(minLength: 8)
-
-                Text(verbatim: "\(enabledCount) / \(allTargets.count)")
-                    .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
-            }
-
             switch activeTab {
             case .presets:
                 presetLibraryBody(allTargets: allTargets, isDark: isDark)
@@ -442,9 +442,7 @@ internal struct ProbeTargetCatalogSheet: View {
         draftCategory = target.category
         urlValidationVisible = false
         sentinel.resetPreflightState()
-        withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-            activeTab = .custom
-        }
+        activeTab = .custom
     }
 
     private func saveDraft() {
@@ -465,9 +463,7 @@ internal struct ProbeTargetCatalogSheet: View {
         }
         if succeeded {
             resetDraft()
-            withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
-                activeTab = .presets
-            }
+            activeTab = .presets
         }
     }
 

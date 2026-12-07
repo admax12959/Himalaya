@@ -157,6 +157,8 @@ public enum GitHubReleaseUpdater {
         let body: String?
         let html_url: String
         let published_at: String?
+        let draft: Bool?
+        let prerelease: Bool?
         let assets: [GitHubReleaseAssetDTO]
     }
 
@@ -422,6 +424,97 @@ public enum GitHubReleaseUpdater {
         } else {
             return .upToDate(current: currentVersion, latestTag: release.tagName)
         }
+    }
+
+    // MARK: - Release Notes History (Pure Parser + Network Fetch)
+
+    /// Parses a GitHub `/releases` JSON array into sorted, non-draft `ReleaseNoteEntry` items.
+    /// Rejects untrusted non-HTTPS / non-GitHub `html_url` values and malformed SemVer tags fail-closed.
+    public static func parseReleaseNotesList(from jsonData: Data) throws -> [ReleaseNoteEntry] {
+        let dtos: [GitHubReleaseDTO]
+        do {
+            dtos = try JSONDecoder().decode([GitHubReleaseDTO].self, from: jsonData)
+        } catch {
+            throw GitHubReleaseUpdaterError.invalidReleasePayload(error.localizedDescription)
+        }
+
+        var entries: [ReleaseNoteEntry] = []
+        entries.reserveCapacity(dtos.count)
+        for dto in dtos {
+            if dto.draft == true { continue }
+            guard let version = AppSemanticVersion(parsing: dto.tag_name) else { continue }
+            guard let htmlURL = URL(string: dto.html_url),
+                  htmlURL.scheme?.lowercased() == "https",
+                  let host = htmlURL.host?.lowercased(),
+                  allowedGitHubHosts.contains(host)
+            else {
+                continue
+            }
+            let trimmedTitle = dto.name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            let title = trimmedTitle.isEmpty ? dto.tag_name : trimmedTitle
+            entries.append(
+                ReleaseNoteEntry(
+                    tagName: dto.tag_name,
+                    version: version,
+                    title: title,
+                    notes: dto.body ?? "",
+                    htmlURL: htmlURL,
+                    publishedAt: dto.published_at,
+                    isPrerelease: (dto.prerelease == true) || (version.prerelease != nil)
+                )
+            )
+        }
+
+        return entries.sorted { lhs, rhs in
+            if lhs.version != rhs.version {
+                return lhs.version > rhs.version
+            }
+            return lhs.tagName > rhs.tagName
+        }
+    }
+
+    public static func fetchReleaseNotes(
+        repository: String = defaultRepository,
+        route: HTTPProxyRoute,
+        limit: Int = 12
+    ) async throws -> [ReleaseNoteEntry] {
+        let normalizedRepo = try validateRepository(repository)
+        let clampedLimit = max(1, min(30, limit))
+        guard let apiURL = URL(string: "https://api.github.com/repos/\(normalizedRepo)/releases?per_page=\(clampedLimit)") else {
+            throw GitHubReleaseUpdaterError.invalidRepository(repository)
+        }
+
+        var request = URLRequest(url: apiURL)
+        request.httpMethod = "GET"
+        request.timeoutInterval = 20
+        request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        request.setValue("Himalaya-Updater", forHTTPHeaderField: "User-Agent")
+        request.setValue("2022-11-28", forHTTPHeaderField: "X-GitHub-Api-Version")
+
+        let response: HTTPByteResponse
+        do {
+            response = try await ProxyAwareHTTPClient.fetchBytesLimited(
+                request: request,
+                route: route,
+                allowedHosts: allowedGitHubHosts,
+                maxBytes: maxAPIResponseBytes * 2,
+                requestTimeout: 20,
+                resourceTimeout: 30
+            )
+        } catch let error as HTTPClientError {
+            throw GitHubReleaseUpdaterError.networkFailed(error.localizedDescription)
+        }
+
+        if response.statusCode == 403 || response.statusCode == 429 {
+            let retrySeconds = computeRetryAfterSeconds(from: response, now: Date())
+            throw GitHubReleaseUpdaterError.rateLimited(retryAfterSeconds: retrySeconds)
+        }
+
+        guard (200...299).contains(response.statusCode) else {
+            throw GitHubReleaseUpdaterError.networkFailed("GitHub API HTTP \(response.statusCode)")
+        }
+
+        return try parseReleaseNotesList(from: response.data)
     }
 
     public static func computeRetryAfterSeconds(from response: HTTPByteResponse, now: Date) -> TimeInterval? {

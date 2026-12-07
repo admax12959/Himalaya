@@ -199,6 +199,7 @@ jobs:
           set -euo pipefail
           python3 - <<'PY' > build/release-notes.md
           import os
+          import re
           import textwrap
 
           app = os.environ["APP_NAME"]
@@ -221,9 +222,28 @@ jobs:
           commit_url = f"{repo_url}/commit/{git_full}"
           arch_display = "macos-universal (arm64 + x86_64)" if arch == "universal" else f"macos-{arch}"
 
-          notes = textwrap.dedent(f"""\
-          ## {app} {tag}
+          def extract_changelog_section(changelog_path: str, release_tag: str, marketing_ver: str) -> str:
+              if not os.path.isfile(changelog_path):
+                  return ""
+              with open(changelog_path, "r", encoding="utf-8") as fh:
+                  text = fh.read()
+              candidates = {release_tag, marketing_ver, f"v{marketing_ver}"}
+              pattern = re.compile(r"^##\s+\[?([^\]\s]+)\]?.*$", re.MULTILINE)
+              matches = list(pattern.finditer(text))
+              for idx, match in enumerate(matches):
+                  heading_ver = match.group(1).strip()
+                  if heading_ver in candidates:
+                      start = match.end()
+                      end = matches[idx + 1].start() if idx + 1 < len(matches) else len(text)
+                      return text[start:end].strip()
+              return ""
 
+          changelog_body = extract_changelog_section("CHANGELOG.md", tag, ver)
+          changelog_block = ""
+          if changelog_body:
+              changelog_block = f"### 更新内容 / What's New\n\n{changelog_body}\n\n---\n\n"
+
+          notes = f"## {app} {tag}\n\n{changelog_block}" + textwrap.dedent(f"""\
           | Item / 项目 | Value / 详情 |
           | --- | --- |
           | **Release Tag / 发布标签** | `{tag}` |

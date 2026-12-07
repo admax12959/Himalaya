@@ -3,9 +3,9 @@ public import SwiftUI
 // MARK: - Unified Sheet Chrome (52pt Header + HimalayaScrollView Body + 56pt Footer)
 
 public enum HimalayaSheetSize: Sendable, Equatable {
-    /// Standard confirmation / guide sheet (`520 × 360...560`).
+    /// Standard confirmation / guide sheet (`520 × 460` fixed height to eliminate macOS sheet resize flicker).
     case standard
-    /// Editor / arguments / preview sheet (`600 × 480...680`).
+    /// Editor / arguments / preview sheet (`600 × 580` fixed height to eliminate macOS sheet resize flicker).
     case editor
 
     public var width: CGFloat {
@@ -15,19 +15,15 @@ public enum HimalayaSheetSize: Sendable, Equatable {
         }
     }
 
-    public var minHeight: CGFloat {
+    public var height: CGFloat {
         switch self {
-        case .standard: return 360
-        case .editor: return 480
+        case .standard: return 460
+        case .editor: return 580
         }
     }
 
-    public var maxHeight: CGFloat {
-        switch self {
-        case .standard: return 560
-        case .editor: return 680
-        }
-    }
+    public var minHeight: CGFloat { height }
+    public var maxHeight: CGFloat { height }
 }
 
 public enum HimalayaSheetChromeMetrics {
@@ -38,9 +34,11 @@ public enum HimalayaSheetChromeMetrics {
     public static let iconBadgeSize: CGFloat = 28
 }
 
-/// Authoritative macOS Sheet chrome ensuring consistent dimensions, `HimalayaScrollView` body,
-/// `.keyboardShortcut(.cancelAction)` on Close & Cancel, and physical isolation of destructive actions.
+/// Authoritative macOS Sheet chrome ensuring deterministic fixed dimensions (zero resize flicker),
+/// optional pinned subheader, `HimalayaScrollView` body, `.keyboardShortcut(.cancelAction)` on Close & Cancel,
+/// and physical isolation of destructive actions.
 public struct HimalayaSheetChrome<
+    Subheader: View,
     BodyContent: View,
     LeadingFooter: View,
     PrimaryFooter: View
@@ -57,6 +55,7 @@ public struct HimalayaSheetChrome<
     public let closeHelpText: String
     public let onClose: () -> Void
 
+    private let subheader: Subheader
     private let bodyContent: BodyContent
     private let leadingFooter: LeadingFooter
     private let primaryFooter: PrimaryFooter
@@ -69,6 +68,7 @@ public struct HimalayaSheetChrome<
         cancelTitle: String = "Close",
         closeHelpText: String? = nil,
         onClose: @escaping () -> Void,
+        @ViewBuilder subheader: () -> Subheader,
         @ViewBuilder leadingFooter: () -> LeadingFooter,
         @ViewBuilder primaryFooter: () -> PrimaryFooter,
         @ViewBuilder content: () -> BodyContent
@@ -80,6 +80,7 @@ public struct HimalayaSheetChrome<
         self.cancelTitle = cancelTitle
         self.closeHelpText = closeHelpText ?? cancelTitle
         self.onClose = onClose
+        self.subheader = subheader()
         self.leadingFooter = leadingFooter()
         self.primaryFooter = primaryFooter()
         self.bodyContent = content()
@@ -132,6 +133,17 @@ public struct HimalayaSheetChrome<
                 .fill(dividerColor)
                 .frame(height: 1)
 
+            if Subheader.self != EmptyView.self {
+                subheader
+                    .padding(.horizontal, HimalayaSheetChromeMetrics.horizontalPadding)
+                    .padding(.vertical, 10)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+
+                Rectangle()
+                    .fill(dividerColor)
+                    .frame(height: 1)
+            }
+
             // Body (always backed by HimalayaScrollView)
             HimalayaScrollView(.vertical, indicators: .overlay) {
                 VStack(alignment: .leading, spacing: 14) {
@@ -164,8 +176,7 @@ public struct HimalayaSheetChrome<
             .padding(.horizontal, HimalayaSheetChromeMetrics.horizontalPadding)
             .frame(height: HimalayaSheetChromeMetrics.footerHeight)
         }
-        .frame(width: size.width)
-        .frame(minHeight: size.minHeight, maxHeight: size.maxHeight)
+        .frame(width: size.width, height: size.height)
         .background(HimalayaColor.canvas(isDark))
     }
 
@@ -182,7 +193,36 @@ public struct HimalayaSheetChrome<
 
 // MARK: - Convenience Initializers
 
-extension HimalayaSheetChrome where LeadingFooter == EmptyView, PrimaryFooter == EmptyView {
+extension HimalayaSheetChrome where Subheader == EmptyView {
+    public init(
+        title: String,
+        systemImage: String,
+        iconTone: HimalayaBadgeTone = .accent,
+        size: HimalayaSheetSize = .standard,
+        cancelTitle: String = "Close",
+        closeHelpText: String? = nil,
+        onClose: @escaping () -> Void,
+        @ViewBuilder leadingFooter: () -> LeadingFooter,
+        @ViewBuilder primaryFooter: () -> PrimaryFooter,
+        @ViewBuilder content: () -> BodyContent
+    ) {
+        self.init(
+            title: title,
+            systemImage: systemImage,
+            iconTone: iconTone,
+            size: size,
+            cancelTitle: cancelTitle,
+            closeHelpText: closeHelpText,
+            onClose: onClose,
+            subheader: { EmptyView() },
+            leadingFooter: leadingFooter,
+            primaryFooter: primaryFooter,
+            content: content
+        )
+    }
+}
+
+extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == EmptyView, PrimaryFooter == EmptyView {
     public init(
         title: String,
         systemImage: String,
@@ -201,6 +241,7 @@ extension HimalayaSheetChrome where LeadingFooter == EmptyView, PrimaryFooter ==
             cancelTitle: cancelTitle,
             closeHelpText: closeHelpText,
             onClose: onClose,
+            subheader: { EmptyView() },
             leadingFooter: { EmptyView() },
             primaryFooter: { EmptyView() },
             content: content
@@ -208,7 +249,7 @@ extension HimalayaSheetChrome where LeadingFooter == EmptyView, PrimaryFooter ==
     }
 }
 
-extension HimalayaSheetChrome where LeadingFooter == EmptyView {
+extension HimalayaSheetChrome where Subheader == EmptyView, LeadingFooter == EmptyView {
     public init(
         title: String,
         systemImage: String,
@@ -228,6 +269,7 @@ extension HimalayaSheetChrome where LeadingFooter == EmptyView {
             cancelTitle: cancelTitle,
             closeHelpText: closeHelpText,
             onClose: onClose,
+            subheader: { EmptyView() },
             leadingFooter: { EmptyView() },
             primaryFooter: primaryFooter,
             content: content
