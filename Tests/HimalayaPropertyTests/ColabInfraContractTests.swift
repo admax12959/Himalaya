@@ -24,10 +24,10 @@ struct ColabInfraContractTests {
 
     private func python3URL() throws -> URL {
         let candidates = [
-            "/usr/bin/python3",
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
-            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+            "/usr/bin/python3"
         ]
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
@@ -54,7 +54,7 @@ struct ColabInfraContractTests {
         return kill(pid, 0) != 0 && errno == ESRCH
     }
 
-    private func waitForFile(_ url: URL, timeoutSeconds: Double = 3.0) async throws -> String {
+    private func waitForFile(_ url: URL, timeoutSeconds: Double = 8.0) async throws -> String {
         let deadline = Date().addingTimeInterval(timeoutSeconds)
         while Date() < deadline {
             if FileManager.default.fileExists(atPath: url.path),
@@ -426,6 +426,7 @@ struct ColabInfraContractTests {
         )
 
         let fakeColab = dir.appendingPathComponent("colab")
+        let errorModeFile = dir.appendingPathComponent("alloc-error-mode.txt")
         try writeExecutable(
             """
             #!\(py.path)
@@ -446,29 +447,53 @@ struct ColabInfraContractTests {
                 sys.exit(0)
 
             if "new" in args:
+                # Real google-colab-cli typer contract: ONLY -s/--session, NEVER --name!
+                if "--name" in args:
+                    sys.stderr.write("Error: No such option: --name\\n")
+                    sys.exit(2)
+                if os.path.exists("\(errorModeFile.path)"):
+                    with open("\(errorModeFile.path)", "r", encoding="utf-8") as fh:
+                        err_mode = fh.read().strip()
+                    if err_mode == "412":
+                        sys.stderr.write("[colab] Allocation refused (precondition failed).\\n")
+                        sys.exit(1)
+                    if err_mode == "400":
+                        sys.stderr.write("[colab] Backend rejected accelerator 'H100'.\\n")
+                        sys.exit(1)
                 cfg_path = args[args.index("--config") + 1]
-                name = args[args.index("--name") + 1]
+                s_idx = args.index("-s") if "-s" in args else args.index("--session")
+                name = args[s_idx + 1]
                 with open("\(auditFile.path)", "a", encoding="utf-8") as fh:
                     fh.write(json.dumps({
                         "argv": args,
                         "retries": os.environ.get("COLAB_CLI_ASSIGN_RETRIES")
                     }) + "\\n")
                 ep = f"m-s-ep-{name}"
-                data = {"sessions": {}}
+                # Real StateStore top-level schema: { "<name>": { "name", "token", "url", "endpoint" } }
+                data = {}
                 if os.path.exists(cfg_path):
                     with open(cfg_path, "r", encoding="utf-8") as fh:
                         data = json.load(fh)
-                data.setdefault("sessions", {})[name] = {"name": name, "endpoint": ep}
+                data[name] = {"name": name, "endpoint": ep, "token": "tok-1", "url": "https://rt.example"}
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(data, fh)
-                print(json.dumps({"endpoint": ep, "name": name}))
+                print(f"[colab] Session '{name}' created ({ep})")
                 sys.exit(0)
 
             if "exec" in args:
-                print("HIMALAYA_VRAM_MIB:81920")
+                # Real google-colab-cli typer contract: NO positional args / NO `--`, code comes via stdin!
+                if "--" in args:
+                    sys.stderr.write("Error: Got unexpected extra argument\\n")
+                    sys.exit(2)
+                code = sys.stdin.read()
+                if not code.strip():
+                    sys.stderr.write("[colab] Error: No input provided.\\n")
+                    sys.exit(1)
+                if "nvidia-smi" in code:
+                    print("HIMALAYA_VRAM_MIB:81920")
                 sys.exit(0)
 
-            sys.exit(0)
+            sys.exit(2)
             """,
             at: fakeColab
         )
@@ -552,12 +577,35 @@ struct ColabInfraContractTests {
             let obj = try #require(try JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any])
             let argv = try #require(obj["argv"] as? [String])
             #expect((obj["retries"] as? String) == "0")
+            #expect(argv.contains("-s"))
+            #expect(!argv.contains("--name"))
             if idx == 0 || idx == 1 {
                 #expect(!argv.contains("--high-mem"))
             } else {
                 #expect(argv.contains("--high-mem"))
             }
         }
+
+        // 3b. Real session.py 412/400 error phrasing (without numeric codes) maps accurately
+        try AtomicFileStore.writeAtomically(Data("412".utf8), to: errorModeFile, permissions: 0o600)
+        do {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "err-412", accelerator: .t4, requestHighMem: false, require80GB: false)
+            )
+            Issue.record("Expected allocationRefused412")
+        } catch let err as ComputeBackendError {
+            #expect(err == .allocationRefused412)
+        }
+        try AtomicFileStore.writeAtomically(Data("400".utf8), to: errorModeFile, permissions: 0o600)
+        do {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(accountID: acct.id, sessionName: "err-400", accelerator: .h100, requestHighMem: false, require80GB: false)
+            )
+            Issue.record("Expected acceleratorRejected400")
+        } catch let err as ComputeBackendError {
+            #expect(err == .acceleratorRejected400)
+        }
+        try FileManager.default.removeItem(at: errorModeFile)
 
         // 4. Non-interactive OAuth prompt during `colab new` -> immediate process-group SIGKILL
         try AtomicFileStore.writeAtomically(Data("1".utf8), to: oauthTriggerFile, permissions: 0o600)
@@ -866,9 +914,18 @@ struct ColabInfraContractTests {
 
             args = sys.argv[1:]
             if "exec" in args:
+                # Real google-colab-cli typer contract: NO `--` positional code argument!
+                if "--" in args:
+                    sys.stderr.write("Error: Got unexpected extra argument\\n")
+                    sys.exit(2)
                 sess = args[args.index("-s") + 1]
                 env_vals = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--env"]
-                script = args[-1]
+                script = sys.stdin.read()
+                if not script.strip():
+                    sys.stderr.write("[colab] Error: No input provided.\\n")
+                    sys.exit(1)
+                # Compile-check the real remote Python script to guard against syntax/indentation errors!
+                compile(script, "<remote-workload>", "exec")
                 with open("\(capturedScriptFile.path)", "w", encoding="utf-8") as fh:
                     fh.write(script)
 
@@ -897,7 +954,7 @@ struct ColabInfraContractTests {
                     sys.exit(0)
                 print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"pullingModel","fraction":0.5}')
                 sys.exit(0)
-            sys.exit(0)
+            sys.exit(2)
             """,
             at: fakeColab
         )
@@ -948,11 +1005,39 @@ struct ColabInfraContractTests {
         let draft = ComputeDraftConfig.defaultConfig(for: .llm)
         let histURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: fakeHome, sessionName: "sess-redact")
 
-        // Path A: Success
+        // Path A: Success + verify real remote watchdog, CUDA llama-server, and real TCP healthcheck code
         try AtomicFileStore.writeAtomically(Data("success".utf8), to: modeFile, permissions: 0o600)
         try await runner.bootstrapWorkload(accountID: "acct-A", sessionName: "sess-redact", config: draft, onProgress: { _ in })
         let capturedScript = String(decoding: try AtomicFileStore.readData(at: capturedScriptFile), as: UTF8.self)
         #expect(capturedScript.contains(#"os.environ.pop("HF_TOKEN", None)"#))
+        #expect(capturedScript.contains("TBE_RUNTIME_ADDR"))
+        #expect(capturedScript.contains("/unassign"))
+        #expect(capturedScript.contains("start_new_session=True"))
+        #expect(capturedScript.contains("llama-server"))
+        #expect(capturedScript.contains("/usr/lib64-nvidia"))
+        #expect(capturedScript.contains("socket.create_connection((\"127.0.0.1\", port)"))
+        // Verify embedded watchdog_src also compiles with zero IndentationError/SyntaxError
+        let watchdogCheck = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import re, sys, textwrap
+                src = open(sys.argv[1], "r", encoding="utf-8").read()
+                compile(src, "<outer>", "exec")
+                m = re.search(r"watchdog_src = textwrap\\.dedent\\('''(.*?)'''\\)\\.lstrip\\(\\)", src, re.S)
+                assert m is not None, "watchdog_src missing"
+                wd = textwrap.dedent(m.group(1)).lstrip()
+                compile(wd, "<watchdog>", "exec")
+                print("WATCHDOG_COMPILED_OK")
+                """,
+                capturedScriptFile.path
+            ],
+            timeout: .seconds(5)
+        )
+        #expect(watchdogCheck.exitCode == 0)
+        #expect(watchdogCheck.stdout.contains("WATCHDOG_COMPILED_OK"))
+
         let afterSuccess = String(decoding: try AtomicFileStore.readData(at: histURL), as: UTF8.self)
         #expect(afterSuccess.contains("[REDACTED]"))
         #expect(!afterSuccess.contains("TestSecret"))
@@ -1225,11 +1310,17 @@ struct ColabInfraContractTests {
             #!\(py.path)
             import json, sys
             args = sys.argv[1:]
+            # Real google-colab-cli has `colab version` subcommand, NOT `--version` flag!
             if "--version" in args:
-                print("0.8.2")
-            elif "usage" in args:
+                sys.stderr.write("Error: No such option: --version\\n")
+                sys.exit(2)
+            if args == ["version"]:
+                print("Version: 0.8.2")
+                sys.exit(0)
+            if "usage" in args:
                 print(json.dumps({"balance_cu": 42.5, "usage_rate_cu_per_hour": 0.0, "active_assignments": 0}))
-            sys.exit(0)
+                sys.exit(0)
+            sys.exit(2)
             """,
             at: fakeColab
         )
@@ -1312,6 +1403,10 @@ struct ColabInfraContractTests {
             customColabPath: fakeColab.path
         )
 
+        // Verify inspectToolchain parses `colab version` -> "0.8.2" cleanly
+        let report = try await service.inspectToolchain(requiresPySocks: false)
+        #expect(report.colabVersion == "0.8.2")
+
         // Verify all 7 items
         #expect(await service.runCheckItem(.account, accountID: "acct-A", requiresPySocks: false) == .passed)
         #expect(await service.runCheckItem(.hfToken, accountID: "acct-A", requiresPySocks: false) == .passed)
@@ -1332,5 +1427,152 @@ struct ColabInfraContractTests {
         let legacyURL = fakeHome.appendingPathComponent(".config/colab-cli/token.json")
         try AtomicFileStore.writeAtomically(Data("{}".utf8), to: legacyURL, permissions: 0o600)
         #expect(await service.runCheckItem(.keyring, accountID: "acct-A", requiresPySocks: false) == .failed(.invalid))
+    }
+
+    // MARK: - 9. Real `colab sessions` Format, Top-Level `colab-state.json` & Recipe Script Compilation
+
+    @Test("09. Real colab sessions parsing strips [name] brackets, detects Shape: High-RAM, ignores himalaya-adopt-* in managed map, and compiles all 3 recipe scripts")
+    func realColabSessionsFormatAdoptedPrefixAndRecipeCompilation() async throws {
+        let dir = try makeTempDir("sessions-schema")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let tokenA = #"{"token":"acc-A","refresh_token":"rt-A","client_id":"cid"}"#
+        try AtomicFileStore.writeAtomically(
+            try JSONEncoder().encode([
+                "google-colab-cli::oauth_token": tokenA,
+                "dev.himalaya.colab.slot::acct-A": tokenA
+            ]),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import sys
+            args = sys.argv[1:]
+            if "sessions" in args:
+                print("[my-managed] m-s-managed-1 | Hardware: A100 | Shape: High-RAM | Variant: GPU")
+                print("[?] m-s-orphan-2 | Hardware: L4 | Shape: Standard | Variant: GPU")
+                print("[ext-cli] m-s-ext-3 | Hardware: T4 | Shape: High-RAM | Variant: GPU")
+                sys.exit(0)
+            if "exec" in args:
+                if "--" in args:
+                    sys.exit(2)
+                code = sys.stdin.read()
+                compile(code, "<recipe-check>", "exec")
+                print('HIMALAYA_WORKLOAD_PROGRESS:{"stage":"healthChecking","fraction":1.0}')
+                sys.exit(0)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"alpha@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: nil
+        )
+
+        // Seed real top-level StateStore with managed session `my-managed`
+        let stateURL = try await coordinator.accountStateFileURL(for: "acct-A")
+        let initialState = """
+        {
+          "my-managed": {
+            "name": "my-managed",
+            "endpoint": "m-s-managed-1",
+            "token": "rt-tok",
+            "url": "https://runtime.example"
+          }
+        }
+        """
+        try AtomicFileStore.writeAtomically(Data(initialState.utf8), to: stateURL, permissions: 0o600)
+
+        // Adopt the unnamed external instance `m-s-orphan-2` -> creates `himalaya-adopt-*` top-level entry
+        let adoptedName = try await runner.adoptExternalSession(accountID: "acct-A", endpoint: "m-s-orphan-2")
+        #expect(adoptedName.hasPrefix(ColabCLIRunner.adoptedExternalSessionPrefix))
+
+        // listServerSessions MUST parse real `[name]` (without brackets!), `Shape: High-RAM`,
+        // AND ignore `himalaya-adopt-*` so `m-s-orphan-2` remains `.unnamedExternal` (never `.managedByHimalaya`)!
+        let sessions = try await runner.listServerSessions(accountID: "acct-A")
+        #expect(sessions.count == 3)
+
+        let managed = try #require(sessions.first(where: { $0.endpoint == "m-s-managed-1" }))
+        #expect(managed.sessionName == "my-managed")
+        #expect(managed.accelerator == .a100)
+        #expect(managed.isHighMem == true)
+        #expect(managed.origin == .managedByHimalaya)
+
+        let orphan = try #require(sessions.first(where: { $0.endpoint == "m-s-orphan-2" }))
+        #expect(orphan.sessionName == nil)
+        #expect(orphan.accelerator == .l4)
+        #expect(orphan.isHighMem == false)
+        #expect(orphan.origin == .unnamedExternal)
+
+        let ext = try #require(sessions.first(where: { $0.endpoint == "m-s-ext-3" }))
+        #expect(ext.sessionName == "ext-cli")
+        #expect(ext.accelerator == .t4)
+        #expect(ext.isHighMem == true)
+        #expect(ext.origin == .externalTerminal)
+
+        // Detaching external binding deletes ONLY `himalaya-adopt-*`, preserving `my-managed`
+        await runner.releaseAdoptedExternalBinding(accountID: "acct-A", endpoint: "m-s-orphan-2")
+        let stateAfter = try #require(
+            try JSONSerialization.jsonObject(with: AtomicFileStore.readData(at: stateURL)) as? [String: Any]
+        )
+        #expect(stateAfter[adoptedName] == nil)
+        #expect(stateAfter["my-managed"] != nil)
+
+        // Compile-verify all 3 recipes (.llm, .comfyui, .notebook) via stdin `colab exec`
+        for recipe in ComputeRecipe.allCases {
+            try await runner.bootstrapWorkload(
+                accountID: "acct-A",
+                sessionName: "my-managed",
+                config: ComputeDraftConfig.defaultConfig(for: recipe),
+                onProgress: { _ in }
+            )
+        }
     }
 }

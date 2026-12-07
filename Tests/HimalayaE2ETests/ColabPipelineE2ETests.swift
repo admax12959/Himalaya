@@ -96,10 +96,10 @@ struct ColabPipelineE2ETests {
 
     private func python3URL() throws -> URL {
         let candidates = [
-            "/usr/bin/python3",
             "/opt/homebrew/bin/python3",
             "/usr/local/bin/python3",
-            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3",
+            "/usr/bin/python3"
         ]
         for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
             return URL(fileURLWithPath: path)
@@ -308,27 +308,50 @@ struct ColabPipelineE2ETests {
                 sys.exit(0)
 
             if "new" in args:
+                if "--name" in args:
+                    sys.stderr.write("Error: No such option: --name\\n")
+                    sys.exit(2)
                 cfg_path = args[args.index("--config") + 1]
-                name = args[args.index("--name") + 1]
+                s_idx = args.index("-s") if "-s" in args else args.index("--session")
+                name = args[s_idx + 1]
                 gpu = args[args.index("--gpu") + 1]
                 assert os.environ.get("COLAB_CLI_ASSIGN_RETRIES") == "0"
                 ep = f"m-s-e2e-{name}"
                 items = _load_srv()
                 items.append({"name": name, "endpoint": ep, "accelerator": gpu, "high_mem": "--high-mem" in args})
                 _save_srv(items)
-                state = {"sessions": {name: {"name": name, "endpoint": ep}}}
+                # Real top-level Pydantic StateStore schema (NO "sessions" wrapper)
+                state = {}
+                if os.path.exists(cfg_path):
+                    with open(cfg_path, "r", encoding="utf-8") as fh:
+                        state = json.load(fh)
+                state[name] = {"name": name, "endpoint": ep, "token": "e2e-rt-tok", "url": "https://runtime.example"}
                 with open(cfg_path, "w", encoding="utf-8") as fh:
                     json.dump(state, fh)
-                print(json.dumps({"endpoint": ep, "name": name}))
+                print(f"[colab] Session '{name}' created ({ep})")
                 sys.exit(0)
 
             if "sessions" in args:
-                print(json.dumps(_load_srv()))
+                # Emit real google-colab-cli text format: `[name] endpoint | Hardware: X | Shape: High-RAM | Variant: GPU`
+                items = _load_srv()
+                if not items:
+                    print("No active sessions.")
+                    sys.exit(0)
+                for it in items:
+                    shape = "High-RAM" if it.get("high_mem") else "Standard"
+                    print(f"[{it['name']}] {it['endpoint']} | Hardware: {it['accelerator']} | Shape: {shape} | Variant: GPU")
                 sys.exit(0)
 
             if "exec" in args:
+                if "--" in args:
+                    sys.stderr.write("Error: Got unexpected extra argument\\n")
+                    sys.exit(2)
                 sess = args[args.index("-s") + 1]
-                script = args[-1]
+                script = sys.stdin.read()
+                if not script.strip():
+                    sys.stderr.write("[colab] Error: No input provided.\\n")
+                    sys.exit(1)
+                compile(script, "<e2e-exec>", "exec")
                 env_pairs = [args[i + 1] for i in range(len(args) - 1) if args[i] == "--env"]
                 if env_pairs:
                     hist_dir = os.path.join(os.environ["HOME"], ".config", "colab-cli", "history")
@@ -336,14 +359,12 @@ struct ColabPipelineE2ETests {
                     with open(os.path.join(hist_dir, f"{sess}.jsonl"), "a", encoding="utf-8") as fh:
                         fh.write(json.dumps({"env": env_pairs, "script": script}) + "\\n")
 
-                if "nvidia-smi" in script:
+                if "nvidia-smi" in script and "HIMALAYA_VRAM_MIB:" in script:
                     print("HIMALAYA_VRAM_MIB:81920")
                     sys.exit(0)
                 if "HIMALAYA_DRIVE_CHECK:" in script:
                     # Execute the real verifyFuseDriveMountScript against fakeMountRoot + fakeProcMounts
                     patched = script.replace("/content/drive", "\(fakeMountRoot.path)")
-                    env_copy = dict(os.environ)
-                    env_copy["HIMALAYA_PROC_MOUNTS_PATH"] = "\(fakeProcMounts.path)"
                     ns = {}
                     old_env = os.environ.get("HIMALAYA_PROC_MOUNTS_PATH")
                     os.environ["HIMALAYA_PROC_MOUNTS_PATH"] = "\(fakeProcMounts.path)"
@@ -365,12 +386,17 @@ struct ColabPipelineE2ETests {
                 sys.exit(0)
 
             if "stop" in args:
-                target_name = args[-1]
+                # Real google-colab-cli typer contract: requires -s/--session, rejects positional session name!
+                if "-s" not in args and "--session" not in args:
+                    sys.stderr.write("Error: Got unexpected extra argument\\n")
+                    sys.exit(2)
+                s_idx = args.index("-s") if "-s" in args else args.index("--session")
+                target_name = args[s_idx + 1]
                 items = [x for x in _load_srv() if x.get("name") != target_name]
                 _save_srv(items)
                 sys.exit(0)
 
-            sys.exit(0)
+            sys.exit(2)
             """,
             at: fakeColab
         )
@@ -468,6 +494,15 @@ struct ColabPipelineE2ETests {
         #expect(alloc.measuredVRAMGB == 80.0)
         #expect(alloc.isHighMem == true)
 
+        // Verify real `colab sessions` text output parsing (`[name] ep | Hardware: A100 | Shape: High-RAM | Variant: GPU`)
+        let liveSessions = try await service.listServerSessions(accountID: account.id)
+        #expect(liveSessions.count == 1)
+        #expect(liveSessions.first?.sessionName == "qwen3-prod")
+        #expect(liveSessions.first?.endpoint == "m-s-e2e-qwen3-prod")
+        #expect(liveSessions.first?.accelerator == .a100)
+        #expect(liveSessions.first?.isHighMem == true)
+        #expect(liveSessions.first?.origin == .managedByHimalaya)
+
         // 5. Drive mount consent -> continue -> dual `/proc/mounts` `fuse.drive` + `MyDrive` verification
         let challenge = try await service.requestDriveMount(accountID: account.id, sessionName: alloc.sessionName)
         #expect(challenge.authorizationURL.absoluteString.contains("drive.file"))
@@ -526,7 +561,10 @@ struct ColabPipelineE2ETests {
         #expect(sshArgv.contains("ExitOnForwardFailure=yes"))
         #expect(sshArgv.contains("BatchMode=yes"))
         #expect(sshArgv.contains("127.0.0.1:\(localPort):127.0.0.1:8000"))
-        #expect(sshArgv.contains(where: { $0.hasPrefix("ProxyCommand=") && $0.contains("proxy_guard.py") }))
+        let proxyCmdArg = try #require(sshArgv.first(where: { $0.hasPrefix("ProxyCommand=") }))
+        #expect(proxyCmdArg.contains("proxy_guard.py"))
+        #expect(proxyCmdArg.contains("ssh --proxy-mode -s '\(alloc.sessionName)'"))
+        #expect(proxyCmdArg.contains("-i '"))
 
         // 8. Stop & verify assignments drop to 0 (and tunnel process is terminated & locked)
         let stopRes = try await service.stopAndVerifySession(
@@ -610,14 +648,21 @@ struct ColabPipelineE2ETests {
         )
 
         let syntheticName = try await runner.adoptExternalSession(accountID: "acct-ext", endpoint: "m-s-browser-42")
-        #expect(syntheticName.hasPrefix("ext-"))
+        #expect(syntheticName.hasPrefix(ColabCLIRunner.adoptedExternalSessionPrefix))
         let stateURL = try await coordinator.accountStateFileURL(for: "acct-ext")
-        let beforeDetach = String(decoding: try AtomicFileStore.readData(at: stateURL), as: UTF8.self)
-        #expect(beforeDetach.contains("m-s-browser-42"))
+        let beforeData = try AtomicFileStore.readData(at: stateURL)
+        let beforeObj = try #require(try JSONSerialization.jsonObject(with: beforeData) as? [String: Any])
+        #expect(beforeObj["sessions"] == nil, "StateStore schema must be top-level without a 'sessions' wrapper")
+        let adoptedEntry = try #require(beforeObj[syntheticName] as? [String: Any])
+        #expect((adoptedEntry["name"] as? String) == syntheticName)
+        #expect((adoptedEntry["endpoint"] as? String) == "m-s-browser-42")
+        #expect((adoptedEntry["token"] as? String) == "")
+        #expect((adoptedEntry["url"] as? String) == "")
 
         await runner.releaseAdoptedExternalBinding(accountID: "acct-ext", endpoint: "m-s-browser-42")
-        let afterDetach = String(decoding: try AtomicFileStore.readData(at: stateURL), as: UTF8.self)
-        #expect(!afterDetach.contains("m-s-browser-42"))
+        let afterData = try AtomicFileStore.readData(at: stateURL)
+        let afterObj = try #require(try JSONSerialization.jsonObject(with: afterData) as? [String: Any])
+        #expect(afterObj[syntheticName] == nil)
         #expect(!FileManager.default.fileExists(atPath: remoteStopLog.path))
     }
 }

@@ -1025,8 +1025,11 @@ public actor ColabSlotCoordinator {
         if combined.contains("to authorize colab-cli") || combined.contains("unauthorized") || combined.contains("invalid_grant") || combined.contains("401") {
             return .oauthAuthorizationRequired
         }
-        if combined.contains("412") {
+        if combined.contains("allocation refused (precondition failed)") || combined.contains("precondition failed") || combined.contains("412") {
             return .allocationRefused412
+        }
+        if combined.contains("backend rejected accelerator") || combined.contains("400") {
+            return .acceleratorRejected400
         }
         if combined.contains("404") {
             return .sessionLost404
@@ -1036,9 +1039,6 @@ public actor ColabSlotCoordinator {
         }
         if combined.contains("503") {
             return .allocationCapacity503
-        }
-        if combined.contains("400") {
-            return .acceleratorRejected400
         }
         return .backendFailure(code: "cli_exit_\(exitCode)")
     }

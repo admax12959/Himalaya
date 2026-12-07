@@ -340,6 +340,7 @@ private final class TunnelLifecycleCollector: @unchecked Sendable {
 /// - `shutdownLocalSubprocessesOnly()` tears down ONLY local tunnels/helpers and NEVER stops remote VMs.
 public actor ColabCLIRunner: ColabCLIRunning {
     private static let logger = Logger(subsystem: "dev.himalaya.infra", category: "ColabCLIRunner")
+    public static let adoptedExternalSessionPrefix = "himalaya-adopt-"
 
     private struct ActiveTunnelEntry {
         let record: ActiveColabTunnelRecord
@@ -562,7 +563,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 if effectiveHighMem && request.accelerator.supportsHighMem {
                     args.append("--high-mem")
                 }
-                args.append(contentsOf: ["--name", uniqueSessionName])
+                args.append(contentsOf: ["-s", uniqueSessionName])
 
                 let newResult = try await Self.runStreamingCommand(
                     executable: colabURL,
@@ -619,13 +620,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     arguments: [
                         "--config", stateFileURL.path,
                         "exec",
-                        "-s", uniqueSessionName,
-                        "--",
-                        vramProbeScript
+                        "-s", uniqueSessionName
                     ],
                     environment: env,
                     timeout: .seconds(30),
-                    abortOnNonInteractiveOAuthPrompt: true
+                    abortOnNonInteractiveOAuthPrompt: true,
+                    stdinPayload: vramProbeScript
                 )
 
                 if vramExec.exit.oauthPromptDetected {
@@ -660,14 +660,15 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let stateFileURL = try await slotCoordinator.accountStateFileURL(for: accountID)
         let syntheticName = try Self.makeSyntheticSessionName(for: endpoint)
 
+        // Real google-colab-cli StateStore schema is top-level `{ "<session>": SessionState }`.
+        // Leaving `token_expires_at` omitted causes `common.py` to refresh proxy `token`/`url` via `list_assignments()`.
         var rootObj = Self.readRawStateJSON(at: stateFileURL)
-        var sessionsMap = (rootObj["sessions"] as? [String: Any]) ?? [:]
-        sessionsMap[syntheticName] = [
+        rootObj[syntheticName] = [
             "name": syntheticName,
             "endpoint": endpoint,
-            "himalaya_synthetic_takeover": true
+            "token": "",
+            "url": ""
         ]
-        rootObj["sessions"] = sessionsMap
         try Self.writeRawStateJSON(rootObj, to: stateFileURL)
 
         lockedShutdownEndpoints.remove(endpoint)
@@ -682,21 +683,17 @@ public actor ColabCLIRunner: ColabCLIRunning {
             return
         }
         var rootObj = Self.readRawStateJSON(at: stateFileURL)
-        guard var sessionsMap = rootObj["sessions"] as? [String: Any] else {
-            return
-        }
         var changed = false
-        for (name, rawEntry) in sessionsMap {
-            if let entry = rawEntry as? [String: Any],
-               (entry["endpoint"] as? String) == endpoint,
-               (entry["himalaya_synthetic_takeover"] as? Bool) == true
+        for (name, rawEntry) in rootObj {
+            if name.hasPrefix(Self.adoptedExternalSessionPrefix),
+               let entry = rawEntry as? [String: Any],
+               (entry["endpoint"] as? String) == endpoint
             {
-                sessionsMap.removeValue(forKey: name)
+                rootObj.removeValue(forKey: name)
                 changed = true
             }
         }
         if changed {
-            rootObj["sessions"] = sessionsMap
             try? Self.writeRawStateJSON(rootObj, to: stateFileURL)
         }
     }
@@ -736,13 +733,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     arguments: [
                         "--config", stateFileURL.path,
                         "exec",
-                        "-s", sessionName,
-                        "--",
-                        "import os; os.sync()"
+                        "-s", sessionName
                     ],
                     environment: env,
                     timeout: .seconds(8),
-                    abortOnNonInteractiveOAuthPrompt: true
+                    abortOnNonInteractiveOAuthPrompt: true,
+                    stdinPayload: "import os\nos.sync()\n"
                 )
             }
         }
@@ -776,7 +772,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             let stopOutcome = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
                 try await Self.runStreamingCommand(
                     executable: colabURL,
-                    arguments: ["--config", stateFileURL.path, "stop", sessionName],
+                    arguments: ["--config", stateFileURL.path, "stop", "-s", sessionName],
                     environment: env,
                     timeout: .seconds(25),
                     abortOnNonInteractiveOAuthPrompt: true
@@ -984,13 +980,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 arguments: [
                     "--config", stateFileURL.path,
                     "exec",
-                    "-s", sessionName,
-                    "--",
-                    verifyScript
+                    "-s", sessionName
                 ],
                 environment: env,
                 timeout: .seconds(25),
-                abortOnNonInteractiveOAuthPrompt: true
+                abortOnNonInteractiveOAuthPrompt: true,
+                stdinPayload: verifyScript
             )
         }
 
@@ -1116,12 +1111,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 var args: [String] = [
                     "--config", stateFileURL.path,
                     "exec",
-                    "-s", sessionName
+                    "-s", sessionName,
+                    "--timeout", "0"
                 ]
                 for pair in envPairs {
                     args.append(contentsOf: ["--env", "\(pair.key)=\(pair.value)"])
                 }
-                args.append(contentsOf: ["--", remoteScript])
 
                 return try await Self.runStreamingCommand(
                     executable: colabURL,
@@ -1129,6 +1124,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     environment: environment,
                     timeout: .seconds(600),
                     abortOnNonInteractiveOAuthPrompt: true,
+                    stdinPayload: remoteScript,
                     onStdoutLine: { line in
                         if let progress = Self.parseWorkloadProgress(from: line) {
                             progressContinuation.yield(progress)
@@ -1173,8 +1169,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let env = try makeSubprocessEnv(proxyConfig: proxyConfig)
 
         let script = """
-        import time
+        import json, os, time
         deadline_path = "/tmp/himalaya-watchdog.deadline"
+        config_path = "/tmp/himalaya-watchdog.json"
         now = time.time()
         try:
             with open(deadline_path, "r", encoding="utf-8") as fh:
@@ -1184,16 +1181,31 @@ public actor ColabCLIRunner: ColabCLIRunning {
         updated = max(current, now) + \(clampedSeconds)
         with open(deadline_path, "w", encoding="utf-8") as fh:
             fh.write(f"{updated:.2f}\\n")
+        try:
+            cfg = {}
+            if os.path.isfile(config_path):
+                with open(config_path, "r", encoding="utf-8") as fh:
+                    loaded = json.load(fh)
+                    if isinstance(loaded, dict):
+                        cfg = loaded
+            cfg["deadline_epoch"] = updated
+            tmp_path = config_path + ".tmp"
+            with open(tmp_path, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+            os.replace(tmp_path, config_path)
+        except Exception:
+            pass
         print(f"HIMALAYA_WATCHDOG_DEADLINE:{updated:.2f}")
         """
 
         let result = try await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
             try await Self.runStreamingCommand(
                 executable: colabURL,
-                arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName, "--", script],
+                arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
                 environment: env,
                 timeout: .seconds(20),
-                abortOnNonInteractiveOAuthPrompt: true
+                abortOnNonInteractiveOAuthPrompt: true,
+                stdinPayload: script
             )
         }
         if result.exit.oauthPromptDetected {
@@ -1248,17 +1260,22 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let proxyGuardScriptURL = try ensureProxyGuardScriptOnDisk()
         let targetSessionArg = sessionName ?? endpoint
-        let rawProxyCommand = [
+        let identityFilePath = Self.resolveSupportedSSHIdentityPath(homeDirectory: homeDirectoryURL)
+
+        var proxyCommandParts: [String] = [
             Self.posixShellQuote(cliPythonURL.path),
             Self.posixShellQuote(proxyGuardScriptURL.path),
             "--config",
             Self.posixShellQuote(stateFileURL.path),
             "ssh",
-            Self.posixShellQuote(targetSessionArg),
-            "--proxy-mode"
-        ].joined(separator: " ")
-
-        let identityFilePath = Self.resolveSupportedSSHIdentityPath(homeDirectory: homeDirectoryURL)
+            "--proxy-mode",
+            "-s",
+            Self.posixShellQuote(targetSessionArg)
+        ]
+        if let identityFilePath, !identityFilePath.isEmpty {
+            proxyCommandParts.append(contentsOf: ["-i", Self.posixShellQuote(identityFilePath)])
+        }
+        let rawProxyCommand = proxyCommandParts.joined(separator: " ")
 
         let tunnelSpec = OpenSSHTunnelSpec(
             localPort: localPort,
@@ -1490,13 +1507,13 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 if let cfToken, !cfToken.isEmpty {
                     args.append(contentsOf: ["--env", "CF_TUNNEL_TOKEN=\(cfToken)"])
                 }
-                args.append(contentsOf: ["--", remoteScript])
                 return try await Self.runStreamingCommand(
                     executable: colabURL,
                     arguments: args,
                     environment: environment,
                     timeout: .seconds(35),
-                    abortOnNonInteractiveOAuthPrompt: true
+                    abortOnNonInteractiveOAuthPrompt: true,
+                    stdinPayload: remoteScript
                 )
             }
         }
@@ -1520,10 +1537,11 @@ public actor ColabCLIRunner: ColabCLIRunning {
         _ = try? await slotCoordinator.withExclusiveAccountSlot(accountID: accountID) { stateFileURL in
             _ = try? await Self.runStreamingCommand(
                 executable: colabURL,
-                arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName, "--", stopScript],
+                arguments: ["--config", stateFileURL.path, "exec", "-s", sessionName],
                 environment: env,
                 timeout: .seconds(15),
-                abortOnNonInteractiveOAuthPrompt: true
+                abortOnNonInteractiveOAuthPrompt: true,
+                stdinPayload: stopScript
             )
         }
     }
@@ -1580,13 +1598,21 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let env = (try? makeSubprocessEnv(proxyConfig: proxyConfig)) ?? baseEnvironmentProvider()
         let out = await AsyncProcessRunner.run(
             executable: colabURL,
-            arguments: ["--version"],
+            arguments: ["version"],
             environment: env,
             timeout: .seconds(5)
         )
         guard out.exitCode == 0, !out.timedOut else { return nil }
-        let trimmed = out.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        return trimmed.isEmpty ? nil : trimmed
+        let firstLine = out.stdout
+            .components(separatedBy: .newlines)
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .first(where: { !$0.isEmpty }) ?? ""
+        guard !firstLine.isEmpty else { return nil }
+        if firstLine.lowercased().hasPrefix("version:") {
+            let stripped = firstLine.dropFirst("version:".count).trimmingCharacters(in: .whitespacesAndNewlines)
+            return stripped.isEmpty ? nil : stripped
+        }
+        return firstLine
     }
 
     // MARK: - App Exit Local-Only Teardown (NEVER Stops Remote Billable VMs)
@@ -1772,17 +1798,28 @@ public actor ColabCLIRunner: ColabCLIRunning {
         environment: [String: String],
         timeout: Duration?,
         abortOnNonInteractiveOAuthPrompt: Bool,
+        stdinPayload: String? = nil,
         onStdoutLine: (@Sendable (String) -> Void)? = nil
     ) async throws -> (stdout: String, stderr: String, exit: StreamingProcessExitResult) {
         let config = StreamingProcessConfiguration(
             executable: executable,
             arguments: arguments,
             environment: environment,
-            enableStdin: false,
+            enableStdin: stdinPayload != nil,
             timeout: timeout,
             abortOnNonInteractiveOAuthPrompt: abortOnNonInteractiveOAuthPrompt
         )
         let session = try StreamingProcessSession.launch(configuration: config)
+        if let stdinPayload {
+            do {
+                if !stdinPayload.isEmpty {
+                    try session.writeStdin(Data(stdinPayload.utf8))
+                }
+            } catch {
+                // Child may have exited early; still close stdin and collect real exit status & stderr.
+            }
+            session.closeStdin()
+        }
         return await withTaskCancellationHandler {
             var stdoutLines: [String] = []
             var stderrLines: [String] = []
@@ -1960,17 +1997,21 @@ public actor ColabCLIRunner: ColabCLIRunning {
         try AtomicFileStore.writeAtomically(data, to: url, permissions: 0o600)
     }
 
+    /// Reads managed local sessions from real top-level `colab-state.json` (`{ "<name>": SessionState }`).
+    /// Strictly ignores synthetic external takeover bindings (`himalaya-adopt-*`) so detached or external
+    /// instances are never misclassified as `.managedByHimalaya`.
     private static func readLocalManagedSessionMap(stateFileURL: URL) -> [String: String] {
         let root = readRawStateJSON(at: stateFileURL)
-        let sessions = (root["sessions"] as? [String: Any]) ?? root
         var byEndpoint: [String: String] = [:]
-        for (name, raw) in sessions {
-            if let dict = raw as? [String: Any],
-               let ep = dict["endpoint"] as? String,
-               !ep.isEmpty
-            {
-                byEndpoint[ep] = name
+        for (name, raw) in root {
+            guard !name.hasPrefix(adoptedExternalSessionPrefix),
+                  let dict = raw as? [String: Any],
+                  let ep = dict["endpoint"] as? String,
+                  !ep.isEmpty
+            else {
+                continue
             }
+            byEndpoint[ep] = name
         }
         return byEndpoint
     }
@@ -2002,10 +2043,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
     private static func readExistingSessionNames(stateFileURL: URL) -> [String] {
         let root = readRawStateJSON(at: stateFileURL)
-        if let sessions = root["sessions"] as? [String: Any] {
-            return Array(sessions.keys)
+        return root.compactMap { key, value in
+            (value is [String: Any]) ? key : nil
         }
-        return Array(root.keys.filter { $0 != "sessions" })
     }
 
     private static func sanitizeSessionNameBase(_ raw: String) -> String {
@@ -2031,7 +2071,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
     }
 
     private static func makeSyntheticSessionName(for endpoint: String) throws -> String {
-        let base = sanitizeSessionNameBase("ext-\(endpoint)")
+        let base = sanitizeSessionNameBase("\(adoptedExternalSessionPrefix)\(endpoint)")
         try ColabHistoryRedactor.validateSessionName(base)
         return base
     }
@@ -2135,7 +2175,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
         }
 
-        // Plain-text table / line parser supporting `[?]` unnamed rows.
+        // Plain-text line parser supporting real `google-colab-cli` format:
+        // `[my-sess] m-s-abc | Hardware: A100 | Shape: High-RAM | Variant: GPU`
+        // and unnamed orphaned server rows: `[?] m-s-orphan | Hardware: L4 | Shape: Standard | Variant: GPU`.
         var sessions: [ColabServerSession] = []
         for rawLine in stdout.components(separatedBy: .newlines) {
             let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2146,16 +2188,45 @@ public actor ColabCLIRunner: ColabCLIRunning {
             else {
                 continue
             }
-            let tokens = line.split(whereSeparator: { $0.isWhitespace }).map(String.init)
-            guard tokens.count >= 2 else { continue }
-            let rawName = tokens[0]
-            let isUnnamed = (rawName == "[?]" || rawName == "?")
-            let endpoint = tokens.first(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") }) ?? tokens[1]
+            let pipeSegments = line.split(separator: "|").map { $0.trimmingCharacters(in: .whitespaces) }
+            let headerTokens = (pipeSegments.first ?? line)
+                .split(whereSeparator: { $0.isWhitespace })
+                .map(String.init)
+            guard headerTokens.count >= 2 else { continue }
+
+            let rawToken = headerTokens[0]
+            let strippedName: String
+            if rawToken.hasPrefix("[") && rawToken.hasSuffix("]") && rawToken.count >= 2 {
+                strippedName = String(rawToken.dropFirst().dropLast()).trimmingCharacters(in: .whitespaces)
+            } else {
+                strippedName = rawToken
+            }
+            let isUnnamed = strippedName.isEmpty || strippedName == "?"
+            let parsedName: String? = isUnnamed ? nil : strippedName
+
+            let allTokens = line.split(whereSeparator: { $0.isWhitespace || $0 == "|" }).map(String.init)
+            let endpoint = headerTokens.dropFirst().first(where: { isValidEndpoint($0) })
+                ?? allTokens.first(where: { $0.hasPrefix("m-s-") || $0.hasPrefix("ep-") })
+                ?? headerTokens[1]
             guard isValidEndpoint(endpoint) else { continue }
 
-            let hwToken = tokens.first(where: { ColabAccelerator.parseCLIHardware($0) != nil }) ?? "GPU"
+            var hwLabel: String?
+            for seg in pipeSegments.dropFirst() {
+                if seg.lowercased().hasPrefix("hardware:") {
+                    let val = seg.dropFirst("hardware:".count).trimmingCharacters(in: .whitespaces)
+                    if !val.isEmpty {
+                        hwLabel = val
+                    }
+                }
+            }
+            let hwToken = hwLabel
+                ?? allTokens.first(where: { ColabAccelerator.parseCLIHardware($0) != nil })
+                ?? "GPU"
             let accel = ColabAccelerator.parseCLIHardware(hwToken)
-            let isHighMem = line.lowercased().contains("high-mem") || line.lowercased().contains("highmem")
+            let lowerLine = line.lowercased()
+            let isHighMem = lowerLine.contains("high-ram")
+                || lowerLine.contains("high-mem")
+                || lowerLine.contains("highmem")
             let managedName = localManagedByEndpoint[endpoint]
             let origin: ColabSessionOrigin = if managedName != nil {
                 .managedByHimalaya
@@ -2168,7 +2239,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
             sessions.append(
                 ColabServerSession(
                     endpoint: endpoint,
-                    sessionName: isUnnamed ? managedName : rawName,
+                    sessionName: managedName ?? parsedName,
                     accelerator: accel,
                     hardwareLabel: hwToken,
                     isHighMem: isHighMem,
@@ -2221,8 +2292,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let root = readRawStateJSON(at: stateFileURL)
-        let sessions = (root["sessions"] as? [String: Any]) ?? root
-        if let entry = sessions[sessionName] as? [String: Any],
+        if let entry = root[sessionName] as? [String: Any],
            let ep = entry["endpoint"] as? String,
            isValidEndpoint(ep)
         {
@@ -2311,38 +2381,514 @@ public actor ColabCLIRunner: ColabCLIRunning {
         return nil
     }
 
-    private static func buildRemoteWorkloadScript(
+    /// Builds the real remote VM workload bootstrap script executed via `colab exec -s <session>` stdin.
+    ///
+    /// Executes 4 real phases on the Colab VM:
+    /// 1. `installingWatchdog`: spawns a detached stdlib-only `/tmp/himalaya-watchdog.py` daemon
+    ///    (`start_new_session=True`, PID file `/tmp/himalaya-watchdog.pid`) monitoring deadline & idle timeout
+    ///    (`/tmp/himalaya-heartbeat` + `nvidia-smi` utilization) and posting `/unassign` to dynamic `TBE_RUNTIME_ADDR`.
+    /// 2. `pullingModel`: fetches recipe dependencies/weights (CUDA prebuilt `llama-server` + HF GGUF with live
+    ///    `downloaded_gb`/`total_gb` reporting for `.llm`; `/content/ComfyUI` for `.comfyui`; Jupyter for `.notebook`).
+    /// 3. `startingServer`: stops any prior managed server strictly by `/tmp/himalaya-workload.pid` + `os.kill`,
+    ///    and starts the detached loopback-only server on `127.0.0.1:<port>`.
+    /// 4. `healthChecking`: polls process liveness AND real `socket.create_connection(("127.0.0.1", port))` readiness
+    ///    before exiting `0` (exits `1` fail-closed if the server crashes or fails to bind).
+    static func buildRemoteWorkloadScript(
         prelude: String,
         config: ComputeDraftConfig
     ) -> String {
-        let modelTarget = (config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
-            $0.isEmpty ? nil : $0
-        } ?? config.modelID
-        let safeModel = modelTarget.replacingOccurrences(of: "\"", with: "")
+        let resolvedRepo: String = {
+            if let custom = config.customModelRepoID?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !custom.isEmpty
+            {
+                return custom
+            }
+            if let builtIn = ComputeModelCatalog.model(id: config.modelID)?.hfRepoID,
+               !builtIn.isEmpty
+            {
+                return builtIn
+            }
+            return config.modelID
+        }()
+
+        let safeRepo = resolvedRepo
+            .replacingOccurrences(of: "\\", with: "")
+            .replacingOccurrences(of: "\"", with: "")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+        let safeQuant = config.quantization.rawValue
+            .replacingOccurrences(of: "\"", with: "")
         let idleSeconds = max(300, config.idleShutdownMinutes * 60)
+        let mountDriveFlag = config.mountDrive ? "True" : "False"
+        let port = config.localPort
 
         return """
         \(prelude)
-        import json, os, signal, sys, time
+        import json
+        import os
+        import re
+        import signal
+        import socket
+        import subprocess
+        import sys
+        import textwrap
+        import threading
+        import time
+        import urllib.request
+
+        WATCHDOG_PID_FILE = "/tmp/himalaya-watchdog.pid"
+        WATCHDOG_CFG_FILE = "/tmp/himalaya-watchdog.json"
+        WATCHDOG_DEADLINE_FILE = "/tmp/himalaya-watchdog.deadline"
+        WATCHDOG_SCRIPT_FILE = "/tmp/himalaya-watchdog.py"
+        WATCHDOG_LOG_FILE = "/tmp/himalaya-watchdog.log"
+        HEARTBEAT_FILE = "/tmp/himalaya-heartbeat"
+        WORKLOAD_PID_FILE = "/tmp/himalaya-workload.pid"
+        WORKLOAD_LOG_FILE = "/tmp/himalaya-workload.log"
+
+        RECIPE = "\(config.recipe.rawValue)"
+        MODEL_REPO = "\(safeRepo)"
+        QUANT_PREF = "\(safeQuant)"
+        MOUNT_DRIVE = \(mountDriveFlag)
+        PORT = \(port)
+        IDLE_TIMEOUT_S = \(idleSeconds)
+        FALLBACK_LLAMA_TAG = "b12430"
+        NVIDIA_LIB_DIR = "/usr/lib64-nvidia"
 
         def _emit(stage, fraction, downloaded_gb=None, total_gb=None):
-            payload = {"stage": stage, "fraction": fraction}
+            payload = {"stage": stage, "fraction": max(0.0, min(1.0, float(fraction)))}
             if downloaded_gb is not None:
-                payload["downloaded_gb"] = downloaded_gb
+                payload["downloaded_gb"] = round(float(downloaded_gb), 2)
             if total_gb is not None:
-                payload["total_gb"] = total_gb
+                payload["total_gb"] = round(float(total_gb), 2)
             sys.stdout.write("HIMALAYA_WORKLOAD_PROGRESS:" + json.dumps(payload, separators=(",", ":")) + "\\n")
             sys.stdout.flush()
 
-        _emit("installingWatchdog", 0.2)
-        with open("/tmp/himalaya-watchdog.deadline", "w", encoding="utf-8") as fh:
-            fh.write(f"{time.time() + \(idleSeconds):.2f}\\n")
-        _emit("pullingModel", 0.5)
-        _workload_recipe = "\(config.recipe.rawValue)"
-        _workload_model = "\(safeModel)"
-        _workload_port = \(config.localPort)
-        _emit("startingServer", 0.8)
-        _emit("healthChecking", 0.95)
+        def _stop_pid_file(pid_path, grace_s=3.0):
+            if not os.path.isfile(pid_path):
+                return
+            try:
+                with open(pid_path, "r", encoding="utf-8") as fh:
+                    old_pid = int(fh.read().strip())
+            except Exception:
+                return
+            if old_pid <= 1 or old_pid == os.getpid():
+                return
+            try:
+                os.kill(old_pid, signal.SIGTERM)
+            except ProcessLookupError:
+                try:
+                    os.remove(pid_path)
+                except OSError:
+                    pass
+                return
+            deadline = time.monotonic() + grace_s
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(old_pid, 0)
+                except ProcessLookupError:
+                    break
+                time.sleep(0.1)
+            else:
+                try:
+                    os.kill(old_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+            try:
+                os.remove(pid_path)
+            except OSError:
+                pass
+
+        def _discover_runtime_addr():
+            addr = os.environ.get("TBE_RUNTIME_ADDR")
+            if addr:
+                return addr
+            try:
+                for entry in os.listdir("/proc"):
+                    if not entry.isdigit():
+                        continue
+                    try:
+                        with open(f"/proc/{entry}/environ", "rb") as fh:
+                            for kv in fh.read().split(b"\\0"):
+                                if kv.startswith(b"TBE_RUNTIME_ADDR="):
+                                    val = kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                                    if val:
+                                        return val
+                    except OSError:
+                        continue
+            except OSError:
+                pass
+            return None
+
+        def _install_watchdog():
+            _emit("installingWatchdog", 0.08)
+            _stop_pid_file(WATCHDOG_PID_FILE, grace_s=2.0)
+            now = time.time()
+            deadline_epoch = now + max(IDLE_TIMEOUT_S, 3600)
+            with open(WATCHDOG_DEADLINE_FILE, "w", encoding="utf-8") as fh:
+                fh.write(f"{deadline_epoch:.2f}\\n")
+            with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
+                fh.write(f"{now:.2f}\\n")
+            cfg = {
+                "deadline_epoch": deadline_epoch,
+                "idle_timeout_s": IDLE_TIMEOUT_S,
+                "cancelled": False,
+                "runtime_addr": _discover_runtime_addr(),
+                "heartbeat": HEARTBEAT_FILE,
+                "deadline_file": WATCHDOG_DEADLINE_FILE,
+                "log": WATCHDOG_LOG_FILE,
+                "poll_s": 15,
+                "started": now,
+            }
+            with open(WATCHDOG_CFG_FILE, "w", encoding="utf-8") as fh:
+                json.dump(cfg, fh)
+
+            watchdog_src = textwrap.dedent('''
+            #!/usr/bin/env python3
+            import json, os, subprocess, sys, time, urllib.request
+
+            def _find_runtime_addr(cfg):
+                addr = cfg.get("runtime_addr") or os.environ.get("TBE_RUNTIME_ADDR")
+                if addr:
+                    return addr
+                try:
+                    for entry in os.listdir("/proc"):
+                        if not entry.isdigit():
+                            continue
+                        try:
+                            with open(f"/proc/{entry}/environ", "rb") as fh:
+                                for kv in fh.read().split(b"\\0"):
+                                    if kv.startswith(b"TBE_RUNTIME_ADDR="):
+                                        return kv.split(b"=", 1)[1].decode("utf-8", errors="ignore").strip()
+                        except OSError:
+                            continue
+                except OSError:
+                    pass
+                return None
+
+            def _gpu_util():
+                try:
+                    out = subprocess.run(
+                        ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=15, check=True
+                    ).stdout
+                    vals = [float(x.strip()) for x in out.splitlines() if x.strip()]
+                    return max(vals) if vals else None
+                except Exception:
+                    return None
+
+            def _unassign(addr):
+                if not addr:
+                    return False
+                for _ in range(3):
+                    try:
+                        req = urllib.request.Request(f"http://{addr}/unassign", data=b"", method="POST")
+                        with urllib.request.urlopen(req, timeout=20) as resp:
+                            if resp.status == 200:
+                                return True
+                    except Exception:
+                        time.sleep(5)
+                return False
+
+            def main():
+                cfg_path = sys.argv[1]
+                last_busy = time.time()
+                while True:
+                    try:
+                        with open(cfg_path, "r", encoding="utf-8") as fh:
+                            cfg = json.load(fh)
+                    except Exception:
+                        time.sleep(15)
+                        continue
+                    if cfg.get("cancelled"):
+                        return 0
+                    now = time.time()
+                    deadline = cfg.get("deadline_epoch")
+                    dfile = cfg.get("deadline_file")
+                    if dfile and os.path.isfile(dfile):
+                        try:
+                            with open(dfile, "r", encoding="utf-8") as fh:
+                                file_dl = float(fh.read().strip())
+                            if not isinstance(deadline, (int, float)) or file_dl > deadline:
+                                deadline = file_dl
+                        except Exception:
+                            pass
+                    if isinstance(deadline, (int, float)) and now >= deadline:
+                        _unassign(_find_runtime_addr(cfg))
+                        return 0
+                    idle_limit = cfg.get("idle_timeout_s")
+                    if isinstance(idle_limit, (int, float)) and idle_limit > 0:
+                        last = float(cfg.get("started") or now)
+                        hb = cfg.get("heartbeat")
+                        if hb and os.path.exists(hb):
+                            try:
+                                last = max(last, os.path.getmtime(hb))
+                            except OSError:
+                                pass
+                        util = _gpu_util()
+                        if util is not None and util >= 5.0:
+                            last_busy = now
+                        if (now - max(last, last_busy)) >= idle_limit:
+                            _unassign(_find_runtime_addr(cfg))
+                            return 0
+                    time.sleep(max(5, int(cfg.get("poll_s") or 15)))
+
+            if __name__ == "__main__":
+                sys.exit(main())
+            ''').lstrip()
+            with open(WATCHDOG_SCRIPT_FILE, "w", encoding="utf-8") as fh:
+                fh.write(watchdog_src)
+            os.chmod(WATCHDOG_SCRIPT_FILE, 0o700)
+            wd_log = open(WATCHDOG_LOG_FILE, "a", encoding="utf-8")
+            wd_proc = subprocess.Popen(
+                [sys.executable, WATCHDOG_SCRIPT_FILE, WATCHDOG_CFG_FILE],
+                stdin=subprocess.DEVNULL,
+                stdout=wd_log,
+                stderr=subprocess.STDOUT,
+                start_new_session=True,
+            )
+            with open(WATCHDOG_PID_FILE, "w", encoding="utf-8") as fh:
+                fh.write(f"{wd_proc.pid}\\n")
+            _emit("installingWatchdog", 0.2)
+
+        def _dir_bytes(path):
+            total = 0
+            for root, _, files in os.walk(path):
+                for name in files:
+                    try:
+                        total += os.path.getsize(os.path.join(root, name))
+                    except OSError:
+                        pass
+            return total
+
+        def _install_prebuilt_llama(bin_root):
+            os.makedirs(bin_root, exist_ok=True)
+            tags = []
+            try:
+                out = subprocess.run(
+                    ["git", "ls-remote", "--tags", "--refs", "https://github.com/ggml-org/llama.cpp", "b*"],
+                    capture_output=True, text=True, timeout=30
+                ).stdout
+                nums = sorted({int(m.group(1)) for m in re.finditer(r"refs/tags/b(\\d+)$", out, re.M)}, reverse=True)
+                tags = [f"b{n}" for n in nums[:4]]
+            except Exception:
+                pass
+            if FALLBACK_LLAMA_TAG not in tags:
+                tags.append(FALLBACK_LLAMA_TAG)
+            chosen_tag = None
+            for tag in tags:
+                existing = os.path.join(bin_root, f"llama-{tag}", "llama-server")
+                if os.path.isfile(existing):
+                    chosen_tag = tag
+                    break
+                base = f"https://github.com/ggml-org/llama.cpp/releases/download/{tag}"
+                archives = (
+                    f"llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                    f"cudart-llama-{tag}-bin-ubuntu-cuda-12.8-x64.tar.gz",
+                )
+                ok = True
+                for name in archives:
+                    dst = os.path.join(bin_root, name)
+                    rc = subprocess.run(["curl", "-fsSL", "--retry", "3", "-o", dst, f"{base}/{name}"]).returncode
+                    if rc != 0:
+                        ok = False
+                        break
+                if ok:
+                    for name in archives:
+                        dst = os.path.join(bin_root, name)
+                        subprocess.run(["tar", "xzf", dst, "-C", bin_root], check=True)
+                        os.remove(dst)
+                    chosen_tag = tag
+                    break
+            if not chosen_tag:
+                raise RuntimeError("unable_to_download_prebuilt_llama_server")
+            bindir = os.path.join(bin_root, f"llama-{chosen_tag}")
+            if not os.path.isfile(os.path.join(bindir, "llama-server")):
+                for r, _, fs in os.walk(bin_root):
+                    if "llama-server" in fs and chosen_tag in r:
+                        bindir = r
+                        break
+            for r, _, fs in os.walk(bin_root):
+                if "cudart" in os.path.basename(r) and chosen_tag in r:
+                    for fname in fs:
+                        if ".so" in fname and not os.path.exists(os.path.join(bindir, fname)):
+                            subprocess.run(["cp", "-a", os.path.join(r, fname), os.path.join(bindir, fname)], check=False)
+            return bindir
+
+        def _pick_gguf_files(repo_id, hf_token, quant_pref):
+            headers = {"User-Agent": "Himalaya/Compute"}
+            if hf_token:
+                headers["Authorization"] = f"Bearer {hf_token}"
+            req = urllib.request.Request(
+                f"https://huggingface.co/api/models/{repo_id}/tree/main?recursive=true",
+                headers=headers,
+            )
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                tree = json.loads(resp.read().decode("utf-8"))
+            ggufs = []
+            for item in tree:
+                path = item.get("path", "")
+                if item.get("type") == "file" and path.lower().endswith(".gguf") and "mmproj" not in path.lower():
+                    size = int((item.get("lfs") or {}).get("size") or item.get("size") or 0)
+                    ggufs.append((path, size))
+            if not ggufs:
+                raise RuntimeError("no_gguf_files_in_repo")
+            wanted = quant_pref.upper() if quant_pref and quant_pref.lower() != "auto" else "Q4_K_M"
+            matched = [(p, s) for p, s in ggufs if wanted in p.upper()]
+            if not matched:
+                for fallback in ("Q4_K_M", "Q6_K", "Q8_0"):
+                    matched = [(p, s) for p, s in ggufs if fallback in p.upper()]
+                    if matched:
+                        break
+            if not matched:
+                matched = [sorted(ggufs, key=lambda x: x[1])[0]]
+            matched.sort(key=lambda x: x[0])
+            return [p for p, _ in matched], sum(s for _, s in matched)
+
+        def _start_llm():
+            models_dir = "/content/models"
+            bin_root = "/content/llama-bin"
+            os.makedirs(models_dir, exist_ok=True)
+            hf_token = _himalaya_env.get("HF_TOKEN")
+            _emit("pullingModel", 0.25)
+            bindir = _install_prebuilt_llama(bin_root)
+            files, total_bytes = _pick_gguf_files(MODEL_REPO, hf_token, QUANT_PREF)
+            total_gb = total_bytes / 1_073_741_824.0 if total_bytes > 0 else None
+            subprocess.run(
+                [sys.executable, "-m", "pip", "install", "-q", "-U", "huggingface_hub"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+            )
+            start_bytes = _dir_bytes(models_dir)
+            done = threading.Event()
+            def _report_dl():
+                while not done.wait(2.0):
+                    got = max(0, _dir_bytes(models_dir) - start_bytes)
+                    got_gb = got / 1_073_741_824.0
+                    frac = 0.25 + 0.50 * (min(1.0, got / total_bytes) if total_bytes > 0 else 0.5)
+                    _emit("pullingModel", frac, downloaded_gb=got_gb, total_gb=total_gb)
+            threading.Thread(target=_report_dl, daemon=True).start()
+            dl_env = dict(os.environ)
+            if hf_token:
+                dl_env["HF_TOKEN"] = hf_token
+            try:
+                dl_cmd = [
+                    sys.executable, "-c",
+                    "import sys; from huggingface_hub import hf_hub_download; "
+                    "[hf_hub_download(repo_id=sys.argv[1], filename=f, local_dir=sys.argv[2]) for f in sys.argv[3:]]",
+                    MODEL_REPO, models_dir, *files
+                ]
+                subprocess.run(dl_cmd, env=dl_env, check=True)
+            finally:
+                done.set()
+            _emit("pullingModel", 0.78, downloaded_gb=total_gb, total_gb=total_gb)
+            _emit("startingServer", 0.82)
+            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
+            model_path = os.path.join(models_dir, files[0])
+            srv_env = dict(os.environ)
+            ld_parts = [bindir, NVIDIA_LIB_DIR, srv_env.get("LD_LIBRARY_PATH", "")]
+            srv_env["LD_LIBRARY_PATH"] = ":".join(p for p in ld_parts if p)
+            log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
+            cmd = [
+                os.path.join(bindir, "llama-server"),
+                "-m", model_path,
+                "-np", "1",
+                "-ngl", "999",
+                "-fa", "on",
+                "--jinja",
+                "--host", "127.0.0.1",
+                "--port", str(PORT),
+            ]
+            return subprocess.Popen(
+                cmd, env=srv_env, stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+            )
+
+        def _start_comfyui():
+            comfy_dir = "/content/ComfyUI"
+            _emit("pullingModel", 0.35)
+            if not os.path.isdir(comfy_dir):
+                subprocess.run(
+                    ["git", "clone", "--depth", "1", "https://github.com/comfyanonymous/ComfyUI.git", comfy_dir],
+                    check=True
+                )
+                req_file = os.path.join(comfy_dir, "requirements.txt")
+                if os.path.isfile(req_file):
+                    subprocess.run([sys.executable, "-m", "pip", "install", "-q", "-r", req_file], check=False)
+            _emit("pullingModel", 0.75)
+            _emit("startingServer", 0.82)
+            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
+            cmd = [sys.executable, os.path.join(comfy_dir, "main.py"), "--listen", "127.0.0.1", "--port", str(PORT)]
+            drive_my_drive = "/content/drive/MyDrive"
+            if MOUNT_DRIVE and os.path.isdir(drive_my_drive):
+                out_dir = os.path.join(drive_my_drive, "Himalaya", "ComfyUI")
+                os.makedirs(out_dir, exist_ok=True)
+                cmd.extend(["--output-directory", out_dir])
+            log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
+            return subprocess.Popen(
+                cmd, cwd=comfy_dir, stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+            )
+
+        def _start_notebook():
+            _emit("pullingModel", 0.5)
+            _emit("startingServer", 0.82)
+            _stop_pid_file(WORKLOAD_PID_FILE, grace_s=3.0)
+            subcmd = "lab" if subprocess.run(
+                [sys.executable, "-m", "jupyter", "lab", "--version"],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
+            ).returncode == 0 else "notebook"
+            cmd = [
+                sys.executable, "-m", "jupyter", subcmd,
+                "--ip=127.0.0.1",
+                f"--port={PORT}",
+                "--no-browser",
+                "--allow-root",
+                "--ServerApp.token=",
+                "--NotebookApp.token=",
+                "--notebook-dir=/content",
+            ]
+            log_fh = open(WORKLOAD_LOG_FILE, "w", encoding="utf-8")
+            return subprocess.Popen(
+                cmd, cwd="/content", stdin=subprocess.DEVNULL,
+                stdout=log_fh, stderr=subprocess.STDOUT, start_new_session=True
+            )
+
+        def _wait_for_port_ready(proc, port, timeout_s=300.0):
+            _emit("healthChecking", 0.9)
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                if proc.poll() is not None:
+                    sys.stderr.write(f"workload_exited_early:{proc.returncode}\\n")
+                    sys.exit(1)
+                try:
+                    with socket.create_connection(("127.0.0.1", port), timeout=2.0):
+                        with open(HEARTBEAT_FILE, "w", encoding="utf-8") as fh:
+                            fh.write(f"{time.time():.2f}\\n")
+                        _emit("healthChecking", 1.0)
+                        return
+                except OSError:
+                    time.sleep(1.0)
+            sys.stderr.write("workload_healthcheck_timeout\\n")
+            sys.exit(1)
+
+        def _main():
+            if PORT == 8080:
+                sys.stderr.write("forbidden_colab_port_8080\\n")
+                sys.exit(1)
+            _install_watchdog()
+            if RECIPE == "llm":
+                proc = _start_llm()
+            elif RECIPE == "comfyui":
+                proc = _start_comfyui()
+            elif RECIPE == "notebook":
+                proc = _start_notebook()
+            else:
+                sys.stderr.write(f"unsupported_recipe:{RECIPE}\\n")
+                sys.exit(1)
+            with open(WORKLOAD_PID_FILE, "w", encoding="utf-8") as fh:
+                fh.write(f"{proc.pid}\\n")
+            _wait_for_port_ready(proc, PORT)
+
+        _main()
         """
     }
 
