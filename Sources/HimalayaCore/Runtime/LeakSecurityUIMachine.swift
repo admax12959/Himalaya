@@ -95,6 +95,7 @@ public enum LeakPostureKind: Sendable, Equatable, Hashable {
     case inconclusive
     case policyIssues(failedCount: Int)
     case ipv6LocalExposed
+    case transparentGatewayManaged(country: String?)
     case awaitingFirstAudit
     case basicIsolationReady
 }
@@ -229,6 +230,9 @@ public struct LeakPostureVerdict: Sendable, Equatable, Hashable {
         } else if snapshot.ipv6 == .localInterfaceExposed {
             kind = .ipv6LocalExposed
             tone = .amber
+        } else if case .gatewayManaged(let country) = snapshot.dualPath {
+            kind = .transparentGatewayManaged(country: country)
+            tone = .neutral
         } else if !snapshot.dualPath.isVerifiedIsolated {
             kind = .awaitingFirstAudit
             tone = .neutral

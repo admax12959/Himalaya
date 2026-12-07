@@ -857,6 +857,7 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
                 proxyEgressCountryCode: nil,
                 proxyEgressResolved: false,
                 hasLocalGlobalIPv6: localIfaces.hasGlobalIPv6,
+                hasActiveTunnelInterface: !localIfaces.activeTunnelInterfaces.isEmpty,
                 directBaseline: .unavailable(reason: failureReason),
                 directIPv6: .failedOrTimedOut(reason: failureReason)
             )
@@ -922,6 +923,7 @@ public struct ProxySentinelProbeService: ProxySentinelProbing, Sendable {
             proxyEgressCountryCode: proxyEgress?.identity.countryCode,
             proxyEgressResolved: proxyEgress != nil,
             hasLocalGlobalIPv6: localIfaces.hasGlobalIPv6,
+            hasActiveTunnelInterface: !localIfaces.activeTunnelInterfaces.isEmpty,
             directBaseline: directBaselineOutcome,
             directIPv6: directIPv6Outcome
         )
