@@ -224,4 +224,254 @@ struct ComputeViewModelTests {
         #expect(vm.draftConfig.recipe == .comfyui)
         #expect(vm.stageUXMachine.hitstopPhase.isPresetFlashActive)
     }
+
+    @Test("Fail-closed launch gate blocks before toolchainReport is inspected")
+    @MainActor
+    func failClosedBeforeToolchainProbe() async {
+        let (vm, _) = makeFixture()
+        #expect(vm.toolchainReport == nil)
+        #expect(vm.launchGateVerdict.isBlocked, "Must fail-closed before toolchain probe completes")
+
+        await vm.bootstrapIfNeeded()
+        #expect(vm.toolchainReport != nil)
+        #expect(!vm.launchGateVerdict.isBlocked)
+    }
+
+    @Test("App restart recovers managed session via .appRestartRecovery; detaching surfaces to external banner without re-attaching")
+    @MainActor
+    func appRestartRecoveryAndDetachAntiLoop() async throws {
+        let managed = ColabServerSession(
+            endpoint: "m-s-managed-42",
+            sessionName: "himalaya-llm-1",
+            accelerator: .a100,
+            hardwareLabel: "A100",
+            isHighMem: false,
+            origin: .managedByHimalaya,
+            estimatedCUPerHour: 11.8,
+            ageMinutes: 5,
+            accountID: "preview-acct-1"
+        )
+        let backend = PreviewComputeBackendService(sessions: [managed], simulatedDelayMs: 80)
+        let (vm, _) = makeFixture(backend: backend)
+
+        await vm.bootstrapIfNeeded()
+
+        // Should have auto-entered .reattaching(..., origin: .appRestartRecovery) and excluded from external banner
+        #expect(!vm.orphanBannerMachine.endpoints.contains("m-s-managed-42"))
+        if case .reattaching(_, let ep, let origin) = vm.pipelineMachine.state {
+            #expect(ep == "m-s-managed-42")
+            #expect(origin == .appRestartRecovery)
+        } else {
+            Issue.record("Expected .appRestartRecovery reattaching, got \(vm.pipelineMachine.state)")
+        }
+
+        // User cancels restart reattach -> must detach locally (NEVER stop remote VM), record detachedManagedEndpoints, and surface to external banner
+        vm.requestCancelActiveRun()
+        for _ in 0..<80 {
+            if vm.pipelineMachine.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+
+        #expect(vm.pipelineMachine.state == .idle)
+        #expect(vm.detachedManagedEndpoints.contains("m-s-managed-42"))
+        #expect(vm.orphanBannerMachine.endpoints.contains("m-s-managed-42"))
+        #expect(vm.orphanBannerMachine.bannerPhase == .expanded)
+        #expect((await backend.recordedStoppedEndpoints()).isEmpty)
+
+        // Subsequent refresh must NOT loop back into .reattaching for this detached endpoint
+        await vm.refreshUsageAndSessions(for: "preview-acct-1")
+        #expect(vm.pipelineMachine.state == .idle)
+        #expect(vm.orphanBannerMachine.endpoints.contains("m-s-managed-42"))
+    }
+
+    @Test("Running cost guards automatically trigger wind-down on maxRunLimitReached and balanceFloorReached")
+    @MainActor
+    func runningCostGuardsTriggerWindDown() async throws {
+        // 1. Max run duration guard
+        let (vm1, _) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 1))
+        await vm1.bootstrapIfNeeded()
+        vm1.setMountDrive(false)
+        vm1.requestStartRun()
+        for _ in 0..<100 {
+            if vm1.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm1.pipelineMachine.isRunning)
+
+        vm1.setMeterTelemetryForTesting(
+            elapsedSeconds: vm1.guardsConfig.maxRunMinutes * 60,
+            billedCostCU: 1.0,
+            deadline: Date().addingTimeInterval(-1)
+        )
+        let triggeredMax = vm1.evaluateRunningCostGuards()
+        #expect(triggeredMax)
+        if case .windingDown = vm1.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected .windingDown on maxRunLimitReached, got \(vm1.pipelineMachine.state)")
+        }
+
+        // 2. Balance floor guard
+        let (vm2, _) = makeFixture(backend: PreviewComputeBackendService(simulatedDelayMs: 1))
+        await vm2.bootstrapIfNeeded()
+        vm2.guardsConfig.balanceFloorCU = 10.0
+        vm2.setMountDrive(false)
+        vm2.requestStartRun()
+        for _ in 0..<100 {
+            if vm2.pipelineMachine.isRunning { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vm2.pipelineMachine.isRunning)
+
+        // Preview balance is 92.4 CU; floor is 10.0 -> 82.4 CU spent breaches floor
+        vm2.setMeterTelemetryForTesting(
+            elapsedSeconds: 60,
+            billedCostCU: 82.5,
+            deadline: Date().addingTimeInterval(3600)
+        )
+        let triggeredFloor = vm2.evaluateRunningCostGuards()
+        #expect(triggeredFloor)
+        if case .windingDown = vm2.pipelineMachine.state {
+            // expected
+        } else {
+            Issue.record("Expected .windingDown on balanceFloorReached, got \(vm2.pipelineMachine.state)")
+        }
+    }
+
+    @Test("In-flight .allocating cancel reconciles landed orphan VM and fails closed if unverified")
+    @MainActor
+    func inFlightAllocatingCancelReconcilesOrphan() async throws {
+        // Case A: orphan lands and stop verifies -> destroyed and returns to .idle
+        let backendOK = PreviewComputeBackendService(simulatedDelayMs: 120)
+        await backendOK.setLandOrphanOnAllocateStart(true)
+        let (vmOK, _) = makeFixture(backend: backendOK)
+        await vmOK.bootstrapIfNeeded()
+        vmOK.setMountDrive(false)
+        vmOK.requestStartRun()
+
+        for _ in 0..<40 {
+            if case .allocating = vmOK.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        if case .allocating = vmOK.pipelineMachine.state {
+            vmOK.requestCancelActiveRun()
+        } else {
+            Issue.record("Expected .allocating before cancel, got \(vmOK.pipelineMachine.state)")
+        }
+
+        for _ in 0..<120 {
+            if vmOK.pipelineMachine.state == .idle { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        #expect(vmOK.pipelineMachine.state == .idle)
+        let stoppedOK = await backendOK.recordedStoppedEndpoints()
+        #expect(stoppedOK.contains(where: { $0.hasPrefix("m-s-orphan-") }), "Must destroy late-landed orphan VM")
+
+        // Case B: orphan lands and stop verification fails -> MUST fail closed to .failed(.stopUnverified)
+        let backendFail = PreviewComputeBackendService(simulatedDelayMs: 120)
+        await backendFail.setLandOrphanOnAllocateStart(true)
+        await backendFail.setStopVerificationShouldSucceed(false)
+        let (vmFail, _) = makeFixture(backend: backendFail)
+        await vmFail.bootstrapIfNeeded()
+        vmFail.setMountDrive(false)
+        vmFail.requestStartRun()
+
+        for _ in 0..<40 {
+            if case .allocating = vmFail.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        vmFail.requestCancelActiveRun()
+
+        for _ in 0..<120 {
+            if case .failed = vmFail.pipelineMachine.state { break }
+            try await Task.sleep(for: .milliseconds(15))
+        }
+        if case .failed(.stopUnverified(let ep)) = vmFail.pipelineMachine.state {
+            #expect(ep.hasPrefix("m-s-orphan-"))
+        } else {
+            Issue.record("Expected .failed(.stopUnverified), got \(vmFail.pipelineMachine.state)")
+        }
+        #expect(vmFail.footerNotice != .cancelledNoCharge)
+    }
+
+    @Test("Atomic 0600 disk persistence round-trips draftConfig, guardsConfig, and recentRuns when enableIO == true")
+    @MainActor
+    func atomicPersistenceRoundTrip() async throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-compute-persist-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+
+        let vm1 = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: PreviewComputeBackendService(simulatedDelayMs: 1),
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vm1.bootstrapIfNeeded()
+        vm1.selectRecipe(.comfyui)
+        vm1.guardsConfig.maxRunMinutes = 240
+        vm1.guardsConfig.balanceFloorCU = 15.0
+        await vm1.flushPersistenceForTesting()
+
+        #expect(FileManager.default.fileExists(atPath: paths.computeHistoryFileURL.path))
+
+        let vm2 = ComputeViewModel(
+            proxyHub: proxyHub,
+            backend: PreviewComputeBackendService(simulatedDelayMs: 1),
+            paths: paths,
+            logCenter: AppLogCenter(capacity: 32),
+            enableIO: true,
+            l10nProvider: { L10n(.zhHans) }
+        )
+        await vm2.bootstrapIfNeeded()
+
+        #expect(vm2.draftConfig.recipe == .comfyui)
+        #expect(vm2.guardsConfig.maxRunMinutes == 240)
+        #expect(vm2.guardsConfig.balanceFloorCU == 15.0)
+    }
+
+    @Test("L10n.computeBackendErrorMessage localizes every ComputeBackendError without leaking Swift enum identifiers")
+    func localizedBackendErrorsNeverLeakEnumNames() {
+        let zh = L10n(.zhHans)
+        let sampleErrors: [ComputeBackendError] = [
+            .keyringUnavailable,
+            .activeAccountNotAdopted,
+            .legacyTokenFileConflict,
+            .oauthAuthorizationRequired,
+            .oauthTimedOut,
+            .oauthRejected,
+            .allocationRefused412,
+            .acceleratorRejected400,
+            .allocationCapacity503,
+            .sessionLost404,
+            .sshConcurrencyLimit429,
+            .localPortInUse(8000),
+            .proxyGuardBlockedAssign,
+            .socks5MissingPySocks,
+            .proxyOffline,
+            .driveMountUnverified,
+            .stopUnverified(endpoint: "m-s-1"),
+            .toolchainMissing,
+            .cancelled,
+            .backendFailure(code: "E_TEST")
+        ]
+        for err in sampleErrors {
+            let msg = zh.computeBackendErrorMessage(err)
+            #expect(!msg.isEmpty)
+            #expect(!msg.contains("allocationRefused412"))
+            #expect(!msg.contains("proxyGuardBlockedAssign"))
+            #expect(!msg.contains("keyringUnavailable"))
+            #expect(!msg.contains("E_TEST"))
+        }
+    }
 }

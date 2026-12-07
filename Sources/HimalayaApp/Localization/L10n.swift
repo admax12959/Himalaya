@@ -5395,4 +5395,50 @@ public struct L10n: Sendable, Equatable {
     public var menuBarComputeIdle: String { t(en: "Idle", zhHans: "未运行", zhHant: "未執行", ja: "待機中", de: "Inaktiv") }
     public var menuBarComputeStarting: String { t(en: "Starting…", zhHans: "启动中…", zhHant: "啟動中…", ja: "起動中…", de: "Startet…") }
     public var menuBarComputeReconnecting: String { t(en: "Reconnecting…", zhHans: "重连中…", zhHant: "重連中…", ja: "再接続中…", de: "Verbinde neu…") }
+    public var computeAdoptExistingAccount: String { t(en: "Adopt Signed-In CLI Account", zhHans: "纳管本机已登录账号", zhHant: "納管本機已登入帳號", ja: "既存の CLI アカウントを取り込む", de: "Bestehendes CLI-Konto übernehmen") }
+
+    public func computeBackendErrorMessage(_ error: ComputeBackendError) -> String {
+        switch error {
+        case .keyringUnavailable:
+            return computeBlockKeyringLocked
+        case .activeAccountNotAdopted:
+            return t(en: "Account is not managed by Himalaya yet; adopt or re-authorize first.", zhHans: "当前系统登录槽尚未由 Himalaya 纳管，请先纳管或重新授权。", zhHant: "目前系統登入槽尚未由 Himalaya 納管，請先納管或重新授權。", ja: "現在のログインスロットは未管理です。取り込みまたは再認可してください。", de: "Konto wird noch nicht von Himalaya verwaltet; bitte zuerst übernehmen oder neu anmelden.")
+        case .legacyTokenFileConflict:
+            return t(en: "A legacy colab-cli token file exists on disk; remove it before adding a new account.", zhHans: "检测到旧版令牌文件残留，为防串号已中止操作，请清理后重试。", zhHant: "偵測到舊版權杖檔案殘留，為防串號已中止操作，請清理後重試。", ja: "旧形式のトークンファイルが検出されました。競合防止のため削除後に再試行してください。", de: "Eine veraltete Token-Datei wurde gefunden; bitte vor dem Hinzufügen entfernen.")
+        case .oauthAuthorizationRequired:
+            return computeBlockAccountExpired
+        case .oauthTimedOut:
+            return t(en: "Authorization timed out; please try again.", zhHans: "授权等待超时，请重新发起授权。", zhHant: "授權等待逾時，請重新發起授權。", ja: "認可がタイムアウトしました。再度お試しください。", de: "Autorisierung abgelaufen; bitte erneut versuchen.")
+        case .oauthRejected:
+            return t(en: "Authorization code was rejected; please verify and paste again.", zhHans: "授权码无效或已被拒绝，请重新获取并粘贴。", zhHant: "授權碼無效或已被拒絕，請重新取得並貼上。", ja: "認可コードが無効です。再度取得して貼り付けてください。", de: "Autorisierungscode abgelehnt; bitte erneut prüfen.")
+        case .allocationRefused412:
+            return t(en: "Colab refused GPU allocation for this account right now.", zhHans: "云端暂时拒绝了当前账号的显卡申请，请检查额度或稍后重试。", zhHant: "雲端暫時拒絕了目前帳號的顯示卡申請，請檢查額度或稍後重試。", ja: "現在このアカウントへの GPU 割り当てが拒否されました。", de: "GPU-Zuweisung wurde für dieses Konto abgelehnt.")
+        case .acceleratorRejected400:
+            return t(en: "Selected GPU configuration is not supported by Colab.", zhHans: "所选显卡规格参数不被云端接受，请更换规格重试。", zhHant: "所選顯示卡規格參數不被雲端接受，請更換規格重試。", ja: "選択した GPU 構成はサポートされていません。", de: "Ausgewählte GPU-Konfiguration wird nicht unterstützt.")
+        case .allocationCapacity503:
+            return t(en: "No matching GPU capacity is available right now; try again later or pick another GPU.", zhHans: "云端当前缺少该型号显卡库存，请稍后重试或更换显卡。", zhHant: "雲端目前缺少該型號顯示卡庫存，請稍後重試或更換顯示卡。", ja: "現在この GPU の空きがありません。別の GPU を選ぶか後ほどお試しください。", de: "Derzeit keine passende GPU-Kapazität verfügbar.")
+        case .sessionLost404:
+            return computeSessionLostTitle
+        case .sshConcurrencyLimit429:
+            return t(en: "Too many concurrent tunnel connections to this machine; wait a moment and retry.", zhHans: "该机器的通道连接数已达上限，请稍候片刻再重试。", zhHant: "該機器的通道連線數已達上限，請稍候片刻再重試。", ja: "トンネル同時接続数が上限に達しました。しばらくしてから再試行してください。", de: "Zu viele gleichzeitige Tunnelverbindungen; bitte kurz warten.")
+        case .localPortInUse(let port):
+            return t(en: "Local port \(port) is already in use; pick another port.", zhHans: "本机 \(port) 端口已被占用，请更换其他端口。", zhHant: "本機 \(port) 連接埠已被佔用，請更換其他連接埠。", ja: "ローカルポート \(port) は使用中です。別のポートを指定してください。", de: "Lokaler Port \(port) ist bereits belegt.")
+        case .proxyGuardBlockedAssign:
+            return t(en: "Blocked an unexpected remote GPU re-allocation during tunnel reconnect to prevent extra billing.", zhHans: "通道重连时拦截到异常的新开机器请求，已自动中止以防重复计费。", zhHant: "通道重連時攔截到異常的新開機器請求，已自動中止以防重複計費。", ja: "再接続時の意図しない新規 GPU 課金を自動遮断しました。", de: "Unerwartete GPU-Neuzuweisung beim Neuverbinden blockiert.")
+        case .socks5MissingPySocks:
+            return computeBlockPySocks
+        case .proxyOffline:
+            return computeBlockOffline
+        case .driveMountUnverified:
+            return computeDriveConsentExpiredPrompt
+        case .stopUnverified:
+            return computeStopUnverifiedSummary
+        case .toolchainMissing:
+            return computeBlockCLIMissing
+        case .cancelled:
+            return computeCancelledNoCharge
+        case .backendFailure:
+            return t(en: "Cloud compute backend returned an unexpected error. Open Run Logs for details.", zhHans: "云算力服务返回异常，请打开运行日志查看详情。", zhHant: "雲算力服務返回異常，請開啟執行日誌查看詳情。", ja: "クラウド計算バックエンドでエラーが発生しました。実行ログを確認してください。", de: "Backend-Fehler aufgetreten. Details finden Sie in den Laufzeitprotokollen.")
+        }
+    }
 }

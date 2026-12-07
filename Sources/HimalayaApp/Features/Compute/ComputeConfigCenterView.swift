@@ -172,6 +172,9 @@ struct ComputeConfigCenterView: View {
                     LabeledRow(l10n.computeCheckItemName(.account)) {
                         HStack(spacing: 8) {
                             ComputeCheckStatusIndicator(status: status, l10n: l10n, isDark: isDark)
+                            HimalayaSecondaryButton(l10n.computeAdoptExistingAccount) {
+                                viewModel.adoptExistingKeyringAccount()
+                            }
                             HimalayaPrimaryButton(l10n.computeFixSignIn) {
                                 viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil)
                             }

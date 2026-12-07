@@ -81,9 +81,11 @@ public final class ComputeViewModel {
     // MARK: Dependencies
     public let proxyHub: ProxyHubViewModel
     private let backend: any ComputeBackendService
+    private let paths: AppSupportPaths
     private let logCenter: AppLogCenter
     private let l10nProvider: @MainActor () -> L10n
     private let enableIO: Bool
+    @ObservationIgnored private let persistenceQueue = FIFOPersistenceQueue(label: "com.himalaya.compute.history")
 
     // MARK: Authoritative Phase 1 FSMs
     public private(set) var pipelineMachine = ColabPipelineMachine()
@@ -103,11 +105,22 @@ public final class ComputeViewModel {
     public var secretRemovePhase: ComputeSecretRemovePhase = .idle
 
     // MARK: Draft & Persisted Domain State
-    public var draftConfig: ComputeDraftConfig = ComputeDraftConfig.defaultConfig(for: .llm)
-    public var guardsConfig: ComputeGuardsConfig = ComputeGuardsConfig()
+    public var draftConfig: ComputeDraftConfig = ComputeDraftConfig.defaultConfig(for: .llm) {
+        didSet {
+            guard !isRestoringPersistedState, draftConfig != oldValue else { return }
+            schedulePersistState()
+        }
+    }
+    public var guardsConfig: ComputeGuardsConfig = ComputeGuardsConfig() {
+        didSet {
+            guard !isRestoringPersistedState, guardsConfig != oldValue else { return }
+            schedulePersistState()
+        }
+    }
     public private(set) var accounts: [ComputeAccountSummary] = []
     public private(set) var usageSnapshot: ComputeUsageSnapshot?
     public private(set) var externalSessionsByEndpoint: [String: ColabServerSession] = [:]
+    public private(set) var detachedManagedEndpoints: Set<String> = []
     public private(set) var recentRuns: [ComputeRunHistoryEntry] = []
     public private(set) var secretMetadata: [ComputeSecretKind: ComputeSecretMetadata] = [:]
     public private(set) var toolchainReport: ComputeToolchainReport?
@@ -116,6 +129,7 @@ public final class ComputeViewModel {
     // MARK: Active Run Telemetry & Port Input Draft
     public var portInputDraft: String = "8000"
     public private(set) var activeSessionName: String?
+    public private(set) var pendingAllocationSessionName: String?
     public private(set) var activeMeasuredVRAMGB: Double?
     public private(set) var activeAllocationAccelerator: ColabAccelerator?
     public private(set) var activeTunnelHandle: ComputeTunnelHandle?
@@ -149,10 +163,13 @@ public final class ComputeViewModel {
     @ObservationIgnored private var orphanSettledTimer: Task<Void, Never>?
     @ObservationIgnored private var lastProgressEmitUptimeNs: UInt64 = 0
     @ObservationIgnored private var hasBootstrappedOnce = false
+    @ObservationIgnored private var isRestoringPersistedState = false
+    @ObservationIgnored private var managedSessionCacheByEndpoint: [String: ColabServerSession] = [:]
 
     public init(
         proxyHub: ProxyHubViewModel,
         backend: any ComputeBackendService,
+        paths: AppSupportPaths = AppSupportPaths(),
         logCenter: AppLogCenter = .shared,
         enableIO: Bool = true,
         l10nProvider: @escaping @MainActor () -> L10n = { L10n(.system) },
@@ -160,6 +177,7 @@ public final class ComputeViewModel {
     ) {
         self.proxyHub = proxyHub
         self.backend = backend
+        self.paths = paths
         self.logCenter = logCenter
         self.enableIO = enableIO
         self.l10nProvider = l10nProvider
@@ -221,6 +239,7 @@ public final class ComputeViewModel {
     }
 
     public var launchGateVerdict: ComputeLaunchGateVerdict {
+        // Fail-closed: before toolchainReport is probed, never assume CLI/PySocks/Keyring/SSH are ready.
         let input = ComputeGateInput(
             config: draftConfig,
             model: currentModelSpec,
@@ -228,10 +247,10 @@ public final class ComputeViewModel {
             activeAccount: activeAccount,
             isNetworkOnline: isNetworkOnlineForCompute,
             requiresPySocksForProxy: requiresPySocksForProxy,
-            hasPySocks: toolchainReport?.hasPySocks ?? true,
-            isCLIToolchainAvailable: toolchainReport?.isColabCLIReady ?? true,
-            isKeyringUnlocked: toolchainReport?.isKeyringAvailable ?? true,
-            sshKeyStatus: toolchainReport?.sshKeyStatus ?? .ed25519Ready,
+            hasPySocks: toolchainReport?.hasPySocks ?? false,
+            isCLIToolchainAvailable: toolchainReport?.isColabCLIReady ?? false,
+            isKeyringUnlocked: toolchainReport?.isKeyringAvailable ?? false,
+            sshKeyStatus: toolchainReport?.sshKeyStatus ?? .missing,
             hasHFToken: hasHFToken
         )
         return ComputeLaunchGateEvaluator.evaluate(input)
@@ -304,17 +323,78 @@ public final class ComputeViewModel {
         (activeAllocationAccelerator ?? draftConfig.accelerator).estimatedCUPerHour
     }
 
-    // MARK: - Bootstrap & Refresh
+    // MARK: - Bootstrap, Persistence & Refresh
+
+    private struct ComputePersistedState: Codable, Sendable {
+        var draftConfig: ComputeDraftConfig
+        var guardsConfig: ComputeGuardsConfig
+        var recentRuns: [ComputeRunHistoryEntry]
+    }
 
     public func bootstrapIfNeeded() async {
         guard !hasBootstrappedOnce else { return }
         hasBootstrappedOnce = true
+        loadPersistedStateIfEnabled()
         await refreshEnvironmentSnapshot()
+    }
+
+    private func loadPersistedStateIfEnabled() {
+        guard enableIO else { return }
+        let fileURL = paths.computeHistoryFileURL
+        guard FileManager.default.fileExists(atPath: fileURL.path) else { return }
+        do {
+            let loaded = try AtomicFileStore.readJSON(ComputePersistedState.self, from: fileURL)
+            isRestoringPersistedState = true
+            draftConfig = loaded.draftConfig
+            guardsConfig = loaded.guardsConfig
+            recentRuns = Array(loaded.recentRuns.prefix(12))
+            portInputDraft = String(draftConfig.localPort)
+            isRestoringPersistedState = false
+        } catch {
+            isRestoringPersistedState = false
+            logCompute(.warning, "Failed to load persisted compute state: \(error)")
+        }
+    }
+
+    private func schedulePersistState() {
+        guard enableIO else { return }
+        let snapshot = ComputePersistedState(
+            draftConfig: draftConfig,
+            guardsConfig: guardsConfig,
+            recentRuns: Array(recentRuns.prefix(12))
+        )
+        let targetPaths = paths
+        let historyURL = paths.computeHistoryFileURL
+        persistenceQueue.enqueue {
+            try? targetPaths.ensureBaseDirectories()
+            try? AtomicFileStore.writeJSON(snapshot, to: historyURL, permissions: 0o600)
+        }
+    }
+
+    public func flushPersistenceForTesting() async {
+        await persistenceQueue.flush()
+    }
+
+    public func adoptExistingKeyringAccount() {
+        Task { [weak self] in
+            guard let self else { return }
+            if let adopted = try? await self.backend.adoptActiveKeyringAccount() {
+                self.accounts = (try? await self.backend.listAccounts()) ?? [adopted]
+                _ = self.preflightCheckMachine.transition(.invalidate(item: .account, hasCloudflareToken: self.hasCFToken))
+                HimalayaHaptics.success()
+                await self.refreshUsageAndSessions(for: adopted.id)
+            }
+        }
     }
 
     public func refreshEnvironmentSnapshot() async {
         do {
-            let loadedAccounts = try await backend.listAccounts()
+            var loadedAccounts = try await backend.listAccounts()
+            if loadedAccounts.isEmpty,
+               let adopted = try? await backend.adoptActiveKeyringAccount()
+            {
+                loadedAccounts = (try? await backend.listAccounts()) ?? [adopted]
+            }
             accounts = loadedAccounts
             if let metaList = try? await backend.loadSecretMetadata() {
                 var map: [ComputeSecretKind: ComputeSecretMetadata] = [:]
@@ -347,8 +427,21 @@ public final class ComputeViewModel {
 
         do {
             let sessions = try await backend.listServerSessions(accountID: accountID)
-            let activeManagedEndpoint = pipelineMachine.activeEndpoint
-            let externals = sessions.filter { $0.endpoint != activeManagedEndpoint }
+            for session in sessions where session.origin == .managedByHimalaya {
+                managedSessionCacheByEndpoint[session.endpoint] = session
+            }
+
+            // App restart recovery: if idle and a Himalaya-managed session is still alive (not detached by user),
+            // exclude it from external banner and seamlessly reattach via `.appRestartRecovery`.
+            var recoveredManagedSession: ColabServerSession?
+            if pipelineMachine.state == .idle {
+                recoveredManagedSession = sessions.first {
+                    $0.origin == .managedByHimalaya && !detachedManagedEndpoints.contains($0.endpoint)
+                }
+            }
+
+            let excludedEndpoint = recoveredManagedSession?.endpoint ?? pipelineMachine.activeEndpoint
+            let externals = sessions.filter { $0.endpoint != excludedEndpoint }
             var map: [String: ColabServerSession] = [:]
             for session in externals {
                 map[session.endpoint] = session
@@ -356,6 +449,15 @@ public final class ComputeViewModel {
             externalSessionsByEndpoint = map
             let effects = orphanBannerMachine.transition(.sessionsRefreshed(endpoints: externals.map(\.endpoint)))
             applyOrphanEffects(effects)
+
+            if let managed = recoveredManagedSession {
+                activeSessionName = managed.sessionName
+                activeAllocationAccelerator = managed.accelerator ?? draftConfig.accelerator
+                let reattachEffects = pipelineMachine.transition(
+                    .startReattach(endpoint: managed.endpoint, origin: .appRestartRecovery)
+                )
+                applyPipelineEffects(reattachEffects)
+            }
         } catch {
             let effects = orphanBannerMachine.transition(.scanFailed)
             applyOrphanEffects(effects)
@@ -1108,6 +1210,10 @@ public final class ComputeViewModel {
                 if origin == .externalTakeover {
                     applyOrphanEffects(orphanBannerMachine.transition(.attachCancelledOrFailed(endpoint: endpoint)))
                 } else {
+                    detachedManagedEndpoints.insert(endpoint)
+                    if let cached = managedSessionCacheByEndpoint[endpoint] {
+                        externalSessionsByEndpoint[endpoint] = cached
+                    }
                     applyOrphanEffects(orphanBannerMachine.transition(.surfaceDetachedSession(endpoint: endpoint)))
                 }
 
@@ -1141,8 +1247,13 @@ public final class ComputeViewModel {
         activePipelineTask?.cancel()
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
-            let verdict = self.launchGateVerdict
+            if self.toolchainReport == nil {
+                self.toolchainReport = try? await self.backend.inspectToolchain(
+                    requiresPySocks: self.requiresPySocksForProxy
+                )
+            }
             guard self.pipelineMachine.activeRunID == runID else { return }
+            let verdict = self.launchGateVerdict
             if verdict.isBlocked {
                 let next = self.pipelineMachine.transition(.preflightFailed(runID: runID))
                 self.applyPipelineEffects(next)
@@ -1160,6 +1271,7 @@ public final class ComputeViewModel {
             return
         }
         let sessionName = "himalaya-\(draftConfig.recipe.rawValue)-\(runID)"
+        pendingAllocationSessionName = sessionName
         let request = ComputeAllocationRequest(
             accountID: accountID,
             sessionName: sessionName,
@@ -1172,6 +1284,9 @@ public final class ComputeViewModel {
             guard let self else { return }
             do {
                 let result = try await self.backend.allocateSession(request: request)
+                if self.pendingAllocationSessionName == sessionName {
+                    self.pendingAllocationSessionName = nil
+                }
                 // Always feed allocationSucceeded so anti-orphan-billing releases late endpoints even if runID changed
                 if self.pipelineMachine.activeRunID != runID {
                     let next = self.pipelineMachine.transition(
@@ -1202,6 +1317,9 @@ public final class ComputeViewModel {
                 )
                 self.applyPipelineEffects(next)
             } catch {
+                if self.pendingAllocationSessionName == sessionName {
+                    self.pendingAllocationSessionName = nil
+                }
                 guard self.pipelineMachine.activeRunID == runID else { return }
                 self.lastErrorDetails = self.localizedBackendError(error)
                 self.sendUXEvent(.asyncWorkFinished)
@@ -1356,9 +1474,43 @@ public final class ComputeViewModel {
 
     private func executeAbortAllocationAndReconcile(runID: UInt64) {
         let accountID = activeAccount?.id
+        let pendingName = pendingAllocationSessionName
+        pendingAllocationSessionName = nil
         activePipelineTask = Task { [weak self] in
             guard let self else { return }
             if let accountID {
+                let liveSessions = (try? await self.backend.listServerSessions(accountID: accountID)) ?? []
+                if let pendingName,
+                   let orphan = liveSessions.first(where: { $0.sessionName == pendingName })
+                {
+                    do {
+                        let stopResult = try await self.backend.stopAndVerifySession(
+                            accountID: accountID,
+                            endpoint: orphan.endpoint,
+                            sessionName: orphan.sessionName,
+                            saveToDrive: false
+                        )
+                        guard self.pipelineMachine.activeRunID == runID else { return }
+                        if !stopResult.verifiedStopped {
+                            self.sendUXEvent(.asyncWorkFinished)
+                            self.lastErrorDetails = self.l10nProvider().computeStopUnverifiedSummary
+                            let failNext = self.pipelineMachine.transition(
+                                .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
+                            )
+                            self.applyPipelineEffects(failNext)
+                            return
+                        }
+                    } catch {
+                        guard self.pipelineMachine.activeRunID == runID else { return }
+                        self.sendUXEvent(.asyncWorkFinished)
+                        self.lastErrorDetails = self.localizedBackendError(error)
+                        let failNext = self.pipelineMachine.transition(
+                            .cancelVerified(runID: runID, failureAfterCleanup: .stopUnverified(endpoint: orphan.endpoint))
+                        )
+                        self.applyPipelineEffects(failNext)
+                        return
+                    }
+                }
                 await self.refreshUsageAndSessions(for: accountID)
             }
             guard self.pipelineMachine.activeRunID == runID else { return }
@@ -1798,7 +1950,7 @@ public final class ComputeViewModel {
         }
     }
 
-    // MARK: - 1Hz Running Meter & History
+    // MARK: - 1Hz Running Meter, Cost Guards & History
 
     private func startMeterTimer() {
         meterTimerTask?.cancel()
@@ -1811,7 +1963,46 @@ public final class ComputeViewModel {
                 let elapsed = max(0, Int(Date().timeIntervalSince(started)))
                 self.liveElapsedSeconds = elapsed
                 self.liveBilledCostCU = (Double(elapsed) / 3600.0) * self.currentRateCUPerHour
+                if self.evaluateRunningCostGuards() {
+                    return
+                }
             }
+        }
+    }
+
+    /// Evaluates active max-run duration and balance-floor cost guards while a GPU session is running.
+    /// Returns `true` if a guard triggered an automatic wind-down stop.
+    @discardableResult
+    public func evaluateRunningCostGuards(now: Date = Date()) -> Bool {
+        guard pipelineMachine.isRunning else { return false }
+
+        if let deadline = watchdogDeadlineAt, now >= deadline {
+            logCompute(.warning, "Max run duration guard reached; winding down automatically")
+            confirmWindDownStop(reason: .maxRunLimitReached)
+            return true
+        }
+        if liveElapsedSeconds >= guardsConfig.maxRunMinutes * 60 {
+            logCompute(.warning, "Max run minutes (\(guardsConfig.maxRunMinutes)m) reached; winding down automatically")
+            confirmWindDownStop(reason: .maxRunLimitReached)
+            return true
+        }
+        let baseBalance = usageSnapshot?.balanceCU ?? activeAccount?.lastKnownBalanceCU
+        if let base = baseBalance,
+           guardsConfig.balanceFloorCU > 0,
+           (base - liveBilledCostCU) <= guardsConfig.balanceFloorCU
+        {
+            logCompute(.warning, "Balance floor guard (\(guardsConfig.balanceFloorCU) CU) reached; winding down automatically")
+            confirmWindDownStop(reason: .balanceFloorReached)
+            return true
+        }
+        return false
+    }
+
+    internal func setMeterTelemetryForTesting(elapsedSeconds: Int, billedCostCU: Double, deadline: Date? = nil) {
+        self.liveElapsedSeconds = elapsedSeconds
+        self.liveBilledCostCU = billedCostCU
+        if let deadline {
+            self.watchdogDeadlineAt = deadline
         }
     }
 
@@ -1839,6 +2030,7 @@ public final class ComputeViewModel {
         if recentRuns.count > 12 {
             recentRuns.removeLast(recentRuns.count - 12)
         }
+        schedulePersistState()
     }
 
     private func logCompute(_ level: AppLogLevel, _ message: String) {
@@ -1848,7 +2040,7 @@ public final class ComputeViewModel {
 
     private func localizedBackendError(_ error: any Error) -> String {
         if let computeErr = error as? ComputeBackendError {
-            return String(describing: computeErr)
+            return l10nProvider().computeBackendErrorMessage(computeErr)
         }
         return error.localizedDescription
     }

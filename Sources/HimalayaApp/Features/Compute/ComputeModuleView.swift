@@ -1,3 +1,4 @@
+import AppKit
 import HimalayaCore
 import HimalayaDesign
 import SwiftUI
@@ -120,14 +121,17 @@ public struct ComputeModuleView: View {
                 }
             }
         }
-        .sheet(item: $viewModel.activeSheet) { sheet in
+        .sheet(item: $viewModel.activeSheet, onDismiss: handleSheetDismissed) { sheet in
             ComputeSheetRouterView(
                 sheet: sheet,
                 viewModel: viewModel,
                 l10n: l10n
             )
         }
-        .background(shortcutHooks)
+        .background(commandReturnHook)
+        .onKeyPress { keyPress in
+            handleWorkspaceKeyPress(keyPress)
+        }
         .task {
             await viewModel.bootstrapIfNeeded()
         }
@@ -262,29 +266,50 @@ public struct ComputeModuleView: View {
         .frame(width: 248)
     }
 
-    // MARK: - Hidden Keyboard Shortcut Hooks (⌘↩, Esc, G)
+    // MARK: - Keyboard Shortcuts (⌘↩ via Command Shortcut; Single-Key G & Esc via Text-Safe .onKeyPress)
 
-    private var shortcutHooks: some View {
-        ZStack {
-            Button(l10n.computeStartRun) {
-                _ = viewModel.handleCommandReturn()
-            }
-            .keyboardShortcut(.return, modifiers: .command)
-
-            Button(l10n.cancel) {
-                _ = viewModel.handleEscape()
-            }
-            .keyboardShortcut(.escape, modifiers: [])
-
-            Button(l10n.computeHeaderConfigButton) {
-                _ = viewModel.handleOpenConfigShortcut()
-            }
-            .keyboardShortcut("g", modifiers: [])
+    private var commandReturnHook: some View {
+        Button(l10n.computeStartRun) {
+            _ = viewModel.handleCommandReturn()
         }
+        .keyboardShortcut(.return, modifiers: .command)
         .opacity(0)
         .frame(width: 0, height: 0)
         .allowsHitTesting(false)
         .accessibilityHidden(true)
+    }
+
+    private func handleSheetDismissed() {
+        if viewModel.oauthPhase != .idle {
+            viewModel.cancelOAuthFlow()
+        }
+    }
+
+    private func handleWorkspaceKeyPress(_ keyPress: KeyPress) -> KeyPress.Result {
+        let isEditingText = NSApp?.keyWindow?.firstResponder is NSTextView
+        if keyPress.key == .escape {
+            let canInterceptWhileEditing = viewModel.stageUXMachine.popoverPhase.isVisible
+                || viewModel.pipelineMachine.isStarting
+            if isEditingText && !canInterceptWhileEditing {
+                return .ignored
+            }
+            if viewModel.handleEscape() {
+                HimalayaHaptics.tap()
+                return .handled
+            }
+            return .ignored
+        }
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(),
+              !isEditingText,
+              keyPress.modifiers.isEmpty
+        else {
+            return .ignored
+        }
+        if keyPress.characters.lowercased() == "g", viewModel.handleOpenConfigShortcut() {
+            HimalayaHaptics.snap()
+            return .handled
+        }
+        return .ignored
     }
 }
 

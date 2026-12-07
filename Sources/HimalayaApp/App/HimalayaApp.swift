@@ -308,6 +308,7 @@ public struct HimalayaDesktopApp: App {
         let computeVM = ComputeViewModel(
             proxyHub: proxyVM,
             backend: computeBackend,
+            paths: paths,
             logCenter: .shared,
             enableIO: true,
             l10nProvider: l10nProvider

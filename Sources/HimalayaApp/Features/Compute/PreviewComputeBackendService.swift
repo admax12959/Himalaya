@@ -15,6 +15,8 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var simulatedDelayMs: Int
     private var stoppedEndpoints: [String] = []
     private var closedTunnels: [String] = []
+    private var stopVerificationShouldSucceed: Bool = true
+    private var landOrphanOnAllocateStart: Bool = false
 
     public init(
         accounts: [ComputeAccountSummary]? = nil,
@@ -60,6 +62,8 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     // Test inspection helpers
     public func recordedStoppedEndpoints() -> [String] { stoppedEndpoints }
     public func recordedClosedTunnels() -> [String] { closedTunnels }
+    public func setStopVerificationShouldSucceed(_ value: Bool) { stopVerificationShouldSucceed = value }
+    public func setLandOrphanOnAllocateStart(_ value: Bool) { landOrphanOnAllocateStart = value }
 
     private func pace() async throws {
         guard simulatedDelayMs > 0 else { return }
@@ -154,6 +158,20 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     }
 
     public func allocateSession(request: ComputeAllocationRequest) async throws -> ComputeAllocationResult {
+        if landOrphanOnAllocateStart {
+            let orphan = ColabServerSession(
+                endpoint: "m-s-orphan-\(request.sessionName)",
+                sessionName: request.sessionName,
+                accelerator: request.accelerator,
+                hardwareLabel: request.accelerator.cliFlagValue,
+                isHighMem: request.requestHighMem,
+                origin: .managedByHimalaya,
+                estimatedCUPerHour: request.accelerator.estimatedCUPerHour,
+                ageMinutes: 0,
+                accountID: request.accountID
+            )
+            sessions.append(orphan)
+        }
         try await pace()
         let vram = request.require80GB ? 80.0 : request.accelerator.nominalVRAMGB
         return ComputeAllocationResult(
@@ -180,8 +198,11 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     ) async throws -> ComputeStopVerificationResult {
         try await pace()
         stoppedEndpoints.append(endpoint)
-        sessions.removeAll { $0.endpoint == endpoint }
-        return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: true)
+        if stopVerificationShouldSucceed {
+            sessions.removeAll { $0.endpoint == endpoint }
+            return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: true)
+        }
+        return ComputeStopVerificationResult(endpoint: endpoint, verifiedStopped: false)
     }
 
     public func requestDriveMount(accountID: String, sessionName: String) async throws -> ComputeDriveMountChallenge {

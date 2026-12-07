@@ -245,6 +245,11 @@ struct ComputeStageCardView: View {
         let amber = HimalayaColor.statusAmber(isDark)
         let isExpired: Bool = if case .linkExpired = viewModel.driveConsentMachine.state { true } else { false }
         let isVerifying: Bool = if case .verifyingMount = viewModel.driveConsentMachine.state { true } else { false }
+        let isWaitingForLink: Bool = if case .waitingForAuthLink = viewModel.driveConsentMachine.state {
+            true
+        } else {
+            viewModel.activeDriveChallenge == nil
+        }
         let remaining = viewModel.driveConsentMachine.remainingSeconds
         let countdownText = l10n.computeDriveAutoCancelCountdown(ComputeViewModel.formatDuration(remaining))
         let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
@@ -275,13 +280,19 @@ struct ComputeStageCardView: View {
                         viewModel.renewDriveConsentLink()
                     }
                 } else {
-                    HimalayaSecondaryButton(l10n.computeDriveOpenAuthPage, systemImage: "arrow.up.right.square") {
+                    HimalayaSecondaryButton(
+                        l10n.computeDriveOpenAuthPage,
+                        systemImage: "arrow.up.right.square",
+                        isLoading: isWaitingForLink,
+                        isDisabled: isWaitingForLink || isVerifying
+                    ) {
                         viewModel.openDriveAuthorizationURL()
                     }
                     HimalayaSecondaryButton(
                         l10n.computeDriveVerifyMount,
                         systemImage: "checkmark.shield",
-                        isLoading: isVerifying
+                        isLoading: isVerifying,
+                        isDisabled: isWaitingForLink || isVerifying
                     ) {
                         viewModel.confirmDriveConsentAuthorized()
                     }
