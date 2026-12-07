@@ -46,7 +46,14 @@ CLT_FRAMEWORKS="/Library/Developer/CommandLineTools/Library/Developer/Frameworks
 if [[ -d "${CLT_FRAMEWORKS}" ]]; then
     TEST_FLAGS+=(-Xswiftc "-F${CLT_FRAMEWORKS}" -Xlinker "-F${CLT_FRAMEWORKS}")
 fi
-swift test "${TEST_FLAGS[@]}"
+# Partition Stage 3 into three disjoint, exhaustive passes (A ∪ B ∪ ¬(A∪B) = 100% of tests)
+# so CPU-bound BFS/Core benchmarks never starve async I/O & timer tests on 3-vCPU CI runners.
+FORMAL_FILTER='^HimalayaFormalTests\.'
+CORE_CPU_FILTER='^HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests)/'
+COMBINED_CPU_FILTER='^(HimalayaFormalTests\.|HimalayaPropertyTests\.(CorePropertyTests|UsageCoreTests|UsageAdversarialTests|UsageExporterTests|DesignSystemContractTests|ArchitectureAndSafetyContractTests)/)'
+swift test "${TEST_FLAGS[@]}" --filter "${FORMAL_FILTER}"
+swift test "${TEST_FLAGS[@]}" --skip-build --filter "${CORE_CPU_FILTER}"
+swift test "${TEST_FLAGS[@]}" --skip-build --skip "${COMBINED_CPU_FILTER}"
 
 echo "=== Stage 4/5: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
 bash "${ROOT_DIR}/scripts/bundle.sh" ${EXTRA_BUNDLE_ARGS[@]+"${EXTRA_BUNDLE_ARGS[@]}"}
