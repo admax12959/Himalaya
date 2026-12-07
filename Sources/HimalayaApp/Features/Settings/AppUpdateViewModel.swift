@@ -67,6 +67,26 @@ public final class AppUpdateViewModel {
     public private(set) var releaseNotesMachine: ReleaseNotesFeedMachine = ReleaseNotesFeedMachine()
     public private(set) var lastReleaseNotesEntries: [ReleaseNoteEntry] = []
     public private(set) var lastReleaseNotesFetchedAt: Date? = nil
+    public private(set) var launchPromptMachine: AppUpdateLaunchPromptMachine = AppUpdateLaunchPromptMachine()
+    public private(set) var launchPromptRelease: GitHubReleaseInfo? = nil
+    public private(set) var launchPromptErrorMessage: String? = nil
+
+    /// Dedicated fine-grained presentation storage for `MainWorkspaceRootView.sheet(isPresented:)`.
+    /// Isolated from download progress properties so progress ticks cause zero root redraws.
+    private var launchPromptPresentedStorage: Bool = false
+
+    public var isLaunchPromptPresented: Bool {
+        get { launchPromptPresentedStorage }
+        set {
+            if !newValue && launchPromptPresentedStorage {
+                remindLaterLaunchPrompt()
+            }
+        }
+    }
+
+    public static let skipArmInitialDuration: TimeInterval = 3.5
+    public static let skipArmCoyoteDuration: TimeInterval = 0.9
+    public static let skipHitstopDuration: TimeInterval = 0.42
 
     public let currentVersion: String
     public let currentBuild: String
@@ -79,9 +99,14 @@ public final class AppUpdateViewModel {
     @ObservationIgnored private let currentBundleURL: URL
     @ObservationIgnored private let l10nProvider: (@MainActor () -> L10n)?
     @ObservationIgnored private let releaseNotesFetcher: (@Sendable (String, HTTPProxyRoute) async throws -> [ReleaseNoteEntry])?
+    @ObservationIgnored private let skipArmInitialDurationSeconds: TimeInterval
+    @ObservationIgnored private let skipArmCoyoteDurationSeconds: TimeInterval
+    @ObservationIgnored private let skipHitstopDurationSeconds: TimeInterval
     @ObservationIgnored private var activeTask: Task<Void, Never>?
     @ObservationIgnored private var releaseNotesTask: Task<Void, Never>?
     @ObservationIgnored private var upToDateConfirmationTask: Task<Void, Never>?
+    @ObservationIgnored private var launchPromptTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var launchPromptPersistTask: Task<Void, Never>?
     @ObservationIgnored private var jobGeneration: UInt64 = 0
     @ObservationIgnored private var bootstrapPhase: BootstrapPhase = .pending
     @ObservationIgnored private var lastObservedProxyPolicy: AppUpdateProxyPolicy
@@ -92,6 +117,8 @@ public final class AppUpdateViewModel {
         case releaseNotes
         case upToDateConfirmation
         case bootstrap
+        case launchPromptTimer
+        case launchPromptPersist
     }
 
     public init(
@@ -108,7 +135,10 @@ public final class AppUpdateViewModel {
         overrideStagedManifest: StagedUpdateManifest? = nil,
         service: AppUpdateService? = nil,
         currentBundleURL: URL = Bundle.main.bundleURL,
-        releaseNotesFetcher: (@Sendable (String, HTTPProxyRoute) async throws -> [ReleaseNoteEntry])? = nil
+        releaseNotesFetcher: (@Sendable (String, HTTPProxyRoute) async throws -> [ReleaseNoteEntry])? = nil,
+        skipArmInitialDuration: TimeInterval = AppUpdateViewModel.skipArmInitialDuration,
+        skipArmCoyoteDuration: TimeInterval = AppUpdateViewModel.skipArmCoyoteDuration,
+        skipHitstopDuration: TimeInterval = AppUpdateViewModel.skipHitstopDuration
     ) {
         self.proxyHub = proxyHub
         self.preferencesController = preferencesController
@@ -117,6 +147,9 @@ public final class AppUpdateViewModel {
         self.enableIO = enableIO
         self.l10nProvider = l10nProvider
         self.releaseNotesFetcher = releaseNotesFetcher
+        self.skipArmInitialDurationSeconds = max(0.01, skipArmInitialDuration)
+        self.skipArmCoyoteDurationSeconds = max(0.01, skipArmCoyoteDuration)
+        self.skipHitstopDurationSeconds = max(0.01, skipHitstopDuration)
         self.service = service ?? AppUpdateService(paths: paths, repository: repository)
         self.lastObservedProxyPolicy = preferencesController?.updateProxyPolicy ?? .automatic
         self.currentVersion = overrideVersion
@@ -246,6 +279,24 @@ public final class AppUpdateViewModel {
         machine.baseline == .openedInstaller && !machine.isBusy
     }
 
+    public var skippedUpdateVersion: String? {
+        preferencesController?.skippedUpdateVersion
+    }
+
+    public var isCurrentUpdateSkipped: Bool {
+        guard let release = displayedRelease else { return false }
+        return isVersionSkipped(release.version)
+    }
+
+    public var isLaunchPromptStagedReady: Bool {
+        guard let promptRelease = launchPromptRelease ?? displayedRelease else { return false }
+        guard let staged = stagedManifest else { return false }
+        guard machine.baseline.isStagedReady, !machine.state.isTerminalSwapLocked, !hasSupersedingUpdate else {
+            return false
+        }
+        return staged.release.version >= promptRelease.version
+    }
+
     public var displayedRelease: GitHubReleaseInfo? {
         if hasSupersedingUpdate || isDownloading {
             return availableRelease ?? stagedManifest?.release
@@ -362,6 +413,38 @@ public final class AppUpdateViewModel {
             resetProgress()
             errorMessage = nil
         }
+        syncSidebarBadgeTone()
+    }
+
+    /// Overrides the next-launch update prompt state in zero-IO `--gui-smoke` / preview runs.
+    public func overrideLaunchPromptForSmoke(
+        release: GitHubReleaseInfo? = nil,
+        staged: Bool = true,
+        promptState: AppUpdateLaunchPromptMachine.State? = nil,
+        errorMessage: String? = nil
+    ) {
+        guard !enableIO else { return }
+        cancelAllLaunchPromptTimers()
+        let smokeRelease = release ?? availableRelease ?? Self.makeSmokeReleaseInfo()
+        launchPromptRelease = smokeRelease
+        availableRelease = smokeRelease
+        if staged {
+            stagedManifest = StagedUpdateManifest(
+                release: smokeRelease,
+                dmgSHA256: String(repeating: "0", count: 64),
+                criticalFileHashes: [:]
+            )
+            machine = AppUpdateMachine(initialState: .idle(baseline: .stagedReady))
+        } else {
+            stagedManifest = nil
+            stagedAppURL = nil
+            machine = AppUpdateMachine(initialState: .idle(baseline: .available))
+        }
+        launchPromptErrorMessage = errorMessage
+        launchPromptMachine = AppUpdateLaunchPromptMachine(
+            initialState: promptState ?? .presented(promptGeneration: 1)
+        )
+        syncLaunchPromptPresentation()
         syncSidebarBadgeTone()
     }
 
@@ -485,24 +568,37 @@ public final class AppUpdateViewModel {
             )
             self.bootstrapPhase = .completed
 
+            // Auto-clear stale (`currentVersion >= skipped`) or corrupted skip entries fail-closed.
+            self.preferencesController?.clearSkippedUpdateVersionIfStale(currentVersionString: version)
+
+            if self.lastCheckedAt == nil, let hydratedCheckedAt = hydrated.lastCheckedAt {
+                self.lastCheckedAt = hydratedCheckedAt
+            }
+
             if let lastSwapError = hydrated.lastSwapError, !lastSwapError.isEmpty {
                 self.logApp(.error, "Previous update swap failed and rolled back: \(lastSwapError)")
                 self.errorMessage = self.currentL10n().updatePreviousSwapFailed(lastSwapError)
             }
 
-            if let manifest = hydrated.stagedManifest, let stagedURL = hydrated.stagedAppURL {
-                let wasStaged = self.machine.baseline.isStagedReady
-                _ = self.machine.transition(event: .hydrateStagedReady)
-                if !wasStaged && self.machine.baseline.isStagedReady {
-                    self.stagedManifest = manifest
-                    self.stagedAppURL = stagedURL
-                    if self.availableRelease == nil {
-                        self.availableRelease = manifest.release
-                    }
-                    self.syncSidebarBadgeTone()
-                    self.logApp(.info, "Hydrated verified staged update \(manifest.release.tagName)")
-                }
+            let hydratedCandidate = self.applyColdStartHydratedArtifacts(hydrated)
+            let canSwapInPlace = GitHubReleaseUpdater.canPerformInPlaceSwap(for: bundleURL)
+            let decision = AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: version,
+                candidateVersion: hydratedCandidate?.version,
+                skippedVersionRaw: self.preferencesController?.skippedUpdateVersion,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: self.launchPromptMachine.state != .hidden,
+                canSwapInPlace: canSwapInPlace,
+                enableIO: self.enableIO
+            )
+            if decision.isEligible, let candidate = hydratedCandidate {
+                self.launchPromptRelease = candidate
+                self.launchPromptErrorMessage = nil
             }
+            let promptEffect = self.launchPromptMachine.transition(.coldStartHydrated(eligible: decision.isEligible))
+            self.executeLaunchPrompt(effect: promptEffect)
+            self.syncLaunchPromptPresentation()
+            self.syncSidebarBadgeTone()
 
             await self.triggerAutomaticCheckIfDue(reason: "bootstrap")
         }
@@ -562,6 +658,7 @@ public final class AppUpdateViewModel {
 
             let autoCheck = self.preferencesController?.autoCheckForUpdates ?? true
             let autoDownload = self.preferencesController?.autoDownloadUpdates ?? true
+            let isAvailableSkipped = self.availableRelease.map { self.isVersionSkipped($0.version) } ?? false
             let shouldResumeDownload = autoCheck
                 && autoDownload
                 && backoffElapsed
@@ -569,6 +666,7 @@ public final class AppUpdateViewModel {
                 && !self.machine.isBusy
                 && !self.machine.state.isTerminalSwapLocked
                 && self.availableRelease != nil
+                && !isAvailableSkipped
                 && (self.machine.baseline == .available || self.machine.baseline == .stagedReadyWithNewerAvailable)
 
             await self.triggerAutomaticCheckIfDue(
@@ -652,10 +750,12 @@ public final class AppUpdateViewModel {
             if shouldClearServiceBackoff {
                 await self.service.clearBackoff()
             }
+            let isAvailableSkipped = self.availableRelease.map { self.isVersionSkipped($0.version) } ?? false
             let shouldResumeDownload = autoDownload
                 && !self.machine.isBusy
                 && !self.machine.state.isTerminalSwapLocked
                 && self.availableRelease != nil
+                && !isAvailableSkipped
                 && (self.machine.baseline == .available || self.machine.baseline == .stagedReadyWithNewerAvailable)
                 && (proxyPolicyChanged || shouldClearServiceBackoff)
 
@@ -671,7 +771,14 @@ public final class AppUpdateViewModel {
     /// is ready and the system is NOT powering off.
     public func handleApplicationWillTerminate(isSystemPoweringOff: Bool) {
         cancelReleaseNotesLoad()
+        cancelAllLaunchPromptTimers()
         guard enableIO else { return }
+        // Anti-lockout & user-intent invariant: never force-install a user-skipped version on quit,
+        // and never corrupt or purge the verified staged bundle so manual install in Settings remains instant.
+        if let manifest = stagedManifest, isVersionSkipped(manifest.release.version) {
+            logApp(.info, "Skipped sync-on-quit swap for user-skipped version \(manifest.release.tagName)")
+            return
+        }
         let effect = machine.transition(event: .appWillTerminate(isPoweringOff: isSystemPoweringOff))
         syncSidebarBadgeTone()
         guard effect == .performSyncSwapOnQuit else { return }
@@ -694,6 +801,7 @@ public final class AppUpdateViewModel {
 
     public func checkForUpdates() {
         guard enableIO else { return }
+        preferencesController?.clearSkippedUpdateVersion()
         let stateBefore = machine.state
         let triggeredFromRetry: Bool = {
             switch stateBefore {
@@ -705,6 +813,7 @@ public final class AppUpdateViewModel {
         }()
         let effect = machine.transition(event: .manualCheckRequested)
         guard effect != .none || machine.state != stateBefore else {
+            syncSidebarBadgeTone()
             return
         }
         clearUpToDateConfirmation()
@@ -718,6 +827,7 @@ public final class AppUpdateViewModel {
 
     public func installAvailableUpdate() {
         guard enableIO else { return }
+        preferencesController?.clearSkippedUpdateVersion()
         clearUpToDateConfirmation()
         errorMessage = nil
         let effect = machine.transition(event: .manualInstallRequested)
@@ -727,11 +837,111 @@ public final class AppUpdateViewModel {
 
     public func relaunchToApplyStagedUpdate() {
         guard enableIO else { return }
+        preferencesController?.clearSkippedUpdateVersion()
         clearUpToDateConfirmation()
         errorMessage = nil
         let effect = machine.transition(event: .relaunchStagedRequested)
         syncSidebarBadgeTone()
         execute(effect: effect)
+    }
+
+    public func clearSkippedUpdateVersion() {
+        preferencesController?.clearSkippedUpdateVersion()
+        syncSidebarBadgeTone()
+    }
+
+    // MARK: - Next-Launch Update Prompt Actions
+
+    public func armSkipLaunchPrompt() {
+        launchPromptErrorMessage = nil
+        let effect = launchPromptMachine.transition(.armSkipRequested)
+        syncLaunchPromptPresentation()
+        executeLaunchPrompt(effect: effect)
+    }
+
+    public func pauseSkipArmTimer() {
+        let effect = launchPromptMachine.transition(.skipHoverEntered)
+        executeLaunchPrompt(effect: effect)
+    }
+
+    public func resumeSkipArmTimer() {
+        let effect = launchPromptMachine.transition(.skipHoverExited)
+        executeLaunchPrompt(effect: effect)
+    }
+
+    public func disarmSkipLaunchPrompt() {
+        let effect = launchPromptMachine.transition(.disarmSkipRequested)
+        executeLaunchPrompt(effect: effect)
+    }
+
+    public func confirmSkipLaunchPrompt() {
+        guard let targetVersion = (launchPromptRelease ?? displayedRelease)?.version.tagString else {
+            return
+        }
+        launchPromptErrorMessage = nil
+        let effect = launchPromptMachine.transition(.confirmSkipRequested)
+        syncLaunchPromptPresentation()
+        executeLaunchPrompt(effect: effect, targetVersionTag: targetVersion)
+    }
+
+    public func clearLaunchPromptError() {
+        launchPromptErrorMessage = nil
+    }
+
+    /// Optimistic instant dismiss for the current launch only (re-prompts on next launch).
+    /// Blocked while an atomic skip write or relaunch swap is in flight to prevent split-brain state.
+    public func remindLaterLaunchPrompt() {
+        guard !launchPromptMachine.state.isPersistingSkip,
+              !isLaunchingRelaunchSwap,
+              !isRelaunchScheduled
+        else {
+            return
+        }
+        // Cancel an in-flight manual download triggered from the prompt so dismissing "Remind Later"
+        // never surprises the user with an unexpected relaunch in the background.
+        if case .downloading(.manual, _, _) = machine.state {
+            cancelActiveUpdate()
+        }
+        let wasPresented = launchPromptMachine.state.isPresented
+        launchPromptErrorMessage = nil
+        let effect = launchPromptMachine.transition(.remindLaterRequested)
+        executeLaunchPrompt(effect: effect)
+        syncLaunchPromptPresentation()
+        if wasPresented && !launchPromptMachine.state.isPresented {
+            schedulePostLaunchPromptAutomaticCheckIfDue()
+        }
+    }
+
+    /// Primary CTA from the launch prompt: relaunches immediately when staged ready, or starts
+    /// an in-place verified download & swap when only prior-session metadata is cached.
+    public func installOrRelaunchFromLaunchPrompt() {
+        disarmSkipLaunchPrompt()
+        launchPromptErrorMessage = nil
+        preferencesController?.clearSkippedUpdateVersion()
+        syncSidebarBadgeTone()
+
+        guard enableIO else { return }
+
+        // Defense-in-depth: never let an in-flight automatic background check/download block the user's explicit CTA.
+        switch machine.state {
+        case .checking(.automatic, _, _), .downloading(.automatic, _, _):
+            cancelActiveTaskAndResetProgress()
+            _ = machine.transition(event: .cancelRequested(automaticOnly: true))
+            syncSidebarBadgeTone()
+        default:
+            break
+        }
+
+        if isLaunchPromptStagedReady {
+            relaunchToApplyStagedUpdate()
+            return
+        }
+
+        if let promptRelease = launchPromptRelease, availableRelease == nil {
+            availableRelease = promptRelease
+            promoteColdStartBaseline(to: stagedManifest != nil ? .stagedReadyWithNewerAvailable : .available)
+        }
+        installAvailableUpdate()
     }
 
     public func cancelActiveUpdate() {
@@ -897,6 +1107,7 @@ public final class AppUpdateViewModel {
 
     private func triggerAutomaticCheckIfDue(reason: String, forceCheckIfNotDue: Bool = false) async {
         guard enableIO, bootstrapPhase.isCompleted else { return }
+        guard !launchPromptMachine.state.isPresented else { return }
         guard preferencesController?.autoCheckForUpdates ?? true else { return }
         guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
 
@@ -911,7 +1122,7 @@ public final class AppUpdateViewModel {
 
             case .networkError, .rateLimited, .checksumFailed, .signatureFailed, .installFailed:
                 let elapsed = await service.isBackoffElapsed()
-                guard enableIO, (preferencesController?.autoCheckForUpdates ?? true) else { return }
+                guard enableIO, !launchPromptMachine.state.isPresented, (preferencesController?.autoCheckForUpdates ?? true) else { return }
                 guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
                 guard elapsed else {
                     return
@@ -931,7 +1142,7 @@ public final class AppUpdateViewModel {
             isDue = await service.isAutomaticCheckDue()
         }
         guard isDue else { return }
-        guard enableIO, (preferencesController?.autoCheckForUpdates ?? true) else { return }
+        guard enableIO, !launchPromptMachine.state.isPresented, (preferencesController?.autoCheckForUpdates ?? true) else { return }
         guard !machine.isBusy, !machine.state.isTerminalSwapLocked else { return }
 
         let effect = machine.transition(event: .autoCheckRequested)
@@ -1046,13 +1257,18 @@ public final class AppUpdateViewModel {
                             && (self.preferencesController?.autoDownloadUpdates ?? true)
                         let alreadyStagedSameOrNewer = (self.stagedManifest?.release.version).map { $0 >= release.version } ?? false
                         let supersedesStaged = (self.stagedManifest?.release.version).map { release.version > $0 } ?? false
-                        let shouldAutoDownload = autoDownloadEnabled && !alreadyStagedSameOrNewer
+                        let versionSkipped = self.isVersionSkipped(release.version)
+                        let shouldAutoDownload = autoDownloadEnabled && !alreadyStagedSameOrNewer && !versionSkipped
                         let nextEffect = self.machine.transition(
                             event: .checkFoundUpdate(
                                 autoDownloadEnabled: shouldAutoDownload,
                                 supersedesStaged: supersedesStaged
                             )
                         )
+                        // Mid-session discovery stays strictly silent until next launch (never pops up mid-session).
+                        let promptEffect = self.launchPromptMachine.transition(.midSessionUpdateDiscovered)
+                        self.executeLaunchPrompt(effect: promptEffect)
+                        self.syncLaunchPromptPresentation()
                         if origin == .manual && alreadyStagedSameOrNewer && !supersedesStaged {
                             self.flashUpToDateConfirmation()
                         } else {
@@ -1136,6 +1352,9 @@ public final class AppUpdateViewModel {
                 self.resetProgress()
                 if origin == .manual {
                     self.errorMessage = self.currentL10n().updateProxyBlockedError
+                    if self.launchPromptMachine.state.isPresented {
+                        self.launchPromptErrorMessage = self.errorMessage
+                    }
                 }
                 _ = self.machine.transition(event: .downloadFailed(reason: .proxyBlockedFailClosed))
                 self.syncSidebarBadgeTone()
@@ -1182,6 +1401,11 @@ public final class AppUpdateViewModel {
                         self.stagedManifest = manifest
                         self.stagedAppURL = stagedURL
                         self.errorMessage = nil
+                        if origin == .automatic {
+                            let promptEffect = self.launchPromptMachine.transition(.midSessionUpdateDiscovered)
+                            self.executeLaunchPrompt(effect: promptEffect)
+                            self.syncLaunchPromptPresentation()
+                        }
                         let relaunchImmediately = (origin == .manual)
                         let nextEffect = self.machine.transition(
                             event: .downloadStagedReady(relaunchImmediately: relaunchImmediately)
@@ -1196,6 +1420,11 @@ public final class AppUpdateViewModel {
                         self.resetProgress()
                         self.errorMessage = nil
                         _ = self.machine.transition(event: .downloadOpenedInstaller)
+                        if self.launchPromptMachine.state.isPresented {
+                            let promptEffect = self.launchPromptMachine.transition(.dismissForLaunch)
+                            self.executeLaunchPrompt(effect: promptEffect)
+                            self.syncLaunchPromptPresentation()
+                        }
                         self.syncSidebarBadgeTone()
                         if origin == .manual {
                             NSWorkspace.shared.activateFileViewerSelecting([dmgURL])
@@ -1217,6 +1446,9 @@ public final class AppUpdateViewModel {
                     self.resetProgress()
                     if origin == .manual {
                         self.errorMessage = self.currentL10n().updateErrorMessage(error)
+                        if self.launchPromptMachine.state.isPresented {
+                            self.launchPromptErrorMessage = self.errorMessage
+                        }
                         self.logApp(.error, "Update download failed: \(error.localizedDescription)")
                     } else {
                         await self.service.recordDownloadFailureBackoff()
@@ -1232,6 +1464,9 @@ public final class AppUpdateViewModel {
                     self.resetProgress()
                     if origin == .manual {
                         self.errorMessage = self.localizedErrorMessage(for: error)
+                        if self.launchPromptMachine.state.isPresented {
+                            self.launchPromptErrorMessage = self.errorMessage
+                        }
                         self.logApp(.error, "Update download failed: \(error.localizedDescription)")
                     } else {
                         await self.service.recordDownloadFailureBackoff()
@@ -1297,6 +1532,9 @@ public final class AppUpdateViewModel {
             let localized = currentL10n().updateStagedArtifactMissing
             logApp(.error, "Staged update artifact is missing during relaunch swap")
             errorMessage = localized
+            if launchPromptMachine.state.isPresented {
+                launchPromptErrorMessage = localized
+            }
             stagedManifest = nil
             stagedAppURL = nil
             resetProgress()
@@ -1353,6 +1591,9 @@ public final class AppUpdateViewModel {
                 self.logApp(.error, "Failed launching relaunch swap: \(error.localizedDescription)")
                 self.resetProgress()
                 self.errorMessage = self.currentL10n().updateErrorMessage(error)
+                if self.launchPromptMachine.state.isPresented {
+                    self.launchPromptErrorMessage = self.errorMessage
+                }
                 let failureKind = error.failureKind
                 _ = self.machine.transition(event: .relaunchSwapFailed(reason: failureKind))
                 if Self.shouldInvalidateStagedBundle(for: error) {
@@ -1370,6 +1611,9 @@ public final class AppUpdateViewModel {
                 self.logApp(.error, "Failed launching relaunch swap: \(error.localizedDescription)")
                 self.resetProgress()
                 self.errorMessage = self.localizedErrorMessage(for: error)
+                if self.launchPromptMachine.state.isPresented {
+                    self.launchPromptErrorMessage = self.errorMessage
+                }
                 _ = self.machine.transition(event: .relaunchSwapFailed(reason: .installFailed))
                 self.syncSidebarBadgeTone()
             }
@@ -1444,6 +1688,9 @@ public final class AppUpdateViewModel {
             if isRelaunchScheduled || isLaunchingRelaunchSwap {
                 return .green
             }
+            if isCurrentUpdateSkipped {
+                return nil
+            }
             if hasSupersedingUpdate || machine.baseline == .available {
                 return .amber
             }
@@ -1455,6 +1702,199 @@ public final class AppUpdateViewModel {
         if sidebarBadgeTone != nextTone {
             sidebarBadgeTone = nextTone
         }
+    }
+
+    // MARK: - Next-Launch Prompt Helpers
+
+    private func isVersionSkipped(_ version: AppSemanticVersion) -> Bool {
+        AppUpdateLaunchPromptEligibility.isVersionSkipped(
+            version,
+            skippedVersionRaw: preferencesController?.skippedUpdateVersion
+        )
+    }
+
+    /// Hydrates staged bundle and/or prior-session cached release on cold start and promotes
+    /// `machine` baseline so "Download & Update" is never a no-op when only cache exists.
+    private func applyColdStartHydratedArtifacts(_ hydrated: HydratedUpdateState) -> GitHubReleaseInfo? {
+        var highestCandidate: GitHubReleaseInfo?
+
+        if let manifest = hydrated.stagedManifest, let stagedURL = hydrated.stagedAppURL {
+            let wasStaged = machine.baseline.isStagedReady
+            _ = machine.transition(event: .hydrateStagedReady)
+            if !wasStaged && machine.baseline.isStagedReady {
+                stagedManifest = manifest
+                stagedAppURL = stagedURL
+                if availableRelease == nil {
+                    availableRelease = manifest.release
+                }
+                logApp(.info, "Hydrated verified staged update \(manifest.release.tagName)")
+            }
+            highestCandidate = manifest.release
+        }
+
+        if let cached = hydrated.cachedAvailableRelease {
+            if let staged = hydrated.stagedManifest {
+                if cached.version > staged.release.version {
+                    availableRelease = cached
+                    promoteColdStartBaseline(to: .stagedReadyWithNewerAvailable)
+                    highestCandidate = cached
+                    logApp(.info, "Hydrated superseding cached update \(cached.tagName) over staged \(staged.release.tagName)")
+                }
+            } else {
+                if availableRelease == nil || cached.version > availableRelease!.version {
+                    availableRelease = cached
+                }
+                promoteColdStartBaseline(to: .available)
+                highestCandidate = cached
+                logApp(.info, "Hydrated prior-session cached update \(cached.tagName)")
+            }
+        }
+
+        return highestCandidate
+    }
+
+    private func promoteColdStartBaseline(to targetBaseline: AppUpdatePreparedBaseline) {
+        switch machine.state {
+        case .idle(.none), .upToDate:
+            machine = AppUpdateMachine(initialState: .idle(baseline: targetBaseline))
+        case .idle(.stagedReady) where targetBaseline == .stagedReadyWithNewerAvailable:
+            machine = AppUpdateMachine(initialState: .idle(baseline: .stagedReadyWithNewerAvailable))
+        case .checking(let origin, .none, let pending):
+            machine = AppUpdateMachine(
+                initialState: .checking(origin: origin, baseline: targetBaseline, pendingManualCheck: pending)
+            )
+        case .checking(let origin, .stagedReady, let pending) where targetBaseline == .stagedReadyWithNewerAvailable:
+            machine = AppUpdateMachine(
+                initialState: .checking(origin: origin, baseline: .stagedReadyWithNewerAvailable, pendingManualCheck: pending)
+            )
+        default:
+            break
+        }
+    }
+
+    private func syncLaunchPromptPresentation() {
+        let nextPresented = launchPromptMachine.state.isPresented
+        if launchPromptPresentedStorage != nextPresented {
+            launchPromptPresentedStorage = nextPresented
+        }
+    }
+
+    private func executeLaunchPrompt(
+        effect: AppUpdateLaunchPromptMachine.Effect,
+        targetVersionTag: String? = nil
+    ) {
+        switch effect {
+        case .none:
+            return
+
+        case .startSkipDisarmTimer(let armGen, let coyoteGrace):
+            cancelLaunchPromptTimerTask()
+            let duration = coyoteGrace ? skipArmCoyoteDurationSeconds : skipArmInitialDurationSeconds
+            let task = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(Int((duration * 1_000).rounded())))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.launchPromptTimerTask = nil
+                self.setManagedTask(nil, for: .launchPromptTimer)
+                _ = self.launchPromptMachine.transition(.skipArmTimedOut(armGeneration: armGen))
+                self.syncLaunchPromptPresentation()
+            }
+            launchPromptTimerTask = task
+            setManagedTask(task, for: .launchPromptTimer)
+
+        case .cancelSkipDisarmTimer:
+            cancelLaunchPromptTimerTask()
+
+        case .persistSkip(let armGen):
+            cancelLaunchPromptTimerTask()
+            launchPromptPersistTask?.cancel()
+            guard let versionTag = targetVersionTag else {
+                _ = launchPromptMachine.transition(.skipPersistFailed(armGeneration: armGen))
+                syncLaunchPromptPresentation()
+                return
+            }
+            let task = Task { [weak self] in
+                guard let self else { return }
+                defer {
+                    if self.launchPromptMachine.state.activeArmGeneration == armGen {
+                        self.launchPromptPersistTask = nil
+                        self.setManagedTask(nil, for: .launchPromptPersist)
+                    }
+                }
+                guard let prefs = self.preferencesController else {
+                    self.logApp(.error, "Skipped update persistence failed: preferences store unavailable")
+                    self.launchPromptErrorMessage = self.currentL10n().updatePromptSkipSaveFailed
+                    _ = self.launchPromptMachine.transition(.skipPersistFailed(armGeneration: armGen))
+                    self.syncLaunchPromptPresentation()
+                    return
+                }
+                let result = await prefs.persistSkippedUpdateVersion(versionTag)
+                guard !Task.isCancelled else { return }
+                switch result {
+                case .success:
+                    self.launchPromptErrorMessage = nil
+                    let nextEffect = self.launchPromptMachine.transition(.skipPersistSucceeded(armGeneration: armGen))
+                    self.syncLaunchPromptPresentation()
+                    self.syncSidebarBadgeTone()
+                    self.executeLaunchPrompt(effect: nextEffect)
+                case .failure(let error):
+                    self.logApp(.error, "Failed persisting skipped update version \(versionTag): \(error.localizedDescription)")
+                    self.launchPromptErrorMessage = self.currentL10n().updatePromptSkipSaveFailed
+                    _ = self.launchPromptMachine.transition(.skipPersistFailed(armGeneration: armGen))
+                    self.syncLaunchPromptPresentation()
+                    self.syncSidebarBadgeTone()
+                }
+            }
+            launchPromptPersistTask = task
+            setManagedTask(task, for: .launchPromptPersist)
+
+        case .startHitstopDismissTimer(let armGen):
+            cancelLaunchPromptTimerTask()
+            let duration = skipHitstopDurationSeconds
+            let task = Task { [weak self] in
+                do {
+                    try await Task.sleep(for: .milliseconds(Int((duration * 1_000).rounded())))
+                } catch {
+                    return
+                }
+                guard !Task.isCancelled, let self else { return }
+                self.launchPromptTimerTask = nil
+                self.setManagedTask(nil, for: .launchPromptTimer)
+                _ = self.launchPromptMachine.transition(.hitstopCompleted(armGeneration: armGen))
+                self.syncLaunchPromptPresentation()
+                if !self.launchPromptMachine.state.isPresented {
+                    self.schedulePostLaunchPromptAutomaticCheckIfDue()
+                }
+            }
+            launchPromptTimerTask = task
+            setManagedTask(task, for: .launchPromptTimer)
+
+        case .cancelAllPromptTimers:
+            cancelAllLaunchPromptTimers()
+        }
+    }
+
+    private func schedulePostLaunchPromptAutomaticCheckIfDue() {
+        guard enableIO, bootstrapPhase.isCompleted else { return }
+        Task { [weak self] in
+            await self?.triggerAutomaticCheckIfDue(reason: "post-launch-prompt")
+        }
+    }
+
+    private func cancelLaunchPromptTimerTask() {
+        launchPromptTimerTask?.cancel()
+        launchPromptTimerTask = nil
+        setManagedTask(nil, for: .launchPromptTimer)
+    }
+
+    private func cancelAllLaunchPromptTimers() {
+        cancelLaunchPromptTimerTask()
+        launchPromptPersistTask?.cancel()
+        launchPromptPersistTask = nil
+        setManagedTask(nil, for: .launchPromptPersist)
     }
 
     private func logApp(_ level: AppLogLevel, _ message: String) {

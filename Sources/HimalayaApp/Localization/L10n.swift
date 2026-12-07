@@ -1292,6 +1292,112 @@ public struct L10n: Sendable, Equatable {
         }
     }
 
+    // MARK: - Next-Launch Update Prompt
+    public var updatePromptTitle: String { t(en: "Update Available", zhHans: "发现新版本", zhHant: "發現新版本", ja: "新しいバージョン", de: "Update verfügbar") }
+    public var updatePromptTrustVerified: String { t(en: "Verified & Ready", zhHans: "已核验就绪", zhHant: "已驗證就緒", ja: "検証済み・準備完了", de: "Geprüft & bereit") }
+    public var updatePromptTrustAvailable: String { t(en: "New Release", zhHans: "新正式版", zhHant: "新正式版", ja: "新しい正式版", de: "Neue Version") }
+    public var updatePromptTrustPopoverTitle: String { t(en: "SHA-256 & Signature", zhHans: "SHA-256 与签名校验", zhHant: "SHA-256 與簽章驗證", ja: "SHA-256・署名検証", de: "SHA-256 & Signatur") }
+    public var updatePromptTrustPopoverVerifiedBody: String {
+        t(
+            en: "Downloaded in the background and verified against SHA-256 checksum and code signature. Relaunching swaps atomically and rolls back automatically on failure.",
+            zhHans: "安装包已在后台完成下载，并核验 SHA-256 摘要与代码签名完整性；重启时采用原子替换，失败自动回滚。",
+            zhHant: "安裝包已在背景完成下載，並驗證 SHA-256 摘要與程式碼簽章完整性；重啟時採用原子替換，失敗自動回滾。",
+            ja: "バックグラウンドで取得され、SHA-256 ハッシュとコード署名を検証済みです。再起動時にアトミックに置換し、失敗時は自動ロールバックします。",
+            de: "Im Hintergrund geladen und per SHA-256-Prüfsumme sowie Codesignatur verifiziert. Der Neustart ersetzt atomar mit automatischem Rollback bei Fehlern."
+        )
+    }
+    public var updatePromptTrustPopoverAvailableBody: String {
+        t(
+            en: "Not pre-downloaded yet. Clicking Download & Update fetches the package in place, verifies SHA-256 and code signature, and can be cancelled anytime.",
+            zhHans: "尚未在后台预下载此版本；点击「下载并更新」将在本窗口底部原地拉取并校验 SHA-256 与代码签名，随时可取消。",
+            zhHant: "尚未在背景預先下載此版本；點擊「下載並更新」將在本視窗底部原地拉取並驗證 SHA-256 與程式碼簽章，隨時可取消。",
+            ja: "まだ事前ダウンロードされていません。「ダウンロードして更新」でその場で取得・SHA-256 と署名を検証し、いつでもキャンセルできます。",
+            de: "Noch nicht vorgeladen. „Laden & Aktualisieren“ lädt direkt hier, prüft SHA-256 sowie Codesignatur und lässt sich jederzeit abbrechen."
+        )
+    }
+    public var updatePromptTrustHelp: String {
+        t(
+            en: "Inspect SHA-256 checksum and code signature verification details",
+            zhHans: "查看 SHA-256 与代码签名校验详情",
+            zhHant: "檢視 SHA-256 與程式碼簽章驗證詳情",
+            ja: "SHA-256・コード署名検証の詳細を表示",
+            de: "Details zur SHA-256- und Signaturprüfung anzeigen"
+        )
+    }
+    public var updatePromptHighlightsHeading: String { t(en: "Highlights", zhHans: "本版核心更新", zhHant: "本版核心更新", ja: "主な変更点", de: "Highlights") }
+    public var updatePromptFullChangelog: String { t(en: "Full Notes", zhHans: "完整日志", zhHant: "完整日誌", ja: "全文を見る", de: "Alle Hinweise") }
+    public func updatePromptExpandMore(_ remainingCount: Int) -> String {
+        t(
+            en: "Show \(remainingCount) more",
+            zhHans: "展开其余 \(remainingCount) 项更新",
+            zhHant: "展開其餘 \(remainingCount) 項更新",
+            ja: "ほか \(remainingCount) 件を表示",
+            de: "\(remainingCount) weitere anzeigen"
+        )
+    }
+    public var updatePromptCollapseMore: String { t(en: "Show less", zhHans: "收起更多更新", zhHant: "收合更多更新", ja: "表示を減らす", de: "Weniger anzeigen") }
+    public var updatePromptFallbackTitle: String { t(en: "Stability improvements and refinements", zhHans: "包含稳定性修复与交互打磨", zhHant: "包含穩定性修復與互動打磨", ja: "安定性の向上と細部の改善", de: "Stabilitätsverbesserungen und Feinschliff") }
+    public var updatePromptFallbackBody: String {
+        t(
+            en: "Release summary is unavailable offline. You can still install safely now or view the full changelog later in Settings.",
+            zhHans: "当前处于离线状态或未附带变更摘要，仍可安全完成升级；联网后可在设置页随时查阅完整更新日志。",
+            zhHant: "目前處於離線狀態或未附帶變更摘要，仍可安全完成升級；連線後可在設定頁隨時查閱完整更新日誌。",
+            ja: "オフラインまたは変更要約が未添付ですが、このまま安全に更新できます。完全な変更履歴は設定からいつでも確認できます。",
+            de: "Versionshinweise sind offline nicht verfügbar. Das Update lässt sich dennoch sicher installieren; das vollständige Protokoll ist später in den Einstellungen abrufbar."
+        )
+    }
+    public var updatePromptSkipVersion: String { t(en: "Skip This Version", zhHans: "跳过此版本", zhHant: "略過此版本", ja: "このバージョンをスキップ", de: "Version überspringen") }
+    public var updatePromptSkipVersionHelp: String {
+        t(
+            en: "Skip reminders for this release; newer releases will still notify on next launch",
+            zhHans: "仅跳过此版本，未来更高版本发布时仍会在下次打开时提醒",
+            zhHant: "僅略過此版本，未來更高版本發佈時仍會在下次開啟時提醒",
+            ja: "このバージョンの通知のみスキップします。さらに新しいバージョンでは再度通知されます",
+            de: "Nur diese Version überspringen; neuere Versionen werden beim nächsten Start wieder angezeigt"
+        )
+    }
+    public func updatePromptConfirmSkip(_ tag: String) -> String {
+        t(
+            en: "Skip \(tag)?",
+            zhHans: "确认跳过 \(tag)？",
+            zhHant: "確認略過 \(tag)？",
+            ja: "\(tag) をスキップしますか？",
+            de: "\(tag) überspringen?"
+        )
+    }
+    public var updatePromptPersistingSkip: String { t(en: "Saving…", zhHans: "正在写入偏好…", zhHant: "正在寫入偏好…", ja: "保存中…", de: "Speichern…") }
+    public func updatePromptSkippedConfirmed(_ tag: String) -> String {
+        t(
+            en: "Skipped \(tag)",
+            zhHans: "已跳过 \(tag)",
+            zhHant: "已略過 \(tag)",
+            ja: "\(tag) をスキップしました",
+            de: "\(tag) übersprungen"
+        )
+    }
+    public var updatePromptRemindLater: String { t(en: "Remind Later", zhHans: "稍后提醒", zhHant: "稍後提醒", ja: "あとで通知", de: "Später") }
+    public var updatePromptRestartNow: String { t(en: "Restart & Update", zhHans: "立即重启并更新", zhHant: "立即重啟並更新", ja: "再起動して更新", de: "Neu starten & Aktualisieren") }
+    public var updatePromptRelaunchScheduled: String { t(en: "Update Scheduled", zhHans: "已安排原子升级", zhHant: "已安排原子升級", ja: "更新を予約しました", de: "Update geplant") }
+    public var updatePromptSkipSaveFailed: String {
+        t(
+            en: "Could not save preference; this version was not skipped.",
+            zhHans: "偏好文件写入失败，已回滚且未跳过此版本。",
+            zhHant: "偏好檔案寫入失敗，已回滾且未略過此版本。",
+            ja: "設定の保存に失敗したため、スキップは取り消されました。",
+            de: "Einstellung konnte nicht gespeichert werden; Version wurde nicht übersprungen."
+        )
+    }
+    public var updateSkippedShort: String { t(en: "Skipped", zhHans: "已跳过", zhHant: "已略過", ja: "スキップ済み", de: "Übersprungen") }
+    public func updateSkippedHelp(_ tag: String) -> String {
+        t(
+            en: "Launch prompt skipped for \(tag). You can still install manually here anytime.",
+            zhHans: "已跳过 \(tag) 的启动提醒，仍可随时在此手动安装。",
+            zhHant: "已略過 \(tag) 的啟動提醒，仍可隨時在此手動安裝。",
+            ja: "\(tag) の起動時通知をスキップしています。ここからいつでも手動インストールできます。",
+            de: "Start-Hinweis für \(tag) übersprungen. Manuelle Installation ist jederzeit möglich."
+        )
+    }
+
     // MARK: - Logs
     public var logsCopy: String { t(en: "Copy", zhHans: "复制", zhHant: "複製", ja: "コピー", de: "Kopieren") }
     public var logsCopySelected: String { t(en: "Copy Selected", zhHans: "复制所选", zhHant: "複製所選", ja: "選択行をコピー", de: "Auswahl kopieren") }

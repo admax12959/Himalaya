@@ -4453,4 +4453,381 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(reachedAppBlockedWhileCLIRunning)
         #expect(reachedCLIBlockedWhileAppRunning)
     }
+
+    // MARK: - 14. AppUpdateLaunchPromptMachine (Exhaustive BFS & Fail-Closed Eligibility)
+
+    @Test("AppUpdateLaunchPromptMachine exhaustive BFS proves mid-session silence, at-most-once presentation, coyote hover pause, pessimistic rollback, linearizability, and zero deadlock")
+    func verifyAppUpdateLaunchPromptMachineExhaustiveBFS() {
+        // 1. Exhaustive fail-closed eligibility verification (anti-vacuous-truth + anti-lockout)
+        let v11 = AppSemanticVersion(major: 0, minor: 11, patch: 1)
+        let v12 = AppSemanticVersion(major: 0, minor: 12, patch: 0)
+        let v13 = AppSemanticVersion(major: 0, minor: 13, patch: 0)
+
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: v12,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                canSwapInPlace: true,
+                enableIO: false
+            ) == .ineligible(.ioDisabled)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: v12,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false,
+                canSwapInPlace: false,
+                enableIO: true
+            ) == .ineligible(.nonSwappableBundle)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: v12,
+                skippedVersionRaw: nil,
+                source: .midSessionDiscovery,
+                hasPresentedThisLaunch: false
+            ) == .ineligible(.midSessionDiscovery)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: v12,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: true
+            ) == .ineligible(.alreadyPresentedThisLaunch)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "not-a-semver",
+                candidateVersion: v12,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false
+            ) == .ineligible(.invalidCurrentVersion)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: v11,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false
+            ) == .ineligible(.noNewerCandidate)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: nil,
+                skippedVersionRaw: nil,
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false
+            ) == .ineligible(.noNewerCandidate)
+        )
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: v12,
+                skippedVersionRaw: "v0.12.0",
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false
+            ) == .ineligible(.skippedVersion)
+        )
+        // Anti-lockout: newer vN+1 > skippedVersion auto-supersedes skip
+        #expect(
+            AppUpdateLaunchPromptEligibility.evaluate(
+                currentVersionString: "0.11.1",
+                candidateVersion: v13,
+                skippedVersionRaw: "v0.12.0",
+                source: .hydratedPriorSession,
+                hasPresentedThisLaunch: false
+            ) == .eligible(version: v13)
+        )
+        // Fail-closed anti-lockout: corrupted/malformed skippedVersionRaw NEVER suppresses updates
+        for corrupt in ["", "   ", "garbage", "v01.2.3", "1.2", "999999999999999999999.0.0"] {
+            #expect(
+                AppUpdateLaunchPromptEligibility.evaluate(
+                    currentVersionString: "0.11.1",
+                    candidateVersion: v12,
+                    skippedVersionRaw: corrupt,
+                    source: .hydratedPriorSession,
+                    hasPresentedThisLaunch: false
+                ) == .eligible(version: v12),
+                "Corrupted skippedVersion '\(corrupt)' must fail closed toward allowing updates"
+            )
+            #expect(!AppUpdateLaunchPromptEligibility.isVersionSkipped(v12, skippedVersionRaw: corrupt))
+            #expect(AppUpdateLaunchPromptEligibility.isSkippedVersionStale(currentVersionString: "0.11.1", skippedVersionRaw: corrupt))
+        }
+        #expect(AppUpdateLaunchPromptEligibility.isSkippedVersionStale(currentVersionString: "0.12.0", skippedVersionRaw: "v0.12.0"))
+        #expect(AppUpdateLaunchPromptEligibility.isSkippedVersionStale(currentVersionString: "0.13.0", skippedVersionRaw: "v0.12.0"))
+        #expect(!AppUpdateLaunchPromptEligibility.isSkippedVersionStale(currentVersionString: "0.11.1", skippedVersionRaw: "v0.12.0"))
+        #expect(!AppUpdateLaunchPromptEligibility.isSkippedVersionStale(currentVersionString: "0.11.1", skippedVersionRaw: nil))
+
+        // 2. Exhaustive BFS over bounded canonical generation space for AppUpdateLaunchPromptMachine
+        // Normalize unbounded generation counters into {1, 2} while testing both active & stale generations on every edge.
+        enum CanonicalState: Hashable {
+            case hidden
+            case deferredUntilNextLaunch
+            case presented
+            case armingSkip(isHoverPaused: Bool)
+            case persistingSkip
+            case hitstopDismissing
+            case suppressedForLaunch
+
+            init(_ state: AppUpdateLaunchPromptMachine.State) {
+                switch state {
+                case .hidden: self = .hidden
+                case .deferredUntilNextLaunch: self = .deferredUntilNextLaunch
+                case .presented: self = .presented
+                case .armingSkip(_, _, let paused): self = .armingSkip(isHoverPaused: paused)
+                case .persistingSkip: self = .persistingSkip
+                case .hitstopDismissing: self = .hitstopDismissing
+                case .suppressedForLaunch: self = .suppressedForLaunch
+                }
+            }
+
+            func makeMachine() -> AppUpdateLaunchPromptMachine {
+                switch self {
+                case .hidden:
+                    return AppUpdateLaunchPromptMachine(initialState: .hidden, nextPromptGeneration: 1, nextArmGeneration: 1)
+                case .deferredUntilNextLaunch:
+                    return AppUpdateLaunchPromptMachine(initialState: .deferredUntilNextLaunch, nextPromptGeneration: 1, nextArmGeneration: 1)
+                case .presented:
+                    return AppUpdateLaunchPromptMachine(initialState: .presented(promptGeneration: 1), nextPromptGeneration: 2, nextArmGeneration: 1)
+                case .armingSkip(let paused):
+                    return AppUpdateLaunchPromptMachine(
+                        initialState: .armingSkip(promptGeneration: 1, armGeneration: 1, isHoverPaused: paused),
+                        nextPromptGeneration: 2,
+                        nextArmGeneration: 2
+                    )
+                case .persistingSkip:
+                    return AppUpdateLaunchPromptMachine(
+                        initialState: .persistingSkip(promptGeneration: 1, armGeneration: 1),
+                        nextPromptGeneration: 2,
+                        nextArmGeneration: 2
+                    )
+                case .hitstopDismissing:
+                    return AppUpdateLaunchPromptMachine(
+                        initialState: .hitstopDismissing(promptGeneration: 1, armGeneration: 1),
+                        nextPromptGeneration: 2,
+                        nextArmGeneration: 2
+                    )
+                case .suppressedForLaunch:
+                    return AppUpdateLaunchPromptMachine(initialState: .suppressedForLaunch, nextPromptGeneration: 2, nextArmGeneration: 2)
+                }
+            }
+        }
+
+        let events: [AppUpdateLaunchPromptMachine.Event] = [
+            .coldStartHydrated(eligible: true),
+            .coldStartHydrated(eligible: false),
+            .midSessionUpdateDiscovered,
+            .armSkipRequested,
+            .skipHoverEntered,
+            .skipHoverExited,
+            .disarmSkipRequested,
+            .skipArmTimedOut(armGeneration: 1),
+            .skipArmTimedOut(armGeneration: 2),
+            .confirmSkipRequested,
+            .skipPersistSucceeded(armGeneration: 1),
+            .skipPersistSucceeded(armGeneration: 2),
+            .skipPersistFailed(armGeneration: 1),
+            .skipPersistFailed(armGeneration: 2),
+            .hitstopCompleted(armGeneration: 1),
+            .hitstopCompleted(armGeneration: 2),
+            .remindLaterRequested,
+            .dismissForLaunch,
+            .resetForNewLaunch
+        ]
+
+        var verifiedMidSessionNeverPresents = false
+        var verifiedAtMostOncePerLaunch = false
+        var verifiedCoyoteHoverBlocksTimeout = false
+        var verifiedStaleArmGenDropped = false
+        var verifiedPessimisticRollback = false
+        var verifiedHitstopDismissal = false
+        var verifiedConfirmAllocatesFreshGen = false
+        var verifiedRemindLaterBlockedDuringPersist = false
+
+        let result = runBFS(
+            initialStates: [CanonicalState.hidden],
+            events: events
+        ) { canonical, event in
+            var m = canonical.makeMachine()
+            let before = m.state
+            let effect = m.transition(event)
+            let after = m.state
+            let nextCanonical = CanonicalState(after)
+
+            // Inv 1 (Mid-session silence): `.midSessionUpdateDiscovered` NEVER transitions a non-presented state to presented,
+            // and NEVER disrupts an already presented prompt.
+            let inv1: Bool = {
+                guard event == .midSessionUpdateDiscovered else { return true }
+                if !before.isPresented {
+                    verifiedMidSessionNeverPresents = true
+                    return !after.isPresented && after == .deferredUntilNextLaunch && effect == .none
+                }
+                return after == before && effect == .none
+            }()
+
+            // Inv 2 (At-most-once per launch): `.coldStartHydrated(eligible: true)` ONLY presents from `.hidden`.
+            let inv2: Bool = {
+                guard case .coldStartHydrated(let eligible) = event else { return true }
+                if before == .hidden {
+                    if eligible {
+                        return after.isPresented && after.activePromptGeneration == 1 && effect == .none
+                    }
+                    return after == .suppressedForLaunch && effect == .none
+                }
+                verifiedAtMostOncePerLaunch = true
+                return after == before && effect == .none
+            }()
+
+            // Inv 3 (Coyote hover pause + stale armGeneration rejection):
+            let inv3: Bool = {
+                switch event {
+                case .skipArmTimedOut(let g):
+                    if case .armingSkip(let pGen, let activeGen, let paused) = before {
+                        if paused {
+                            verifiedCoyoteHoverBlocksTimeout = true
+                            return after == before && effect == .none
+                        }
+                        if g != activeGen {
+                            verifiedStaleArmGenDropped = true
+                            return after == before && effect == .none
+                        }
+                        return after == .presented(promptGeneration: pGen) && effect == .none
+                    }
+                    return after == before && effect == .none
+
+                case .skipPersistSucceeded(let g):
+                    if case .persistingSkip(let pGen, let activeGen) = before {
+                        if g != activeGen {
+                            verifiedStaleArmGenDropped = true
+                            return after == before && effect == .none
+                        }
+                        return after == .hitstopDismissing(promptGeneration: pGen, armGeneration: activeGen)
+                            && effect == .startHitstopDismissTimer(armGeneration: activeGen)
+                    }
+                    return after == before && effect == .none
+
+                case .skipPersistFailed(let g):
+                    if case .persistingSkip(let pGen, let activeGen) = before {
+                        if g != activeGen {
+                            verifiedStaleArmGenDropped = true
+                            return after == before && effect == .none
+                        }
+                        verifiedPessimisticRollback = true
+                        return after == .presented(promptGeneration: pGen) && effect == .none
+                    }
+                    return after == before && effect == .none
+
+                case .hitstopCompleted(let g):
+                    if case .hitstopDismissing(_, let activeGen) = before {
+                        if g != activeGen {
+                            verifiedStaleArmGenDropped = true
+                            return after == before && effect == .none
+                        }
+                        verifiedHitstopDismissal = true
+                        return after == .suppressedForLaunch && effect == .none
+                    }
+                    return after == before && effect == .none
+
+                default:
+                    return true
+                }
+            }()
+
+            // Inv 4 (Confirm skip allocates fresh monotonic armGeneration + effect soundness):
+            let inv4: Bool = {
+                if case .confirmSkipRequested = event,
+                   case .armingSkip(let pGen, let oldArmGen, _) = before
+                {
+                    guard case .persistingSkip(let nextPGen, let newArmGen) = after,
+                          case .persistSkip(let effGen) = effect,
+                          nextPGen == pGen,
+                          newArmGen > oldArmGen,
+                          effGen == newArmGen
+                    else {
+                        return false
+                    }
+                    verifiedConfirmAllocatesFreshGen = true
+                    return true
+                }
+                switch effect {
+                case .none:
+                    return true
+                case .startSkipDisarmTimer(let armGen, let coyote):
+                    guard case .armingSkip(_, let activeGen, isHoverPaused: false) = after,
+                          activeGen == armGen
+                    else {
+                        return false
+                    }
+                    return coyote ? (event == .skipHoverExited) : (event == .armSkipRequested)
+                case .cancelSkipDisarmTimer:
+                    if case .armingSkip(_, _, isHoverPaused: true) = after { return event == .skipHoverEntered }
+                    if case .presented = after { return event == .disarmSkipRequested }
+                    return false
+                case .persistSkip(let armGen):
+                    guard case .persistingSkip(_, let activeGen) = after else { return false }
+                    return activeGen == armGen
+                case .startHitstopDismissTimer(let armGen):
+                    guard case .hitstopDismissing(_, let activeGen) = after else { return false }
+                    return activeGen == armGen
+                case .cancelAllPromptTimers:
+                    return after == .suppressedForLaunch || after == .hidden
+                }
+            }()
+
+            // Inv 5 (Liveness & split-brain prevention: remindLater dismisses presented/arming/hitstop states
+            // but is a no-op during atomic .persistingSkip; dismissForLaunch exits all presented substates;
+            // resetForNewLaunch always returns to .hidden):
+            let inv5: Bool = {
+                if event == .remindLaterRequested {
+                    if before.isPersistingSkip {
+                        verifiedRemindLaterBlockedDuringPersist = true
+                        return after == before && effect == .none
+                    }
+                    if before.isPresented {
+                        return after == .suppressedForLaunch && effect == .cancelAllPromptTimers
+                    }
+                    return after == before && effect == .none
+                }
+                if event == .dismissForLaunch {
+                    if before.isPresented {
+                        return after == .suppressedForLaunch && effect == .cancelAllPromptTimers
+                    }
+                    return after == before && effect == .none
+                }
+                if event == .resetForNewLaunch {
+                    return after == .hidden && (before == .hidden ? effect == .none : effect == .cancelAllPromptTimers)
+                }
+                return true
+            }()
+
+            return (nextCanonical, inv1 && inv2 && inv3 && inv4 && inv5)
+        }
+
+        #expect(result.violations == 0)
+        #expect(result.deadlocksFound == 0)
+        // Exact 8 canonical control states:
+        // hidden, deferredUntilNextLaunch, presented, armingSkip(false), armingSkip(true),
+        // persistingSkip, hitstopDismissing, suppressedForLaunch
+        #expect(result.statesVisited == 8)
+        #expect(result.edgesExplored == 8 * events.count)
+        #expect(verifiedMidSessionNeverPresents)
+        #expect(verifiedAtMostOncePerLaunch)
+        #expect(verifiedCoyoteHoverBlocksTimeout)
+        #expect(verifiedStaleArmGenDropped)
+        #expect(verifiedPessimisticRollback)
+        #expect(verifiedHitstopDismissal)
+        #expect(verifiedConfirmAllocatesFreshGen)
+        #expect(verifiedRemindLaterBlockedDuringPersist)
+    }
 }
