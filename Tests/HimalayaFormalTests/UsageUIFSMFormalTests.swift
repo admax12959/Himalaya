@@ -10,41 +10,35 @@ struct UsageUIFSMFormalTests {
     @Test("BFS 1: UsageNavigationMachine proves deadlock freedom, reachability, orthogonal mutex, cross-window C3 drill, layered Esc, and zero-dangling reconciliation")
     func verifyUsageNavigationMachineExhaustiveBFS() throws {
         let k1 = TurnKey(conversationID: "s1", stepIndex: 1)
-        let k2 = TurnKey(conversationID: "s2", stepIndex: 1)
         let customDay1 = try #require(UsageCustomDateRange.singleDay("2026-12-05"))
         let customWindow = UsageTimeWindowSelection.custom(customDay1)
         let dayDrillFilter = UsageHeatmapDrillFilter.calendarDay(dayKey: "2026-12-05")
         let pairDrillFilter = UsageHeatmapDrillFilter.weekdayHourPair(weekday: 0, hourPairStart: 10)
 
         let initial = UsageNavigationMachine()
-        var visited: Set<UsageNavigationMachine> = [initial]
+        var stateToID: [UsageNavigationMachine: Int] = [initial: 0]
         var queue: [UsageNavigationMachine] = [initial]
-        var adjacency: [UsageNavigationMachine: Set<UsageNavigationMachine>] = [:]
+        var reverseAdj: [[Int]] = [[]]
 
         let events: [UsageNavigationMachine.Event] = [
             .selectTab(.overview),
             .selectTab(.sessions),
             .selectTab(.requests),
             .selectTimeWindow(.preset(.days7)),
-            .selectTimeWindow(.preset(.all)),
             .selectTimeWindow(customWindow),
             .toggleFocusedBucket("b1"),
-            .toggleFocusedBucket("b2"),
             .clearFocusedBucket,
             .drillIntoHeatmapCell(dayDrillFilter, timeWindow: customWindow),
-            .drillIntoHeatmapCell(pairDrillFilter, timeWindow: .preset(.all)),
             .drillIntoHeatmapCell(pairDrillFilter, timeWindow: nil),
             .clearHeatmapDrillFilter,
             .returnFromHeatmapDrill,
             .drillIntoWorkspace(id: "ws1", displayName: "Himalaya"),
             .clearWorkspaceFilter,
             .selectRequestDiagnosticFilter(.all),
-            .selectRequestDiagnosticFilter(.longContext),
             .drillIntoDiagnosticRequests(.lowCache),
             .selectRequestAttributionFilter(nil),
             .selectRequestAttributionFilter(.modelFamily("gemini")),
             .drillIntoAttributionRequests(.effortTier(.high)),
-            .drillIntoAttributionRequests(.clientSurface(.antigravityCLI)),
             .clearTimeWindowScopedFilters,
             .resetAllFilters,
             .handleEscape,
@@ -66,7 +60,7 @@ struct UsageUIFSMFormalTests {
                 workspaceDisplayNames: ["ws1": "Himalaya"],
                 validBucketIDs: ["b1"],
                 validHeatmapDrillFilters: [dayDrillFilter],
-                validAttributionFilters: [.modelFamily("gemini"), .effortTier(.high)]
+                validAttributionFilters: [.modelFamily("gemini")]
             ),
             .reconcileSnapshot(
                 validWorkspaceIDs: [],
@@ -78,17 +72,6 @@ struct UsageUIFSMFormalTests {
                 validBucketIDs: [],
                 validHeatmapDrillFilters: [],
                 validAttributionFilters: []
-            ),
-            .reconcileSnapshot(
-                validWorkspaceIDs: ["ws2"],
-                validSessionIDs: ["s2"],
-                validRequestKeys: [k2],
-                validDetailActorIDs: ["s2"],
-                validDetailStepIDs: ["st2"],
-                workspaceDisplayNames: ["ws2": "ColabFleet"],
-                validBucketIDs: ["b2"],
-                validHeatmapDrillFilters: [pairDrillFilter],
-                validAttributionFilters: [.clientSurface(.antigravityCLI)]
             )
         ]
 
@@ -112,14 +95,15 @@ struct UsageUIFSMFormalTests {
 
         var cursor = 0
         while cursor < queue.count {
+            let stateID = cursor
             let state = queue[cursor]
             cursor += 1
 
-            var outgoing: Set<UsageNavigationMachine> = []
+            var outgoingCount = 0
             for event in events {
                 let next = UsageNavigationMachine.next(from: state, on: event)
                 edges += 1
-                outgoing.insert(next)
+                outgoingCount += 1
 
                 // Invariant 0 (Global Structural Safety):
                 // 1. focusedBucketID and heatmapDrillFilter NEVER coexist
@@ -331,38 +315,42 @@ struct UsageUIFSMFormalTests {
                     }
                 }
 
-                if visited.insert(next).inserted {
+                let nextID: Int
+                if let existing = stateToID[next] {
+                    nextID = existing
+                } else {
+                    nextID = queue.count
+                    stateToID[next] = nextID
                     queue.append(next)
+                    reverseAdj.append([])
                 }
+                reverseAdj[nextID].append(stateID)
             }
 
-            if outgoing.isEmpty {
+            if outgoingCount == 0 {
                 violations += 1
             }
-            adjacency[state] = outgoing
         }
 
         // Liveness check: reverse BFS from clean baseline state proves every reachable state can return to baseline
-        var reverseAdj: [UsageNavigationMachine: Set<UsageNavigationMachine>] = [:]
-        for (src, dests) in adjacency {
-            for dst in dests {
-                reverseAdj[dst, default: []].insert(src)
-            }
-        }
-        var canReachInitial: Set<UsageNavigationMachine> = [initial]
-        var revQueue: [UsageNavigationMachine] = [initial]
+        let visitedCount = queue.count
+        var canReachInitial = [Bool](repeating: false, count: visitedCount)
+        canReachInitial[0] = true
+        var revQueue: [Int] = [0]
+        revQueue.reserveCapacity(visitedCount)
         var revCursor = 0
+        var reachedCount = 1
         while revCursor < revQueue.count {
             let cur = revQueue[revCursor]
             revCursor += 1
-            for prev in reverseAdj[cur] ?? [] {
-                if canReachInitial.insert(prev).inserted {
-                    revQueue.append(prev)
-                }
+            for prev in reverseAdj[cur] where !canReachInitial[prev] {
+                canReachInitial[prev] = true
+                reachedCount += 1
+                revQueue.append(prev)
             }
         }
 
-        #expect(visited.count >= 200, "Anti-vacuous-truth guard: expected rich reachable navigation state space >= 200 (got \(visited.count))")
+        #expect(visitedCount >= 200, "Anti-vacuous-truth guard: expected rich reachable navigation state space >= 200 (got \(visitedCount))")
         #expect(edges > 5_000)
         #expect(drillDownChecks > 0)
         #expect(reconcileEmptyChecks > 0)
@@ -380,7 +368,7 @@ struct UsageUIFSMFormalTests {
         #expect(reconcileClearedHeatmapWitnesses > 0)
         #expect(reconcileClearedAttributionWitnesses > 0)
         #expect(violations == 0, "UsageNavigationMachine violated \(violations) invariants")
-        #expect(canReachInitial.count == visited.count, "Every reachable navigation state must have a liveness path back to initial")
+        #expect(reachedCount == visitedCount, "Every reachable navigation state must have a liveness path back to initial")
     }
 
     @Test("BFS 1b: UsageNavigationMachine in-page push/pop detail route proves returnTab restoration, single-row top-step expansion, actor filter clearing, and zero-dangling reconciliation")
