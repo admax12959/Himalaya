@@ -67,10 +67,14 @@ public enum UsageExporter {
         // Iterate via UnsafeBufferPointer + `.pointee` to avoid copying ARC-heavy UsageRequestRecord structs.
         requests.withUnsafeBufferPointer { reqBuf in
             guard let reqBase = reqBuf.baseAddress else { return }
-            for rowIndex in 0..<reqBuf.count {
+            var rowIndex = 0
+            let rowCount = reqBuf.count
+            while rowIndex < rowCount {
                 let rec = reqBase.advanced(by: rowIndex)
+                rowIndex += 1
 
-                let convID = rec.pointee.turnKey.conversationID
+                let key = rec.pointee.turnKey
+                let convID = key.conversationID
                 let convBytes: [UInt8]
                 if hasLastConv && convID == lastConvID {
                     convBytes = lastConvBytes
@@ -107,13 +111,14 @@ public enum UsageExporter {
                 }
 
                 let respID = rec.pointee.responseID
+                let cb = rec.pointee.costBreakdown
                 buf.ensureCapacity(convBytes.count + modelBytes.count + (respID.map { $0.utf8.count * 2 + 4 } ?? 0) + 640)
                 let out = buf.base; var pos = buf.count
 
                 if !convBytes.isEmpty {
                     _ = memcpy(out + pos, convBytes, convBytes.count); pos += convBytes.count
                 }
-                out[pos] = commaByte; pos += 1; writeInt64(Int64(rec.pointee.turnKey.stepIndex), to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; writeInt64(Int64(key.stepIndex), to: out, pos: &pos)
                 out[pos] = commaByte; pos += 1
                 if let ts = rec.pointee.timestamp { writeISO8601UTC(ts, dayCache: &dayCache, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1
@@ -121,7 +126,8 @@ public enum UsageExporter {
                     _ = memcpy(out + pos, modelBytes, modelBytes.count); pos += modelBytes.count
                 }
                 out[pos] = commaByte; pos += 1
-                do { let s = surfaceToken(rec.pointee.clientSurface ?? .unknown); let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n }
+                let surf = surfaceToken(rec.pointee.clientSurface ?? .unknown)
+                (out + pos).initialize(from: surf.utf8Start, count: surf.utf8CodeUnitCount); pos += surf.utf8CodeUnitCount
                 out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.inputTokens, to: out, pos: &pos)
                 out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.outputTokens, to: out, pos: &pos)
                 out[pos] = commaByte; pos += 1; if let v = rec.pointee.thinkingTokens { writeInt64(v, to: out, pos: &pos) }
@@ -132,7 +138,7 @@ public enum UsageExporter {
                 out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.totalTokens, to: out, pos: &pos)
                 out[pos] = commaByte; pos += 1; if let v = rec.pointee.cacheHitRate { writeRate(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1
-                if rec.pointee.costBreakdown.usedAboveThresholdRates {
+                if cb.usedAboveThresholdRates {
                     out[pos] = 0x74; out[pos + 1] = 0x72; out[pos + 2] = 0x75; out[pos + 3] = 0x65; pos += 4
                 } else {
                     out[pos] = 0x66; out[pos + 1] = 0x61; out[pos + 2] = 0x6C; out[pos + 3] = 0x73; out[pos + 4] = 0x65; pos += 5
@@ -143,25 +149,28 @@ public enum UsageExporter {
                 } else {
                     out[pos] = 0x66; out[pos + 1] = 0x61; out[pos + 2] = 0x6C; out[pos + 3] = 0x73; out[pos + 4] = 0x65; pos += 5
                 }
-                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.totalUSD { writeExactDecimal(v, to: out, pos: &pos) }
-                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.inputUSD { writeExactDecimal(v, to: out, pos: &pos) }
-                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.outputUSD { writeExactDecimal(v, to: out, pos: &pos) }
-                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.cacheReadUSD { writeExactDecimal(v, to: out, pos: &pos) }
-                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.cacheWrite5mUSD { writeExactDecimal(v, to: out, pos: &pos) }
-                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.cacheWrite1hUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = cb.totalUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = cb.inputUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = cb.outputUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = cb.cacheReadUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = cb.cacheWrite5mUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = cb.cacheWrite1hUSD { writeExactDecimal(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1; if let v = rec.pointee.ttftMs { writeInt64(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1; if let v = rec.pointee.streamingMs { writeInt64(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1; if let v = rec.pointee.totalDurationMs { writeInt64(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1; if let v = rec.pointee.decodeTokensPerSecond { writeRate(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1; if let v = rec.pointee.e2eTokensPerSecond { writeRate(v, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1
-                do { let s = speedKindToken(rec.pointee.speedMeasurementKind); let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n }
+                let sk = speedKindToken(rec.pointee.speedMeasurementKind)
+                (out + pos).initialize(from: sk.utf8Start, count: sk.utf8CodeUnitCount); pos += sk.utf8CodeUnitCount
                 out[pos] = commaByte; pos += 1
                 if let reason = rec.pointee.speedExclusionReason {
-                    let s = exclusionToken(reason); let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n
+                    let ex = exclusionToken(reason)
+                    (out + pos).initialize(from: ex.utf8Start, count: ex.utf8CodeUnitCount); pos += ex.utf8CodeUnitCount
                 }
                 out[pos] = commaByte; pos += 1
-                do { let s: StaticString = rec.pointee.source == .sqliteProtobuf ? "sqlite_protobuf" : "transcript_jsonl"; let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n }
+                let srcTok: StaticString = rec.pointee.source == .sqliteProtobuf ? "sqlite_protobuf" : "transcript_jsonl"
+                (out + pos).initialize(from: srcTok.utf8Start, count: srcTok.utf8CodeUnitCount); pos += srcTok.utf8CodeUnitCount
                 out[pos] = commaByte; pos += 1
 
                 buf.count = pos
@@ -295,7 +304,7 @@ public enum UsageExporter {
 
     /// Exact POSIX base-10 string representation of a `Decimal` (zero `Double` rounding drift, locale-independent).
     public static func formatExactDecimal(_ value: Decimal) -> String {
-        let buf = FastByteBuffer(initialCapacity: 64)
+        let buf = FastByteBuffer(initialCapacity: 128)
         var pos = 0; writeExactDecimal(value, to: buf.base, pos: &pos); buf.count = pos
         return String(decoding: buf.copyBytes(), as: UTF8.self)
     }
@@ -420,16 +429,11 @@ public enum UsageExporter {
         }
     }
 
-    @inline(__always)
-    private static func writeForwardUInt64(_ value: UInt64, to out: UnsafeMutablePointer<UInt8>, pos: inout Int) -> Int {
-        let start = pos; var n = value
-        while n > 0 { out[pos] = zeroByte &+ UInt8(n % 10); pos += 1; n /= 10 }
-        var lo = start, hi = pos - 1
-        while lo < hi { let tmp = out[lo]; out[lo] = out[hi]; out[hi] = tmp; lo += 1; hi -= 1 }
-        return pos - start
-    }
+    private static let twoDigitASCII: StaticString =
+        "00010203040506070809101112131415161718192021222324252627282930313233343536373839404142434445464748495051525354555657585960616263646566676869707172737475767778798081828384858687888990919293949596979899"
 
     /// Zero-Foundation exact base-10 `Decimal` serializer writing directly into `out[pos...]`.
+    /// Caller guarantees at least 80 bytes of free capacity at `out + pos`.
     @inline(__always)
     private static func writeExactDecimal(_ value: Decimal, to out: UnsafeMutablePointer<UInt8>, pos: inout Int) {
         let length = Int(value._length)
@@ -448,28 +452,52 @@ public enum UsageExporter {
         if mantissa == 0 { out[pos] = zeroByte; pos += 1; return }
         if value._isNegative != 0 { out[pos] = minusByte; pos += 1 }
 
+        let tbl = twoDigitASCII.utf8Start
+        var fracDigits = exp < 0 ? -exp : 0
+        var n = mantissa
+        while fracDigits >= 2 && (n % 100) == 0 { n /= 100; fracDigits -= 2 }
+        if fracDigits > 0 && (n % 10) == 0 { n /= 10; fracDigits -= 1 }
+
+        // Write digits backwards in 2-digit chunks at `out[end ..< pos+40]` — already in forward order!
+        let endAnchor = pos + 40
+        var end = endAnchor
+        while n >= 100 {
+            let q = n / 100
+            let idx = Int(n &- q &* 100) &<< 1
+            end -= 2
+            out[end] = tbl[idx]; out[end + 1] = tbl[idx + 1]
+            n = q
+        }
+        if n >= 10 {
+            let idx = Int(n) &<< 1
+            end -= 2
+            out[end] = tbl[idx]; out[end + 1] = tbl[idx + 1]
+        } else {
+            end -= 1
+            out[end] = zeroByte &+ UInt8(n)
+        }
+        let digitCount = endAnchor - end
+
         if exp >= 0 {
-            _ = writeForwardUInt64(mantissa, to: out, pos: &pos)
-            for _ in 0..<exp { out[pos] = zeroByte; pos += 1 }
+            _ = memmove(out + pos, out + end, digitCount); pos += digitCount
+            if exp > 0 { _ = memset(out + pos, 0x30, exp); pos += exp }
             return
         }
-        var fracDigits = -exp, n = mantissa
-        while fracDigits > 0 && (n % 10) == 0 { n /= 10; fracDigits -= 1 }
-        if fracDigits == 0 { _ = writeForwardUInt64(n, to: out, pos: &pos); return }
-
-        let digitStart = pos, digitCount = writeForwardUInt64(n, to: out, pos: &pos)
+        if fracDigits == 0 {
+            _ = memmove(out + pos, out + end, digitCount); pos += digitCount
+            return
+        }
         if digitCount <= fracDigits {
-            let leadingZeros = fracDigits - digitCount, shift = 2 + leadingZeros
-            var src = digitStart + digitCount - 1, dst = digitStart + shift + digitCount - 1
-            while src >= digitStart { out[dst] = out[src]; src -= 1; dst -= 1 }
-            out[digitStart] = zeroByte; out[digitStart + 1] = dotByte
-            for z in 0..<leadingZeros { out[digitStart + 2 + z] = zeroByte }
-            pos = digitStart + shift + digitCount
+            let leadingZeros = fracDigits - digitCount
+            out[pos] = zeroByte; out[pos + 1] = dotByte; pos += 2
+            if leadingZeros > 0 { _ = memset(out + pos, 0x30, leadingZeros); pos += leadingZeros }
+            _ = memmove(out + pos, out + end, digitCount); pos += digitCount
         } else {
-            let dotPos = digitStart + (digitCount - fracDigits)
-            var idx = digitStart + digitCount - 1
-            while idx >= dotPos { out[idx + 1] = out[idx]; idx -= 1 }
-            out[dotPos] = dotByte; pos = digitStart + digitCount + 1
+            let intCount = digitCount - fracDigits
+            _ = memmove(out + pos, out + end, intCount)
+            out[pos + intCount] = dotByte
+            _ = memmove(out + pos + intCount + 1, out + end + intCount, fracDigits)
+            pos += digitCount + 1
         }
     }
 
@@ -479,10 +507,32 @@ public enum UsageExporter {
         var n: UInt64
         if value < 0 { out[pos] = minusByte; pos += 1; n = value.magnitude } else { n = UInt64(value) }
         if n < 10 { out[pos] = zeroByte &+ UInt8(n); pos += 1; return }
-        let start = pos
-        while n > 0 { let q = n / 10; out[pos] = zeroByte &+ UInt8(n &- q &* 10); pos += 1; n = q }
-        var lo = start, hi = pos - 1
-        while lo < hi { let tmp = out[lo]; out[lo] = out[hi]; out[hi] = tmp; lo += 1; hi -= 1 }
+        let tbl = twoDigitASCII.utf8Start
+        if n < 100 {
+            let idx = Int(n) &<< 1
+            out[pos] = tbl[idx]; out[pos + 1] = tbl[idx + 1]; pos += 2
+            return
+        }
+        let endAnchor = pos + 24
+        var end = endAnchor
+        while n >= 100 {
+            let q = n / 100
+            let idx = Int(n &- q &* 100) &<< 1
+            end -= 2
+            out[end] = tbl[idx]; out[end + 1] = tbl[idx + 1]
+            n = q
+        }
+        if n >= 10 {
+            let idx = Int(n) &<< 1
+            end -= 2
+            out[end] = tbl[idx]; out[end + 1] = tbl[idx + 1]
+        } else {
+            end -= 1
+            out[end] = zeroByte &+ UInt8(n)
+        }
+        let count = endAnchor - end
+        _ = memmove(out + pos, out + end, count)
+        pos += count
     }
 
     @inline(__always) private static func floorDiv(_ a: Int64, _ b: Int64) -> Int64 {
@@ -511,13 +561,14 @@ public enum UsageExporter {
             dayCache.m0 = zeroByte &+ UInt8(month / 10); dayCache.m1 = zeroByte &+ UInt8(month % 10)
             dayCache.d0 = zeroByte &+ UInt8(day / 10); dayCache.d1 = zeroByte &+ UInt8(day % 10)
         }
-        let hour = Int(rem / 3_600), minute = Int((rem % 3_600) / 60), second = Int(rem % 60), p = pos
+        let hour = Int(rem / 3_600), minSec = Int(rem % 3_600), minute = minSec / 60, second = minSec % 60
+        let tbl = twoDigitASCII.utf8Start, hIdx = hour &<< 1, mIdx = minute &<< 1, sIdx = second &<< 1, p = pos
         out[p] = dayCache.y0; out[p + 1] = dayCache.y1; out[p + 2] = dayCache.y2; out[p + 3] = dayCache.y3
         out[p + 4] = minusByte; out[p + 5] = dayCache.m0; out[p + 6] = dayCache.m1
         out[p + 7] = minusByte; out[p + 8] = dayCache.d0; out[p + 9] = dayCache.d1; out[p + 10] = 0x54
-        out[p + 11] = zeroByte &+ UInt8(hour / 10); out[p + 12] = zeroByte &+ UInt8(hour % 10); out[p + 13] = 0x3A
-        out[p + 14] = zeroByte &+ UInt8(minute / 10); out[p + 15] = zeroByte &+ UInt8(minute % 10); out[p + 16] = 0x3A
-        out[p + 17] = zeroByte &+ UInt8(second / 10); out[p + 18] = zeroByte &+ UInt8(second % 10); out[p + 19] = 0x5A
+        out[p + 11] = tbl[hIdx]; out[p + 12] = tbl[hIdx + 1]; out[p + 13] = 0x3A
+        out[p + 14] = tbl[mIdx]; out[p + 15] = tbl[mIdx + 1]; out[p + 16] = 0x3A
+        out[p + 17] = tbl[sIdx]; out[p + 18] = tbl[sIdx + 1]; out[p + 19] = 0x5A
         pos = p + 20
     }
 
@@ -528,10 +579,8 @@ public enum UsageExporter {
         guard abs(scaledDouble) < Double(Int64.max / 2) else { return }
         let scaled = Int64(scaledDouble); if scaled < 0 { out[pos] = minusByte; pos += 1 }
         let absVal = scaled < 0 ? -scaled : scaled; writeInt64(absVal / 10_000, to: out, pos: &pos)
-        let frac = Int(absVal % 10_000), p = pos
-        out[p] = dotByte; out[p + 1] = zeroByte &+ UInt8(frac / 1_000)
-        out[p + 2] = zeroByte &+ UInt8((frac / 100) % 10); out[p + 3] = zeroByte &+ UInt8((frac / 10) % 10)
-        out[p + 4] = zeroByte &+ UInt8(frac % 10); pos = p + 5
+        let frac = Int(absVal % 10_000), tbl = twoDigitASCII.utf8Start, hi = (frac / 100) &<< 1, lo = (frac % 100) &<< 1, p = pos
+        out[p] = dotByte; out[p + 1] = tbl[hi]; out[p + 2] = tbl[hi + 1]; out[p + 3] = tbl[lo]; out[p + 4] = tbl[lo + 1]; pos = p + 5
     }
 
     private static func timeRangeSlug(_ range: UsageTimeRange) -> String {
