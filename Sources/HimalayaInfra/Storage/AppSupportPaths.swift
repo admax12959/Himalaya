@@ -21,6 +21,10 @@ public struct AppSupportPaths: Sendable, Equatable {
         rootURL.appendingPathComponent("config.json", isDirectory: false)
     }
 
+    public var proxyProfilesURL: URL {
+        rootURL.appendingPathComponent("proxy-profiles.json", isDirectory: false)
+    }
+
     public var proxySentinelHistoryURL: URL {
         rootURL.appendingPathComponent("proxy-sentinel-history.json", isDirectory: false)
     }

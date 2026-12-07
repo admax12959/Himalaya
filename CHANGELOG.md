@@ -2,6 +2,17 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.12.0] - 2026-12-07
+
+### 新增 / Added
+- **多代理配置档（Proxy Profiles）**：支持最多保存 8 个独立命名代理配置档（持久化于 `proxy-profiles.json`，严格保留全局 Antigravity 启动覆盖项，不污染 `config.json` v2 Schema）；在「代理配置弹窗」支持切换/另存为/更新/删除，并在代理页顶栏与状态栏 Popover 渐进式提供一键切换。
+- **终端无头 CLI 闭环**：在保留 `--cli-status` 完全兼容的基础上，新增 3 个只读无副作用命令——`--cli-env [--shell sh|fish]`（输出与当前配置一致的终端代理环境变量导出/清理语句）、`--cli-doctor [--json]`（运行 5 项公共网络诊断并返回确定性退出码）与 `--cli-usage [--range 24h|7d|14d|30d|all]`（零写入输出用量汇总与 Top 5 模型 JSON）。
+- **菜单栏效率增强**：状态栏 Popover 支持多配置档快捷切换、一键复制终端代理环境变量（含 1.4s 确认反馈）以及 Antigravity App + `agy` CLI 双目标状态展示与经 Pre-Launch Gate 保护的直启/取消操作。
+- **主动式原生系统通知与日预算提醒**：引入经 BFS 形式化验证的 `SentinelNotificationPolicyMachine`（仅边沿跃迁触发、15 分钟分因冷却、唤醒宽限与冷启动静默、前台代理页免打扰及恢复一次通知）与 `UsageBudgetAlertMachine`（自然日维度每日最多提醒一次）；`LiveNativeNotificationService` 内置 `.app` Bundle 运行期门禁，设置页支持悲观权限开关、授权失败回滚引导与点击通知跳转对应模块，完整覆盖五语本地化。
+
+### 修复与优化 / Fixed & Improved
+- **P3 工程瘦身与架构健康（Phase 1 净减 2,203 LOC）**：清理 `GlobeProjection` 遗留的 3D 正交投影死代码；沉淀跨模块共享原语 `HimalayaFlowLayout` 与 `HimalayaInteractiveButton`；拆解并去重 `ProxySentinelViewModel`（`+Sweep`/`+RouteTrace`/`+LeakAudit`）、`GitHubReleaseUpdater`（`+ReleaseParsing`/`+IntegrityAndSigning`/`+AtomicSwap`）、`RouteMapView`、`ProxyRoutePathView`、`LaunchArgumentsSheet`、`ProxyAIServicesCardView` 与 `ProxyLeakSentinelCardView`。
+
 ## [v0.11.1] - 2026-12-07
 
 ### 新增 / Added

@@ -100,6 +100,14 @@ public struct AppPreferences: Codable, Sendable, Equatable {
     public var usageRefreshInterval: UsageRefreshInterval
     public var proxyMonitorInterval: ProxyMonitorInterval
     public var muteTimezoneMismatchAlert: Bool
+    public var notificationsEnabled: Bool
+    public var notifyOnProxyAlerts: Bool
+    public var dailyUsageBudgetUSD: Double?
+
+    public static func sanitizeDailyUsageBudgetUSD(_ value: Double?) -> Double? {
+        guard let value, value.isFinite, value > 0 else { return nil }
+        return value
+    }
 
     public init(
         appearance: AppAppearance = .system,
@@ -114,7 +122,10 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         updateProxyPolicy: AppUpdateProxyPolicy = .automatic,
         usageRefreshInterval: UsageRefreshInterval = .seconds60,
         proxyMonitorInterval: ProxyMonitorInterval = .minutes5,
-        muteTimezoneMismatchAlert: Bool = false
+        muteTimezoneMismatchAlert: Bool = false,
+        notificationsEnabled: Bool = false,
+        notifyOnProxyAlerts: Bool = true,
+        dailyUsageBudgetUSD: Double? = nil
     ) {
         self.appearance = appearance
         self.palette = palette
@@ -129,6 +140,9 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         self.usageRefreshInterval = usageRefreshInterval
         self.proxyMonitorInterval = proxyMonitorInterval
         self.muteTimezoneMismatchAlert = muteTimezoneMismatchAlert
+        self.notificationsEnabled = notificationsEnabled
+        self.notifyOnProxyAlerts = notifyOnProxyAlerts
+        self.dailyUsageBudgetUSD = Self.sanitizeDailyUsageBudgetUSD(dailyUsageBudgetUSD)
     }
 
     private enum CodingKeys: String, CodingKey {
@@ -145,6 +159,9 @@ public struct AppPreferences: Codable, Sendable, Equatable {
         case usageRefreshInterval
         case proxyMonitorInterval
         case muteTimezoneMismatchAlert
+        case notificationsEnabled
+        case notifyOnProxyAlerts
+        case dailyUsageBudgetUSD
     }
 
     public init(from decoder: any Decoder) throws {
@@ -174,5 +191,10 @@ public struct AppPreferences: Codable, Sendable, Equatable {
             self.proxyMonitorInterval = .minutes5
         }
         self.muteTimezoneMismatchAlert = try c.decodeIfPresent(Bool.self, forKey: .muteTimezoneMismatchAlert) ?? false
+        self.notificationsEnabled = try c.decodeIfPresent(Bool.self, forKey: .notificationsEnabled) ?? false
+        self.notifyOnProxyAlerts = try c.decodeIfPresent(Bool.self, forKey: .notifyOnProxyAlerts) ?? true
+        self.dailyUsageBudgetUSD = Self.sanitizeDailyUsageBudgetUSD(
+            try c.decodeIfPresent(Double.self, forKey: .dailyUsageBudgetUSD)
+        )
     }
 }

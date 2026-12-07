@@ -173,18 +173,53 @@ public struct ProxyHubModuleView: View {
             }
         }
         .headerSecondary {
-            HimalayaSecondaryButton(
-                l10n.sentinelConfigureProxy,
-                systemImage: "slider.horizontal.3"
-            ) {
-                sentinel.openConfigSheet()
+            HStack(spacing: 8) {
+                if viewModel.profiles.count >= 2 {
+                    ProxyHeaderProfileMenuButton(
+                        viewModel: viewModel,
+                        l10n: l10n
+                    )
+                }
+
+                HimalayaSecondaryButton(
+                    l10n.sentinelConfigureProxy,
+                    systemImage: "slider.horizontal.3"
+                ) {
+                    sentinel.openConfigSheet()
+                }
+                .help(l10n.sentinelConfigureProxyHelp)
+                .accessibilityIdentifier("proxy.a3.header.right")
             }
-            .help(l10n.sentinelConfigureProxyHelp)
-            .accessibilityIdentifier("proxy.a3.header.right")
         }
         .headerOverflowMenu(helpText: l10n.moreActions) {
+            let overflowProfiles = viewModel.profiles
+            let overflowSelectedID = viewModel.matchedProfile?.id ?? viewModel.activeProfile?.id
+            let hubVM = viewModel
+            let currentL10n = l10n
+            let onSelectProfile: @MainActor @Sendable (UUID) -> Void = { profileID in
+                if let switched = hubVM.selectProfile(id: profileID) {
+                    HimalayaHaptics.snap()
+                    HimalayaToastCenter.shared.show(
+                        currentL10n.proxyProfileSwitchedToast(switched.name),
+                        tone: .success,
+                        deduplicationKey: "proxy.profile.switched"
+                    )
+                }
+            }
+
             Button(l10n.sentinelConfigureProxy) {
                 sentinel.openConfigSheet()
+            }
+
+            if overflowProfiles.count >= 2 {
+                Divider()
+                ForEach(overflowProfiles) { @Sendable profile in
+                    ProxyHeaderProfileOptionButton(
+                        profile: profile,
+                        isSelected: profile.id == overflowSelectedID,
+                        onSelect: onSelectProfile
+                    )
+                }
             }
         }
         .sheet(isPresented: $sentinel.configSheetPhase.isPresented) {
@@ -524,6 +559,73 @@ private struct ProxyWorkspaceSubheaderBar: View {
         guard let settledAt = sentinel.lastSweepSettledAt else { return nil }
         let checkedStr = ProxyHubViewModel.formatProbeTimestamp(settledAt)
         return checkedStr.isEmpty ? nil : l10n.sentinelLastSettledLabel(checkedStr)
+    }
+}
+
+// MARK: - Progressive-Disclosure Header Profile Switcher (Shown Only When >= 2 Profiles)
+
+private struct ProxyHeaderProfileOptionButton: View {
+    let profile: ProxyProfile
+    let isSelected: Bool
+    let onSelect: @MainActor @Sendable (UUID) -> Void
+
+    nonisolated init(
+        profile: ProxyProfile,
+        isSelected: Bool,
+        onSelect: @escaping @MainActor @Sendable (UUID) -> Void
+    ) {
+        self.profile = profile
+        self.isSelected = isSelected
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        Button {
+            onSelect(profile.id)
+        } label: {
+            if isSelected {
+                Label(profile.name, systemImage: "checkmark")
+            } else {
+                Text(verbatim: profile.name)
+            }
+        }
+    }
+}
+
+private struct ProxyHeaderProfileMenuButton: View {
+    @Bindable var viewModel: ProxyHubViewModel
+    let l10n: L10n
+
+    var body: some View {
+        let profiles = viewModel.profiles
+        let selectedID = viewModel.matchedProfile?.id ?? viewModel.activeProfile?.id
+        let currentTitle = viewModel.matchedProfile?.name
+            ?? viewModel.activeProfile?.name
+            ?? l10n.proxyProfileUnsaved
+        let hubVM = viewModel
+        let currentL10n = l10n
+        let onSelect: @MainActor @Sendable (UUID) -> Void = { profileID in
+            guard let switched = hubVM.selectProfile(id: profileID) else { return }
+            HimalayaHaptics.snap()
+            HimalayaToastCenter.shared.show(
+                currentL10n.proxyProfileSwitchedToast(switched.name),
+                tone: .success,
+                deduplicationKey: "proxy.profile.switched"
+            )
+        }
+
+        HimalayaMenuButton(currentTitle, truncationMode: .tail, isDisabled: viewModel.activeJob != nil) {
+            ForEach(profiles) { @Sendable profile in
+                ProxyHeaderProfileOptionButton(
+                    profile: profile,
+                    isSelected: profile.id == selectedID,
+                    onSelect: onSelect
+                )
+            }
+        }
+        .frame(minWidth: 108, maxWidth: 168)
+        .help(l10n.proxyProfileSwitchHelp)
+        .accessibilityLabel(l10n.proxyProfileSwitchHelp)
     }
 }
 

@@ -11,35 +11,6 @@ public struct GlobeCoordinate: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Camera center coordinate on the globe surface (degrees).
-public struct GlobeCamera: Codable, Sendable, Equatable, Hashable {
-    public let lon: Double
-    public let lat: Double
-
-    public nonisolated init(lon: Double, lat: Double) {
-        self.lon = lon
-        self.lat = lat
-    }
-}
-
-/// Screen-space orthographic projection coordinates `(x, y)` and unit-sphere depth `z` (`z >= 0` faces camera).
-public struct GlobeProjectedPoint: Sendable, Equatable, Hashable {
-    public let x: Double
-    public let y: Double
-    public let z: Double
-
-    public nonisolated init(x: Double, y: Double, z: Double) {
-        self.x = x
-        self.y = y
-        self.z = z
-    }
-
-    /// `true` when the point lies on the visible hemisphere facing the camera (`z >= 0`).
-    public nonisolated var isVisible: Bool {
-        z >= 0
-    }
-}
-
 /// Sample along a spherical great-circle arc with optional radial altitude lift (`1.0` = sphere surface).
 public struct GlobeArcSample: Codable, Sendable, Equatable, Hashable {
     public let lon: Double
@@ -53,8 +24,8 @@ public struct GlobeArcSample: Codable, Sendable, Equatable, Hashable {
     }
 }
 
-/// Pure Foundation 3D orthographic globe projection, great-circle SLERP arc sampling,
-/// spherical distance & auto-fit framing, bilingual POP/city localization, and Natural Earth 110m-grade coastlines.
+/// Pure Foundation great-circle SLERP arc sampling, spherical distance,
+/// bilingual POP/city localization, and Natural Earth 110m-grade coastlines.
 public enum GlobeProjection {
     private nonisolated static let degToRad: Double = .pi / 180.0
     private nonisolated static let radToDeg: Double = 180.0 / .pi
@@ -78,81 +49,6 @@ public enum GlobeProjection {
         guard lat.isFinite else { return 0 }
         let clamped = min(90.0, max(-90.0, lat))
         return clamped == 0 ? 0 : clamped
-    }
-
-    /// Projects `(lon, lat)` onto a 2D viewport via standard orthographic projection centered on `camera`.
-    ///
-    /// Equations:
-    /// - `x = cos(lat) * sin(dl)`
-    /// - `y = cos(lat0) * sin(lat) - sin(lat0) * cos(lat) * cos(dl)`
-    /// - `z = sin(lat0) * sin(lat) + cos(lat0) * cos(lat) * cos(dl)`
-    /// - `sx = centerX + x * radius * altitude`
-    /// - `sy = centerY - y * radius * altitude`
-    public nonisolated static func project(
-        lon: Double,
-        lat: Double,
-        camera: GlobeCamera,
-        centerX: Double,
-        centerY: Double,
-        radius: Double,
-        altitude: Double = 1.0
-    ) -> GlobeProjectedPoint {
-        guard lon.isFinite,
-              lat.isFinite,
-              camera.lon.isFinite,
-              camera.lat.isFinite,
-              centerX.isFinite,
-              centerY.isFinite,
-              radius.isFinite,
-              altitude.isFinite
-        else {
-            return GlobeProjectedPoint(
-                x: centerX.isFinite ? centerX : 0,
-                y: centerY.isFinite ? centerY : 0,
-                z: -1.0
-            )
-        }
-
-        let latRad = clampLatitude(lat) * degToRad
-        let lat0Rad = clampLatitude(camera.lat) * degToRad
-        let dlRad = normalizeLongitude(lon - camera.lon) * degToRad
-
-        let cosLat = cos(latRad)
-        let sinLat = sin(latRad)
-        let cosLat0 = cos(lat0Rad)
-        let sinLat0 = sin(lat0Rad)
-        let sinDL = sin(dlRad)
-        let cosDL = cos(dlRad)
-
-        let nx = cosLat * sinDL
-        let ny = cosLat0 * sinLat - sinLat0 * cosLat * cosDL
-        let z = sinLat0 * sinLat + cosLat0 * cosLat * cosDL
-
-        let scale = radius * altitude
-        let sx = centerX + nx * scale
-        let sy = centerY - ny * scale
-
-        return GlobeProjectedPoint(x: sx, y: sy, z: z)
-    }
-
-    /// Convenience overload projecting a `GlobeCoordinate`.
-    public nonisolated static func project(
-        _ coordinate: GlobeCoordinate,
-        camera: GlobeCamera,
-        centerX: Double,
-        centerY: Double,
-        radius: Double,
-        altitude: Double = 1.0
-    ) -> GlobeProjectedPoint {
-        project(
-            lon: coordinate.lon,
-            lat: coordinate.lat,
-            camera: camera,
-            centerX: centerX,
-            centerY: centerY,
-            radius: radius,
-            altitude: altitude
-        )
     }
 
     /// Computes spherical linear interpolation (SLERP) samples along the great circle from `from` to `to`,
@@ -259,46 +155,6 @@ public enum GlobeProjection {
         return samples
     }
 
-    /// Computes a camera framed on the unit-sphere vector average of `coordinates`,
-    /// clamping latitude to `[-55, 55]`. Returns `GlobeCamera(lon: 140, lat: 30)` for empty inputs.
-    public nonisolated static func focusCamera(for coordinates: [GlobeCoordinate]) -> GlobeCamera {
-        let valid = coordinates.filter { $0.lon.isFinite && $0.lat.isFinite }
-        guard let first = valid.first else {
-            return GlobeCamera(lon: 140, lat: 30)
-        }
-
-        var sumX = 0.0
-        var sumY = 0.0
-        var sumZ = 0.0
-
-        for coord in valid {
-            let latRad = clampLatitude(coord.lat) * degToRad
-            let lonRad = normalizeLongitude(coord.lon) * degToRad
-            let cosLat = cos(latRad)
-            sumX += cosLat * cos(lonRad)
-            sumY += cosLat * sin(lonRad)
-            sumZ += sin(latRad)
-        }
-
-        let norm = sqrt(sumX * sumX + sumY * sumY + sumZ * sumZ)
-        guard norm > 1e-6 else {
-            return GlobeCamera(
-                lon: normalizeLongitude(first.lon),
-                lat: min(55.0, max(-55.0, clampLatitude(first.lat)))
-            )
-        }
-
-        let ux = sumX / norm
-        let uy = sumY / norm
-        let uz = sumZ / norm
-
-        let rawLat = atan2(uz, hypot(ux, uy)) * radToDeg
-        let rawLon = normalizeLongitude(atan2(uy, ux) * radToDeg)
-        let clampedLat = min(55.0, max(-55.0, rawLat))
-
-        return GlobeCamera(lon: rawLon, lat: clampedLat == 0 ? 0 : clampedLat)
-    }
-
     /// Computes spherical great-circle distance in kilometers (`R = 6371.0 km`) using the haversine formula.
     /// Returns `0` if any coordinate component is non-finite.
     public nonisolated static func greatCircleDistanceKm(
@@ -328,62 +184,6 @@ public enum GlobeProjection {
         let distance = earthRadiusKm * centralAngle
         guard distance.isFinite else { return 0.0 }
         return distance <= 0 ? 0.0 : distance
-    }
-
-    /// Computes a smooth auto-fit zoom factor clamped to `[1.0, 2.0]` from the maximum spherical
-    /// angular spread across `coordinates`: empty -> `1.0`, single point -> `1.35`,
-    /// regional (`< 25 deg`) -> `~1.75`, trans-Pacific (`80-110 deg`) -> `~1.22`, detour (`> 130 deg`) -> `~1.05`.
-    public nonisolated static func autoFitZoom(for coordinates: [GlobeCoordinate]) -> Double {
-        let valid = coordinates.filter { $0.lon.isFinite && $0.lat.isFinite }
-        guard !valid.isEmpty else { return 1.0 }
-        guard valid.count >= 2 else { return 1.35 }
-
-        let unitVectors: [(x: Double, y: Double, z: Double)] = valid.map { coord in
-            let latRad = clampLatitude(coord.lat) * degToRad
-            let lonRad = normalizeLongitude(coord.lon) * degToRad
-            let cosLat = cos(latRad)
-            return (cosLat * cos(lonRad), cosLat * sin(lonRad), sin(latRad))
-        }
-
-        var maxAngleDeg = 0.0
-        for i in 0..<(unitVectors.count - 1) {
-            let a = unitVectors[i]
-            for j in (i + 1)..<unitVectors.count {
-                let b = unitVectors[j]
-                let dot = min(1.0, max(-1.0, a.x * b.x + a.y * b.y + a.z * b.z))
-                let angleDeg = acos(dot) * radToDeg
-                if angleDeg > maxAngleDeg {
-                    maxAngleDeg = angleDeg
-                }
-            }
-        }
-
-        guard maxAngleDeg >= 1e-4 else { return 1.35 }
-
-        let knots: [(angle: Double, zoom: Double)] = [
-            (0.0, 1.92),
-            (15.0, 1.78),
-            (25.0, 1.68),
-            (55.0, 1.42),
-            (85.0, 1.25),
-            (95.0, 1.22),
-            (110.0, 1.16),
-            (135.0, 1.06),
-            (160.0, 1.01),
-            (180.0, 1.00)
-        ]
-
-        let clampedAngle = min(180.0, max(0.0, maxAngleDeg))
-        for idx in 0..<(knots.count - 1) {
-            let k0 = knots[idx]
-            let k1 = knots[idx + 1]
-            if clampedAngle <= k1.angle {
-                let t = (clampedAngle - k0.angle) / (k1.angle - k0.angle)
-                let interpolated = k0.zoom + (k1.zoom - k0.zoom) * t
-                return min(2.0, max(1.0, interpolated))
-            }
-        }
-        return 1.0
     }
 
     // MARK: - Bilingual Global Hub City & IATA POP Lookup

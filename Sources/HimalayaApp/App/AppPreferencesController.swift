@@ -115,7 +115,37 @@ public final class AppPreferencesController {
         }
     }
 
+    public var notificationsEnabled: Bool {
+        didSet {
+            guard !isApplyingNotificationsEnabled, notificationsEnabled != oldValue else { return }
+            notificationAuthorizationError = nil
+            persist()
+            onNotificationsEnabledChanged?(notificationsEnabled)
+        }
+    }
+
+    public var notifyOnProxyAlerts: Bool {
+        didSet {
+            guard notifyOnProxyAlerts != oldValue else { return }
+            persist()
+            onNotifyOnProxyAlertsChanged?(notifyOnProxyAlerts)
+        }
+    }
+
+    public var dailyUsageBudgetUSD: Double? {
+        didSet {
+            let sanitized = AppPreferences.sanitizeDailyUsageBudgetUSD(dailyUsageBudgetUSD)
+            if sanitized != dailyUsageBudgetUSD {
+                dailyUsageBudgetUSD = sanitized
+            }
+            guard dailyUsageBudgetUSD != oldValue else { return }
+            persist()
+            onDailyUsageBudgetChanged?(dailyUsageBudgetUSD)
+        }
+    }
+
     public var launchAtLoginError: String? = nil
+    public var notificationAuthorizationError: String? = nil
 
     @ObservationIgnored public let paths: AppSupportPaths
     @ObservationIgnored public var onMenuBarEnabledChanged: ((Bool) -> Void)?
@@ -124,6 +154,9 @@ public final class AppPreferencesController {
     @ObservationIgnored public var onUsageRefreshIntervalChanged: ((UsageRefreshInterval) -> Void)?
     @ObservationIgnored public var onProxyMonitorIntervalChanged: ((ProxyMonitorInterval) -> Void)?
     @ObservationIgnored public var onMuteTimezoneMismatchAlertChanged: ((Bool) -> Void)?
+    @ObservationIgnored public var onNotificationsEnabledChanged: ((Bool) -> Void)?
+    @ObservationIgnored public var onNotifyOnProxyAlertsChanged: ((Bool) -> Void)?
+    @ObservationIgnored public var onDailyUsageBudgetChanged: ((Double?) -> Void)?
     @ObservationIgnored public var onLogLevelChanged: ((AppLogLevel) -> Void)?
 
     public var isIOEnabled: Bool { enableDiskPersistence }
@@ -133,6 +166,7 @@ public final class AppPreferencesController {
     @ObservationIgnored private let enableDiskPersistence: Bool
     @ObservationIgnored private var lastCommittedLaunchAtLogin: Bool
     @ObservationIgnored private var isApplyingLaunchAtLogin: Bool = false
+    @ObservationIgnored private var isApplyingNotificationsEnabled: Bool = false
 
     public init(
         paths: AppSupportPaths = AppSupportPaths(),
@@ -179,6 +213,9 @@ public final class AppPreferencesController {
         self.usageRefreshInterval = initial.usageRefreshInterval
         self.proxyMonitorInterval = initial.proxyMonitorInterval
         self.muteTimezoneMismatchAlert = initial.muteTimezoneMismatchAlert
+        self.notificationsEnabled = initial.notificationsEnabled
+        self.notifyOnProxyAlerts = initial.notifyOnProxyAlerts
+        self.dailyUsageBudgetUSD = AppPreferences.sanitizeDailyUsageBudgetUSD(initial.dailyUsageBudgetUSD)
         self.lastCommittedLaunchAtLogin = initial.launchAtLogin
 
         if enableDiskPersistence {
@@ -233,8 +270,54 @@ public final class AppPreferencesController {
             updateProxyPolicy: updateProxyPolicy,
             usageRefreshInterval: usageRefreshInterval,
             proxyMonitorInterval: proxyMonitorInterval,
-            muteTimezoneMismatchAlert: muteTimezoneMismatchAlert
+            muteTimezoneMismatchAlert: muteTimezoneMismatchAlert,
+            notificationsEnabled: notificationsEnabled,
+            notifyOnProxyAlerts: notifyOnProxyAlerts,
+            dailyUsageBudgetUSD: dailyUsageBudgetUSD
         )
+    }
+
+    /// Pessimistically applies `notificationsEnabled` after verifying OS authorization via `service`.
+    /// Never leaves `notificationsEnabled` stuck ON if OS permission is denied or unavailable.
+    @discardableResult
+    public func applyNotificationsEnabled(
+        _ enabled: Bool,
+        using service: any NotificationDelivering,
+        deniedMessage: String
+    ) async -> Bool {
+        if !enabled {
+            setNotificationsEnabledSilently(false, error: nil)
+            persist()
+            onNotificationsEnabledChanged?(false)
+            return true
+        }
+        notificationAuthorizationError = nil
+        let granted = await service.requestAuthorization()
+        if granted {
+            setNotificationsEnabledSilently(true, error: nil)
+            persist()
+            onNotificationsEnabledChanged?(true)
+            return true
+        }
+        setNotificationsEnabledSilently(false, error: deniedMessage)
+        persist()
+        onNotificationsEnabledChanged?(false)
+        return false
+    }
+
+    /// Rolls back `notificationsEnabled` to `false` and records an explicit OS permission error message.
+    public func rollbackNotificationsPermissionDenied(message: String) {
+        setNotificationsEnabledSilently(false, error: message)
+        persist()
+    }
+
+    private func setNotificationsEnabledSilently(_ value: Bool, error: String?) {
+        isApplyingNotificationsEnabled = true
+        defer { isApplyingNotificationsEnabled = false }
+        notificationAuthorizationError = error
+        if notificationsEnabled != value {
+            notificationsEnabled = value
+        }
     }
 
     /// Updates the global log level, persists to `preferences.json`, and updates `AppLogCenter.shared`

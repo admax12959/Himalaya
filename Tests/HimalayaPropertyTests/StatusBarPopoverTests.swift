@@ -110,6 +110,274 @@ struct StatusBarPopoverTests {
         #expect(revealedSnap.isDark)
     }
 
+    @Test("Multi-profile strip enforces >=2 progressive disclosure, projects selection, and switches atomically")
+    @MainActor
+    func profileQuickSwitchProjectionAndAction() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-statusbar-profiles-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let sentinel = ProxySentinelViewModel(
+            proxyHub: proxyHub,
+            preferencesController: prefs,
+            paths: paths,
+            enableIO: false,
+            autoStartTasks: false
+        )
+        defer { sentinel.shutdown() }
+
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: paths,
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: dir.appendingPathComponent("SingletonLock", isDirectory: false),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            enableIO: false,
+            overrideDiscoveredApps: [],
+            overrideDiscoveredAgyCLI: .some(nil),
+            autoStartTasks: false
+        )
+        let usageVM = UsageViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: AppLogCenter(capacity: 32), enableIO: false)
+        let l10n = L10n(.en)
+
+        // 0 profiles -> strip hidden
+        let snap0 = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        #expect(snap0.profileStrip == nil, "Profile strip must stay hidden when fewer than 2 profiles exist")
+
+        // 1 profile -> strip still hidden
+        proxyHub.config.mixedPort = 7890
+        let firstProfile = try proxyHub.saveCurrentAsProfile(name: "Home Clash").get()
+        let snap1 = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        #expect(snap1.profileStrip == nil, "Profile strip must stay hidden with only 1 profile")
+
+        // 2 profiles -> strip visible with active selection
+        proxyHub.config.mixedPort = 10808
+        let secondProfile = try proxyHub.saveCurrentAsProfile(name: "Office V2Ray").get()
+        let snap2 = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark, palette: .alpenglow, l10n: l10n, isDark: true,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        let strip2 = try #require(snap2.profileStrip)
+        #expect(strip2.label == l10n.proxyProfilesLabel)
+        #expect(strip2.activeName == secondProfile.name)
+        #expect(strip2.options.count == 2)
+        #expect(strip2.options.first(where: { $0.id == secondProfile.id })?.isSelected == true)
+        #expect(strip2.options.first(where: { $0.id == firstProfile.id })?.isSelected == false)
+
+        // Switch profile -> config updates & snapshot reflects new active profile
+        let switched = proxyHub.selectProfile(id: firstProfile.id)
+        #expect(switched?.id == firstProfile.id)
+        #expect(proxyHub.config.mixedPort == 7890)
+        let snapAfter = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .dark, palette: .alpenglow, l10n: l10n, isDark: true,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        let stripAfter = try #require(snapAfter.profileStrip)
+        #expect(stripAfter.activeName == firstProfile.name)
+        #expect(stripAfter.options.first(where: { $0.id == firstProfile.id })?.isSelected == true)
+    }
+
+    @Test("Proxy row projects copy-proxy-env action with hitstop confirmation and valid shell export command")
+    @MainActor
+    func proxyEnvCopyProjectionAndHitstop() throws {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-statusbar-copyenv-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        proxyHub.config.routingMode = .externalProxy
+        proxyHub.config.portMode = .mixed
+        proxyHub.config.host = "127.0.0.1"
+        proxyHub.config.mixedPort = 7897
+
+        let sentinel = ProxySentinelViewModel(
+            proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false, autoStartTasks: false
+        )
+        defer { sentinel.shutdown() }
+        let agVM = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: paths,
+            conflictDetector: OriginalAppConflictDetector(
+                singletonLockURL: dir.appendingPathComponent("SingletonLock", isDirectory: false),
+                runningAppsProvider: { [] },
+                isPIDAlive: { _ in false }
+            ),
+            enableIO: false,
+            overrideDiscoveredApps: [],
+            overrideDiscoveredAgyCLI: .some(nil),
+            autoStartTasks: false
+        )
+        let usageVM = UsageViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: AppLogCenter(capacity: 32), enableIO: false)
+        let l10n = L10n(.en)
+
+        let idleSnap = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false, isProxyEnvCopied: false
+        )
+        let idleProxy = try #require(idleSnap.modules.first)
+        #expect(idleProxy.inlineAction?.kind == .probeProxy)
+        #expect(idleProxy.secondaryInlineAction?.kind == .copyProxyEnv)
+        #expect(idleProxy.secondaryInlineAction?.helpText == l10n.menuBarCopyProxyEnv)
+
+        let confirmedSnap = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agVM, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false, isProxyEnvCopied: true
+        )
+        let confirmedProxy = try #require(confirmedSnap.modules.first)
+        #expect(confirmedProxy.secondaryInlineAction?.kind == .copyProxyEnvConfirmed)
+        #expect(confirmedProxy.secondaryInlineAction?.helpText == l10n.menuBarProxyEnvCopied)
+
+        let exported = proxyHub.shellProxyExportCommand(shell: .posix)
+        #expect(exported.contains("export HTTP_PROXY='http://127.0.0.1:7897'"))
+        #expect(exported.contains("export ALL_PROXY='socks5h://127.0.0.1:7897'"))
+    }
+
+    @Test("Antigravity row projects dual-target agy CLI quick action and routes launch strictly through Pre-Launch Gate")
+    @MainActor
+    func antigravityDualTargetCLIProjectionAndGatedLaunch() async throws {
+        struct HangingDiagnostics: NetworkDiagnosticsProbing, Sendable {
+            func runDiagnostics(
+                context: NetworkDiagnosticsContext,
+                onProbeStarted: @escaping @Sendable (DiagnosticProbeID) async -> Void,
+                onProbeCompleted: @escaping @Sendable (DiagnosticProbeResult) async -> Void
+            ) async throws -> NetworkDiagnosticsRunOutput {
+                await onProbeStarted(.localProxyHandshake)
+                try await Task.sleep(for: .seconds(30))
+                throw CancellationError()
+            }
+        }
+
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-statusbar-cli-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir)
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 12, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+        let sentinel = ProxySentinelViewModel(
+            proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false, autoStartTasks: false
+        )
+        defer { sentinel.shutdown() }
+
+        let fakeApp = DiscoveredApp(
+            name: "Antigravity",
+            path: dir.appendingPathComponent("MockTarget.app").path,
+            bundleIdentifier: "com.mock.antigravity",
+            version: "1.0.0"
+        )
+        let fakeCLI = DiscoveredAgyCLI(path: dir.appendingPathComponent("mock-agy").path)
+        let isolatedConflict = OriginalAppConflictDetector(
+            singletonLockURL: dir.appendingPathComponent("SingletonLock", isDirectory: false),
+            runningAppsProvider: { [] },
+            isPIDAlive: { _ in false }
+        )
+
+        // When agy CLI is not installed, secondaryInlineAction must remain nil
+        let agWithoutCLI = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: paths,
+            conflictDetector: isolatedConflict,
+            diagnosticsService: HangingDiagnostics(),
+            enableIO: false,
+            overrideDiscoveredApps: [fakeApp],
+            overrideDiscoveredAgyCLI: .some(nil),
+            autoStartTasks: false
+        )
+        let usageVM = UsageViewModel(proxyHub: proxyHub, preferencesController: prefs, paths: paths, enableIO: false)
+        let logsVM = LogsViewModel(preferencesController: prefs, logCenter: AppLogCenter(capacity: 32), enableIO: false)
+        let l10n = L10n(.en)
+
+        let snapNoCLI = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agWithoutCLI, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        #expect(snapNoCLI.modules[1].inlineAction?.kind == .launchAntigravity)
+        #expect(snapNoCLI.modules[1].secondaryInlineAction == nil)
+
+        // When agy CLI is installed, secondaryInlineAction projects .launchAgyCLI and routes through Pre-Launch Gate
+        let agWithCLI = AntigravityViewModel(
+            proxyHub: proxyHub,
+            paths: paths,
+            conflictDetector: isolatedConflict,
+            diagnosticsService: HangingDiagnostics(),
+            enableIO: false,
+            overrideDiscoveredApps: [fakeApp],
+            overrideDiscoveredAgyCLI: .some(fakeCLI),
+            agyTerminalOpener: { _ in },
+            autoStartTasks: false
+        )
+        let snapIdle = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agWithCLI, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        #expect(snapIdle.modules[1].inlineAction?.kind == .launchAntigravity)
+        #expect(snapIdle.modules[1].secondaryInlineAction?.kind == .launchAgyCLI)
+        #expect(snapIdle.modules[1].secondaryInlineAction?.helpText == l10n.menuBarLaunchAgyCLI)
+
+        // Trigger CLI launch -> MUST enter .gating (never bypass Pre-Launch Gate!)
+        agWithCLI.requestLaunch(target: .cli, l10n: l10n)
+        await Task.yield()
+        #expect(agWithCLI.cliLifecycle.isGating, "agy CLI launch from menu bar must pass through Pre-Launch Gate")
+
+        let snapGating = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agWithCLI, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        #expect(snapGating.modules[1].inlineAction?.kind == .launchAntigravity)
+        #expect(snapGating.modules[1].secondaryInlineAction?.kind == .cancelLaunchAgyCLI)
+        #expect(snapGating.modules[1].secondaryInlineAction?.helpText == l10n.menuBarCancelLaunchAgyCLI)
+
+        // Cancel CLI launch cleanly -> returns to idle & restores .launchAgyCLI
+        agWithCLI.cancelTarget(.cli)
+        await Task.yield()
+        #expect(agWithCLI.cliLifecycle.isIdle)
+        let snapCancelled = MenuBarPopoverContainerView.buildSnapshot(
+            effectiveScheme: .light, palette: .glacier, l10n: l10n, isDark: false,
+            proxyHub: proxyHub, sentinel: sentinel, antigravity: agWithCLI, usage: usageVM, logs: logsVM,
+            isProbeRevealed: false
+        )
+        #expect(snapCancelled.modules[1].secondaryInlineAction?.kind == .launchAgyCLI)
+    }
+
     // MARK: - 2. Static Modularity, Zero L-Rim & DisplayLink Safety Contracts
 
     @Test("StatusBarController and StatusBarPopoverView enforce modular registry, zero hasFullSizeContent rim bug, Equatable isolation, and DisplayLink safety")
@@ -161,7 +429,8 @@ struct StatusBarPopoverTests {
             ("v2_03_healthy_not_running_light_alpenglow_zh", Self.makeHealthyNotRunningScenario(isDark: false, palette: .alpenglow, lang: .zhHans)),
             ("v2_04_healthy_not_running_dark_glacier_en", Self.makeHealthyNotRunningScenario(isDark: true, palette: .glacier, lang: .en)),
             ("v2_05_critical_error_light_pine_zh", Self.makeCriticalErrorLaunchingScenario(isDark: false, palette: .pine, lang: .zhHans)),
-            ("v2_06_probing_standby_dark_graphite_zh", Self.makeProbingStandbyScenario(isDark: true, palette: .graphite, lang: .zhHans))
+            ("v2_06_probing_standby_dark_graphite_zh", Self.makeProbingStandbyScenario(isDark: true, palette: .graphite, lang: .zhHans)),
+            ("v2_07_profiles_dual_target_dark_alpenglow_zh", Self.makeProfilesAndDualTargetScenario(isDark: true, palette: .alpenglow, lang: .zhHans))
         ]
 
         let exportDirPath = ProcessInfo.processInfo.environment["HIMALAYA_EXPORT_STATUSBAR_PREVIEWS"]
@@ -609,6 +878,87 @@ struct StatusBarPopoverTests {
                     dotTone: .amber,
                     summaryText: l10n.menuBarLogsWarnings(count: 1),
                     summaryTone: .amber,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                )
+            ],
+            activeError: nil,
+            footer: StatusBarFooterData(
+                openMainWindowLabel: l10n.openHimalaya,
+                settingsLabel: l10n.moduleSettings,
+                quitLabel: l10n.quitHimalaya,
+                isDark: isDark
+            )
+        )
+    }
+
+    private static func makeProfilesAndDualTargetScenario(
+        isDark: Bool,
+        palette: AccentPalette,
+        lang: AppLanguage
+    ) -> StatusBarPopoverSnapshot {
+        let l10n = L10n(lang)
+        let firstID = UUID()
+        let secondID = UUID()
+        return StatusBarPopoverSnapshot(
+            effectiveScheme: isDark ? .dark : .light,
+            palette: palette,
+            header: StatusBarHeaderData(statusLabel: l10n.menuBarStatusHealthy, dotTone: .green, isDark: isDark),
+            alert: nil,
+            profileStrip: StatusBarProfileStripData(
+                label: l10n.proxyProfilesLabel,
+                activeName: "Home Clash",
+                helpText: l10n.proxyProfileSwitchHelp,
+                options: [
+                    StatusBarProfileOption(id: firstID, name: "Home Clash", isSelected: true),
+                    StatusBarProfileOption(id: secondID, name: "Office V2Ray", isSelected: false)
+                ],
+                isDark: isDark
+            ),
+            modules: [
+                StatusBarModulePulseItem(
+                    moduleID: .proxy,
+                    title: l10n.moduleProxy,
+                    dotTone: .green,
+                    summaryText: "JP · 42 ms",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: StatusBarInlineAction(kind: .probeProxy, helpText: l10n.menuBarTestProxy, isDisabled: false),
+                    secondaryInlineAction: StatusBarInlineAction(kind: .copyProxyEnvConfirmed, helpText: l10n.menuBarProxyEnvCopied, isDisabled: false),
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .antigravity,
+                    title: l10n.moduleAntigravity,
+                    dotTone: .green,
+                    summaryText: "PID 30930 · CLI",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    secondaryInlineAction: StatusBarInlineAction(kind: .launchAgyCLI, helpText: l10n.menuBarLaunchAgyCLI, isDisabled: false),
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .usage,
+                    title: l10n.moduleUsage,
+                    dotTone: nil,
+                    summaryText: "512K · $2.40",
+                    summaryTone: .neutral,
+                    monospaced: true,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    isDark: isDark
+                ),
+                StatusBarModulePulseItem(
+                    moduleID: .logs,
+                    title: l10n.moduleLogs,
+                    dotTone: nil,
+                    summaryText: l10n.menuBarLogsQuiet,
+                    summaryTone: .neutral,
                     monospaced: false,
                     isDimmed: false,
                     inlineAction: nil,

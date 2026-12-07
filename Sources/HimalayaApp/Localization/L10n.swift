@@ -4972,4 +4972,175 @@ public struct L10n: Sendable, Equatable {
     public var proxyChannelInterfacePrefix: String { t(en: "Interface", zhHans: "本机网卡", zhHant: "本機網卡", ja: "インターフェース", de: "Schnittstelle") }
     public var proxyChannelTUNTitle: String { t(en: "TUN Virtual NIC", zhHans: "TUN 虚拟网卡", zhHant: "TUN 虛擬網卡", ja: "TUN 仮想 NIC", de: "TUN-Netzwerk") }
     public var proxyChannelSystemProxyTitle: String { t(en: "System Proxy", zhHans: "系统代理", zhHant: "系統代理", ja: "システムプロキシ", de: "System-Proxy") }
+
+    // MARK: - Proxy Profiles (Phase 2)
+
+    public var proxyProfilesLabel: String { t(en: "Profiles", zhHans: "配置档", zhHant: "設定檔", ja: "プロファイル", de: "Profile") }
+    public var proxyProfileUnsaved: String { t(en: "Custom", zhHans: "自定义", zhHant: "自訂", ja: "カスタム", de: "Benutzerdefiniert") }
+    public var proxyProfileSaveNew: String { t(en: "Save as Profile", zhHans: "另存为配置档", zhHant: "另存為設定檔", ja: "プロファイルとして保存", de: "Als Profil speichern") }
+    public var proxyProfileUpdateCurrent: String { t(en: "Update Profile", zhHans: "更新当前档", zhHant: "更新目前設定檔", ja: "現在のプロファイルを更新", de: "Profil aktualisieren") }
+    public var proxyProfileDelete: String { t(en: "Delete Profile", zhHans: "删除配置档", zhHant: "刪除設定檔", ja: "プロファイルを削除", de: "Profil löschen") }
+    public var proxyProfileNamePlaceholder: String { t(en: "Profile name (e.g. Home Clash)", zhHans: "配置档名称（如「居家 Clash」）", zhHant: "設定檔名稱（如「居家 Clash」）", ja: "プロファイル名（例: 自宅 Clash）", de: "Profilname (z. B. Home Clash)") }
+    public var proxyProfileSaveConfirm: String { t(en: "Save", zhHans: "保存", zhHant: "儲存", ja: "保存", de: "Speichern") }
+    public var proxyProfileSwitchHelp: String { t(en: "Switch proxy profile", zhHans: "切换代理配置档", zhHant: "切換代理設定檔", ja: "プロキシプロファイルを切替", de: "Proxy-Profil wechseln") }
+    public var proxyProfileLimitReached: String { t(en: "Up to 8 profiles allowed", zhHans: "最多保存 8 个配置档", zhHant: "最多儲存 8 個設定檔", ja: "最大8件まで保存できます", de: "Maximal 8 Profile möglich") }
+    public var proxyProfileDuplicateName: String { t(en: "A profile with this name already exists", zhHans: "已存在同名配置档", zhHant: "已存在同名設定檔", ja: "同じ名前のプロファイルが存在します", de: "Ein Profil mit diesem Namen existiert bereits") }
+    public var proxyProfileEmptyName: String { t(en: "Enter a profile name", zhHans: "请输入配置档名称", zhHant: "請輸入設定檔名稱", ja: "プロファイル名を入力してください", de: "Profilnamen eingeben") }
+
+    public func proxyProfileSwitchedToast(_ name: String) -> String {
+        t(
+            en: "Switched to profile “\(name)”",
+            zhHans: "已切换至配置档「\(name)」",
+            zhHant: "已切換至設定檔「\(name)」",
+            ja: "プロファイル「\(name)」に切り替えました",
+            de: "Zu Profil „\(name)“ gewechselt"
+        )
+    }
+
+    public func proxyProfileSavedToast(_ name: String) -> String {
+        t(
+            en: "Saved profile “\(name)”",
+            zhHans: "已保存配置档「\(name)」",
+            zhHant: "已儲存設定檔「\(name)」",
+            ja: "プロファイル「\(name)」を保存しました",
+            de: "Profil „\(name)“ gespeichert"
+        )
+    }
+
+    public func proxyProfileDeletedToast(_ name: String) -> String {
+        t(
+            en: "Deleted profile “\(name)”",
+            zhHans: "已删除配置档「\(name)」",
+            zhHant: "已刪除設定檔「\(name)」",
+            ja: "プロファイル「\(name)」を削除しました",
+            de: "Profil „\(name)“ gelöscht"
+        )
+    }
+
+    // MARK: - Menu Bar & CLI Loop (Phase 3)
+
+    public var menuBarCopyProxyEnv: String { t(en: "Copy terminal proxy env", zhHans: "复制终端代理环境变量", zhHant: "複製終端機代理環境變數", ja: "端末用プロキシ環境変数をコピー", de: "Terminal-Proxy-Umgebung kopieren") }
+    public var menuBarProxyEnvCopied: String { t(en: "Copied proxy env", zhHans: "已复制代理环境变量", zhHant: "已複製代理環境變數", ja: "プロキシ環境変数をコピーしました", de: "Proxy-Umgebung kopiert") }
+    public var menuBarLaunchAgyCLI: String { t(en: "Launch agy CLI", zhHans: "启动 agy CLI", zhHant: "啟動 agy CLI", ja: "agy CLI を起動", de: "agy CLI starten") }
+    public var menuBarCancelLaunchAgyCLI: String { t(en: "Cancel agy CLI launch", zhHans: "取消启动 agy CLI", zhHant: "取消啟動 agy CLI", ja: "agy CLI 起動をキャンセル", de: "agy CLI-Start abbrechen") }
+    public var menuBarAgyCLIRunning: String { t(en: "CLI running", zhHans: "CLI 运行中", zhHant: "CLI 執行中", ja: "CLI 実行中", de: "CLI aktiv") }
+
+    // MARK: - Proactive Notifications & Daily Usage Budget (Phase 4)
+
+    public var settingsNotificationsEnabled: String { t(en: "System Notifications", zhHans: "系统通知提醒", zhHant: "系統通知提醒", ja: "システム通知", de: "Systembenachrichtigungen") }
+
+    public var settingsNotificationsHelp: String {
+        t(
+            en: "Send macOS notifications for critical proxy alerts and daily usage budgets (edge-triggered with cooldown).",
+            zhHans: "在发生代理严重异常或超出每日用量预算时发送 macOS 原生通知（仅状态跃迁触发并带冷却防打扰）。",
+            zhHant: "在發生代理嚴重異常或超出每日用量預算時發送 macOS 原生通知（僅狀態躍遷觸發並帶冷卻防打擾）。",
+            ja: "重大なプロキシ障害や日次予算超過時に macOS 通知を送信します（状態変化時のみ、クールダウン付き）。",
+            de: "Sendet macOS-Benachrichtigungen bei kritischen Proxy-Warnungen und Tagesbudget-Überschreitungen (mit Abklingzeit)."
+        )
+    }
+
+    public var settingsNotifyProxyAlerts: String { t(en: "Proxy Outage & Leak Alerts", zhHans: "代理中断与泄漏告警", zhHant: "代理中斷與洩漏告警", ja: "プロキシ障害・漏洩アラート", de: "Proxy-Ausfall- & Leak-Warnungen") }
+    public var settingsDailyUsageBudget: String { t(en: "Daily Usage Budget (USD)", zhHans: "每日用量预算（USD）", zhHant: "每日用量預算（USD）", ja: "日次利用予算（USD）", de: "Tagesbudget (USD)") }
+
+    public var settingsDailyUsageBudgetHelp: String {
+        t(
+            en: "Notify once per day when estimated daily API cost reaches this threshold. Leave blank to disable.",
+            zhHans: "当日估算用量费用达到此阈值时提醒一次，留空则关闭预算提醒。",
+            zhHant: "當日估算用量費用達到此門檻時提醒一次，留空則關閉預算提醒。",
+            ja: "1日の推定利用額がこの上限に達した際に1日1回通知します。空欄で無効化されます。",
+            de: "Benachrichtigt einmal täglich, wenn die geschätzten Tageskosten diesen Schwellenwert erreichen. Leer lassen zum Deaktivieren."
+        )
+    }
+
+    public var settingsDailyUsageBudgetPlaceholder: String { t(en: "Off (e.g. 5.00)", zhHans: "留空关闭，如 5.00", zhHant: "留空關閉，如 5.00", ja: "空欄でオフ（例: 5.00）", de: "Aus (z. B. 5.00)") }
+
+    public var settingsNotificationsDeniedTitle: String {
+        t(
+            en: "Notifications Denied in System Settings",
+            zhHans: "系统设置中已关闭通知权限",
+            zhHant: "系統設定中已關閉通知權限",
+            ja: "システム設定で通知が許可されていません",
+            de: "Benachrichtigungen in den Systemeinstellungen deaktiviert"
+        )
+    }
+
+    public var settingsNotificationsDeniedSummary: String {
+        t(
+            en: "Allow notifications for Himalaya in macOS System Settings to enable proactive alerts.",
+            zhHans: "请在 macOS「系统设置 > 通知」中允许 Himalaya 发送通知，再开启此开关。",
+            zhHant: "請在 macOS「系統設定 > 通知」中允許 Himalaya 發送通知，再開啟此開關。",
+            ja: "macOS の「システム設定 > 通知」で Himalaya の通知を許可してから有効にしてください。",
+            de: "Erlauben Sie Benachrichtigungen für Himalaya in den macOS-Systemeinstellungen, um Warnungen zu aktivieren."
+        )
+    }
+
+    public var settingsOpenNotificationSettings: String {
+        t(
+            en: "Open Notification Settings",
+            zhHans: "打开通知设置",
+            zhHant: "開啟通知設定",
+            ja: "通知設定を開く",
+            de: "Benachrichtigungen öffnen"
+        )
+    }
+
+    public var notifProxyOutageTitle: String { t(en: "Proxy Unreachable", zhHans: "代理连接中断", zhHant: "代理連線中斷", ja: "プロキシ到達不可", de: "Proxy nicht erreichbar") }
+
+    public var notifProxyOutageBody: String {
+        t(
+            en: "Local proxy channel stopped responding. Check your proxy client or switch profiles.",
+            zhHans: "本地代理通道无响应，请检查代理客户端或切换其他配置档。",
+            zhHant: "本機代理通道無回應，請檢查代理用戶端或切換其他設定檔。",
+            ja: "ローカルプロキシが応答していません。クライアントを確認するかプロファイルを切り替えてください。",
+            de: "Der lokale Proxy-Kanal antwortet nicht. Prüfen Sie Ihren Proxy-Client oder wechseln Sie das Profil."
+        )
+    }
+
+    public var notifProxyLeakTitle: String { t(en: "Proxy Leak Detected", zhHans: "检测到代理泄漏风险", zhHant: "偵測到代理洩漏風險", ja: "プロキシ漏洩を検出", de: "Proxy-Leak erkannt") }
+
+    public var notifProxyLeakBody: String {
+        t(
+            en: "Traffic or DNS/IPv6 bypass detected outside the proxy tunnel. Open Proxy to inspect.",
+            zhHans: "检测到流量或 DNS/IPv6 绕过代理通道，请打开「代理」页面排查。",
+            zhHant: "偵測到流量或 DNS/IPv6 繞過代理通道，請開啟「代理」頁面排查。",
+            ja: "プロキシ外へのトラフィックまたは DNS/IPv6 バイパスを検出しました。プロキシ画面で確認してください。",
+            de: "Datenverkehr oder DNS/IPv6 umgeht den Proxy-Tunnel. Öffnen Sie Proxy zur Prüfung."
+        )
+    }
+
+    public var notifProxyRegionBlockedTitle: String { t(en: "Egress Region Restricted", zhHans: "出口地域受限", zhHant: "出口地域受限", ja: "出口リージョン制限", de: "Ausgangsregion eingeschränkt") }
+
+    public var notifProxyRegionBlockedBody: String {
+        t(
+            en: "Current proxy exit IP is in a restricted region. Switch to a supported node.",
+            zhHans: "当前代理出口 IP 所在地域不受支持，请切换至可用地区节点。",
+            zhHant: "目前代理出口 IP 所在地域不受支援，請切換至可用地區節點。",
+            ja: "現在のプロキシ出口 IP は制限対象地域です。対応地域のノードへ切り替えてください。",
+            de: "Die aktuelle Proxy-Ausgangs-IP liegt in einer eingeschränkten Region. Wechseln Sie zu einem unterstützten Knoten."
+        )
+    }
+
+    public var notifProxyRecoveredTitle: String { t(en: "Proxy Recovered", zhHans: "代理已恢复正常", zhHant: "代理已恢復正常", ja: "プロキシが復旧しました", de: "Proxy wiederhergestellt") }
+
+    public var notifProxyRecoveredBody: String {
+        t(
+            en: "Proxy connectivity and leak checks are healthy again.",
+            zhHans: "代理连通性与防泄漏检测已恢复健康状态。",
+            zhHant: "代理連通性與防洩漏檢測已恢復健康狀態。",
+            ja: "プロキシ接続および漏洩チェックが正常状態に戻りました。",
+            de: "Proxy-Verbindung und Leak-Prüfungen sind wieder im Normalzustand."
+        )
+    }
+
+    public var notifUsageBudgetTitle: String { t(en: "Daily Usage Budget Reached", zhHans: "已达每日用量预算", zhHant: "已達每日用量預算", ja: "日次利用予算に到達", de: "Tagesbudget erreicht") }
+
+    public func notifUsageBudgetBody(spent: String, budget: String) -> String {
+        t(
+            en: "Estimated usage today reached \(spent) (budget: \(budget)).",
+            zhHans: "今日估算用量费用已达 \(spent)（预算上限：\(budget)）。",
+            zhHant: "今日估算用量費用已達 \(spent)（預算上限：\(budget)）。",
+            ja: "本日の推定利用額が \(spent) に達しました（予算：\(budget)）。",
+            de: "Die geschätzten Tageskosten haben \(spent) erreicht (Budget: \(budget))."
+        )
+    }
 }

@@ -93,6 +93,39 @@ public enum CLIStatusRunner {
     public static let defaultWatchdogTimeoutSeconds: TimeInterval = 8.0
 
     @MainActor
+    internal static func runWithWatchdog(
+        timeoutSeconds: TimeInterval,
+        label: String,
+        onTimeout: @MainActor (String) -> Void,
+        work: @escaping @Sendable () async -> Int32
+    ) -> Int32 {
+        let box = CompletionBox()
+        let boundedTimeout = max(0.1, timeoutSeconds)
+        let deadlineUptime = ProcessInfo.processInfo.systemUptime + boundedTimeout
+
+        let worker = Task { @MainActor in
+            let code = await work()
+            guard box.exitCode == nil else { return }
+            box.exitCode = code
+            CFRunLoopStop(CFRunLoopGetMain())
+        }
+
+        while box.exitCode == nil {
+            let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
+            if remaining <= 0 {
+                worker.cancel()
+                let timeoutMessage = String(format: "%@ timed out after %.1fs", label, boundedTimeout)
+                Self.logger.error("\(timeoutMessage, privacy: .public)")
+                onTimeout(timeoutMessage)
+                return 124
+            }
+            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: min(0.05, remaining)))
+        }
+
+        return box.exitCode ?? 1
+    }
+
+    @MainActor
     public static func runSynchronously(
         arguments: [String] = CommandLine.arguments,
         timeoutSeconds: TimeInterval = defaultWatchdogTimeoutSeconds
@@ -108,32 +141,18 @@ public enum CLIStatusRunner {
             return 2
         }
 
-        let box = CompletionBox()
-        let boundedTimeout = max(0.1, timeoutSeconds)
-        let deadlineUptime = ProcessInfo.processInfo.systemUptime + boundedTimeout
-
-        let worker = Task { @MainActor in
-            let code = await runAsync(options: options)
-            guard box.exitCode == nil else { return }
-            box.exitCode = code
-            CFRunLoopStop(CFRunLoopGetMain())
-        }
-
-        while box.exitCode == nil {
-            let remaining = deadlineUptime - ProcessInfo.processInfo.systemUptime
-            if remaining <= 0 {
-                worker.cancel()
-                let timeoutMessage = String(format: "CLI status timed out after %.1fs", boundedTimeout)
-                Self.logger.error("\(timeoutMessage, privacy: .public)")
+        return runWithWatchdog(
+            timeoutSeconds: timeoutSeconds,
+            label: "CLI status",
+            onTimeout: { timeoutMessage in
                 emitErrorJSON(status: "timeout", message: timeoutMessage)
                 fputs("CLI status error: \(timeoutMessage)\n", stderr)
                 fflush(stderr)
-                return 124
+            },
+            work: {
+                await runAsync(options: options)
             }
-            RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: min(0.05, remaining)))
-        }
-
-        return box.exitCode ?? 1
+        )
     }
 
     nonisolated static func runAsync(options: Options = Options()) async -> Int32 {
