@@ -114,19 +114,66 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         }
 
         let homePath = homeDirectoryURL.standardizedFileURL.path
-        let fallbackDirs = [
+        let fixedDirs = [
             "/opt/homebrew/bin",
             "/usr/local/bin",
+            "\(homePath)/Library/Application Support/fnm/aliases/default/bin",
+            "\(homePath)/.local/share/fnm/aliases/default/bin",
+            "\(homePath)/.fnm/aliases/default/bin",
+            "\(homePath)/Library/pnpm",
+            "\(homePath)/.local/share/pnpm",
+            "\(homePath)/.local/share/mise/shims",
+            "\(homePath)/.asdf/shims",
             "\(homePath)/.local/bin",
             "\(homePath)/.opencode/bin",
             "\(homePath)/.npm-global/bin",
             "\(homePath)/.volta/bin",
             "\(homePath)/.bun/bin",
-            "\(homePath)/.cargo/bin",
-            "/usr/bin",
-            "/bin"
+            "\(homePath)/.cargo/bin"
         ]
-        for dir in fallbackDirs {
+        for dir in fixedDirs {
+            appendDir(dir)
+        }
+
+        // Dynamically discover fnm & nvm installed node versions in descending version order
+        // so Finder/Dock launches (which have a stripped launchd PATH) still detect CLIs.
+        let fm = FileManager.default
+        let fnmVersionRoots = [
+            homeDirectoryURL.appendingPathComponent("Library/Application Support/fnm/node-versions", isDirectory: true),
+            homeDirectoryURL.appendingPathComponent(".local/share/fnm/node-versions", isDirectory: true),
+            homeDirectoryURL.appendingPathComponent(".fnm/node-versions", isDirectory: true)
+        ]
+        for root in fnmVersionRoots {
+            if let entries = try? fm.contentsOfDirectory(atPath: root.path) {
+                let sorted = entries.sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+                for version in sorted {
+                    let binURL = root
+                        .appendingPathComponent(version, isDirectory: true)
+                        .appendingPathComponent("installation", isDirectory: true)
+                        .appendingPathComponent("bin", isDirectory: true)
+                    var isDir: ObjCBool = false
+                    if fm.fileExists(atPath: binURL.path, isDirectory: &isDir), isDir.boolValue {
+                        appendDir(binURL.path)
+                    }
+                }
+            }
+        }
+
+        let nvmRoot = homeDirectoryURL.appendingPathComponent(".nvm/versions/node", isDirectory: true)
+        if let entries = try? fm.contentsOfDirectory(atPath: nvmRoot.path) {
+            let sorted = entries.sorted { $0.localizedStandardCompare($1) == .orderedDescending }
+            for version in sorted {
+                let binURL = nvmRoot
+                    .appendingPathComponent(version, isDirectory: true)
+                    .appendingPathComponent("bin", isDirectory: true)
+                var isDir: ObjCBool = false
+                if fm.fileExists(atPath: binURL.path, isDirectory: &isDir), isDir.boolValue {
+                    appendDir(binURL.path)
+                }
+            }
+        }
+
+        for dir in ["/usr/bin", "/bin"] {
             appendDir(dir)
         }
         return ordered
@@ -202,11 +249,13 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         var importedAgents: [String] = []
 
         for agent in CodingAgentKind.allCases where agents.contains(agent) {
+            let previousEntry = ledger.bindings[agent.rawValue]
+            var didPersistWALEntry = false
             do {
+                let nextEntry: AgentLedgerEntry
                 switch agent {
-                case .pi:
-                    try importPi(descriptor: descriptor)
-                    ledger.bindings[agent.rawValue] = AgentLedgerEntry(
+                case .pi, .opencode, .codex:
+                    nextEntry = AgentLedgerEntry(
                         agent: agent,
                         endpointID: descriptor.endpointID,
                         modelAlias: descriptor.modelAlias,
@@ -215,45 +264,14 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
                         updatedAt: Date(),
                         claudeEnvSnapshot: nil
                     )
-                    try await saveLedger(ledger)
-                    importedAgents.append(agent.rawValue)
-
-                case .opencode:
-                    try importOpenCode(descriptor: descriptor)
-                    ledger.bindings[agent.rawValue] = AgentLedgerEntry(
-                        agent: agent,
-                        endpointID: descriptor.endpointID,
-                        modelAlias: descriptor.modelAlias,
-                        baseURLRoot: descriptor.baseURLRoot,
-                        openAIBaseURL: descriptor.openAIBaseURL,
-                        updatedAt: Date(),
-                        claudeEnvSnapshot: nil
-                    )
-                    try await saveLedger(ledger)
-                    importedAgents.append(agent.rawValue)
-
-                case .codex:
-                    try importCodex(descriptor: descriptor)
-                    ledger.bindings[agent.rawValue] = AgentLedgerEntry(
-                        agent: agent,
-                        endpointID: descriptor.endpointID,
-                        modelAlias: descriptor.modelAlias,
-                        baseURLRoot: descriptor.baseURLRoot,
-                        openAIBaseURL: descriptor.openAIBaseURL,
-                        updatedAt: Date(),
-                        claudeEnvSnapshot: nil
-                    )
-                    try await saveLedger(ledger)
-                    importedAgents.append(agent.rawValue)
 
                 case .claudeCode:
-                    let existingSnapshot = ledger.bindings[agent.rawValue]?.claudeEnvSnapshot
+                    let existingSnapshot = previousEntry?.claudeEnvSnapshot
                     let nextSnapshot = try prepareClaudeSnapshotAndValidate(
                         descriptor: descriptor,
                         existingSnapshot: existingSnapshot
                     )
-                    // Mandatory ordering: persist original env snapshot durably BEFORE modifying settings.json.
-                    ledger.bindings[agent.rawValue] = AgentLedgerEntry(
+                    nextEntry = AgentLedgerEntry(
                         agent: agent,
                         endpointID: descriptor.endpointID,
                         modelAlias: descriptor.modelAlias,
@@ -262,11 +280,35 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
                         updatedAt: Date(),
                         claudeEnvSnapshot: nextSnapshot
                     )
-                    try await saveLedger(ledger)
-                    try writeClaudeSettings(descriptor: descriptor)
-                    importedAgents.append(agent.rawValue)
                 }
+
+                // Unified WAL ordering across all 4 agents: persist ledger BEFORE mutating target file,
+                // and roll back ledger immediately if writing the target file throws.
+                ledger.bindings[agent.rawValue] = nextEntry
+                try await saveLedger(ledger)
+                didPersistWALEntry = true
+
+                switch agent {
+                case .pi:
+                    try importPi(descriptor: descriptor)
+                case .opencode:
+                    try importOpenCode(descriptor: descriptor)
+                case .codex:
+                    try importCodex(descriptor: descriptor)
+                case .claudeCode:
+                    try writeClaudeSettings(descriptor: descriptor)
+                }
+
+                importedAgents.append(agent.rawValue)
             } catch {
+                if didPersistWALEntry {
+                    if let previousEntry {
+                        ledger.bindings[agent.rawValue] = previousEntry
+                    } else {
+                        ledger.bindings.removeValue(forKey: agent.rawValue)
+                    }
+                    try? await saveLedger(ledger)
+                }
                 let code = errorCode(for: error)
                 overrides[agent] = (.failed, code)
                 logWarning("Failed to import coding agent \(agent.rawValue) (reason=\(code))")
@@ -548,7 +590,13 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         ].joined(separator: "\n")
 
         let (existingProfileText, profilePerms) = try readUTF8OrEmpty(at: profileURL)
-        let updatedProfileText = try Self.upsertManagedTOMLBlock(in: existingProfileText, block: profileBlock)
+        // Top-level keys in `himalaya.config.toml` MUST be placed before any `[table]` header
+        // so TOML table scoping never hijacks `model_provider` / `model`.
+        let updatedProfileText = try Self.upsertManagedTOMLBlock(
+            in: existingProfileText,
+            block: profileBlock,
+            prependTopLevel: true
+        )
         try AtomicFileStore.writeAtomically(Data(updatedProfileText.utf8), to: profileURL, permissions: profilePerms)
     }
 
@@ -599,7 +647,11 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         return out
     }
 
-    static func upsertManagedTOMLBlock(in existing: String, block: String) throws -> String {
+    static func upsertManagedTOMLBlock(
+        in existing: String,
+        block: String,
+        prependTopLevel: Bool = false
+    ) throws -> String {
         let normalized = existing.replacingOccurrences(of: "\r\n", with: "\n")
         let hadTrailingNewline = normalized.hasSuffix("\n")
         var lines = normalized.components(separatedBy: "\n")
@@ -619,6 +671,14 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         if beginIndices.isEmpty && endIndices.isEmpty {
             if lines.allSatisfy({ $0.trimmingCharacters(in: .whitespaces).isEmpty }) {
                 return block + "\n"
+            }
+            if prependTopLevel {
+                var merged = blockLines
+                if let first = lines.first, !first.trimmingCharacters(in: .whitespaces).isEmpty {
+                    merged.append("")
+                }
+                merged.append(contentsOf: lines)
+                return merged.joined(separator: "\n") + "\n"
             }
             var merged = lines
             if let last = merged.last, !last.trimmingCharacters(in: .whitespaces).isEmpty {
@@ -724,8 +784,28 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
             "ANTHROPIC_MODEL": descriptor.modelAlias
         ]
 
-        // Critical invariant: NEVER overwrite the first-time original snapshot on subsequent re-imports.
+        // Critical invariant:
+        // - If a key on disk still equals Himalaya's previously written value, NEVER overwrite
+        //   the first-time pre-Himalaya original snapshot.
+        // - If the user manually edited or deleted a key while managed, capture their latest
+        //   user value into `originalValues[key]` before re-importing so cleanup restores it.
         if var preserved = existingSnapshot {
+            for key in Self.claudeManagedEnvKeys {
+                let currentVal = existingEnv[key] as? String
+                let prevWritten = preserved.writtenValues[key]
+                let nextWritten = writtenValues[key]
+                if currentVal == prevWritten {
+                    continue
+                }
+                if currentVal != nextWritten {
+                    if let userVal = currentVal {
+                        preserved.originalValues[key] = .present(userVal)
+                        preserved.envObjectExistedBefore = true
+                    } else if existingEnv[key] == nil {
+                        preserved.originalValues[key] = .absent
+                    }
+                }
+            }
             preserved.writtenValues = writtenValues
             return preserved
         }

@@ -187,6 +187,7 @@ public final class ComputeViewModel {
     @ObservationIgnored private var codingAgentTask: Task<Void, Never>?
     @ObservationIgnored private var codexCopyHitstopTask: Task<Void, Never>?
     @ObservationIgnored private var codingAgentGeneration: UInt64 = 0
+    @ObservationIgnored private var isActiveRunExternalTakeover: Bool = false
     @ObservationIgnored private var lastProgressEmitUptimeNs: UInt64 = 0
     @ObservationIgnored private var hasBootstrappedOnce = false
     @ObservationIgnored private var isRestoringPersistedState = false
@@ -431,8 +432,11 @@ public final class ComputeViewModel {
         guard !hasBootstrappedOnce else { return }
         hasBootstrappedOnce = true
         loadPersistedStateIfEnabled()
+        await refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
         await refreshEnvironmentSnapshot()
-        await refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
+        if pipelineMachine.state == .idle {
+            await refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: true)
+        }
     }
 
     private func loadPersistedStateIfEnabled() {
@@ -720,6 +724,7 @@ public final class ComputeViewModel {
         activeDriveChallenge = nil
         workloadProgress = nil
         activeTakeoverOriginSession = nil
+        isActiveRunExternalTakeover = false
         runStartedAt = Date()
         billingStartedAt = nil
         watchdogDeadlineAt = nil
@@ -761,6 +766,7 @@ public final class ComputeViewModel {
         applyPipelineEffects(effects)
         footerNotice = .none
         lastErrorDetails = nil
+        isActiveRunExternalTakeover = false
         stopMeterTimer()
         sendUXEvent(.asyncWorkFinished)
     }
@@ -1199,7 +1205,11 @@ public final class ComputeViewModel {
             }
             self.applyDetectedCodingAgentStatuses(current)
 
-            guard self.agentPreferences.autoImportOnReady else { return }
+            guard self.agentPreferences.autoImportOnReady,
+                  !self.isActiveRunExternalTakeover
+            else {
+                return
+            }
             let targets = self.agentPreferences.enabledAgents.filter { current[$0]?.isInstalled == true }
             guard !targets.isEmpty else { return }
 
@@ -1351,11 +1361,16 @@ public final class ComputeViewModel {
     public func handleApplicationWillTerminate() {
         cancelAllLocalTasks()
         let endpointToClose = activeTunnelHandle?.endpoint ?? pipelineMachine.activeEndpoint
+        let shouldCleanupAgents = agentPreferences.autoCleanupOnStop
         let backendRef = backend
-        if endpointToClose != nil || backendRef is LiveComputeBackendService {
+        let agentManagerRef = codingAgentManager
+        if endpointToClose != nil || shouldCleanupAgents || backendRef is LiveComputeBackendService {
             Task.detached {
                 if let endpointToClose {
                     await backendRef.closeLocalTunnel(endpoint: endpointToClose)
+                }
+                if shouldCleanupAgents {
+                    _ = await agentManagerRef.cleanupBindings(agents: nil)
                 }
                 if let live = backendRef as? LiveComputeBackendService {
                     await live.shutdownLocalSubprocessesOnly()
@@ -1375,6 +1390,9 @@ public final class ComputeViewModel {
         }
         if let accountID = activeAccount?.id, let sessionName = activeSessionName, activePublicExposure != nil {
             await backend.closeCloudflareExposure(accountID: accountID, sessionName: sessionName)
+        }
+        if agentPreferences.autoCleanupOnStop {
+            _ = await performAutomaticCodingAgentCleanup()
         }
         if let live = backend as? LiveComputeBackendService {
             await live.shutdownLocalSubprocessesOnly()
@@ -1718,6 +1736,7 @@ public final class ComputeViewModel {
             return
         }
         activeTakeoverOriginSession = externalSessionsByEndpoint[endpoint]
+        isActiveRunExternalTakeover = (origin == .externalTakeover)
         activeAllocationAccelerator = activeTakeoverOriginSession?.accelerator ?? draftConfig.accelerator
         sendUXEvent(.asyncWorkStarted)
         activePipelineTask?.cancel()
@@ -1861,6 +1880,12 @@ public final class ComputeViewModel {
                 let detachFn = self.backend.releaseAdoptedExternalBinding
                 await detachFn(accountID, endpoint)
             }
+            self.isActiveRunExternalTakeover = false
+            if self.agentPreferences.autoCleanupOnStop {
+                _ = await self.performAutomaticCodingAgentCleanup()
+            } else {
+                await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
+            }
             guard self.pipelineMachine.activeRunID == runID else { return }
             let next = self.pipelineMachine.transition(.cancelVerified(runID: runID, failureAfterCleanup: nil))
             self.applyPipelineEffects(next)
@@ -1918,6 +1943,9 @@ public final class ComputeViewModel {
                     }
                     await self.refreshUsageAndSessions(for: accountID)
                 } else {
+                    if !self.agentPreferences.autoCleanupOnStop {
+                        await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
+                    }
                     self.sendUXEvent(.asyncWorkFinished)
                     let event: ColabPipelineMachine.Event = isCanceling
                         ? .cancelUnverified(runID: runID)
@@ -1926,6 +1954,9 @@ public final class ComputeViewModel {
                 }
             } catch {
                 guard self.pipelineMachine.activeRunID == runID else { return }
+                if !self.agentPreferences.autoCleanupOnStop {
+                    await self.refreshCodingAgentStatusesAndReconcileStale(allowAutoCleanup: false)
+                }
                 self.sendUXEvent(.asyncWorkFinished)
                 let event: ColabPipelineMachine.Event = isCanceling
                     ? .cancelUnverified(runID: runID)

@@ -393,46 +393,27 @@ struct ComputeConfigCenterView: View {
                 .padding(.horizontal, 4)
 
                 ConcentricCard {
-                    if isCompact {
-                        VStack(alignment: .leading, spacing: 8) {
-                            Text(l10n.computeAgentsToolsLabel)
-                                .font(.system(size: 13))
-                                .foregroundStyle(HimalayaColor.textPrimary(isDark))
-                            HStack(spacing: 6) {
-                                ForEach(agentChipModels) { @Sendable chip in
-                                    ComputeCodingAgentToggleChip(
-                                        title: chip.agent.displayName,
-                                        isInstalled: chip.isInstalled,
-                                        isEnabled: chip.isEnabled,
-                                        helpText: chip.helpText,
-                                        isDark: isDark,
-                                        accent: accentColor
-                                    ) {
-                                        onToggleAgent(chip.agent)
-                                    }
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 4)
-                        .padding(.vertical, 8)
-                    } else {
-                        LabeledRow(l10n.computeAgentsToolsLabel) {
-                            HStack(spacing: 6) {
-                                ForEach(agentChipModels) { @Sendable chip in
-                                    ComputeCodingAgentToggleChip(
-                                        title: chip.agent.displayName,
-                                        isInstalled: chip.isInstalled,
-                                        isEnabled: chip.isEnabled,
-                                        helpText: chip.helpText,
-                                        isDark: isDark,
-                                        accent: accentColor
-                                    ) {
-                                        onToggleAgent(chip.agent)
-                                    }
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text(l10n.computeAgentsToolsLabel)
+                            .font(.system(size: 13))
+                            .foregroundStyle(HimalayaColor.textPrimary(isDark))
+                        SentenceFlowLayout(horizontalSpacing: 6, lineSpacing: 6) {
+                            ForEach(agentChipModels) { @Sendable chip in
+                                ComputeCodingAgentToggleChip(
+                                    title: chip.agent.displayName,
+                                    isInstalled: chip.isInstalled,
+                                    isEnabled: chip.isEnabled,
+                                    helpText: chip.helpText,
+                                    isDark: isDark,
+                                    accent: accentColor
+                                ) {
+                                    onToggleAgent(chip.agent)
                                 }
                             }
                         }
                     }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 8)
 
                     HimalayaRowDivider()
 

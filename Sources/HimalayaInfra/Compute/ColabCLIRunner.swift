@@ -3473,18 +3473,75 @@ public actor ColabCLIRunner: ColabCLIRunning {
             finally:
                 log_fh.close()
 
+        def _dump_workload_log_tail():
+            try:
+                with open(WORKLOAD_LOG_FILE, "r", encoding="utf-8", errors="replace") as lfh:
+                    tail = lfh.readlines()[-20:]
+                if tail:
+                    sys.stderr.write("".join(tail) + "\\n")
+            except OSError:
+                pass
+
+        def _warmup_llm_inference(proc, port, timeout_s):
+            _emit("healthChecking", 0.95)
+            body = json.dumps({
+                "model": MODEL_ALIAS,
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_tokens": 1,
+                "temperature": 0,
+            }).encode("utf-8")
+            result = {"done": False, "ok": False, "err": None}
+
+            def _run_warmup():
+                try:
+                    req = urllib.request.Request(
+                        f"http://127.0.0.1:{port}/v1/chat/completions",
+                        data=body,
+                        headers={"Content-Type": "application/json"},
+                        method="POST",
+                    )
+                    with urllib.request.urlopen(req, timeout=timeout_s) as resp:
+                        _ = resp.read()
+                        result["ok"] = (resp.status == 200)
+                except Exception as exc:
+                    result["err"] = f"{type(exc).__name__}:{exc}"
+                finally:
+                    result["done"] = True
+
+            worker = threading.Thread(target=_run_warmup, daemon=True)
+            worker.start()
+            warmup_deadline = time.monotonic() + timeout_s
+            last_keepalive = time.monotonic()
+            while not result["done"]:
+                if proc.poll() is not None:
+                    _dump_workload_log_tail()
+                    sys.stderr.write(f"workload_exited_early:{proc.returncode}\\n")
+                    sys.exit(1)
+                now_mono = time.monotonic()
+                if now_mono >= warmup_deadline:
+                    _dump_workload_log_tail()
+                    sys.stderr.write("workload_warmup_timeout\\n")
+                    sys.exit(1)
+                if now_mono - last_keepalive >= 3.0:
+                    _emit("healthChecking", 0.95)
+                    last_keepalive = now_mono
+                time.sleep(0.25)
+
+            if proc.poll() is not None:
+                _dump_workload_log_tail()
+                sys.stderr.write(f"workload_exited_early:{proc.returncode}\\n")
+                sys.exit(1)
+            if not result["ok"]:
+                _dump_workload_log_tail()
+                sys.stderr.write(f"workload_warmup_failed:{result['err'] or 'non_200'}\\n")
+                sys.exit(1)
+
         def _wait_for_port_ready(proc, port, check_http_health=False, timeout_s=300.0):
             _emit("healthChecking", 0.9)
             deadline = time.monotonic() + timeout_s
             while time.monotonic() < deadline:
                 if proc.poll() is not None:
-                    try:
-                        with open(WORKLOAD_LOG_FILE, "r", encoding="utf-8", errors="replace") as lfh:
-                            tail = lfh.readlines()[-20:]
-                        if tail:
-                            sys.stderr.write("".join(tail) + "\\n")
-                    except OSError:
-                        pass
+                    _dump_workload_log_tail()
                     sys.stderr.write(f"workload_exited_early:{proc.returncode}\\n")
                     sys.exit(1)
                 try:
@@ -3502,6 +3559,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
                             except Exception:
                                 time.sleep(1.0)
                                 continue
+                            warmup_budget = max(30.0, min(180.0, deadline - time.monotonic()))
+                            _warmup_llm_inference(proc, port, warmup_budget)
                         if proc.poll() is not None:
                             sys.stderr.write(f"workload_exited_early:{proc.returncode}\\n")
                             sys.exit(1)

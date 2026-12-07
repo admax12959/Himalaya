@@ -96,6 +96,12 @@ struct CodingAgentBindingTests {
         #expect(t4Script.contains("\"-c\", str(CONTEXT_WINDOW)"))
         #expect(t4Script.contains("\"-fa\", \"on\""))
         #expect(t4Script.contains("\"-ctk\", \"q8_0\", \"-ctv\", \"q8_0\""))
+        #expect(t4Script.contains("def _warmup_llm_inference("))
+        #expect(t4Script.contains("/v1/chat/completions"))
+        #expect(t4Script.contains(#""max_tokens": 1"#))
+        #expect(t4Script.contains(#"_emit("healthChecking", 0.95)"#))
+        #expect(t4Script.contains("workload_warmup_timeout"))
+        #expect(t4Script.contains("workload_warmup_failed"))
 
         var l4Draft = t4Draft
         l4Draft.accelerator = .l4
@@ -575,5 +581,221 @@ struct CodingAgentBindingTests {
         #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
         let claudeAfter = try readJSONDict(at: sb.manager.claudeSettingsURL())
         #expect(claudeAfter["env"] == nil)
+    }
+
+    // MARK: - 7. Audit Regression Tests (fnm/nvm Discovery, Claude Mid-Run User Edit + WAL Rollback, Codex Prepend, Termination Cleanup & External Takeover)
+
+    @Test("defaultCLISearchPaths discovers CLIs in fnm/nvm/pnpm/mise under stripped Finder PATH with descending version priority")
+    func defaultSearchPathsDiscoverFnmNvmPnpmMiseUnderStrippedPath() async throws {
+        let root = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-agent-path-disc-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+
+        let fakeHome = root.appendingPathComponent("home", isDirectory: true)
+        let appSupport = root.appendingPathComponent("app-support", isDirectory: true)
+
+        let fnmV20Codex = fakeHome.appendingPathComponent(".local/share/fnm/node-versions/v20.11.0/installation/bin/codex")
+        let fnmV22Codex = fakeHome.appendingPathComponent(".local/share/fnm/node-versions/v22.14.0/installation/bin/codex")
+        let nvmPi = fakeHome.appendingPathComponent(".nvm/versions/node/v24.1.0/bin/pi")
+        let pnpmOpenCode = fakeHome.appendingPathComponent("Library/pnpm/opencode")
+        let miseClaude = fakeHome.appendingPathComponent(".local/share/mise/shims/claude")
+
+        for url in [fnmV20Codex, fnmV22Codex, nvmPi, pnpmOpenCode, miseClaude] {
+            try AtomicFileStore.writeAtomically(Data("#!/bin/sh\nexit 0\n".utf8), to: url, permissions: 0o700)
+        }
+
+        let searchPaths = CodingAgentConfigManager.defaultCLISearchPaths(
+            homeDirectoryURL: fakeHome,
+            environment: ["PATH": "/usr/bin:/bin"]
+        )
+        let manager = CodingAgentConfigManager(
+            appSupportPaths: AppSupportPaths(rootURL: appSupport),
+            homeDirectoryURL: fakeHome,
+            cliSearchPaths: searchPaths,
+            logCenter: nil
+        )
+        let detected = await manager.detectInstalledAgents()
+        #expect(detected[.codex] == fnmV22Codex.path, "Newer fnm version v22 must take precedence over v20")
+        #expect(detected[.pi] == nvmPi.path)
+        #expect(detected[.opencode] == pnpmOpenCode.path)
+        #expect(detected[.claudeCode] == miseClaude.path)
+    }
+
+    @Test("Claude Code re-import preserves mid-run user edits for cleanup, and WAL ledger rolls back cleanly on target write failure")
+    func claudeMidRunUserEditPreservedAndWALRollbackOnFailure() async throws {
+        // Part A: User edits ANTHROPIC_AUTH_TOKEN mid-run, then triggers re-import -> cleanup must restore user's mid-run token
+        do {
+            let sb = try makeSandbox("claude-midrun-edit")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            _ = await sb.manager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8000, alias: "himalaya-first")
+            )
+
+            // User manually updates ANTHROPIC_AUTH_TOKEN while managed
+            var settings = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            var env = try #require(settings["env"] as? [String: Any])
+            env["ANTHROPIC_AUTH_TOKEN"] = "user-midrun-secret-99"
+            settings["env"] = env
+            try AtomicFileStore.writeAtomically(
+                try JSONSerialization.data(withJSONObject: settings, options: [.prettyPrinted]),
+                to: sb.manager.claudeSettingsURL(),
+                permissions: 0o600
+            )
+
+            // Re-import updates Himalaya managed values
+            let reimport = await sb.manager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8002, alias: "himalaya-second")
+            )
+            #expect(reimport[.claudeCode]?.phase == .imported)
+
+            // Cleanup must restore user's mid-run edit ("user-midrun-secret-99") instead of wiping it to absent!
+            let cleaned = await sb.manager.cleanupBindings(agents: [.claudeCode])
+            #expect(cleaned[.claudeCode]?.phase == .readyToImport)
+
+            let after = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            let envAfter = try #require(after["env"] as? [String: Any])
+            #expect(envAfter["ANTHROPIC_AUTH_TOKEN"] as? String == "user-midrun-secret-99")
+            #expect(envAfter["ANTHROPIC_BASE_URL"] == nil)
+            #expect(envAfter["ANTHROPIC_MODEL"] == nil)
+        }
+
+        // Part B: WAL rollback on write failure leaves zero phantom ledger entries
+        do {
+            let sb = try makeSandbox("wal-rollback")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            try AtomicFileStore.writeAtomically(Data("{ broken".utf8), to: sb.manager.piModelsURL(), permissions: 0o600)
+            let res = await sb.manager.importBindings(agents: [.pi], descriptor: makeDescriptor())
+            #expect(res[.pi]?.phase == .failed)
+
+            let afterStatuses = await sb.manager.currentStatuses(activeEndpointID: nil)
+            #expect(afterStatuses[.pi]?.phase == .readyToImport, "Failed import must roll back WAL ledger entry")
+        }
+    }
+
+    @Test("Codex himalaya.config.toml prepends managed root keys before existing [table] sections and restores byte-for-byte")
+    func codexProfilePrependsBeforeExistingTableSections() async throws {
+        let sb = try makeSandbox("codex-profile-table")
+        defer { try? FileManager.default.removeItem(at: sb.root) }
+
+        let userProfileContent = """
+        [sandbox_workspace_write]
+        network_access = true
+        """ + "\n"
+        try AtomicFileStore.writeAtomically(
+            Data(userProfileContent.utf8),
+            to: sb.manager.codexProfileURL(),
+            permissions: 0o600
+        )
+
+        let res = await sb.manager.importBindings(agents: [.codex], descriptor: makeDescriptor(port: 8000, alias: "himalaya-qwen3-32b"))
+        #expect(res[.codex]?.phase == .imported)
+
+        let imported = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexProfileURL()), as: UTF8.self)
+        let modelProviderRange = try #require(imported.range(of: #"model_provider = "himalaya_colab""#))
+        let tableRange = try #require(imported.range(of: "[sandbox_workspace_write]"))
+        #expect(modelProviderRange.lowerBound < tableRange.lowerBound, "Top-level keys must precede any [table] header")
+
+        let cleaned = await sb.manager.cleanupBindings(agents: [.codex])
+        #expect(cleaned[.codex]?.phase == .readyToImport)
+        #expect(FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
+        let restored = String(decoding: try AtomicFileStore.readData(at: sb.manager.codexProfileURL()), as: UTF8.self)
+        #expect(restored == userProfileContent)
+    }
+
+    @Test("App termination cleans local coding agents without stopping remote VM, and external takeover never auto-imports")
+    @MainActor
+    func terminationCleansLocalAgentsAndExternalTakeoverSkipsAutoImport() async throws {
+        // Case A: shutdownLocalSubprocessesOnAppTerminate cleans local bindings while leaving remote VM running
+        do {
+            let sb = try makeSandbox("vm-term-cleanup")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let proxyHub = ProxyHubViewModel(
+                paths: sb.paths,
+                enableIO: false,
+                overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+                autoStartTasks: false
+            )
+            let backend = PreviewComputeBackendService(simulatedDelayMs: 1)
+            let vm = ComputeViewModel(
+                proxyHub: proxyHub,
+                backend: backend,
+                codingAgentManager: sb.manager,
+                paths: sb.paths,
+                logCenter: AppLogCenter(capacity: 32),
+                enableIO: false,
+                l10nProvider: { L10n(.zhHans) }
+            )
+            await vm.bootstrapIfNeeded()
+            vm.setMountDrive(false)
+            vm.requestStartRun()
+            for _ in 0..<120 {
+                if vm.pipelineMachine.isRunning && vm.importedCodingAgents.count == 4 { break }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(vm.importedCodingAgents.count == 4)
+
+            await vm.shutdownLocalSubprocessesOnAppTerminate()
+            #expect(vm.importedCodingAgents.isEmpty)
+            #expect(!FileManager.default.fileExists(atPath: sb.manager.codexProfileURL().path))
+            let claudeAfter = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            #expect(claudeAfter["env"] == nil, "App termination must clear Claude Code local URL once tunnel closes")
+            #expect((await backend.recordedStoppedEndpoints()).isEmpty, "App termination MUST NEVER stop remote VM")
+        }
+
+        // Case B: External takeover reaches .ready WITHOUT auto-importing; manual import still works
+        do {
+            let sb = try makeSandbox("vm-ext-takeover")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let extSession = ColabServerSession(
+                endpoint: "m-s-ext-unknown-1",
+                sessionName: nil,
+                accelerator: .t4,
+                hardwareLabel: "T4",
+                isHighMem: false,
+                origin: .externalBrowser,
+                estimatedCUPerHour: 1.9,
+                ageMinutes: 10,
+                accountID: "preview-acct-1"
+            )
+            let proxyHub = ProxyHubViewModel(
+                paths: sb.paths,
+                enableIO: false,
+                overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 10, socksReachable: true, httpReachable: true, httpsReachable: true),
+                autoStartTasks: false
+            )
+            let backend = PreviewComputeBackendService(sessions: [extSession], simulatedDelayMs: 1)
+            let vm = ComputeViewModel(
+                proxyHub: proxyHub,
+                backend: backend,
+                codingAgentManager: sb.manager,
+                paths: sb.paths,
+                logCenter: AppLogCenter(capacity: 32),
+                enableIO: false,
+                l10nProvider: { L10n(.zhHans) }
+            )
+            await vm.bootstrapIfNeeded()
+            vm.requestTakeoverExternalSession(endpoint: extSession.endpoint)
+            for _ in 0..<120 {
+                if vm.pipelineMachine.isRunning { break }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(vm.pipelineMachine.isRunning)
+            try await Task.sleep(for: .milliseconds(80))
+            #expect(vm.importedCodingAgents.isEmpty, "External takeover must NOT auto-import coding agent configs")
+
+            // Manual import still works explicitly
+            vm.importSelectedCodingAgents()
+            for _ in 0..<120 {
+                if vm.importedCodingAgents.count == 4 { break }
+                try await Task.sleep(for: .milliseconds(15))
+            }
+            #expect(vm.importedCodingAgents.count == 4)
+        }
     }
 }
