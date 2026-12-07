@@ -2090,4 +2090,250 @@ struct ColabInfraContractTests {
         #expect(check.exitCode == 0, "stderr: \(check.stderr)")
         #expect(check.stdout.contains("LLM_GGUF_PICKER_VERIFIED_OK"))
     }
+
+    @Test("15. proxy_guard injects websocket suppress_origin=True, openLocalTunnel catches delayed 403 & fast-paths ready port, and allocate maps Service Unavailable/ReadTimeout + injects request timeout")
+    func realColabFieldFixesRegressionContract() async throws {
+        let py = try python3URL()
+        let dir = try makeTempDir("phase4-field-fixes")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        // 1. Verify proxy_guard.py injects suppress_origin=True on websocket.WebSocket.connect (0.8.0 compat)
+        //    while respecting an explicit caller-supplied suppress_origin value (0.8.1+ compat).
+        let siteDir = dir.appendingPathComponent("site", isDirectory: true)
+        try FileManager.default.createDirectory(at: siteDir.appendingPathComponent("colab_cli"), withIntermediateDirectories: true)
+        try Data("class Client:\n    def assign(self): return 'ok'\n".utf8)
+            .write(to: siteDir.appendingPathComponent("colab_cli/client.py"))
+        try Data("""
+            import json, os, websocket
+            def main():
+                ws = websocket.WebSocket()
+                r1 = ws.connect("wss://example.com/colab/ssh", header=["X-Test: 1"])
+                r2 = ws.connect("wss://example.com/colab/ssh", suppress_origin=False)
+                print("WS_SHIM:" + json.dumps([r1, r2]))
+            """.utf8)
+            .write(to: siteDir.appendingPathComponent("colab_cli/cli.py"))
+        try Data().write(to: siteDir.appendingPathComponent("colab_cli/__init__.py"))
+        try Data("""
+            class WebSocket:
+                def connect(self, url, **options):
+                    return {"url": url, "suppress_origin": options.get("suppress_origin")}
+            """.utf8)
+            .write(to: siteDir.appendingPathComponent("websocket.py"))
+
+        let proxyGuardPath = dir.appendingPathComponent("proxy_guard.py")
+        try Data(ColabPythonBridgeScripts.proxyGuard.utf8).write(to: proxyGuardPath)
+        let shimOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [proxyGuardPath.path, "ssh", "--proxy-mode"],
+            environment: ["PATH": "/usr/bin:/bin", "PYTHONPATH": siteDir.path],
+            timeout: .seconds(5)
+        )
+        #expect(shimOut.exitCode == 0, "stderr: \(shimOut.stderr)")
+        #expect(shimOut.stdout.contains(#""suppress_origin": true"#))
+        #expect(shimOut.stdout.contains(#""suppress_origin": false"#))
+
+        // 2. Verify openLocalTunnel catches delayed 403 exit (at 450ms) instead of falsely reporting success,
+        //    and fast-paths return as soon as 127.0.0.1:<localPort> accepts TCP connect.
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let appSupportRoot = dir.appendingPathComponent("app-support", isDirectory: true)
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let reqTimeoutCapture = dir.appendingPathComponent("captured-req-timeout.txt")
+        let colabFailMode = dir.appendingPathComponent("colab-fail-mode.txt")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try installFakeKeyringModule(in: siteDir)
+
+        let initKeyring: [String: String] = [
+            "google-colab-cli::oauth_token": #"{"token":"acc-field","refresh_token":"rt-field","client_id":"cid"}"#,
+            "dev.himalaya.colab.slot::acct-A": #"{"token":"acc-field","refresh_token":"rt-field","client_id":"cid"}"#
+        ]
+        try AtomicFileStore.writeAtomically(
+            try JSONSerialization.data(withJSONObject: initKeyring),
+            to: keyringFile,
+            permissions: 0o600
+        )
+
+        let paths = AppSupportPaths(rootURL: appSupportRoot)
+        try paths.ensureBaseDirectories()
+        let regJSON = #"{"schemaVersion":1,"accounts":[{"id":"acct-A","email":"field@example.com","isActive":true,"isExpired":false}]}"#
+        try AtomicFileStore.writeAtomically(
+            Data(regJSON.utf8),
+            to: paths.computeAccountsDirectoryURL.appendingPathComponent("accounts.json"),
+            permissions: 0o600
+        )
+
+        let fakeColab = dir.appendingPathComponent("colab")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import os, pathlib, sys
+            pathlib.Path("\(reqTimeoutCapture.path)").write_text(os.environ.get("COLAB_CLI_REQUEST_TIMEOUT", ""), encoding="utf-8")
+            mode = pathlib.Path("\(colabFailMode.path)").read_text(encoding="utf-8").strip()
+            if mode == "service_unavailable":
+                sys.stderr.write("ColabRequestError: Failed to issue request POST .../tun/m/assign: Service Unavailable\\n")
+                sys.exit(1)
+            if mode == "read_timeout":
+                sys.stderr.write("requests.exceptions.ReadTimeout: HTTPSConnectionPool: Read timed out.\\n")
+                sys.exit(1)
+            sys.exit(2)
+            """,
+            at: fakeColab
+        )
+
+        let sshModeFile = dir.appendingPathComponent("ssh-mode.txt")
+        let fakeSSH = dir.appendingPathComponent("fake-ssh")
+        try writeExecutable(
+            """
+            #!\(py.path)
+            import pathlib, socket, sys, time
+            mode = pathlib.Path("\(sshModeFile.path)").read_text(encoding="utf-8").strip()
+            if mode == "delayed_403":
+                time.sleep(0.45)
+                sys.stderr.write("[colab] Forbidden (HTTP 403): the server refused this request\\n")
+                sys.stderr.flush()
+                sys.exit(255)
+            if mode.startswith("bind:"):
+                port = int(mode.split(":", 1)[1])
+                srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+                srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                srv.bind(("127.0.0.1", port))
+                srv.listen(4)
+                time.sleep(30)
+            sys.exit(1)
+            """,
+            at: fakeSSH
+        )
+
+        let logCenter = AppLogCenter(capacity: 64)
+        let baseEnv: [String: String] = [
+            "PATH": "/usr/bin:/bin",
+            "PYTHONPATH": siteDir.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+        let snapshot = ColabToolchainSnapshot(
+            colabExecutableURL: fakeColab,
+            cliPythonURL: py,
+            pySocksAvailable: true,
+            cloudflaredURL: nil
+        )
+        let coordinator = ColabSlotCoordinator(
+            paths: paths,
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            logCenter: logCenter
+        )
+        let runner = ColabCLIRunner(
+            paths: paths,
+            slotCoordinator: coordinator,
+            secretStore: ComputeSecretStore(paths: paths),
+            proxyConfigProvider: { ProxyConfig(routingMode: .direct) },
+            toolchainProvider: { snapshot },
+            baseEnvironmentProvider: { baseEnv },
+            homeDirectoryURL: fakeHome,
+            sshExecutableURL: fakeSSH,
+            tunnelStartupGracePeriod: .seconds(4),
+            logCenter: logCenter
+        )
+
+        // 2a. Allocate Service Unavailable (no "503" literal) -> .allocationCapacity503 + COLAB_CLI_REQUEST_TIMEOUT=50
+        try Data("service_unavailable".utf8).write(to: colabFailMode)
+        do {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(
+                    accountID: "acct-A",
+                    sessionName: "t4-test",
+                    accelerator: .t4,
+                    requestHighMem: false,
+                    require80GB: false
+                )
+            )
+            Issue.record("Expected allocationCapacity503 on Service Unavailable")
+        } catch let err as ComputeBackendError {
+            #expect(err == .allocationCapacity503)
+        }
+        let capturedTimeout = String(decoding: try AtomicFileStore.readData(at: reqTimeoutCapture), as: UTF8.self)
+        #expect(capturedTimeout == "50")
+
+        // 2b. Allocate ReadTimeout -> .allocationCapacity503
+        try Data("read_timeout".utf8).write(to: colabFailMode)
+        do {
+            _ = try await runner.allocateSession(
+                request: ComputeAllocationRequest(
+                    accountID: "acct-A",
+                    sessionName: "t4-test-2",
+                    accelerator: .t4,
+                    requestHighMem: false,
+                    require80GB: false
+                )
+            )
+            Issue.record("Expected allocationCapacity503 on ReadTimeout")
+        } catch let err as ComputeBackendError {
+            #expect(err == .allocationCapacity503)
+        }
+
+        // 2c. Delayed HTTP 403 at 450ms -> intercepted (NOT falsely reported healthy!) and logged to AppLogCenter
+        let freePort1 = try allocateEphemeralLoopbackPort()
+        try Data("delayed_403".utf8).write(to: sshModeFile)
+        do {
+            _ = try await runner.openLocalTunnel(
+                accountID: "acct-A",
+                sessionName: "sess-403",
+                endpoint: "m-s-403",
+                localPort: freePort1,
+                remotePort: 8000
+            )
+            Issue.record("Expected ssh_tunnel_forbidden_403 on delayed 403")
+        } catch let err as ComputeBackendError {
+            #expect(err == .backendFailure(code: "ssh_tunnel_forbidden_403"))
+        }
+
+        // 2d. Healthy tunnel binding loopback port -> fast-path return well under the 4s grace period
+        let freePort2 = try allocateEphemeralLoopbackPort()
+        try Data("bind:\(freePort2)".utf8).write(to: sshModeFile)
+        let startedAt = ContinuousClock.now
+        let handle = try await runner.openLocalTunnel(
+            accountID: "acct-A",
+            sessionName: "sess-ok",
+            endpoint: "m-s-fast",
+            localPort: freePort2,
+            remotePort: 8000
+        )
+        let elapsed = ContinuousClock.now - startedAt
+        #expect(handle.localPort == freePort2)
+        #expect(elapsed < .seconds(2), "Expected fast-path loopback readiness return under 2s, took \(elapsed)")
+        await runner.closeLocalTunnel(endpoint: "m-s-fast")
+    }
+
+    private func allocateEphemeralLoopbackPort() throws -> Int {
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else {
+            throw NSError(domain: "ColabInfraContractTests", code: 2)
+        }
+        defer { _ = Darwin.close(fd) }
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRC = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.bind(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRC == 0 else {
+            throw NSError(domain: "ColabInfraContractTests", code: 3)
+        }
+        var boundAddr = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        let nameRC = withUnsafeMutablePointer(to: &boundAddr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.getsockname(fd, sockPtr, &len)
+            }
+        }
+        guard nameRC == 0 else {
+            throw NSError(domain: "ColabInfraContractTests", code: 4)
+        }
+        return Int(UInt16(bigEndian: boundAddr.sin_port))
+    }
 }

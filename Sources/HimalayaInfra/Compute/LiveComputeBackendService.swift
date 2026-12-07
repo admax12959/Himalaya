@@ -52,7 +52,7 @@ public final class LiveComputeBackendService: ComputeBackendService, @unchecked 
         checkTimeout: Duration = .seconds(10),
         stopVerificationTimeout: Duration = .seconds(12),
         stopVerificationPollInterval: Duration = .milliseconds(250),
-        tunnelStartupGracePeriod: Duration = .milliseconds(250)
+        tunnelStartupGracePeriod: Duration = .seconds(8)
     ) {
         self.proxyConfigProvider = proxyConfigProvider
         self.logCenter = logCenter

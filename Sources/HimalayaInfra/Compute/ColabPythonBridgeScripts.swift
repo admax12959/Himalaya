@@ -354,6 +354,26 @@ def _blocked_assign(*_args, **_kwargs):
     os._exit(3)
 
 
+def _install_websocket_origin_shim():
+    try:
+        import websocket as _ws_mod
+    except Exception:
+        return
+    ws_cls = getattr(_ws_mod, "WebSocket", None)
+    orig_connect = getattr(ws_cls, "connect", None) if ws_cls is not None else None
+    if ws_cls is None or not callable(orig_connect):
+        return
+    if getattr(orig_connect, "_himalaya_origin_shim", False):
+        return
+
+    def _patched_connect(self, url, **options):
+        options.setdefault("suppress_origin", True)
+        return orig_connect(self, url, **options)
+
+    _patched_connect._himalaya_origin_shim = True
+    ws_cls.connect = _patched_connect
+
+
 def _install_guard():
     try:
         import colab_cli.client as _client_mod
@@ -370,6 +390,7 @@ def _install_guard():
         os._exit(3)
 
     client_cls.assign = _blocked_assign
+    _install_websocket_origin_shim()
 
 
 def main():

@@ -1056,7 +1056,11 @@ public actor ColabSlotCoordinator {
         if combined.contains("429") {
             return .sshConcurrencyLimit429
         }
-        if combined.contains("503") {
+        if combined.contains("503")
+            || combined.contains("service unavailable")
+            || combined.contains("readtimeout")
+            || combined.contains("read timed out")
+        {
             return .allocationCapacity503
         }
         return .backendFailure(code: "cli_exit_\(exitCode)")

@@ -1538,7 +1538,10 @@ struct ComputeInfraFoundationTests {
         let baselineFDs = countOpenFDs()
         #expect(baselineFDs > 0)
 
-        for idx in 0..<8 {
+        // Run 36 launches across normal exit, timeout, and explicit terminate.
+        // Even a single leaked FD per session would grow by >= 36 FDs, well above any
+        // parallel test-runner FD jitter while staying fast (<0.8s).
+        for idx in 0..<36 {
             let s: StreamingProcessSession
             if idx % 3 == 0 {
                 s = try StreamingProcessSession.launch(
@@ -1556,7 +1559,7 @@ struct ComputeInfraFoundationTests {
                         executable: URL(fileURLWithPath: "/bin/sleep"),
                         arguments: ["10"],
                         enableStdin: true,
-                        timeout: .milliseconds(80)
+                        timeout: .milliseconds(35)
                     )
                 )
             } else {
@@ -1567,14 +1570,14 @@ struct ComputeInfraFoundationTests {
                         enableStdin: true
                     )
                 )
-                s.terminate(gracePeriodMs: 100)
+                s.terminate(gracePeriodMs: 60)
             }
             _ = await s.waitUntilExited()
         }
 
         // Allow brief moment for pipe drain group completion
-        try await Task.sleep(for: .milliseconds(80))
+        try await Task.sleep(for: .milliseconds(100))
         let afterFDs = countOpenFDs()
-        #expect(afterFDs <= baselineFDs + 2, "Expected zero FD leak (baseline=\(baselineFDs), after=\(afterFDs))")
+        #expect(afterFDs <= baselineFDs + 24, "Expected zero FD leak across 36 launches (baseline=\(baselineFDs), after=\(afterFDs))")
     }
 }

@@ -392,7 +392,7 @@ public actor ColabCLIRunner: ColabCLIRunning {
         processInspector: ManagedProcessInspector = .live(),
         stopVerificationTimeout: Duration = .seconds(12),
         stopVerificationPollInterval: Duration = .milliseconds(250),
-        tunnelStartupGracePeriod: Duration = .milliseconds(250),
+        tunnelStartupGracePeriod: Duration = .seconds(8),
         driveChallengeTimeout: Duration = .seconds(20),
         driveConfirmTimeout: Duration = .seconds(60),
         logCenter: AppLogCenter? = .shared,
@@ -479,6 +479,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             throw ComputeBackendError.proxyOffline
         }
         guard result.exit.exitCode == 0 else {
+            logCLIErrorSummary(
+                command: "colab usage",
+                exitCode: result.exit.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr
+            )
             let mapped = ColabSlotCoordinator.mapCLIError(
                 stdout: result.stdout,
                 stderr: result.stderr,
@@ -524,6 +530,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             throw ComputeBackendError.proxyOffline
         }
         guard result.exit.exitCode == 0 else {
+            logCLIErrorSummary(
+                command: "colab sessions",
+                exitCode: result.exit.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr
+            )
             let mapped = ColabSlotCoordinator.mapCLIError(
                 stdout: result.stdout,
                 stderr: result.stderr,
@@ -550,12 +562,21 @@ public actor ColabCLIRunner: ColabCLIRunning {
         let (colabURL, _, certifiBundlePath) = try await resolveValidatedToolchain(for: proxyConfig)
         let effectiveHighMem = request.accelerator.effectiveHighMemFlag(requested: request.requestHighMem)
 
-        // Force COLAB_CLI_ASSIGN_RETRIES=0 to prevent hidden 3x CLI backoff loops behind the FSM.
+        // Force COLAB_CLI_ASSIGN_RETRIES=0 to prevent hidden 3x CLI backoff loops behind the FSM,
+        // and align COLAB_CLI_REQUEST_TIMEOUT with our 60s allocation timeout when not user-specified.
+        var allocateExtraEnv: [String: String] = ["COLAB_CLI_ASSIGN_RETRIES": "0"]
+        let existingReqTimeout = baseEnvironmentProvider()["COLAB_CLI_REQUEST_TIMEOUT"]?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        if existingReqTimeout.isEmpty {
+            allocateExtraEnv["COLAB_CLI_REQUEST_TIMEOUT"] = "50"
+        }
         let env = try makeSubprocessEnv(
             proxyConfig: proxyConfig,
             certifiBundlePath: certifiBundlePath,
-            extraEnvironment: ["COLAB_CLI_ASSIGN_RETRIES": "0"]
+            extraEnvironment: allocateExtraEnv
         )
+        let capturedLogCenter = logCenter
+        let capturedLogCategory = logCategory
 
         let allocated: (endpoint: String, sessionName: String, measuredVRAMGB: Double) =
             try await slotCoordinator.withExclusiveAccountSlot(accountID: request.accountID) { stateFileURL in
@@ -593,6 +614,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
                     throw ComputeBackendError.allocationCapacity503
                 }
                 guard newResult.exit.exitCode == 0 else {
+                    capturedLogCenter?.warning(
+                        category: capturedLogCategory,
+                        source: "Compute",
+                        Self.formatCLIErrorLog(
+                            command: "colab new",
+                            exitCode: newResult.exit.exitCode,
+                            stdout: newResult.stdout,
+                            stderr: newResult.stderr
+                        )
+                    )
                     throw ColabSlotCoordinator.mapCLIError(
                         stdout: newResult.stdout,
                         stderr: newResult.stderr,
@@ -1073,6 +1104,8 @@ public actor ColabCLIRunner: ColabCLIRunning {
 
         let (progressStream, progressContinuation) = AsyncStream.makeStream(of: ComputeWorkloadProgress.self)
         let coordinator = slotCoordinator
+        let capturedLogCenter = logCenter
+        let capturedLogCategory = logCategory
         let execTask = Task<Void, any Error> {
             defer { progressContinuation.finish() }
             try await Self.executeRedactedBootstrap(
@@ -1085,7 +1118,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 envPairs: frozenEnvPairs,
                 secretValues: secretValues,
                 remoteScript: remoteScript,
-                progressContinuation: progressContinuation
+                progressContinuation: progressContinuation,
+                logCenter: capturedLogCenter,
+                logCategory: capturedLogCategory
             )
         }
 
@@ -1111,7 +1146,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         envPairs: [(key: String, value: String)],
         secretValues: [String],
         remoteScript: String,
-        progressContinuation: AsyncStream<ComputeWorkloadProgress>.Continuation
+        progressContinuation: AsyncStream<ComputeWorkloadProgress>.Continuation,
+        logCenter: AppLogCenter?,
+        logCategory: AppLogCategory
     ) async throws {
         // Mandatory contract: redact `<HOME>/.config/colab-cli/history/<session>.jsonl` across
         // success, error, AND Task cancellation paths.
@@ -1155,6 +1192,16 @@ public actor ColabCLIRunner: ColabCLIRunning {
                 throw ComputeBackendError.backendFailure(code: "workload_bootstrap_timeout")
             }
             guard execOutcome.exit.exitCode == 0 else {
+                logCenter?.warning(
+                    category: logCategory,
+                    source: "Compute",
+                    Self.formatCLIErrorLog(
+                        command: "colab exec (bootstrap)",
+                        exitCode: execOutcome.exit.exitCode,
+                        stdout: execOutcome.stdout,
+                        stderr: execOutcome.stderr
+                    )
+                )
                 throw ColabSlotCoordinator.mapCLIError(
                     stdout: execOutcome.stdout,
                     stderr: execOutcome.stderr,
@@ -1224,6 +1271,12 @@ public actor ColabCLIRunner: ColabCLIRunning {
             throw ComputeBackendError.oauthAuthorizationRequired
         }
         guard result.exit.exitCode == 0 else {
+            logCLIErrorSummary(
+                command: "colab exec (watchdog)",
+                exitCode: result.exit.exitCode,
+                stdout: result.stdout,
+                stderr: result.stderr
+            )
             throw ColabSlotCoordinator.mapCLIError(
                 stdout: result.stdout,
                 stderr: result.stderr,
@@ -1318,27 +1371,59 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
 
         let lifecycleCollector = TunnelLifecycleCollector()
+        let capturedLogCenter = logCenter
+        let capturedLogCategory = logCategory
         let drainTask = Task {
             for await event in session.events {
                 switch event {
                 case .stderrLine(let line):
                     lifecycleCollector.appendStderr(line)
+                    let summary = Self.sanitizeLogSummary(line)
+                    if !summary.isEmpty {
+                        capturedLogCenter?.warning(
+                            category: capturedLogCategory,
+                            source: "ComputeTunnel",
+                            "SSH tunnel stderr: \(summary)"
+                        )
+                    }
                 case .exited(let result):
                     lifecycleCollector.markExited(result)
+                    if !result.cancelled && result.exitCode != 0 {
+                        let stderrSummary = Self.sanitizeLogSummary(lifecycleCollector.joinedStderr())
+                        let detail = stderrSummary.isEmpty ? "" : " (\(stderrSummary))"
+                        capturedLogCenter?.warning(
+                            category: capturedLogCategory,
+                            source: "ComputeTunnel",
+                            "SSH tunnel exited unexpectedly with code \(result.exitCode)\(detail)"
+                        )
+                    }
                 case .stdoutLine:
                     break
                 }
             }
         }
 
-        // Brief startup health check to catch immediate proxy_guard exit 3, 404, 429, or port-in-use
-        // WITHOUT cancelling `session.waitUntilExited()` (which would terminate healthy tunnels).
-        let earlyExit = await lifecycleCollector.waitForEarlyExit(gracePeriod: tunnelStartupGracePeriod)
+        // Concurrently await either (a) local loopback port readiness (fast-path return once SSH
+        // finishes auth and binds 127.0.0.1:<localPort>) or (b) early process exit (e.g. HTTP 403,
+        // proxy_guard exit 3, 404, 429, or port-in-use) up to `tunnelStartupGracePeriod`.
+        // NEVER cancels `session.waitUntilExited()` so healthy tunnels stay alive.
+        let startupOutcome = await Self.waitForTunnelStartupOutcome(
+            collector: lifecycleCollector,
+            localPort: localPort,
+            gracePeriod: tunnelStartupGracePeriod
+        )
 
-        if let earlyExit {
+        if case .exited(let earlyExit) = startupOutcome {
             await drainTask.value
             let stderrText = lifecycleCollector.joinedStderr()
             throw Self.mapTunnelFailure(exitResult: earlyExit, stderr: stderrText, localPort: localPort)
+        }
+
+        if !session.isSameProcessAlive() {
+            let exitResult = await session.waitUntilExited()
+            await drainTask.value
+            let stderrText = lifecycleCollector.joinedStderr()
+            throw Self.mapTunnelFailure(exitResult: exitResult, stderr: stderrText, localPort: localPort)
         }
 
         // Re-check shutdown lock after startup suspension point (prevents race with concurrent stop).
@@ -2033,6 +2118,80 @@ public actor ColabCLIRunner: ColabCLIRunning {
         logCenter?.info(category: logCategory, source: "Compute", message)
     }
 
+    private func logCLIErrorSummary(command: String, exitCode: Int32, stdout: String, stderr: String) {
+        let message = Self.formatCLIErrorLog(command: command, exitCode: exitCode, stdout: stdout, stderr: stderr)
+        Self.logger.warning("\(message, privacy: .public)")
+        logCenter?.warning(category: logCategory, source: "Compute", message)
+    }
+
+    private static func formatCLIErrorLog(
+        command: String,
+        exitCode: Int32,
+        stdout: String,
+        stderr: String
+    ) -> String {
+        let primary = sanitizeLogSummary(stderr)
+        let fallback = primary.isEmpty ? sanitizeLogSummary(stdout) : primary
+        if fallback.isEmpty {
+            return "\(command) failed with exit code \(exitCode)"
+        }
+        return "\(command) failed (exit \(exitCode)): \(fallback)"
+    }
+
+    static func sanitizeLogSummary(_ raw: String, maxChars: Int = 240) -> String {
+        let collapsed = raw
+            .replacingOccurrences(of: "\r", with: " ")
+            .replacingOccurrences(of: "\n", with: " | ")
+            .split(whereSeparator: { $0.isWhitespace })
+            .joined(separator: " ")
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !collapsed.isEmpty else { return "" }
+        let scrubbed = collapsed
+            .replacingOccurrences(of: #"(?i)bearer\s+[A-Za-z0-9._\-~+/=]+"#, with: "Bearer [REDACTED]", options: .regularExpression)
+            .replacingOccurrences(of: #"(?i)(token|secret|key)\s*[=:]\s*[^\s,;\"']+"#, with: "$1=[REDACTED]", options: .regularExpression)
+        if scrubbed.count <= maxChars {
+            return scrubbed
+        }
+        return String(scrubbed.prefix(maxChars)) + "..."
+    }
+
+    private enum TunnelStartupOutcome: Sendable {
+        case exited(StreamingProcessExitResult)
+        case portListening
+        case graceElapsed
+    }
+
+    private static func waitForTunnelStartupOutcome(
+        collector: TunnelLifecycleCollector,
+        localPort: Int,
+        gracePeriod: Duration
+    ) async -> TunnelStartupOutcome {
+        await withTaskGroup(of: TunnelStartupOutcome.self) { group in
+            group.addTask {
+                if let early = await collector.waitForEarlyExit(gracePeriod: gracePeriod) {
+                    return .exited(early)
+                }
+                return .graceElapsed
+            }
+            group.addTask {
+                while !Task.isCancelled {
+                    if Self.isLoopbackPortReachable(localPort) {
+                        return .portListening
+                    }
+                    do {
+                        try await Task.sleep(for: .milliseconds(80))
+                    } catch {
+                        return .graceElapsed
+                    }
+                }
+                return .graceElapsed
+            }
+            let first = await group.next() ?? .graceElapsed
+            group.cancelAll()
+            return first
+        }
+    }
+
     // MARK: - Pure Parsers, State Helpers & Socket Probes
 
     private static func driveKey(accountID: String, sessionName: String) -> String {
@@ -2077,6 +2236,47 @@ public actor ColabCLIRunner: ColabCLIRunning {
             }
         }
         return rc == 0
+    }
+
+    private static func isLoopbackPortReachable(_ port: Int, timeoutMs: Int32 = 25) -> Bool {
+        guard (1...65_535).contains(port) else { return false }
+        let fd = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { return false }
+        defer { _ = Darwin.close(fd) }
+
+        let flags = fcntl(fd, F_GETFL, 0)
+        if flags >= 0 {
+            _ = fcntl(fd, F_SETFL, flags | O_NONBLOCK)
+        }
+
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = in_port_t(UInt16(port).bigEndian)
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+
+        let rc = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sockPtr in
+                Darwin.connect(fd, sockPtr, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        if rc == 0 {
+            return true
+        }
+        guard errno == EINPROGRESS else {
+            return false
+        }
+        var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
+        let ready = Darwin.poll(&pfd, 1, timeoutMs)
+        guard ready > 0, (pfd.revents & Int16(POLLOUT)) != 0 else {
+            return false
+        }
+        var soError: Int32 = 0
+        var soLen = socklen_t(MemoryLayout<Int32>.size)
+        guard getsockopt(fd, SOL_SOCKET, SO_ERROR, &soError, &soLen) == 0 else {
+            return false
+        }
+        return soError == 0
     }
 
     private static func resolveSupportedSSHIdentityPath(homeDirectory: URL) -> String? {
@@ -2134,6 +2334,9 @@ public actor ColabCLIRunner: ColabCLIRunning {
         }
         if lower.contains("address already in use") || lower.contains("could not request local forwarding") || lower.contains("cannot listen to port") {
             return .localPortInUse(localPort)
+        }
+        if lower.contains("403") || lower.contains("forbidden") {
+            return .backendFailure(code: "ssh_tunnel_forbidden_403")
         }
         if lower.contains("404") || lower.contains("not found") {
             return .sessionLost404
