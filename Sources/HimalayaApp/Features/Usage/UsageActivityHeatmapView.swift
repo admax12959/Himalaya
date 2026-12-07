@@ -240,12 +240,12 @@ private struct UsageActivityHeatmapCardBody: View {
         let colsCount = mode == .weekdayHour ? UsageHistoricalRhythmViewSnapshot.pairMatrixColumnCount : UsageHistoricalRhythmViewSnapshot.calendarWeekCount
         let totalH = CGFloat(rowsCount) * cellH + CGFloat(rowsCount - 1) * gap
         let gridSize = CGSize(width: measuredGridWidth, height: totalH)
-        let loc = l10n
+        let weekdayLabels = (0..<7).map { l10n.usageActivityWeekdayShort($0) }
 
         return HStack(alignment: .top, spacing: 6) {
             VStack(alignment: .trailing, spacing: gap) {
                 ForEach(0..<7, id: \.self) { @Sendable dayIdx in
-                    UsageHeatmapWeekdayLabel(text: loc.usageActivityWeekdayShort(dayIdx), height: cellH, width: yLabelWidth, isDark: isDark)
+                    UsageHeatmapWeekdayLabel(text: weekdayLabels[dayIdx], height: cellH, width: yLabelWidth, isDark: isDark)
                 }
             }
             .frame(width: yLabelWidth, height: totalH)

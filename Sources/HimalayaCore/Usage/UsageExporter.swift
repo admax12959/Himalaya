@@ -110,43 +110,63 @@ public enum UsageExporter {
                 buf.ensureCapacity(convBytes.count + modelBytes.count + (respID.map { $0.utf8.count * 2 + 4 } ?? 0) + 640)
                 let out = buf.base; var pos = buf.count
 
-                writeArray(convBytes, to: out, pos: &pos)
-                writeCommaInt64(Int64(rec.pointee.turnKey.stepIndex), to: out, pos: &pos)
-                writeCommaOptTimestamp(rec.pointee.timestamp, dayCache: &dayCache, to: out, pos: &pos)
+                if !convBytes.isEmpty {
+                    _ = memcpy(out + pos, convBytes, convBytes.count); pos += convBytes.count
+                }
+                out[pos] = commaByte; pos += 1; writeInt64(Int64(rec.pointee.turnKey.stepIndex), to: out, pos: &pos)
                 out[pos] = commaByte; pos += 1
-                writeArray(modelBytes, to: out, pos: &pos)
-                writeCommaStatic(surfaceToken(rec.pointee.clientSurface ?? .unknown), to: out, pos: &pos)
-                writeCommaInt64(rec.pointee.inputTokens, to: out, pos: &pos)
-                writeCommaInt64(rec.pointee.outputTokens, to: out, pos: &pos)
-                writeCommaOptInt64(rec.pointee.thinkingTokens, to: out, pos: &pos)
-                writeCommaInt64(rec.pointee.cacheReadTokens, to: out, pos: &pos)
-                writeCommaInt64(rec.pointee.cacheWrite5mTokens, to: out, pos: &pos)
-                writeCommaInt64(rec.pointee.cacheWrite1hTokens, to: out, pos: &pos)
-                writeCommaInt64(rec.pointee.totalPromptTokens, to: out, pos: &pos)
-                writeCommaInt64(rec.pointee.totalTokens, to: out, pos: &pos)
-                writeCommaOptRate(rec.pointee.cacheHitRate, to: out, pos: &pos)
-                writeCommaStatic(rec.pointee.costBreakdown.usedAboveThresholdRates ? "true" : "false", to: out, pos: &pos)
-                writeCommaStatic(rec.pointee.isPriced ? "true" : "false", to: out, pos: &pos)
-                writeCommaOptDecimal(rec.pointee.costBreakdown.totalUSD, to: out, pos: &pos)
-                writeCommaOptDecimal(rec.pointee.costBreakdown.inputUSD, to: out, pos: &pos)
-                writeCommaOptDecimal(rec.pointee.costBreakdown.outputUSD, to: out, pos: &pos)
-                writeCommaOptDecimal(rec.pointee.costBreakdown.cacheReadUSD, to: out, pos: &pos)
-                writeCommaOptDecimal(rec.pointee.costBreakdown.cacheWrite5mUSD, to: out, pos: &pos)
-                writeCommaOptDecimal(rec.pointee.costBreakdown.cacheWrite1hUSD, to: out, pos: &pos)
-                writeCommaOptInt64(rec.pointee.ttftMs, to: out, pos: &pos)
-                writeCommaOptInt64(rec.pointee.streamingMs, to: out, pos: &pos)
-                writeCommaOptInt64(rec.pointee.totalDurationMs, to: out, pos: &pos)
-                writeCommaOptRate(rec.pointee.decodeTokensPerSecond, to: out, pos: &pos)
-                writeCommaOptRate(rec.pointee.e2eTokensPerSecond, to: out, pos: &pos)
-                writeCommaStatic(speedKindToken(rec.pointee.speedMeasurementKind), to: out, pos: &pos)
+                if let ts = rec.pointee.timestamp { writeISO8601UTC(ts, dayCache: &dayCache, to: out, pos: &pos) }
                 out[pos] = commaByte; pos += 1
-                if let reason = rec.pointee.speedExclusionReason { writeStaticASCII(exclusionToken(reason), to: out, pos: &pos) }
-                writeCommaStatic(rec.pointee.source == .sqliteProtobuf ? "sqlite_protobuf" : "transcript_jsonl", to: out, pos: &pos)
+                if !modelBytes.isEmpty {
+                    _ = memcpy(out + pos, modelBytes, modelBytes.count); pos += modelBytes.count
+                }
+                out[pos] = commaByte; pos += 1
+                do { let s = surfaceToken(rec.pointee.clientSurface ?? .unknown); let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n }
+                out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.inputTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.outputTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.thinkingTokens { writeInt64(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.cacheReadTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.cacheWrite5mTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.cacheWrite1hTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.totalPromptTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; writeInt64(rec.pointee.totalTokens, to: out, pos: &pos)
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.cacheHitRate { writeRate(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                if rec.pointee.costBreakdown.usedAboveThresholdRates {
+                    out[pos] = 0x74; out[pos + 1] = 0x72; out[pos + 2] = 0x75; out[pos + 3] = 0x65; pos += 4
+                } else {
+                    out[pos] = 0x66; out[pos + 1] = 0x61; out[pos + 2] = 0x6C; out[pos + 3] = 0x73; out[pos + 4] = 0x65; pos += 5
+                }
+                out[pos] = commaByte; pos += 1
+                if rec.pointee.isPriced {
+                    out[pos] = 0x74; out[pos + 1] = 0x72; out[pos + 2] = 0x75; out[pos + 3] = 0x65; pos += 4
+                } else {
+                    out[pos] = 0x66; out[pos + 1] = 0x61; out[pos + 2] = 0x6C; out[pos + 3] = 0x73; out[pos + 4] = 0x65; pos += 5
+                }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.totalUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.inputUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.outputUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.cacheReadUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.cacheWrite5mUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.costBreakdown.cacheWrite1hUSD { writeExactDecimal(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.ttftMs { writeInt64(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.streamingMs { writeInt64(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.totalDurationMs { writeInt64(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.decodeTokensPerSecond { writeRate(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1; if let v = rec.pointee.e2eTokensPerSecond { writeRate(v, to: out, pos: &pos) }
+                out[pos] = commaByte; pos += 1
+                do { let s = speedKindToken(rec.pointee.speedMeasurementKind); let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n }
+                out[pos] = commaByte; pos += 1
+                if let reason = rec.pointee.speedExclusionReason {
+                    let s = exclusionToken(reason); let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n
+                }
+                out[pos] = commaByte; pos += 1
+                do { let s: StaticString = rec.pointee.source == .sqliteProtobuf ? "sqlite_protobuf" : "transcript_jsonl"; let n = s.utf8CodeUnitCount; (out + pos).initialize(from: s.utf8Start, count: n); pos += n }
                 out[pos] = commaByte; pos += 1
 
                 buf.count = pos
                 if let respID, !respID.isEmpty { appendCSVField(respID, neutralizeFormula: true, to: buf) }
-                buf.appendCRLF()
+                buf.base[buf.count] = crByte; buf.base[buf.count + 1] = lfByte; buf.count += 2
             }
         }
         return csvDocument(snapshot, scope: .requests, data: buf.toData(), rowCount: requests.count)
@@ -339,12 +359,6 @@ public enum UsageExporter {
         }
     }
 
-    @inline(__always) private static func writeStaticASCII(_ str: StaticString, to out: UnsafeMutablePointer<UInt8>, pos: inout Int) {
-        let n = str.utf8CodeUnitCount; (out + pos).initialize(from: str.utf8Start, count: n); pos += n
-    }
-    @inline(__always) private static func writeCommaStatic(_ str: StaticString, to out: UnsafeMutablePointer<UInt8>, pos: inout Int) {
-        out[pos] = commaByte; pos += 1; writeStaticASCII(str, to: out, pos: &pos)
-    }
     @inline(__always) private static func writeCommaInt64(_ v: Int64, to out: UnsafeMutablePointer<UInt8>, pos: inout Int) {
         out[pos] = commaByte; pos += 1; writeInt64(v, to: out, pos: &pos)
     }
@@ -359,11 +373,6 @@ public enum UsageExporter {
     }
     @inline(__always) private static func writeCommaOptTimestamp(_ d: Date?, dayCache: inout ISO8601DayCache, to out: UnsafeMutablePointer<UInt8>, pos: inout Int) {
         out[pos] = commaByte; pos += 1; if let d { writeISO8601UTC(d, dayCache: &dayCache, to: out, pos: &pos) }
-    }
-    @inline(__always) private static func writeArray(_ array: [UInt8], to out: UnsafeMutablePointer<UInt8>, pos: inout Int) {
-        guard !array.isEmpty else { return }
-        array.withUnsafeBufferPointer { if let b = $0.baseAddress { (out + pos).initialize(from: b, count: array.count) } }
-        pos += array.count
     }
 
     @inline(__always)
@@ -467,8 +476,13 @@ public enum UsageExporter {
     @inline(__always)
     private static func writeInt64(_ value: Int64, to out: UnsafeMutablePointer<UInt8>, pos: inout Int) {
         if value == 0 { out[pos] = zeroByte; pos += 1; return }
-        let magnitude = value < 0 ? { out[pos] = minusByte; pos += 1; return value.magnitude }() : UInt64(value)
-        _ = writeForwardUInt64(magnitude, to: out, pos: &pos)
+        var n: UInt64
+        if value < 0 { out[pos] = minusByte; pos += 1; n = value.magnitude } else { n = UInt64(value) }
+        if n < 10 { out[pos] = zeroByte &+ UInt8(n); pos += 1; return }
+        let start = pos
+        while n > 0 { let q = n / 10; out[pos] = zeroByte &+ UInt8(n &- q &* 10); pos += 1; n = q }
+        var lo = start, hi = pos - 1
+        while lo < hi { let tmp = out[lo]; out[lo] = out[hi]; out[hi] = tmp; lo += 1; hi -= 1 }
     }
 
     @inline(__always) private static func floorDiv(_ a: Int64, _ b: Int64) -> Int64 {
