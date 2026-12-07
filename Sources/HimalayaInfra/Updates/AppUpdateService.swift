@@ -37,6 +37,7 @@ public struct PersistedUpdateCheckCache: Codable, Sendable, Equatable {
 public struct HydratedUpdateState: Sendable, Equatable {
     public let stagedManifest: StagedUpdateManifest?
     public let stagedAppURL: URL?
+    public let cachedAvailableRelease: GitHubReleaseInfo?
     public let lastCheckedAt: Date?
     public let backoffUntil: Date?
     public let lastSwapError: String?
@@ -44,12 +45,14 @@ public struct HydratedUpdateState: Sendable, Equatable {
     public init(
         stagedManifest: StagedUpdateManifest?,
         stagedAppURL: URL?,
+        cachedAvailableRelease: GitHubReleaseInfo? = nil,
         lastCheckedAt: Date?,
         backoffUntil: Date?,
         lastSwapError: String? = nil
     ) {
         self.stagedManifest = stagedManifest
         self.stagedAppURL = stagedAppURL
+        self.cachedAvailableRelease = cachedAvailableRelease
         self.lastCheckedAt = lastCheckedAt
         self.backoffUntil = backoffUntil
         self.lastSwapError = lastSwapError
@@ -304,6 +307,18 @@ public actor AppUpdateService {
             }
         }
 
+        let validCachedAvailableRelease: GitHubReleaseInfo? = {
+            guard let currentVersion,
+                  let normalizedRepo = try? GitHubReleaseUpdater.validateRepository(repository),
+                  let cache = matchingCache(repository: normalizedRepo),
+                  let cachedRelease = cache.cachedRelease,
+                  cachedRelease.version > currentVersion
+            else {
+                return nil
+            }
+            return cachedRelease
+        }()
+
         let activeBackoffUntil: Date? = {
             if let until = inMemoryCache?.backoffUntil, until > now {
                 return until
@@ -314,6 +329,7 @@ public actor AppUpdateService {
         return HydratedUpdateState(
             stagedManifest: validManifest,
             stagedAppURL: validStagedAppURL,
+            cachedAvailableRelease: validCachedAvailableRelease,
             lastCheckedAt: inMemoryCache?.lastCheckedAt,
             backoffUntil: activeBackoffUntil,
             lastSwapError: lastSwapError
