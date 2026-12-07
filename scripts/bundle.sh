@@ -175,11 +175,28 @@ if [[ "${MAKE_DMG}" -eq 1 ]]; then
     cp -R "${APP_DIR}" "${STAGE_DIR}/${APP_NAME}.app"
     ln -s /Applications "${STAGE_DIR}/Applications"
 
-    echo "[bundle] Creating DMG -> ${DMG_PATH}..."
-    hdiutil create -volname "${APP_NAME}" \
-        -srcfolder "${STAGE_DIR}" \
-        -ov -format UDZO \
-        "${DMG_PATH}"
+    STAGE_KB="$(du -sk "${STAGE_DIR}" | awk '{print $1}')"
+    DMG_SIZE_MB="$(( STAGE_KB / 1024 + 64 ))"
+    echo "[bundle] Creating DMG -> ${DMG_PATH} (staged ${STAGE_KB} KB, container ${DMG_SIZE_MB} MB)..."
+    CREATE_OK=0
+    for attempt in 1 2 3; do
+        if hdiutil create -volname "${APP_NAME}" \
+            -size "${DMG_SIZE_MB}m" \
+            -srcfolder "${STAGE_DIR}" \
+            -ov -format UDZO \
+            "${DMG_PATH}"; then
+            CREATE_OK=1
+            break
+        fi
+        if [[ "${attempt}" -lt 3 ]]; then
+            echo "[bundle] hdiutil create transient failure (attempt ${attempt}/3); retrying in 3s..." >&2
+            sleep 3
+        fi
+    done
+    if [[ "${CREATE_OK}" -ne 1 ]]; then
+        echo "[bundle] ERROR: hdiutil create failed after 3 attempts: ${DMG_PATH}" >&2
+        exit 1
+    fi
     rm -rf "${STAGE_DIR}"
 
     echo "[bundle] Verifying DMG..."
