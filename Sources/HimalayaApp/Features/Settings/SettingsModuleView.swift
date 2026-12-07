@@ -1,20 +1,25 @@
+import AppKit
 import SwiftUI
 import HimalayaCore
 import HimalayaDesign
+import HimalayaInfra
 
 public struct SettingsModuleView: View {
     @Bindable public var preferencesController: AppPreferencesController
     public let appUpdateViewModel: AppUpdateViewModel
     public let l10n: L10n
+    public let onToggleNotifications: ((Bool) -> Void)?
 
     public init(
         preferencesController: AppPreferencesController,
         appUpdateViewModel: AppUpdateViewModel,
-        l10n: L10n
+        l10n: L10n,
+        onToggleNotifications: ((Bool) -> Void)? = nil
     ) {
         self.preferencesController = preferencesController
         self.appUpdateViewModel = appUpdateViewModel
         self.l10n = l10n
+        self.onToggleNotifications = onToggleNotifications
     }
 
     public var body: some View {
@@ -34,7 +39,8 @@ public struct SettingsModuleView: View {
             )
             SettingsDataAndLogsCardView(
                 preferencesController: preferencesController,
-                l10n: l10n
+                l10n: l10n,
+                onToggleNotifications: onToggleNotifications
             )
             SettingsUpdatesCardView(
                 preferencesController: preferencesController,
@@ -345,6 +351,18 @@ private struct ProxyMonitorIntervalMenuItemButton: View {
 private struct SettingsDataAndLogsCardView: View {
     @Bindable var preferencesController: AppPreferencesController
     let l10n: L10n
+    let onToggleNotifications: ((Bool) -> Void)?
+
+    @State private var dailyBudgetText: String = ""
+    @FocusState private var isDailyBudgetFocused: Bool
+
+    private var isDailyBudgetDraftInvalid: Bool {
+        let trimmed = dailyBudgetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        let normalized = trimmed.hasPrefix("$") ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces) : trimmed
+        guard let value = Double(normalized), value.isFinite, value > 0 else { return true }
+        return false
+    }
 
     var body: some View {
         let currentInterval = preferencesController.usageRefreshInterval
@@ -409,8 +427,104 @@ private struct SettingsDataAndLogsCardView: View {
                         selection: $preferencesController.logLevel
                     )
                 }
+
+                HimalayaRowDivider()
+
+                HimalayaToggleRow(
+                    l10n.settingsNotificationsEnabled,
+                    isOn: $preferencesController.notificationsEnabled,
+                    helpText: l10n.settingsNotificationsHelp
+                )
+                .onChange(of: preferencesController.notificationsEnabled) { _, newValue in
+                    onToggleNotifications?(newValue)
+                }
+
+                HimalayaRowDivider()
+
+                HimalayaToggleRow(
+                    l10n.settingsNotifyProxyAlerts,
+                    isOn: $preferencesController.notifyOnProxyAlerts
+                )
+                .disabled(!preferencesController.notificationsEnabled)
+
+                HimalayaRowDivider()
+
+                LabeledRow(l10n.settingsDailyUsageBudget, helpText: l10n.settingsDailyUsageBudgetHelp) {
+                    TextField(l10n.settingsDailyUsageBudgetPlaceholder, text: $dailyBudgetText)
+                        .monospacedDigit()
+                        .himalayaInputChrome(isError: isDailyBudgetDraftInvalid)
+                        .frame(width: HimalayaFieldWidth.port)
+                        .disabled(!preferencesController.notificationsEnabled)
+                        .focused($isDailyBudgetFocused)
+                        .accessibilityLabel(l10n.settingsDailyUsageBudget)
+                        .onSubmit {
+                            commitDailyBudgetDraft()
+                        }
+                        .onChange(of: isDailyBudgetFocused) { _, focused in
+                            if !focused {
+                                commitDailyBudgetDraft()
+                            }
+                        }
+                        .onAppear {
+                            syncDailyBudgetDraftFromPreferences()
+                        }
+                        .onChange(of: preferencesController.dailyUsageBudgetUSD) { _, _ in
+                            if !isDailyBudgetFocused {
+                                syncDailyBudgetDraftFromPreferences()
+                            }
+                        }
+                }
+            }
+
+            if let notificationError = preferencesController.notificationAuthorizationError,
+               !notificationError.isEmpty
+            {
+                HimalayaErrorCardView(
+                    title: l10n.settingsNotificationsDeniedTitle,
+                    summary: notificationError,
+                    details: nil,
+                    showDetailsLabel: l10n.showDetails,
+                    hideDetailsLabel: l10n.hideDetails,
+                    copyHelpText: l10n.copyError,
+                    retryTitle: l10n.settingsOpenNotificationSettings,
+                    isRetrying: false,
+                    onRetry: {
+                        if let url = LiveNativeNotificationService.systemNotificationSettingsURL {
+                            NSWorkspace.shared.open(url)
+                        }
+                    }
+                )
+                .padding(.top, 8)
             }
         }
+    }
+
+    private func syncDailyBudgetDraftFromPreferences() {
+        if let budget = preferencesController.dailyUsageBudgetUSD {
+            dailyBudgetText = Self.formatBudgetDraft(budget)
+        } else {
+            dailyBudgetText = ""
+        }
+    }
+
+    private func commitDailyBudgetDraft() {
+        let trimmed = dailyBudgetText.trimmingCharacters(in: .whitespacesAndNewlines)
+        if trimmed.isEmpty {
+            preferencesController.dailyUsageBudgetUSD = nil
+            dailyBudgetText = ""
+            return
+        }
+        let normalized = trimmed.hasPrefix("$") ? String(trimmed.dropFirst()).trimmingCharacters(in: .whitespaces) : trimmed
+        if let value = Double(normalized), value.isFinite, value > 0 {
+            preferencesController.dailyUsageBudgetUSD = value
+            dailyBudgetText = Self.formatBudgetDraft(value)
+        } else {
+            syncDailyBudgetDraftFromPreferences()
+        }
+    }
+
+    private static func formatBudgetDraft(_ value: Double) -> String {
+        String(format: "%.2f", value)
     }
 }
 

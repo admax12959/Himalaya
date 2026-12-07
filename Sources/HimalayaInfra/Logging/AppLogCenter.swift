@@ -177,6 +177,9 @@ public final class AppLogCenter: Sendable {
             || procName.contains("xctest")
             || procName.contains("swiftpm-testing")
             || args.contains("--cli-status")
+            || args.contains("--cli-env")
+            || args.contains("--cli-doctor")
+            || args.contains("--cli-usage")
             || args.contains("--dump-ui-snapshots")
             || args.contains("--gui-smoke")
     }

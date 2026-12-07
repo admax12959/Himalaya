@@ -281,6 +281,8 @@ public final class ProxyHubViewModel {
     }
 
     public private(set) var hasExplicitConfig: Bool
+    public private(set) var profiles: [ProxyProfile]
+    public private(set) var activeProfileID: UUID?
 
     // Three orthogonal explicit state machines (zero loose boolean flags)
     public private(set) var probeState: ProbeMachineState
@@ -347,6 +349,7 @@ public final class ProxyHubViewModel {
         overrideConfig: ProxyConfig? = nil,
         overrideHealth: ProxyHealthReport? = nil,
         overrideHasExplicitConfig: Bool? = nil,
+        overrideProfiles: ProxyProfileStoreState? = nil,
         autoStartTasks: Bool = true,
         l10nProvider: (@MainActor () -> L10n)? = nil,
         systemProxyReader: (@Sendable () -> SystemProxySnapshot?)? = nil
@@ -383,8 +386,35 @@ public final class ProxyHubViewModel {
             resolvedHasExplicitConfig = overrideHasExplicitConfig ?? !enableIO
         }
 
+        let loadedProfilesState: ProxyProfileStoreState
+        if let overrideProfiles {
+            loadedProfilesState = ProxyProfileStoreState(
+                profiles: overrideProfiles.profiles,
+                activeProfileID: overrideProfiles.activeProfileID
+            )
+        } else if enableIO && FileManager.default.fileExists(atPath: paths.proxyProfilesURL.path) {
+            do {
+                loadedProfilesState = try AtomicFileStore.readJSON(
+                    ProxyProfileStoreState.self,
+                    from: paths.proxyProfilesURL
+                )
+            } catch {
+                Self.logger.error("Failed reading proxy-profiles.json: \(error.localizedDescription, privacy: .public)")
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "ProxyHubViewModel",
+                    "Failed reading proxy-profiles.json: \(error.localizedDescription)"
+                )
+                loadedProfilesState = ProxyProfileStoreState()
+            }
+        } else {
+            loadedProfilesState = ProxyProfileStoreState()
+        }
+
         self.config = loadedConfig
         self.hasExplicitConfig = resolvedHasExplicitConfig
+        self.profiles = loadedProfilesState.profiles
+        self.activeProfileID = loadedProfilesState.activeProfileID
         self.hostText = loadedConfig.host
         self.mixedPortText = String(loadedConfig.mixedPort)
         self.socksPortText = String(loadedConfig.socksPort)
@@ -1242,7 +1272,113 @@ public final class ProxyHubViewModel {
         }
     }
 
-    // MARK: - Persistence (config.json only)
+    // MARK: - Proxy Profiles & Shell Export
+
+    private var profileStoreState: ProxyProfileStoreState {
+        ProxyProfileStoreState(profiles: profiles, activeProfileID: activeProfileID)
+    }
+
+    public var activeProfile: ProxyProfile? {
+        profileStoreState.activeProfile
+    }
+
+    public var matchedProfile: ProxyProfile? {
+        profileStoreState.matchedProfile(for: config)
+    }
+
+    public var isActiveProfileModified: Bool {
+        profileStoreState.isActiveProfileModified(for: config)
+    }
+
+    @discardableResult
+    public func selectProfile(id: UUID) -> ProxyProfile? {
+        var state = profileStoreState
+        guard let profile = state.select(id: id) else { return nil }
+        activeProfileID = state.activeProfileID
+        persistProfiles()
+
+        clearFeedbackBannerIfIdle()
+        let updated = profile.endpoint.applying(to: config)
+        let endpointChanged = Self.hasProxyEndpointChanged(from: config, to: updated)
+        config = updated
+        syncTextFieldsFromConfig()
+        confirmCurrentConfig()
+        if endpointChanged {
+            markProbeStale()
+        }
+        logApp(
+            .info,
+            category: .proxy,
+            "Switched proxy profile to \(profile.name) (\(Self.endpointDisplayString(for: config)))"
+        )
+        return profile
+    }
+
+    @discardableResult
+    public func saveCurrentAsProfile(name: String) -> Result<ProxyProfile, ProxyProfileError> {
+        var state = profileStoreState
+        let result = state.saveNew(name: name, config: config)
+        if case .success(let profile) = result {
+            profiles = state.profiles
+            activeProfileID = state.activeProfileID
+            persistProfiles()
+            logApp(
+                .info,
+                category: .proxy,
+                "Saved proxy profile \(profile.name) (\(Self.endpointDisplayString(for: config)))"
+            )
+        }
+        return result
+    }
+
+    @discardableResult
+    public func updateActiveProfile() -> Result<ProxyProfile, ProxyProfileError> {
+        guard let activeID = activeProfileID else {
+            return .failure(.notFound)
+        }
+        var state = profileStoreState
+        let result = state.update(id: activeID, config: config)
+        if case .success(let profile) = result {
+            profiles = state.profiles
+            activeProfileID = state.activeProfileID
+            persistProfiles()
+            logApp(
+                .info,
+                category: .proxy,
+                "Updated proxy profile \(profile.name) (\(Self.endpointDisplayString(for: config)))"
+            )
+        }
+        return result
+    }
+
+    @discardableResult
+    public func renameProfile(id: UUID, name: String) -> Result<ProxyProfile, ProxyProfileError> {
+        var state = profileStoreState
+        let result = state.rename(id: id, name: name)
+        if case .success(let profile) = result {
+            profiles = state.profiles
+            persistProfiles()
+            logApp(.info, category: .proxy, "Renamed proxy profile to \(profile.name)")
+        }
+        return result
+    }
+
+    @discardableResult
+    public func deleteProfile(id: UUID) -> ProxyProfile? {
+        var state = profileStoreState
+        guard let removed = state.delete(id: id) else { return nil }
+        profiles = state.profiles
+        activeProfileID = state.activeProfileID
+        persistProfiles()
+        logApp(.info, category: .proxy, "Deleted proxy profile \(removed.name)")
+        return removed
+    }
+
+    public func shellProxyExportCommand(shell: ProxyShellSyntax = .posix) -> String {
+        ProxyShellSyntax.exportCommand(for: config, shell: shell)
+    }
+
+    // MARK: - Persistence (config.json & proxy-profiles.json)
 
     private func persistConfig() {
         guard enableIO else { return }
@@ -1262,6 +1398,24 @@ public final class ProxyHubViewModel {
                 Task { @MainActor [weak self] in
                     self?.setFeedbackBannerIfIdle(.externalError(message))
                 }
+            }
+        }
+    }
+
+    private func persistProfiles() {
+        guard enableIO else { return }
+        let state = profileStoreState
+        let profilesURL = paths.proxyProfilesURL
+        persistenceQueue.enqueue {
+            do {
+                try AtomicFileStore.writeJSON(state, to: profilesURL, permissions: 0o600)
+            } catch {
+                Self.logger.error("Failed persisting proxy-profiles.json: \(error.localizedDescription, privacy: .public)")
+                AppLogCenter.shared.error(
+                    category: .storage,
+                    source: "ProxyHubViewModel",
+                    "Failed persisting proxy-profiles.json: \(error.localizedDescription)"
+                )
             }
         }
     }

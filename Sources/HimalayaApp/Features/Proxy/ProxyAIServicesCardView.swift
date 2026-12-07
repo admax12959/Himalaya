@@ -36,19 +36,6 @@ private enum RidgelineLayoutTier: Equatable, Sendable {
 
 /// Tab 01 · Connectivity Workbench (Unified Concentric Card Language).
 ///
-/// Architectural Parity with Usage and Tab 03 (`ProxyLeakSentinelCardView`):
-/// - Card 1 (`ConcentricCard`): Unified Hero + Latency Trend Chart containing:
-///   - Tier 1: `RidgelineHeroStageView` with subtle inner radial posture wash, 34pt tabular mono
-///     latency, single non-duplicated posture headline, 600ms non-blocking Hitstop ✓, quiet
-///     single-line telemetry caption, Coyote-time `?` methodology popover, and width-locked actions.
-///   - Hairline divider (`HimalayaRowDivider`) separating Hero posture from the trend horizon.
-///   - Tier 2: Full-width breathing `ProxyLatencyTrendChartView` with 2-layer `Equatable` static plot
-///     and dedicated right-gutter P95 annotation (zero hover path recompute, zero curve collision).
-/// - Card 2 (`ConcentricCard`): Single quiet elevated Node Ledger (`LazyVStack`) with conditional
-///   category filters (only when >= 6 endpoints & >= 2 non-empty categories) and 120ms Coyote-time
-///   trailing quick actions (`重测` / `追踪 ↗`).
-///
-/// 100x Performance & Observation Isolation:
 /// Reads ONLY `sentinel.connectivitySnapshot` (equality-guarded in `ProxySentinelViewModel`) and
 /// projects independent `Equatable` sub-snapshots to Tier 1, Tier 2, and Tier 3 rows.
 internal struct ProxyAIServicesCardView: View {
@@ -68,26 +55,29 @@ internal struct ProxyAIServicesCardView: View {
         let isDark = colorScheme == .dark
         let isNarrow = layoutTier.isNarrow
         let selectedID = snapshot.selectedMetrics?.target.id
+        let sentinelVM = sentinel
+        let reduce = reduceMotion
 
         VStack(alignment: .leading, spacing: 18) {
             // TIER 1 + TIER 2 · Unified Hero Posture & Latency Trend ConcentricCard
             ConcentricCard {
                 if let activeMetrics = snapshot.selectedMetrics {
+                    let targetID = activeMetrics.target.id
                     VStack(alignment: .leading, spacing: 14) {
                         RidgelineHeroStageView(
                             data: RidgelineHeroData(
                                 metrics: activeMetrics,
                                 isProbing: snapshot.selectedTargetIsProbing,
-                                isConfirmed: confirmedTargetIDs.contains(activeMetrics.target.id) && !snapshot.selectedTargetIsProbing,
+                                isConfirmed: confirmedTargetIDs.contains(targetID) && !snapshot.selectedTargetIsProbing,
                                 isNarrow: isNarrow,
                                 isDark: isDark,
                                 l10n: l10n
                             ),
                             onReprobe: {
-                                sentinel.reprobeSingleTarget(id: activeMetrics.target.id)
+                                sentinelVM.reprobeSingleTarget(id: targetID)
                             },
                             onOpenRouteTab: {
-                                openRoutePath(for: activeMetrics.target.id)
+                                Self.openRoutePath(sentinel: sentinelVM, targetID: targetID, reduceMotion: reduce)
                             }
                         )
                         .equatable()
@@ -99,7 +89,7 @@ internal struct ProxyAIServicesCardView: View {
                             selectedRange: snapshot.selectedRange,
                             l10n: l10n,
                             onSelectRange: { range in
-                                sentinel.selectedTimeRange = range
+                                sentinelVM.selectedTimeRange = range
                             }
                         )
                         .padding(.horizontal, 4)
@@ -129,25 +119,25 @@ internal struct ProxyAIServicesCardView: View {
                     l10n: l10n
                 ),
                 onSelectTarget: { id in
-                    sentinel.selectedTargetID = id
+                    sentinelVM.selectedTargetID = id
                 },
                 onReprobeTarget: { id in
-                    sentinel.reprobeSingleTarget(id: id)
+                    sentinelVM.reprobeSingleTarget(id: id)
                 },
                 onTraceTarget: { id in
-                    openRoutePath(for: id)
+                    Self.openRoutePath(sentinel: sentinelVM, targetID: id, reduceMotion: reduce)
                 },
                 onSelectCategory: { filter in
-                    sentinel.selectedCategory = filter
+                    sentinelVM.selectedCategory = filter
                 },
                 onManageTargets: {
-                    sentinel.openTargetCatalogSheet()
+                    sentinelVM.openTargetCatalogSheet()
                 }
             )
             .equatable()
         }
         .frame(maxWidth: .infinity, alignment: .topLeading)
-        .onGeometryChange(for: CGFloat.self) { proxy in
+        .onGeometryChange(for: CGFloat.self) { @Sendable proxy in
             proxy.size.width
         } action: { width in
             let next = RidgelineLayoutTier.next(from: layoutTier, width: width)
@@ -179,7 +169,11 @@ internal struct ProxyAIServicesCardView: View {
         }
     }
 
-    private func openRoutePath(for targetID: String) {
+    private static func openRoutePath(
+        sentinel: ProxySentinelViewModel,
+        targetID: String,
+        reduceMotion: Bool
+    ) {
         sentinel.routeTargetKind = .probeTarget(targetID)
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
             sentinel.activeSection = .routePath
@@ -193,25 +187,18 @@ internal struct ProxyAIServicesCardView: View {
         rowIDs: [String],
         selectedID: String?
     ) -> KeyPress.Result {
-        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent() else {
-            return .ignored
-        }
-        if NSApp?.keyWindow?.firstResponder is NSTextView {
+        guard HimalayaKeyboardSafety.canHandleCustomKeyEvent(),
+              !(NSApp?.keyWindow?.firstResponder is NSTextView)
+        else {
             return .ignored
         }
 
-        if keyPress.key == .downArrow, !rowIDs.isEmpty {
-            let currentIdx = selectedID.flatMap { rowIDs.firstIndex(of: $0) } ?? -1
-            let nextIdx = (currentIdx + 1) % rowIDs.count
+        if (keyPress.key == .downArrow || keyPress.key == .upArrow), !rowIDs.isEmpty {
+            let delta = (keyPress.key == .downArrow) ? 1 : -1
+            let fallbackIdx = (delta > 0) ? -1 : 0
+            let currentIdx = selectedID.flatMap { rowIDs.firstIndex(of: $0) } ?? fallbackIdx
+            let nextIdx = (currentIdx + delta + rowIDs.count) % rowIDs.count
             sentinel.selectedTargetID = rowIDs[nextIdx]
-            HimalayaHaptics.snap()
-            return .handled
-        }
-
-        if keyPress.key == .upArrow, !rowIDs.isEmpty {
-            let currentIdx = selectedID.flatMap { rowIDs.firstIndex(of: $0) } ?? 0
-            let prevIdx = (currentIdx - 1 + rowIDs.count) % rowIDs.count
-            sentinel.selectedTargetID = rowIDs[prevIdx]
             HimalayaHaptics.snap()
             return .handled
         }
@@ -222,23 +209,15 @@ internal struct ProxyAIServicesCardView: View {
             HimalayaHaptics.tap()
             return .handled
         }
-        if chars == "1" {
-            sentinel.selectedTimeRange = .recent
-            HimalayaHaptics.snap()
-            return .handled
-        }
-        if chars == "2" {
-            sentinel.selectedTimeRange = .hour1
-            HimalayaHaptics.snap()
-            return .handled
-        }
-        if chars == "3" {
-            sentinel.selectedTimeRange = .hours24
-            HimalayaHaptics.snap()
-            return .handled
-        }
-        if chars == "4" {
-            sentinel.selectedTimeRange = .days7
+
+        let rangeByKey: [String: ProxyMonitorTimeRange] = [
+            "1": .recent,
+            "2": .hour1,
+            "3": .hours24,
+            "4": .days7
+        ]
+        if let targetRange = rangeByKey[chars] {
+            sentinel.selectedTimeRange = targetRange
             HimalayaHaptics.snap()
             return .handled
         }
@@ -275,8 +254,8 @@ private struct RidgelineHeroData: Sendable, Equatable {
 
 private struct RidgelineHeroStageView: View, Equatable {
     let data: RidgelineHeroData
-    let onReprobe: () -> Void
-    let onOpenRouteTab: () -> Void
+    let onReprobe: @MainActor @Sendable () -> Void
+    let onOpenRouteTab: @MainActor @Sendable () -> Void
 
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var reprobeRevealPhase: ProbingRevealPhase = .hidden
@@ -293,7 +272,7 @@ private struct RidgelineHeroStageView: View, Equatable {
         let dotColor = RidgelineStyle.statusColor(for: status, isDark: isDark)
         let badgeTone = RidgelineStyle.badgeTone(for: status)
         let statusCodeText = RidgelineStyle.statusCodeLabel(latest: latest, l10n: data.l10n)
-        let heroText = RidgelineStyle.heroLatencyText(latest: latest, l10n: data.l10n)
+        let heroText = RidgelineStyle.formattedLatency(latest: latest, l10n: data.l10n, missingMsPlaceholder: "—")
         let heroColor: Color = (status == .ok || status == nil)
             ? HimalayaColor.textPrimary(isDark)
             : dotColor
@@ -301,34 +280,27 @@ private struct RidgelineHeroStageView: View, Equatable {
         let showProbingText = data.isProbing && reprobeRevealPhase.isRevealed(for: reprobeRunCounter)
         let telemetryCaption = RidgelineStyle.telemetryCaption(metrics: data.metrics, l10n: data.l10n)
 
+        let identityBlock = heroIdentityAndMetricBlock(
+            dotColor: dotColor,
+            badgeTone: badgeTone,
+            statusCodeText: statusCodeText,
+            heroText: heroText,
+            heroColor: heroColor,
+            postureText: postureText,
+            telemetryCaption: telemetryCaption,
+            isDark: isDark
+        )
+        let actions = heroActionsRow(showProbingText: showProbingText)
+
         VStack(alignment: .leading, spacing: 10) {
             if data.isNarrow {
-                heroIdentityAndMetricBlock(
-                    dotColor: dotColor,
-                    badgeTone: badgeTone,
-                    statusCodeText: statusCodeText,
-                    heroText: heroText,
-                    heroColor: heroColor,
-                    postureText: postureText,
-                    telemetryCaption: telemetryCaption,
-                    isDark: isDark
-                )
-                heroActionsRow(showProbingText: showProbingText)
+                identityBlock
+                actions
             } else {
                 HStack(alignment: .bottom, spacing: 16) {
-                    heroIdentityAndMetricBlock(
-                        dotColor: dotColor,
-                        badgeTone: badgeTone,
-                        statusCodeText: statusCodeText,
-                        heroText: heroText,
-                        heroColor: heroColor,
-                        postureText: postureText,
-                        telemetryCaption: telemetryCaption,
-                        isDark: isDark
-                    )
-                    .frame(maxWidth: .infinity, alignment: .leading)
-
-                    heroActionsRow(showProbingText: showProbingText)
+                    identityBlock
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    actions
                 }
             }
         }
@@ -463,7 +435,7 @@ private struct RidgelineHeroStageView: View, Equatable {
                     .truncationMode(.tail)
             }
 
-            // Line 3: Quiet Single-Line Telemetry Caption (Replaces cramped 5-column divider grid)
+            // Line 3: Quiet Single-Line Telemetry Caption
             Text(verbatim: telemetryCaption)
                 .font(.system(size: 12, design: .monospaced))
                 .monospacedDigit()
@@ -517,7 +489,7 @@ private struct RidgelineNodeLedgerView: View, Equatable {
     let onReprobeTarget: @MainActor @Sendable (String) -> Void
     let onTraceTarget: @MainActor @Sendable (String) -> Void
     let onSelectCategory: @MainActor @Sendable (ProbeCategoryFilter) -> Void
-    let onManageTargets: () -> Void
+    let onManageTargets: @MainActor @Sendable () -> Void
 
     nonisolated static func == (lhs: Self, rhs: Self) -> Bool {
         lhs.data == rhs.data
@@ -536,7 +508,6 @@ private struct RidgelineNodeLedgerView: View, Equatable {
 
         ConcentricCard {
             VStack(alignment: .leading, spacing: 10) {
-                // Header: Quiet neutral title + count (zero red alarm pill!) + conditional filters + Manage button
                 HStack(spacing: 8) {
                     Text(cardL10n.sentinelNodesLedgerTitle)
                         .font(.system(size: 12, weight: .semibold))
@@ -560,7 +531,7 @@ private struct RidgelineNodeLedgerView: View, Equatable {
 
                 // Progressive Disclosure: Category filter chips appear ONLY when >= 6 endpoints & >= 2 non-empty categories
                 if data.showCategoryFilters {
-                    WorkbenchChipFlowLayout(horizontalSpacing: 4, verticalSpacing: 4) {
+                    HimalayaFlowLayout(horizontalSpacing: 4, verticalSpacing: 4) {
                         ForEach(data.categoryChips) { @Sendable chip in
                             WorkbenchCategoryChipButton(
                                 chip: chip,
@@ -657,15 +628,18 @@ private struct RidgelineNodeRowView: View, Equatable {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
         let latest = row.latest
         let dotColor = RidgelineStyle.statusColor(for: latest?.status, isDark: isDark)
-        let latencyText = RidgelineStyle.formattedRowLatency(latest: latest, l10n: l10n)
+        let latencyText = RidgelineStyle.formattedLatency(latest: latest, l10n: l10n, missingMsPlaceholder: "— ms")
         let latencyColor: Color = (latest?.status == .ok || latest == nil)
             ? HimalayaColor.textPrimary(isDark)
             : dotColor
+        let rowID = row.id
+        let reprobeAction = onReprobe
+        let traceAction = onTrace
 
         HStack(spacing: 10) {
             Button {
                 HimalayaHaptics.snap()
-                onSelect(row.id)
+                onSelect(rowID)
             } label: {
                 HStack(spacing: 10) {
                     Circle()
@@ -717,7 +691,7 @@ private struct RidgelineNodeRowView: View, Equatable {
                             helpText: l10n.sentinelReprobeServiceHelp,
                             isDark: isDark
                         ) {
-                            onReprobe(row.id)
+                            reprobeAction(rowID)
                         }
 
                         RowQuickActionButton(
@@ -725,7 +699,7 @@ private struct RidgelineNodeRowView: View, Equatable {
                             helpText: l10n.sentinelOpenRouteForTargetHelp(row.target.name),
                             isDark: isDark
                         ) {
-                            onTrace(row.id)
+                            traceAction(rowID)
                         }
                     }
                     .opacity(hoverActionMachine.showQuickActions ? 1.0 : 0.0)
@@ -806,47 +780,31 @@ private struct RowQuickActionButton: View {
     let title: String
     let helpText: String
     let isDark: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
+    let action: @MainActor @Sendable () -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let title = title
+        let isDark = isDark
 
-        Button {
-            HimalayaHaptics.tap()
-            action()
-        } label: {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: 6, style: .continuous),
+            visualHeight: 24,
+            minHitHeight: 30,
+            horizontalPadding: 7,
+            alignment: .center,
+            background: { hovered in
+                hovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark)
+            },
+            border: { _ in
+                HimalayaColor.borderSubtle(isDark)
+            },
+            action: action
+        ) { _ in
             Text(title)
                 .font(.system(size: 11, weight: .medium))
                 .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                .padding(.horizontal, 7)
-                .frame(height: 24)
-                .background(
-                    isHovered
-                        ? HimalayaColor.controlSurfaceHover(isDark)
-                        : HimalayaColor.controlSurface(isDark),
-                    in: shape
-                )
-                .overlay(
-                    ZStack {
-                        shape.strokeBorder(HimalayaColor.borderSubtle(isDark), lineWidth: 1)
-                        HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                    }
-                )
-                .frame(minHeight: 30)
-                .contentShape(Rectangle())
         }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
         .help(helpText)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
     }
 }
 
@@ -883,23 +841,15 @@ private enum RidgelineStyle {
         }
     }
 
-    static func heroLatencyText(latest: ProbeTargetSample?, l10n: L10n) -> String {
+    static func formattedLatency(
+        latest: ProbeTargetSample?,
+        l10n: L10n,
+        missingMsPlaceholder: String
+    ) -> String {
         guard let latest else { return l10n.sentinelStatusUntested }
         switch latest.status {
         case .ok, .highLatency:
-            return latest.latencyMs.map { "\($0) ms" } ?? "—"
-        case .restricted:
-            return l10n.sentinelStatusRestricted
-        case .unreachable:
-            return l10n.sentinelStatusUnreachable
-        }
-    }
-
-    static func formattedRowLatency(latest: ProbeTargetSample?, l10n: L10n) -> String {
-        guard let latest else { return l10n.sentinelStatusUntested }
-        switch latest.status {
-        case .ok, .highLatency:
-            return latest.latencyMs.map { "\($0) ms" } ?? "— ms"
+            return latest.latencyMs.map { "\($0) ms" } ?? missingMsPlaceholder
         case .restricted:
             return l10n.sentinelStatusRestricted
         case .unreachable:
@@ -909,16 +859,11 @@ private enum RidgelineStyle {
 
     static func postureSentence(for status: ProbeTargetStatus?, l10n: L10n) -> String {
         switch status {
-        case .ok:
-            return l10n.sentinelPostureSmooth
-        case .highLatency:
-            return l10n.sentinelAlertBannerTitle(for: .highLatency)
-        case .restricted:
-            return l10n.sentinelAnomalyHintRestricted
-        case .unreachable:
-            return l10n.sentinelAnomalyHintUnreachable
-        case .none:
-            return l10n.sentinelPostureUntested
+        case .ok: return l10n.sentinelPostureSmooth
+        case .highLatency: return l10n.sentinelAlertBannerTitle(for: .highLatency)
+        case .restricted: return l10n.sentinelAnomalyHintRestricted
+        case .unreachable: return l10n.sentinelAnomalyHintUnreachable
+        case .none: return l10n.sentinelPostureUntested
         }
     }
 
@@ -944,108 +889,78 @@ private struct SingleReprobeActionButton: View {
     let isProbing: Bool
     let isConfirmed: Bool
     let helpText: String
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
+    let action: @MainActor @Sendable () -> Void
 
     var body: some View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
-        let shape = RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous)
         let green = HimalayaColor.statusGreen(isDark)
+        let idle = idleLabel
+        let probing = probingLabel
+        let confirmed = confirmedLabel
+        let isConfirmedState = isConfirmed
+        let liveLabel = isProbing ? probing : (isConfirmedState ? confirmed : idle)
 
-        let liveLabel: String = if isProbing {
-            probingLabel
-        } else if isConfirmed {
-            confirmedLabel
-        } else {
-            idleLabel
-        }
-
-        Button {
-            HimalayaHaptics.tap()
-            action()
-        } label: {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: HimalayaRadius.control, style: .continuous),
+            visualHeight: HimalayaControlHeight.standard,
+            minHitHeight: HimalayaHitTarget.minimum,
+            horizontalPadding: 12,
+            alignment: .center,
+            background: { hovered in
+                hovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark)
+            },
+            border: { _ in
+                isConfirmedState
+                    ? green.opacity(0.60)
+                    : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+            },
+            action: action
+        ) { _ in
             ZStack {
-                Text(idleLabel)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .hidden()
-                Text(probingLabel)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .hidden()
-                Text(confirmedLabel)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .fixedSize(horizontal: true, vertical: false)
-                    .hidden()
-
+                Text(idle).font(.system(size: 12.5, weight: .medium)).fixedSize(horizontal: true, vertical: false).hidden()
+                Text(probing).font(.system(size: 12.5, weight: .medium)).fixedSize(horizontal: true, vertical: false).hidden()
+                Text(confirmed).font(.system(size: 12.5, weight: .medium)).fixedSize(horizontal: true, vertical: false).hidden()
                 Text(liveLabel)
                     .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(isConfirmed ? green : HimalayaColor.textPrimary(isDark))
+                    .foregroundStyle(isConfirmedState ? green : HimalayaColor.textPrimary(isDark))
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 12)
-            .frame(height: HimalayaControlHeight.standard)
-            .background(
-                isHovered
-                    ? HimalayaColor.controlSurfaceHover(isDark)
-                    : HimalayaColor.controlSurface(isDark),
-                in: shape
-            )
-            .overlay(
-                ZStack {
-                    shape.strokeBorder(
-                        isConfirmed
-                            ? green.opacity(0.60)
-                            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                        lineWidth: 1
-                    )
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
-            )
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
         .help(helpText)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isConfirmed)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
     }
 }
 
-// MARK: - Compact Ledger Header Controls & Wrapping Category Flow
+// MARK: - Compact Ledger Header Controls & Category Chips
 
 private struct CompactManageTargetsButton: View {
     let title: String
     let helpText: String
-    let action: () -> Void
+    let action: @MainActor @Sendable () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
 
     var body: some View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
-        let shape = RoundedRectangle(cornerRadius: 7, style: .continuous)
+        let title = title
 
-        Button {
-            HimalayaHaptics.tap()
-            action()
-        } label: {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: 7, style: .continuous),
+            visualHeight: 28,
+            minHitHeight: HimalayaHitTarget.minimum,
+            horizontalPadding: 9,
+            alignment: .center,
+            background: { hovered in
+                hovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark)
+            },
+            border: { _ in
+                HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+            },
+            action: action
+        ) { _ in
             HStack(spacing: 4) {
                 HimalayaIcon("plus", size: 11)
                     .foregroundStyle(HimalayaColor.textSecondary(isDark))
@@ -1054,84 +969,8 @@ private struct CompactManageTargetsButton: View {
                     .foregroundStyle(HimalayaColor.textPrimary(isDark))
                     .fixedSize(horizontal: true, vertical: false)
             }
-            .padding(.horizontal, 9)
-            .frame(height: 28)
-            .background(
-                isHovered
-                    ? HimalayaColor.controlSurfaceHover(isDark)
-                    : HimalayaColor.controlSurface(isDark),
-                in: shape
-            )
-            .overlay(
-                ZStack {
-                    shape.strokeBorder(
-                        HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                        lineWidth: 1
-                    )
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
-            )
-            .frame(minHeight: HimalayaHitTarget.minimum)
-            .contentShape(Rectangle())
         }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
         .help(helpText)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
-    }
-}
-
-private struct WorkbenchChipFlowLayout: Layout {
-    let horizontalSpacing: CGFloat
-    let verticalSpacing: CGFloat
-
-    nonisolated init(horizontalSpacing: CGFloat = 4, verticalSpacing: CGFloat = 4) {
-        self.horizontalSpacing = horizontalSpacing
-        self.verticalSpacing = verticalSpacing
-    }
-
-    nonisolated func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
-        let maxWidth = proposal.width ?? .infinity
-        var curX: CGFloat = 0
-        var curY: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var totalWidth: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if curX > 0 && curX + size.width > maxWidth {
-                curY += rowHeight + verticalSpacing
-                curX = 0
-                rowHeight = 0
-            }
-            curX += size.width + horizontalSpacing
-            totalWidth = max(totalWidth, curX - horizontalSpacing)
-            rowHeight = max(rowHeight, size.height)
-        }
-        return CGSize(width: min(maxWidth, totalWidth), height: curY + rowHeight)
-    }
-
-    nonisolated func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
-        var curX = bounds.minX
-        var curY = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for subview in subviews {
-            let size = subview.sizeThatFits(.unspecified)
-            if curX > bounds.minX && curX + size.width > bounds.maxX {
-                curY += rowHeight + verticalSpacing
-                curX = bounds.minX
-                rowHeight = 0
-            }
-            subview.place(at: CGPoint(x: curX, y: curY), proposal: ProposedViewSize(size))
-            curX += size.width + horizontalSpacing
-            rowHeight = max(rowHeight, size.height)
-        }
     }
 }
 
@@ -1143,10 +982,6 @@ private struct WorkbenchCategoryChipButton: View {
     let onSelect: @MainActor @Sendable (ProbeCategoryFilter) -> Void
 
     @Environment(\.himalayaTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
 
     nonisolated init(
         chip: ConnectivityCategoryChipSnapshot,
@@ -1163,12 +998,33 @@ private struct WorkbenchCategoryChipButton: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let chip = chip
+        let title = title
+        let isSelected = isSelected
+        let isDark = isDark
+        let accent = theme.accent
+        let selectAction = onSelect
 
-        Button {
-            HimalayaHaptics.snap()
-            onSelect(chip.id)
-        } label: {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: 6, style: .continuous),
+            visualHeight: 24,
+            minHitHeight: 30,
+            horizontalPadding: 7,
+            alignment: .center,
+            haptic: .snap,
+            isSelected: isSelected,
+            background: { hovered in
+                isSelected
+                    ? accent.opacity(isDark ? 0.16 : 0.11)
+                    : (hovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear)
+            },
+            border: { _ in
+                isSelected ? accent.opacity(0.32) : nil
+            },
+            action: {
+                selectAction(chip.id)
+            }
+        ) { _ in
             HStack(spacing: 3) {
                 Text(verbatim: title)
                     .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
@@ -1177,35 +1033,8 @@ private struct WorkbenchCategoryChipButton: View {
                     .monospacedDigit()
                     .opacity(0.75)
             }
-            .foregroundStyle(isSelected ? theme.accent : HimalayaColor.textSecondary(isDark))
+            .foregroundStyle(isSelected ? accent : HimalayaColor.textSecondary(isDark))
             .lineLimit(1)
-            .padding(.horizontal, 7)
-            .frame(height: 24)
-            .background(
-                isSelected
-                    ? theme.accent.opacity(isDark ? 0.16 : 0.11)
-                    : (isHovered ? HimalayaColor.hoverNeutral(isDark) : Color.clear),
-                in: shape
-            )
-            .overlay(
-                ZStack {
-                    shape.strokeBorder(
-                        isSelected ? theme.accent.opacity(0.32) : Color.clear,
-                        lineWidth: 1
-                    )
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                }
-            )
-            .frame(minHeight: 30)
-            .contentShape(Rectangle())
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isSelected)
-        .onHover { isHovered = $0 }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
@@ -1219,12 +1048,7 @@ private struct MiniSparklineView: View, Equatable {
 
     var body: some View {
         let valid = values.compactMap { $0 }
-        let strokeColor: Color = switch status {
-        case .ok: HimalayaColor.statusGreen(isDark)
-        case .highLatency: HimalayaColor.statusAmber(isDark)
-        case .restricted, .unreachable: HimalayaColor.statusRed(isDark)
-        case .none: HimalayaColor.textTertiary(isDark)
-        }
+        let strokeColor = RidgelineStyle.statusColor(for: status, isDark: isDark)
 
         GeometryReader { proxy in
             let w = max(1, proxy.size.width)

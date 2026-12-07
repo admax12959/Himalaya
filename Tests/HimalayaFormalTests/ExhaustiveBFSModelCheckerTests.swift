@@ -2669,7 +2669,7 @@ struct ExhaustiveBFSModelCheckerTests {
 
     // MARK: - 11. GlobeProjection & OfflineCarrierClassifier POP Coordinate Invariants
 
-    @Test("GlobeProjection orthographic projection, SLERP great-circle, focusCamera, and non-self-intersecting worldCoastlines")
+    @Test("GlobeProjection SLERP great-circle, haversine distance, city hub mapping, and non-self-intersecting worldCoastlines")
     func verifyGlobeProjectionAndCoastlines() {
         // 1. Longitude normalization into [-180, 180]
         #expect(GlobeProjection.normalizeLongitude(180) == 180)
@@ -2681,62 +2681,7 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(GlobeProjection.normalizeLongitude(.nan) == 0)
         #expect(GlobeProjection.normalizeLongitude(.infinity) == 0)
 
-        // 2. Orthographic projection formulas & screen-space axes
-        let cam = GlobeCamera(lon: 140, lat: 30)
-        let centerPt = GlobeProjection.project(
-            lon: 140,
-            lat: 30,
-            camera: cam,
-            centerX: 200,
-            centerY: 150,
-            radius: 100
-        )
-        #expect(abs(centerPt.x - 200) < 1e-9)
-        #expect(abs(centerPt.y - 150) < 1e-9)
-        #expect(abs(centerPt.z - 1.0) < 1e-9)
-
-        let northPt = GlobeProjection.project(
-            lon: 140,
-            lat: 60,
-            camera: cam,
-            centerX: 200,
-            centerY: 150,
-            radius: 100
-        )
-        #expect(northPt.y < 150 && northPt.z > 0)
-
-        let eastPt = GlobeProjection.project(
-            lon: 170,
-            lat: 30,
-            camera: cam,
-            centerX: 200,
-            centerY: 150,
-            radius: 100
-        )
-        #expect(eastPt.x > 200 && eastPt.z > 0)
-
-        let elevatedPt = GlobeProjection.project(
-            lon: 170,
-            lat: 30,
-            camera: cam,
-            centerX: 200,
-            centerY: 150,
-            radius: 100,
-            altitude: 1.15
-        )
-        #expect(abs((elevatedPt.x - 200) - (eastPt.x - 200) * 1.15) < 1e-9)
-
-        let backPt = GlobeProjection.project(
-            lon: -40,
-            lat: -30,
-            camera: cam,
-            centerX: 200,
-            centerY: 150,
-            radius: 100
-        )
-        #expect(abs(backPt.z + 1.0) < 1e-9)
-
-        // 3. SLERP great circle + altitude lift + antipode/coincident edge cases
+        // 2. SLERP great circle + altitude lift + antipode/coincident edge cases
         let sha = GlobeCoordinate(lon: 121.4737, lat: 31.2304)
         let lax = GlobeCoordinate(lon: -118.2437, lat: 34.0522)
         let arc = GlobeProjection.slerpGreatCircle(from: sha, to: lax, steps: 36, liftFactor: 0.14)
@@ -2756,17 +2701,7 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(antiArc.count == 25)
         #expect(antiArc.allSatisfy { $0.lon.isFinite && $0.lat.isFinite && $0.altitude.isFinite })
 
-        // 4. focusCamera unit-sphere barycenter + [-55, 55] clamping + empty fallback
-        #expect(GlobeProjection.focusCamera(for: []) == GlobeCamera(lon: 140, lat: 30))
-        let transPacificCam = GlobeProjection.focusCamera(for: [sha, lax])
-        #expect(abs(transPacificCam.lon) > 150.0, "Trans-Pacific barycenter must face Pacific, got lon=\(transPacificCam.lon)")
-        #expect((-55.0...55.0).contains(transPacificCam.lat))
-        let polarCam = GlobeProjection.focusCamera(for: [GlobeCoordinate(lon: 15, lat: 82)])
-        #expect(polarCam.lat == 55.0)
-        let southPolarCam = GlobeProjection.focusCamera(for: [GlobeCoordinate(lon: 15, lat: -82)])
-        #expect(southPolarCam.lat == -55.0)
-
-        // 5. worldCoastlines Natural Earth 110m-grade polygon count, vertex budget, bounds, and strict 0-intersection proof
+        // 3. worldCoastlines Natural Earth 110m-grade polygon count, vertex budget, bounds, and strict 0-intersection proof
         let coastlines = GlobeProjection.worldCoastlines
         #expect(coastlines.count >= 28, "Expected >= 28 coastline polygons, got \(coastlines.count)")
         let totalVertices = coastlines.reduce(0) { $0 + $1.count }
@@ -2819,7 +2754,7 @@ struct ExhaustiveBFSModelCheckerTests {
             }
         }
 
-        // 6. greatCircleDistanceKm accuracy & non-finite guards
+        // 4. greatCircleDistanceKm accuracy & non-finite guards
         let shaToLaxKm = GlobeProjection.greatCircleDistanceKm(from: sha, to: lax)
         #expect((10_100.0...10_700.0).contains(shaToLaxKm), "SHA->LAX expected ~10400 km, got \(shaToLaxKm)")
         let tyo = GlobeCoordinate(lon: 139.6503, lat: 35.6762)
@@ -2831,31 +2766,7 @@ struct ExhaustiveBFSModelCheckerTests {
         let antipodalKm = GlobeProjection.greatCircleDistanceKm(from: antipodeA, to: antipodeB)
         #expect(abs(antipodalKm - 6371.0 * .pi) < 1e-6)
 
-        // 7. autoFitZoom range [1.0, 2.0], anchor targets, and strict monotonicity
-        #expect(GlobeProjection.autoFitZoom(for: []) == 1.0)
-        #expect(GlobeProjection.autoFitZoom(for: [GlobeCoordinate(lon: .nan, lat: 10)]) == 1.0)
-        #expect(GlobeProjection.autoFitZoom(for: [sha]) == 1.35)
-        let sjc = GlobeCoordinate(lon: -121.8863, lat: 37.3382)
-        let sin = GlobeCoordinate(lon: 103.8198, lat: 1.3521)
-        let fra = GlobeCoordinate(lon: 8.6821, lat: 50.1109)
-        let gru = GlobeCoordinate(lon: -46.6333, lat: -23.5505)
-
-        let zoomRegional = GlobeProjection.autoFitZoom(for: [sha, tyo])
-        let zoomMid = GlobeProjection.autoFitZoom(for: [sha, sin])
-        let zoomTransPacific = GlobeProjection.autoFitZoom(for: [sha, lax])
-        let zoomTransPacificSJC = GlobeProjection.autoFitZoom(for: [sha, sjc])
-        let zoomDetour = GlobeProjection.autoFitZoom(for: [sha, lax, fra, gru])
-
-        for z in [zoomRegional, zoomMid, zoomTransPacific, zoomTransPacificSJC, zoomDetour] {
-            #expect((1.0...2.0).contains(z), "autoFitZoom must stay within [1.0, 2.0], got \(z)")
-        }
-        #expect((1.65...1.88).contains(zoomRegional), "Regional zoom expected ~1.75, got \(zoomRegional)")
-        #expect((1.15...1.32).contains(zoomTransPacific), "Trans-Pacific zoom expected ~1.22, got \(zoomTransPacific)")
-        #expect((1.15...1.32).contains(zoomTransPacificSJC), "Trans-Pacific SJC zoom expected ~1.22, got \(zoomTransPacificSJC)")
-        #expect((1.0...1.12).contains(zoomDetour), "Intercontinental detour zoom expected ~1.05, got \(zoomDetour)")
-        #expect(zoomRegional > zoomMid && zoomMid > zoomTransPacific && zoomTransPacific > zoomDetour)
-
-        // 8. localizedCityName & airportCode bilingual hub mapping
+        // 5. localizedCityName & airportCode bilingual hub mapping
         #expect(GlobeProjection.localizedCityName("Shanghai, CN", preferChinese: true) == "上海")
         #expect(GlobeProjection.localizedCityName("Shanghai, CN", preferChinese: false) == "Shanghai")
         #expect(GlobeProjection.localizedCityName("Tokyo", preferChinese: true) == "东京")

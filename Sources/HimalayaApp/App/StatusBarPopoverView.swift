@@ -18,14 +18,32 @@ internal enum StatusBarInlineActionKind: Equatable, Sendable {
     case probeProxy
     case cancelProbeProxy
     case probeProxyConfirmed
+    case copyProxyEnv
+    case copyProxyEnvConfirmed
     case launchAntigravity
     case cancelLaunchAntigravity
+    case launchAgyCLI
+    case cancelLaunchAgyCLI
 }
 
 internal struct StatusBarInlineAction: Equatable, Sendable {
     let kind: StatusBarInlineActionKind
     let helpText: String
     let isDisabled: Bool
+}
+
+internal struct StatusBarProfileOption: Equatable, Sendable, Identifiable {
+    let id: UUID
+    let name: String
+    let isSelected: Bool
+}
+
+internal struct StatusBarProfileStripData: Equatable, Sendable {
+    let label: String
+    let activeName: String
+    let helpText: String
+    let options: [StatusBarProfileOption]
+    let isDark: Bool
 }
 
 /// Uniform summary row projected from `WorkspaceModuleRegistry.primaryModules`.
@@ -40,9 +58,34 @@ internal struct StatusBarModulePulseItem: Equatable, Sendable, Identifiable {
     let monospaced: Bool
     let isDimmed: Bool
     let inlineAction: StatusBarInlineAction?
+    let secondaryInlineAction: StatusBarInlineAction?
     let isDark: Bool
 
     var id: WorkspaceModuleID { moduleID }
+
+    init(
+        moduleID: WorkspaceModuleID,
+        title: String,
+        dotTone: StatusBarPulseTone?,
+        summaryText: String,
+        summaryTone: StatusBarPulseTone,
+        monospaced: Bool,
+        isDimmed: Bool,
+        inlineAction: StatusBarInlineAction?,
+        secondaryInlineAction: StatusBarInlineAction? = nil,
+        isDark: Bool
+    ) {
+        self.moduleID = moduleID
+        self.title = title
+        self.dotTone = dotTone
+        self.summaryText = summaryText
+        self.summaryTone = summaryTone
+        self.monospaced = monospaced
+        self.isDimmed = isDimmed
+        self.inlineAction = inlineAction
+        self.secondaryInlineAction = secondaryInlineAction
+        self.isDark = isDark
+    }
 }
 
 internal struct StatusBarHeaderData: Equatable, Sendable {
@@ -82,19 +125,57 @@ internal struct StatusBarPopoverSnapshot: Equatable, Sendable {
     let palette: AccentPalette
     let header: StatusBarHeaderData
     let alert: StatusBarAlertData?
+    let profileStrip: StatusBarProfileStripData?
     let modules: [StatusBarModulePulseItem]
     let activeError: StatusBarErrorData?
     let footer: StatusBarFooterData
 
     var isDark: Bool { effectiveScheme == .dark }
+
+    init(
+        effectiveScheme: ColorScheme,
+        palette: AccentPalette,
+        header: StatusBarHeaderData,
+        alert: StatusBarAlertData?,
+        profileStrip: StatusBarProfileStripData? = nil,
+        modules: [StatusBarModulePulseItem],
+        activeError: StatusBarErrorData?,
+        footer: StatusBarFooterData
+    ) {
+        self.effectiveScheme = effectiveScheme
+        self.palette = palette
+        self.header = header
+        self.alert = alert
+        self.profileStrip = profileStrip
+        self.modules = modules
+        self.activeError = activeError
+        self.footer = footer
+    }
 }
 
 internal struct StatusBarPopoverActions: Sendable {
     let onSelectModule: @MainActor @Sendable (WorkspaceModuleID) -> Void
     let onInlineAction: @MainActor @Sendable (StatusBarInlineActionKind) -> Void
+    let onSelectProfile: @MainActor @Sendable (UUID) -> Void
     let onRetryError: @MainActor @Sendable () -> Void
     let onOpenMainWindow: @MainActor @Sendable () -> Void
     let onQuit: @MainActor @Sendable () -> Void
+
+    init(
+        onSelectModule: @escaping @MainActor @Sendable (WorkspaceModuleID) -> Void,
+        onInlineAction: @escaping @MainActor @Sendable (StatusBarInlineActionKind) -> Void,
+        onSelectProfile: @escaping @MainActor @Sendable (UUID) -> Void = { _ in },
+        onRetryError: @escaping @MainActor @Sendable () -> Void,
+        onOpenMainWindow: @escaping @MainActor @Sendable () -> Void,
+        onQuit: @escaping @MainActor @Sendable () -> Void
+    ) {
+        self.onSelectModule = onSelectModule
+        self.onInlineAction = onInlineAction
+        self.onSelectProfile = onSelectProfile
+        self.onRetryError = onRetryError
+        self.onOpenMainWindow = onOpenMainWindow
+        self.onQuit = onQuit
+    }
 }
 
 // MARK: - Thin Observable Adapter (Reads Minimal In-Memory Fields Only, Zero Disk I/O)
@@ -111,6 +192,8 @@ internal struct MenuBarPopoverContainerView: View {
 
     @Environment(\.colorScheme) private var systemScheme
     @State private var probeRevealPhase: ProbingRevealPhase = .hidden
+    @State private var isProxyEnvCopied = false
+    @State private var copyEnvResetTask: Task<Void, Never>? = nil
 
     var body: some View {
         let effectiveScheme: ColorScheme = switch preferencesController.appearance {
@@ -133,25 +216,49 @@ internal struct MenuBarPopoverContainerView: View {
             antigravity: antigravityViewModel,
             usage: usageViewModel,
             logs: logsViewModel,
-            isProbeRevealed: isProbeRevealed
+            isProbeRevealed: isProbeRevealed,
+            isProxyEnvCopied: isProxyEnvCopied
         )
 
         let isLaunchError = snapshot.activeError?.isLaunchError ?? false
         let actions = StatusBarPopoverActions(
             onSelectModule: onSelectModule,
-            onInlineAction: { [proxySentinelViewModel, antigravityViewModel, l10n] kind in
+            onInlineAction: { [proxyHubViewModel, proxySentinelViewModel, antigravityViewModel, l10n] kind in
                 switch kind {
                 case .probeProxy, .cancelProbeProxy, .probeProxyConfirmed:
                     proxySentinelViewModel.toggleSweep(l10n: l10n)
+                case .copyProxyEnv, .copyProxyEnvConfirmed:
+                    let command = proxyHubViewModel.shellProxyExportCommand(shell: .posix)
+                    let pasteboard = NSPasteboard.general
+                    pasteboard.clearContents()
+                    pasteboard.setString(command, forType: .string)
+                    triggerCopyEnvHitstop()
                 case .launchAntigravity:
                     antigravityViewModel.toggleLaunch(l10n: l10n)
                 case .cancelLaunchAntigravity:
                     antigravityViewModel.cancelLaunch()
+                case .launchAgyCLI:
+                    antigravityViewModel.requestLaunch(target: .cli, l10n: l10n)
+                case .cancelLaunchAgyCLI:
+                    antigravityViewModel.cancelTarget(.cli)
+                }
+            },
+            onSelectProfile: { [proxyHubViewModel, l10n] profileID in
+                if let selected = proxyHubViewModel.selectProfile(id: profileID) {
+                    HimalayaToastCenter.shared.show(
+                        l10n.proxyProfileSwitchedToast(selected.name),
+                        tone: .success,
+                        deduplicationKey: "statusbar.proxy.profile.switch"
+                    )
                 }
             },
             onRetryError: { [antigravityViewModel, proxySentinelViewModel, l10n] in
                 if isLaunchError {
-                    antigravityViewModel.toggleLaunch(l10n: l10n)
+                    if antigravityViewModel.lastLaunchErrorMessage == nil && antigravityViewModel.lastAgyCLIErrorMessage != nil {
+                        antigravityViewModel.requestLaunch(target: .cli, l10n: l10n)
+                    } else {
+                        antigravityViewModel.toggleLaunch(l10n: l10n)
+                    }
                 } else {
                     proxySentinelViewModel.toggleSweep(l10n: l10n)
                 }
@@ -174,6 +281,25 @@ internal struct MenuBarPopoverContainerView: View {
             .task(id: activeSweepRunID) {
                 await updateProbeRevealPhase(for: activeSweepRunID)
             }
+            .onDisappear {
+                copyEnvResetTask?.cancel()
+                copyEnvResetTask = nil
+            }
+    }
+
+    private func triggerCopyEnvHitstop() {
+        isProxyEnvCopied = true
+        copyEnvResetTask?.cancel()
+        copyEnvResetTask = Task { @MainActor in
+            do {
+                try await Task.sleep(for: .milliseconds(1400))
+            } catch {
+                return
+            }
+            guard !Task.isCancelled else { return }
+            isProxyEnvCopied = false
+            copyEnvResetTask = nil
+        }
     }
 
     private func updateProbeRevealPhase(for taskID: UInt64) async {
@@ -202,10 +328,11 @@ internal struct MenuBarPopoverContainerView: View {
         antigravity: AntigravityViewModel,
         usage: UsageViewModel,
         logs: LogsViewModel,
-        isProbeRevealed: Bool
+        isProbeRevealed: Bool,
+        isProxyEnvCopied: Bool = false
     ) -> StatusBarPopoverSnapshot {
         let alertSnap = sentinel.alertSnapshot
-        let launchError = antigravity.lastLaunchErrorMessage
+        let launchError = antigravity.lastLaunchErrorMessage ?? antigravity.lastAgyCLIErrorMessage
         let activeErrorMessage = launchError ?? proxyHub.activeErrorMessage
         let hasActiveError = (activeErrorMessage?.isEmpty == false)
         let hasVerifiedEgress = sentinel.lastEgress != nil
@@ -254,6 +381,28 @@ internal struct MenuBarPopoverContainerView: View {
             )
         }()
 
+        let profileStrip: StatusBarProfileStripData? = {
+            guard proxyHub.profiles.count >= 2 else { return nil }
+            let matchedID = proxyHub.matchedProfile?.id
+            let activeName = proxyHub.matchedProfile?.name
+                ?? proxyHub.activeProfile?.name
+                ?? l10n.proxyProfileUnsaved
+            let options = proxyHub.profiles.map { profile in
+                StatusBarProfileOption(
+                    id: profile.id,
+                    name: profile.name,
+                    isSelected: profile.id == matchedID
+                )
+            }
+            return StatusBarProfileStripData(
+                label: l10n.proxyProfilesLabel,
+                activeName: activeName,
+                helpText: l10n.proxyProfileSwitchHelp,
+                options: options,
+                isDark: isDark
+            )
+        }()
+
         let modules: [StatusBarModulePulseItem] = WorkspaceModuleRegistry.primaryModules.map { descriptor in
             switch descriptor.id {
             case .proxy:
@@ -263,6 +412,7 @@ internal struct MenuBarPopoverContainerView: View {
                     sentinel: sentinel,
                     alertSnap: alertSnap,
                     isProbeRevealed: isProbeRevealed,
+                    isProxyEnvCopied: isProxyEnvCopied,
                     l10n: l10n,
                     isDark: isDark
                 )
@@ -329,6 +479,7 @@ internal struct MenuBarPopoverContainerView: View {
             palette: palette,
             header: header,
             alert: alert,
+            profileStrip: profileStrip,
             modules: modules,
             activeError: activeError,
             footer: footer
@@ -343,6 +494,7 @@ internal struct MenuBarPopoverContainerView: View {
         sentinel: ProxySentinelViewModel,
         alertSnap: ProxySentinelAlertSnapshot,
         isProbeRevealed: Bool,
+        isProxyEnvCopied: Bool,
         l10n: L10n,
         isDark: Bool
     ) -> StatusBarModulePulseItem {
@@ -413,6 +565,12 @@ internal struct MenuBarPopoverContainerView: View {
             )
         }
 
+        let copyEnvAction = StatusBarInlineAction(
+            kind: isProxyEnvCopied ? .copyProxyEnvConfirmed : .copyProxyEnv,
+            helpText: isProxyEnvCopied ? l10n.menuBarProxyEnvCopied : l10n.menuBarCopyProxyEnv,
+            isDisabled: false
+        )
+
         return StatusBarModulePulseItem(
             moduleID: .proxy,
             title: title,
@@ -422,6 +580,7 @@ internal struct MenuBarPopoverContainerView: View {
             monospaced: monospaced,
             isDimmed: sentinel.isSweeping && isProbeRevealed,
             inlineAction: action,
+            secondaryInlineAction: copyEnvAction,
             isDark: isDark
         )
     }
@@ -433,10 +592,60 @@ internal struct MenuBarPopoverContainerView: View {
         isDark: Bool
     ) -> StatusBarModulePulseItem {
         let hasInstalledApp = !antigravity.discoveredApps.isEmpty
-        let isGateActive = antigravity.launchGateMachine.isBusy
-        let isLaunching = antigravity.processState.isLaunching
+        let hasCLI = antigravity.discoveredAgyCLI != nil
+        let isAppGateActive = antigravity.appLifecycle.isGating || antigravity.launchGateMachine.isBusy
+        let isAppLaunching = antigravity.appLifecycle.isLaunching || antigravity.processState.isLaunching
+        let isCLIGatingOrLaunching = antigravity.cliLifecycle.isGating || antigravity.cliLifecycle.isLaunching
+        let isCLIRunning = antigravity.cliLifecycle.isRunning
+        let launchDisabled = antigravity.isRunningDiagnostics || antigravity.isInstallingHomebrew
+
+        let cliAction: StatusBarInlineAction? = {
+            if isCLIGatingOrLaunching {
+                return StatusBarInlineAction(
+                    kind: .cancelLaunchAgyCLI,
+                    helpText: l10n.menuBarCancelLaunchAgyCLI,
+                    isDisabled: false
+                )
+            }
+            if hasCLI && !isCLIRunning && !antigravity.cliLifecycle.isStopping {
+                return StatusBarInlineAction(
+                    kind: .launchAgyCLI,
+                    helpText: l10n.menuBarLaunchAgyCLI,
+                    isDisabled: launchDisabled
+                )
+            }
+            return nil
+        }()
 
         if !hasInstalledApp {
+            if isCLIRunning {
+                return StatusBarModulePulseItem(
+                    moduleID: .antigravity,
+                    title: title,
+                    dotTone: .green,
+                    summaryText: l10n.menuBarAgyCLIRunning,
+                    summaryTone: .neutral,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    secondaryInlineAction: cliAction,
+                    isDark: isDark
+                )
+            }
+            if isCLIGatingOrLaunching {
+                return StatusBarModulePulseItem(
+                    moduleID: .antigravity,
+                    title: title,
+                    dotTone: .accent,
+                    summaryText: l10n.menuBarAntigravityLaunching,
+                    summaryTone: .accent,
+                    monospaced: false,
+                    isDimmed: false,
+                    inlineAction: nil,
+                    secondaryInlineAction: cliAction,
+                    isDark: isDark
+                )
+            }
             return StatusBarModulePulseItem(
                 moduleID: .antigravity,
                 title: title,
@@ -446,16 +655,20 @@ internal struct MenuBarPopoverContainerView: View {
                 monospaced: false,
                 isDimmed: false,
                 inlineAction: nil,
+                secondaryInlineAction: cliAction,
                 isDark: isDark
             )
         }
 
-        if isGateActive || isLaunching {
+        if isAppGateActive || isAppLaunching {
+            let summary = isCLIRunning
+                ? "\(l10n.menuBarAntigravityLaunching) · CLI"
+                : l10n.menuBarAntigravityLaunching
             return StatusBarModulePulseItem(
                 moduleID: .antigravity,
                 title: title,
                 dotTone: .accent,
-                summaryText: l10n.menuBarAntigravityLaunching,
+                summaryText: summary,
                 summaryTone: .accent,
                 monospaced: false,
                 isDimmed: false,
@@ -464,21 +677,30 @@ internal struct MenuBarPopoverContainerView: View {
                     helpText: l10n.cancelLaunchAntigravity,
                     isDisabled: false
                 ),
+                secondaryInlineAction: cliAction,
                 isDark: isDark
             )
         }
 
         switch antigravity.processState {
         case .running(let pid):
+            let summary: String = if isCLIRunning {
+                "PID \(pid) · CLI"
+            } else if isCLIGatingOrLaunching {
+                "PID \(pid) · CLI…"
+            } else {
+                "PID \(pid)"
+            }
             return StatusBarModulePulseItem(
                 moduleID: .antigravity,
                 title: title,
                 dotTone: .green,
-                summaryText: "PID \(pid)",
+                summaryText: summary,
                 summaryTone: .neutral,
                 monospaced: true,
                 isDimmed: false,
                 inlineAction: nil,
+                secondaryInlineAction: cliAction,
                 isDark: isDark
             )
         case .launching:
@@ -495,16 +717,31 @@ internal struct MenuBarPopoverContainerView: View {
                     helpText: l10n.cancelLaunchAntigravity,
                     isDisabled: false
                 ),
+                secondaryInlineAction: cliAction,
                 isDark: isDark
             )
         case .notRunning:
-            let launchDisabled = antigravity.isRunningDiagnostics || antigravity.isInstallingHomebrew
+            let dotTone: StatusBarPulseTone = if isCLIRunning {
+                .green
+            } else if isCLIGatingOrLaunching {
+                .accent
+            } else {
+                .neutral
+            }
+            let summaryText: String = if isCLIRunning {
+                l10n.menuBarAgyCLIRunning
+            } else if isCLIGatingOrLaunching {
+                l10n.menuBarAntigravityLaunching
+            } else {
+                l10n.menuBarAntigravityNotRunning
+            }
+            let summaryTone: StatusBarPulseTone = isCLIGatingOrLaunching ? .accent : .neutral
             return StatusBarModulePulseItem(
                 moduleID: .antigravity,
                 title: title,
-                dotTone: .neutral,
-                summaryText: l10n.menuBarAntigravityNotRunning,
-                summaryTone: .neutral,
+                dotTone: dotTone,
+                summaryText: summaryText,
+                summaryTone: summaryTone,
                 monospaced: false,
                 isDimmed: false,
                 inlineAction: StatusBarInlineAction(
@@ -512,6 +749,7 @@ internal struct MenuBarPopoverContainerView: View {
                     helpText: l10n.launchAntigravity,
                     isDisabled: launchDisabled
                 ),
+                secondaryInlineAction: cliAction,
                 isDark: isDark
             )
         }
@@ -666,6 +904,16 @@ internal struct MenuBarPopoverContentView: View, Equatable {
                 }
                 .animation(HimalayaMotion.standard(reduceMotion: reduceMotion), value: hasAlert)
 
+                // Zone 1.75 · Progressive-Disclosure Proxy Profile Quick-Switch (Only When >= 2 Profiles)
+                if let profileStrip = snapshot.profileStrip {
+                    StatusBarProfileStripView(
+                        data: profileStrip,
+                        onSelectProfile: actions.onSelectProfile
+                    )
+                    .equatable()
+                    .padding(.top, 10)
+                }
+
                 // Zone 2 · Single Quiet Sanctuary Modular Workbench Pulse List
                 StatusBarModulePulseCardView(
                     modules: snapshot.modules,
@@ -674,7 +922,7 @@ internal struct MenuBarPopoverContentView: View, Equatable {
                     onInlineAction: actions.onInlineAction
                 )
                 .equatable()
-                .padding(.top, 14)
+                .padding(.top, snapshot.profileStrip != nil ? 10 : 14)
 
                 // Zone 2.5 · Temporary Error Card (Only When Active)
                 if let error = snapshot.activeError {
@@ -810,6 +1058,63 @@ private struct StatusBarAlertBannerView: View, Equatable {
     private func triggerTap() {
         HimalayaHaptics.tap()
         onTap()
+    }
+}
+
+// MARK: - Zone 1.75: Progressive-Disclosure Proxy Profile Quick-Switch
+
+private struct StatusBarProfileStripView: View, Equatable {
+    let data: StatusBarProfileStripData
+    let onSelectProfile: @MainActor @Sendable (UUID) -> Void
+
+    nonisolated static func == (lhs: StatusBarProfileStripView, rhs: StatusBarProfileStripView) -> Bool {
+        lhs.data == rhs.data
+    }
+
+    var body: some View {
+        let options = data.options
+        let selectHandler = onSelectProfile
+
+        HStack(spacing: HimalayaSpacing.sm) {
+            Text(data.label)
+                .font(.system(size: 11.5, weight: .medium))
+                .foregroundStyle(HimalayaColor.textSecondary(data.isDark))
+                .lineLimit(1)
+                .fixedSize(horizontal: true, vertical: false)
+
+            HimalayaMenuButton(data.activeName) {
+                ForEach(options) { @Sendable option in
+                    StatusBarProfileMenuItemView(option: option, onSelect: selectHandler)
+                }
+            }
+            .help(data.helpText)
+            .accessibilityLabel(data.helpText)
+        }
+    }
+}
+
+private struct StatusBarProfileMenuItemView: View {
+    let option: StatusBarProfileOption
+    let onSelect: @MainActor @Sendable (UUID) -> Void
+
+    nonisolated init(
+        option: StatusBarProfileOption,
+        onSelect: @escaping @MainActor @Sendable (UUID) -> Void
+    ) {
+        self.option = option
+        self.onSelect = onSelect
+    }
+
+    var body: some View {
+        Button {
+            onSelect(option.id)
+        } label: {
+            if option.isSelected {
+                Label(option.name, systemImage: "checkmark")
+            } else {
+                Text(verbatim: option.name)
+            }
+        }
     }
 }
 
@@ -953,13 +1258,27 @@ private struct StatusBarModulePulseRowView: View, Equatable {
                     isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
                 }
 
-                // Right spine: uniform 28pt slot (either micro-action button or quiet navigation chevron)
-                if let action = item.inlineAction {
-                    StatusBarInlineActionButton(
-                        action: action,
-                        isDark: isDark,
-                        onTrigger: { onInlineAction(action.kind) }
-                    )
+                // Right spine: optional secondary micro-action + primary 28pt slot (or quiet navigation chevron)
+                if item.secondaryInlineAction != nil || item.inlineAction != nil {
+                    let isDual = item.secondaryInlineAction != nil && item.inlineAction != nil
+                    HStack(spacing: 2) {
+                        if let secondary = item.secondaryInlineAction {
+                            StatusBarInlineActionButton(
+                                action: secondary,
+                                isDark: isDark,
+                                compactHitWidth: isDual,
+                                onTrigger: { onInlineAction(secondary.kind) }
+                            )
+                        }
+                        if let action = item.inlineAction {
+                            StatusBarInlineActionButton(
+                                action: action,
+                                isDark: isDark,
+                                compactHitWidth: isDual,
+                                onTrigger: { onInlineAction(action.kind) }
+                            )
+                        }
+                    }
                 } else {
                     HimalayaIcon("chevron.right", size: 10)
                         .foregroundStyle(
@@ -1006,6 +1325,7 @@ private struct StatusBarModulePulseRowView: View, Equatable {
 private struct StatusBarInlineActionButton: View {
     let action: StatusBarInlineAction
     let isDark: Bool
+    var compactHitWidth: Bool = false
     let onTrigger: @MainActor @Sendable () -> Void
 
     @Environment(\.himalayaTheme) private var theme
@@ -1028,13 +1348,19 @@ private struct StatusBarInlineActionButton: View {
                     effectiveHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark),
                     effectiveHovered ? HimalayaColor.selectedNeutral(isDark) : HimalayaColor.hoverNeutral(isDark)
                 )
-            case .cancelProbeProxy, .cancelLaunchAntigravity:
+            case .copyProxyEnv:
+                return (
+                    "doc.on.doc",
+                    effectiveHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark),
+                    effectiveHovered ? HimalayaColor.selectedNeutral(isDark) : HimalayaColor.hoverNeutral(isDark)
+                )
+            case .cancelProbeProxy, .cancelLaunchAntigravity, .cancelLaunchAgyCLI:
                 return (
                     "xmark",
                     red,
                     red.opacity(effectiveHovered ? (isDark ? 0.24 : 0.16) : (isDark ? 0.15 : 0.10))
                 )
-            case .probeProxyConfirmed:
+            case .probeProxyConfirmed, .copyProxyEnvConfirmed:
                 return (
                     "checkmark",
                     green,
@@ -1046,6 +1372,12 @@ private struct StatusBarInlineActionButton: View {
                     theme.accent,
                     theme.accent.opacity(effectiveHovered ? (isDark ? 0.24 : 0.17) : (isDark ? 0.15 : 0.11))
                 )
+            case .launchAgyCLI:
+                return (
+                    "terminal",
+                    effectiveHovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textSecondary(isDark),
+                    effectiveHovered ? HimalayaColor.selectedNeutral(isDark) : HimalayaColor.hoverNeutral(isDark)
+                )
             }
         }()
 
@@ -1055,7 +1387,7 @@ private struct StatusBarInlineActionButton: View {
                 .frame(width: 28, height: 28)
                 .background(bgColor, in: shape)
                 .overlay(HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused))
-                .frame(width: 34, height: 44)
+                .frame(width: compactHitWidth ? 30 : 34, height: 44)
                 .contentShape(Rectangle())
         }
         .buttonStyle(HimalayaPressButtonStyle())

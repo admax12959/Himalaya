@@ -829,6 +829,16 @@ public final class UsageViewModel {
         }
     }
     public let enableIO: Bool
+    @ObservationIgnored public var onTodayEstimatedCostUpdated: (@MainActor (Double, Date) -> Void)?
+
+    public var todayEstimatedCostUSD: Double {
+        let now = overrideReferenceDate ?? Date()
+        let todayKey = UsageBudgetAlertMachine.dayKey(for: now)
+        let buckets = (precomputedRanges?.key == activeSnapshotKey ? precomputedRanges?.bundle.all.dailyBuckets : nil)
+            ?? snapshot.dailyBuckets
+        guard let todayBucket = buckets.last(where: { $0.dayKey == todayKey }) else { return 0 }
+        return Self.decimalToDouble(todayBucket.totalCostUSD)
+    }
 
     private struct PreparedCacheKey: Sendable, Equatable, Hashable { let turnsGeneration, catalogGeneration: UInt64 }
     private struct PrecomputedRangesCache: Sendable { let key: PreparedCacheKey; let bundle: UsageTimeRangeSnapshotBundle }
@@ -2993,6 +3003,7 @@ public final class UsageViewModel {
         let hasReqs = !overrideSnapshot.requests.isEmpty; if hasRequestsInWindow != hasReqs { hasRequestsInWindow = hasReqs }
         sortedModels = overrideSnapshot.sortedModels(by: sortKey); syncSidebarBadgeTone()
         syncOverrideRequestIndexes(from: overrideSnapshot, resetScroll: false); bumpRowDataRevision()
+        onTodayEstimatedCostUpdated?(todayEstimatedCostUSD, overrideReferenceDate ?? Date())
     }
 
     private var effectiveAppliedSearchQuery: String {
@@ -3027,6 +3038,7 @@ public final class UsageViewModel {
             commitFilteredRequestIndices(pre.indices, resetScroll: resetScroll, searchGeneration: nil)
         } else { refreshFilteredRequests(resetScroll: resetScroll) }
         bumpRowDataRevision()
+        onTodayEstimatedCostUpdated?(todayEstimatedCostUSD, overrideReferenceDate ?? Date())
     }
 
     private func syncOverrideRequestIndexes(from snapshot: UsageAggregateSnapshot, resetScroll: Bool) {

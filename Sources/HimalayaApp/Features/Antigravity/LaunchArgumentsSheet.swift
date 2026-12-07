@@ -4,326 +4,6 @@ import HimalayaDesign
 import HimalayaInfra
 import SwiftUI
 
-private enum LaunchParametersTab: String, CaseIterable, Sendable, Equatable, Hashable, Identifiable {
-    case routing
-    case runtime
-    case effectiveCommands
-
-    var id: String { rawValue }
-}
-
-private enum RoutingStrategyPreset: String, Sendable, Equatable {
-    case lanDirect
-    case proxyManaged
-
-    static let proxyManagedNoProxy = "localhost,127.0.0.1,::1"
-    static let lanDirectNormalizedRules: [String] = NoProxyMatcher(raw: ProxyConfig.defaultNoProxy)
-        .rules
-        .map { $0.lowercased() }
-    static let proxyManagedNormalizedRules: [String] = NoProxyMatcher(raw: proxyManagedNoProxy)
-        .rules
-        .map { $0.lowercased() }
-
-    var rawNoProxy: String {
-        switch self {
-        case .lanDirect:
-            return ProxyConfig.defaultNoProxy
-        case .proxyManaged:
-            return Self.proxyManagedNoProxy
-        }
-    }
-
-    static func detect(from rules: [String]) -> RoutingStrategyPreset? {
-        if rules.count == lanDirectNormalizedRules.count,
-           zip(rules, lanDirectNormalizedRules).allSatisfy({ $0.lowercased() == $1 })
-        {
-            return .lanDirect
-        }
-        if rules.count == proxyManagedNormalizedRules.count,
-           zip(rules, proxyManagedNormalizedRules).allSatisfy({ $0.lowercased() == $1 })
-        {
-            return .proxyManaged
-        }
-        return nil
-    }
-}
-
-private struct LaunchParametersDraft: Equatable, Sendable {
-    var selectedSourceAppPath: String?
-    var blockUDP: Bool
-    var noProxy: String
-    var customAgyPath: String
-    var agyTerminalApp: AgyTerminalPreference
-    var customAppArguments: [String]
-    var customEnvironment: [String: String]
-    var customAgyArgumentsText: String
-
-    init(from config: ProxyConfig) {
-        self.selectedSourceAppPath = config.selectedSourceAppPath
-        self.blockUDP = config.blockUDP
-        self.noProxy = config.noProxy
-        self.customAgyPath = config.launchOverrides.customAgyPath
-        self.agyTerminalApp = config.launchOverrides.agyTerminalApp
-        self.customAppArguments = config.launchOverrides.customAppArguments
-        self.customEnvironment = config.launchOverrides.customEnvironment
-        self.customAgyArgumentsText = config.launchOverrides.customAgyArguments.joined(separator: " ")
-    }
-
-    static var defaults: LaunchParametersDraft {
-        LaunchParametersDraft(
-            selectedSourceAppPath: nil,
-            blockUDP: true,
-            noProxy: ProxyConfig.defaultNoProxy,
-            customAgyPath: "",
-            agyTerminalApp: .systemDefault,
-            customAppArguments: [],
-            customEnvironment: [:],
-            customAgyArgumentsText: ""
-        )
-    }
-
-    init(
-        selectedSourceAppPath: String?,
-        blockUDP: Bool,
-        noProxy: String,
-        customAgyPath: String,
-        agyTerminalApp: AgyTerminalPreference,
-        customAppArguments: [String],
-        customEnvironment: [String: String],
-        customAgyArgumentsText: String
-    ) {
-        self.selectedSourceAppPath = selectedSourceAppPath
-        self.blockUDP = blockUDP
-        self.noProxy = noProxy
-        self.customAgyPath = customAgyPath
-        self.agyTerminalApp = agyTerminalApp
-        self.customAppArguments = customAppArguments
-        self.customEnvironment = customEnvironment
-        self.customAgyArgumentsText = customAgyArgumentsText
-    }
-
-    func parsedCLIArguments() -> [String] {
-        Self.splitCLIArguments(customAgyArgumentsText)
-    }
-
-    func toLaunchOverrides() -> AntigravityLaunchOverrides {
-        AntigravityLaunchOverrides(
-            customAppArguments: customAppArguments,
-            customEnvironment: customEnvironment,
-            customAgyPath: customAgyPath.trimmingCharacters(in: .whitespacesAndNewlines),
-            agyTerminalApp: agyTerminalApp,
-            customAgyArguments: parsedCLIArguments()
-        )
-    }
-
-    func materializedConfig(base: ProxyConfig) -> ProxyConfig {
-        var copy = base
-        copy.selectedSourceAppPath = selectedSourceAppPath
-        copy.blockUDP = blockUDP
-        copy.noProxy = noProxy.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? ProxyConfig.defaultNoProxy
-            : noProxy
-        copy.launchOverrides = toLaunchOverrides()
-        return copy
-    }
-
-    static func splitCLIArguments(_ raw: String) -> [String] {
-        var result: [String] = []
-        var current = ""
-        var quote: Character? = nil
-
-        for ch in raw {
-            if let activeQuote = quote {
-                if ch == activeQuote {
-                    quote = nil
-                } else {
-                    current.append(ch)
-                }
-            } else if ch == "\"" || ch == "'" {
-                quote = ch
-            } else if ch.isWhitespace {
-                if !current.isEmpty {
-                    result.append(current)
-                    current.removeAll(keepingCapacity: true)
-                }
-            } else {
-                current.append(ch)
-            }
-        }
-        if !current.isEmpty {
-            result.append(current)
-        }
-        return result
-    }
-}
-
-private struct BypassRuleChipItem: Identifiable, Equatable, Sendable {
-    let id: String
-    let rule: String
-    let isLoopback: Bool
-}
-
-private struct CustomEnvEntry: Identifiable, Equatable, Sendable {
-    let key: String
-    let value: String
-    var id: String { key }
-}
-
-private struct CustomFlagChipItem: Identifiable, Equatable, Sendable {
-    let flag: String
-    var id: String { flag }
-}
-
-private struct RouteSampleItem: Identifiable, Equatable, Sendable {
-    let host: String
-    var id: String { host }
-}
-
-private enum RouteVerdictTone: Equatable, Sendable {
-    case neutral
-    case direct
-    case warning
-    case proxied
-}
-
-private struct RouteWhisperPresentation: Equatable, Sendable {
-    let tone: RouteVerdictTone
-    let text: String
-}
-
-private enum NoProxyRuleValidator {
-    static let loopbackTokens: Set<String> = [
-        "localhost",
-        "127.0.0.1",
-        "::1",
-        "[::1]",
-        "[::1]/128",
-        "127.0.0.0/8"
-    ]
-
-    static let forbiddenCatchAllRules: Set<String> = [
-        "*",
-        "?",
-        "0.0.0.0/0",
-        "::/0",
-        "[::]/0",
-        "*.google",
-        ".google",
-        "google"
-    ]
-
-    /// Pure O(n) syntax & catch-all check for a single trimmed `NO_PROXY` token.
-    static func validateSingleTokenSyntax(_ token: String, l10n: L10n) -> String? {
-        guard !token.isEmpty else { return nil }
-        if token.unicodeScalars.contains(where: {
-            $0.properties.isWhitespace || $0 == "," || $0 == ";" || $0.value < 0x20 || $0.value == 0x7F
-        }) {
-            return l10n.agParamsRuleInvalidChars(token)
-        }
-        let lower = token.lowercased()
-        let nonWildcardBody = lower.filter { $0 != "*" && $0 != "?" && $0 != "." }
-        if forbiddenCatchAllRules.contains(lower)
-            || lower.contains("?")
-            || nonWildcardBody.isEmpty
-            || lower.hasSuffix("/0")
-        {
-            return l10n.agParamsRuleWildcardBlocked(token)
-        }
-        return nil
-    }
-
-    /// Validates an entire raw comma/semicolon-separated `NO_PROXY` string in a single linear pass.
-    static func validateRawSyntax(_ raw: String, l10n: L10n) -> String? {
-        if raw.unicodeScalars.contains(where: { ($0.value < 0x20 && $0 != "\t") || $0.value == 0x7F }) {
-            return l10n.agParamsRuleInvalidChars(raw.trimmingCharacters(in: .whitespacesAndNewlines))
-        }
-        for segment in raw.split(whereSeparator: { $0 == "," || $0 == ";" }) {
-            let trimmed = segment.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmed.isEmpty else { continue }
-            if let error = validateSingleTokenSyntax(trimmed, l10n: l10n) {
-                return error
-            }
-        }
-        return nil
-    }
-
-    /// Full fail-closed validation for newly added tokens (syntax + protected Google/Antigravity hosts).
-    static func validateAddedTokens(_ tokens: [String], l10n: L10n) -> String? {
-        for token in tokens {
-            if let syntaxError = validateSingleTokenSyntax(token, l10n: l10n) {
-                return syntaxError
-            }
-        }
-        let matcher = NoProxyMatcher(raw: tokens.joined(separator: ","))
-        if let violation = DirectOriginalEngine.firstProtectedNoProxyViolation(matcher: matcher) {
-            return l10n.agParamsOverrideValidationMessage(.protectedNoProxyHost(violation))
-        }
-        return nil
-    }
-}
-
-/// Immutable pre-compiled `NO_PROXY` snapshot built ONCE per `draft.noProxy` mutation
-/// so unrelated UI updates (tab switches, keystrokes in route probe / rule input / Tab 2)
-/// never reconstruct `NoProxyMatcher` or re-expand CIDR exclude lists.
-private struct NoProxyCompiledState: Equatable, Sendable {
-    let rawNoProxy: String
-    let isRawEmpty: Bool
-    let matcher: NoProxyMatcher
-    let chipItems: [BypassRuleChipItem]
-    let activePreset: RoutingStrategyPreset?
-    let excludeCount: Int
-    let syntaxError: String?
-    let protectedViolation: String?
-
-    var hasBlockingError: Bool {
-        syntaxError != nil || protectedViolation != nil
-    }
-
-    func errorMessage(l10n: L10n) -> String? {
-        if let syntaxError {
-            return syntaxError
-        }
-        if let protectedViolation {
-            return l10n.agParamsOverrideValidationMessage(.protectedNoProxyHost(protectedViolation))
-        }
-        return nil
-    }
-
-    static func compile(raw: String, proxyHost: String, l10n: L10n) -> NoProxyCompiledState {
-        let isRawEmpty = raw.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-        let effectiveRaw = isRawEmpty ? ProxyConfig.defaultNoProxy : raw
-        let matcher = NoProxyMatcher(raw: effectiveRaw)
-        let displayRules: [String] = isRawEmpty ? [] : matcher.rules
-        var occurrenceByLowerRule: [String: Int] = [:]
-        occurrenceByLowerRule.reserveCapacity(displayRules.count)
-        let chipItems: [BypassRuleChipItem] = displayRules.map { rule in
-            let lower = rule.lowercased()
-            let occurrence = occurrenceByLowerRule[lower, default: 0]
-            occurrenceByLowerRule[lower] = occurrence + 1
-            return BypassRuleChipItem(
-                id: "\(lower)#\(occurrence)",
-                rule: rule,
-                isLoopback: NoProxyRuleValidator.loopbackTokens.contains(lower)
-            )
-        }
-        let activePreset = RoutingStrategyPreset.detect(from: displayRules)
-        let excludeCount = matcher.hostResolverExcludePatterns(proxyHost: proxyHost).count
-        let syntaxError = NoProxyRuleValidator.validateRawSyntax(raw, l10n: l10n)
-        let protectedViolation = DirectOriginalEngine.firstProtectedNoProxyViolation(matcher: matcher)
-
-        return NoProxyCompiledState(
-            rawNoProxy: raw,
-            isRawEmpty: isRawEmpty,
-            matcher: matcher,
-            chipItems: chipItems,
-            activePreset: activePreset,
-            excludeCount: excludeCount,
-            syntaxError: syntaxError,
-            protectedViolation: protectedViolation
-        )
-    }
-}
-
 public struct LaunchArgumentsSheet: View {
     public let baseConfig: ProxyConfig
     public let discoveredApps: [DiscoveredApp]
@@ -350,39 +30,58 @@ public struct LaunchArgumentsSheet: View {
 
     private let initialDraft: LaunchParametersDraft
 
+    private init(
+        baseConfig: ProxyConfig,
+        discoveredApps: [DiscoveredApp],
+        discoveredAgyCLIPath: String?,
+        l10n: L10n,
+        onSave: (@MainActor (String?, Bool, String, AntigravityLaunchOverrides) -> Void)?,
+        onResetDefaults: (@MainActor () -> Void)?,
+        onClose: @escaping () -> Void
+    ) {
+        let initial = LaunchParametersDraft(from: baseConfig)
+        self.baseConfig = baseConfig
+        self.discoveredApps = discoveredApps
+        self.discoveredAgyCLIPath = discoveredAgyCLIPath
+        self.l10n = l10n
+        self.onSave = onSave
+        self.onResetDefaults = onResetDefaults
+        self.onClose = onClose
+        self.initialDraft = initial
+        self._draft = State(initialValue: initial)
+        self._rawNoProxyText = State(initialValue: baseConfig.noProxy)
+        self._compiledNoProxy = State(
+            initialValue: NoProxyCompiledState.compile(
+                raw: baseConfig.noProxy,
+                proxyHost: baseConfig.normalizedHost,
+                l10n: l10n
+            )
+        )
+    }
+
     public init(
         viewModel: AntigravityViewModel,
         l10n: L10n,
         onClose: @escaping () -> Void
     ) {
-        let cfg = viewModel.proxyHub.config
-        let initial = LaunchParametersDraft(from: cfg)
-        self.baseConfig = cfg
-        self.discoveredApps = viewModel.discoveredApps
-        self.discoveredAgyCLIPath = viewModel.discoveredAgyCLI?.path
-        self.l10n = l10n
-        self.onSave = { selectedAppPath, blockUDP, noProxy, overrides in
-            viewModel.applyAntigravityLaunchSettings(
-                selectedSourceAppPath: selectedAppPath,
-                blockUDP: blockUDP,
-                noProxy: noProxy,
-                launchOverrides: overrides,
-                l10n: l10n
-            )
-        }
-        self.onResetDefaults = {
-            viewModel.resetAntigravityLaunchDefaults(l10n: l10n)
-        }
-        self.onClose = onClose
-        self.initialDraft = initial
-        self._draft = State(initialValue: initial)
-        self._rawNoProxyText = State(initialValue: cfg.noProxy)
-        self._compiledNoProxy = State(
-            initialValue: NoProxyCompiledState.compile(
-                raw: cfg.noProxy,
-                proxyHost: cfg.normalizedHost,
-                l10n: l10n
-            )
+        self.init(
+            baseConfig: viewModel.proxyHub.config,
+            discoveredApps: viewModel.discoveredApps,
+            discoveredAgyCLIPath: viewModel.discoveredAgyCLI?.path,
+            l10n: l10n,
+            onSave: { selectedAppPath, blockUDP, noProxy, overrides in
+                viewModel.applyAntigravityLaunchSettings(
+                    selectedSourceAppPath: selectedAppPath,
+                    blockUDP: blockUDP,
+                    noProxy: noProxy,
+                    launchOverrides: overrides,
+                    l10n: l10n
+                )
+            },
+            onResetDefaults: {
+                viewModel.resetAntigravityLaunchDefaults(l10n: l10n)
+            },
+            onClose: onClose
         )
     }
 
@@ -393,30 +92,21 @@ public struct LaunchArgumentsSheet: View {
         l10n: L10n,
         onClose: @escaping () -> Void
     ) {
-        let initial = LaunchParametersDraft(from: config)
-        self.baseConfig = config
-        self.discoveredApps = [
-            DiscoveredApp(
-                name: "Antigravity",
-                path: sourceAppPath,
-                bundleIdentifier: "com.google.antigravity",
-                version: nil
-            )
-        ]
-        self.discoveredAgyCLIPath = agyCLIPath
-        self.l10n = l10n
-        self.onSave = nil
-        self.onResetDefaults = nil
-        self.onClose = onClose
-        self.initialDraft = initial
-        self._draft = State(initialValue: initial)
-        self._rawNoProxyText = State(initialValue: config.noProxy)
-        self._compiledNoProxy = State(
-            initialValue: NoProxyCompiledState.compile(
-                raw: config.noProxy,
-                proxyHost: config.normalizedHost,
-                l10n: l10n
-            )
+        self.init(
+            baseConfig: config,
+            discoveredApps: [
+                DiscoveredApp(
+                    name: "Antigravity",
+                    path: sourceAppPath,
+                    bundleIdentifier: "com.google.antigravity",
+                    version: nil
+                )
+            ],
+            discoveredAgyCLIPath: agyCLIPath,
+            l10n: l10n,
+            onSave: nil,
+            onResetDefaults: nil,
+            onClose: onClose
         )
     }
 
@@ -567,7 +257,6 @@ public struct LaunchArgumentsSheet: View {
         let noProxyErrorMessage = compiledNoProxy.errorMessage(l10n: l10n)
 
         VStack(alignment: .leading, spacing: 28) {
-            // 1. Two-Way Sculptural Strategy Selector (Equatable isolation)
             RoutingModeSelectorView(
                 activePreset: compiledNoProxy.activePreset,
                 isEditable: isEditable,
@@ -580,7 +269,7 @@ public struct LaunchArgumentsSheet: View {
             )
             .equatable()
 
-            // 2. Open Floating Bypass Rules (NO_PROXY) — Zero Inner Card Border
+            // Open Floating Bypass Rules (NO_PROXY) — Zero Inner Card Border
             VStack(alignment: .leading, spacing: 14) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {
                     Text(l10n.agParamsBypassListLabel)
@@ -680,7 +369,6 @@ public struct LaunchArgumentsSheet: View {
                 }
             }
 
-            // 3. Single Atmospheric Live Route Whisper (Strictly isolated O(1) keystrokes)
             LiveRouteWhisperView(
                 matcher: compiledNoProxy.matcher,
                 proxyHost: baseConfig.normalizedHost,
@@ -716,15 +404,10 @@ public struct LaunchArgumentsSheet: View {
             ?? discoveredApps.first?.path
             ?? l10n.agParamsAutoDetect
         let cliPlaceholder: String = discoveredAgyCLIPath ?? l10n.agParamsCliPathPlaceholder
-        let cliPathIssue = firstCLIPathIssue(in: overrideIssues)
-        let appFlagIssue = firstAppFlagIssue(in: overrideIssues)
-        let cliArgIssue = firstCLIArgIssue(in: overrideIssues)
-        let envIssue = firstEnvIssue(in: overrideIssues)
+        let issueSummary = LaunchOverrideIssueSummary(issues: overrideIssues)
         let sheetL10n = l10n
         let apps = discoveredApps
-
-        let hasAdvancedError = appFlagIssue != nil || cliArgIssue != nil || envIssue != nil
-        let advancedExpanded = isAdvancedOverridesExpanded || hasAdvancedError
+        let advancedExpanded = isAdvancedOverridesExpanded || issueSummary.hasAdvancedError
         let configuredOverridesCount = draft.customAppArguments.count
             + draft.parsedCLIArguments().count
             + draft.customEnvironment.count
@@ -741,7 +424,7 @@ public struct LaunchArgumentsSheet: View {
                             onSelectAppPath(nil)
                         }
                         ForEach(apps) { @Sendable app in
-                            AppPathMenuOption(path: app.path, onSelect: onSelectAppPath)
+                            LaunchMenuOption(value: Optional(app.path), title: app.path, onSelect: onSelectAppPath)
                         }
                     }
                     .frame(maxWidth: 320)
@@ -752,8 +435,8 @@ public struct LaunchArgumentsSheet: View {
                 LabeledRow(l10n.agParamsCliTerminalLabel) {
                     HimalayaMenuButton(sheetL10n.agParamsTerminalName(draft.agyTerminalApp)) {
                         ForEach(AgyTerminalPreference.allCases) { @Sendable pref in
-                            TerminalPreferenceMenuOption(
-                                preference: pref,
+                            LaunchMenuOption(
+                                value: pref,
                                 title: sheetL10n.agParamsTerminalName(pref),
                                 onSelect: onSelectTerminal
                             )
@@ -768,12 +451,12 @@ public struct LaunchArgumentsSheet: View {
                     LabeledRow(l10n.agParamsCliPathLabel) {
                         TextField(cliPlaceholder, text: $draft.customAgyPath)
                             .font(.system(size: 12, design: .monospaced))
-                            .himalayaInputChrome(isError: cliPathIssue != nil)
+                            .himalayaInputChrome(isError: issueSummary.cliPath != nil)
                             .frame(maxWidth: 320)
                             .accessibilityLabel(l10n.agParamsCliPathLabel)
                     }
 
-                    if let cliPathIssue {
+                    if let cliPathIssue = issueSummary.cliPath {
                         Text(l10n.agParamsOverrideValidationMessage(cliPathIssue))
                             .font(.system(size: 11.5))
                             .foregroundStyle(HimalayaColor.statusRed(isDark))
@@ -790,7 +473,7 @@ public struct LaunchArgumentsSheet: View {
                     badgeText: configuredOverridesCount > 0
                         ? l10n.agParamsAdvancedOverridesCount(configuredOverridesCount)
                         : nil,
-                    hasIssue: hasAdvancedError,
+                    hasIssue: issueSummary.hasAdvancedError,
                     isExpanded: advancedExpanded,
                     isDark: isDark,
                     increasedContrast: increasedContrast
@@ -806,9 +489,9 @@ public struct LaunchArgumentsSheet: View {
                         customAppArguments: $draft.customAppArguments,
                         customAgyArgumentsText: $draft.customAgyArgumentsText,
                         customEnvironment: $draft.customEnvironment,
-                        appFlagIssue: appFlagIssue,
-                        cliArgIssue: cliArgIssue,
-                        envIssue: envIssue,
+                        appFlagIssue: issueSummary.appFlag,
+                        cliArgIssue: issueSummary.cliArg,
+                        envIssue: issueSummary.env,
                         resetToken: ruleInputResetToken,
                         l10n: l10n,
                         isDark: isDark,
@@ -833,7 +516,12 @@ public struct LaunchArgumentsSheet: View {
             ?? discoveredApps.first?.path
             ?? "/Applications/Antigravity.app"
         let execPath = resolvedExecPaths[displayAppPath] ?? "\(displayAppPath)/Contents/MacOS/Antigravity"
-        let preview = buildEffectiveCommandPreview(for: previewConfig, execPath: execPath)
+        let preview = EffectiveCommandPreviewBuilder.build(
+            for: previewConfig,
+            execPath: execPath,
+            discoveredAgyCLIPath: discoveredAgyCLIPath,
+            l10n: l10n
+        )
 
         VStack(alignment: .leading, spacing: 22) {
             switch preview {
@@ -890,7 +578,7 @@ public struct LaunchArgumentsSheet: View {
             guard resolvedExecPaths[displayAppPath] == nil else { return }
             let targetPath = displayAppPath
             let resolved = await Task.detached(priority: .utility) {
-                Self.resolveExecutablePathOffMain(for: targetPath)
+                EffectiveCommandPreviewBuilder.resolveExecutablePathOffMain(for: targetPath)
             }.value
             guard !Task.isCancelled else { return }
             resolvedExecPaths[targetPath] = resolved
@@ -902,6 +590,17 @@ public struct LaunchArgumentsSheet: View {
     private func cancelRawNoProxyDebounce() {
         rawNoProxyDebounceTask?.cancel()
         rawNoProxyDebounceTask = nil
+    }
+
+    private func evaluateCurrentNoProxyState(onlyIfRawMode: Bool) -> NoProxyCompiledState {
+        let shouldRecompile = (!onlyIfRawMode || noProxyEditorMachine.isRawMode)
+            && rawNoProxyText != compiledNoProxy.rawNoProxy
+        guard shouldRecompile else { return compiledNoProxy }
+        return NoProxyCompiledState.compile(
+            raw: rawNoProxyText,
+            proxyHost: baseConfig.normalizedHost,
+            l10n: l10n
+        )
     }
 
     private func applyNoProxyEditorEffects(
@@ -939,7 +638,9 @@ public struct LaunchArgumentsSheet: View {
                 }
 
             case .normalizeAndCommitToChips:
-                let tokens = deduplicatedTokens(from: compiledNoProxy.isRawEmpty ? [] : compiledNoProxy.matcher.rules)
+                let tokens = NoProxyRuleValidator.deduplicatedTokens(
+                    from: compiledNoProxy.isRawEmpty ? [] : compiledNoProxy.matcher.rules
+                )
                 let normalized = tokens.joined(separator: ",")
                 if normalized != draft.noProxy {
                     draft.noProxy = normalized
@@ -979,16 +680,7 @@ public struct LaunchArgumentsSheet: View {
     ) {
         // Synchronously evaluate raw NO_PROXY edits before saving so no valid edit is dropped
         // and no invalid raw text can slip past the fail-closed gate during the 150ms debounce window.
-        let effectiveCompiled: NoProxyCompiledState
-        if noProxyEditorMachine.isRawMode && rawNoProxyText != compiledNoProxy.rawNoProxy {
-            effectiveCompiled = NoProxyCompiledState.compile(
-                raw: rawNoProxyText,
-                proxyHost: baseConfig.normalizedHost,
-                l10n: l10n
-            )
-        } else {
-            effectiveCompiled = compiledNoProxy
-        }
+        let effectiveCompiled = evaluateCurrentNoProxyState(onlyIfRawMode: true)
         let hasBlockingAfterFlush = effectiveCompiled.hasBlockingError || !draft.toLaunchOverrides().validationIssues().isEmpty
         applyNoProxyEditorEffects(
             noProxyEditorMachine.transition(.saveRequested(hasBlockingErrorAfterFlush: hasBlockingAfterFlush)),
@@ -1035,16 +727,7 @@ public struct LaunchArgumentsSheet: View {
     }
 
     private func finishRawNoProxyEditing() {
-        let effectiveCompiled: NoProxyCompiledState
-        if rawNoProxyText != compiledNoProxy.rawNoProxy {
-            effectiveCompiled = NoProxyCompiledState.compile(
-                raw: rawNoProxyText,
-                proxyHost: baseConfig.normalizedHost,
-                l10n: l10n
-            )
-        } else {
-            effectiveCompiled = compiledNoProxy
-        }
+        let effectiveCompiled = evaluateCurrentNoProxyState(onlyIfRawMode: false)
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
             applyNoProxyEditorEffects(
                 noProxyEditorMachine.transition(
@@ -1073,256 +756,16 @@ public struct LaunchArgumentsSheet: View {
             return err
         }
 
-        var existing = compiledNoProxy.chipItems.map(\.rule)
-        var seenLower = Set(existing.map { $0.lowercased() })
-        for token in rawTokens {
-            if seenLower.insert(token.lowercased()).inserted {
-                existing.append(token)
-            }
-        }
-
+        let merged = NoProxyRuleValidator.deduplicatedTokens(
+            from: compiledNoProxy.chipItems.map(\.rule) + rawTokens
+        )
         HimalayaHaptics.tap()
-        let updated = existing.joined(separator: ",")
+        let updated = merged.joined(separator: ",")
         withAnimation(HimalayaMotion.fast(reduceMotion: reduceMotion)) {
             draft.noProxy = updated
             updateCompiledNoProxy(updated, syncRawText: true)
         }
         return nil
-    }
-
-    private func deduplicatedTokens(from rules: [String]) -> [String] {
-        var result: [String] = []
-        result.reserveCapacity(rules.count)
-        var seenLower = Set<String>()
-        for token in rules {
-            if seenLower.insert(token.lowercased()).inserted {
-                result.append(token)
-            }
-        }
-        return result
-    }
-
-    private func firstCLIPathIssue(in issues: [AntigravityLaunchOverrideValidationError]) -> AntigravityLaunchOverrideValidationError? {
-        issues.first {
-            if case .invalidCustomAgyPath = $0 { return true }
-            return false
-        }
-    }
-
-    private func firstAppFlagIssue(in issues: [AntigravityLaunchOverrideValidationError]) -> AntigravityLaunchOverrideValidationError? {
-        issues.first {
-            switch $0 {
-            case .protectedAppFlag, .invalidAppArgument: return true
-            default: return false
-            }
-        }
-    }
-
-    private func firstCLIArgIssue(in issues: [AntigravityLaunchOverrideValidationError]) -> AntigravityLaunchOverrideValidationError? {
-        issues.first {
-            if case .invalidAgyArgument = $0 { return true }
-            return false
-        }
-    }
-
-    private func firstEnvIssue(in issues: [AntigravityLaunchOverrideValidationError]) -> AntigravityLaunchOverrideValidationError? {
-        issues.first {
-            switch $0 {
-            case .protectedEnvironmentKey, .invalidEnvironmentKey, .invalidEnvironmentValue: return true
-            default: return false
-            }
-        }
-    }
-
-    private struct EffectiveCommandPayload {
-        let appCommand: String
-        let cliCommand: String
-    }
-
-    private enum EffectiveCommandPreviewState {
-        case ready(EffectiveCommandPayload)
-        case failed(String)
-    }
-
-    private func buildEffectiveCommandPreview(
-        for config: ProxyConfig,
-        execPath: String
-    ) -> EffectiveCommandPreviewState {
-        do {
-            let params = try DirectOriginalEngine.buildLaunchParameters(config: config)
-            let quotedExec = AgyCLILauncher.shellQuote(execPath)
-            let quotedArgs = params.arguments.map(AgyCLILauncher.shellQuote)
-            let argvText = ([quotedExec] + quotedArgs).joined(separator: " \\\n  ")
-
-            let sortedEnv = params.environment.sorted { lhs, rhs in
-                let ci = lhs.key.localizedCaseInsensitiveCompare(rhs.key)
-                if ci != .orderedSame { return ci == .orderedAscending }
-                return lhs.key < rhs.key
-            }
-            let envLines = sortedEnv.map { "\($0.key)=\(AgyCLILauncher.shellQuote($0.value))" }
-            let unsetKeys: [String] = switch config.routingMode {
-            case .direct:
-                DirectOriginalEngine.managedProxyEnvironmentKeys
-            case .externalProxy:
-                config.supportsHTTPProxy ? [] : DirectOriginalEngine.httpOnlyProxyEnvironmentKeys
-            }
-            let envPrefixItems = unsetKeys.map { "-u \($0)" } + envLines
-            let appCommand: String = if envPrefixItems.isEmpty {
-                argvText
-            } else {
-                "env \\\n  \(envPrefixItems.joined(separator: " \\\n  ")) \\\n  \(argvText)"
-            }
-
-            let cliExec = (try? AgyCLILauncher.resolveEffectiveExecutablePath(
-                discoveredPath: discoveredAgyCLIPath,
-                config: config
-            )) ?? "agy"
-            let agyPlan = try AgyCLILauncher.buildLaunchPlan(
-                executablePath: cliExec,
-                config: config
-            )
-
-            return .ready(
-                EffectiveCommandPayload(
-                    appCommand: appCommand,
-                    cliCommand: agyPlan.shellCommand
-                )
-            )
-        } catch let overrideError as AntigravityLaunchOverrideValidationError {
-            return .failed(l10n.agParamsOverrideValidationMessage(overrideError))
-        } catch {
-            return .failed(error.localizedDescription)
-        }
-    }
-
-    private nonisolated static func resolveExecutablePathOffMain(for appPath: String) -> String {
-        let appURL = URL(fileURLWithPath: appPath, isDirectory: true)
-        if let execURL = Bundle(url: appURL)?.executableURL {
-            return execURL.standardizedFileURL.path
-        }
-        return "\(appPath)/Contents/MacOS/Antigravity"
-    }
-}
-
-// MARK: - Spatial Flow Layout (Pure, Cached, Deterministic, Finite/Overflow-Guarded)
-
-private struct SpatialFlowLayoutCache: Sendable {
-    var measuredSizes: [CGSize] = []
-}
-
-private struct SpatialFlowLayout: Layout, Sendable {
-    let horizontalSpacing: CGFloat
-    let verticalSpacing: CGFloat
-
-    nonisolated init(horizontalSpacing: CGFloat = 8, verticalSpacing: CGFloat = 8) {
-        self.horizontalSpacing = max(0, horizontalSpacing.isFinite ? horizontalSpacing : 8)
-        self.verticalSpacing = max(0, verticalSpacing.isFinite ? verticalSpacing : 8)
-    }
-
-    nonisolated func makeCache(subviews: Subviews) -> SpatialFlowLayoutCache {
-        SpatialFlowLayoutCache(
-            measuredSizes: subviews.map { Self.sanitizeRawSize($0.sizeThatFits(.unspecified)) }
-        )
-    }
-
-    nonisolated func updateCache(_ cache: inout SpatialFlowLayoutCache, subviews: Subviews) {
-        cache.measuredSizes = subviews.map { Self.sanitizeRawSize($0.sizeThatFits(.unspecified)) }
-    }
-
-    nonisolated private static func sanitizeWidth(_ width: CGFloat?) -> CGFloat? {
-        guard let width, width.isFinite, width > 0 else { return nil }
-        return width
-    }
-
-    nonisolated private static func sanitizeRawSize(_ raw: CGSize) -> CGSize {
-        CGSize(
-            width: raw.width.isFinite ? max(0, raw.width) : 0,
-            height: raw.height.isFinite ? max(0, raw.height) : 0
-        )
-    }
-
-    nonisolated private static func clampedSize(_ raw: CGSize, maxWidth: CGFloat?) -> CGSize {
-        if let maxWidth {
-            return CGSize(width: min(raw.width, maxWidth), height: raw.height)
-        }
-        return raw
-    }
-
-    nonisolated func sizeThatFits(
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout SpatialFlowLayoutCache
-    ) -> CGSize {
-        guard !subviews.isEmpty else {
-            return CGSize(width: Self.sanitizeWidth(proposal.width) ?? 0, height: 0)
-        }
-
-        if cache.measuredSizes.count != subviews.count {
-            updateCache(&cache, subviews: subviews)
-        }
-
-        let boundedWidth = Self.sanitizeWidth(proposal.width)
-        let wrapLimit = boundedWidth ?? .infinity
-        var currentX: CGFloat = 0
-        var currentY: CGFloat = 0
-        var rowHeight: CGFloat = 0
-        var maxRowWidth: CGFloat = 0
-
-        for rawSize in cache.measuredSizes {
-            let size = Self.clampedSize(rawSize, maxWidth: boundedWidth)
-            if currentX > 0 && currentX + size.width > wrapLimit {
-                currentY += rowHeight + verticalSpacing
-                currentX = 0
-                rowHeight = 0
-            }
-            rowHeight = max(rowHeight, size.height)
-            currentX += size.width + horizontalSpacing
-            maxRowWidth = max(maxRowWidth, currentX - horizontalSpacing)
-        }
-
-        let totalHeight = currentY + rowHeight
-        return CGSize(
-            width: boundedWidth ?? maxRowWidth,
-            height: totalHeight.isFinite ? max(0, totalHeight) : 0
-        )
-    }
-
-    nonisolated func placeSubviews(
-        in bounds: CGRect,
-        proposal: ProposedViewSize,
-        subviews: Subviews,
-        cache: inout SpatialFlowLayoutCache
-    ) {
-        guard !subviews.isEmpty,
-              bounds.minX.isFinite,
-              bounds.minY.isFinite
-        else { return }
-
-        if cache.measuredSizes.count != subviews.count {
-            updateCache(&cache, subviews: subviews)
-        }
-
-        let boundedWidth = Self.sanitizeWidth(bounds.width)
-        let maxX = boundedWidth.map { bounds.minX + $0 } ?? .infinity
-        var currentX = bounds.minX
-        var currentY = bounds.minY
-        var rowHeight: CGFloat = 0
-
-        for (index, subview) in subviews.enumerated() {
-            let size = Self.clampedSize(cache.measuredSizes[index], maxWidth: boundedWidth)
-            if currentX > bounds.minX && currentX + size.width > maxX {
-                currentY += rowHeight + verticalSpacing
-                currentX = bounds.minX
-                rowHeight = 0
-            }
-            subview.place(
-                at: CGPoint(x: currentX, y: currentY),
-                anchor: .topLeading,
-                proposal: ProposedViewSize(width: size.width, height: size.height)
-            )
-            rowHeight = max(rowHeight, size.height)
-            currentX += size.width + horizontalSpacing
-        }
     }
 }
 
@@ -1334,7 +777,7 @@ private struct RoutingModeSelectorView: View, Equatable {
     let l10n: L10n
     let isDark: Bool
     let increasedContrast: Bool
-    let onSelectPreset: @MainActor (RoutingStrategyPreset) -> Void
+    let onSelectPreset: @MainActor @Sendable (RoutingStrategyPreset) -> Void
 
     nonisolated static func == (lhs: RoutingModeSelectorView, rhs: RoutingModeSelectorView) -> Bool {
         lhs.activePreset == rhs.activePreset
@@ -1345,6 +788,7 @@ private struct RoutingModeSelectorView: View, Equatable {
     }
 
     var body: some View {
+        let selectPreset = onSelectPreset
         HStack(spacing: 14) {
             SpatialStrategyModeCard(
                 title: l10n.agParamsStrategyLanTitle,
@@ -1354,7 +798,7 @@ private struct RoutingModeSelectorView: View, Equatable {
                 isDark: isDark,
                 increasedContrast: increasedContrast
             ) {
-                onSelectPreset(.lanDirect)
+                selectPreset(.lanDirect)
             }
 
             SpatialStrategyModeCard(
@@ -1365,14 +809,14 @@ private struct RoutingModeSelectorView: View, Equatable {
                 isDark: isDark,
                 increasedContrast: increasedContrast
             ) {
-                onSelectPreset(.proxyManaged)
+                selectPreset(.proxyManaged)
             }
         }
     }
 }
 
 private struct BypassRulesCloudView: View, Equatable {
-    /// Hard inline render cap so pasting 100+ or 1,000+ rules never stalls `SpatialFlowLayout`.
+    /// Hard inline render cap so pasting 100+ or 1,000+ rules never stalls `HimalayaFlowLayout`.
     static let maxInlineVisibleChips = 48
 
     let chipItems: [BypassRuleChipItem]
@@ -1381,8 +825,8 @@ private struct BypassRulesCloudView: View, Equatable {
     let isDark: Bool
     let increasedContrast: Bool
     let onRemoveByID: @MainActor @Sendable (String) -> Void
-    let onRestoreDefaults: @MainActor () -> Void
-    let onOpenRawText: @MainActor () -> Void
+    let onRestoreDefaults: @MainActor @Sendable () -> Void
+    let onOpenRawText: @MainActor @Sendable () -> Void
 
     nonisolated static func == (lhs: BypassRulesCloudView, rhs: BypassRulesCloudView) -> Bool {
         lhs.chipItems == rhs.chipItems
@@ -1419,7 +863,7 @@ private struct BypassRulesCloudView: View, Equatable {
             let dark = isDark
             let contrast = increasedContrast
 
-            SpatialFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
+            HimalayaFlowLayout(horizontalSpacing: 8, verticalSpacing: 8) {
                 ForEach(visibleItems) { @Sendable item in
                     BypassRuleTokenChip(
                         rule: item.rule,
@@ -1507,9 +951,10 @@ private struct RuleInputRowView: View {
                 QuietTextActionButton(
                     title: addLabel,
                     isAccent: !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
-                    isDark: isDark,
-                    action: submit
-                )
+                    isDark: isDark
+                ) {
+                    submit()
+                }
             }
 
             Text(verbatim: activeError ?? " ")
@@ -1521,9 +966,7 @@ private struct RuleInputRowView: View {
                 .accessibilityHidden(!hasError)
         }
         .onChange(of: text) { _, _ in
-            if localError != nil {
-                localError = nil
-            }
+            if localError != nil { localError = nil }
         }
         .onChange(of: resetToken) { _, _ in
             text = ""
@@ -1560,7 +1003,7 @@ private struct LiveRouteWhisperView: View {
     let l10n: L10n
     let isDark: Bool
     let increasedContrast: Bool
-    let onJumpToCommands: () -> Void
+    let onJumpToCommands: @MainActor @Sendable () -> Void
 
     @State private var probeHostInput: String = "nas.local"
     @FocusState private var isFocused: Bool
@@ -1576,16 +1019,11 @@ private struct LiveRouteWhisperView: View {
         let verdict = evaluateVerdict()
         let activeSample = probeHostInput.trimmingCharacters(in: .whitespacesAndNewlines)
         let barShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let barFill = HimalayaColor.cardSurface(isDark)
         let dotColor: Color = switch verdict.tone {
-        case .neutral:
-            HimalayaColor.textTertiary(isDark)
-        case .direct:
-            HimalayaColor.statusGreen(isDark)
-        case .warning:
-            HimalayaColor.statusAmber(isDark)
-        case .proxied:
-            theme.accent
+        case .neutral: HimalayaColor.textTertiary(isDark)
+        case .direct: HimalayaColor.statusGreen(isDark)
+        case .warning: HimalayaColor.statusAmber(isDark)
+        case .proxied: theme.accent
         }
         let onSelectSample: @MainActor @Sendable (String) -> Void = { host in
             HimalayaHaptics.tap()
@@ -1625,7 +1063,7 @@ private struct LiveRouteWhisperView: View {
             }
             .padding(.horizontal, 16)
             .frame(height: 44)
-            .background(barFill, in: barShape)
+            .background(HimalayaColor.cardSurface(isDark), in: barShape)
             .overlay(
                 ZStack {
                     barShape.strokeBorder(
@@ -1639,7 +1077,7 @@ private struct LiveRouteWhisperView: View {
             )
 
             HStack(alignment: .top, spacing: 10) {
-                SpatialFlowLayout(horizontalSpacing: 10, verticalSpacing: 4) {
+                HimalayaFlowLayout(horizontalSpacing: 10, verticalSpacing: 4) {
                     ForEach(Self.sampleProbeHosts) { @Sendable sample in
                         RouteSampleLinkButton(
                             host: sample.host,
@@ -1669,32 +1107,19 @@ private struct LiveRouteWhisperView: View {
         guard !trimmedHost.isEmpty else {
             return RouteWhisperPresentation(tone: .neutral, text: l10n.agParamsProbeEmptyPrompt)
         }
-
         if isDirectMode {
             return RouteWhisperPresentation(tone: .direct, text: l10n.agParamsProbeDirectMode)
         }
-
         guard let verdict = matcher.evaluateRoute(host: trimmedHost, proxyHost: proxyHost) else {
             return RouteWhisperPresentation(tone: .neutral, text: l10n.agParamsProbeEmptyPrompt)
         }
-
         if verdict.isDirect {
             if let excludePattern = verdict.matchedResolverExcludePattern {
-                return RouteWhisperPresentation(
-                    tone: .direct,
-                    text: l10n.agParamsProbeDirectExcluded(excludePattern)
-                )
+                return RouteWhisperPresentation(tone: .direct, text: l10n.agParamsProbeDirectExcluded(excludePattern))
             }
-            return RouteWhisperPresentation(
-                tone: .warning,
-                text: l10n.agParamsProbeDirectUnexcluded
-            )
+            return RouteWhisperPresentation(tone: .warning, text: l10n.agParamsProbeDirectUnexcluded)
         }
-
-        return RouteWhisperPresentation(
-            tone: .proxied,
-            text: l10n.agParamsProbeProxied(socksPort)
-        )
+        return RouteWhisperPresentation(tone: .proxied, text: l10n.agParamsProbeProxied(socksPort))
     }
 }
 
@@ -1713,7 +1138,6 @@ private struct CopyableCommandBlockView: View {
 
     var body: some View {
         let codeShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let tonalFill = HimalayaColor.cardSurface(isDark)
 
         VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
@@ -1743,7 +1167,7 @@ private struct CopyableCommandBlockView: View {
                     .padding(16)
                     .frame(maxWidth: .infinity, alignment: .leading)
             }
-            .background(tonalFill, in: codeShape)
+            .background(HimalayaColor.cardSurface(isDark), in: codeShape)
             .overlay(
                 codeShape.strokeBorder(
                     HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),
@@ -2022,7 +1446,6 @@ private struct AdvancedOverridesSection: View {
 
 private struct SpatialStrategyModeCard: View {
     @Environment(\.himalayaTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let title: String
     let caption: String
@@ -2030,26 +1453,35 @@ private struct SpatialStrategyModeCard: View {
     let isDisabled: Bool
     let isDark: Bool
     let increasedContrast: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
+    let action: @MainActor @Sendable () -> Void
 
     var body: some View {
-        let cardShape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let effectiveHovered = isHovered && !isDisabled
-        let inactiveFill = effectiveHovered
-            ? HimalayaColor.controlSurfaceHover(isDark)
-            : HimalayaColor.cardSurface(isDark)
-        let activeBaseFill = theme.accent.opacity(isDark ? 0.14 : 0.08)
-        let borderColor: Color = if isActive {
-            theme.accent.opacity(increasedContrast ? 0.72 : 0.45)
-        } else {
-            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
-        }
+        let title = title
+        let caption = caption
+        let isActive = isActive
+        let isDark = isDark
+        let increasedContrast = increasedContrast
+        let accent = theme.accent
+        let activeBaseFill = accent.opacity(isDark ? 0.14 : 0.08)
+        let borderColor: Color = isActive
+            ? accent.opacity(increasedContrast ? 0.72 : 0.45)
+            : HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
 
-        Button(action: action) {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: 12, style: .continuous),
+            horizontalPadding: 16,
+            verticalPadding: 14,
+            fillWidth: true,
+            alignment: .leading,
+            haptic: .none,
+            isSelected: isActive,
+            isDisabled: isDisabled,
+            background: { hovered in
+                isActive ? activeBaseFill : (hovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.cardSurface(isDark))
+            },
+            border: { _ in borderColor },
+            action: action
+        ) { _ in
             VStack(alignment: .leading, spacing: 6) {
                 HStack(alignment: .center, spacing: 8) {
                     Text(title)
@@ -2060,7 +1492,7 @@ private struct SpatialStrategyModeCard: View {
                     Spacer(minLength: 6)
 
                     Circle()
-                        .fill(isActive ? theme.accent : Color.clear)
+                        .fill(isActive ? accent : Color.clear)
                         .frame(width: 7, height: 7)
                         .accessibilityHidden(true)
                 }
@@ -2071,31 +1503,6 @@ private struct SpatialStrategyModeCard: View {
                     .lineLimit(2)
                     .fixedSize(horizontal: false, vertical: true)
             }
-            .padding(.horizontal, 16)
-            .padding(.vertical, 14)
-            .frame(maxWidth: .infinity, alignment: .leading)
-            .background(isActive ? activeBaseFill : inactiveFill, in: cardShape)
-            .overlay(
-                ZStack {
-                    cardShape.strokeBorder(borderColor, lineWidth: 1)
-                    HimalayaFocusRing(shape: cardShape, isVisible: isKeyboardFocused)
-                }
-            )
-            .contentShape(cardShape)
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .disabled(isDisabled)
-        .opacity(isDisabled ? HimalayaOpacity.disabled : 1.0)
-        .accessibilityAddTraits(isActive ? .isSelected : [])
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isActive)
-        .onHover { hovering in
-            isHovered = hovering && !isDisabled
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
@@ -2138,21 +1545,13 @@ private struct BypassRuleTokenChip: View {
     var body: some View {
         let capsule = Capsule(style: .circular)
         let fill: Color = if isLoopback {
-            isHovered
-                ? HimalayaColor.controlSurfaceHover(isDark)
-                : HimalayaColor.controlSurface(isDark)
+            isHovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark)
         } else {
-            theme.accent.opacity(
-                isDark
-                    ? (isHovered ? 0.19 : 0.13)
-                    : (isHovered ? 0.14 : 0.09)
-            )
+            theme.accent.opacity(isDark ? (isHovered ? 0.19 : 0.13) : (isHovered ? 0.14 : 0.09))
         }
-        let borderColor: Color = if isLoopback {
-            HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
-        } else {
-            theme.accent.opacity(increasedContrast ? 0.50 : 0.24)
-        }
+        let borderColor: Color = isLoopback
+            ? HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast)
+            : theme.accent.opacity(increasedContrast ? 0.50 : 0.24)
 
         HStack(spacing: 6) {
             Text(verbatim: rule)
@@ -2162,9 +1561,7 @@ private struct BypassRuleTokenChip: View {
                 .truncationMode(.middle)
 
             if isEditable {
-                Button {
-                    onRemove()
-                } label: {
+                Button(action: onRemove) {
                     HimalayaIcon("xmark", size: 8.5)
                         .foregroundStyle(
                             isRemoveHovered
@@ -2172,9 +1569,7 @@ private struct BypassRuleTokenChip: View {
                                 : HimalayaColor.textTertiary(isDark)
                         )
                         .frame(width: 16, height: 16)
-                        .overlay(
-                            HimalayaFocusRing(shape: Circle(), isVisible: isKeyboardFocused)
-                        )
+                        .overlay(HimalayaFocusRing(shape: Circle(), isVisible: isKeyboardFocused))
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -2182,9 +1577,7 @@ private struct BypassRuleTokenChip: View {
                 .focused($isFocused)
                 .accessibilityLabel(removeHelpText)
                 .help(removeHelpText)
-                .onHover { hovering in
-                    isRemoveHovered = hovering
-                }
+                .onHover { isRemoveHovered = $0 }
                 .onChange(of: isFocused) { _, focused in
                     isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
                 }
@@ -2194,67 +1587,48 @@ private struct BypassRuleTokenChip: View {
         .padding(.trailing, isEditable ? 6 : 11)
         .frame(height: 27)
         .background(fill, in: capsule)
-        .overlay(
-            capsule.strokeBorder(borderColor, lineWidth: 1)
-        )
+        .overlay(capsule.strokeBorder(borderColor, lineWidth: 1))
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { hovering in
-            isHovered = hovering
-        }
+        .onHover { isHovered = $0 }
     }
 }
 
 private struct OverflowRulesPillButton: View {
     @Environment(\.himalayaTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let title: String
     let isEditable: Bool
     let isDark: Bool
     let increasedContrast: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
+    let action: @MainActor @Sendable () -> Void
 
     var body: some View {
-        let capsule = Capsule(style: .circular)
-        let effectiveHovered = isHovered && isEditable
-        let fill = effectiveHovered
-            ? HimalayaColor.controlSurfaceHover(isDark)
-            : HimalayaColor.controlSurface(isDark)
+        let title = title
+        let isEditable = isEditable
+        let isDark = isDark
+        let increasedContrast = increasedContrast
+        let accent = theme.accent
 
-        Button(action: action) {
+        HimalayaInteractiveButton(
+            shape: Capsule(style: .circular),
+            visualHeight: 27,
+            horizontalPadding: 11,
+            alignment: .center,
+            haptic: .none,
+            isDisabled: !isEditable,
+            background: { hovered in
+                hovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark)
+            },
+            border: { _ in
+                HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+            },
+            action: action
+        ) { _ in
             Text(title)
                 .font(.system(size: 11.5, weight: .medium))
                 .monospacedDigit()
-                .foregroundStyle(isEditable ? theme.accent : HimalayaColor.textSecondary(isDark))
+                .foregroundStyle(isEditable ? accent : HimalayaColor.textSecondary(isDark))
                 .lineLimit(1)
-                .padding(.horizontal, 11)
-                .frame(height: 27)
-                .background(fill, in: capsule)
-                .overlay(
-                    ZStack {
-                        capsule.strokeBorder(
-                            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                            lineWidth: 1
-                        )
-                        HimalayaFocusRing(shape: capsule, isVisible: isKeyboardFocused)
-                    }
-                )
-                .contentShape(capsule)
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .disabled(!isEditable)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
-        .onHover { hovering in
-            isHovered = hovering && isEditable
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
@@ -2273,7 +1647,6 @@ private struct RawNoProxyEditorBox: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let fill = HimalayaColor.inputSurface(isDark)
         let strokeColor: Color = if hasError {
             HimalayaColor.statusRed(isDark).opacity(0.75)
         } else if isFocused {
@@ -2291,7 +1664,7 @@ private struct RawNoProxyEditorBox: View {
             .focusEffectDisabled()
             .accessibilityLabel(accessibilityLabel)
             .padding(14)
-            .background(fill, in: shape)
+            .background(HimalayaColor.inputSurface(isDark), in: shape)
             .overlay(
                 ZStack {
                     shape.strokeBorder(strokeColor, lineWidth: 1)
@@ -2302,16 +1675,10 @@ private struct RawNoProxyEditorBox: View {
 }
 
 private struct RouteSampleLinkButton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     let host: String
     let isActive: Bool
     let isDark: Bool
     let onSelect: @MainActor @Sendable (String) -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
 
     nonisolated init(
         host: String,
@@ -2326,57 +1693,47 @@ private struct RouteSampleLinkButton: View {
     }
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 5, style: .continuous)
+        let host = host
+        let isActive = isActive
+        let isDark = isDark
+        let select = onSelect
 
-        Button {
-            onSelect(host)
-        } label: {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: 5, style: .continuous),
+            horizontalPadding: 2,
+            verticalPadding: 3,
+            alignment: .center,
+            haptic: .none,
+            action: { select(host) }
+        ) { hovered in
             Text(verbatim: host)
                 .font(.system(size: 11, weight: .regular, design: .monospaced))
-                .foregroundStyle(
-                    (isActive || isHovered)
-                        ? HimalayaColor.textPrimary(isDark)
-                        : HimalayaColor.textTertiary(isDark)
-                )
+                .foregroundStyle((isActive || hovered) ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark))
                 .underline(isActive, color: HimalayaColor.textSecondary(isDark))
                 .lineLimit(1)
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.vertical, 3)
-                .padding(.horizontal, 2)
-                .overlay(
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(.plain)
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
 
 private struct SyncedExcludesJumpButton: View {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     let title: String
     let helpText: String
     let isDark: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
+    let action: @MainActor @Sendable () -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
+        let title = title
+        let isDark = isDark
 
-        Button(action: action) {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: 6, style: .continuous),
+            horizontalPadding: 4,
+            verticalPadding: 3,
+            alignment: .center,
+            haptic: .none,
+            action: action
+        ) { hovered in
             HStack(spacing: 4) {
                 Text(title)
                     .font(.system(size: 11.5, weight: .regular))
@@ -2385,76 +1742,46 @@ private struct SyncedExcludesJumpButton: View {
                 HimalayaIcon("arrow.up.right", size: 9.5)
                     .accessibilityHidden(true)
             }
-            .foregroundStyle(
-                isHovered
-                    ? HimalayaColor.textPrimary(isDark)
-                    : HimalayaColor.textTertiary(isDark)
-            )
-            .padding(.horizontal, 4)
-            .padding(.vertical, 3)
-            .overlay(
-                HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-            )
-            .contentShape(Rectangle())
+            .foregroundStyle(hovered ? HimalayaColor.textPrimary(isDark) : HimalayaColor.textTertiary(isDark))
         }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
         .help(helpText)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
-        }
     }
 }
 
 private struct QuietTextActionButton: View {
     @Environment(\.himalayaTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let title: String
     let isAccent: Bool
     let isDark: Bool
-    let action: () -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
+    let action: @MainActor @Sendable () -> Void
 
     var body: some View {
-        let shape = RoundedRectangle(cornerRadius: 6, style: .continuous)
-        let fgColor: Color = if isAccent {
-            theme.accent.opacity(isHovered ? 0.82 : 1.0)
-        } else if isHovered {
-            HimalayaColor.textPrimary(isDark)
-        } else {
-            HimalayaColor.textSecondary(isDark)
-        }
+        let title = title
+        let isAccent = isAccent
+        let isDark = isDark
+        let accent = theme.accent
 
-        Button(action: action) {
+        HimalayaInteractiveButton(
+            shape: RoundedRectangle(cornerRadius: 6, style: .continuous),
+            horizontalPadding: 6,
+            verticalPadding: 4,
+            alignment: .center,
+            haptic: .none,
+            action: action
+        ) { hovered in
+            let fgColor: Color = if isAccent {
+                accent.opacity(hovered ? 0.82 : 1.0)
+            } else if hovered {
+                HimalayaColor.textPrimary(isDark)
+            } else {
+                HimalayaColor.textSecondary(isDark)
+            }
+
             Text(title)
                 .font(.system(size: 12, weight: .medium))
                 .foregroundStyle(fgColor)
                 .fixedSize(horizontal: true, vertical: false)
-                .padding(.horizontal, 6)
-                .padding(.vertical, 4)
-                .overlay(
-                    HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { hovering in
-            isHovered = hovering
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
@@ -2476,9 +1803,7 @@ private struct AdvancedOverridesDisclosureRow: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 12, style: .continuous)
-        let bgFill = isHovered
-            ? HimalayaColor.controlSurfaceHover(isDark)
-            : HimalayaColor.cardSurface(isDark)
+        let bgFill = isHovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.cardSurface(isDark)
 
         Button(action: action) {
             HStack(spacing: 10) {
@@ -2528,9 +1853,7 @@ private struct AdvancedOverridesDisclosureRow: View {
         .focusEffectDisabled()
         .focused($isFocused)
         .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isHovered)
-        .onHover { hovering in
-            isHovered = hovering
-        }
+        .onHover { isHovered = $0 }
         .onChange(of: isFocused) { _, focused in
             isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
@@ -2539,40 +1862,24 @@ private struct AdvancedOverridesDisclosureRow: View {
 
 // MARK: - DisplayLink-Safe Supporting Row Views
 
-private struct AppPathMenuOption: View {
-    let path: String
-    let onSelect: @MainActor @Sendable (String?) -> Void
-
-    nonisolated init(path: String, onSelect: @escaping @MainActor @Sendable (String?) -> Void) {
-        self.path = path
-        self.onSelect = onSelect
-    }
-
-    var body: some View {
-        Button(path) {
-            onSelect(path)
-        }
-    }
-}
-
-private struct TerminalPreferenceMenuOption: View {
-    let preference: AgyTerminalPreference
+private struct LaunchMenuOption<Value: Sendable>: View {
+    let value: Value
     let title: String
-    let onSelect: @MainActor @Sendable (AgyTerminalPreference) -> Void
+    let onSelect: @MainActor @Sendable (Value) -> Void
 
     nonisolated init(
-        preference: AgyTerminalPreference,
+        value: Value,
         title: String,
-        onSelect: @escaping @MainActor @Sendable (AgyTerminalPreference) -> Void
+        onSelect: @escaping @MainActor @Sendable (Value) -> Void
     ) {
-        self.preference = preference
+        self.value = value
         self.title = title
         self.onSelect = onSelect
     }
 
     var body: some View {
         Button(title) {
-            onSelect(preference)
+            onSelect(value)
         }
     }
 }
@@ -2580,15 +1887,10 @@ private struct TerminalPreferenceMenuOption: View {
 private struct QuickAppFlagChip: View {
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.colorSchemeContrast) private var colorSchemeContrast
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     let flag: String
     let isAdded: Bool
     let onTap: @MainActor @Sendable (String) -> Void
-
-    @State private var isHovered = false
-    @State private var isKeyboardFocused = false
-    @FocusState private var isFocused: Bool
 
     nonisolated init(
         flag: String,
@@ -2603,44 +1905,27 @@ private struct QuickAppFlagChip: View {
     var body: some View {
         let isDark = colorScheme == .dark
         let increasedContrast = colorSchemeContrast == .increased
-        let shape = Capsule(style: .circular)
-        let effectiveHovered = isHovered && !isAdded
-        let fill = effectiveHovered
-            ? HimalayaColor.controlSurfaceHover(isDark)
-            : HimalayaColor.controlSurface(isDark)
+        let flag = flag
+        let isAdded = isAdded
+        let tap = onTap
 
-        Button {
-            HimalayaHaptics.tap()
-            onTap(flag)
-        } label: {
+        HimalayaInteractiveButton(
+            shape: Capsule(style: .circular),
+            visualHeight: 26,
+            horizontalPadding: 10,
+            alignment: .center,
+            isDisabled: isAdded,
+            background: { hovered in
+                hovered ? HimalayaColor.controlSurfaceHover(isDark) : HimalayaColor.controlSurface(isDark)
+            },
+            border: { _ in
+                HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast)
+            },
+            action: { tap(flag) }
+        ) { _ in
             Text(verbatim: isAdded ? "✓ \(flag)" : "+ \(flag)")
                 .font(.system(size: 11.5, weight: .medium, design: .monospaced))
                 .foregroundStyle(isAdded ? HimalayaColor.statusGreen(isDark) : HimalayaColor.textPrimary(isDark))
-                .padding(.horizontal, 10)
-                .frame(height: 26)
-                .background(fill, in: shape)
-                .overlay(
-                    ZStack {
-                        shape.strokeBorder(
-                            HimalayaColor.borderControl(isDark, increasedContrast: increasedContrast),
-                            lineWidth: 1
-                        )
-                        HimalayaFocusRing(shape: shape, isVisible: isKeyboardFocused)
-                    }
-                )
-                .contentShape(Rectangle())
-        }
-        .buttonStyle(HimalayaPressButtonStyle())
-        .focusEffectDisabled()
-        .focused($isFocused)
-        .disabled(isAdded)
-        .opacity(isAdded ? 0.72 : 1.0)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: effectiveHovered)
-        .onHover { hovering in
-            isHovered = hovering && !isAdded
-        }
-        .onChange(of: isFocused) { _, focused in
-            isKeyboardFocused = focused && HimalayaFocusOrigin.isKeyboardOrProgrammaticFocus()
         }
     }
 }
@@ -2668,7 +1953,6 @@ private struct RemovableKeyValueRow: View {
 
     var body: some View {
         let shape = RoundedRectangle(cornerRadius: 10, style: .continuous)
-        let fill = HimalayaColor.cardSurface(isDark)
 
         HStack(spacing: 8) {
             Text(verbatim: text)
@@ -2687,7 +1971,7 @@ private struct RemovableKeyValueRow: View {
         .padding(.leading, 12)
         .padding(.trailing, 4)
         .frame(height: 36)
-        .background(fill, in: shape)
+        .background(HimalayaColor.cardSurface(isDark), in: shape)
         .overlay(
             shape.strokeBorder(
                 HimalayaColor.borderSubtle(isDark, increasedContrast: increasedContrast),

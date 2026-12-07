@@ -12,6 +12,18 @@ struct HimalayaEntry {
             let exitCode = CLIStatusRunner.runSynchronously()
             exit(exitCode)
         }
+        if args.contains("--cli-env") {
+            let exitCode = CLICommandsRunner.runEnvSynchronously()
+            exit(exitCode)
+        }
+        if args.contains("--cli-doctor") {
+            let exitCode = CLICommandsRunner.runDoctorSynchronously()
+            exit(exitCode)
+        }
+        if args.contains("--cli-usage") {
+            let exitCode = CLICommandsRunner.runUsageSynchronously()
+            exit(exitCode)
+        }
 
         if args.contains("--gui-smoke") {
             GUISmokeRunner.run()
