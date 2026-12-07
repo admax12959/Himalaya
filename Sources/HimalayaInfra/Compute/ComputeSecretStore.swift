@@ -12,6 +12,7 @@ public enum ComputeSecretKey: String, Codable, Sendable, CaseIterable, Hashable 
 /// Typed error surface for `ComputeSecretStore` and `ColabHistoryRedactor`.
 public enum ComputeSecretStoreError: LocalizedError, Sendable, Equatable {
     case invalidSecretControlCharacters(ComputeSecretKey)
+    case invalidSessionName(String)
     case corruptSecretsFile(String)
     case persistenceFailed(String)
 
@@ -19,6 +20,8 @@ public enum ComputeSecretStoreError: LocalizedError, Sendable, Equatable {
         switch self {
         case .invalidSecretControlCharacters(let key):
             return "Credential \(key.rawValue) contains forbidden control characters"
+        case .invalidSessionName(let name):
+            return "Invalid Colab session name: \(name)"
         case .corruptSecretsFile(let detail):
             return "Unable to decode compute secrets file: \(detail)"
         case .persistenceFailed(let detail):
@@ -263,10 +266,13 @@ public enum ColabHistoryRedactionResult: Sendable, Equatable {
 /// 4. Double JSON-escaped forms (both raw and `repr()` bodies, ASCII & UTF-8)
 public enum ColabHistoryRedactor {
     public static let defaultPlaceholder = "[REDACTED]"
+    public static let minimumSecretLengthBytes = 4
 
-    /// Computes `<homeDirectory>/.config/colab-cli/history/<sessionName>.jsonl`.
-    public static func historyFileURL(homeDirectory: URL, sessionName: String) -> URL {
-        homeDirectory
+    /// Validates `sessionName` strictly against `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$`
+    /// and computes `<homeDirectory>/.config/colab-cli/history/<sessionName>.jsonl`.
+    public static func historyFileURL(homeDirectory: URL, sessionName: String) throws -> URL {
+        try validateSessionName(sessionName)
+        return homeDirectory
             .appendingPathComponent(".config", isDirectory: true)
             .appendingPathComponent("colab-cli", isDirectory: true)
             .appendingPathComponent("history", isDirectory: true)
@@ -274,12 +280,40 @@ public enum ColabHistoryRedactor {
             .standardizedFileURL
     }
 
+    /// Fail-closed validator enforcing `^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$` with zero path traversal.
+    public static func validateSessionName(_ sessionName: String) throws {
+        let scalars = Array(sessionName.unicodeScalars)
+        guard !scalars.isEmpty, scalars.count <= 63 else {
+            throw ComputeSecretStoreError.invalidSessionName(sessionName)
+        }
+        let first = scalars[0]
+        let firstAllowed = (first >= "a" && first <= "z")
+            || (first >= "A" && first <= "Z")
+            || (first >= "0" && first <= "9")
+        guard firstAllowed else {
+            throw ComputeSecretStoreError.invalidSessionName(sessionName)
+        }
+        let restAllowed = scalars.dropFirst().allSatisfy { s in
+            (s >= "a" && s <= "z")
+                || (s >= "A" && s <= "Z")
+                || (s >= "0" && s <= "9")
+                || s == "."
+                || s == "_"
+                || s == "-"
+        }
+        guard restAllowed, !sessionName.contains("..") else {
+            throw ComputeSecretStoreError.invalidSessionName(sessionName)
+        }
+    }
+
     /// Generates all redaction needle variants for a set of secret strings, ordered longest-first
     /// so nested escapes are scrubbed cleanly before shorter substrings.
+    /// Secrets shorter than `minimumSecretLengthBytes` (4 UTF-8 bytes) are skipped so short tokens
+    /// cannot corrupt JSONL structure or key names.
     public static func redactionVariants(for secrets: [String]) -> [String] {
         var unique = Set<String>()
         for secret in secrets {
-            guard !secret.isEmpty else { continue }
+            guard secret.utf8.count >= minimumSecretLengthBytes else { continue }
             unique.insert(secret)
 
             let reprSingle = pythonReprInner(secret, quote: "'")

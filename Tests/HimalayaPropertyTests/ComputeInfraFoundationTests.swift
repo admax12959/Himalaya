@@ -420,8 +420,23 @@ struct ComputeInfraFoundationTests {
         #expect(genOut.exitCode == 0)
         #expect(genOut.stdout.contains("hf_a"))
 
-        let historyURL = ColabHistoryRedactor.historyFileURL(homeDirectory: dir, sessionName: "gpu-run-1")
+        let historyURL = try ColabHistoryRedactor.historyFileURL(homeDirectory: dir, sessionName: "gpu-run-1")
         try AtomicFileStore.writeAtomically(Data(genOut.stdout.utf8), to: historyURL, permissions: 0o644)
+
+        // Path traversal and malformed session names must fail closed.
+        for badSession in ["../../evil", "../escape", ".hidden", "", "a/b", String(repeating: "a", count: 64), "bad..name"] {
+            #expect(throws: ComputeSecretStoreError.self) {
+                _ = try ColabHistoryRedactor.historyFileURL(homeDirectory: dir, sessionName: badSession)
+            }
+        }
+
+        // Secrets shorter than 4 UTF-8 bytes must not corrupt JSONL keys/structure.
+        let shortCheck = ColabHistoryRedactor.redactText(
+            #"{"event_type":"exec","id":"1","code":"ok"}"#,
+            secrets: ["id", "ok", "e", "123"]
+        )
+        #expect(shortCheck.replacements == 0)
+        #expect(shortCheck.text == #"{"event_type":"exec","id":"1","code":"ok"}"#)
 
         // Guarantee redaction triggers even when wrapped operation throws.
         do {
@@ -514,12 +529,16 @@ struct ComputeInfraFoundationTests {
 
         def set_password(service, username, value):
             _maybe_fault()
+            if os.environ.get("FAKE_KEYRING_MODE") == "silent_write_drop":
+                return
             data = _load()
             data[f"{service}::{username}"] = value
             _save(data)
 
         def delete_password(service, username):
             _maybe_fault()
+            if os.environ.get("FAKE_KEYRING_MODE") == "silent_delete_drop" and service == "google-colab-cli":
+                return
             data = _load()
             key = f"{service}::{username}"
             if key not in data:
@@ -599,6 +618,69 @@ struct ComputeInfraFoundationTests {
         #expect(leakOut.stdout.contains("\"http_status\":403"))
         #expect(!leakOut.stdout.contains("SENSITIVE_OAUTH_TOKEN_LEAK_XYZ"))
         #expect(!leakOut.stderr.contains("SENSITIVE_OAUTH_TOKEN_LEAK_XYZ"))
+
+        // 4. begin-add read-back delete verification: silent delete failure rolls back pending backup and fails closed
+        let silentDelOut = await runBridge(["begin-add"], extraEnv: ["FAKE_KEYRING_MODE": "silent_delete_drop"])
+        #expect(silentDelOut.exitCode == 1)
+        #expect(silentDelOut.stdout.contains("active_slot_delete_failed"))
+        let storeAfterSilentDel = String(decoding: try AtomicFileStore.readData(at: storeFile), as: UTF8.self)
+        #expect(!storeAfterSilentDel.contains("__himalaya_pending_add_backup__"))
+        #expect(storeAfterSilentDel.contains("token-account-A"))
+
+        // 5. switch-slot protections: pending_backup_exists, active_account_not_adopted, refreshed token sync, and delete-slot active protection
+        let acctAOld = #"{"token":"access-A-v1","refresh_token":"rt-A","client_id":"cid-1"}"#
+        let acctARefreshed = #"{"token":"access-A-v2","refresh_token":"rt-A","client_id":"cid-1"}"#
+        let acctBToken = #"{"token":"access-B-v1","refresh_token":"rt-B","client_id":"cid-1"}"#
+        let unadoptedToken = #"{"token":"access-native","refresh_token":"rt-native","client_id":"cid-1"}"#
+
+        let seededUnadopted: [String: String] = [
+            "google-colab-cli::oauth_token": unadoptedToken,
+            "dev.himalaya.colab.slot::acct-A": acctAOld,
+            "dev.himalaya.colab.slot::acct-B": acctBToken
+        ]
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(seededUnadopted), to: storeFile, permissions: 0o600)
+
+        let unadoptedSwitch = await runBridge(["--known", "acct-A", "--known", "acct-B", "switch-slot", "acct-B"])
+        #expect(unadoptedSwitch.exitCode == 2)
+        #expect(unadoptedSwitch.stdout.contains("active_account_not_adopted"))
+        let afterUnadopted = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: storeFile))
+        #expect(afterUnadopted["google-colab-cli::oauth_token"] == unadoptedToken)
+
+        // Seed refreshed acct-A as active + verify switch-slot syncs access-A-v2 back into acct-A before activating acct-B
+        let seededRefreshed: [String: String] = [
+            "google-colab-cli::oauth_token": acctARefreshed,
+            "dev.himalaya.colab.slot::acct-A": acctAOld,
+            "dev.himalaya.colab.slot::acct-B": acctBToken
+        ]
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(seededRefreshed), to: storeFile, permissions: 0o600)
+
+        let switchOK = await runBridge(["--known", "acct-A", "--known", "acct-B", "switch-slot", "acct-B"])
+        #expect(switchOK.exitCode == 0)
+        #expect(switchOK.stdout.contains("\"synced_outgoing\":\"acct-A\""))
+        let afterSwitch = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: storeFile))
+        #expect(afterSwitch["dev.himalaya.colab.slot::acct-A"] == acctARefreshed)
+        #expect(afterSwitch["google-colab-cli::oauth_token"] == acctBToken)
+
+        // delete-slot must refuse deleting currently active slot acct-B
+        let delActive = await runBridge(["--known", "acct-A", "--known", "acct-B", "delete-slot", "acct-B"])
+        #expect(delActive.exitCode == 2)
+        #expect(delActive.stdout.contains("cannot_delete_active_slot"))
+
+        // delete-slot succeeds for inactive slot acct-A
+        let delInactive = await runBridge(["--known", "acct-A", "--known", "acct-B", "delete-slot", "acct-A"])
+        #expect(delInactive.exitCode == 0)
+        let afterDel = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: storeFile))
+        #expect(afterDel["dev.himalaya.colab.slot::acct-A"] == nil)
+
+        // switch-slot must reject when pending-add backup exists
+        let seededPending: [String: String] = [
+            "dev.himalaya.colab.slot::__himalaya_pending_add_backup__": #"{"present":true,"value":"x"}"#,
+            "dev.himalaya.colab.slot::acct-B": acctBToken
+        ]
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(seededPending), to: storeFile, permissions: 0o600)
+        let pendingSwitch = await runBridge(["--known", "acct-B", "switch-slot", "acct-B"])
+        #expect(pendingSwitch.exitCode == 2)
+        #expect(pendingSwitch.stdout.contains("pending_backup_exists"))
     }
 
     @Test("10. proxy_guard.py forces os._exit(3) on Client.assign even inside try/except and exits 3 when symbol missing")
@@ -671,9 +753,9 @@ struct ComputeInfraFoundationTests {
         #expect(missingOut.stderr.contains("Missing Client.assign symbol"))
     }
 
-    @Test("11. drive_mount, unassign bridge, and PID-file stop scripts enforce fail-closed non-TTY and zero indiscriminate kills")
-    func driveMountUnassignAndPidFileStopScripts() async throws {
-        let dir = try makeTempDir("bridges-misc")
+    @Test("11. drive_mount faithfully unblocks VM kernel on EOF/cancel/failure, reuses kernel_id, and verifyFuseDriveMount rejects empty fuse.drive")
+    func driveMountFaithfulAutomationAndFuseDriveVerification() async throws {
+        let dir = try makeTempDir("drive-faithful")
         defer { try? FileManager.default.removeItem(at: dir) }
 
         let py = try python3URL()
@@ -681,116 +763,459 @@ struct ComputeInfraFoundationTests {
         let pkgDir = fakeSite.appendingPathComponent("colab_cli/commands", isDirectory: true)
         try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
 
+        let traceFile = dir.appendingPathComponent("drive-trace.json")
+
         try AtomicFileStore.writeAtomically(Data("".utf8), to: fakeSite.appendingPathComponent("colab_cli/__init__.py"), permissions: 0o600)
         try AtomicFileStore.writeAtomically(Data("".utf8), to: pkgDir.appendingPathComponent("__init__.py"), permissions: 0o600)
         try AtomicFileStore.writeAtomically(
             Data("""
+            class _FakeSession:
+                def __init__(self, name):
+                    self.name = name
+                    self.url = "https://runtime.example"
+                    self.token = "rt-tok"
+                    self.endpoint = "ep-drive-1"
+                    self.kernel_id = "existing-kernel-42"
+
             class _FakeStore:
                 def __init__(self):
-                    self._items = {"unnamed": type("S", (), {"endpoint": "ep-999"})()}
-                def list(self):
-                    return dict(self._items)
-                def remove(self, name):
-                    self._items.pop(name, None)
-
-            class _FakeClient:
-                def __init__(self):
-                    self.active = {"ep-999"}
-                def unassign(self, endpoint):
-                    self.active.discard(endpoint)
-                def list_assignments(self):
-                    return [type("A", (), {"endpoint": ep})() for ep in self.active]
+                    self._sess = _FakeSession("demo")
+                def get(self, name):
+                    return self._sess if name == "demo" else None
+                def add(self, s):
+                    self._sess = s
 
             class _State:
                 def __init__(self):
                     self.config_path = None
                     self.store = _FakeStore()
-                    self.client = _FakeClient()
+                def get_session(self, name):
+                    return self.store.get(name)
 
             state = _State()
             """.utf8),
             to: fakeSite.appendingPathComponent("colab_cli/common.py"),
             permissions: 0o600
         )
+
+        // Faithful replica of google-colab-cli automation.py:
+        // - ColabRuntime(...) called WITHOUT kernel_id
+        // - sys.stdin.readline() ignores return value & wraps in `except Exception:`
+        // - propagation failure (HTTP != 200) returns True WITHOUT calling stdin_channel.send
         try AtomicFileStore.writeAtomically(
             Data("""
-            import sys
+            import json, os, sys
+
             INTERACTIVE_AUTOMATION_TIMEOUT_SEC = 120.0
+
+            def _record(key, value):
+                path = os.environ["DRIVE_TRACE_PATH"]
+                data = {}
+                if os.path.exists(path):
+                    with open(path, "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                data[key] = value
+                with open(path, "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+
             def open_url_in_browser(uri):
                 raise AssertionError("browser should not auto-open")
+
             def show_drive_auth_url(uri):
                 raise AssertionError("original show_drive_auth_url should be patched")
+
+            class _FakeSessionProtocol:
+                def msg(self, msg_type, content):
+                    return {"msg_type": msg_type, "content": content}
+
+            class _FakeStdinChannel:
+                def send(self, reply):
+                    _record("last_reply", reply)
+
+            class _FakeWSClient:
+                def __init__(self):
+                    self.session = _FakeSessionProtocol()
+                    self.stdin_channel = _FakeStdinChannel()
+
+            class ColabRuntime:
+                def __init__(self, url, token, session_name=None, history=None, kernel_id=None):
+                    _record("runtime_kernel_id", kernel_id)
+                    self.colab_request_hook = None
+                def execute_code(self, code, allow_stdin=False, timeout=None):
+                    msg = {
+                        "header": {"msg_id": "hdr-1"},
+                        "metadata": {"colab_msg_id": 77},
+                        "content": {"request": {"authType": "dfs_ephemeral"}},
+                    }
+                    self.colab_request_hook(msg, _FakeWSClient())
+                    return []
+                def stop(self):
+                    pass
+
             def run_automation(name, op, code, allow_stdin=False, path=None, timeout=None):
-                show_drive_auth_url("https://accounts.google.example/drive-consent")
-                try:
-                    with open("/dev/tty") as fh:
-                        fh.readline()
-                    raise AssertionError("/dev/tty must be disabled")
-                except OSError:
-                    line = sys.stdin.readline().strip()
-                    assert line == "go", f"unexpected stdin {line!r}"
+                from colab_cli.common import state
+                s = state.get_session(name)
+                runtime = ColabRuntime(s.url, s.token, session_name=s.name)
+
+                def drivefs_hook(deserialize_msg, wsclient):
+                    msg_id = deserialize_msg["metadata"]["colab_msg_id"]
+                    show_drive_auth_url("https://accounts.google.example/drive-consent")
+                    try:
+                        with open("/dev/tty") as tty:
+                            tty.readline()
+                        raise AssertionError("/dev/tty must be disabled")
+                    except (FileNotFoundError, OSError, IOError):
+                        try:
+                            sys.stdin.readline()
+                        except Exception:
+                            try:
+                                input()
+                            except Exception:
+                                pass
+
+                    _record("propagated_dryrun_false", True)
+                    if os.environ.get("DRIVE_PROPAGATE_STATUS", "200") == "200":
+                        reply = wsclient.session.msg(
+                            "input_reply",
+                            {"value": {"type": "colab_reply", "colab_msg_id": msg_id}},
+                        )
+                        wsclient.stdin_channel.send(reply)
+                    return True
+
+                runtime.colab_request_hook = drivefs_hook
+                runtime.execute_code(code, allow_stdin=allow_stdin, timeout=timeout)
             """.utf8),
             to: pkgDir.appendingPathComponent("automation.py"),
             permissions: 0o600
         )
 
-        // 1. Test drive_mount bridge with StreamingProcessSession + stdinPipe
         let stateConfigPath = dir.appendingPathComponent("acct-state.json").path
-        let driveSession = try StreamingProcessSession.launch(
-            configuration: StreamingProcessConfiguration(
+
+        func runDriveScenario(
+            sendCommand: String?,
+            propagateStatus: String = "200"
+        ) async throws -> (exitCode: Int32, events: [String], trace: [String: Any]) {
+            try? FileManager.default.removeItem(at: traceFile)
+            let session = try StreamingProcessSession.launch(
+                configuration: StreamingProcessConfiguration(
+                    executable: py,
+                    arguments: [
+                        "-c", ColabPythonBridgeScripts.driveMountBridge,
+                        "--config", stateConfigPath,
+                        "-s", "demo",
+                        "--timeout", "30"
+                    ],
+                    environment: [
+                        "PYTHONPATH": fakeSite.path,
+                        "DRIVE_TRACE_PATH": traceFile.path,
+                        "DRIVE_PROPAGATE_STATUS": propagateStatus
+                    ],
+                    enableStdin: true,
+                    timeout: .seconds(5),
+                    abortOnNonInteractiveOAuthPrompt: false
+                )
+            )
+            var outEvents: [String] = []
+            var exitResult: StreamingProcessExitResult?
+            for await ev in session.events {
+                switch ev {
+                case .stdoutLine(let line):
+                    outEvents.append(line)
+                    if line.contains("\"event\":\"auth_url\"") {
+                        if let cmd = sendCommand {
+                            try session.writeStdinLine(cmd)
+                        }
+                        session.closeStdin()
+                    }
+                case .exited(let res):
+                    exitResult = res
+                case .stderrLine:
+                    break
+                }
+            }
+            let traceData = try AtomicFileStore.readData(at: traceFile)
+            let traceObj = (try JSONSerialization.jsonObject(with: traceData) as? [String: Any]) ?? [:]
+            return (exitResult?.exitCode ?? -1, outEvents, traceObj)
+        }
+
+        // Case 1: EOF on stdinPipe MUST NOT penetrate to dryrun=false, MUST inject kernel_id, and MUST send error colab_reply
+        let eofRes = try await runDriveScenario(sendCommand: nil)
+        #expect(eofRes.exitCode == 4)
+        #expect(eofRes.events.contains { $0.contains("\"event\":\"cancelled\"") })
+        #expect(eofRes.trace["runtime_kernel_id"] as? String == "existing-kernel-42")
+        #expect(eofRes.trace["propagated_dryrun_false"] == nil)
+        let eofReplyContent = (eofRes.trace["last_reply"] as? [String: Any])?["content"] as? [String: Any]
+        let eofReplyValue = eofReplyContent?["value"] as? [String: Any]
+        #expect(eofReplyValue?["error"] as? String == "Google Drive access was not given")
+        #expect(eofReplyValue?["colab_msg_id"] as? Int == 77)
+
+        // Case 2: explicit "cancel" command behaves identically fail-closed
+        let cancelRes = try await runDriveScenario(sendCommand: "cancel")
+        #expect(cancelRes.exitCode == 4)
+        #expect(cancelRes.trace["propagated_dryrun_false"] == nil)
+        let cancelReplyVal = ((cancelRes.trace["last_reply"] as? [String: Any])?["content"] as? [String: Any])?["value"] as? [String: Any]
+        #expect(cancelReplyVal?["error"] as? String == "Google Drive access was not given")
+
+        // Case 3: "continue" + propagation HTTP 500 -> wrapper still sends error colab_reply to unblock VM kernel & exits non-zero
+        let failPropRes = try await runDriveScenario(sendCommand: "continue", propagateStatus: "500")
+        #expect(failPropRes.exitCode == 1)
+        #expect(failPropRes.trace["propagated_dryrun_false"] as? Bool == true)
+        #expect(failPropRes.events.contains { $0.contains("drive_propagation_failed") })
+        let failReplyVal = ((failPropRes.trace["last_reply"] as? [String: Any])?["content"] as? [String: Any])?["value"] as? [String: Any]
+        #expect(failReplyVal?["error"] as? String == "Google Drive access was not given")
+
+        // Case 4: "continue" + propagation HTTP 200 -> normal completion
+        let okRes = try await runDriveScenario(sendCommand: "continue", propagateStatus: "200")
+        #expect(okRes.exitCode == 0)
+        #expect(okRes.events.contains { $0.contains("\"event\":\"completed\"") })
+        let okReplyVal = ((okRes.trace["last_reply"] as? [String: Any])?["content"] as? [String: Any])?["value"] as? [String: Any]
+        #expect(okReplyVal?["error"] == nil)
+        #expect(okReplyVal?["colab_msg_id"] as? Int == 77)
+
+        // Case 5: verifyFuseDriveMountScript rejects empty fuse.drive (no MyDrive) and accepts real MyDrive
+        let mockMountRoot = dir.appendingPathComponent("mock-drive", isDirectory: true)
+        try FileManager.default.createDirectory(at: mockMountRoot, withIntermediateDirectories: true)
+        let fakeMountsFile = dir.appendingPathComponent("proc-mounts")
+        try AtomicFileStore.writeAtomically(
+            Data("drive \(mockMountRoot.path) fuse.drive rw,nosuid,nodev 0 0\n".utf8),
+            to: fakeMountsFile,
+            permissions: 0o600
+        )
+        let verifyScript = ColabPythonBridgeScripts.verifyFuseDriveMountScript(mountPoint: mockMountRoot.path)
+        let emptyFuseOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", verifyScript],
+            environment: ["HIMALAYA_PROC_MOUNTS_PATH": fakeMountsFile.path],
+            timeout: .seconds(5)
+        )
+        #expect(emptyFuseOut.exitCode == 1)
+        #expect(emptyFuseOut.stdout.contains("\"mounted\":false"))
+        #expect(emptyFuseOut.stdout.contains("\"fuse_present\":true"))
+        #expect(emptyFuseOut.stdout.contains("\"my_drive_present\":false"))
+
+        try FileManager.default.createDirectory(
+            at: mockMountRoot.appendingPathComponent("MyDrive", isDirectory: true),
+            withIntermediateDirectories: true
+        )
+        let realFuseOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", verifyScript],
+            environment: ["HIMALAYA_PROC_MOUNTS_PATH": fakeMountsFile.path],
+            timeout: .seconds(5)
+        )
+        #expect(realFuseOut.exitCode == 0)
+        #expect(realFuseOut.stdout.contains("\"mounted\":true"))
+        #expect(realFuseOut.stdout.contains("\"my_drive_present\":true"))
+    }
+
+    @Test("12. unassignEndpointBridge blocks endpoint traversal, supports cross-account --account-id without slot switch, prunes on 404, and PID stop works")
+    func unassignBridgeCrossAccount404AndPidFileStop() async throws {
+        let dir = try makeTempDir("unassign-cross")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeSite = dir.appendingPathComponent("site", isDirectory: true)
+        let colabPkg = fakeSite.appendingPathComponent("colab_cli", isDirectory: true)
+        let googleOAuthPkg = fakeSite.appendingPathComponent("google/oauth2", isDirectory: true)
+        let googleAuthPkg = fakeSite.appendingPathComponent("google/auth/transport", isDirectory: true)
+        try FileManager.default.createDirectory(at: colabPkg, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: googleOAuthPkg, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: googleAuthPkg, withIntermediateDirectories: true)
+
+        let keyringFile = dir.appendingPathComponent("keyring.json")
+        let localStateFile = dir.appendingPathComponent("local-state.json")
+
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: colabPkg.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: fakeSite.appendingPathComponent("google/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: googleOAuthPkg.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: fakeSite.appendingPathComponent("google/auth/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: googleAuthPkg.appendingPathComponent("__init__.py"), permissions: 0o600)
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, os
+            def get_password(service, username):
+                with open(os.environ["FAKE_KEYRING_PATH"], "r", encoding="utf-8") as fh:
+                    return json.load(fh).get(f"{service}::{username}")
+            def set_password(service, username, value):
+                with open(os.environ["FAKE_KEYRING_PATH"], "r", encoding="utf-8") as fh:
+                    data = json.load(fh)
+                data[f"{service}::{username}"] = value
+                with open(os.environ["FAKE_KEYRING_PATH"], "w", encoding="utf-8") as fh:
+                    json.dump(data, fh)
+            """.utf8),
+            to: fakeSite.appendingPathComponent("keyring.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json
+            class Credentials:
+                def __init__(self, info):
+                    self.info = dict(info)
+                    self.expired = bool(info.get("expired", False))
+                    self.refresh_token = info.get("refresh_token")
+                @classmethod
+                def from_authorized_user_info(cls, info):
+                    return cls(info)
+                def refresh(self, request):
+                    self.info["token"] = "refreshed-access-B"
+                    self.expired = False
+                def to_json(self):
+                    return json.dumps(self.info)
+            """.utf8),
+            to: googleOAuthPkg.appendingPathComponent("credentials.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class Request:
+                pass
+            class AuthorizedSession:
+                def __init__(self, creds):
+                    self.creds = creds
+            """.utf8),
+            to: googleAuthPkg.appendingPathComponent("requests.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import os
+            class _Resp:
+                def __init__(self, status_code):
+                    self.status_code = status_code
+            class _HTTPError(RuntimeError):
+                def __init__(self, status_code):
+                    super().__init__("http_error")
+                    self.response = _Resp(status_code)
+            class Prod:
+                pass
+            class Client:
+                def __init__(self, env, session):
+                    self.session = session
+                    self.active = {"ep-cross-1"}
+                def unassign(self, endpoint):
+                    if os.environ.get("FAKE_UNASSIGN_404") == "1":
+                        raise _HTTPError(404)
+                    self.active.discard(endpoint)
+                def list_assignments(self):
+                    if os.environ.get("FAKE_UNASSIGN_404") == "1":
+                        return []
+                    return [type("A", (), {"endpoint": ep})() for ep in self.active]
+            """.utf8),
+            to: colabPkg.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import json, os
+            class _FakeStore:
+                def __init__(self, path):
+                    self.path = path
+                def _load(self):
+                    if not os.path.exists(self.path):
+                        return {}
+                    with open(self.path, "r", encoding="utf-8") as fh:
+                        return json.load(fh)
+                def list(self):
+                    return {k: type("S", (), {"endpoint": v})() for k, v in self._load().items()}
+                def remove(self, name):
+                    data = self._load()
+                    data.pop(name, None)
+                    with open(self.path, "w", encoding="utf-8") as fh:
+                        json.dump(data, fh)
+            class _State:
+                def __init__(self):
+                    self.config_path = None
+                @property
+                def store(self):
+                    return _FakeStore(self.config_path)
+                @property
+                def client(self):
+                    raise AssertionError("global active state.client must NOT be touched when --account-id is passed")
+            state = _State()
+            """.utf8),
+            to: colabPkg.appendingPathComponent("common.py"),
+            permissions: 0o600
+        )
+
+        let seededKeyring: [String: String] = [
+            "google-colab-cli::oauth_token": #"{"token":"active-A","refresh_token":"rt-A","client_id":"cid-1"}"#,
+            "dev.himalaya.colab.slot::acct-B": #"{"token":"old-B","refresh_token":"rt-B","client_id":"cid-1","expired":true}"#
+        ]
+        try AtomicFileStore.writeAtomically(try JSONEncoder().encode(seededKeyring), to: keyringFile, permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data(#"{"stale-run":"ep-cross-1"}"#.utf8), to: localStateFile, permissions: 0o600)
+
+        let baseEnv = [
+            "PYTHONPATH": fakeSite.path,
+            "FAKE_KEYRING_PATH": keyringFile.path
+        ]
+
+        // 1. Endpoint traversal MUST be rejected fail-closed
+        for badEndpoint in ["../other", "ep/123", "ep?foo=bar", "ep..bad"] {
+            let badOut = await AsyncProcessRunner.run(
                 executable: py,
                 arguments: [
-                    "-c", ColabPythonBridgeScripts.driveMountBridge,
-                    "--config", stateConfigPath,
-                    "-s", "demo",
-                    "--timeout", "30"
+                    "-c", ColabPythonBridgeScripts.unassignEndpointBridge,
+                    "--config", localStateFile.path,
+                    "--endpoint", badEndpoint,
+                    "--account-id", "acct-B"
                 ],
-                environment: ["PYTHONPATH": fakeSite.path],
-                enableStdin: true,
-                timeout: .seconds(5),
-                abortOnNonInteractiveOAuthPrompt: false
+                environment: baseEnv,
+                timeout: .seconds(5)
             )
-        )
-        var sawAuthURL = false
-        var sawCompleted = false
-        var driveExit: StreamingProcessExitResult?
-        for await ev in driveSession.events {
-            switch ev {
-            case .stdoutLine(let line):
-                if line.contains("HIMALAYA_DRIVE_EVENT:") && line.contains("drive-consent") {
-                    sawAuthURL = true
-                    try driveSession.writeStdinLine("go")
-                    driveSession.closeStdin()
-                }
-                if line.contains("\"event\":\"completed\"") {
-                    sawCompleted = true
-                }
-            case .exited(let res):
-                driveExit = res
-            case .stderrLine:
-                break
-            }
+            #expect(badOut.exitCode == 2)
+            #expect(badOut.stdout.contains("invalid_endpoint"))
         }
-        #expect(sawAuthURL)
-        #expect(sawCompleted)
-        #expect(driveExit?.exitCode == 0)
 
-        // 2. Test unassign bridge for unnamed [?] endpoint + absence verification
-        let unassignOut = await AsyncProcessRunner.run(
+        // 2. Cross-account unassign via --account-id acct-B leaves active slot acct-A untouched and refreshes acct-B slot
+        let crossOut = await AsyncProcessRunner.run(
             executable: py,
             arguments: [
                 "-c", ColabPythonBridgeScripts.unassignEndpointBridge,
-                "--config", stateConfigPath,
-                "--endpoint", "ep-999"
+                "--config", localStateFile.path,
+                "--endpoint", "ep-cross-1",
+                "--account-id", "acct-B"
             ],
-            environment: ["PYTHONPATH": fakeSite.path],
+            environment: baseEnv,
             timeout: .seconds(5)
         )
-        #expect(unassignOut.exitCode == 0)
-        #expect(unassignOut.stdout.contains("\"ok\":true"))
-        #expect(unassignOut.stdout.contains("\"verified_absent\":true"))
+        #expect(crossOut.exitCode == 0)
+        #expect(crossOut.stdout.contains("\"ok\":true"))
+        #expect(crossOut.stdout.contains("\"verified_absent\":true"))
+        #expect(crossOut.stdout.contains("\"pruned_local\":1"))
+        let keyringAfter = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: keyringFile))
+        #expect(keyringAfter["google-colab-cli::oauth_token"] == seededKeyring["google-colab-cli::oauth_token"])
+        #expect(keyringAfter["dev.himalaya.colab.slot::acct-B"]?.contains("refreshed-access-B") == true)
+        let localAfter = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: localStateFile))
+        #expect(localAfter.isEmpty)
 
-        // 3. Test PID-file stop script stops an isolated sleeper cleanly via os.kill(pid, SIGTERM)
+        // 3. HTTP 404 from backend MUST still prune local --config dead record
+        try AtomicFileStore.writeAtomically(Data(#"{"dead-run":"ep-gone-404"}"#.utf8), to: localStateFile, permissions: 0o600)
+        var env404 = baseEnv
+        env404["FAKE_UNASSIGN_404"] = "1"
+        let out404 = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c", ColabPythonBridgeScripts.unassignEndpointBridge,
+                "--config", localStateFile.path,
+                "--endpoint", "ep-gone-404",
+                "--account-id", "acct-B"
+            ],
+            environment: env404,
+            timeout: .seconds(5)
+        )
+        #expect(out404.exitCode == 0)
+        #expect(out404.stdout.contains("\"already_gone\":true"))
+        #expect(out404.stdout.contains("\"pruned_local\":1"))
+        let localAfter404 = try JSONDecoder().decode([String: String].self, from: AtomicFileStore.readData(at: localStateFile))
+        #expect(localAfter404.isEmpty)
+
+        // 4. PID-file stop script stops an isolated sleeper cleanly via os.kill(pid, SIGTERM)
         let pidFile = dir.appendingPathComponent("workload.pid")
         let sleeper = try StreamingProcessSession.launch(
             configuration: StreamingProcessConfiguration(
@@ -816,7 +1241,7 @@ struct ComputeInfraFoundationTests {
 
     // MARK: - 6. ColabToolchainResolver & PySocks Fail-Closed for .socks5Only
 
-    @Test("12. ColabToolchainResolver resolves CLI Python without billing calls and fails closed on missing PySocks under .socks5Only")
+    @Test("13. ColabToolchainResolver resolves CLI Python without billing calls and fails closed on missing PySocks under .socks5Only")
     func toolchainResolverAndSocks5OnlyFailClosed() async throws {
         let dir = try makeTempDir("toolchain")
         defer { try? FileManager.default.removeItem(at: dir) }

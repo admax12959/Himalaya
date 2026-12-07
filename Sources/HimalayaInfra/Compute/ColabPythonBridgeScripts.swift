@@ -6,20 +6,18 @@ import Foundation
 /// Safety invariants enforced across every script:
 /// - Zero Security.framework Keychain usage in Swift; keyring access stays inside the CLI's Python process with a hard thread timeout.
 /// - Exception reporting emits ONLY `type(exc).__name__` and numeric `http_status` — NEVER `str(exc)`.
-/// - `begin-add` and `switch-slot` fail closed if legacy `~/.config/colab-cli/token.json` exists.
+/// - `begin-add` and `switch-slot` fail closed if legacy `~/.config/colab-cli/token.json` exists, read-back verify every write/delete, preserve refreshed OAuth tokens, and refuse to overwrite unadopted active credentials.
 /// - `proxy_guard.py` overrides `Client.assign` with `os._exit(3)` and exits `3` if the symbol is missing.
+/// - `drive_mount.py` uses a `BaseException` cancel signal on EOF/cancel, reuses `session.kernel_id`, and sends an immediate error `colab_reply` to unblock the VM kernel on cancel or propagation failure.
+/// - `verifyFuseDriveMount` requires both `fuse.drive` at the exact mount point AND a live `MyDrive`/`My Drive` directory.
+/// - `unassignEndpointBridge` validates `endpoint` strictly, supports cross-account unassign via `--account-id` without switching the global active slot, and prunes local state even on HTTP 404.
 /// - Remote process teardown uses PID files + `os.kill(pid, signal.SIGTERM)` (zero indiscriminate process killers).
 /// - Zero hardcoded non-loopback IPv4 literals.
 public enum ColabPythonBridgeScripts {
 
     /// Keyring slot coordinator bridge supporting:
-    /// `status`, `begin-add`, `commit-add <account_id>`, `rollback-add`, `switch-slot <account_id>`, `delete-slot <account_id>`.
-    ///
-    /// Enforces:
-    /// - Thread-timeout wrapper around every keyring backend call (`--timeout`, default 10s).
-    /// - Strict fail-closed detection of `~/.config/colab-cli/token.json` before mutating the active slot.
-    /// - Atomic backup (`__himalaya_pending_add_backup__`) during `begin-add` with full `rollback-add` recovery.
-    /// - Zero secret/token values or `str(exc)` ever printed to stdout/stderr.
+    /// `status`, `begin-add`, `commit-add <account_id>`, `rollback-add`,
+    /// `switch-slot <account_id> [--known <id> ...]`, `delete-slot <account_id> [--known <id> ...]`.
     public static let keyringSlotBridge: String = #"""
 import argparse
 import json
@@ -89,9 +87,47 @@ def _delete_ignoring_missing(keyring_mod, timeout_sec, service, username):
         raise
 
 
+def _set_and_verify(keyring_mod, timeout_sec, service, username, value):
+    _run_with_timeout(timeout_sec, keyring_mod.set_password, service, username, value)
+    readback = _run_with_timeout(timeout_sec, keyring_mod.get_password, service, username)
+    if readback != value:
+        raise RuntimeError("keyring_write_verification_failed")
+
+
+def _delete_and_verify(keyring_mod, timeout_sec, service, username):
+    _delete_ignoring_missing(keyring_mod, timeout_sec, service, username)
+    remaining = _run_with_timeout(timeout_sec, keyring_mod.get_password, service, username)
+    return remaining is None
+
+
+def _same_credential(raw_a, raw_b):
+    if not raw_a or not raw_b:
+        return False
+    if raw_a == raw_b:
+        return True
+    try:
+        obj_a = json.loads(raw_a)
+        obj_b = json.loads(raw_b)
+    except Exception:
+        return False
+    if not isinstance(obj_a, dict) or not isinstance(obj_b, dict):
+        return False
+    rt_a = obj_a.get("refresh_token")
+    rt_b = obj_b.get("refresh_token")
+    cid_a = obj_a.get("client_id")
+    cid_b = obj_b.get("client_id")
+    return (
+        isinstance(rt_a, str) and bool(rt_a)
+        and isinstance(rt_b, str) and rt_a == rt_b
+        and isinstance(cid_a, str) and bool(cid_a)
+        and isinstance(cid_b, str) and cid_a == cid_b
+    )
+
+
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--timeout", type=float, default=10.0)
+    parser.add_argument("--known", action="append", default=[])
     parser.add_argument("action", choices=["status", "begin-add", "commit-add", "rollback-add", "switch-slot", "delete-slot"])
     parser.add_argument("account_id", nargs="?")
     try:
@@ -142,9 +178,16 @@ def main():
                 {"present": bool(current), "value": current if current else ""},
                 separators=(",", ":"),
             )
-            _run_with_timeout(timeout_sec, keyring.set_password, SLOT_SERVICE, PENDING_BACKUP_USERNAME, backup_envelope)
+            _set_and_verify(keyring, timeout_sec, SLOT_SERVICE, PENDING_BACKUP_USERNAME, backup_envelope)
             if current is not None:
-                _delete_ignoring_missing(keyring, timeout_sec, ACTIVE_SERVICE, ACTIVE_USERNAME)
+                deleted = _delete_and_verify(keyring, timeout_sec, ACTIVE_SERVICE, ACTIVE_USERNAME)
+                if not deleted:
+                    _delete_ignoring_missing(keyring, timeout_sec, SLOT_SERVICE, PENDING_BACKUP_USERNAME)
+                    _emit({
+                        "ok": False,
+                        "error_code": "active_slot_delete_failed",
+                        "error_type": "RuntimeError",
+                    }, exit_code=1)
             _emit({"ok": True, "backed_up_previous": bool(current)}, exit_code=0)
 
         if args.action == "commit-add":
@@ -153,7 +196,7 @@ def main():
             new_token = _run_with_timeout(timeout_sec, keyring.get_password, ACTIVE_SERVICE, ACTIVE_USERNAME)
             if not new_token:
                 _emit({"ok": False, "error_code": "active_token_missing", "error_type": "LookupError"}, exit_code=1)
-            _run_with_timeout(timeout_sec, keyring.set_password, SLOT_SERVICE, args.account_id, new_token)
+            _set_and_verify(keyring, timeout_sec, SLOT_SERVICE, args.account_id, new_token)
             _delete_ignoring_missing(keyring, timeout_sec, SLOT_SERVICE, PENDING_BACKUP_USERNAME)
             _emit({"ok": True, "account_id": args.account_id}, exit_code=0)
 
@@ -163,9 +206,14 @@ def main():
                 _emit({"ok": False, "error_code": "no_pending_backup", "error_type": "LookupError"}, exit_code=1)
             envelope = json.loads(raw_backup)
             if envelope.get("present") and envelope.get("value"):
-                _run_with_timeout(timeout_sec, keyring.set_password, ACTIVE_SERVICE, ACTIVE_USERNAME, envelope["value"])
+                _set_and_verify(keyring, timeout_sec, ACTIVE_SERVICE, ACTIVE_USERNAME, envelope["value"])
             else:
-                _delete_ignoring_missing(keyring, timeout_sec, ACTIVE_SERVICE, ACTIVE_USERNAME)
+                if not _delete_and_verify(keyring, timeout_sec, ACTIVE_SERVICE, ACTIVE_USERNAME):
+                    _emit({
+                        "ok": False,
+                        "error_code": "active_slot_delete_failed",
+                        "error_type": "RuntimeError",
+                    }, exit_code=1)
             _delete_ignoring_missing(keyring, timeout_sec, SLOT_SERVICE, PENDING_BACKUP_USERNAME)
             _emit({"ok": True, "restored_previous": bool(envelope.get("present"))}, exit_code=0)
 
@@ -176,18 +224,94 @@ def main():
                     "error_code": "legacy_token_file_present",
                     "legacy_token_file_present": True,
                 }, exit_code=2)
+            existing_backup = _run_with_timeout(timeout_sec, keyring.get_password, SLOT_SERVICE, PENDING_BACKUP_USERNAME)
+            if existing_backup:
+                _emit({
+                    "ok": False,
+                    "error_code": "pending_backup_exists",
+                    "has_pending_backup": True,
+                }, exit_code=2)
             if not args.account_id:
                 _emit({"ok": False, "error_code": "missing_account_id", "error_type": "ValueError"}, exit_code=2)
             stored = _run_with_timeout(timeout_sec, keyring.get_password, SLOT_SERVICE, args.account_id)
             if not stored:
                 _emit({"ok": False, "error_code": "slot_not_found", "error_type": "LookupError"}, exit_code=1)
-            _run_with_timeout(timeout_sec, keyring.set_password, ACTIVE_SERVICE, ACTIVE_USERNAME, stored)
-            _emit({"ok": True, "account_id": args.account_id}, exit_code=0)
+
+            current_active = _run_with_timeout(timeout_sec, keyring.get_password, ACTIVE_SERVICE, ACTIVE_USERNAME)
+            synced_outgoing = None
+            if current_active:
+                candidate_ids = []
+                for kid in list(args.known) + [args.account_id]:
+                    if kid and kid not in candidate_ids:
+                        candidate_ids.append(kid)
+                matched_id = None
+                matched_slot_val = None
+                for cid in candidate_ids:
+                    cval = stored if cid == args.account_id else _run_with_timeout(timeout_sec, keyring.get_password, SLOT_SERVICE, cid)
+                    if cval and _same_credential(current_active, cval):
+                        matched_id = cid
+                        matched_slot_val = cval
+                        break
+                if matched_id is None:
+                    _emit({
+                        "ok": False,
+                        "error_code": "active_account_not_adopted",
+                        "error_type": "PermissionError",
+                    }, exit_code=2)
+                if matched_id == args.account_id:
+                    if current_active != matched_slot_val:
+                        _set_and_verify(keyring, timeout_sec, SLOT_SERVICE, matched_id, current_active)
+                        synced_outgoing = matched_id
+                    _emit({
+                        "ok": True,
+                        "account_id": args.account_id,
+                        "synced_outgoing": synced_outgoing,
+                    }, exit_code=0)
+                if current_active != matched_slot_val:
+                    _set_and_verify(keyring, timeout_sec, SLOT_SERVICE, matched_id, current_active)
+                    synced_outgoing = matched_id
+
+            try:
+                _set_and_verify(keyring, timeout_sec, ACTIVE_SERVICE, ACTIVE_USERNAME, stored)
+            except Exception as write_exc:
+                if current_active:
+                    try:
+                        _run_with_timeout(timeout_sec, keyring.set_password, ACTIVE_SERVICE, ACTIVE_USERNAME, current_active)
+                    except Exception:
+                        pass
+                raise write_exc
+
+            _emit({
+                "ok": True,
+                "account_id": args.account_id,
+                "synced_outgoing": synced_outgoing,
+            }, exit_code=0)
 
         if args.action == "delete-slot":
             if not args.account_id:
                 _emit({"ok": False, "error_code": "missing_account_id", "error_type": "ValueError"}, exit_code=2)
-            _delete_ignoring_missing(keyring, timeout_sec, SLOT_SERVICE, args.account_id)
+            target_val = _run_with_timeout(timeout_sec, keyring.get_password, SLOT_SERVICE, args.account_id)
+            current_active = _run_with_timeout(timeout_sec, keyring.get_password, ACTIVE_SERVICE, ACTIVE_USERNAME)
+            if target_val and current_active and _same_credential(current_active, target_val):
+                held_elsewhere = False
+                for kid in args.known:
+                    if kid and kid != args.account_id:
+                        other_val = _run_with_timeout(timeout_sec, keyring.get_password, SLOT_SERVICE, kid)
+                        if other_val and _same_credential(current_active, other_val):
+                            held_elsewhere = True
+                            break
+                if not held_elsewhere:
+                    _emit({
+                        "ok": False,
+                        "error_code": "cannot_delete_active_slot",
+                        "error_type": "PermissionError",
+                    }, exit_code=2)
+            if not _delete_and_verify(keyring, timeout_sec, SLOT_SERVICE, args.account_id):
+                _emit({
+                    "ok": False,
+                    "error_code": "slot_delete_failed",
+                    "error_type": "RuntimeError",
+                }, exit_code=1)
             _emit({"ok": True, "account_id": args.account_id}, exit_code=0)
 
     except TimeoutError:
@@ -198,9 +322,12 @@ def main():
             "http_status": None,
         }, exit_code=1)
     except Exception as exc:
+        err_code = "keyring_write_verification_failed" if (
+            isinstance(exc, RuntimeError) and exc.args and exc.args[0] == "keyring_write_verification_failed"
+        ) else "keyring_error"
         _emit({
             "ok": False,
-            "error_code": "keyring_error",
+            "error_code": err_code,
             "error_type": type(exc).__name__,
             "http_status": _extract_http_status(exc),
         }, exit_code=1)
@@ -262,18 +389,27 @@ if __name__ == "__main__":
     main()
 """#
 
-    /// `drive_mount.py`: Non-TTY Google Drive mount bridge for `colab_cli.commands.automation`.
+    /// `drive_mount.py`: Hardened non-TTY Google Drive mount bridge for `colab_cli.commands.automation`.
     ///
-    /// - Disables `/dev/tty` opens so prompts read deterministically from Himalaya's `stdinPipe`.
-    /// - Intercepts `show_drive_auth_url` and `open_url_in_browser`, emitting a structured
-    ///   `HIMALAYA_DRIVE_EVENT:{"event":"auth_url","url":...}` JSON line to stdout.
-    /// - Enforces bounded timeout (`--timeout`, default `120`s) and isolated `--config`.
-    /// - Emits only exception class name (`type(exc).__name__`) and numeric HTTP status on error.
+    /// - Validates `automation` exports (`show_drive_auth_url`, `ColabRuntime`, `run_automation`) and
+    ///   `ColabRuntime.__init__` signature (`session_name`, `kernel_id`), exiting `3` fail-closed if missing.
+    /// - Disables `/dev/tty` opens and wraps `sys.stdin` so ONLY explicit `"continue"` proceeds;
+    ///   `"cancel"`, EOF `""`, or unexpected input raises `_DriveMountCancelled(BaseException)` which
+    ///   cannot be swallowed by `automation.py`'s `except Exception:`.
+    /// - Subclasses `auto.ColabRuntime` to reuse `session.kernel_id` (preventing orphan Jupyter kernels)
+    ///   and wraps `colab_request_hook` so cancellation or failed propagation immediately sends an error
+    ///   `colab_reply` over `wsclient.stdin_channel.send`, preventing a 120-second single-kernel deadlock.
     public static let driveMountBridge: String = #"""
 import argparse
 import builtins
+import inspect
 import json
+import os
 import sys
+
+
+class _DriveMountCancelled(BaseException):
+    pass
 
 
 def _emit_event(payload):
@@ -292,6 +428,43 @@ def _extract_http_status(exc):
     return None
 
 
+class _CommandStdin:
+    def __init__(self, inner):
+        self._inner = inner
+
+    def readline(self, *r_args, **r_kwargs):
+        line = self._inner.readline(*r_args, **r_kwargs)
+        if not line:
+            raise _DriveMountCancelled("stdin_eof")
+        cmd = line.strip().lower()
+        if cmd == "continue":
+            return "\n"
+        if cmd == "cancel":
+            raise _DriveMountCancelled("user_cancelled")
+        raise _DriveMountCancelled("unexpected_stdin_command")
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def _validate_automation_symbols(auto_mod):
+    for sym in ("show_drive_auth_url", "ColabRuntime", "run_automation"):
+        obj = getattr(auto_mod, sym, None)
+        if obj is None or not callable(obj):
+            _emit_event({"event": "error", "error_code": "missing_automation_symbol", "error_type": "AttributeError"})
+            os._exit(3)
+    try:
+        sig = inspect.signature(auto_mod.ColabRuntime.__init__)
+    except Exception:
+        _emit_event({"event": "error", "error_code": "invalid_runtime_signature", "error_type": "TypeError"})
+        os._exit(3)
+    params = sig.parameters
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    if not has_varkw and ("session_name" not in params or "kernel_id" not in params):
+        _emit_event({"event": "error", "error_code": "incompatible_runtime_signature", "error_type": "TypeError"})
+        os._exit(3)
+
+
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config", required=True)
@@ -305,6 +478,7 @@ def main():
         sys.exit(2)
 
     orig_open = builtins.open
+    orig_stdin = sys.stdin
 
     def _no_tty_open(file, *o_args, **o_kwargs):
         if isinstance(file, str) and file == "/dev/tty":
@@ -312,13 +486,112 @@ def main():
         return orig_open(file, *o_args, **o_kwargs)
 
     builtins.open = _no_tty_open
+    sys.stdin = _CommandStdin(orig_stdin)
+
+    orig_runtime_cls = None
+    auto = None
+    cancelled_emitted = False
+    propagation_failed = False
 
     try:
         import colab_cli.common as common
-        import colab_cli.commands.automation as auto
+        import colab_cli.commands.automation as auto_mod
+
+        auto = auto_mod
+        _validate_automation_symbols(auto)
 
         common.state.config_path = args.config
         auto.INTERACTIVE_AUTOMATION_TIMEOUT_SEC = max(5.0, float(args.timeout))
+
+        orig_runtime_cls = auto.ColabRuntime
+
+        class _GuardedColabRuntime(orig_runtime_cls):
+            def __init__(self, *r_args, **r_kwargs):
+                if r_kwargs.get("kernel_id") is None:
+                    sess_name = r_kwargs.get("session_name") or args.session
+                    try:
+                        stored_sess = common.state.store.get(sess_name)
+                    except Exception:
+                        stored_sess = None
+                    existing_kid = getattr(stored_sess, "kernel_id", None) if stored_sess is not None else None
+                    if existing_kid:
+                        r_kwargs["kernel_id"] = existing_kid
+                self._himalaya_wrapped_hook = None
+                super().__init__(*r_args, **r_kwargs)
+
+            @property
+            def colab_request_hook(self):
+                return self._himalaya_wrapped_hook
+
+            @colab_request_hook.setter
+            def colab_request_hook(self, raw_hook):
+                if raw_hook is None:
+                    self._himalaya_wrapped_hook = None
+                    return
+
+                def _monitored_hook(deserialize_msg, wsclient):
+                    nonlocal cancelled_emitted, propagation_failed
+                    content = deserialize_msg.get("content", {}) if isinstance(deserialize_msg, dict) else {}
+                    req_obj = content.get("request", {}) if isinstance(content, dict) else {}
+                    is_drive_req = req_obj.get("authType") == "dfs_ephemeral"
+                    meta = deserialize_msg.get("metadata", {}) if isinstance(deserialize_msg, dict) else {}
+                    msg_id = meta.get("colab_msg_id") if isinstance(meta, dict) else None
+
+                    reply_sent = False
+                    stdin_channel = getattr(wsclient, "stdin_channel", None)
+                    orig_send = getattr(stdin_channel, "send", None) if stdin_channel is not None else None
+
+                    def _send_error_reply():
+                        nonlocal reply_sent
+                        if not is_drive_req or reply_sent or msg_id is None or orig_send is None:
+                            return
+                        session_obj = getattr(wsclient, "session", None)
+                        if session_obj is None:
+                            return
+                        reply = session_obj.msg(
+                            "input_reply",
+                            {
+                                "value": {
+                                    "type": "colab_reply",
+                                    "colab_msg_id": msg_id,
+                                    "error": "Google Drive access was not given",
+                                }
+                            },
+                        )
+                        if isinstance(deserialize_msg, dict) and "header" in deserialize_msg:
+                            reply["parent_header"] = deserialize_msg["header"]
+                        orig_send(reply)
+                        reply_sent = True
+
+                    if stdin_channel is not None and callable(orig_send):
+                        def _tracking_send(msg, *s_args, **s_kwargs):
+                            nonlocal reply_sent
+                            reply_sent = True
+                            return orig_send(msg, *s_args, **s_kwargs)
+                        stdin_channel.send = _tracking_send
+
+                    try:
+                        handled = raw_hook(deserialize_msg, wsclient)
+                        if is_drive_req and handled and not reply_sent:
+                            propagation_failed = True
+                            _send_error_reply()
+                        return handled
+                    except _DriveMountCancelled:
+                        _send_error_reply()
+                        if not cancelled_emitted:
+                            cancelled_emitted = True
+                            _emit_event({"event": "cancelled"})
+                        raise
+                    except BaseException:
+                        _send_error_reply()
+                        raise
+                    finally:
+                        if stdin_channel is not None and callable(orig_send):
+                            stdin_channel.send = orig_send
+
+                self._himalaya_wrapped_hook = _monitored_hook
+
+        auto.ColabRuntime = _GuardedColabRuntime
 
         def _intercept_auth_url(uri):
             _emit_event({"event": "auth_url", "url": str(uri)})
@@ -336,7 +609,16 @@ def main():
             path=args.mount_path,
             timeout=auto.INTERACTIVE_AUTOMATION_TIMEOUT_SEC,
         )
+        if cancelled_emitted:
+            sys.exit(4)
+        if propagation_failed:
+            _emit_event({"event": "error", "error_code": "drive_propagation_failed", "error_type": "RuntimeError", "http_status": None})
+            sys.exit(1)
         _emit_event({"event": "completed", "mount_path": args.mount_path})
+    except _DriveMountCancelled:
+        if not cancelled_emitted:
+            _emit_event({"event": "cancelled"})
+        sys.exit(4)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
         if code != 0:
@@ -350,7 +632,10 @@ def main():
         })
         sys.exit(1)
     finally:
+        if auto is not None and orig_runtime_cls is not None:
+            auto.ColabRuntime = orig_runtime_cls
         builtins.open = orig_open
+        sys.stdin = orig_stdin
 
 
 if __name__ == "__main__":
@@ -358,41 +643,75 @@ if __name__ == "__main__":
 """#
 
     /// Remote VM verification snippet executed independently via `colab exec` after `drive_mount.py`
-    /// to prove `/proc/mounts` actually contains a live `fuse.drive` mount (anti-vacuous-truth).
-    public static let verifyFuseDriveMount: String = #"""
-import json
-import sys
+    /// to prove `/proc/mounts` contains a live `fuse.drive` mount at `mountPoint` AND that a real
+    /// `MyDrive` or `My Drive` directory exists inside it (anti-vacuous-truth against Colab's 120s
+    /// unauthorized empty `fuse.drive` fallback).
+    public static func verifyFuseDriveMountScript(mountPoint: String = "/content/drive") -> String {
+        let normalized = mountPoint
+            .replacingOccurrences(of: "\\", with: "\\\\")
+            .replacingOccurrences(of: "\"", with: "\\\"")
+            .replacingOccurrences(of: "\n", with: "")
+            .replacingOccurrences(of: "\r", with: "")
+        return """
+        import json, os, sys
 
-mounted = False
-mount_point = None
-try:
-    with open("/proc/mounts", "r", encoding="utf-8", errors="replace") as fh:
-        for line in fh:
-            parts = line.split()
-            if len(parts) >= 3 and parts[2] == "fuse.drive":
-                mounted = True
-                mount_point = parts[1]
-                break
-except Exception as exc:
-    sys.stdout.write(
-        "HIMALAYA_DRIVE_CHECK:" + json.dumps({"mounted": False, "error_type": type(exc).__name__}, separators=(",", ":")) + "\n"
-    )
-    sys.stdout.flush()
-    sys.exit(1)
+        expected_mount = os.path.normpath("\(normalized)")
+        mounts_path = os.environ.get("HIMALAYA_PROC_MOUNTS_PATH", "/proc/mounts")
+        fuse_present = False
+        my_drive_path = None
+        try:
+            with open(mounts_path, "r", encoding="utf-8", errors="replace") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) >= 3 and os.path.normpath(parts[1]) == expected_mount and parts[2] == "fuse.drive":
+                        fuse_present = True
+                        break
+            if fuse_present:
+                for candidate in ("MyDrive", "My Drive"):
+                    full = os.path.join(expected_mount, candidate)
+                    if os.path.isdir(full):
+                        my_drive_path = full
+                        break
+        except Exception as exc:
+            sys.stdout.write(
+                "HIMALAYA_DRIVE_CHECK:" + json.dumps({"mounted": False, "fuse_present": False, "my_drive_present": False, "error_type": type(exc).__name__}, separators=(",", ":")) + "\\n"
+            )
+            sys.stdout.flush()
+            sys.exit(1)
 
-sys.stdout.write(
-    "HIMALAYA_DRIVE_CHECK:" + json.dumps({"mounted": mounted, "mount_point": mount_point}, separators=(",", ":")) + "\n"
-)
-sys.stdout.flush()
-sys.exit(0 if mounted else 1)
-"""#
+        mounted = bool(fuse_present and my_drive_path is not None)
+        sys.stdout.write(
+            "HIMALAYA_DRIVE_CHECK:" + json.dumps({
+                "mounted": mounted,
+                "mount_point": expected_mount,
+                "fuse_present": fuse_present,
+                "my_drive_present": my_drive_path is not None,
+                "my_drive_path": my_drive_path,
+            }, separators=(",", ":")) + "\\n"
+        )
+        sys.stdout.flush()
+        sys.exit(0 if mounted else 1)
+        """
+    }
 
-    /// Direct `Client.unassign(endpoint)` bridge for unnamed `[?]` and cross-account Colab instances,
-    /// followed by `list_assignments()` absence verification and pruning from the isolated `--config` state.
+    /// Default remote VM `fuse.drive` + `MyDrive` verification script targeting `/content/drive`.
+    public static let verifyFuseDriveMount: String = verifyFuseDriveMountScript(mountPoint: "/content/drive")
+
+    /// Direct `Client.unassign(endpoint)` bridge for unnamed `[?]` and cross-account Colab instances:
+    /// - Strictly validates `endpoint` against `^[A-Za-z0-9._:-]{1,256}$` (rejecting `/`, `..`, `?`).
+    /// - When `--account-id <id>` is provided, builds an isolated `AuthorizedSession` directly from
+    ///   `SLOT_SERVICE` without switching the global active Keyring slot or triggering interactive OAuth.
+    /// - Cleans matching `--config` local `StateStore` entries even when the backend returns HTTP 404.
+    /// - Verifies absence via `Client.list_assignments()` unless `--skip-verify` is passed.
     public static let unassignEndpointBridge: String = #"""
 import argparse
 import json
+import re
 import sys
+import threading
+
+SLOT_SERVICE = "dev.himalaya.colab.slot"
+ENDPOINT_RE = re.compile(r"^[A-Za-z0-9._:-]{1,256}$")
 
 
 def _emit(payload, exit_code=0):
@@ -412,28 +731,105 @@ def _extract_http_status(exc):
     return None
 
 
+def _run_with_timeout(timeout_sec, fn, *args, **kwargs):
+    result_box = {"done": False, "value": None, "exc": None}
+
+    def _worker():
+        try:
+            result_box["value"] = fn(*args, **kwargs)
+        except BaseException as exc:
+            result_box["exc"] = exc
+        finally:
+            result_box["done"] = True
+
+    t = threading.Thread(target=_worker, daemon=True)
+    t.start()
+    t.join(timeout=max(0.1, float(timeout_sec)))
+    if not result_box["done"]:
+        raise TimeoutError()
+    if result_box["exc"] is not None:
+        raise result_box["exc"]
+    return result_box["value"]
+
+
+def _build_slot_client(account_id, timeout_sec):
+    import keyring
+    from colab_cli.client import Client, Prod
+
+    raw_slot = _run_with_timeout(timeout_sec, keyring.get_password, SLOT_SERVICE, account_id)
+    if not raw_slot:
+        raise LookupError("slot_not_found")
+    info = json.loads(raw_slot)
+    if not isinstance(info, dict):
+        raise ValueError("invalid_slot_payload")
+
+    try:
+        from google.oauth2.credentials import Credentials
+        from google.auth.transport.requests import AuthorizedSession, Request
+    except ImportError:
+        from colab_cli.auth import Credentials, Request
+        from colab_cli.auth import requests as google_requests
+        AuthorizedSession = google_requests.AuthorizedSession
+
+    creds = Credentials.from_authorized_user_info(info)
+    if getattr(creds, "expired", False) and getattr(creds, "refresh_token", None):
+        creds.refresh(Request())
+        to_json = getattr(creds, "to_json", None)
+        if callable(to_json):
+            try:
+                _run_with_timeout(timeout_sec, keyring.set_password, SLOT_SERVICE, account_id, to_json())
+            except Exception:
+                pass
+    session = AuthorizedSession(creds)
+    return Client(Prod(), session)
+
+
+def _prune_local_store(common_mod, endpoint):
+    local_sessions = common_mod.state.store.list() or {}
+    pruned = 0
+    for name, session in list(local_sessions.items()):
+        if getattr(session, "endpoint", None) == endpoint:
+            common_mod.state.store.remove(name)
+            pruned += 1
+    return pruned
+
+
 def main():
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--config", required=True)
     parser.add_argument("--endpoint", required=True)
+    parser.add_argument("--account-id", default=None)
+    parser.add_argument("--timeout", type=float, default=10.0)
     parser.add_argument("--skip-verify", action="store_true")
     try:
         args = parser.parse_args(sys.argv[1:])
     except SystemExit:
-        _emit({"ok": False, "error_type": "ArgumentError", "http_status": None}, exit_code=2)
+        _emit({"ok": False, "error_code": "invalid_arguments", "error_type": "ArgumentError", "http_status": None}, exit_code=2)
+
+    if not ENDPOINT_RE.match(args.endpoint) or ".." in args.endpoint:
+        _emit({
+            "ok": False,
+            "error_code": "invalid_endpoint",
+            "error_type": "ValueError",
+            "http_status": None,
+        }, exit_code=2)
 
     try:
         import colab_cli.common as common
 
         common.state.config_path = args.config
-        client = common.state.client
-        client.unassign(args.endpoint)
+        client = _build_slot_client(args.account_id, args.timeout) if args.account_id else common.state.client
 
-        # Remove any matching local session entry from the isolated --config StateStore.
-        local_sessions = common.state.store.list() or {}
-        for name, session in list(local_sessions.items()):
-            if getattr(session, "endpoint", None) == args.endpoint:
-                common.state.store.remove(name)
+        already_gone = False
+        try:
+            client.unassign(args.endpoint)
+        except Exception as unassign_exc:
+            if _extract_http_status(unassign_exc) == 404:
+                already_gone = True
+            else:
+                raise
+
+        pruned_local = _prune_local_store(common, args.endpoint)
 
         verified_absent = False
         if not args.skip_verify:
@@ -444,8 +840,20 @@ def main():
         _emit({
             "ok": True,
             "endpoint": args.endpoint,
+            "already_gone": already_gone,
+            "pruned_local": pruned_local,
             "verified_absent": verified_absent,
+            "http_status": 404 if already_gone else None,
         }, exit_code=0)
+    except TimeoutError:
+        _emit({
+            "ok": False,
+            "endpoint": args.endpoint,
+            "verified_absent": False,
+            "error_code": "keyring_timeout",
+            "error_type": "TimeoutError",
+            "http_status": None,
+        }, exit_code=1)
     except Exception as exc:
         _emit({
             "ok": False,
