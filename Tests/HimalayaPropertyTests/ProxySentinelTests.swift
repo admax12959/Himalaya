@@ -1483,4 +1483,124 @@ struct ProxySentinelTests {
         vm.configSheetPhase = .hidden
         #expect(vm.connectivitySnapshot == before, "Unrelated tab/sheet state must not churn connectivitySnapshot")
     }
+
+    @Test("TUN / Transparent gateway same-exit overseas IP is classified as .gatewayManaged (never false-positive .leaked), while restricted/non-TUN fail closed as .leaked")
+    func activeLeakAuditTUNTransparentTakeoverVsRealLeak() async throws {
+        // 1. User scenario: .externalProxy + active utun4 + both paths exit at 203.0.113.20 (US) -> .gatewayManaged("US")
+        let tunOverseasService = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 2, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { req, route, _, _, _ in
+                let host = req.url?.host?.lowercased() ?? ""
+                if host == "api6.ipify.org" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20"}"#.utf8))
+                }
+                if case .direct = route {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.20\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20","country":"US","timezone":"America/Los_Angeles"}"#.utf8))
+            },
+            interfacesInspector: { LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: ["utun4"], hasGlobalIPv6: false) },
+            systemProxyProvider: { nil }
+        )
+
+        var extCfg = ProxyConfig()
+        extCfg.routingMode = .externalProxy
+        extCfg.host = "127.0.0.1"
+        extCfg.mixedPort = 7897
+
+        let tunAudit = try await tunOverseasService.runActiveLeakAudit(config: extCfg, knownProxyEgress: nil)
+        #expect(tunAudit.dualPathStatus == .gatewayManaged(country: "US"))
+        #expect(!tunAudit.dualPathStatus.isLeaked)
+        #expect(!tunAudit.dualPathStatus.isVerifiedIsolated)
+        #expect(tunAudit.directMaskedIP == "203.0.•••.•••")
+        #expect(tunAudit.truthInput?.hasActiveTunnelInterface == true)
+
+        // 2. Direct / bypass-router mode with no local utun + shared overseas exit -> .gatewayManaged("US")
+        let bypassRouterService = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 1, socksReachable: false, httpReachable: false, httpsReachable: false)
+            },
+            httpTransport: { req, route, _, _, _ in
+                let host = req.url?.host?.lowercased() ?? ""
+                if host == "api6.ipify.org" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20"}"#.utf8))
+                }
+                if case .direct = route {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.20\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20","country":"US","timezone":"America/Los_Angeles"}"#.utf8))
+            },
+            interfacesInspector: { LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: [], hasGlobalIPv6: false) },
+            systemProxyProvider: { nil }
+        )
+        var directCfg = ProxyConfig()
+        directCfg.routingMode = .direct
+        let bypassAudit = try await bypassRouterService.runActiveLeakAudit(config: directCfg, knownProxyEgress: nil)
+        #expect(bypassAudit.dualPathStatus == .gatewayManaged(country: "US"))
+
+        // 3. Negative control A: active utun4 present, but shared exit is restricted (CN) -> MUST fail closed as .leaked
+        let tunRestrictedService = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 2, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { req, route, _, _, _ in
+                let host = req.url?.host?.lowercased() ?? ""
+                if host == "api6.ipify.org" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"198.51.100.9"}"#.utf8))
+                }
+                if case .direct = route {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=198.51.100.9\nloc=CN\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"198.51.100.9","country":"CN","timezone":"Asia/Shanghai"}"#.utf8))
+            },
+            interfacesInspector: { LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: ["utun4"], hasGlobalIPv6: false) },
+            systemProxyProvider: { nil }
+        )
+        let tunRestrictedAudit = try await tunRestrictedService.runActiveLeakAudit(config: extCfg, knownProxyEgress: nil)
+        #expect(tunRestrictedAudit.dualPathStatus == .leaked(sharedMaskedIP: "198.51.•••.•••"))
+
+        // 4. Negative control B: NO utun interface in .externalProxy mode + shared US IP -> MUST fail closed as .leaked
+        let noTUNService = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 2, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { req, route, _, _, _ in
+                let host = req.url?.host?.lowercased() ?? ""
+                if host == "api6.ipify.org" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20"}"#.utf8))
+                }
+                if case .direct = route {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.20\nloc=US\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20","country":"US","timezone":"America/Los_Angeles"}"#.utf8))
+            },
+            interfacesInspector: { LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: [], hasGlobalIPv6: false) },
+            systemProxyProvider: { nil }
+        )
+        let noTUNAudit = try await noTUNService.runActiveLeakAudit(config: extCfg, knownProxyEgress: nil)
+        #expect(noTUNAudit.dualPathStatus == .leaked(sharedMaskedIP: "203.0.•••.•••"))
+
+        // 5. Negative control C: active utun4, but GeoIP disagreement where direct reports restricted CN -> MUST fail closed as .leaked
+        let tunDisagreeService = ProxySentinelProbeService(
+            proxyProbe: { _, _ in
+                ProxyHealthReport(isHealthy: true, latencyMs: 2, socksReachable: true, httpReachable: true, httpsReachable: true)
+            },
+            httpTransport: { req, route, _, _, _ in
+                let host = req.url?.host?.lowercased() ?? ""
+                if host == "api6.ipify.org" {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20"}"#.utf8))
+                }
+                if case .direct = route {
+                    return HTTPByteResponse(statusCode: 200, etag: nil, data: Data("ip=203.0.113.20\nloc=CN\n".utf8))
+                }
+                return HTTPByteResponse(statusCode: 200, etag: nil, data: Data(#"{"ip":"203.0.113.20","country":"US","timezone":"America/Los_Angeles"}"#.utf8))
+            },
+            interfacesInspector: { LocalNetworkInterfacesSnapshot(physicalInterfaces: ["en0"], activeTunnelInterfaces: ["utun4"], hasGlobalIPv6: false) },
+            systemProxyProvider: { nil }
+        )
+        let tunDisagreeAudit = try await tunDisagreeService.runActiveLeakAudit(config: extCfg, knownProxyEgress: nil)
+        #expect(tunDisagreeAudit.dualPathStatus == .leaked(sharedMaskedIP: "203.0.•••.•••"))
+    }
 }

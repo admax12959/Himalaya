@@ -1271,8 +1271,10 @@ private struct LeakDualPathLedgerRow: View, Equatable {
             .spinner
         } else {
             switch data.status {
-            case .untested, .gatewayManaged:
+            case .untested:
                 .hollowRing
+            case .gatewayManaged:
+                .solidDot(HimalayaColor.textSecondary(isDark))
             case .isolated:
                 .solidDot(HimalayaColor.statusGreen(isDark))
             case .leaked:
@@ -1290,9 +1292,9 @@ private struct LeakDualPathLedgerRow: View, Equatable {
             HimalayaColor.textSecondary(isDark)
         } else {
             switch data.status {
-            case .untested, .gatewayManaged:
+            case .untested:
                 HimalayaColor.textSecondary(isDark)
-            case .isolated:
+            case .isolated, .gatewayManaged:
                 HimalayaColor.textPrimary(isDark)
             case .leaked:
                 HimalayaColor.statusRed(isDark)
@@ -1320,7 +1322,13 @@ private struct LeakDualPathLedgerRow: View, Equatable {
             }
         case .leaked(let shared):
             "\(shared) (\(data.l10n.sentinelLeakDualPathEvidenceSameAsProxy))"
-        case .untested, .gatewayManaged, .inconclusive:
+        case .gatewayManaged:
+            if let directIP = data.directMaskedIP, !directIP.isEmpty {
+                "\(directIP) (\(data.l10n.sentinelLeakDualPathEvidenceTUNManaged))"
+            } else {
+                data.l10n.sentinelLeakDualPathEvidenceTUNManaged
+            }
+        case .untested, .inconclusive:
             if let directIP = data.directMaskedIP, !directIP.isEmpty {
                 directIP
             } else {
@@ -1358,6 +1366,12 @@ private struct LeakDualPathLedgerRow: View, Equatable {
                     Text("\(data.l10n.sentinelLeakEvidenceRemediation): \(data.l10n.sentinelLeakDualPathRemediation)")
                         .font(.system(size: 12))
                         .foregroundStyle(HimalayaColor.statusRed(isDark))
+                        .lineSpacing(2)
+                        .fixedSize(horizontal: false, vertical: true)
+                } else if case .gatewayManaged = data.status {
+                    Text(data.l10n.sentinelLeakDualPathGatewayNote)
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
                         .lineSpacing(2)
                         .fixedSize(horizontal: false, vertical: true)
                 } else if case .inconclusive(let reason) = data.status, !reason.isEmpty {

@@ -794,6 +794,30 @@ public enum IPv6LeakStatus: Codable, Sendable, Equatable, Hashable {
     }
 }
 
+/// Canonical egress region policy shared across Core truth reduction and Infra diagnostics.
+public enum ProxyEgressRegionPolicy {
+    /// Egress regions that always fail closed (e.g., CN indicates direct leak or domestic egress).
+    public static let hardBlockedRegionCodes: Set<String> = [
+        "CN"
+    ]
+
+    /// Restricted regions that must never be excused as healthy overseas transparent tunnel exits.
+    public static let restrictedRegionCodes: Set<String> = [
+        "CN", "HK", "MO", "RU", "BY", "CU", "IR", "KP", "SY"
+    ]
+
+    public static func normalizedCountryCode(_ raw: String?) -> String? {
+        guard let raw else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    public static func isRestricted(_ raw: String?) -> Bool {
+        guard let code = normalizedCountryCode(raw) else { return false }
+        return restrictedRegionCodes.contains(code)
+    }
+}
+
 public enum DualPathLeakStatus: Codable, Sendable, Equatable, Hashable {
     case untested
     case isolated(proxyCountry: String?, directCountry: String?)

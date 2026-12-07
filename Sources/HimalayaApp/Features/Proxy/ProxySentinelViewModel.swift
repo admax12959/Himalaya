@@ -2142,6 +2142,7 @@ public final class ProxySentinelViewModel {
         let proxyCountry: String?
         let directBaseline: DirectBaselineProbeOutcome
         let proxyResolved: Bool
+        var hasActiveTunnelInterface = false
 
         switch audit.dualPathStatus {
         case .isolated(let pCC, let dCC):
@@ -2160,11 +2161,20 @@ public final class ProxySentinelViewModel {
                 countryCode: nil,
                 matchesProxyIP: true
             )
+        case .gatewayManaged(let country):
+            proxyCountry = country ?? audit.refreshedEgress?.identity.countryCode
+            proxyResolved = true
+            hasActiveTunnelInterface = true
+            directBaseline = .resolved(
+                maskedIP: audit.directMaskedIP ?? audit.refreshedEgress?.identity.maskedIP ?? "—",
+                countryCode: country,
+                matchesProxyIP: true
+            )
         case .inconclusive(let reason):
             proxyCountry = audit.refreshedEgress?.identity.countryCode
             proxyResolved = true
             directBaseline = .unavailable(reason: reason)
-        case .untested, .gatewayManaged:
+        case .untested:
             proxyCountry = audit.refreshedEgress?.identity.countryCode
             proxyResolved = false
             directBaseline = .unavailable(reason: "Untested")
@@ -2190,6 +2200,7 @@ public final class ProxySentinelViewModel {
             proxyEgressCountryCode: proxyCountry,
             proxyEgressResolved: proxyResolved,
             hasLocalGlobalIPv6: hasLocalV6,
+            hasActiveTunnelInterface: hasActiveTunnelInterface,
             directBaseline: directBaseline,
             directIPv6: directV6
         )

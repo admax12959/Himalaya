@@ -636,6 +636,7 @@ struct LeakSecurityFormalTests {
         var evaluated = 0
         var greenCases = 0
         var redCases = 0
+        var gatewayNeutralCases = 0
         var violations = 0
 
         for dual in dualPaths {
@@ -689,8 +690,8 @@ struct LeakSecurityFormalTests {
                             }
                         }
 
-                        // Passive / untested / inconclusive / localExposed NEVER green
-                        if v6 == .passiveNoLocalIPv6 || v6 == .untested || v6 == .localInterfaceExposed || v6 == .unavailable {
+                        // Passive / untested / inconclusive / localExposed / gatewayManaged NEVER green
+                        if v6 == .passiveNoLocalIPv6 || v6 == .untested || v6 == .localInterfaceExposed || v6 == .unavailable || dual.isGatewayManaged {
                             if verdict.isAllGreen || verdict.tone == .green {
                                 violations += 1
                             }
@@ -699,6 +700,20 @@ struct LeakSecurityFormalTests {
                         // Exact auto-expand invariant (only fault rows, never timezone)
                         let dualInc: Bool = if case .inconclusive = dual { true } else { false }
                         let v6Inc: Bool = if case .inconclusive = v6 { true } else { false }
+
+                        // Transparent gateway/TUN verdict stays neutral (never false red leak, never awaitingFirstAudit)
+                        if case .gatewayManaged(let country) = dual,
+                           !v6.isLeaked,
+                           !offline,
+                           v6 != .localInterfaceExposed,
+                           !v6Inc,
+                           (policy == nil || policy!.isAllPassed)
+                        {
+                            gatewayNeutralCases += 1
+                            if verdict.kind != .transparentGatewayManaged(country: country) || verdict.tone != .neutral {
+                                violations += 1
+                            }
+                        }
                         let expectedDualExpand = dual.isLeaked || dualInc
                         let expectedV6Expand = v6.isLeaked || v6 == .localInterfaceExposed || v6Inc
                         let expectedPolicyExpand = (policy != nil) && !(policy!.isAllPassed)
@@ -731,6 +746,7 @@ struct LeakSecurityFormalTests {
         #expect(evaluated == 5 * 7 * 8 * 2, "Anti-false-green: expected all 560 Cartesian states evaluated, got \(evaluated)")
         #expect(greenCases == 2, "Anti-false-green: strictly 2 all-green combinations (4/4 and 2/2 when online + isolated + verifiedClean), got \(greenCases)")
         #expect(redCases > 100, "Anti-false-green: hard-leak combinations must be non-empty")
+        #expect(gatewayNeutralCases > 0, "Anti-false-green: transparent gateway/TUN neutral combinations must be non-empty")
         #expect(violations == 0, "LeakPostureVerdict exhaustive product detected \(violations) violations")
     }
 

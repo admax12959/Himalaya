@@ -878,4 +878,90 @@ struct LeakSecurityUITests {
         #expect(!en.sentinelCopiedShort.hasPrefix("✓"))
         #expect(!zh.sentinelCopiedShort.hasPrefix("✓"))
     }
+
+    @Test("TUN Regression: shared overseas exit under active TUN renders neutral .transparentGatewayManaged (zero red false positive, zero false green)")
+    @MainActor
+    func tunSharedOverseasExitRendersNeutralGatewayManaged() async throws {
+        let paths = Self.makeTempPaths("tun-shared-overseas-exit")
+        let prefs = AppPreferencesController(paths: paths, enableDiskPersistence: false)
+        let proxyHub = ProxyHubViewModel(
+            paths: paths,
+            enableIO: false,
+            overrideHealth: ProxyHealthReport(isHealthy: true, latencyMs: 2, socksReachable: true, httpReachable: true, httpsReachable: true),
+            autoStartTasks: false
+        )
+
+        let seeded = ProxySentinelPersistedState(
+            lastEgress: ProxyEgressIdentity(
+                maskedIP: "203.0.•••.•••",
+                countryCode: "US",
+                city: "Los Angeles",
+                organization: "AS13335",
+                timezoneID: "America/Los_Angeles",
+                latencyMs: 42
+            ),
+            lastPolicy: ProxyPolicyCheckSnapshot(passedCount: 4, totalCount: 4)
+        )
+        let tunInput = ActiveLeakAuditTruthInput(
+            routingMode: .externalProxy,
+            localProxyReachable: true,
+            proxyEgressCountryCode: "US",
+            proxyEgressResolved: true,
+            hasLocalGlobalIPv6: false,
+            hasActiveTunnelInterface: true,
+            directBaseline: .resolved(maskedIP: "203.0.•••.•••", countryCode: "US", matchesProxyIP: true),
+            directIPv6: .confirmedBlocked
+        )
+        let service = ScriptedLeakProbeService { _, _ in
+            ActiveLeakAuditOutput(
+                dualPathStatus: .gatewayManaged(country: "US"),
+                ipv6Status: .verifiedClean,
+                refreshedEgress: ProxyEgressProbeOutput(
+                    identity: ProxyEgressIdentity(
+                        maskedIP: "203.0.•••.•••",
+                        countryCode: "US",
+                        city: "Los Angeles",
+                        organization: "AS13335",
+                        timezoneID: "America/Los_Angeles",
+                        latencyMs: 42
+                    ),
+                    rawIPForMemoryOnly: "203.0.113.20"
+                ),
+                directMaskedIP: "203.0.•••.•••",
+                truthInput: tunInput,
+                elapsedMs: 18
+            )
+        }
+        let vm = ProxySentinelViewModel(
+            proxyHub: proxyHub,
+            preferencesController: prefs,
+            paths: paths,
+            probeService: service,
+            enableIO: false,
+            autoStartTasks: false,
+            overridePersisted: seeded
+        )
+        defer { vm.shutdown() }
+
+        vm.runActiveLeakAudit()
+        let deadline = ContinuousClock.now.advanced(by: .seconds(15))
+        while vm.leakSecuritySnapshot.isAuditBusy && ContinuousClock.now < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        let snap = vm.leakSecuritySnapshot
+        #expect(snap.leakSnapshot.dualPath == .gatewayManaged(country: "US"))
+        #expect(snap.leakSnapshot.directMaskedIP == "203.0.•••.•••")
+        #expect(snap.verdict.kind == .transparentGatewayManaged(country: "US"))
+        #expect(snap.verdict.tone == .neutral)
+        #expect(!snap.verdict.isAllGreen, "Anti-false-green: TUN shared exit must stay neutral, never green")
+        #expect(!snap.verdict.autoExpandRows.contains(.dualPath), "Non-fault TUN takeover must not auto-expand as a leak")
+        #expect(!vm.alertSnapshot.activeCauses.contains(.dualPathLeak), "TUN takeover must not trigger dualPathLeak alert")
+
+        let zh = L10n(.zhHans)
+        let en = L10n(.en)
+        #expect(zh.sentinelLeakDualPathReadout(.gatewayManaged(country: "US")) == "TUN 透明接管 · US")
+        #expect(en.sentinelLeakDualPathReadout(.gatewayManaged(country: "US")) == "TUN Managed · US")
+        #expect(zh.sentinelSanctuaryVerdictTitle(.transparentGatewayManaged(country: "US")) == "TUN / 透明网关接管（US）")
+    }
 }

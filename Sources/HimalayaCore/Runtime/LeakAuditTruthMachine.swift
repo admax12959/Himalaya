@@ -21,8 +21,20 @@ public struct ActiveLeakAuditTruthInput: Codable, Sendable, Equatable, Hashable 
     public let proxyEgressCountryCode: String?
     public let proxyEgressResolved: Bool
     public let hasLocalGlobalIPv6: Bool
+    public let hasActiveTunnelInterface: Bool
     public let directBaseline: DirectBaselineProbeOutcome
     public let directIPv6: DirectIPv6ProbeOutcome
+
+    private enum CodingKeys: String, CodingKey {
+        case routingMode
+        case localProxyReachable
+        case proxyEgressCountryCode
+        case proxyEgressResolved
+        case hasLocalGlobalIPv6
+        case hasActiveTunnelInterface
+        case directBaseline
+        case directIPv6
+    }
 
     public init(
         routingMode: ProxyRoutingMode,
@@ -30,6 +42,7 @@ public struct ActiveLeakAuditTruthInput: Codable, Sendable, Equatable, Hashable 
         proxyEgressCountryCode: String?,
         proxyEgressResolved: Bool,
         hasLocalGlobalIPv6: Bool,
+        hasActiveTunnelInterface: Bool = false,
         directBaseline: DirectBaselineProbeOutcome,
         directIPv6: DirectIPv6ProbeOutcome
     ) {
@@ -38,8 +51,21 @@ public struct ActiveLeakAuditTruthInput: Codable, Sendable, Equatable, Hashable 
         self.proxyEgressCountryCode = proxyEgressCountryCode
         self.proxyEgressResolved = proxyEgressResolved
         self.hasLocalGlobalIPv6 = hasLocalGlobalIPv6
+        self.hasActiveTunnelInterface = hasActiveTunnelInterface
         self.directBaseline = directBaseline
         self.directIPv6 = directIPv6
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.routingMode = try c.decode(ProxyRoutingMode.self, forKey: .routingMode)
+        self.localProxyReachable = try c.decode(Bool.self, forKey: .localProxyReachable)
+        self.proxyEgressCountryCode = try c.decodeIfPresent(String.self, forKey: .proxyEgressCountryCode)
+        self.proxyEgressResolved = try c.decode(Bool.self, forKey: .proxyEgressResolved)
+        self.hasLocalGlobalIPv6 = try c.decode(Bool.self, forKey: .hasLocalGlobalIPv6)
+        self.hasActiveTunnelInterface = try c.decodeIfPresent(Bool.self, forKey: .hasActiveTunnelInterface) ?? false
+        self.directBaseline = try c.decode(DirectBaselineProbeOutcome.self, forKey: .directBaseline)
+        self.directIPv6 = try c.decode(DirectIPv6ProbeOutcome.self, forKey: .directIPv6)
     }
 }
 
@@ -90,8 +116,14 @@ public struct LeakAuditSnapshot: Codable, Sendable, Equatable, Hashable {
 /// 2. `C2IPv6FailClosed`: When `directIPv6 == .failedOrTimedOut` or audit fails, `ipv6` NEVER becomes
 ///    `.verifiedClean` (preserves `.localInterfaceExposed` when local NIC has global IPv6, else `.inconclusive`).
 /// 3. `PassiveNeverFabricatesGreen`: Passive NIC sweeps NEVER transition `ipv6` to `.verifiedClean`
-///    (emit `.passiveNoLocalIPv6` or `.localInterfaceExposed`) and NEVER transition `dualPath` to `.isolated`,
-///    while preserving active verdicts and `policy` across both `.externalProxy` and `.direct` modes.
+///    (emit `.passiveNoLocalIPv6` or `.localInterfaceExposed`) and NEVER transition `dualPath` to
+///    `.isolated` or `.gatewayManaged`, while preserving active verdicts and `policy` across both
+///    `.externalProxy` and `.direct` modes.
+/// 4. `TransparentTunnelTakeoverDistinction`: When `matchesProxyIP == true`, an active kernel TUN
+///    interface (`hasActiveTunnelInterface`) or transparent gateway mode (`.direct`) with a verified
+///    non-restricted overseas exit emits `.gatewayManaged(country:)` (never false-positive `.leaked`,
+///    never false-green `.isolated`). Restricted/unknown regions or non-TUN `.externalProxy` still
+///    fail closed as `.leaked`.
 /// 4. `C6ConfigChangeAtomicClear`: `.proxyConfigChanged` atomically resets `dualPath == .untested`,
 ///    `ipv6 == .untested`, `policy == nil`, `directMaskedIP == nil`, and prevents in-flight runs from landing stale verdicts.
 /// 5. `MonotonicGenerationIsolation`: Stale `auditCompleted` / `auditFailed` / `cancelSettled` callbacks are strictly ignored.
@@ -202,7 +234,19 @@ public struct LeakAuditTruthMachine: Codable, Sendable, Equatable, Hashable {
                 dualPath = .inconclusive(reason)
             case .resolved(let maskedIP, let directCountry, let matchesProxyIP):
                 if matchesProxyIP {
-                    dualPath = .leaked(sharedMaskedIP: maskedIP)
+                    let normalizedProxyCountry = ProxyEgressRegionPolicy.normalizedCountryCode(input.proxyEgressCountryCode)
+                    let normalizedDirectCountry = ProxyEgressRegionPolicy.normalizedCountryCode(directCountry)
+                    let sharedCountry = normalizedProxyCountry ?? normalizedDirectCountry
+                    let eitherRestricted = ProxyEgressRegionPolicy.isRestricted(normalizedProxyCountry)
+                        || ProxyEgressRegionPolicy.isRestricted(normalizedDirectCountry)
+                    let isTransparentTakeover = (input.hasActiveTunnelInterface || input.routingMode == .direct)
+                        && sharedCountry != nil
+                        && !eitherRestricted
+                    if isTransparentTakeover {
+                        dualPath = .gatewayManaged(country: sharedCountry)
+                    } else {
+                        dualPath = .leaked(sharedMaskedIP: maskedIP)
+                    }
                 } else {
                     dualPath = .isolated(
                         proxyCountry: input.proxyEgressCountryCode,
@@ -241,10 +285,8 @@ public struct LeakAuditTruthMachine: Codable, Sendable, Equatable, Hashable {
             let nextPolicy: ProxyPolicyCheckSnapshot? = policy
 
             // Preserve active dual-path measurements across both `.externalProxy` and `.direct` modes;
-            // migrate any legacy `.gatewayManaged` persistence back to `.untested` rather than fabricating it.
-            let nextDualPath: DualPathLeakStatus = snapshot.dualPath.isGatewayManaged
-                ? .untested
-                : snapshot.dualPath
+            // passive sweeps never fabricate `.isolated` or `.gatewayManaged` from `.untested`.
+            let nextDualPath: DualPathLeakStatus = snapshot.dualPath
 
             let nextIPv6: IPv6LeakStatus = {
                 // Never allow a passive sweep to mask an active confirmed IPv6 leak.

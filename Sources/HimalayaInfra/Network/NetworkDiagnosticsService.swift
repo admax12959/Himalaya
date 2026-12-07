@@ -173,13 +173,9 @@ public struct NetworkDiagnosticsService: NetworkDiagnosticsProbing, Sendable {
         "www.googleapis.com"
     ]
     /// Egress regions that always fail closed (e.g., CN indicates direct leak or unsupported domestic egress).
-    public static let hardBlockedRegionCodes: Set<String> = [
-        "CN"
-    ]
+    public static let hardBlockedRegionCodes: Set<String> = ProxyEgressRegionPolicy.hardBlockedRegionCodes
     /// Additional restricted regions that produce a `.restricted` warning.
-    public static let restrictedRegionCodes: Set<String> = [
-        "CN", "HK", "MO", "RU", "BY", "CU", "IR", "KP", "SY"
-    ]
+    public static let restrictedRegionCodes: Set<String> = ProxyEgressRegionPolicy.restrictedRegionCodes
     public static let protectedNoProxyHosts: [String] = AntigravityLaunchOverrides.protectedNoProxyHosts
 
     public static let sharedDirectBaselineCache = DirectBaselineCache(ttl: directBaselineCacheTTL)

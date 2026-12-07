@@ -4400,6 +4400,23 @@ public struct L10n: Sendable, Equatable {
             )
         case .ipv6LocalExposed:
             return t(en: "Global IPv6 Interface Exposed", zhHans: "本机存在公网 IPv6 暴露面", zhHant: "本機存在公網 IPv6 暴露面", ja: "グローバル IPv6 インターフェースを検出", de: "Globale IPv6-Schnittstelle aktiv")
+        case .transparentGatewayManaged(let country):
+            if let country, !country.isEmpty {
+                return t(
+                    en: "TUN / Transparent Exit (\(country))",
+                    zhHans: "TUN / 透明网关接管（\(country)）",
+                    zhHant: "TUN / 透明閘道接管（\(country)）",
+                    ja: "TUN / 透過ゲートウェイ制御（\(country)）",
+                    de: "TUN / Transparenter Exit (\(country))"
+                )
+            }
+            return t(
+                en: "TUN / Transparent Exit",
+                zhHans: "TUN / 透明网关接管",
+                zhHant: "TUN / 透明閘道接管",
+                ja: "TUN / 透過ゲートウェイ制御",
+                de: "TUN / Transparenter Exit"
+            )
         case .awaitingFirstAudit:
             return t(en: "Awaiting Active Leak Audit", zhHans: "等待首次防漏体检", zhHant: "等待首次防漏體檢", ja: "初回の能動リーク診断待ち", de: "Warte auf aktive Leak-Prüfung")
         case .basicIsolationReady:
@@ -4456,6 +4473,14 @@ public struct L10n: Sendable, Equatable {
                 zhHant: "本機網卡存在公網 IPv6 位址，請發起主動實測確認未繞過代理。",
                 ja: "ローカル NIC にグローバル IPv6 があります。能動診断で迂回の有無を確認してください。",
                 de: "Lokales globales IPv6 erkannt. Aktive Prüfung zur Bestätigung der Abschirmung starten."
+            )
+        case .transparentGatewayManaged:
+            return t(
+                en: "Both probes exited via the same overseas TUN or transparent gateway, so an unproxied ISP baseline cannot be measured; held neutral under fail-closed rules.",
+                zhHans: "双路探测均经由海外 TUN 或透明网关同出口出网，无法独立测得物理直连基线；无同源泄漏风险，按 Fail-Closed 原则保持中立。",
+                zhHant: "雙路探測均經由海外 TUN 或透明閘道同出口出網，無法獨立測得實體直連基線；無同源洩漏風險，按 Fail-Closed 原則保持中立。",
+                ja: "両経路とも海外 TUN または透過ゲートウェイ経由のため独立した直結基準 IP を計測できません。リークではないため Fail-Closed 原則により中立表示です。",
+                de: "Beide Prüfpfade liefen über denselben Auslands-TUN/Gateway-Exit; eine unabhängige ISP-Basis-IP ist nicht messbar (kein Leak, Fail-Closed neutral)."
             )
         case .awaitingFirstAudit:
             return t(
@@ -4567,8 +4592,25 @@ public struct L10n: Sendable, Equatable {
 
     public func sentinelLeakDualPathReadout(_ status: DualPathLeakStatus) -> String {
         switch status {
-        case .untested, .gatewayManaged:
+        case .untested:
             return t(en: "Untested", zhHans: "未实测", zhHant: "未實測", ja: "未実測", de: "Ungeprüft")
+        case .gatewayManaged(let country):
+            if let country, !country.isEmpty {
+                return t(
+                    en: "TUN Managed · \(country)",
+                    zhHans: "TUN 透明接管 · \(country)",
+                    zhHant: "TUN 透明接管 · \(country)",
+                    ja: "TUN 透過接管 · \(country)",
+                    de: "TUN verwaltet · \(country)"
+                )
+            }
+            return t(
+                en: "TUN Managed",
+                zhHans: "TUN 透明接管",
+                zhHant: "TUN 透明接管",
+                ja: "TUN 透過接管",
+                de: "TUN verwaltet"
+            )
         case .isolated(let proxyCountry, let directCountry):
             let p = proxyCountry ?? "—"
             let d = directCountry ?? "—"
@@ -4649,6 +4691,20 @@ public struct L10n: Sendable, Equatable {
 
     public var sentinelLeakDualPathEvidenceSameAsProxy: String {
         t(en: "Same as proxy", zhHans: "与代理相同", zhHant: "與代理相同", ja: "プロキシと同一", de: "Identisch mit Proxy")
+    }
+
+    public var sentinelLeakDualPathEvidenceTUNManaged: String {
+        t(en: "Captured by TUN", zhHans: "经 TUN 接管", zhHant: "經 TUN 接管", ja: "TUN 経由", de: "Über TUN erfasst")
+    }
+
+    public var sentinelLeakDualPathGatewayNote: String {
+        t(
+            en: "An active TUN interface or transparent gateway captured the direct baseline probe and routed both paths through the same overseas exit. This is expected under TUN mode rather than a leak; under fail-closed rules it stays neutral instead of green.",
+            zhHans: "检测到活跃 TUN 虚拟网卡或透明网关，直连基线探针同样经海外节点出网，两路出口一致属正常现象而非泄漏；因无法独立测得物理直连基线，按 Fail-Closed 原则暂不标绿。",
+            zhHant: "偵測到活躍 TUN 虛擬網卡或透明閘道，直連基線探針同樣經海外節點出網，兩路出口一致屬正常現象而非洩漏；因無法獨立測得實體直連基線，按 Fail-Closed 原則暫不標綠。",
+            ja: "アクティブな TUN または透過ゲートウェイにより直結基準プローブも同一の海外出口を経由しました。TUN モードでは正常でありリークではありませんが、Fail-Closed 原則により中立表示を維持します。",
+            de: "Ein aktives TUN-Interface oder transparentes Gateway hat auch den Direkt-Probe über denselben Auslands-Exit geleitet. Dies ist im TUN-Modus normal (kein Leak) und bleibt nach Fail-Closed neutral."
+        )
     }
 
     public var sentinelLeakIPv6PassiveEvidence: String {

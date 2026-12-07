@@ -2325,6 +2325,10 @@ struct ExhaustiveBFSModelCheckerTests {
         var reachedExternalAllGreen = false
         var reachedDirectAllGreen = false
         var reachedDirectLeaked = false
+        var reachedExternalTUNGatewayManaged = false
+        var reachedDirectTUNGatewayManaged = false
+        var reachedExternalTUNRestrictedLeaked = false
+        var reachedExternalNoTUNLeaked = false
         var reachedDirectPolicyPreserved = false
         var reachedC1InconclusiveExternal = false
         var reachedC1InconclusiveDirect = false
@@ -2394,6 +2398,36 @@ struct ExhaustiveBFSModelCheckerTests {
                 directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: true),
                 directIPv6: .escaped(maskedIPv6: "2001:db8:••••:••••")
             )
+            let extNoTUNOverseasLeakedInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "US",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                hasActiveTunnelInterface: false,
+                directBaseline: .resolved(maskedIP: "203.0.•••.•••", countryCode: "US", matchesProxyIP: true),
+                directIPv6: .confirmedBlocked
+            )
+            let extTUNOverseasSameExitInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "US",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                hasActiveTunnelInterface: true,
+                directBaseline: .resolved(maskedIP: "203.0.•••.•••", countryCode: "US", matchesProxyIP: true),
+                directIPv6: .confirmedBlocked
+            )
+            let extTUNRestrictedSameExitInput = ActiveLeakAuditTruthInput(
+                routingMode: .externalProxy,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "CN",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                hasActiveTunnelInterface: true,
+                directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: true),
+                directIPv6: .confirmedBlocked
+            )
 
             // Direct / bypass-router / TUN mode real active audit payloads
             let directC1NoEgressInput = ActiveLeakAuditTruthInput(
@@ -2432,6 +2466,16 @@ struct ExhaustiveBFSModelCheckerTests {
                 directBaseline: .resolved(maskedIP: "198.51.•••.•••", countryCode: "CN", matchesProxyIP: false),
                 directIPv6: .confirmedBlocked
             )
+            let directTUNOverseasSameExitInput = ActiveLeakAuditTruthInput(
+                routingMode: .direct,
+                localProxyReachable: true,
+                proxyEgressCountryCode: "US",
+                proxyEgressResolved: true,
+                hasLocalGlobalIPv6: false,
+                hasActiveTunnelInterface: true,
+                directBaseline: .resolved(maskedIP: "203.0.•••.•••", countryCode: "US", matchesProxyIP: true),
+                directIPv6: .confirmedBlocked
+            )
             let directLeakedBothInput = ActiveLeakAuditTruthInput(
                 routingMode: .direct,
                 localProxyReachable: true,
@@ -2456,10 +2500,14 @@ struct ExhaustiveBFSModelCheckerTests {
                 .auditCompleted(generation: active, input: extC2NoLocalTimeoutInput),
                 .auditCompleted(generation: active, input: extCleanInput),
                 .auditCompleted(generation: active, input: extLeakedBothInput),
+                .auditCompleted(generation: active, input: extNoTUNOverseasLeakedInput),
+                .auditCompleted(generation: active, input: extTUNOverseasSameExitInput),
+                .auditCompleted(generation: active, input: extTUNRestrictedSameExitInput),
                 .auditCompleted(generation: active, input: directC1NoEgressInput),
                 .auditCompleted(generation: active, input: directC1NoBaselineInput),
                 .auditCompleted(generation: active, input: directC2ExposedTimeoutInput),
                 .auditCompleted(generation: active, input: directIsolatedCleanInput),
+                .auditCompleted(generation: active, input: directTUNOverseasSameExitInput),
                 .auditCompleted(generation: active, input: directLeakedBothInput),
                 .auditCompleted(generation: staleGen, input: extCleanInput),
                 .auditCompleted(generation: staleGen, input: directIsolatedCleanInput),
@@ -2484,16 +2532,18 @@ struct ExhaustiveBFSModelCheckerTests {
                     hasProgressTransition = true
                 }
 
-                // L0: Machine NEVER fabricates `.gatewayManaged` from any non-gateway state
-                if !current.snapshot.dualPath.isGatewayManaged && m.snapshot.dualPath.isGatewayManaged {
+                // L0: `.gatewayManaged` can NEVER be green (Anti-False-Green) and NEVER fabricated by non-audit events
+                if m.snapshot.dualPath.isGatewayManaged && m.snapshot.isAllGreen {
+                    violations += 1
+                }
+                if case .auditCompleted = event {
+                    // Validated strictly in L1 below
+                } else if !current.snapshot.dualPath.isGatewayManaged && m.snapshot.dualPath.isGatewayManaged {
                     violations += 1
                 }
 
-                // L1: C1 Dual-Path Fail-Closed & Real Isolation/Leak Evaluation (BOTH .externalProxy and .direct)
+                // L1: C1 Dual-Path Fail-Closed & Real Isolation/Leak/TUN-Takeover Evaluation (BOTH .externalProxy and .direct)
                 if case .auditCompleted(let gen, let input) = event, gen == active, current.isAuditing {
-                    if m.snapshot.dualPath.isGatewayManaged {
-                        violations += 1
-                    }
                     if m.snapshot.policy != current.snapshot.policy {
                         violations += 1
                     }
@@ -2504,7 +2554,7 @@ struct ExhaustiveBFSModelCheckerTests {
                     }()
 
                     if !input.proxyEgressResolved || baselineUnavailable || (input.routingMode == .externalProxy && !input.localProxyReachable) {
-                        if m.snapshot.dualPath.isVerifiedIsolated || m.snapshot.isAllGreen {
+                        if m.snapshot.dualPath.isVerifiedIsolated || m.snapshot.dualPath.isGatewayManaged || m.snapshot.isAllGreen {
                             violations += 1
                         }
                         if case .inconclusive = m.snapshot.dualPath {
@@ -2518,11 +2568,35 @@ struct ExhaustiveBFSModelCheckerTests {
                         }
                     } else if case .resolved(let maskedIP, let directCountry, let matchesProxyIP) = input.directBaseline {
                         if matchesProxyIP {
-                            if m.snapshot.dualPath != .leaked(sharedMaskedIP: maskedIP) || m.snapshot.isAllGreen {
-                                violations += 1
-                            }
-                            if input.routingMode == .direct {
-                                reachedDirectLeaked = true
+                            let normProxy = ProxyEgressRegionPolicy.normalizedCountryCode(input.proxyEgressCountryCode)
+                            let normDirect = ProxyEgressRegionPolicy.normalizedCountryCode(directCountry)
+                            let sharedCountry = normProxy ?? normDirect
+                            let eitherRestricted = ProxyEgressRegionPolicy.isRestricted(normProxy)
+                                || ProxyEgressRegionPolicy.isRestricted(normDirect)
+                            let expectGatewayManaged = (input.hasActiveTunnelInterface || input.routingMode == .direct)
+                                && sharedCountry != nil
+                                && !eitherRestricted
+
+                            if expectGatewayManaged {
+                                if m.snapshot.dualPath != .gatewayManaged(country: sharedCountry) || m.snapshot.isAllGreen {
+                                    violations += 1
+                                }
+                                if input.routingMode == .direct {
+                                    reachedDirectTUNGatewayManaged = true
+                                } else {
+                                    reachedExternalTUNGatewayManaged = true
+                                }
+                            } else {
+                                if m.snapshot.dualPath != .leaked(sharedMaskedIP: maskedIP) || m.snapshot.isAllGreen {
+                                    violations += 1
+                                }
+                                if input.routingMode == .direct {
+                                    reachedDirectLeaked = true
+                                } else if input.hasActiveTunnelInterface {
+                                    reachedExternalTUNRestrictedLeaked = true
+                                } else if sharedCountry == "US" {
+                                    reachedExternalNoTUNLeaked = true
+                                }
                             }
                         } else {
                             let expected = DualPathLeakStatus.isolated(
@@ -2557,7 +2631,7 @@ struct ExhaustiveBFSModelCheckerTests {
                     }
                 }
 
-                // L3: Passive sweep NEVER creates `.isolated`, NEVER fabricates `.verifiedClean`,
+                // L3: Passive sweep NEVER creates `.isolated` or `.gatewayManaged`, NEVER fabricates `.verifiedClean`,
                 // NEVER wipes `.leaked` IPv6, and preserves policy & active dualPath across BOTH modes.
                 if case .passiveObserved(let mode, let localReachable, let hasV6, _, let policy) = event {
                     if m.snapshot.policy != policy {
@@ -2566,17 +2640,13 @@ struct ExhaustiveBFSModelCheckerTests {
                     if mode == .direct && m.snapshot.policy != nil {
                         reachedDirectPolicyPreserved = true
                     }
-                    if m.snapshot.dualPath.isGatewayManaged {
-                        violations += 1
-                    }
-                    if current.snapshot.dualPath.isGatewayManaged {
-                        if m.snapshot.dualPath != .untested {
-                            violations += 1
-                        }
-                    } else if m.snapshot.dualPath != current.snapshot.dualPath {
+                    if m.snapshot.dualPath != current.snapshot.dualPath {
                         violations += 1
                     }
                     if m.snapshot.dualPath.isVerifiedIsolated && !current.snapshot.dualPath.isVerifiedIsolated {
+                        violations += 1
+                    }
+                    if m.snapshot.dualPath.isGatewayManaged && !current.snapshot.dualPath.isGatewayManaged {
                         violations += 1
                     }
                     if current.snapshot.ipv6 != .verifiedClean && m.snapshot.ipv6 == .verifiedClean {
@@ -2658,6 +2728,10 @@ struct ExhaustiveBFSModelCheckerTests {
         #expect(reachedExternalAllGreen)
         #expect(reachedDirectAllGreen)
         #expect(reachedDirectLeaked)
+        #expect(reachedExternalTUNGatewayManaged)
+        #expect(reachedDirectTUNGatewayManaged)
+        #expect(reachedExternalTUNRestrictedLeaked)
+        #expect(reachedExternalNoTUNLeaked)
         #expect(reachedDirectPolicyPreserved)
         #expect(reachedC1InconclusiveExternal)
         #expect(reachedC1InconclusiveDirect)
