@@ -490,13 +490,17 @@ def main():
 
     orig_runtime_cls = None
     auto = None
+    common_mod_ref = None
     cancelled_emitted = False
     propagation_failed = False
+    remote_error_ename = None
+    captured_ids = {"kernel_id": None, "session_id": None}
 
     try:
         import colab_cli.common as common
         import colab_cli.commands.automation as auto_mod
 
+        common_mod_ref = common
         auto = auto_mod
         _validate_automation_symbols(auto)
 
@@ -504,20 +508,51 @@ def main():
         auto.INTERACTIVE_AUTOMATION_TIMEOUT_SEC = max(5.0, float(args.timeout))
 
         orig_runtime_cls = auto.ColabRuntime
+        orig_init_params = inspect.signature(orig_runtime_cls.__init__).parameters
+        orig_has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in orig_init_params.values())
+
+        def _capture_runtime_ids(rt):
+            kid = getattr(rt, "kernel_id", None)
+            if kid:
+                captured_ids["kernel_id"] = kid
+            sid = getattr(rt, "session_id", None)
+            if sid:
+                captured_ids["session_id"] = sid
 
         class _GuardedColabRuntime(orig_runtime_cls):
             def __init__(self, *r_args, **r_kwargs):
-                if r_kwargs.get("kernel_id") is None:
-                    sess_name = r_kwargs.get("session_name") or args.session
-                    try:
-                        stored_sess = common.state.store.get(sess_name)
-                    except Exception:
-                        stored_sess = None
-                    existing_kid = getattr(stored_sess, "kernel_id", None) if stored_sess is not None else None
+                sess_name = r_kwargs.get("session_name") or args.session
+                try:
+                    stored_sess = common.state.store.get(sess_name)
+                except Exception:
+                    stored_sess = None
+                if r_kwargs.get("kernel_id") is None and stored_sess is not None:
+                    existing_kid = getattr(stored_sess, "kernel_id", None)
                     if existing_kid:
                         r_kwargs["kernel_id"] = existing_kid
+                if (orig_has_varkw or "session_id" in orig_init_params) and r_kwargs.get("session_id") is None and stored_sess is not None:
+                    existing_sid = getattr(stored_sess, "session_id", None)
+                    if existing_sid:
+                        r_kwargs["session_id"] = existing_sid
+                if orig_has_varkw or "on_kernel_started" in orig_init_params:
+                    prev_ok = r_kwargs.get("on_kernel_started")
+                    def _on_k(kid):
+                        if kid:
+                            captured_ids["kernel_id"] = kid
+                        if callable(prev_ok):
+                            prev_ok(kid)
+                    r_kwargs["on_kernel_started"] = _on_k
+                if orig_has_varkw or "on_session_started" in orig_init_params:
+                    prev_os = r_kwargs.get("on_session_started")
+                    def _on_s(sid):
+                        if sid:
+                            captured_ids["session_id"] = sid
+                        if callable(prev_os):
+                            prev_os(sid)
+                    r_kwargs["on_session_started"] = _on_s
                 self._himalaya_wrapped_hook = None
                 super().__init__(*r_args, **r_kwargs)
+                _capture_runtime_ids(self)
 
             @property
             def colab_request_hook(self):
@@ -581,7 +616,9 @@ def main():
                         if not cancelled_emitted:
                             cancelled_emitted = True
                             _emit_event({"event": "cancelled"})
-                        raise
+                        # Return True (never re-raise BaseException) so WebSocketApp connection_thread
+                        # stays alive to deliver the kernel's execute_reply and unblock main thread immediately.
+                        return True
                     except BaseException:
                         _send_error_reply()
                         raise
@@ -590,6 +627,24 @@ def main():
                             stdin_channel.send = orig_send
 
                 self._himalaya_wrapped_hook = _monitored_hook
+
+            def execute_code(self, *e_args, **e_kwargs):
+                nonlocal remote_error_ename
+                try:
+                    outputs = super().execute_code(*e_args, **e_kwargs)
+                finally:
+                    _capture_runtime_ids(self)
+                if not cancelled_emitted and isinstance(outputs, list):
+                    for item in outputs:
+                        if isinstance(item, dict) and item.get("output_type") == "error":
+                            ename = item.get("ename")
+                            remote_error_ename = str(ename) if isinstance(ename, str) and ename else "RemoteMountError"
+                            break
+                return outputs
+
+            def stop(self, *s_args, **s_kwargs):
+                _capture_runtime_ids(self)
+                return super().stop(*s_args, **s_kwargs)
 
         auto.ColabRuntime = _GuardedColabRuntime
 
@@ -614,6 +669,9 @@ def main():
         if propagation_failed:
             _emit_event({"event": "error", "error_code": "drive_propagation_failed", "error_type": "RuntimeError", "http_status": None})
             sys.exit(1)
+        if remote_error_ename:
+            _emit_event({"event": "error", "error_code": "remote_mount_error", "error_type": remote_error_ename, "http_status": None})
+            sys.exit(1)
         _emit_event({"event": "completed", "mount_path": args.mount_path})
     except _DriveMountCancelled:
         if not cancelled_emitted:
@@ -621,7 +679,7 @@ def main():
         sys.exit(4)
     except SystemExit as exc:
         code = exc.code if isinstance(exc.code, int) else 1
-        if code != 0:
+        if code != 0 and not cancelled_emitted and not propagation_failed and not remote_error_ename:
             _emit_event({"event": "error", "error_type": "SystemExit", "http_status": None})
         sys.exit(code)
     except Exception as exc:
@@ -632,6 +690,21 @@ def main():
         })
         sys.exit(1)
     finally:
+        if common_mod_ref is not None and (captured_ids["kernel_id"] or captured_ids["session_id"]):
+            try:
+                persisted = common_mod_ref.state.store.get(args.session)
+                if persisted is not None:
+                    updated = False
+                    if captured_ids["kernel_id"] and not getattr(persisted, "kernel_id", None):
+                        persisted.kernel_id = captured_ids["kernel_id"]
+                        updated = True
+                    if captured_ids["session_id"] and not getattr(persisted, "session_id", None):
+                        persisted.session_id = captured_ids["session_id"]
+                        updated = True
+                    if updated:
+                        common_mod_ref.state.store.add(persisted)
+            except Exception:
+                pass
         if auto is not None and orig_runtime_cls is not None:
             auto.ColabRuntime = orig_runtime_cls
         builtins.open = orig_open

@@ -753,7 +753,7 @@ struct ComputeInfraFoundationTests {
         #expect(missingOut.stderr.contains("Missing Client.assign symbol"))
     }
 
-    @Test("11. drive_mount faithfully unblocks VM kernel on EOF/cancel/failure, reuses kernel_id, and verifyFuseDriveMount rejects empty fuse.drive")
+    @Test("11. drive_mount keeps WS thread alive on EOF/cancel/failure, persists new kernel_id, catches remote cell error, and verifyFuseDriveMount rejects empty fuse.drive")
     func driveMountFaithfulAutomationAndFuseDriveVerification() async throws {
         let dir = try makeTempDir("drive-faithful")
         defer { try? FileManager.default.removeItem(at: dir) }
@@ -764,26 +764,35 @@ struct ComputeInfraFoundationTests {
         try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
 
         let traceFile = dir.appendingPathComponent("drive-trace.json")
+        let persistedSessionFile = dir.appendingPathComponent("persisted-session.json")
 
         try AtomicFileStore.writeAtomically(Data("".utf8), to: fakeSite.appendingPathComponent("colab_cli/__init__.py"), permissions: 0o600)
         try AtomicFileStore.writeAtomically(Data("".utf8), to: pkgDir.appendingPathComponent("__init__.py"), permissions: 0o600)
         try AtomicFileStore.writeAtomically(
             Data("""
+            import json, os
+
             class _FakeSession:
-                def __init__(self, name):
+                def __init__(self, name, kernel_id=None, session_id=None):
                     self.name = name
                     self.url = "https://runtime.example"
                     self.token = "rt-tok"
                     self.endpoint = "ep-drive-1"
-                    self.kernel_id = "existing-kernel-42"
+                    self.kernel_id = kernel_id
+                    self.session_id = session_id
 
             class _FakeStore:
-                def __init__(self):
-                    self._sess = _FakeSession("demo")
+                def _path(self):
+                    return os.environ["DRIVE_PERSISTED_SESSION_PATH"]
                 def get(self, name):
-                    return self._sess if name == "demo" else None
+                    if name != "demo":
+                        return None
+                    with open(self._path(), "r", encoding="utf-8") as fh:
+                        data = json.load(fh)
+                    return _FakeSession(name, kernel_id=data.get("kernel_id"), session_id=data.get("session_id"))
                 def add(self, s):
-                    self._sess = s
+                    with open(self._path(), "w", encoding="utf-8") as fh:
+                        json.dump({"kernel_id": s.kernel_id, "session_id": s.session_id}, fh)
 
             class _State:
                 def __init__(self):
@@ -798,13 +807,14 @@ struct ComputeInfraFoundationTests {
             permissions: 0o600
         )
 
-        // Faithful replica of google-colab-cli automation.py:
-        // - ColabRuntime(...) called WITHOUT kernel_id
-        // - sys.stdin.readline() ignores return value & wraps in `except Exception:`
-        // - propagation failure (HTTP != 200) returns True WITHOUT calling stdin_channel.send
+        // Multi-threaded faithful replica of google-colab-cli automation.py + jupyter_kernel_client wsclient:
+        // - colab_request_hook runs on a background WebSocket thread (catching only Exception, NOT BaseException!)
+        // - Main thread blocks on shell_queue.get(timeout=2.0) waiting for execute_reply delivered ONLY if
+        //   the WS thread survives colab_request_hook AND stdin_channel.send was called.
+        // - run_automation finally calls state.store.add(s) with the stale pre-mount SessionState (kernel_id=None).
         try AtomicFileStore.writeAtomically(
             Data("""
-            import json, os, sys
+            import json, os, queue, sys, threading
 
             INTERACTIVE_AUTOMATION_TIMEOUT_SEC = 120.0
 
@@ -829,26 +839,80 @@ struct ComputeInfraFoundationTests {
                     return {"msg_type": msg_type, "content": content}
 
             class _FakeStdinChannel:
+                def __init__(self, reply_event):
+                    self._reply_event = reply_event
                 def send(self, reply):
                     _record("last_reply", reply)
+                    self._reply_event.set()
 
             class _FakeWSClient:
-                def __init__(self):
+                def __init__(self, reply_event):
                     self.session = _FakeSessionProtocol()
-                    self.stdin_channel = _FakeStdinChannel()
+                    self.stdin_channel = _FakeStdinChannel(reply_event)
 
             class ColabRuntime:
-                def __init__(self, url, token, session_name=None, history=None, kernel_id=None):
+                def __init__(
+                    self,
+                    url,
+                    token,
+                    session_name=None,
+                    history=None,
+                    kernel_id=None,
+                    session_id=None,
+                    on_kernel_started=None,
+                    on_session_started=None,
+                ):
+                    self.kernel_id = kernel_id
+                    self.session_id = session_id
+                    self.on_kernel_started = on_kernel_started
+                    self.on_session_started = on_session_started
                     _record("runtime_kernel_id", kernel_id)
                     self.colab_request_hook = None
+
                 def execute_code(self, code, allow_stdin=False, timeout=None):
-                    msg = {
-                        "header": {"msg_id": "hdr-1"},
-                        "metadata": {"colab_msg_id": 77},
-                        "content": {"request": {"authType": "dfs_ephemeral"}},
-                    }
-                    self.colab_request_hook(msg, _FakeWSClient())
+                    if self.kernel_id is None:
+                        self.kernel_id = "newly-created-kernel-88"
+                        if callable(self.on_kernel_started):
+                            self.on_kernel_started(self.kernel_id)
+                    if self.session_id is None:
+                        self.session_id = "newly-created-sess-99"
+                        if callable(self.on_session_started):
+                            self.on_session_started(self.session_id)
+
+                    shell_queue = queue.Queue()
+                    reply_event = threading.Event()
+                    wsclient = _FakeWSClient(reply_event)
+
+                    def _ws_connection_thread():
+                        msg = {
+                            "header": {"msg_id": "hdr-1"},
+                            "metadata": {"colab_msg_id": 77},
+                            "content": {"request": {"authType": "dfs_ephemeral"}},
+                        }
+                        # Mirror WebSocketApp._callback + runtime._apply_ws_hook: ONLY catches Exception.
+                        # If BaseException escapes, this thread dies and NEVER posts execute_reply -> main thread deadlocks!
+                        try:
+                            self.colab_request_hook(msg, wsclient)
+                        except Exception:
+                            pass
+                        if reply_event.is_set():
+                            shell_queue.put({"msg_type": "execute_reply"})
+
+                    t = threading.Thread(target=_ws_connection_thread, daemon=True)
+                    t.start()
+                    # Block main thread like wsclient.py:1353 shell_channel.get_msg(timeout=120)
+                    shell_queue.get(timeout=2.0)
+                    t.join(timeout=1.0)
+
+                    if os.environ.get("DRIVE_REMOTE_CELL_ERROR") == "1":
+                        return [{
+                            "output_type": "error",
+                            "ename": "DriveMountError",
+                            "evalue": "SENSITIVE_REMOTE_EVALUE_999",
+                            "traceback": ["SENSITIVE_REMOTE_TRACEBACK_999"],
+                        }]
                     return []
+
                 def stop(self):
                     pass
 
@@ -883,7 +947,12 @@ struct ComputeInfraFoundationTests {
                     return True
 
                 runtime.colab_request_hook = drivefs_hook
-                runtime.execute_code(code, allow_stdin=allow_stdin, timeout=timeout)
+                try:
+                    runtime.execute_code(code, allow_stdin=allow_stdin, timeout=timeout)
+                finally:
+                    # Faithfully mirrors real automation.py:195 writing back stale `s` (kernel_id=None on first mount)
+                    state.store.add(s)
+                    runtime.stop()
             """.utf8),
             to: pkgDir.appendingPathComponent("automation.py"),
             permissions: 0o600
@@ -892,10 +961,19 @@ struct ComputeInfraFoundationTests {
         let stateConfigPath = dir.appendingPathComponent("acct-state.json").path
 
         func runDriveScenario(
+            initialKernelID: String? = "existing-kernel-42",
             sendCommand: String?,
-            propagateStatus: String = "200"
-        ) async throws -> (exitCode: Int32, events: [String], trace: [String: Any]) {
+            propagateStatus: String = "200",
+            remoteCellError: Bool = false
+        ) async throws -> (exitCode: Int32, events: [String], stderrLines: [String], trace: [String: Any], persisted: [String: Any]) {
             try? FileManager.default.removeItem(at: traceFile)
+            let seedObj: [String: Any] = [
+                "kernel_id": initialKernelID as Any,
+                "session_id": NSNull()
+            ]
+            let seedData = try JSONSerialization.data(withJSONObject: seedObj)
+            try AtomicFileStore.writeAtomically(seedData, to: persistedSessionFile, permissions: 0o600)
+
             let session = try StreamingProcessSession.launch(
                 configuration: StreamingProcessConfiguration(
                     executable: py,
@@ -908,7 +986,9 @@ struct ComputeInfraFoundationTests {
                     environment: [
                         "PYTHONPATH": fakeSite.path,
                         "DRIVE_TRACE_PATH": traceFile.path,
-                        "DRIVE_PROPAGATE_STATUS": propagateStatus
+                        "DRIVE_PERSISTED_SESSION_PATH": persistedSessionFile.path,
+                        "DRIVE_PROPAGATE_STATUS": propagateStatus,
+                        "DRIVE_REMOTE_CELL_ERROR": remoteCellError ? "1" : "0"
                     ],
                     enableStdin: true,
                     timeout: .seconds(5),
@@ -916,6 +996,7 @@ struct ComputeInfraFoundationTests {
                 )
             )
             var outEvents: [String] = []
+            var errLines: [String] = []
             var exitResult: StreamingProcessExitResult?
             for await ev in session.events {
                 switch ev {
@@ -927,18 +1008,21 @@ struct ComputeInfraFoundationTests {
                         }
                         session.closeStdin()
                     }
+                case .stderrLine(let line):
+                    errLines.append(line)
                 case .exited(let res):
                     exitResult = res
-                case .stderrLine:
-                    break
                 }
             }
             let traceData = try AtomicFileStore.readData(at: traceFile)
             let traceObj = (try JSONSerialization.jsonObject(with: traceData) as? [String: Any]) ?? [:]
-            return (exitResult?.exitCode ?? -1, outEvents, traceObj)
+            let persistedData = try AtomicFileStore.readData(at: persistedSessionFile)
+            let persistedObj = (try JSONSerialization.jsonObject(with: persistedData) as? [String: Any]) ?? [:]
+            return (exitResult?.exitCode ?? -1, outEvents, errLines, traceObj, persistedObj)
         }
 
-        // Case 1: EOF on stdinPipe MUST NOT penetrate to dryrun=false, MUST inject kernel_id, and MUST send error colab_reply
+        // Case 1: EOF on stdinPipe MUST keep WS thread alive so shell_queue receives execute_reply in ms (no 2s/120s deadlock!),
+        // MUST NOT penetrate to dryrun=false, MUST inject existing kernel_id, and MUST send error colab_reply
         let eofRes = try await runDriveScenario(sendCommand: nil)
         #expect(eofRes.exitCode == 4)
         #expect(eofRes.events.contains { $0.contains("\"event\":\"cancelled\"") })
@@ -949,7 +1033,7 @@ struct ComputeInfraFoundationTests {
         #expect(eofReplyValue?["error"] as? String == "Google Drive access was not given")
         #expect(eofReplyValue?["colab_msg_id"] as? Int == 77)
 
-        // Case 2: explicit "cancel" command behaves identically fail-closed
+        // Case 2: explicit "cancel" command behaves identically fail-closed without killing WS thread
         let cancelRes = try await runDriveScenario(sendCommand: "cancel")
         #expect(cancelRes.exitCode == 4)
         #expect(cancelRes.trace["propagated_dryrun_false"] == nil)
@@ -964,15 +1048,23 @@ struct ComputeInfraFoundationTests {
         let failReplyVal = ((failPropRes.trace["last_reply"] as? [String: Any])?["content"] as? [String: Any])?["value"] as? [String: Any]
         #expect(failReplyVal?["error"] as? String == "Google Drive access was not given")
 
-        // Case 4: "continue" + propagation HTTP 200 -> normal completion
-        let okRes = try await runDriveScenario(sendCommand: "continue", propagateStatus: "200")
-        #expect(okRes.exitCode == 0)
-        #expect(okRes.events.contains { $0.contains("\"event\":\"completed\"") })
-        let okReplyVal = ((okRes.trace["last_reply"] as? [String: Any])?["content"] as? [String: Any])?["value"] as? [String: Any]
-        #expect(okReplyVal?["error"] == nil)
-        #expect(okReplyVal?["colab_msg_id"] as? Int == 77)
+        // Case 4: first mount (initial kernel_id == nil) persists newly-created kernel_id & session_id back to store
+        let firstMountRes = try await runDriveScenario(initialKernelID: nil, sendCommand: "continue", propagateStatus: "200")
+        #expect(firstMountRes.exitCode == 0)
+        #expect(firstMountRes.events.contains { $0.contains("\"event\":\"completed\"") })
+        #expect(firstMountRes.persisted["kernel_id"] as? String == "newly-created-kernel-88")
+        #expect(firstMountRes.persisted["session_id"] as? String == "newly-created-sess-99")
 
-        // Case 5: verifyFuseDriveMountScript rejects empty fuse.drive (no MyDrive) and accepts real MyDrive
+        // Case 5: remote drive.mount cell output_type == "error" fails closed with ename only (never leaks evalue/traceback)
+        let remoteErrRes = try await runDriveScenario(sendCommand: "continue", propagateStatus: "200", remoteCellError: true)
+        #expect(remoteErrRes.exitCode == 1)
+        let allOut = remoteErrRes.events.joined(separator: "\n")
+        #expect(allOut.contains("\"error_code\":\"remote_mount_error\""))
+        #expect(allOut.contains("\"error_type\":\"DriveMountError\""))
+        #expect(!allOut.contains("SENSITIVE_REMOTE_EVALUE_999"))
+        #expect(!allOut.contains("SENSITIVE_REMOTE_TRACEBACK_999"))
+
+        // Case 6: verifyFuseDriveMountScript rejects empty fuse.drive (no MyDrive) and accepts real MyDrive
         let mockMountRoot = dir.appendingPathComponent("mock-drive", isDirectory: true)
         try FileManager.default.createDirectory(at: mockMountRoot, withIntermediateDirectories: true)
         let fakeMountsFile = dir.appendingPathComponent("proc-mounts")
