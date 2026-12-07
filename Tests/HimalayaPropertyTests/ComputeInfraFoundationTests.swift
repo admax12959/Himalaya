@@ -1,0 +1,912 @@
+import Darwin
+import Foundation
+import Testing
+import HimalayaCore
+import HimalayaInfra
+
+@Suite("Compute Infra Foundation Tests (Phase 2A)")
+struct ComputeInfraFoundationTests {
+
+    private func makeTempDir(_ label: String) throws -> URL {
+        let dir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("himalaya-compute-infra-\(label)-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir
+    }
+
+    private func writeExecutableScript(_ content: String, at url: URL) throws {
+        try AtomicFileStore.writeAtomically(Data(content.utf8), to: url, permissions: 0o700)
+    }
+
+    private func python3URL() throws -> URL {
+        let candidates = [
+            "/usr/bin/python3",
+            "/opt/homebrew/bin/python3",
+            "/usr/local/bin/python3",
+            "/Library/Frameworks/Python.framework/Versions/Current/bin/python3"
+        ]
+        for path in candidates where FileManager.default.isExecutableFile(atPath: path) {
+            return URL(fileURLWithPath: path)
+        }
+        if let pathEnv = ProcessInfo.processInfo.environment["PATH"] {
+            for dir in pathEnv.split(separator: ":") {
+                let candidate = URL(fileURLWithPath: String(dir)).appendingPathComponent("python3")
+                if FileManager.default.isExecutableFile(atPath: candidate.path) {
+                    return candidate
+                }
+            }
+        }
+        throw NSError(domain: "ComputeInfraFoundationTests", code: 1, userInfo: [NSLocalizedDescriptionKey: "python3 not found"])
+    }
+
+    private func waitForFile(_ url: URL, timeoutSeconds: Double = 3.0) async throws -> String {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if FileManager.default.fileExists(atPath: url.path),
+               let data = try? Data(contentsOf: url),
+               let text = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !text.isEmpty
+            {
+                return text
+            }
+            try await Task.sleep(for: .milliseconds(25))
+        }
+        throw NSError(domain: "ComputeInfraFoundationTests", code: 2, userInfo: [NSLocalizedDescriptionKey: "Timed out waiting for \(url.lastPathComponent)"])
+    }
+
+    private func waitUntilPIDDead(_ pid: pid_t, timeoutSeconds: Double = 3.0) async -> Bool {
+        let deadline = Date().addingTimeInterval(timeoutSeconds)
+        while Date() < deadline {
+            if kill(pid, 0) != 0 && errno == ESRCH {
+                return true
+            }
+            try? await Task.sleep(for: .milliseconds(25))
+        }
+        return kill(pid, 0) != 0 && errno == ESRCH
+    }
+
+    // MARK: - 1. FD-3 Parent-Death Guard & StreamingProcessSession
+
+    @Test("01. FD-3 parent-death guard terminates child via SIGTERM when parent stdin pipe closes")
+    func fd3ParentDeathGuardTerminatesOnStdinClose() async throws {
+        let dir = try makeTempDir("fd3-term")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pidFile = dir.appendingPathComponent("target.pid")
+        let targetScript = dir.appendingPathComponent("target.sh")
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            echo "$$" > "\(pidFile.path)"
+            echo "READY"
+            sleep 30
+            """,
+            at: targetScript
+        )
+
+        let config = ParentDeathGuardBuilder.makeConfiguration(
+            targetExecutable: targetScript,
+            targetArguments: [],
+            gracePeriodMs: 300
+        )
+        #expect(config.enableStdin == true)
+        let shellScript = config.arguments[1]
+        #expect(shellScript.contains("exec 3<&0 </dev/null"))
+
+        let session = try StreamingProcessSession.launch(configuration: config)
+        let targetPIDText = try await waitForFile(pidFile)
+        let targetPID = try #require(pid_t(targetPIDText))
+        #expect(kill(targetPID, 0) == 0)
+
+        let t0 = ContinuousClock.now
+        session.closeStdin()
+        let result = await session.waitUntilExited()
+        let elapsed = ContinuousClock.now - t0
+
+        #expect(elapsed < .seconds(3))
+        #expect(result.exitCode != 0)
+        #expect(await waitUntilPIDDead(targetPID))
+    }
+
+    @Test("02. FD-3 parent-death guard escalates to SIGKILL when target ignores SIGTERM")
+    func fd3ParentDeathGuardEscalatesToSigkill() async throws {
+        let dir = try makeTempDir("fd3-kill")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let pidFile = dir.appendingPathComponent("stubborn.pid")
+        let targetScript = dir.appendingPathComponent("stubborn.sh")
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            trap '' TERM
+            echo "$$" > "\(pidFile.path)"
+            while true; do
+              sleep 1
+            done
+            """,
+            at: targetScript
+        )
+
+        let config = ParentDeathGuardBuilder.makeConfiguration(
+            targetExecutable: targetScript,
+            targetArguments: [],
+            gracePeriodMs: 200
+        )
+        let session = try StreamingProcessSession.launch(configuration: config)
+        let targetPIDText = try await waitForFile(pidFile)
+        let targetPID = try #require(pid_t(targetPIDText))
+        #expect(kill(targetPID, 0) == 0)
+
+        let t0 = ContinuousClock.now
+        session.closeStdin()
+        _ = await session.waitUntilExited()
+        let elapsed = ContinuousClock.now - t0
+
+        #expect(elapsed < .seconds(3))
+        #expect(await waitUntilPIDDead(targetPID))
+    }
+
+    @Test("03. StreamingProcessSession immediately SIGKILLs process group on non-interactive OAuth stderr")
+    func nonInteractiveOAuthStderrImmediateProcessGroupKill() async throws {
+        let dir = try makeTempDir("oauth-kill")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let childPIDFile = dir.appendingPathComponent("grandchild.pid")
+        let fakeCLI = dir.appendingPathComponent("fake-colab.sh")
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            sleep 30 &
+            echo "$!" > "\(childPIDFile.path)"
+            printf "To authorize colab-cli, visit this URL in any browser:" >&2
+            sleep 30
+            """,
+            at: fakeCLI
+        )
+
+        let config = StreamingProcessConfiguration(
+            executable: fakeCLI,
+            arguments: [],
+            enableStdin: false,
+            timeout: .seconds(10),
+            abortOnNonInteractiveOAuthPrompt: true
+        )
+        let t0 = ContinuousClock.now
+        let session = try StreamingProcessSession.launch(configuration: config)
+
+        let grandchildPIDText = try await waitForFile(childPIDFile)
+        let grandchildPID = try #require(pid_t(grandchildPIDText))
+
+        var sawStderr = false
+        var exitResult: StreamingProcessExitResult?
+        for await event in session.events {
+            switch event {
+            case .stderrLine(let line):
+                if line.contains("To authorize colab-cli") {
+                    sawStderr = true
+                }
+            case .exited(let res):
+                exitResult = res
+            case .stdoutLine:
+                break
+            }
+        }
+        let elapsed = ContinuousClock.now - t0
+
+        #expect(sawStderr)
+        #expect(exitResult?.oauthPromptDetected == true)
+        #expect(exitResult?.timedOut == false)
+        #expect(elapsed < .seconds(3))
+        #expect(await waitUntilPIDDead(grandchildPID))
+    }
+
+    @Test("04. StreamingProcessSession supports interactive stdin streaming and records ManagedProcessInspector identity tuple")
+    func interactiveStdinAndIdentitySnapshot() async throws {
+        let dir = try makeTempDir("stdin-echo")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let echoScript = dir.appendingPathComponent("echo.sh")
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            echo "BOOTED"
+            IFS= read -r line
+            echo "ECHO:$line"
+            """,
+            at: echoScript
+        )
+
+        let session = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: echoScript,
+                enableStdin: true,
+                abortOnNonInteractiveOAuthPrompt: false
+            )
+        )
+
+        let snapshot = try #require(session.identitySnapshot)
+        #expect(snapshot.pid == session.pid)
+        #expect(snapshot.uid == getuid())
+        #expect(snapshot.startTimestamp.tvSec > 0)
+        #expect(snapshot.executablePath != nil)
+
+        var lines: [String] = []
+        var exitResult: StreamingProcessExitResult?
+        for await event in session.events {
+            switch event {
+            case .stdoutLine(let line):
+                lines.append(line)
+                if line == "BOOTED" {
+                    try session.writeStdinLine("hello-colab")
+                    session.closeStdin()
+                }
+            case .exited(let res):
+                exitResult = res
+            case .stderrLine:
+                break
+            }
+        }
+
+        #expect(lines == ["BOOTED", "ECHO:hello-colab"])
+        #expect(exitResult == StreamingProcessExitResult(exitCode: 0))
+    }
+
+    // MARK: - 2. OpenSSH Tunnel Command Builder
+
+    @Test("05. OpenSSHTunnelCommandBuilder enforces hardened flags, escapes % to %%, and forbids remote port 8080")
+    func openSSHTunnelBuilderEscapingAndValidation() throws {
+        let rawProxy = "/opt/python/bin/python3 -P -c 'guard' -- --config '/tmp/dir%h/state%p.json' -s 'run%r'"
+        let escaped = try OpenSSHTunnelCommandBuilder.escapeProxyCommand(rawProxy)
+        #expect(escaped == "/opt/python/bin/python3 -P -c 'guard' -- --config '/tmp/dir%%h/state%%p.json' -s 'run%%r'")
+        #expect(!escaped.replacingOccurrences(of: "%%", with: "").contains("%"))
+
+        let spec = OpenSSHTunnelSpec(
+            localPort: 8000,
+            remotePort: 8001,
+            proxyCommand: rawProxy,
+            identityFilePath: "/tmp/test_id_ed25519"
+        )
+        let args = try OpenSSHTunnelCommandBuilder.buildArguments(spec: spec)
+        #expect(args.contains("-N"))
+        #expect(args.contains("-T"))
+        #expect(args.contains("-F"))
+        #expect(args.contains("/dev/null"))
+        #expect(args.contains("ExitOnForwardFailure=yes"))
+        #expect(args.contains("BatchMode=yes"))
+        #expect(args.contains("127.0.0.1:8000:127.0.0.1:8001"))
+        #expect(args.contains("ProxyCommand=\(escaped)"))
+        #expect(args.contains("IdentitiesOnly=yes"))
+
+        let forbidden8080 = OpenSSHTunnelSpec(
+            localPort: 8080,
+            remotePort: 8080,
+            proxyCommand: rawProxy
+        )
+        #expect(throws: StreamingProcessError.forbiddenRemotePort(8080)) {
+            _ = try OpenSSHTunnelCommandBuilder.buildArguments(spec: forbidden8080)
+        }
+
+        let newlineInjection = OpenSSHTunnelSpec(
+            localPort: 8000,
+            remotePort: 8001,
+            proxyCommand: "echo ok\nPermitLocalCommand yes"
+        )
+        #expect(throws: StreamingProcessError.self) {
+            _ = try OpenSSHTunnelCommandBuilder.buildArguments(spec: newlineInjection)
+        }
+    }
+
+    // MARK: - 3. AppSupportPaths & ComputeSecretStore Permissions & Symlink Rejection
+
+    @Test("06. AppSupportPaths compute layout enforces 0700 permissions, symlink rejection, and safe account IDs")
+    func appSupportPathsComputeLayoutAndSecurity() throws {
+        let dir = try makeTempDir("paths-compute")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let root = dir.appendingPathComponent("support", isDirectory: true)
+        let paths = AppSupportPaths(rootURL: root)
+        try paths.ensureBaseDirectories()
+
+        for expectedDir in [paths.computeDirectoryURL, paths.computeAccountsDirectoryURL] {
+            var st = stat()
+            #expect(lstat(expectedDir.path, &st) == 0)
+            #expect((st.st_mode & 0o777) == 0o700)
+        }
+        #expect(paths.computeSecretsFileURL.path == paths.computeDirectoryURL.appendingPathComponent("secrets.json").path)
+        #expect(paths.computeHistoryFileURL.path == paths.computeDirectoryURL.appendingPathComponent("history.json").path)
+
+        let acctDir = try paths.ensureComputeAccountDirectory(accountID: "acct_01-primary")
+        var acctStat = stat()
+        #expect(lstat(acctDir.path, &acctStat) == 0)
+        #expect((acctStat.st_mode & 0o777) == 0o700)
+        let stateURL = try paths.computeAccountStateFileURL(accountID: "acct_01-primary")
+        #expect(stateURL.lastPathComponent == "colab-state.json")
+
+        #expect(throws: AtomicFileStoreError.self) {
+            _ = try paths.computeAccountDirectoryURL(accountID: "../escape")
+        }
+        #expect(throws: AtomicFileStoreError.self) {
+            _ = try paths.computeAccountDirectoryURL(accountID: "a/b")
+        }
+
+        // Symlink at compute directory must fail closed.
+        let symlinkRoot = dir.appendingPathComponent("symlink-root", isDirectory: true)
+        try FileManager.default.createDirectory(at: symlinkRoot, withIntermediateDirectories: true)
+        let decoy = dir.appendingPathComponent("decoy", isDirectory: true)
+        try FileManager.default.createDirectory(at: decoy, withIntermediateDirectories: true)
+        try FileManager.default.createSymbolicLink(
+            at: symlinkRoot.appendingPathComponent("compute"),
+            withDestinationURL: decoy
+        )
+        let poisonedPaths = AppSupportPaths(rootURL: symlinkRoot)
+        #expect(throws: AtomicFileStoreError.self) {
+            try poisonedPaths.ensureBaseDirectories()
+        }
+    }
+
+    @Test("07. ComputeSecretStore persists 0600 secrets via FIFOPersistenceQueue and rejects symlinks")
+    func computeSecretStorePermissionsAndSymlinkRejection() async throws {
+        let dir = try makeTempDir("secret-store")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let paths = AppSupportPaths(rootURL: dir.appendingPathComponent("support", isDirectory: true))
+        let store = ComputeSecretStore(paths: paths)
+
+        #expect(try store.hasToken(for: .huggingFaceToken) == false)
+        try await store.setToken("hf_testSecretValue1234", for: .huggingFaceToken)
+        try await store.setToken("cf_tunnelSecret9876", for: .cloudflareTunnelToken)
+
+        var st = stat()
+        #expect(lstat(paths.computeSecretsFileURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        #expect(try store.token(for: .huggingFaceToken) == "hf_testSecretValue1234")
+        #expect(try store.token(for: .cloudflareTunnelToken) == "cf_tunnelSecret9876")
+        let preview = try store.maskedPreview(for: .huggingFaceToken)
+        #expect(preview == "hf_****1234")
+
+        await #expect(throws: ComputeSecretStoreError.self) {
+            try await store.setToken("bad\nsecret", for: .huggingFaceToken)
+        }
+
+        try await store.clearAll()
+        #expect(!FileManager.default.fileExists(atPath: paths.computeSecretsFileURL.path))
+        #expect(try store.load().isEmpty)
+
+        // Symlink rejection on write and read
+        let realFile = dir.appendingPathComponent("real-secrets.json")
+        try AtomicFileStore.writeAtomically(Data("keep".utf8), to: realFile, permissions: 0o600)
+        let linkFile = dir.appendingPathComponent("link-secrets.json")
+        try FileManager.default.createSymbolicLink(at: linkFile, withDestinationURL: realFile)
+
+        let symlinkStore = ComputeSecretStore(fileURL: linkFile)
+        await #expect(throws: AtomicFileStoreError.self) {
+            try await symlinkStore.setToken("hf_shouldNotWrite", for: .huggingFaceToken)
+        }
+        #expect(throws: AtomicFileStoreError.self) {
+            _ = try symlinkStore.load()
+        }
+        #expect(try String(data: AtomicFileStore.readData(at: realFile), encoding: .utf8) == "keep")
+    }
+
+    // MARK: - 4. ColabHistoryRedactor 4-State Scrubbing
+
+    @Test("08. ColabHistoryRedactor scrubs raw, Python repr, single JSON, and double JSON escaped secrets atomically with 0600")
+    func historyRedactorFourStateScrubbing() async throws {
+        let dir = try makeTempDir("history-redact")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let secret = #"hf_a'b"c\d99"#
+        let py = try python3URL()
+
+        // Generate authentic Python repr(), single json.dumps(), and double json.dumps() payloads using real python3.
+        let genOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c",
+                """
+                import json, sys
+                s = sys.argv[1]
+                r = repr(s)
+                line1 = json.dumps({"event_type": "exec", "raw": s})
+                line2 = json.dumps({"event_type": "exec", "code": f"os.environ['HF_TOKEN'] = {r}"})
+                line3 = json.dumps({"event_type": "nested", "payload": json.dumps({"code": f"os.environ['HF_TOKEN'] = {r}", "raw": s})})
+                sys.stdout.write(line1 + "\\n" + line2 + "\\n" + line3 + "\\n")
+                """,
+                secret
+            ],
+            timeout: .seconds(5)
+        )
+        #expect(genOut.exitCode == 0)
+        #expect(genOut.stdout.contains("hf_a"))
+
+        let historyURL = ColabHistoryRedactor.historyFileURL(homeDirectory: dir, sessionName: "gpu-run-1")
+        try AtomicFileStore.writeAtomically(Data(genOut.stdout.utf8), to: historyURL, permissions: 0o644)
+
+        // Guarantee redaction triggers even when wrapped operation throws.
+        do {
+            let _: Int = try await ColabHistoryRedactor.withGuaranteedRedaction(
+                historyFileURL: historyURL,
+                secrets: [secret]
+            ) {
+                throw NSError(domain: "SimulatedFailure", code: 42)
+            }
+            Issue.record("Expected simulated failure to propagate")
+        } catch {
+            // Expected error path
+        }
+
+        var st = stat()
+        #expect(lstat(historyURL.path, &st) == 0)
+        #expect((st.st_mode & 0o777) == 0o600)
+
+        let scrubbed = String(decoding: try AtomicFileStore.readData(at: historyURL), as: UTF8.self)
+        #expect(scrubbed.contains(ColabHistoryRedactor.defaultPlaceholder))
+        for variant in ColabHistoryRedactor.redactionVariants(for: [secret]) {
+            #expect(!scrubbed.contains(variant), "Unredacted secret variant remained: \(variant)")
+        }
+        #expect(!scrubbed.contains("hf_a"))
+        #expect(!scrubbed.contains("d99"))
+
+        // Symlinked history file must be rejected fail-closed.
+        let realHist = dir.appendingPathComponent("real-hist.jsonl")
+        let linkHist = dir.appendingPathComponent("link-hist.jsonl")
+        try AtomicFileStore.writeAtomically(Data("orig".utf8), to: realHist, permissions: 0o600)
+        try FileManager.default.createSymbolicLink(at: linkHist, withDestinationURL: realHist)
+        #expect(throws: AtomicFileStoreError.self) {
+            _ = try ColabHistoryRedactor.redact(fileURL: linkHist, secrets: [secret])
+        }
+    }
+
+    // MARK: - 5. Python Bridge Scripts (Isolated Real python3 + Fake Modules)
+
+    @Test("09. Keyring bridge blocks begin-add when legacy token.json exists, supports atomic rollback, timeout, and zero secret leak")
+    func keyringBridgeSecurityAndRollbackContracts() async throws {
+        let dir = try makeTempDir("keyring-bridge")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeHome = dir.appendingPathComponent("home", isDirectory: true)
+        let fakeSite = dir.appendingPathComponent("site", isDirectory: true)
+        let storeFile = dir.appendingPathComponent("fake-keyring.json")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeSite, withIntermediateDirectories: true)
+
+        let fakeKeyringCode = """
+        import json, os, time
+
+        class PasswordDeleteError(Exception):
+            pass
+
+        class FakeHTTPResponse:
+            def __init__(self, status_code):
+                self.status_code = status_code
+
+        class FakeBackendError(RuntimeError):
+            def __init__(self, message, status_code=None):
+                super().__init__(message)
+                self.response = FakeHTTPResponse(status_code) if status_code is not None else None
+
+        def _path():
+            return os.environ["FAKE_KEYRING_PATH"]
+
+        def _load():
+            p = _path()
+            if not os.path.exists(p):
+                return {}
+            with open(p, "r", encoding="utf-8") as fh:
+                return json.load(fh)
+
+        def _save(data):
+            with open(_path(), "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+
+        def _maybe_fault():
+            mode = os.environ.get("FAKE_KEYRING_MODE", "")
+            if mode == "hang":
+                time.sleep(5.0)
+            elif mode == "leak_exc":
+                raise FakeBackendError("SENSITIVE_OAUTH_TOKEN_LEAK_XYZ", status_code=403)
+
+        def get_password(service, username):
+            _maybe_fault()
+            return _load().get(f"{service}::{username}")
+
+        def set_password(service, username, value):
+            _maybe_fault()
+            data = _load()
+            data[f"{service}::{username}"] = value
+            _save(data)
+
+        def delete_password(service, username):
+            _maybe_fault()
+            data = _load()
+            key = f"{service}::{username}"
+            if key not in data:
+                raise PasswordDeleteError("missing")
+            del data[key]
+            _save(data)
+        """
+        try AtomicFileStore.writeAtomically(
+            Data(fakeKeyringCode.utf8),
+            to: fakeSite.appendingPathComponent("keyring.py"),
+            permissions: 0o600
+        )
+
+        // Seed active keyring slot for Account A
+        try AtomicFileStore.writeAtomically(
+            Data(#"{"google-colab-cli::oauth_token":"token-account-A"}"#.utf8),
+            to: storeFile,
+            permissions: 0o600
+        )
+
+        func runBridge(_ args: [String], extraEnv: [String: String] = [:]) async -> SubprocessOutput {
+            var env: [String: String] = [
+                "HOME": fakeHome.path,
+                "PYTHONPATH": fakeSite.path,
+                "FAKE_KEYRING_PATH": storeFile.path
+            ]
+            for (k, v) in extraEnv { env[k] = v }
+            return await AsyncProcessRunner.run(
+                executable: py,
+                arguments: ["-c", ColabPythonBridgeScripts.keyringSlotBridge] + args,
+                environment: env,
+                timeout: .seconds(5)
+            )
+        }
+
+        // 1. Legacy ~/.config/colab-cli/token.json present -> begin-add MUST fail closed without touching active slot
+        let legacyTokenURL = fakeHome
+            .appendingPathComponent(".config/colab-cli/token.json", isDirectory: false)
+        try AtomicFileStore.writeAtomically(Data("{\"token\":\"old\"}".utf8), to: legacyTokenURL, permissions: 0o600)
+
+        let blocked = await runBridge(["begin-add"])
+        #expect(blocked.exitCode == 2)
+        #expect(blocked.stdout.contains("legacy_token_file_present"))
+        let storeAfterBlock = String(decoding: try AtomicFileStore.readData(at: storeFile), as: UTF8.self)
+        #expect(storeAfterBlock.contains("token-account-A"))
+
+        // Remove legacy token.json and test full begin-add -> duplicate begin-add block -> rollback-add
+        try FileManager.default.removeItem(at: legacyTokenURL)
+        let beginOut = await runBridge(["begin-add"])
+        #expect(beginOut.exitCode == 0)
+        #expect(beginOut.stdout.contains("\"backed_up_previous\":true"))
+        #expect(!beginOut.stdout.contains("token-account-A"))
+
+        // Second begin-add while backup exists must fail closed to protect backup
+        let dupBegin = await runBridge(["begin-add"])
+        #expect(dupBegin.exitCode == 2)
+        #expect(dupBegin.stdout.contains("pending_backup_exists"))
+
+        // Rollback restores Account A verbatim and clears pending backup
+        let rollbackOut = await runBridge(["rollback-add"])
+        #expect(rollbackOut.exitCode == 0)
+        #expect(rollbackOut.stdout.contains("\"restored_previous\":true"))
+        let storeAfterRollback = String(decoding: try AtomicFileStore.readData(at: storeFile), as: UTF8.self)
+        #expect(storeAfterRollback.contains("token-account-A"))
+        #expect(!storeAfterRollback.contains("__himalaya_pending_add_backup__"))
+
+        // 2. Timeout enforcement on hung keyring backend
+        let timeoutOut = await runBridge(["--timeout", "0.2", "status"], extraEnv: ["FAKE_KEYRING_MODE": "hang"])
+        #expect(timeoutOut.exitCode == 1)
+        #expect(timeoutOut.stdout.contains("keyring_timeout"))
+        #expect(timeoutOut.stdout.contains("TimeoutError"))
+
+        // 3. Exception redaction: class name + HTTP status only, NEVER str(exc)
+        let leakOut = await runBridge(["status"], extraEnv: ["FAKE_KEYRING_MODE": "leak_exc"])
+        #expect(leakOut.exitCode == 1)
+        #expect(leakOut.stdout.contains("FakeBackendError"))
+        #expect(leakOut.stdout.contains("\"http_status\":403"))
+        #expect(!leakOut.stdout.contains("SENSITIVE_OAUTH_TOKEN_LEAK_XYZ"))
+        #expect(!leakOut.stderr.contains("SENSITIVE_OAUTH_TOKEN_LEAK_XYZ"))
+    }
+
+    @Test("10. proxy_guard.py forces os._exit(3) on Client.assign even inside try/except and exits 3 when symbol missing")
+    func proxyGuardForcesOsExit3() async throws {
+        let dir = try makeTempDir("proxy-guard")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+
+        // Case A: CLI tries to call Client().assign() inside `except Exception:` (must STILL die with exit 3 via os._exit)
+        let siteWithAssign = dir.appendingPathComponent("site-assign/colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: siteWithAssign, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteWithAssign.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class Client:
+                def assign(self, *args, **kwargs):
+                    return "SHOULD_NEVER_RUN"
+            """.utf8),
+            to: siteWithAssign.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            from colab_cli.client import Client
+            def main():
+                try:
+                    Client().assign("fake-notebook")
+                except Exception:
+                    pass
+                print("SWALLOWED_EXCEPTION")
+            """.utf8),
+            to: siteWithAssign.appendingPathComponent("cli.py"),
+            permissions: 0o600
+        )
+
+        let blockedOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", ColabPythonBridgeScripts.proxyGuard, "ssh", "--proxy-mode", "-s", "demo"],
+            environment: ["PYTHONPATH": dir.appendingPathComponent("site-assign").path],
+            timeout: .seconds(5)
+        )
+        #expect(blockedOut.exitCode == 3)
+        #expect(!blockedOut.stdout.contains("SWALLOWED_EXCEPTION"))
+        #expect(blockedOut.stderr.contains("Blocked forbidden Client.assign"))
+
+        // Case B: Client.assign symbol missing -> fail-closed exit 3
+        let siteMissing = dir.appendingPathComponent("site-missing/colab_cli", isDirectory: true)
+        try FileManager.default.createDirectory(at: siteMissing, withIntermediateDirectories: true)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: siteMissing.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("class Client:\n    pass\n".utf8),
+            to: siteMissing.appendingPathComponent("client.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("def main():\n    print('RAN_UNPROTECTED')\n".utf8),
+            to: siteMissing.appendingPathComponent("cli.py"),
+            permissions: 0o600
+        )
+
+        let missingOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", ColabPythonBridgeScripts.proxyGuard],
+            environment: ["PYTHONPATH": dir.appendingPathComponent("site-missing").path],
+            timeout: .seconds(5)
+        )
+        #expect(missingOut.exitCode == 3)
+        #expect(!missingOut.stdout.contains("RAN_UNPROTECTED"))
+        #expect(missingOut.stderr.contains("Missing Client.assign symbol"))
+    }
+
+    @Test("11. drive_mount, unassign bridge, and PID-file stop scripts enforce fail-closed non-TTY and zero indiscriminate kills")
+    func driveMountUnassignAndPidFileStopScripts() async throws {
+        let dir = try makeTempDir("bridges-misc")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let py = try python3URL()
+        let fakeSite = dir.appendingPathComponent("site", isDirectory: true)
+        let pkgDir = fakeSite.appendingPathComponent("colab_cli/commands", isDirectory: true)
+        try FileManager.default.createDirectory(at: pkgDir, withIntermediateDirectories: true)
+
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: fakeSite.appendingPathComponent("colab_cli/__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(Data("".utf8), to: pkgDir.appendingPathComponent("__init__.py"), permissions: 0o600)
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            class _FakeStore:
+                def __init__(self):
+                    self._items = {"unnamed": type("S", (), {"endpoint": "ep-999"})()}
+                def list(self):
+                    return dict(self._items)
+                def remove(self, name):
+                    self._items.pop(name, None)
+
+            class _FakeClient:
+                def __init__(self):
+                    self.active = {"ep-999"}
+                def unassign(self, endpoint):
+                    self.active.discard(endpoint)
+                def list_assignments(self):
+                    return [type("A", (), {"endpoint": ep})() for ep in self.active]
+
+            class _State:
+                def __init__(self):
+                    self.config_path = None
+                    self.store = _FakeStore()
+                    self.client = _FakeClient()
+
+            state = _State()
+            """.utf8),
+            to: fakeSite.appendingPathComponent("colab_cli/common.py"),
+            permissions: 0o600
+        )
+        try AtomicFileStore.writeAtomically(
+            Data("""
+            import sys
+            INTERACTIVE_AUTOMATION_TIMEOUT_SEC = 120.0
+            def open_url_in_browser(uri):
+                raise AssertionError("browser should not auto-open")
+            def show_drive_auth_url(uri):
+                raise AssertionError("original show_drive_auth_url should be patched")
+            def run_automation(name, op, code, allow_stdin=False, path=None, timeout=None):
+                show_drive_auth_url("https://accounts.google.example/drive-consent")
+                try:
+                    with open("/dev/tty") as fh:
+                        fh.readline()
+                    raise AssertionError("/dev/tty must be disabled")
+                except OSError:
+                    line = sys.stdin.readline().strip()
+                    assert line == "go", f"unexpected stdin {line!r}"
+            """.utf8),
+            to: pkgDir.appendingPathComponent("automation.py"),
+            permissions: 0o600
+        )
+
+        // 1. Test drive_mount bridge with StreamingProcessSession + stdinPipe
+        let stateConfigPath = dir.appendingPathComponent("acct-state.json").path
+        let driveSession = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: py,
+                arguments: [
+                    "-c", ColabPythonBridgeScripts.driveMountBridge,
+                    "--config", stateConfigPath,
+                    "-s", "demo",
+                    "--timeout", "30"
+                ],
+                environment: ["PYTHONPATH": fakeSite.path],
+                enableStdin: true,
+                timeout: .seconds(5),
+                abortOnNonInteractiveOAuthPrompt: false
+            )
+        )
+        var sawAuthURL = false
+        var sawCompleted = false
+        var driveExit: StreamingProcessExitResult?
+        for await ev in driveSession.events {
+            switch ev {
+            case .stdoutLine(let line):
+                if line.contains("HIMALAYA_DRIVE_EVENT:") && line.contains("drive-consent") {
+                    sawAuthURL = true
+                    try driveSession.writeStdinLine("go")
+                    driveSession.closeStdin()
+                }
+                if line.contains("\"event\":\"completed\"") {
+                    sawCompleted = true
+                }
+            case .exited(let res):
+                driveExit = res
+            case .stderrLine:
+                break
+            }
+        }
+        #expect(sawAuthURL)
+        #expect(sawCompleted)
+        #expect(driveExit?.exitCode == 0)
+
+        // 2. Test unassign bridge for unnamed [?] endpoint + absence verification
+        let unassignOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: [
+                "-c", ColabPythonBridgeScripts.unassignEndpointBridge,
+                "--config", stateConfigPath,
+                "--endpoint", "ep-999"
+            ],
+            environment: ["PYTHONPATH": fakeSite.path],
+            timeout: .seconds(5)
+        )
+        #expect(unassignOut.exitCode == 0)
+        #expect(unassignOut.stdout.contains("\"ok\":true"))
+        #expect(unassignOut.stdout.contains("\"verified_absent\":true"))
+
+        // 3. Test PID-file stop script stops an isolated sleeper cleanly via os.kill(pid, SIGTERM)
+        let pidFile = dir.appendingPathComponent("workload.pid")
+        let sleeper = try StreamingProcessSession.launch(
+            configuration: StreamingProcessConfiguration(
+                executable: URL(fileURLWithPath: "/bin/sleep"),
+                arguments: ["30"],
+                enableStdin: false,
+                timeout: .seconds(10)
+            )
+        )
+        try AtomicFileStore.writeAtomically(Data("\(sleeper.pid)\n".utf8), to: pidFile, permissions: 0o600)
+        let stopScript = ColabPythonBridgeScripts.remoteStopByPidFileScript(pidFilePath: pidFile.path, graceSeconds: 1.0)
+        let stopOut = await AsyncProcessRunner.run(
+            executable: py,
+            arguments: ["-c", stopScript],
+            timeout: .seconds(5)
+        )
+        #expect(stopOut.exitCode == 0)
+        #expect(stopOut.stdout.contains("\"stopped\": true"))
+        #expect(!FileManager.default.fileExists(atPath: pidFile.path))
+        _ = await sleeper.waitUntilExited()
+        #expect(await waitUntilPIDDead(sleeper.pid))
+    }
+
+    // MARK: - 6. ColabToolchainResolver & PySocks Fail-Closed for .socks5Only
+
+    @Test("12. ColabToolchainResolver resolves CLI Python without billing calls and fails closed on missing PySocks under .socks5Only")
+    func toolchainResolverAndSocks5OnlyFailClosed() async throws {
+        let dir = try makeTempDir("toolchain")
+        defer { try? FileManager.default.removeItem(at: dir) }
+
+        let binDir = dir.appendingPathComponent("bin", isDirectory: true)
+        try FileManager.default.createDirectory(at: binDir, withIntermediateDirectories: true)
+
+        let billingSentinel = dir.appendingPathComponent("colab-was-executed")
+        let fakePyNoSocks = binDir.appendingPathComponent("fake-python-no-socks")
+        let fakePyWithSocks = binDir.appendingPathComponent("fake-python-with-socks")
+        let fakeColab = binDir.appendingPathComponent("colab")
+        let fakeCloudflared = binDir.appendingPathComponent("cloudflared")
+
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            if [ "$1" = "-c" ] && [ "$2" = "import socks" ]; then
+              exit 1
+            fi
+            exit 0
+            """,
+            at: fakePyNoSocks
+        )
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            if [ "$1" = "-c" ] && [ "$2" = "import socks" ]; then
+              exit 0
+            fi
+            exit 0
+            """,
+            at: fakePyWithSocks
+        )
+        try writeExecutableScript(
+            """
+            #!\(fakePyNoSocks.path)
+            # If colab itself were ever executed, create sentinel so test fails!
+            import pathlib
+            pathlib.Path("\(billingSentinel.path)").write_text("FAIL")
+            """,
+            at: fakeColab
+        )
+        try writeExecutableScript("#!/bin/sh\nexit 0\n", at: fakeCloudflared)
+
+        let resolver = ColabToolchainResolver()
+        let snapshotNoSocks = await resolver.resolve(
+            searchPaths: [binDir],
+            environment: ["PATH": binDir.path]
+        )
+
+        #expect(!FileManager.default.fileExists(atPath: billingSentinel.path))
+        #expect(snapshotNoSocks.colabExecutableURL == fakeColab.standardizedFileURL)
+        #expect(snapshotNoSocks.cliPythonURL == fakePyNoSocks.standardizedFileURL)
+        #expect(snapshotNoSocks.pySocksAvailable == false)
+        #expect(snapshotNoSocks.cloudflaredURL == fakeCloudflared.standardizedFileURL)
+
+        let socks5OnlyConfig = ProxyConfig(
+            routingMode: .externalProxy,
+            portMode: .socks5Only,
+            host: "127.0.0.1",
+            socksPort: 1080
+        )
+        #expect(throws: ColabToolchainValidationError.missingPySocksForSocks5Only(pythonPath: fakePyNoSocks.standardizedFileURL.path)) {
+            try ColabToolchainResolver.validate(snapshot: snapshotNoSocks, for: socks5OnlyConfig)
+        }
+
+        // Mixed proxy mode does not require PySocks
+        let mixedConfig = ProxyConfig(
+            routingMode: .externalProxy,
+            portMode: .mixed,
+            host: "127.0.0.1",
+            mixedPort: 7897
+        )
+        try ColabToolchainResolver.validate(snapshot: snapshotNoSocks, for: mixedConfig)
+
+        // With PySocks present (also test pip/uv `'''exec'` wrapper format!)
+        try writeExecutableScript(
+            """
+            #!/bin/sh
+            '''exec' '\(fakePyWithSocks.path)' "$0" "$@"
+            ' '''
+            """,
+            at: fakeColab
+        )
+        let snapshotWithSocks = await resolver.resolve(
+            searchPaths: [binDir],
+            environment: ["PATH": binDir.path]
+        )
+        #expect(snapshotWithSocks.cliPythonURL == fakePyWithSocks.standardizedFileURL)
+        #expect(snapshotWithSocks.pySocksAvailable == true)
+        try ColabToolchainResolver.validate(snapshot: snapshotWithSocks, for: socks5OnlyConfig)
+    }
+}
