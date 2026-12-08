@@ -192,13 +192,27 @@ struct HuggingFaceCatalogAndSecretStoreTests {
     func cacheHitETagRevalidationAndSingleflight() async throws {
         let proxy = ProxyConfig(routingMode: .direct)
         let networkCalls = OSAllocatedUnfairLock<[String]>(initialState: [])
+        let (call3EnteredStream, call3EnteredCont) = AsyncStream<Void>.makeStream()
+        let (call3ReleaseStream, call3ReleaseCont) = AsyncStream<Void>.makeStream()
 
         let client = HuggingFaceCatalogClient(
             httpTransport: { req, _, _, _, _ in
                 let ifNoneMatch = req.value(forHTTPHeaderField: "If-None-Match")
                 let urlStr = req.url?.absoluteString ?? ""
-                networkCalls.withLock { $0.append("\(urlStr)|\(ifNoneMatch ?? "-")") }
-                try? await Task.sleep(for: .milliseconds(25))
+                let callNumber = networkCalls.withLock { calls -> Int in
+                    calls.append("\(urlStr)|\(ifNoneMatch ?? "-")")
+                    return calls.count
+                }
+                if callNumber == 1 {
+                    // Hold briefly so all 8 concurrent callers deterministically coalesce even on 3-vCPU CI.
+                    try? await Task.sleep(for: .milliseconds(120))
+                } else if callNumber == 3 {
+                    // Deterministic barrier for testing clearCache() while request #3 is mid-flight.
+                    call3EnteredCont.yield(())
+                    for await _ in call3ReleaseStream {
+                        break
+                    }
+                }
                 if ifNoneMatch == "\"v1-etag\"" {
                     return HTTPByteResponse(statusCode: 304, etag: "\"v1-etag\"", data: Data())
                 }
@@ -214,7 +228,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
                 return HTTPByteResponse(statusCode: 200, etag: "\"v1-etag\"", data: Data(body.utf8))
             },
             maxCacheEntries: 4,
-            metadataCacheTTL: 0.08
+            metadataCacheTTL: 0.45
         )
 
         // 1. 8 concurrent calls for the same (repoID, token) -> coalesced into 1 single HTTP request!
@@ -238,7 +252,7 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         #expect(networkCalls.withLock { $0.count } == 1)
 
         // 3. Wait for TTL expiry -> sends If-None-Match: "v1-etag" and revalidates on 304!
-        try await Task.sleep(for: .milliseconds(110))
+        try await Task.sleep(for: .milliseconds(550))
         let revalidated = await client.fetchModelMetadata(repoID: "Qwen/Qwen2.5-7B-GGUF", proxyConfig: proxy, hfToken: "hf_tok1")
         #expect(revalidated.weightsGBByQuant?[.q4_K_M] == 5.0)
         let callsAfter304 = networkCalls.withLock { $0 }
@@ -253,8 +267,12 @@ struct HuggingFaceCatalogAndSecretStoreTests {
             proxyConfig: proxy,
             hfToken: "hf_tok1"
         )
-        try await Task.sleep(for: .milliseconds(8))
+        for await _ in call3EnteredStream {
+            break
+        }
         await client.clearCache()
+        call3ReleaseCont.yield(())
+        call3ReleaseCont.finish()
         _ = await inFlightBeforeClear
 
         // Because clearCache() ran while inFlightBeforeClear was mid-flight, the next call must NOT hit stale cache!

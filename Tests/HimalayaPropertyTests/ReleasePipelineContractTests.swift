@@ -140,21 +140,35 @@ struct ReleasePipelineContractTests {
         let tempDir = try makeIsolatedTempDirectory(prefix: "himalaya-release-yml")
         defer { try? FileManager.default.removeItem(at: tempDir) }
 
-        // Parse YAML via Python PyYAML and extract the `meta` and `Generate bilingual release notes` step scripts
-        // while asserting exact structural invariants on the workflow AST.
+        // Parse YAML via macOS built-in Ruby stdlib (`yaml` -> JSON) and inspect via Python stdlib (`json`),
+        // avoiding any third-party PyYAML dependency on stock macOS CI runners.
         let metaScriptPath = tempDir.appendingPathComponent("step_meta.sh")
         let notesScriptPath = tempDir.appendingPathComponent("step_notes.sh")
+        let parsedJSONPath = tempDir.appendingPathComponent("release.parsed.json")
+
+        let rubyConvert = try runProcess(
+            executable: "/usr/bin/ruby",
+            arguments: [
+                "-ryaml",
+                "-rjson",
+                "-e",
+                "doc = YAML.load_file(ARGV[0]); File.write(ARGV[1], JSON.generate(doc))",
+                workflowURL.path,
+                parsedJSONPath.path
+            ]
+        )
+        #expect(rubyConvert.exitCode == 0, "Ruby stdlib YAML parse failed: \(rubyConvert.combinedOutput)")
 
         let yamlInspector = """
-        import pathlib, sys, yaml
+        import json, pathlib, sys
 
-        wf_path = pathlib.Path(sys.argv[1])
+        parsed_path = pathlib.Path(sys.argv[1])
         meta_out = pathlib.Path(sys.argv[2])
         notes_out = pathlib.Path(sys.argv[3])
 
-        doc = yaml.safe_load(wf_path.read_text(encoding="utf-8"))
+        doc = json.loads(parsed_path.read_text(encoding="utf-8"))
         assert isinstance(doc, dict), "Workflow root must be a mapping"
-        triggers = doc.get("on") if "on" in doc else doc.get(True)
+        triggers = doc.get("on") if "on" in doc else doc.get("true")
         assert isinstance(triggers, dict), f"Missing 'on' triggers mapping: {doc.keys()}"
 
         # Must NOT contain scheduled cron runs
@@ -201,7 +215,7 @@ struct ReleasePipelineContractTests {
 
         let inspectRes = try runProcess(
             executable: "/usr/bin/python3",
-            arguments: ["-c", yamlInspector, workflowURL.path, metaScriptPath.path, notesScriptPath.path]
+            arguments: ["-c", yamlInspector, parsedJSONPath.path, metaScriptPath.path, notesScriptPath.path]
         )
         #expect(inspectRes.exitCode == 0, "YAML contract inspection failed: \(inspectRes.combinedOutput)")
 
