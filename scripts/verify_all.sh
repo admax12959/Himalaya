@@ -10,8 +10,59 @@ if [[ -f "${ROOT_DIR}/version.env" ]]; then
 fi
 
 APP_NAME="${APP_NAME:-Himalaya}"
+MARKETING_VERSION="${MARKETING_VERSION:?MARKETING_VERSION is required in version.env}"
 APP_DIR="${ROOT_DIR}/build/${APP_NAME}.app"
 APP_EXEC="${APP_DIR}/Contents/MacOS/${APP_NAME}"
+INFO_PLIST="${APP_DIR}/Contents/Info.plist"
+
+SEMVER_CORE_REGEX='^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'
+if [[ ! "${MARKETING_VERSION}" =~ ${SEMVER_CORE_REGEX} ]]; then
+    echo "ERROR: MARKETING_VERSION '${MARKETING_VERSION}' must be a strict 3-part SemVer (X.Y.Z)." >&2
+    exit 1
+fi
+
+EXPECTED_RELEASE_VERSION="${RELEASE_VERSION:-${MARKETING_VERSION}}"
+if [[ "${EXPECTED_RELEASE_VERSION}" != "${MARKETING_VERSION}" && "${EXPECTED_RELEASE_VERSION}" != "${MARKETING_VERSION}-"* ]]; then
+    echo "ERROR: RELEASE_VERSION '${EXPECTED_RELEASE_VERSION}' must equal MARKETING_VERSION '${MARKETING_VERSION}' or start with '${MARKETING_VERSION}-'." >&2
+    exit 1
+fi
+
+INFERRED_RELEASE_CHANNEL=""
+if [[ "${EXPECTED_RELEASE_VERSION}" == "${MARKETING_VERSION}" ]]; then
+    INFERRED_RELEASE_CHANNEL="stable"
+else
+    RELEASE_SUFFIX="${EXPECTED_RELEASE_VERSION#"${MARKETING_VERSION}-"}"
+    if [[ "${RELEASE_SUFFIX}" =~ ^(rc|beta|alpha)\.([1-9][0-9]*)$ ]]; then
+        INFERRED_RELEASE_CHANNEL="${BASH_REMATCH[1]}"
+    elif [[ "${RELEASE_SUFFIX}" =~ ^nightly\.([0-9]{8})\.([1-9][0-9]*)$ ]]; then
+        NIGHTLY_YMD="${BASH_REMATCH[1]}"
+        if ! python3 -c 'import datetime, sys; dt = datetime.datetime.strptime(sys.argv[1], "%Y%m%d"); sys.exit(0 if dt.year >= 2000 else 1)' "${NIGHTLY_YMD}" >/dev/null 2>&1; then
+            echo "ERROR: Invalid nightly calendar date '${NIGHTLY_YMD}' in RELEASE_VERSION '${EXPECTED_RELEASE_VERSION}'." >&2
+            exit 1
+        fi
+        INFERRED_RELEASE_CHANNEL="nightly"
+    else
+        echo "ERROR: RELEASE_VERSION '${EXPECTED_RELEASE_VERSION}' does not match supported 5-stage release formats." >&2
+        exit 1
+    fi
+fi
+
+if [[ -z "${RELEASE_CHANNEL:-}" ]]; then
+    EXPECTED_RELEASE_CHANNEL="${INFERRED_RELEASE_CHANNEL}"
+else
+    case "${RELEASE_CHANNEL}" in
+        stable|rc|beta|alpha|nightly) ;;
+        *)
+            echo "ERROR: Invalid RELEASE_CHANNEL '${RELEASE_CHANNEL}'. Expected stable, rc, beta, alpha, or nightly." >&2
+            exit 1
+            ;;
+    esac
+    if [[ "${RELEASE_CHANNEL}" != "${INFERRED_RELEASE_CHANNEL}" ]]; then
+        echo "ERROR: RELEASE_CHANNEL '${RELEASE_CHANNEL}' conflicts with RELEASE_VERSION '${EXPECTED_RELEASE_VERSION}' (inferred '${INFERRED_RELEASE_CHANNEL}')." >&2
+        exit 1
+    fi
+    EXPECTED_RELEASE_CHANNEL="${RELEASE_CHANNEL}"
+fi
 
 EXTRA_BUNDLE_ARGS=()
 RUN_GUI_SMOKE=0
@@ -59,7 +110,27 @@ swift test "${TEST_FLAGS[@]}" --skip-build --filter "${COMPUTE_SUBPROCESS_FILTER
 swift test "${TEST_FLAGS[@]}" --skip-build --skip "${COMBINED_CPU_FILTER}"
 
 echo "=== Stage 4/5: Assemble and inside-out ad-hoc sign build/${APP_NAME}.app ==="
+RELEASE_VERSION="${EXPECTED_RELEASE_VERSION}" \
+RELEASE_CHANNEL="${EXPECTED_RELEASE_CHANNEL}" \
 bash "${ROOT_DIR}/scripts/bundle.sh" ${EXTRA_BUNDLE_ARGS[@]+"${EXTRA_BUNDLE_ARGS[@]}"}
+
+codesign --verify --deep --strict "${APP_DIR}"
+PLIST_SHORT_VERSION="$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "${INFO_PLIST}" 2>/dev/null || true)"
+PLIST_RELEASE_VERSION="$(/usr/libexec/PlistBuddy -c "Print :HimalayaReleaseVersion" "${INFO_PLIST}" 2>/dev/null || true)"
+PLIST_RELEASE_CHANNEL="$(/usr/libexec/PlistBuddy -c "Print :HimalayaReleaseChannel" "${INFO_PLIST}" 2>/dev/null || true)"
+if [[ -z "${PLIST_SHORT_VERSION}" || "${PLIST_SHORT_VERSION}" != "${MARKETING_VERSION}" ]]; then
+    echo "ERROR: Info.plist CFBundleShortVersionString mismatch (expected '${MARKETING_VERSION}', got '${PLIST_SHORT_VERSION}')." >&2
+    exit 1
+fi
+if [[ -z "${PLIST_RELEASE_VERSION}" || "${PLIST_RELEASE_VERSION}" != "${EXPECTED_RELEASE_VERSION}" ]]; then
+    echo "ERROR: Info.plist HimalayaReleaseVersion mismatch (expected '${EXPECTED_RELEASE_VERSION}', got '${PLIST_RELEASE_VERSION}')." >&2
+    exit 1
+fi
+if [[ -z "${PLIST_RELEASE_CHANNEL}" || "${PLIST_RELEASE_CHANNEL}" != "${EXPECTED_RELEASE_CHANNEL}" ]]; then
+    echo "ERROR: Info.plist HimalayaReleaseChannel mismatch (expected '${EXPECTED_RELEASE_CHANNEL}', got '${PLIST_RELEASE_CHANNEL}')." >&2
+    exit 1
+fi
+echo "Verified signed Info.plist: CFBundleShortVersionString=${PLIST_SHORT_VERSION}, HimalayaReleaseVersion=${PLIST_RELEASE_VERSION}, HimalayaReleaseChannel=${PLIST_RELEASE_CHANNEL}"
 
 echo "=== Stage 5/5: Verify signature, DisplayLink formal safety gate & isolated --cli-status JSON contract ==="
 codesign --verify --deep --strict "${APP_DIR}"
