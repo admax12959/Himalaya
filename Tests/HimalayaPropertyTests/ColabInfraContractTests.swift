@@ -977,15 +977,16 @@ struct ColabInfraContractTests {
                 if mode == "hang_late_write":
                     import signal
                     signal.pthread_sigmask(signal.SIG_UNBLOCK, {signal.SIGTERM})
-                    with open("\(historyWrittenFlag.path)", "w", encoding="utf-8") as fh:
-                        fh.write(str(os.getpid()))
                     def _late_flush_on_term(_sig, _frame):
-                        time.sleep(0.12)
+                        time.sleep(0.05)
                         with open(hist_path, "a", encoding="utf-8") as fh:
                             fh.write(json.dumps(entry) + "\\n")
                             fh.flush()
                         sys.exit(0)
                     signal.signal(signal.SIGTERM, _late_flush_on_term)
+                    with open("\(historyWrittenFlag.path)", "w", encoding="utf-8") as fh:
+                        fh.write(str(os.getpid()))
+                        fh.flush()
                     print("READY_FOR_CANCEL", flush=True)
                     while True:
                         time.sleep(0.05)
