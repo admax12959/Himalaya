@@ -42,6 +42,13 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     private var removeAccountCallCount: Int = 0
     private var closedCloudflareCount: Int = 0
     private var usageFetchCount: Int = 0
+    private var kernelHeartbeatCallCount: Int = 0
+    private var artifactSyncCallCount: Int = 0
+    private var kernelHeartbeatErrorQueue: [ComputeBackendError?] = []
+    private var artifactSyncErrorQueue: [ComputeBackendError?] = []
+    private var simulatedArtifactSyncDownloadedFiles: Int = 1
+    private var simulatedArtifactSyncDownloadedBytes: Int64 = 1_048_576
+    private var lastArtifactSyncRequest: ComputeArtifactSyncRequest?
     private var lifecycleOrder: [String] = []
 
     public init(
@@ -95,8 +102,17 @@ public actor PreviewComputeBackendService: ComputeBackendService {
     public func recordedRemoveAccountCallCount() -> Int { removeAccountCallCount }
     public func recordedClosedCloudflareCount() -> Int { closedCloudflareCount }
     public func recordedUsageFetchCount() -> Int { usageFetchCount }
+    public func recordedKernelHeartbeatCallCount() -> Int { kernelHeartbeatCallCount }
+    public func recordedArtifactSyncCallCount() -> Int { artifactSyncCallCount }
+    public func recordedLastArtifactSyncRequest() -> ComputeArtifactSyncRequest? { lastArtifactSyncRequest }
     public func recordedLifecycleOrder() -> [String] { lifecycleOrder }
     public func resetRecordedLifecycleOrder() { lifecycleOrder.removeAll() }
+    public func setKernelHeartbeatErrorQueue(_ queue: [ComputeBackendError?]) { kernelHeartbeatErrorQueue = queue }
+    public func setArtifactSyncErrorQueue(_ queue: [ComputeBackendError?]) { artifactSyncErrorQueue = queue }
+    public func setSimulatedArtifactSyncResult(downloadedFiles: Int, downloadedBytes: Int64) {
+        simulatedArtifactSyncDownloadedFiles = max(0, downloadedFiles)
+        simulatedArtifactSyncDownloadedBytes = max(0, downloadedBytes)
+    }
     public func setStopVerificationShouldSucceed(_ value: Bool) { stopVerificationShouldSucceed = value }
     public func setLandOrphanOnAllocateStart(_ value: Bool) { landOrphanOnAllocateStart = value }
     public func setSimulatedHFSearchResults(_ items: [ComputeHFModelSearchItem]) { simulatedHFSearchResults = items }
@@ -318,6 +334,48 @@ public actor PreviewComputeBackendService: ComputeBackendService {
 
     public func extendWatchdogDeadline(accountID: String, sessionName: String, additionalSeconds: Int) async throws {
         try await pace()
+    }
+
+    public func sendKernelHeartbeat(
+        accountID: String,
+        sessionName: String,
+        endpoint: String
+    ) async throws -> ComputeKernelHeartbeatResult {
+        _ = accountID
+        _ = sessionName
+        try await pace()
+        kernelHeartbeatCallCount += 1
+        if !kernelHeartbeatErrorQueue.isEmpty {
+            if let injected = kernelHeartbeatErrorQueue.removeFirst() {
+                throw injected
+            }
+        }
+        return ComputeKernelHeartbeatResult(endpoint: endpoint, timestamp: Date())
+    }
+
+    public func syncRemoteArtifacts(
+        request: ComputeArtifactSyncRequest
+    ) async throws -> ComputeArtifactSyncResult {
+        try await pace()
+        artifactSyncCallCount += 1
+        lastArtifactSyncRequest = request
+        if !artifactSyncErrorQueue.isEmpty {
+            if let injected = artifactSyncErrorQueue.removeFirst() {
+                throw injected
+            }
+        }
+        return ComputeArtifactSyncResult(
+            remoteDirectory: request.remoteDirectory,
+            localDirectoryPath: request.localDirectoryPath,
+            scannedFiles: max(simulatedArtifactSyncDownloadedFiles, 1),
+            downloadedFiles: simulatedArtifactSyncDownloadedFiles,
+            skippedUpToDateFiles: 0,
+            skippedActiveFiles: 0,
+            skippedOversizeFiles: 0,
+            downloadedBytes: simulatedArtifactSyncDownloadedBytes,
+            remoteDirectoryMissing: false,
+            completedAt: Date()
+        )
     }
 
     public func openLocalTunnel(

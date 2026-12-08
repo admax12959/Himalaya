@@ -203,6 +203,41 @@ public struct OpenSSHTunnelSpec: Sendable, Equatable {
     }
 }
 
+/// Specification for constructing a hardened OpenSSH one-shot remote command over `proxy_guard.py`.
+public struct OpenSSHExecSpec: Sendable, Equatable {
+    public let proxyCommand: String
+    public let remoteCommand: String
+    public let remoteHost: String
+    public let remoteUser: String
+    public let identityFilePath: String?
+    public let serverAliveIntervalSeconds: Int
+    public let serverAliveCountMax: Int
+    public let connectTimeoutSeconds: Int
+    public let sshExecutableURL: URL
+
+    public init(
+        proxyCommand: String,
+        remoteCommand: String,
+        remoteHost: String = "colab-runtime",
+        remoteUser: String = "root",
+        identityFilePath: String? = nil,
+        serverAliveIntervalSeconds: Int = 15,
+        serverAliveCountMax: Int = 3,
+        connectTimeoutSeconds: Int = 10,
+        sshExecutableURL: URL = URL(fileURLWithPath: "/usr/bin/ssh")
+    ) {
+        self.proxyCommand = proxyCommand
+        self.remoteCommand = remoteCommand
+        self.remoteHost = remoteHost
+        self.remoteUser = remoteUser
+        self.identityFilePath = identityFilePath
+        self.serverAliveIntervalSeconds = serverAliveIntervalSeconds
+        self.serverAliveCountMax = serverAliveCountMax
+        self.connectTimeoutSeconds = connectTimeoutSeconds
+        self.sshExecutableURL = sshExecutableURL
+    }
+}
+
 /// Fail-closed OpenSSH tunnel command builder enforcing:
 /// - `-N -T -F /dev/null -o ExitOnForwardFailure=yes -o BatchMode=yes`
 /// - Loopback-only forwarding `-L 127.0.0.1:<local>:127.0.0.1:<remote>` (forbidding remote port `8080`)
@@ -272,6 +307,54 @@ public enum OpenSSHTunnelCommandBuilder {
         }
 
         args.append("\(user)@\(host)")
+        return args
+    }
+
+    /// Validates `spec` and produces hardened OpenSSH arguments for a one-shot non-interactive remote command
+    /// (zero port forwarding, `-T -F /dev/null -o BatchMode=yes`, `%` -> `%%` ProxyCommand escaping).
+    public static func buildExecArguments(spec: OpenSSHExecSpec) throws -> [String] {
+        let host = spec.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
+        let user = spec.remoteUser.trimmingCharacters(in: .whitespacesAndNewlines)
+        let remoteCommand = spec.remoteCommand.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, !host.hasPrefix("-") else {
+            throw StreamingProcessError.invalidTunnelParameter("Invalid remoteHost")
+        }
+        guard !user.isEmpty, !user.hasPrefix("-") else {
+            throw StreamingProcessError.invalidTunnelParameter("Invalid remoteUser")
+        }
+        guard !remoteCommand.isEmpty else {
+            throw StreamingProcessError.invalidTunnelParameter("remoteCommand must not be empty")
+        }
+        try validateNoControlScalars(host, label: "remoteHost")
+        try validateNoControlScalars(user, label: "remoteUser")
+        try validateNoControlScalars(remoteCommand, label: "remoteCommand")
+
+        let escapedProxyCommand = try escapeProxyCommand(spec.proxyCommand)
+        let aliveInterval = min(max(spec.serverAliveIntervalSeconds, 5), 120)
+        let aliveCountMax = min(max(spec.serverAliveCountMax, 1), 10)
+        let connectTimeout = min(max(spec.connectTimeoutSeconds, 3), 60)
+
+        var args: [String] = [
+            "-T",
+            "-F", "/dev/null",
+            "-o", "BatchMode=yes",
+            "-o", "StrictHostKeyChecking=no",
+            "-o", "UserKnownHostsFile=/dev/null",
+            "-o", "ConnectTimeout=\(connectTimeout)",
+            "-o", "ServerAliveInterval=\(aliveInterval)",
+            "-o", "ServerAliveCountMax=\(aliveCountMax)",
+            "-o", "ProxyCommand=\(escapedProxyCommand)"
+        ]
+
+        if let identityPath = spec.identityFilePath?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !identityPath.isEmpty
+        {
+            try validateNoControlScalars(identityPath, label: "identityFilePath")
+            args.append(contentsOf: ["-i", identityPath, "-o", "IdentitiesOnly=yes"])
+        }
+
+        args.append("\(user)@\(host)")
+        args.append(remoteCommand)
         return args
     }
 

@@ -500,6 +500,112 @@ public struct ComputeGuardsConfig: Sendable, Equatable, Hashable, Codable {
     }
 }
 
+/// Persistent configuration for continuous incremental pull of remote Colab artifacts to local Mac storage.
+public struct ComputeArtifactSyncConfig: Sendable, Equatable, Hashable, Codable {
+    public static let minIntervalSeconds: Int = 30
+    public static let maxIntervalSeconds: Int = 600
+    public static let defaultIntervalSeconds: Int = 60
+    public static let defaultFolderName: String = "Himalaya Compute"
+
+    public var enabled: Bool
+    public var intervalSeconds: Int {
+        didSet { intervalSeconds = Self.clampInterval(intervalSeconds) }
+    }
+    public var localBaseDirectoryPath: String? {
+        didSet { localBaseDirectoryPath = Self.normalizeDirectoryPath(localBaseDirectoryPath) }
+    }
+
+    public init(
+        enabled: Bool = true,
+        intervalSeconds: Int = ComputeArtifactSyncConfig.defaultIntervalSeconds,
+        localBaseDirectoryPath: String? = nil
+    ) {
+        self.enabled = enabled
+        self.intervalSeconds = Self.clampInterval(intervalSeconds)
+        self.localBaseDirectoryPath = Self.normalizeDirectoryPath(localBaseDirectoryPath)
+    }
+
+    private enum CodingKeys: String, CodingKey {
+        case enabled
+        case intervalSeconds
+        case localBaseDirectoryPath
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let enabled = try container.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
+        let interval = try container.decodeIfPresent(Int.self, forKey: .intervalSeconds) ?? Self.defaultIntervalSeconds
+        let path = try container.decodeIfPresent(String.self, forKey: .localBaseDirectoryPath)
+        self.init(enabled: enabled, intervalSeconds: interval, localBaseDirectoryPath: path)
+    }
+
+    public func resolvedBaseDirectoryURL(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        if let custom = localBaseDirectoryPath, !custom.isEmpty {
+            let expanded = NSString(string: custom).expandingTildeInPath
+            return URL(fileURLWithPath: expanded, isDirectory: true)
+        }
+        return homeDirectory
+            .appendingPathComponent("Downloads", isDirectory: true)
+            .appendingPathComponent(Self.defaultFolderName, isDirectory: true)
+    }
+
+    /// Default remote artifact root for each recipe.
+    /// LLM inference serves API traffic without file outputs and therefore returns `nil`.
+    public static func defaultRemoteDirectory(for recipe: ComputeRecipe, driveMounted: Bool) -> String? {
+        switch recipe {
+        case .comfyui:
+            return driveMounted ? "/content/drive/MyDrive/Himalaya/ComfyUI" : "/content/ComfyUI/output"
+        case .notebook:
+            return "/content"
+        case .llm:
+            return nil
+        }
+    }
+
+    /// Default directory names pruned during remote artifact scanning so base model weights and
+    /// system/mount directories are never duplicated onto local disk.
+    public static func defaultExcludedDirectories(for recipe: ComputeRecipe) -> [String] {
+        switch recipe {
+        case .comfyui:
+            return [
+                "checkpoints", "models", "loras", "vae", "clip", "unet",
+                "controlnet", "embeddings", "temp", ".git", "__pycache__", ".ipynb_checkpoints"
+            ]
+        case .notebook:
+            return [
+                "drive", "sample_data", "ComfyUI", ".config", ".cache",
+                ".local", ".git", ".ipynb_checkpoints", "__pycache__", "lost+found"
+            ]
+        case .llm:
+            return [".git", ".cache", "__pycache__"]
+        }
+    }
+
+    /// Produces a safe single-component local subdirectory name for a session run.
+    public static func sessionFolderName(recipe: ComputeRecipe, sessionName: String?, endpoint: String) -> String {
+        let raw = (sessionName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 }
+            ?? endpoint.trimmingCharacters(in: .whitespacesAndNewlines)
+        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
+        let sanitized = String(raw.unicodeScalars.map { allowed.contains($0) ? Character($0) : "-" })
+            .trimmingCharacters(in: CharacterSet(charactersIn: "-_"))
+        let stem = sanitized.isEmpty ? "session" : String(sanitized.prefix(48))
+        return "\(recipe.rawValue)-\(stem)"
+    }
+
+    private static func clampInterval(_ value: Int) -> Int {
+        min(maxIntervalSeconds, max(minIntervalSeconds, value))
+    }
+
+    private static func normalizeDirectoryPath(_ raw: String?) -> String? {
+        guard let trimmed = raw?.trimmingCharacters(in: .whitespacesAndNewlines), !trimmed.isEmpty else {
+            return nil
+        }
+        return trimmed
+    }
+}
+
 /// Complete declarative draft edited inside the V9 sentence composer.
 public struct ComputeDraftConfig: Sendable, Equatable, Hashable, Codable {
     public static let minAllowedPort: Int = 1024
@@ -1798,6 +1904,90 @@ public struct ComputeStopVerificationResult: Sendable, Equatable, Hashable, Coda
     }
 }
 
+/// Result of a single guarded `colab exec` kernel heartbeat ping.
+public struct ComputeKernelHeartbeatResult: Sendable, Equatable, Hashable, Codable {
+    public let endpoint: String
+    public let timestamp: Date
+
+    public init(endpoint: String, timestamp: Date = Date()) {
+        self.endpoint = endpoint
+        self.timestamp = timestamp
+    }
+}
+
+/// Declarative request for incremental, fail-closed artifact pull over guarded SSH.
+public struct ComputeArtifactSyncRequest: Sendable, Equatable, Hashable, Codable {
+    public let accountID: String
+    public let sessionName: String?
+    public let endpoint: String
+    public let remoteDirectory: String
+    public let localDirectoryPath: String
+    public let excludedDirectories: [String]
+    public let maxFileBytes: Int64
+    public let minFileAgeSeconds: Double
+    public let timeoutSeconds: Int
+
+    public init(
+        accountID: String,
+        sessionName: String?,
+        endpoint: String,
+        remoteDirectory: String,
+        localDirectoryPath: String,
+        excludedDirectories: [String],
+        maxFileBytes: Int64 = 2_147_483_648,
+        minFileAgeSeconds: Double = 2.0,
+        timeoutSeconds: Int = 45
+    ) {
+        self.accountID = accountID
+        self.sessionName = sessionName
+        self.endpoint = endpoint
+        self.remoteDirectory = remoteDirectory
+        self.localDirectoryPath = localDirectoryPath
+        self.excludedDirectories = excludedDirectories
+        self.maxFileBytes = max(1, maxFileBytes)
+        self.minFileAgeSeconds = max(0.0, minFileAgeSeconds)
+        self.timeoutSeconds = min(max(timeoutSeconds, 5), 180)
+    }
+}
+
+/// Summary of one incremental remote-to-local artifact sync pass.
+public struct ComputeArtifactSyncResult: Sendable, Equatable, Hashable, Codable {
+    public let remoteDirectory: String
+    public let localDirectoryPath: String
+    public let scannedFiles: Int
+    public let downloadedFiles: Int
+    public let skippedUpToDateFiles: Int
+    public let skippedActiveFiles: Int
+    public let skippedOversizeFiles: Int
+    public let downloadedBytes: Int64
+    public let remoteDirectoryMissing: Bool
+    public let completedAt: Date
+
+    public init(
+        remoteDirectory: String,
+        localDirectoryPath: String,
+        scannedFiles: Int,
+        downloadedFiles: Int,
+        skippedUpToDateFiles: Int,
+        skippedActiveFiles: Int = 0,
+        skippedOversizeFiles: Int = 0,
+        downloadedBytes: Int64,
+        remoteDirectoryMissing: Bool = false,
+        completedAt: Date = Date()
+    ) {
+        self.remoteDirectory = remoteDirectory
+        self.localDirectoryPath = localDirectoryPath
+        self.scannedFiles = max(0, scannedFiles)
+        self.downloadedFiles = max(0, downloadedFiles)
+        self.skippedUpToDateFiles = max(0, skippedUpToDateFiles)
+        self.skippedActiveFiles = max(0, skippedActiveFiles)
+        self.skippedOversizeFiles = max(0, skippedOversizeFiles)
+        self.downloadedBytes = max(0, downloadedBytes)
+        self.remoteDirectoryMissing = remoteDirectoryMissing
+        self.completedAt = completedAt
+    }
+}
+
 /// Model metadata retrieved from Hugging Face via proxy-enforced `URLSession`.
 public struct ComputeHFModelMetadata: Sendable, Equatable, Hashable, Codable {
     public let repoID: String
@@ -1930,6 +2120,16 @@ public protocol ComputeBackendService: Sendable {
         sessionName: String,
         additionalSeconds: Int
     ) async throws
+    /// Sends a lightweight guarded `colab exec` kernel heartbeat without touching `/tmp/himalaya-watchdog.heartbeat`.
+    func sendKernelHeartbeat(
+        accountID: String,
+        sessionName: String,
+        endpoint: String
+    ) async throws -> ComputeKernelHeartbeatResult
+    /// Pulls new or modified remote artifacts incrementally over guarded SSH with atomic local writes.
+    func syncRemoteArtifacts(
+        request: ComputeArtifactSyncRequest
+    ) async throws -> ComputeArtifactSyncResult
 
     // Local SSH Forwarding & Optional Public Exposure
     func openLocalTunnel(

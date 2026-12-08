@@ -16,7 +16,6 @@ public enum AppShellMetrics {
     public static let brandMarkLeadingPadding: CGFloat = 26
     public static let collapsedItemWidth: CGFloat = collapsedRailWidth - (railOuterPadding * 2)
     public static let expandedItemWidth: CGFloat = expandedRailWidth - (railOuterPadding * 2)
-    public static let scrollCoverThreshold: CGFloat = -20.0
     public static let coordinateSpaceName = HimalayaShellCoordinateSpace.name
 }
 
@@ -58,8 +57,7 @@ extension EnvironmentValues {
 /// - Root `HStack(spacing: 0)` full-height split (no horizontal pseudo-top bar, 1px opaque divider runs `y = 0...H`)
 /// - Left column `SidebarRailView`: `208pt` expanded / `76pt` persistent collapsed icon rail, governed by `HimalayaCore.SidebarMachine`
 /// - Collapsed rail width (`76pt`) matches `trafficLightClearance` (`76pt`) so native traffic lights sit cleanly inside the left column
-/// - Right column main stage (`HimalayaColor.canvas`): transparent `40pt` top drag bar that fades in `.headerView`
-///   material when content scrolls past `-20pt` and resets cleanly on module switches
+/// - Right column main stage (`HimalayaColor.canvas`): transparent `40pt` top drag bar (with sidebar toggle when collapsed)
 /// - Consumes pure value `[WorkspaceModuleID: StatusDotTone]` badges with zero business ViewModel coupling.
 public struct AppShellView<ModuleContent: View>: View {
     public let primaryModules: [WorkspaceModuleDescriptor]
@@ -76,7 +74,6 @@ public struct AppShellView<ModuleContent: View>: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @Environment(\.sidebarLayoutProbe) private var layoutProbe
     @State private var currentWidthZone: SidebarWidthZone = .above752
-    @State private var contentScrollOffset: CGFloat = 0
     @State private var hasCompletedInitialLayout = false
 
     public static var expandedRailWidth: CGFloat { AppShellMetrics.expandedRailWidth }
@@ -109,8 +106,6 @@ public struct AppShellView<ModuleContent: View>: View {
         let isCollapsed = sidebarMachine.isCollapsed
         let selectAction = makeSelectAction()
         let toggleAction = makeToggleAction()
-        let scrollObserver = makeScrollOffsetObserver()
-        let isScrollCoverActive = contentScrollOffset <= AppShellMetrics.scrollCoverThreshold
 
         HStack(spacing: 0) {
             SidebarRailView(
@@ -138,14 +133,12 @@ public struct AppShellView<ModuleContent: View>: View {
             VStack(spacing: 0) {
                 MainStageChromeBar(
                     isSidebarCollapsed: isCollapsed,
-                    isScrollCoverActive: isScrollCoverActive,
                     toggleHelpText: l10n.toggleSidebar,
                     onToggleSidebar: toggleAction
                 )
                 .zIndex(1)
 
                 moduleContent(selectedModule)
-                    .environment(\.himalayaScrollOffsetObserver, scrollObserver)
                     .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
             }
             .frame(minWidth: 0, maxWidth: .infinity, maxHeight: .infinity)
@@ -164,11 +157,6 @@ public struct AppShellView<ModuleContent: View>: View {
             guard !hasCompletedInitialLayout else { return }
             DispatchQueue.main.async {
                 hasCompletedInitialLayout = true
-            }
-        }
-        .onChange(of: selectedModule) { _, _ in
-            if contentScrollOffset != 0 {
-                contentScrollOffset = 0
             }
         }
         .onGeometryChange(for: SidebarWidthZone.self) { proxy in
@@ -202,70 +190,29 @@ public struct AppShellView<ModuleContent: View>: View {
             binding.wrappedValue = machine
         }
     }
-
-    private func makeScrollOffsetObserver() -> HimalayaScrollOffsetObserver {
-        let offsetBinding = $contentScrollOffset
-        return HimalayaScrollOffsetObserver { @MainActor offset in
-            if abs(offsetBinding.wrappedValue - offset) >= 0.5 || (offset == 0 && offsetBinding.wrappedValue != 0) {
-                offsetBinding.wrappedValue = offset
-            }
-        }
-    }
 }
 
 /// Transparent 40pt titlebar drag strip at the top of the right main content column.
-/// Fades in `.headerView` vibrancy material + physical 1px hairline (+ light active soft shadow)
-/// when content scrolls past `-20.0pt`.
 private struct MainStageChromeBar: View {
     let isSidebarCollapsed: Bool
-    let isScrollCoverActive: Bool
     let toggleHelpText: String
     let onToggleSidebar: @MainActor @Sendable () -> Void
 
-    @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.controlActiveState) private var controlActiveState
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @Environment(\.displayScale) private var displayScale
-
     var body: some View {
-        let isDark = colorScheme == .dark
-        let showSoftShadow = isScrollCoverActive && !isDark && controlActiveState != .inactive
-        let physicalHairlineHeight = 1.0 / max(1.0, displayScale)
-
-        ZStack(alignment: .bottom) {
-            HeaderMaterialBackdropView()
-                .opacity(isScrollCoverActive ? 1 : 0)
-                .allowsHitTesting(false)
-
-            HStack(spacing: 0) {
-                if isSidebarCollapsed {
-                    SidebarToggleButton(
-                        helpText: toggleHelpText,
-                        onToggle: onToggleSidebar
-                    )
-                    .padding(.leading, 4)
-                    .transition(.opacity)
-                }
-
-                WindowDragArea()
-                    .frame(maxWidth: .infinity)
-                    .frame(height: AppShellMetrics.titlebarHeight)
+        HStack(spacing: 0) {
+            if isSidebarCollapsed {
+                SidebarToggleButton(
+                    helpText: toggleHelpText,
+                    onToggle: onToggleSidebar
+                )
+                .padding(.leading, 4)
+                .transition(.opacity)
             }
-            .frame(height: AppShellMetrics.titlebarHeight)
 
-            Rectangle()
-                .fill(HimalayaColor.shellDivider(isDark))
-                .frame(height: physicalHairlineHeight)
-                .opacity(isScrollCoverActive ? 1 : 0)
-                .allowsHitTesting(false)
+            WindowDragArea()
+                .frame(maxWidth: .infinity)
+                .frame(height: AppShellMetrics.titlebarHeight)
         }
         .frame(height: AppShellMetrics.titlebarHeight)
-        .shadow(
-            color: showSoftShadow ? Color.black.opacity(0.04) : .clear,
-            radius: showSoftShadow ? 2 : 0,
-            x: 0,
-            y: showSoftShadow ? 1 : 0
-        )
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: isScrollCoverActive)
     }
 }

@@ -1366,6 +1366,14 @@ public actor ColabSlotCoordinator {
         if combined.contains("missing dependencies for socks support") || combined.contains("missing_pysocks") {
             return .socks5MissingPySocks
         }
+        // `colab exec` prints `Session '<name>' appears to be lost (404/401). Cleaning up.` when a VM is reclaimed;
+        // match this explicit reclaimed-session banner BEFORE the generic 401 OAuth check so we never misclassify
+        // a reclaimed runtime as an expired Google OAuth token.
+        if combined.contains("appears to be lost")
+            || (combined.contains("session") && combined.contains("404/401"))
+        {
+            return .sessionLost404
+        }
         if combined.contains("to authorize colab-cli")
             || combined.contains("unauthorized")
             || combined.contains("invalid_grant")

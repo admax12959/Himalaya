@@ -94,6 +94,33 @@ public enum ComputeUsageRefreshPhase: Equatable, Sendable {
     case refreshing
 }
 
+public enum ComputeKernelHeartbeatPhase: Equatable, Sendable {
+    case idle
+    case active(lastBeatAt: Date?, beatCount: Int)
+    case degraded(lastBeatAt: Date?, beatCount: Int, detail: String)
+
+    public var lastBeatAt: Date? {
+        switch self {
+        case .idle: return nil
+        case .active(let at, _), .degraded(let at, _, _): return at
+        }
+    }
+
+    public var beatCount: Int {
+        switch self {
+        case .idle: return 0
+        case .active(_, let count), .degraded(_, let count, _): return count
+        }
+    }
+}
+
+public enum ComputeArtifactSyncPhase: Equatable, Sendable {
+    case idle
+    case syncing
+    case synced(lastResult: ComputeArtifactSyncResult)
+    case failed(detail: String)
+}
+
 public struct ComputeInlineError: Equatable, Sendable {
     public let summary: String
     public let details: String?
@@ -193,9 +220,12 @@ public final class ComputeViewModel {
     public var footerNotice: ComputeFooterNotice = .none
     public var renewalPhase: ComputeRenewalPhase = .idle
     public var secretRemovePhase: ComputeSecretRemovePhase = .idle
+    public static let configCheckFreshnessSeconds: TimeInterval = 300
+
     public private(set) var configSheetActionPhase: ComputeConfigSheetActionPhase = .idle
     public private(set) var usageRefreshPhase: ComputeUsageRefreshPhase = .idle
     public private(set) var configCenterInlineError: ComputeInlineError?
+    public private(set) var lastConfigCheckedAt: Date? = nil
 
     // MARK: Live Hugging Face GGUF Search State
     public private(set) var hfSearchQuery: String = ""
@@ -214,6 +244,13 @@ public final class ComputeViewModel {
         didSet {
             guard !isRestoringPersistedState, guardsConfig != oldValue else { return }
             schedulePersistState()
+        }
+    }
+    public var artifactSyncConfig: ComputeArtifactSyncConfig = ComputeArtifactSyncConfig() {
+        didSet {
+            guard !isRestoringPersistedState, artifactSyncConfig != oldValue else { return }
+            schedulePersistState()
+            reconcileArtifactSyncLoopWithConfigChange()
         }
     }
     public var agentPreferences: CodingAgentBindingPreferences = CodingAgentBindingPreferences() {
@@ -262,7 +299,13 @@ public final class ComputeViewModel {
     public private(set) var watchdogDeadlineAt: Date?
     public private(set) var lastSavedToDriveAt: Date?
     public private(set) var lastErrorDetails: String?
+    public private(set) var lastAllocationError: ComputeBackendError?
     public private(set) var activeTakeoverOriginSession: ColabServerSession?
+    public private(set) var kernelHeartbeatPhase: ComputeKernelHeartbeatPhase = .idle
+    public private(set) var artifactSyncPhase: ComputeArtifactSyncPhase = .idle
+    public private(set) var activeArtifactSyncLocalDirectoryPath: String?
+    public private(set) var sessionSyncedArtifactsCount: Int = 0
+    public private(set) var sessionSyncedArtifactsBytes: Int64 = 0
 
     /// Forwarding projections backed by `telemetry` for non-stage consumers and tests.
     public var workloadProgress: ComputeWorkloadProgress? { telemetry.workloadProgress }
@@ -275,6 +318,10 @@ public final class ComputeViewModel {
     @ObservationIgnored private var activePipelineTask: Task<Void, Never>?
     @ObservationIgnored private var activeCheckTasks: [ComputeCheckItemID: Task<Void, Never>] = [:]
     @ObservationIgnored private var meterTimerTask: Task<Void, Never>?
+    @ObservationIgnored private var kernelHeartbeatTask: Task<Void, Never>?
+    @ObservationIgnored private var artifactSyncLoopTask: Task<Void, Never>?
+    @ObservationIgnored private var manualArtifactSyncTask: Task<Void, Never>?
+    @ObservationIgnored private var isArtifactSyncInFlight: Bool = false
     @ObservationIgnored private var driveCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var autoRetryCountdownTask: Task<Void, Never>?
     @ObservationIgnored private var driveRequestTask: Task<Void, Never>?
@@ -318,6 +365,8 @@ public final class ComputeViewModel {
     @ObservationIgnored private var autoRetryConfirmedUnknownVRAM = false
     @ObservationIgnored private var isAutoRetryLaunchInFlight = false
     @ObservationIgnored internal var autoRetryTickDuration: Duration = .seconds(1)
+    @ObservationIgnored internal var kernelHeartbeatInterval: Duration = .seconds(480)
+    @ObservationIgnored internal var artifactSyncIntervalOverride: Duration? = nil
 
     public init(
         proxyHub: ProxyHubViewModel,
@@ -551,6 +600,7 @@ public final class ComputeViewModel {
     private struct ComputePersistedState: Codable, Sendable {
         var draftConfig: ComputeDraftConfig
         var guardsConfig: ComputeGuardsConfig
+        var artifactSyncConfig: ComputeArtifactSyncConfig
         var recentRuns: [ComputeRunHistoryEntry]
         var agentPreferences: CodingAgentBindingPreferences
         var savedCustomModels: [ComputeCustomModelEntry]
@@ -561,6 +611,7 @@ public final class ComputeViewModel {
         private enum CodingKeys: String, CodingKey {
             case draftConfig
             case guardsConfig
+            case artifactSyncConfig
             case recentRuns
             case agentPreferences
             case savedCustomModels
@@ -572,6 +623,7 @@ public final class ComputeViewModel {
         init(
             draftConfig: ComputeDraftConfig,
             guardsConfig: ComputeGuardsConfig,
+            artifactSyncConfig: ComputeArtifactSyncConfig,
             recentRuns: [ComputeRunHistoryEntry],
             agentPreferences: CodingAgentBindingPreferences,
             savedCustomModels: [ComputeCustomModelEntry],
@@ -581,6 +633,7 @@ public final class ComputeViewModel {
         ) {
             self.draftConfig = draftConfig
             self.guardsConfig = guardsConfig
+            self.artifactSyncConfig = artifactSyncConfig
             self.recentRuns = recentRuns
             self.agentPreferences = agentPreferences
             self.savedCustomModels = savedCustomModels
@@ -593,6 +646,10 @@ public final class ComputeViewModel {
             let container = try decoder.container(keyedBy: CodingKeys.self)
             self.draftConfig = try container.decode(ComputeDraftConfig.self, forKey: .draftConfig)
             self.guardsConfig = try container.decode(ComputeGuardsConfig.self, forKey: .guardsConfig)
+            self.artifactSyncConfig = try container.decodeIfPresent(
+                ComputeArtifactSyncConfig.self,
+                forKey: .artifactSyncConfig
+            ) ?? ComputeArtifactSyncConfig()
             self.recentRuns = try container.decodeIfPresent([ComputeRunHistoryEntry].self, forKey: .recentRuns) ?? []
             self.agentPreferences = try container.decodeIfPresent(
                 CodingAgentBindingPreferences.self,
@@ -710,6 +767,7 @@ public final class ComputeViewModel {
             isRestoringPersistedState = true
             draftConfig = loaded.draftConfig
             guardsConfig = loaded.guardsConfig
+            artifactSyncConfig = loaded.artifactSyncConfig
             recentRuns = Array(loaded.recentRuns.prefix(12))
             agentPreferences = loaded.agentPreferences
             savedCustomModels = Self.deduplicatedCustomModels(loaded.savedCustomModels)
@@ -744,6 +802,7 @@ public final class ComputeViewModel {
         let snapshot = ComputePersistedState(
             draftConfig: draftConfig,
             guardsConfig: guardsConfig,
+            artifactSyncConfig: artifactSyncConfig,
             recentRuns: Array(recentRuns.prefix(12)),
             agentPreferences: agentPreferences,
             savedCustomModels: savedCustomModels,
@@ -782,6 +841,7 @@ public final class ComputeViewModel {
                     self.configCenterInlineError = nil
                     HimalayaHaptics.success()
                     await self.refreshUsageAndSessions(for: adopted.id)
+                    self.triggerConfigCheckRefreshIfIdle()
                 }
             } catch {
                 self.configCenterInlineError = self.makeInlineError(for: error)
@@ -816,8 +876,12 @@ public final class ComputeViewModel {
             guard !Task.isCancelled, envRefreshGeneration == gen else { return }
             toolchainReport = report
             cancelAllCheckTasks()
+            lastConfigCheckedAt = nil
             let resetEffects = preflightCheckMachine.transition(.reset(hasCloudflareToken: hasCFToken))
             applyCheckEffects(resetEffects)
+            if activeRoute == .configCenter {
+                triggerConfigCheckRefreshIfIdle()
+            }
 
             if let active = activeAccount {
                 await refreshUsageAndSessions(for: active.id)
@@ -1310,6 +1374,7 @@ public final class ComputeViewModel {
 
         footerNotice = .none
         lastErrorDetails = nil
+        lastAllocationError = nil
         activeMeasuredVRAMGB = nil
         activeAllocationAccelerator = nil
         activeTunnelHandle = nil
@@ -1321,6 +1386,11 @@ public final class ComputeViewModel {
         billingStartedAt = nil
         watchdogDeadlineAt = nil
         lastSavedToDriveAt = nil
+        kernelHeartbeatPhase = .idle
+        artifactSyncPhase = .idle
+        activeArtifactSyncLocalDirectoryPath = nil
+        sessionSyncedArtifactsCount = 0
+        sessionSyncedArtifactsBytes = 0
         telemetry.resetForNewRun()
 
         sendUXEvent(.closePopover)
@@ -1363,7 +1433,13 @@ public final class ComputeViewModel {
         clearActiveAllocationTelemetry()
         footerNotice = .none
         lastErrorDetails = nil
+        lastAllocationError = nil
         isActiveRunExternalTakeover = false
+        kernelHeartbeatPhase = .idle
+        artifactSyncPhase = .idle
+        activeArtifactSyncLocalDirectoryPath = nil
+        sessionSyncedArtifactsCount = 0
+        sessionSyncedArtifactsBytes = 0
         stopMeterTimer()
     }
 
@@ -1441,6 +1517,24 @@ public final class ComputeViewModel {
             }
         }
         return (raw, nil)
+    }
+
+    /// Resolves a concise, truthful user-facing reason for the active auto-retry waiting line.
+    /// Shows "No stock available" only for explicit 503 capacity shortage or 80GB pool exhaustion;
+    /// preserves the real localized failure summary for 412/400 or other errors so failures are never masked.
+    public func resolvedAutoRetryReasonShort(
+        for reason: ColabPipelineFailureReason,
+        l10n: L10n
+    ) -> String {
+        if lastAllocationError == .allocationCapacity503 {
+            return l10n.computeAutoRetryNoStockShort
+        }
+        let summary = resolvedFailureErrorPresentation(for: reason, l10n: l10n).summary
+            .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "。.,，")))
+        if !summary.isEmpty && summary != l10n.computeFailedTitle {
+            return summary
+        }
+        return l10n.computeAutoRetryNoStockShort
     }
 
     private func clearActiveAllocationTelemetry() {
@@ -1593,6 +1687,22 @@ public final class ComputeViewModel {
         sendUXEvent(.closePopover)
         sendUXEvent(.dismissBalanceHover)
         activeRoute = .configCenter
+
+        let needsAutoCheck: Bool
+        if let checkedAt = lastConfigCheckedAt {
+            let isStale = Date().timeIntervalSince(checkedAt) >= Self.configCheckFreshnessSeconds
+            let isNotAllReady = !preflightCheckMachine.readinessSummary.isAllReady
+            needsAutoCheck = isNotAllReady || isStale
+        } else {
+            needsAutoCheck = true
+        }
+        if needsAutoCheck && !preflightCheckMachine.isChecking {
+            startCheckAllConfigItems()
+        }
+    }
+
+    internal func setLastConfigCheckedAtForTesting(_ date: Date?) {
+        lastConfigCheckedAt = date
     }
 
     public func returnToStageFromConfigCenter() {
@@ -1633,6 +1743,12 @@ public final class ComputeViewModel {
             applyCheckEffects(effects)
             return
         }
+        let effects = preflightCheckMachine.transition(.startCheckAll(hasCloudflareToken: hasCFToken))
+        applyCheckEffects(effects)
+    }
+
+    private func triggerConfigCheckRefreshIfIdle() {
+        guard !preflightCheckMachine.isChecking else { return }
         let effects = preflightCheckMachine.transition(.startCheckAll(hasCloudflareToken: hasCFToken))
         applyCheckEffects(effects)
     }
@@ -1687,6 +1803,7 @@ public final class ComputeViewModel {
                 self.invalidateCheckItem(.account)
                 HimalayaHaptics.success()
                 await self.refreshUsageAndSessions(for: account.id)
+                self.triggerConfigCheckRefreshIfIdle()
             } catch {
                 guard !Task.isCancelled, self.oauthGeneration == gen else { return }
                 self.oauthPhase = .failed(message: self.localizedBackendError(error))
@@ -1731,6 +1848,7 @@ public final class ComputeViewModel {
                 self.activeSheet = nil
                 HimalayaHaptics.success()
                 await self.refreshUsageAndSessions(for: account.id)
+                self.triggerConfigCheckRefreshIfIdle()
             } catch {
                 guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
                 let errInfo = self.makeInlineError(for: error)
@@ -1771,6 +1889,7 @@ public final class ComputeViewModel {
                     self.usageSnapshot = nil
                     self.applyOrphanEffects(self.orphanBannerMachine.transition(.accountSignedOut))
                 }
+                self.triggerConfigCheckRefreshIfIdle()
             } catch {
                 guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
                 let errInfo = self.makeInlineError(for: error)
@@ -1797,6 +1916,7 @@ public final class ComputeViewModel {
                 self.configCenterInlineError = nil
                 self.activeSheet = nil
                 HimalayaHaptics.success()
+                self.triggerConfigCheckRefreshIfIdle()
             } catch {
                 guard !Task.isCancelled, self.configSheetActionGeneration == gen else { return }
                 let errInfo = self.makeInlineError(for: error)
@@ -1817,6 +1937,7 @@ public final class ComputeViewModel {
                     self.secretMetadata[kind] = ComputeSecretMetadata(kind: kind, isPresent: false, maskedPreview: nil)
                     let checkItem: ComputeCheckItemID = (kind == .huggingFace) ? .hfToken : .cfToken
                     self.invalidateCheckItem(checkItem)
+                    self.triggerConfigCheckRefreshIfIdle()
                 } catch {
                     self.configCenterInlineError = self.makeInlineError(for: error)
                     self.logCompute(.warning, "Remove secret failed: \(error)")
@@ -1845,6 +1966,7 @@ public final class ComputeViewModel {
                 self.toolchainReport = try? await self.backend.inspectToolchain(requiresPySocks: self.requiresPySocksForProxy)
                 self.invalidateCheckItem(.sshKey)
                 HimalayaHaptics.success()
+                self.triggerConfigCheckRefreshIfIdle()
             } catch {
                 self.configCenterInlineError = self.makeInlineError(for: error)
                 self.logCompute(.warning, "SSH key setup failed: \(error)")
@@ -2135,7 +2257,11 @@ public final class ComputeViewModel {
             return true
         }
         if _autoRetryMachine.state.isActive {
-            cancelAutoRetry()
+            if case .failed = pipelineMachine.state {
+                resetFromTerminalState()
+            } else {
+                cancelAutoRetry()
+            }
             return true
         }
         return false
@@ -2196,7 +2322,7 @@ public final class ComputeViewModel {
             return true
         }
 
-        if codingAgentActionPhase != .idle {
+        if codingAgentActionPhase != .idle || artifactSyncPhase == .syncing {
             return true
         }
         if agentPreferences.autoCleanupOnStop {
@@ -2294,6 +2420,13 @@ public final class ComputeViewModel {
         cancelAllCheckTasks()
         meterTimerTask?.cancel()
         meterTimerTask = nil
+        kernelHeartbeatTask?.cancel()
+        kernelHeartbeatTask = nil
+        artifactSyncLoopTask?.cancel()
+        artifactSyncLoopTask = nil
+        manualArtifactSyncTask?.cancel()
+        manualArtifactSyncTask = nil
+        isArtifactSyncInFlight = false
         driveCountdownTask?.cancel()
         driveCountdownTask = nil
         autoRetryCountdownTask?.cancel()
@@ -2418,6 +2551,7 @@ public final class ComputeViewModel {
 
             case .scheduleReadyConfirmationHitstop(let runID):
                 startMeterTimer()
+                startSessionMaintenanceLoops(runID: runID)
                 HimalayaHaptics.success()
                 handleLLMReadyCodingAgents(runID: runID)
                 readyConfirmTimerTask?.cancel()
@@ -2650,6 +2784,7 @@ public final class ComputeViewModel {
 
     private func executeAllocateSession(runID: UInt64, attempt: Int) {
         guard let accountID = activeAccount?.id else {
+            lastAllocationError = .activeAccountNotAdopted
             lastErrorDetails = localizedBackendError(ComputeBackendError.activeAccountNotAdopted)
             applyPipelineEffects(pipelineMachine.transition(.allocationFailed(runID: runID)))
             return
@@ -2694,6 +2829,7 @@ public final class ComputeViewModel {
                 self.activeSessionName = result.sessionName
                 self.activeMeasuredVRAMGB = result.measuredVRAMGB
                 self.activeAllocationAccelerator = result.accelerator
+                self.lastAllocationError = nil
                 self.billingStartedAt = Date()
                 self.watchdogDeadlineAt = Date().addingTimeInterval(TimeInterval(self.guardsConfig.maxRunMinutes * 60))
                 self.logCompute(.info, "Allocated GPU \(result.accelerator.cliFlagValue) (\(Int(result.measuredVRAMGB)) GB) attempt=\(attempt)")
@@ -2711,6 +2847,7 @@ public final class ComputeViewModel {
                     self.pendingAllocationSessionName = nil
                 }
                 guard self.pipelineMachine.activeRunID == runID else { return }
+                self.lastAllocationError = error as? ComputeBackendError
                 self.lastErrorDetails = self.localizedBackendError(error)
                 let next = self.pipelineMachine.transition(.allocationFailed(runID: runID))
                 self.applyPipelineEffects(next)
@@ -3020,6 +3157,13 @@ public final class ComputeViewModel {
             var cleanedAgentCount = 0
             if self.agentPreferences.autoCleanupOnStop {
                 cleanedAgentCount = await self.performAutomaticCodingAgentCleanup()
+            }
+            if !isCanceling {
+                await self.performFinalBestEffortArtifactSyncBeforeStop(
+                    accountID: accountID,
+                    endpoint: endpoint,
+                    sessionName: sessionName
+                )
             }
             do {
                 let result = try await self.backend.stopAndVerifySession(
@@ -3463,6 +3607,9 @@ public final class ComputeViewModel {
                         let timeoutEffects = self.preflightCheckMachine.transition(
                             .itemTimedOut(generation: generation, item: item)
                         )
+                        if !self.preflightCheckMachine.isChecking {
+                            self.lastConfigCheckedAt = Date()
+                        }
                         self.applyCheckEffects(timeoutEffects)
                     }
                     let status = await withTaskCancellationHandler {
@@ -3480,6 +3627,9 @@ public final class ComputeViewModel {
                     let next = self.preflightCheckMachine.transition(
                         .itemCompleted(generation: generation, item: item, status: status)
                     )
+                    if !self.preflightCheckMachine.isChecking {
+                        self.lastConfigCheckedAt = Date()
+                    }
                     self.applyCheckEffects(next)
                 }
             }
@@ -3725,6 +3875,397 @@ public final class ComputeViewModel {
     private func stopMeterTimer() {
         meterTimerTask?.cancel()
         meterTimerTask = nil
+        stopSessionMaintenanceLoops()
+    }
+
+    // MARK: - Guarded 8-Minute Kernel Heartbeat & Continuous Local Artifact Sync
+
+    /// Resolved remote artifact source directory for the active recipe (`nil` for LLM inference).
+    public var activeArtifactSyncRemoteDirectory: String? {
+        ComputeArtifactSyncConfig.defaultRemoteDirectory(
+            for: draftConfig.recipe,
+            driveMounted: _driveConsentMachine.state == .mounted
+        )
+    }
+
+    /// Whether continuous artifact sync applies to the current recipe (ComfyUI / Notebook).
+    public var supportsArtifactSyncForActiveRecipe: Bool {
+        activeArtifactSyncRemoteDirectory != nil
+    }
+
+    /// Effective local base directory where per-session artifact folders are created.
+    public var resolvedArtifactSyncBaseDirectoryURL: URL {
+        artifactSyncConfig.resolvedBaseDirectoryURL()
+    }
+
+    /// Effective local target directory URL for the active/last session (falls back to base folder).
+    public var activeArtifactSyncLocalDirectoryURL: URL {
+        if let activePath = activeArtifactSyncLocalDirectoryPath, !activePath.isEmpty {
+            return URL(fileURLWithPath: activePath, isDirectory: true)
+        }
+        return resolvedArtifactSyncBaseDirectoryURL
+    }
+
+    public func chooseArtifactSyncBaseDirectory() {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.directoryURL = resolvedArtifactSyncBaseDirectoryURL
+        if panel.runModal() == .OK, let selected = panel.url {
+            artifactSyncConfig.localBaseDirectoryPath = selected.path
+        }
+    }
+
+    public func resetArtifactSyncBaseDirectoryToDefault() {
+        artifactSyncConfig.localBaseDirectoryPath = nil
+    }
+
+    public func openLocalArtifactDirectory() {
+        let targetURL = activeArtifactSyncLocalDirectoryURL
+        if enableIO {
+            try? FileManager.default.createDirectory(at: targetURL, withIntermediateDirectories: true)
+            NSWorkspace.shared.open(targetURL)
+        }
+    }
+
+    public func triggerManualArtifactSync() {
+        guard case .ready(let runID, let endpoint, _) = pipelineMachine.state,
+              let accountID = activeAccount?.id,
+              let remoteDir = activeArtifactSyncRemoteDirectory,
+              !isArtifactSyncInFlight
+        else { return }
+
+        let sessionName = activeSessionName
+        let localDir = ensureActiveArtifactSyncLocalDirectoryPath(endpoint: endpoint, sessionName: sessionName)
+        let request = ComputeArtifactSyncRequest(
+            accountID: accountID,
+            sessionName: sessionName,
+            endpoint: endpoint,
+            remoteDirectory: remoteDir,
+            localDirectoryPath: localDir,
+            excludedDirectories: ComputeArtifactSyncConfig.defaultExcludedDirectories(for: draftConfig.recipe)
+        )
+        manualArtifactSyncTask?.cancel()
+        manualArtifactSyncTask = Task { [weak self] in
+            guard let self else { return }
+            await self.runSingleArtifactSyncPass(runID: runID, request: request, isManual: true)
+            self.manualArtifactSyncTask = nil
+        }
+    }
+
+    private func ensureActiveArtifactSyncLocalDirectoryPath(endpoint: String, sessionName: String?) -> String {
+        if let existing = activeArtifactSyncLocalDirectoryPath, !existing.isEmpty {
+            return existing
+        }
+        let folderName = ComputeArtifactSyncConfig.sessionFolderName(
+            recipe: draftConfig.recipe,
+            sessionName: sessionName,
+            endpoint: endpoint
+        )
+        let targetURL = resolvedArtifactSyncBaseDirectoryURL.appendingPathComponent(folderName, isDirectory: true)
+        activeArtifactSyncLocalDirectoryPath = targetURL.path
+        return targetURL.path
+    }
+
+    private func startSessionMaintenanceLoops(runID: UInt64) {
+        stopSessionMaintenanceLoops()
+        guard case .ready(let currentRunID, let endpoint, _) = pipelineMachine.state,
+              currentRunID == runID
+        else { return }
+
+        startKernelHeartbeatLoop(runID: runID, endpoint: endpoint)
+        startArtifactSyncLoopIfEligible(runID: runID, endpoint: endpoint)
+    }
+
+    private func stopSessionMaintenanceLoops() {
+        kernelHeartbeatTask?.cancel()
+        kernelHeartbeatTask = nil
+        artifactSyncLoopTask?.cancel()
+        artifactSyncLoopTask = nil
+        manualArtifactSyncTask?.cancel()
+        manualArtifactSyncTask = nil
+        isArtifactSyncInFlight = false
+    }
+
+    private func reconcileArtifactSyncLoopWithConfigChange() {
+        guard case .ready(let runID, let endpoint, _) = pipelineMachine.state else { return }
+        if artifactSyncConfig.enabled {
+            startArtifactSyncLoopIfEligible(runID: runID, endpoint: endpoint)
+        } else {
+            artifactSyncLoopTask?.cancel()
+            artifactSyncLoopTask = nil
+        }
+    }
+
+    private func startKernelHeartbeatLoop(runID: UInt64, endpoint: String) {
+        kernelHeartbeatTask?.cancel()
+        guard let sessionName = activeSessionName, !sessionName.isEmpty else {
+            kernelHeartbeatPhase = .idle
+            return
+        }
+        if case .idle = kernelHeartbeatPhase {
+            kernelHeartbeatPhase = .active(lastBeatAt: nil, beatCount: 0)
+        }
+
+        let interval = kernelHeartbeatInterval
+        kernelHeartbeatTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                guard case .ready(let currentRunID, let currentEndpoint, _) = self.pipelineMachine.state,
+                      currentRunID == runID,
+                      currentEndpoint == endpoint,
+                      let accountID = self.activeAccount?.id,
+                      let currentSession = self.activeSessionName,
+                      !currentSession.isEmpty
+                else {
+                    if !self.pipelineMachine.isRunning || self.pipelineMachine.activeRunID != runID {
+                        return
+                    }
+                    continue
+                }
+
+                do {
+                    let result = try await self.backend.sendKernelHeartbeat(
+                        accountID: accountID,
+                        sessionName: currentSession,
+                        endpoint: endpoint
+                    )
+                    guard !Task.isCancelled,
+                          self.pipelineMachine.activeRunID == runID,
+                          self.pipelineMachine.activeEndpoint == endpoint
+                    else { return }
+
+                    let nextCount = self.kernelHeartbeatPhase.beatCount + 1
+                    self.kernelHeartbeatPhase = .active(lastBeatAt: result.timestamp, beatCount: nextCount)
+                    if nextCount == 1 {
+                        self.logCompute(.info, "Guarded Colab kernel heartbeat verified (interval \(interval))")
+                    }
+                } catch let error as ComputeBackendError {
+                    guard !Task.isCancelled,
+                          self.pipelineMachine.activeRunID == runID,
+                          self.pipelineMachine.activeEndpoint == endpoint
+                    else { return }
+                    switch error {
+                    case .cancelled:
+                        return
+                    case .proxyGuardBlockedAssign:
+                        self.logCompute(.error, "Kernel heartbeat blocked forbidden Client.assign; marking session lost")
+                        let effects = self.pipelineMachine.transition(
+                            .proxyGuardBlockedAssign(runID: runID, costCU: self.liveBilledCostCU)
+                        )
+                        self.applyPipelineEffects(effects)
+                        return
+                    case .sessionLost404:
+                        self.logCompute(.warning, "Kernel heartbeat detected reclaimed remote runtime (404)")
+                        let effects = self.pipelineMachine.transition(
+                            .remoteSessionLost404(runID: runID, costCU: self.liveBilledCostCU)
+                        )
+                        self.applyPipelineEffects(effects)
+                        return
+                    default:
+                        let detail = self.localizedBackendError(error)
+                        self.kernelHeartbeatPhase = .degraded(
+                            lastBeatAt: self.kernelHeartbeatPhase.lastBeatAt,
+                            beatCount: self.kernelHeartbeatPhase.beatCount,
+                            detail: detail
+                        )
+                        self.logCompute(.warning, "Kernel heartbeat transient failure: \(detail)")
+                    }
+                } catch {
+                    guard !Task.isCancelled,
+                          self.pipelineMachine.activeRunID == runID,
+                          self.pipelineMachine.activeEndpoint == endpoint
+                    else { return }
+                    let detail = error.localizedDescription
+                    self.kernelHeartbeatPhase = .degraded(
+                        lastBeatAt: self.kernelHeartbeatPhase.lastBeatAt,
+                        beatCount: self.kernelHeartbeatPhase.beatCount,
+                        detail: detail
+                    )
+                    self.logCompute(.warning, "Kernel heartbeat transient error: \(detail)")
+                }
+            }
+        }
+    }
+
+    private func startArtifactSyncLoopIfEligible(runID: UInt64, endpoint: String) {
+        artifactSyncLoopTask?.cancel()
+        artifactSyncLoopTask = nil
+
+        guard artifactSyncConfig.enabled,
+              activeArtifactSyncRemoteDirectory != nil
+        else { return }
+
+        _ = ensureActiveArtifactSyncLocalDirectoryPath(endpoint: endpoint, sessionName: activeSessionName)
+        let interval = artifactSyncIntervalOverride ?? .seconds(artifactSyncConfig.intervalSeconds)
+
+        artifactSyncLoopTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: interval)
+                guard !Task.isCancelled, let self else { return }
+                guard self.artifactSyncConfig.enabled else { return }
+                guard case .ready(let currentRunID, let currentEndpoint, _) = self.pipelineMachine.state,
+                      currentRunID == runID,
+                      currentEndpoint == endpoint,
+                      let accountID = self.activeAccount?.id,
+                      let remoteDir = self.activeArtifactSyncRemoteDirectory
+                else {
+                    if !self.pipelineMachine.isRunning || self.pipelineMachine.activeRunID != runID {
+                        return
+                    }
+                    continue
+                }
+
+                let localDir = self.ensureActiveArtifactSyncLocalDirectoryPath(
+                    endpoint: endpoint,
+                    sessionName: self.activeSessionName
+                )
+                let request = ComputeArtifactSyncRequest(
+                    accountID: accountID,
+                    sessionName: self.activeSessionName,
+                    endpoint: endpoint,
+                    remoteDirectory: remoteDir,
+                    localDirectoryPath: localDir,
+                    excludedDirectories: ComputeArtifactSyncConfig.defaultExcludedDirectories(for: self.draftConfig.recipe)
+                )
+                let shouldContinue = await self.runSingleArtifactSyncPass(
+                    runID: runID,
+                    request: request,
+                    isManual: false
+                )
+                if !shouldContinue {
+                    return
+                }
+            }
+        }
+    }
+
+    @discardableResult
+    private func runSingleArtifactSyncPass(
+        runID: UInt64,
+        request: ComputeArtifactSyncRequest,
+        isManual: Bool
+    ) async -> Bool {
+        guard !isArtifactSyncInFlight else { return true }
+        isArtifactSyncInFlight = true
+        let previousPhase = artifactSyncPhase
+        artifactSyncPhase = .syncing
+        defer {
+            isArtifactSyncInFlight = false
+        }
+
+        do {
+            let result = try await backend.syncRemoteArtifacts(request: request)
+            guard !Task.isCancelled,
+                  pipelineMachine.activeRunID == runID,
+                  pipelineMachine.activeEndpoint == request.endpoint
+            else {
+                artifactSyncPhase = previousPhase
+                return false
+            }
+
+            if result.downloadedFiles > 0 {
+                sessionSyncedArtifactsCount += result.downloadedFiles
+                sessionSyncedArtifactsBytes += result.downloadedBytes
+                logCompute(
+                    .info,
+                    "Synced \(result.downloadedFiles) artifact(s) (\(ByteCountFormatter.string(fromByteCount: result.downloadedBytes, countStyle: .file))) to local directory"
+                )
+            } else if isManual {
+                logCompute(.info, "Manual artifact sync complete (all \(result.skippedUpToDateFiles) files up to date)")
+            }
+            artifactSyncPhase = .synced(lastResult: result)
+            return true
+        } catch let error as ComputeBackendError {
+            guard !Task.isCancelled,
+                  pipelineMachine.activeRunID == runID,
+                  pipelineMachine.activeEndpoint == request.endpoint
+            else {
+                artifactSyncPhase = previousPhase
+                return false
+            }
+            switch error {
+            case .cancelled:
+                artifactSyncPhase = previousPhase
+                return false
+            case .proxyGuardBlockedAssign:
+                logCompute(.error, "Artifact sync blocked forbidden Client.assign; marking session lost")
+                artifactSyncPhase = .failed(detail: localizedBackendError(error))
+                let effects = pipelineMachine.transition(
+                    .proxyGuardBlockedAssign(runID: runID, costCU: liveBilledCostCU)
+                )
+                applyPipelineEffects(effects)
+                return false
+            case .sessionLost404:
+                logCompute(.warning, "Artifact sync detected reclaimed remote runtime (404)")
+                artifactSyncPhase = .failed(detail: localizedBackendError(error))
+                let effects = pipelineMachine.transition(
+                    .remoteSessionLost404(runID: runID, costCU: liveBilledCostCU)
+                )
+                applyPipelineEffects(effects)
+                return false
+            default:
+                let detail = localizedBackendError(error)
+                artifactSyncPhase = .failed(detail: detail)
+                logCompute(.warning, "Artifact sync transient failure: \(detail)")
+                return true
+            }
+        } catch {
+            guard !Task.isCancelled,
+                  pipelineMachine.activeRunID == runID,
+                  pipelineMachine.activeEndpoint == request.endpoint
+            else {
+                artifactSyncPhase = previousPhase
+                return false
+            }
+            let detail = error.localizedDescription
+            artifactSyncPhase = .failed(detail: detail)
+            logCompute(.warning, "Artifact sync transient error: \(detail)")
+            return true
+        }
+    }
+
+    private func performFinalBestEffortArtifactSyncBeforeStop(
+        accountID: String,
+        endpoint: String,
+        sessionName: String?
+    ) async {
+        guard artifactSyncConfig.enabled,
+              let remoteDir = activeArtifactSyncRemoteDirectory,
+              !isArtifactSyncInFlight
+        else { return }
+
+        let localDir = ensureActiveArtifactSyncLocalDirectoryPath(endpoint: endpoint, sessionName: sessionName)
+        let request = ComputeArtifactSyncRequest(
+            accountID: accountID,
+            sessionName: sessionName,
+            endpoint: endpoint,
+            remoteDirectory: remoteDir,
+            localDirectoryPath: localDir,
+            excludedDirectories: ComputeArtifactSyncConfig.defaultExcludedDirectories(for: draftConfig.recipe),
+            minFileAgeSeconds: 0.5,
+            timeoutSeconds: 12
+        )
+        isArtifactSyncInFlight = true
+        artifactSyncPhase = .syncing
+        defer { isArtifactSyncInFlight = false }
+        do {
+            let result = try await backend.syncRemoteArtifacts(request: request)
+            if result.downloadedFiles > 0 {
+                sessionSyncedArtifactsCount += result.downloadedFiles
+                sessionSyncedArtifactsBytes += result.downloadedBytes
+                logCompute(
+                    .info,
+                    "Final pre-stop artifact sync pulled \(result.downloadedFiles) file(s) before VM teardown"
+                )
+            }
+            artifactSyncPhase = .synced(lastResult: result)
+        } catch {
+            logCompute(.warning, "Final pre-stop artifact sync skipped/failed (proceeding with teardown): \(error)")
+        }
     }
 
     private func recordHistory(outcome: ComputeRunOutcome, costCU: Double) {

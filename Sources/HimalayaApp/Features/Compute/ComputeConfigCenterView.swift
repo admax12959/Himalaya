@@ -4,7 +4,7 @@ import HimalayaDesign
 import SwiftUI
 
 /// Push-navigated V9 Configuration & Credentials Center.
-/// - Single 1-line readiness summary (no 6-cell matrix).
+/// - Event-driven verification with inline row status indicators and per-category on-demand re-check.
 /// - Left 184pt 4-category navigation (`< 600pt ±7pt` degrades to 4-segment `HimalayaSegmentedControl`).
 /// - Single `ConcentricCard` per category (2-4 rows), fail-closed unchecked gray rings, optional Cloudflare `– 可选`.
 struct ComputeConfigCenterView: View {
@@ -15,7 +15,6 @@ struct ComputeConfigCenterView: View {
 
     @Environment(\.colorScheme) private var colorScheme
     @Environment(\.himalayaTheme) private var theme
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         let isDark = colorScheme == .dark
@@ -29,8 +28,6 @@ struct ComputeConfigCenterView: View {
         let bodyContent = Group {
             if isCompact {
                 VStack(alignment: .leading, spacing: 16) {
-                    readinessSummaryLine(isDark: isDark)
-
                     HimalayaScrollView(.horizontal, indicators: .hidden) {
                         HimalayaSegmentedControl(
                             options: paneOptions,
@@ -84,7 +81,6 @@ struct ComputeConfigCenterView: View {
                     .frame(width: 184, alignment: .leading)
 
                     VStack(alignment: .leading, spacing: 16) {
-                        readinessSummaryLine(isDark: isDark)
                         if let inlineErr = viewModel.configCenterInlineError {
                             HimalayaErrorCardView(
                                 summary: inlineErr.summary,
@@ -117,66 +113,36 @@ struct ComputeConfigCenterView: View {
             }
     }
 
-    // MARK: - Single-Line Fail-Closed Readiness Summary
+    // MARK: - On-Demand Category Re-Check Toolbar Cluster
 
-    @ViewBuilder
-    private func readinessSummaryLine(isDark: Bool) -> some View {
-        let summary = viewModel.preflightCheckMachine.readinessSummary
-
-        HStack(spacing: 10) {
-            switch summary {
-            case .checking(let completed, let total):
-                LeadingIndicatorSlot(
-                    idleContent: .none,
-                    isLoading: true,
-                    isConfirmed: false,
-                    checkmarkColor: HimalayaColor.statusGreen(isDark),
-                    spinnerTint: theme.accent
-                )
-                Text(l10n.computeConfigSummaryChecking(completed: completed, total: total))
-                    .font(.system(size: 14, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-
-            case .allReady:
-                HimalayaIcon("checkmark.circle.fill", size: 15)
-                    .foregroundStyle(HimalayaColor.statusGreen(isDark))
-                    .accessibilityHidden(true)
-                Text(l10n.computeConfigSummaryAllReady)
-                    .font(.system(size: 14, weight: .semibold))
-                    .foregroundStyle(HimalayaColor.statusGreen(isDark))
-
-            case .incompleteUnchecked(let count):
-                Circle()
-                    .strokeBorder(HimalayaColor.textTertiary(isDark), lineWidth: 1.4)
-                    .frame(width: 10, height: 10)
-                    .accessibilityHidden(true)
-                Text(l10n.computeConfigSummaryUnchecked(count))
-                    .font(.system(size: 14, weight: .medium))
-                    .monospacedDigit()
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-
-            case .hasProblems(let problemItems):
-                let firstNames = problemItems.prefix(2).map { l10n.computeCheckItemName($0) }.joined(separator: l10n.computeListSeparator)
-                HimalayaIcon("exclamationmark.triangle.fill", size: 14)
-                    .foregroundStyle(HimalayaColor.statusAmber(isDark))
-                    .accessibilityHidden(true)
-                Text(l10n.computeConfigSummaryProblems(count: problemItems.count, firstNames: firstNames))
-                    .font(.system(size: 14, weight: .medium))
-                    .foregroundStyle(HimalayaColor.statusAmber(isDark))
-                    .lineLimit(isCompact ? 2 : 1)
-                    .truncationMode(.tail)
-
-                if let firstProblem = problemItems.first, firstProblem.pane != viewModel.selectedConfigPane {
-                    HimalayaSecondaryButton(l10n.computeConfigGoToFix) {
-                        viewModel.selectedConfigPane = firstProblem.pane
-                    }
-                }
-            }
-            Spacer(minLength: 0)
+    private func configCheckToolbarCluster(isDark: Bool) -> some View {
+        configCheckToolbarCluster(isDark: isDark) {
+            EmptyView()
         }
-        .frame(minHeight: 34)
-        .animation(HimalayaMotion.fast(reduceMotion: reduceMotion), value: summary)
+    }
+
+    private func configCheckToolbarCluster<Accessory: View>(
+        isDark: Bool,
+        @ViewBuilder beforeRefresh: () -> Accessory
+    ) -> some View {
+        let isChecking = viewModel.preflightCheckMachine.isChecking
+        return HStack(spacing: 8) {
+            if let checkedAt = viewModel.lastConfigCheckedAt, !isChecking {
+                Text(l10n.computeConfigCheckedAt(ComputeViewModel.formatClockHHMM(checkedAt)))
+                    .font(.system(size: 11.5))
+                    .monospacedDigit()
+                    .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                    .lineLimit(1)
+            }
+            beforeRefresh()
+            HimalayaIconButton(
+                systemImage: "arrow.clockwise",
+                helpText: l10n.computeConfigRecheckHelp,
+                isLoading: isChecking
+            ) {
+                viewModel.startCheckAllConfigItems()
+            }
+        }
     }
 
     // MARK: - Active Category Single ConcentricCard
@@ -197,9 +163,9 @@ struct ComputeConfigCenterView: View {
 
     private func accountPane(isDark: Bool) -> some View {
         VStack(alignment: .leading, spacing: 8) {
-            HStack {
-                HimalayaSectionHeader(l10n.computeConfigPaneAccount)
-                Spacer()
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                configCheckToolbarCluster(isDark: isDark)
                 HimalayaSecondaryButton(l10n.computeAddAccountAction, systemImage: "plus") {
                     viewModel.beginOAuthAccountFlow(reauthorizingAccountID: nil)
                 }
@@ -264,30 +230,28 @@ struct ComputeConfigCenterView: View {
         let cfMeta = viewModel.secretMetadata[.cloudflareTunnel]
 
         return VStack(alignment: .leading, spacing: 8) {
-            HStack(spacing: 6) {
-                Text(l10n.computeConfigPaneKeys)
-                    .font(.system(size: 12, weight: .semibold))
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                HimalayaHelpPopoverTrigger(
-                    accessibilityLabel: l10n.computeConfigPaneKeys,
-                    helpText: l10n.computeConfigPaneKeys,
-                    arrowEdge: .trailing
-                ) {
-                    VStack(alignment: .leading, spacing: 8) {
-                        Text(l10n.computeHFTokenGuide)
-                        Text(l10n.computeCFTokenGuide)
-                        Text(l10n.computeConfigKeysHelp)
-                            .foregroundStyle(HimalayaColor.textTertiary(isDark))
+            HStack(spacing: 8) {
+                Spacer(minLength: 0)
+                configCheckToolbarCluster(isDark: isDark) {
+                    HimalayaHelpPopoverTrigger(
+                        accessibilityLabel: l10n.computeConfigKeysHelpButton,
+                        helpText: l10n.computeConfigKeysHelpButton,
+                        arrowEdge: .bottom
+                    ) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            Text(l10n.computeHFTokenGuide)
+                            Text(l10n.computeCFTokenGuide)
+                            Text(l10n.computeConfigKeysHelp)
+                                .foregroundStyle(HimalayaColor.textTertiary(isDark))
+                        }
+                        .font(.system(size: 12))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(width: 268, alignment: .leading)
+                        .padding(12)
                     }
-                    .font(.system(size: 12))
-                    .foregroundStyle(HimalayaColor.textSecondary(isDark))
-                    .fixedSize(horizontal: false, vertical: true)
-                    .frame(width: 268, alignment: .leading)
-                    .padding(12)
                 }
-                Spacer()
             }
-            .padding(.horizontal, 4)
 
             ConcentricCard {
                 adaptiveRow(l10n.computeCheckItemName(.hfToken), helpText: l10n.computeHFTokenGuide, isDark: isDark) {
@@ -397,7 +361,10 @@ struct ComputeConfigCenterView: View {
 
         return VStack(alignment: .leading, spacing: 14) {
             VStack(alignment: .leading, spacing: 8) {
-                HimalayaSectionHeader(l10n.computeConfigPaneNetwork)
+                HStack(spacing: 8) {
+                    Spacer(minLength: 0)
+                    configCheckToolbarCluster(isDark: isDark)
+                }
 
                 ConcentricCard {
                     adaptiveRow(l10n.computeCheckItemName(.proxy), isDark: isDark) {
@@ -525,10 +492,14 @@ struct ComputeConfigCenterView: View {
             HimalayaSegmentedOption(60, title: "60m"),
             HimalayaSegmentedOption(120, title: "120m")
         ]
+        let syncIntervalOptions: [HimalayaSegmentedOption<Int>] = [
+            HimalayaSegmentedOption(60, title: "1m"),
+            HimalayaSegmentedOption(180, title: "3m"),
+            HimalayaSegmentedOption(300, title: "5m")
+        ]
+        let syncPathDisplay = (viewModel.resolvedArtifactSyncBaseDirectoryURL.path as NSString).abbreviatingWithTildeInPath
 
-        return VStack(alignment: .leading, spacing: 8) {
-            HimalayaSectionHeader(l10n.computeConfigPaneGuards)
-
+        return VStack(alignment: .leading, spacing: 14) {
             ConcentricCard {
                 adaptiveSegmentedRow(l10n.computeGuardMaxRunLabel, isDark: isDark) {
                     HimalayaSegmentedControl(options: maxRunOptions, selection: $viewModel.guardsConfig.maxRunMinutes)
@@ -544,6 +515,66 @@ struct ComputeConfigCenterView: View {
                 HimalayaRowDivider()
                 adaptiveSegmentedRow(l10n.computeGuardDefaultCFLabel, isDark: isDark) {
                     HimalayaSegmentedControl(options: cfOptions, selection: $viewModel.guardsConfig.defaultCloudflareMinutes)
+                }
+            }
+
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text(l10n.computeArtifactSyncSectionTitle)
+                        .font(.system(size: 12, weight: .semibold))
+                        .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                    HimalayaHelpPopoverTrigger(
+                        accessibilityLabel: l10n.computeArtifactSyncSectionTitle,
+                        helpText: l10n.computeArtifactSyncSectionTitle,
+                        arrowEdge: .trailing
+                    ) {
+                        Text(l10n.computeArtifactSyncHelpText)
+                            .font(.system(size: 12))
+                            .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                            .fixedSize(horizontal: false, vertical: true)
+                            .frame(width: 268, alignment: .leading)
+                            .padding(12)
+                    }
+                    Spacer()
+                }
+                .padding(.horizontal, 4)
+
+                ConcentricCard {
+                    LabeledRow(l10n.computeArtifactSyncEnableLabel) {
+                        Toggle(
+                            l10n.computeArtifactSyncEnableLabel,
+                            isOn: $viewModel.artifactSyncConfig.enabled
+                        )
+                        .labelsHidden()
+                        .toggleStyle(HimalayaSwitchToggleStyle())
+                    }
+
+                    if viewModel.artifactSyncConfig.enabled {
+                        HimalayaRowDivider()
+                        adaptiveSegmentedRow(l10n.computeArtifactSyncIntervalLabel, isDark: isDark) {
+                            HimalayaSegmentedControl(
+                                options: syncIntervalOptions,
+                                selection: $viewModel.artifactSyncConfig.intervalSeconds
+                            )
+                        }
+
+                        HimalayaRowDivider()
+                        adaptiveRow(l10n.computeArtifactSyncFolderLabel, isDark: isDark) {
+                            Text(syncPathDisplay)
+                                .font(.system(size: 12, design: .monospaced))
+                                .foregroundStyle(HimalayaColor.textSecondary(isDark))
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            HimalayaSecondaryButton(l10n.computeArtifactSyncChooseFolder) {
+                                viewModel.chooseArtifactSyncBaseDirectory()
+                            }
+                            if viewModel.artifactSyncConfig.localBaseDirectoryPath != nil {
+                                HimalayaSecondaryButton(l10n.computeArtifactSyncResetFolder) {
+                                    viewModel.resetArtifactSyncBaseDirectoryToDefault()
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }

@@ -1422,6 +1422,41 @@ private struct ComputeConnectionHealthPopoverView: View {
         let isDark = colorScheme == .dark
         let endpoint = viewModel.pipelineMachine.activeEndpoint ?? "—"
         let driveMounted = viewModel.driveConsentMachine.state == .mounted
+        let heartbeatValue: String = switch viewModel.kernelHeartbeatPhase {
+        case .idle:
+            l10n.computeKernelHeartbeatPending
+        case .active(let lastBeat, let count):
+            if let lastBeat, count > 0 {
+                "\(ComputeViewModel.formatClockHHMM(lastBeat)) · #\(count)"
+            } else {
+                l10n.computeKernelHeartbeatPending
+            }
+        case .degraded:
+            l10n.computeKernelHeartbeatDegraded
+        }
+        let supportsArtifactSync = viewModel.supportsArtifactSyncForActiveRecipe
+        let syncStatusValue: String = {
+            if !viewModel.artifactSyncConfig.enabled {
+                return l10n.computeArtifactSyncDisabledShort
+            }
+            if viewModel.artifactSyncPhase == .syncing {
+                return l10n.computeArtifactSyncSyncingShort
+            }
+            if viewModel.sessionSyncedArtifactsCount > 0 {
+                let bytesText = ByteCountFormatter.string(
+                    fromByteCount: viewModel.sessionSyncedArtifactsBytes,
+                    countStyle: .file
+                )
+                return l10n.computeArtifactSyncSyncedCount(
+                    viewModel.sessionSyncedArtifactsCount,
+                    sizeText: bytesText
+                )
+            }
+            if case .failed = viewModel.artifactSyncPhase {
+                return l10n.computeKernelHeartbeatDegraded
+            }
+            return l10n.computeArtifactSyncWaitingShort
+        }()
 
         VStack(alignment: .leading, spacing: 8) {
             Text(l10n.computeHealthHealthy)
@@ -1436,6 +1471,18 @@ private struct ComputeConnectionHealthPopoverView: View {
                     isDark: isDark
                 )
                 healthMetaRow(
+                    label: l10n.computeKernelHeartbeatLabel,
+                    value: heartbeatValue,
+                    isDark: isDark
+                )
+                if supportsArtifactSync {
+                    healthMetaRow(
+                        label: l10n.computeArtifactSyncRowLabel,
+                        value: syncStatusValue,
+                        isDark: isDark
+                    )
+                }
+                healthMetaRow(
                     label: l10n.computePublicLinkLabel,
                     value: viewModel.activePublicExposure != nil ? l10n.computeCheckPassed : l10n.computeCheckOptionalUnset,
                     isDark: isDark
@@ -1443,6 +1490,27 @@ private struct ComputeConnectionHealthPopoverView: View {
             }
 
             HimalayaRowDivider()
+
+            if supportsArtifactSync {
+                HStack(spacing: 8) {
+                    HimalayaSecondaryButton(
+                        l10n.computeArtifactSyncNowAction,
+                        systemImage: "arrow.down.circle",
+                        isLoading: viewModel.artifactSyncPhase == .syncing,
+                        isDisabled: viewModel.artifactSyncPhase == .syncing,
+                        fullWidth: true
+                    ) {
+                        viewModel.triggerManualArtifactSync()
+                    }
+                    HimalayaIconButton(
+                        systemImage: "folder",
+                        helpText: l10n.computeArtifactSyncOpenFolderAction
+                    ) {
+                        viewModel.openLocalArtifactDirectory()
+                        viewModel.sendUXEvent(.closePopover)
+                    }
+                }
+            }
 
             HimalayaSecondaryButton(l10n.computeReconnectTunnel, systemImage: "arrow.triangle.2.circlepath", fullWidth: true) {
                 viewModel.triggerManualTunnelReconnect()

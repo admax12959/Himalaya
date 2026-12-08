@@ -2,6 +2,17 @@
 
 All notable changes to Himalaya are documented in this file.
 
+## [v0.13.3] - 2026-12-08
+
+### 新增 / Added
+- **Colab 生产级内核心跳保活（8 分钟周期）**：在运行态每 8 分钟通过 `proxy_guard.py` 发送极简 `colab exec` 内核心跳，防止 GPU 满载的 SSH 后台任务因内核无活动被 Colab 误判闲置回收；与闲置自动关机看门狗（`/tmp/himalaya-watchdog.heartbeat`）完全正交，且严守 `Client.assign` 防误开 CPU 机红线；同步修复 `ColabSlotCoordinator` 对已回收会话（`appears to be lost (404/401)`）误判 OAuth 过期的问题。
+- **零远程依赖的 SSH 增量产物本地同步**：基于远端标准库 `python3` + 48 KiB base64 JSONL 分片流 + SHA-256 校验与原子 `rename(2)`，持续将 ComfyUI / Notebook 产物增量拉回本机（支持活跃写入保护、目录排除、可配置 `1m/3m/5m` 周期与目标目录、手动立即同步、关机前 12s 有界兜底抢救，以及断连/结算页本地产物入口）。
+
+### 修复与优化 / Fixed & Improved
+- **重构云算力「配置与凭证」中心**：移除页头「检查全部」按钮、正文顶部「一切就绪」横幅与重复分类标题；检查升级为事件驱动（进入未检/非就绪/超过 300s 过期自动复检，密钥/账号/SSH 变更自动联动）；「费用护栏」实现零检查 UI。
+- **重塑「正在自动抢算力」与「最近运行」卡片体验**：取消红/黄双层套娃卡片、主卡暖色渐变底与非计费态「未在计费」噪音；自动抢算力收敛为单卡平铺（GPU 标题、行内 44pt 间隔下拉菜单、accent 进度条、按真实后端错误区分 `503` 缺货与 `412/400` 摘要、底部「停止 / 立即申请」双按钮）；`HimalayaErrorCardView` 仅在存在技术日志详情时显示复制按钮；「最近运行」改用 `ConcentricCard` 与行首状态点包裹，空态及非待机态自动隐藏。
+- **消除滚动顶部白色横条与设置页版本行时间戳歧义**：移除 `MainStageChromeBar` 冗余滚动材质/分隔线/阴影，仅保留 `HimalayaPageScaffold` 紧贴滚动区上沿的原生发丝线；设置页版本行常态隐藏孤立时间戳并将其保留于 tooltip 中。
+
 ## [v0.13.2] - 2026-12-08
 
 ### 修复与优化 / Fixed & Improved
