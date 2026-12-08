@@ -305,12 +305,13 @@ struct UsagePhase2OptimizationTests {
         }
         #expect(sawTranscript, "Expected FSEvents watcher to fire on transcript_full.jsonl write")
 
-        // 3. Burst coalescing: 20 rapid writes coalesce into far fewer than 20 callbacks.
+        // 3. Burst coalescing: 20 rapid synchronous writes coalesce into far fewer than 20 callbacks.
+        // Avoid yielding with `Task.sleep` inside the burst loop so 3-vCPU CI scheduling jitter
+        // cannot stretch 20 writes across multiple 50ms FSEvents debounce windows.
         try await Task.sleep(for: .milliseconds(140))
         let countBeforeBurst = recorder.count
         for i in 0..<20 {
             try Data("burst-frame-\(i)".utf8).write(to: walURL)
-            try await Task.sleep(for: .milliseconds(1))
         }
         let sawBurst = await Self.waitUntil(timeoutMs: 2_500) {
             recorder.count > countBeforeBurst
