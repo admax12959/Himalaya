@@ -23,9 +23,12 @@ public enum ColabTunnelLostReason: String, Sendable, Equatable, Hashable, Codabl
 /// 3. **Pre-shutdown lock (`lockedClosed`)**: Calling `.lockForShutdown` from ANY state enters `.lockedClosed`
 ///    and terminates local tunnel + Cloudflare processes; while `.lockedClosed`, all open/drop/reconnect
 ///    events are strict no-ops (`[]`) until explicit `.resetForNewSession`.
-/// 4. **Cloudflare isolation**: Expiring or manually closing Cloudflare exposure shuts down only
-///    `cloudflared` and NEVER disconnects the local SSH forwarding tunnel.
-/// 5. **Monotonic generation**: Stale async completions carrying a non-matching `generation` are dropped.
+/// 4. **Cloudflare isolation & independent generation**: Expiring or manually closing Cloudflare exposure shuts down
+///    only `cloudflared` and NEVER disconnects the local SSH forwarding tunnel. Cloudflare uses an independent
+///    `cfGeneration` (`activeCloudflareGeneration`/`nextCloudflareGeneration`) so SSH reconnect bumps never freeze
+///    Cloudflare in `.starting`; initial `.connecting(..., enableCloudflare: true)` preserves `pendingCloudflareEnable`
+///    across retries, and `.cloudflareReady`/`.cloudflareFailed` are handled in both `.connected` and `.reconnecting`.
+/// 5. **Monotonic generation**: Stale async completions carrying a non-matching SSH or Cloudflare generation are dropped.
 public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
     public static let maxReconnectAttempts: Int = 5
 
@@ -133,8 +136,17 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
     public private(set) var state: State
     public private(set) var nextGeneration: UInt64
+    public private(set) var activeCloudflareGeneration: UInt64
+    public private(set) var nextCloudflareGeneration: UInt64
+    public private(set) var pendingCloudflareEnable: Bool
 
-    public init(state: State = .disconnected, nextGeneration: UInt64 = 1) {
+    public init(
+        state: State = .disconnected,
+        nextGeneration: UInt64 = 1,
+        activeCloudflareGeneration: UInt64 = 0,
+        nextCloudflareGeneration: UInt64 = 1,
+        pendingCloudflareEnable: Bool = false
+    ) {
         self.state = state
         let active = state.activeGeneration
         if active > 0 {
@@ -142,6 +154,24 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
             self.nextGeneration = max(nextGeneration, minNext)
         } else {
             self.nextGeneration = nextGeneration == 0 ? 1 : nextGeneration
+        }
+
+        let cfActive = state.cloudflarePhase == .starting || state.cloudflarePhase == .active
+        let normalizedNextCF = nextCloudflareGeneration == 0 ? 1 : nextCloudflareGeneration
+        if cfActive {
+            let resolvedActiveCF = activeCloudflareGeneration == 0 ? 1 : activeCloudflareGeneration
+            self.activeCloudflareGeneration = resolvedActiveCF
+            let minNextCF = resolvedActiveCF &+ 1 == 0 ? 1 : resolvedActiveCF &+ 1
+            self.nextCloudflareGeneration = max(normalizedNextCF, minNextCF)
+        } else {
+            self.activeCloudflareGeneration = 0
+            self.nextCloudflareGeneration = normalizedNextCF
+        }
+
+        if case .reconnecting(_, _, _, .disabled) = state {
+            self.pendingCloudflareEnable = pendingCloudflareEnable
+        } else {
+            self.pendingCloudflareEnable = false
         }
     }
 
@@ -159,6 +189,14 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         return current
     }
 
+    private mutating func allocateCloudflareGeneration() -> UInt64 {
+        let current = nextCloudflareGeneration == 0 ? 1 : nextCloudflareGeneration
+        var next = current &+ 1
+        if next == 0 { next = 1 }
+        nextCloudflareGeneration = next
+        return current
+    }
+
     @discardableResult
     public mutating func transition(_ event: Event) -> [Effect] {
         // Explicit shutdown lock supersedes every state and cannot be bypassed.
@@ -170,6 +208,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         if state == .lockedClosed {
             if case .resetForNewSession = event {
                 state = .disconnected
+                activeCloudflareGeneration = 0
+                pendingCloudflareEnable = false
             }
             return []
         }
@@ -179,6 +219,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
             let hadProcess = state.activeGeneration != 0
             let hadCF = state.cloudflarePhase == .starting || state.cloudflarePhase == .active
             state = .disconnected
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
             var effects: [Effect] = []
             if hadCF { effects.append(.closeCloudflareTunnel) }
             if hadProcess { effects.append(.terminateLocalSSHForward) }
@@ -186,28 +228,37 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         // MARK: Disconnected
         case (.disconnected, .open(let endpoint, let enableCloudflare)):
-            guard !endpoint.isEmpty else { return [] }
+            let trimmed = Self.trimmedEndpoint(endpoint)
+            guard !trimmed.isEmpty else { return [] }
             let gen = allocateGeneration()
-            state = .connecting(generation: gen, endpoint: endpoint, enableCloudflare: enableCloudflare)
-            return [.spawnLocalSSHForward(generation: gen, endpoint: endpoint, attempt: 0)]
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
+            state = .connecting(generation: gen, endpoint: trimmed, enableCloudflare: enableCloudflare)
+            return [.spawnLocalSSHForward(generation: gen, endpoint: trimmed, attempt: 0)]
 
         // MARK: Connecting
         case (.connecting(let activeGen, let endpoint, let wantsCF), .connectionEstablished(let gen)):
             guard gen == activeGen else { return [] }
-            let cfPhase: ColabCloudflareExposurePhase = wantsCF ? .starting : .disabled
-            state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: cfPhase)
+            pendingCloudflareEnable = false
             if wantsCF {
+                let cfGen = allocateCloudflareGeneration()
+                activeCloudflareGeneration = cfGen
+                state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .starting)
                 return [
                     .notifyTunnelReady(endpoint: endpoint),
-                    .startCloudflareTunnel(generation: activeGen, endpoint: endpoint)
+                    .startCloudflareTunnel(generation: cfGen, endpoint: endpoint)
                 ]
             } else {
+                activeCloudflareGeneration = 0
+                state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .disabled)
                 return [.notifyTunnelReady(endpoint: endpoint)]
             }
 
-        case (.connecting(let activeGen, let endpoint, _), .reconnectAttemptFailed(let gen, let isHTTP404)):
+        case (.connecting(let activeGen, let endpoint, let wantsCF), .reconnectAttemptFailed(let gen, let isHTTP404)):
             guard gen == activeGen else { return [] }
+            activeCloudflareGeneration = 0
             if isHTTP404 {
+                pendingCloudflareEnable = false
                 state = .sessionLost(endpoint: endpoint, reason: .http404NotFound)
                 return [
                     .terminateLocalSSHForward,
@@ -215,6 +266,7 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
                 ]
             }
             let nextGen = allocateGeneration()
+            pendingCloudflareEnable = wantsCF
             state = .reconnecting(generation: nextGen, endpoint: endpoint, attempt: 1, cloudflare: .disabled)
             return [
                 .terminateLocalSSHForward,
@@ -223,6 +275,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.connecting(let activeGen, let endpoint, _), .remoteNotFound404(let gen)):
             guard gen == activeGen else { return [] }
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
             state = .sessionLost(endpoint: endpoint, reason: .http404NotFound)
             return [
                 .terminateLocalSSHForward,
@@ -231,6 +285,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.connecting(let activeGen, let endpoint, _), .proxyGuardBlockedAssign(let gen)):
             guard gen == activeGen else { return [] }
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
             state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign)
             return [
                 .terminateLocalSSHForward,
@@ -241,6 +297,7 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         case (.connected(let activeGen, let endpoint, let cfPhase), .connectionDropped(let gen)):
             guard gen == activeGen else { return [] }
             let nextGen = allocateGeneration()
+            // Preserve `activeCloudflareGeneration` so in-flight Cloudflare startup/runtime callbacks remain valid.
             state = .reconnecting(generation: nextGen, endpoint: endpoint, attempt: 1, cloudflare: cfPhase)
             return [
                 .terminateLocalSSHForward,
@@ -257,6 +314,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.connected(let activeGen, let endpoint, let cfPhase), .remoteNotFound404(let gen)):
             guard gen == activeGen else { return [] }
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
             state = .sessionLost(endpoint: endpoint, reason: .http404NotFound)
             var effects: [Effect] = [.terminateLocalSSHForward]
             if cfPhase == .starting || cfPhase == .active {
@@ -267,6 +326,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.connected(let activeGen, let endpoint, let cfPhase), .proxyGuardBlockedAssign(let gen)):
             guard gen == activeGen else { return [] }
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
             state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign)
             var effects: [Effect] = [.terminateLocalSSHForward]
             if cfPhase == .starting || cfPhase == .active {
@@ -277,38 +338,58 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.connected(let activeGen, let endpoint, let cfPhase), .requestCloudflareEnable):
             guard cfPhase == .disabled || cfPhase == .expired else { return [] }
+            let cfGen = allocateCloudflareGeneration()
+            activeCloudflareGeneration = cfGen
             state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .starting)
-            return [.startCloudflareTunnel(generation: activeGen, endpoint: endpoint)]
+            return [.startCloudflareTunnel(generation: cfGen, endpoint: endpoint)]
 
-        case (.connected(let activeGen, let endpoint, .starting), .cloudflareReady(let gen)):
-            guard gen == activeGen else { return [] }
+        case (.connected(let activeGen, let endpoint, .starting), .cloudflareReady(let cfGen)):
+            guard cfGen == activeCloudflareGeneration, activeCloudflareGeneration != 0 else { return [] }
             state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .active)
             return []
 
-        case (.connected(let activeGen, let endpoint, .starting), .cloudflareFailed(let gen)):
-            guard gen == activeGen else { return [] }
+        case (.connected(let activeGen, let endpoint, let cfPhase), .cloudflareFailed(let cfGen)):
+            guard (cfPhase == .starting || cfPhase == .active),
+                  cfGen == activeCloudflareGeneration,
+                  activeCloudflareGeneration != 0 else { return [] }
+            activeCloudflareGeneration = 0
             state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .disabled)
             return [.closeCloudflareTunnel]
 
         case (.connected(let activeGen, let endpoint, let cfPhase), .cloudflareExpired):
             guard cfPhase == .starting || cfPhase == .active else { return [] }
+            activeCloudflareGeneration = 0
             state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .expired)
             return [.closeCloudflareTunnel]
 
         case (.connected(let activeGen, let endpoint, let cfPhase), .closeCloudflare):
             guard cfPhase == .starting || cfPhase == .active else { return [] }
+            activeCloudflareGeneration = 0
             state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .disabled)
             return [.closeCloudflareTunnel]
 
         // MARK: Reconnecting (bounded 1...5)
         case (.reconnecting(let activeGen, let endpoint, _, let cfPhase), .connectionEstablished(let gen)):
             guard gen == activeGen else { return [] }
+            if pendingCloudflareEnable && cfPhase == .disabled {
+                pendingCloudflareEnable = false
+                let cfGen = allocateCloudflareGeneration()
+                activeCloudflareGeneration = cfGen
+                state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: .starting)
+                return [
+                    .notifyTunnelReady(endpoint: endpoint),
+                    .startCloudflareTunnel(generation: cfGen, endpoint: endpoint)
+                ]
+            }
+            pendingCloudflareEnable = false
             state = .connected(generation: activeGen, endpoint: endpoint, cloudflare: cfPhase)
             return [.notifyTunnelReady(endpoint: endpoint)]
 
         case (.reconnecting(let activeGen, let endpoint, let attempt, let cfPhase), .reconnectAttemptFailed(let gen, let isHTTP404)):
             guard gen == activeGen else { return [] }
             if isHTTP404 {
+                activeCloudflareGeneration = 0
+                pendingCloudflareEnable = false
                 state = .sessionLost(endpoint: endpoint, reason: .http404NotFound)
                 var effects: [Effect] = [.terminateLocalSSHForward]
                 if cfPhase == .starting || cfPhase == .active {
@@ -318,6 +399,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
                 return effects
             }
             if attempt >= Self.maxReconnectAttempts {
+                activeCloudflareGeneration = 0
+                pendingCloudflareEnable = false
                 state = .sessionLost(endpoint: endpoint, reason: .reconnectAttemptsExhausted)
                 var effects: [Effect] = [.terminateLocalSSHForward]
                 if cfPhase == .starting || cfPhase == .active {
@@ -328,6 +411,7 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
             }
             let nextGen = allocateGeneration()
             let nextAttempt = attempt + 1
+            // Preserve both `activeCloudflareGeneration` and `pendingCloudflareEnable` across SSH retries.
             state = .reconnecting(generation: nextGen, endpoint: endpoint, attempt: nextAttempt, cloudflare: cfPhase)
             return [
                 .terminateLocalSSHForward,
@@ -336,6 +420,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.reconnecting(let activeGen, let endpoint, _, let cfPhase), .remoteNotFound404(let gen)):
             guard gen == activeGen else { return [] }
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
             state = .sessionLost(endpoint: endpoint, reason: .http404NotFound)
             var effects: [Effect] = [.terminateLocalSSHForward]
             if cfPhase == .starting || cfPhase == .active {
@@ -346,6 +432,8 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
 
         case (.reconnecting(let activeGen, let endpoint, _, let cfPhase), .proxyGuardBlockedAssign(let gen)):
             guard gen == activeGen else { return [] }
+            activeCloudflareGeneration = 0
+            pendingCloudflareEnable = false
             state = .sessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign)
             var effects: [Effect] = [.terminateLocalSSHForward]
             if cfPhase == .starting || cfPhase == .active {
@@ -354,13 +442,29 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
             effects.append(.notifySessionLost(endpoint: endpoint, reason: .proxyGuardBlockedAssign))
             return effects
 
+        case (.reconnecting(let activeGen, let endpoint, let attempt, .starting), .cloudflareReady(let cfGen)):
+            guard cfGen == activeCloudflareGeneration, activeCloudflareGeneration != 0 else { return [] }
+            state = .reconnecting(generation: activeGen, endpoint: endpoint, attempt: attempt, cloudflare: .active)
+            return []
+
+        case (.reconnecting(let activeGen, let endpoint, let attempt, let cfPhase), .cloudflareFailed(let cfGen)):
+            guard (cfPhase == .starting || cfPhase == .active),
+                  cfGen == activeCloudflareGeneration,
+                  activeCloudflareGeneration != 0 else { return [] }
+            activeCloudflareGeneration = 0
+            state = .reconnecting(generation: activeGen, endpoint: endpoint, attempt: attempt, cloudflare: .disabled)
+            return [.closeCloudflareTunnel]
+
         case (.reconnecting(let activeGen, let endpoint, let attempt, let cfPhase), .cloudflareExpired):
             guard cfPhase == .starting || cfPhase == .active else { return [] }
+            activeCloudflareGeneration = 0
             state = .reconnecting(generation: activeGen, endpoint: endpoint, attempt: attempt, cloudflare: .expired)
             return [.closeCloudflareTunnel]
 
         case (.reconnecting(let activeGen, let endpoint, let attempt, let cfPhase), .closeCloudflare):
+            pendingCloudflareEnable = false
             guard cfPhase == .starting || cfPhase == .active else { return [] }
+            activeCloudflareGeneration = 0
             state = .reconnecting(generation: activeGen, endpoint: endpoint, attempt: attempt, cloudflare: .disabled)
             return [.closeCloudflareTunnel]
 
@@ -369,10 +473,23 @@ public struct ColabTunnelMachine: Sendable, Equatable, Hashable {
         }
     }
 
+    private static func trimmedEndpoint(_ raw: String) -> String {
+        var sub = raw[...]
+        while let first = sub.first, first.isWhitespace {
+            sub = sub.dropFirst()
+        }
+        while let last = sub.last, last.isWhitespace {
+            sub = sub.dropLast()
+        }
+        return String(sub)
+    }
+
     private mutating func enterLockedClosed() -> [Effect] {
         let hadProcess = state.activeGeneration != 0
         let hadCF = state.cloudflarePhase == .starting || state.cloudflarePhase == .active
         state = .lockedClosed
+        activeCloudflareGeneration = 0
+        pendingCloudflareEnable = false
         var effects: [Effect] = []
         if hadCF { effects.append(.closeCloudflareTunnel) }
         if hadProcess { effects.append(.terminateLocalSSHForward) }
