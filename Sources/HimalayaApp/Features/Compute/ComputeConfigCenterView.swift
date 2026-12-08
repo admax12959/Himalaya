@@ -376,13 +376,19 @@ struct ComputeConfigCenterView: View {
         let accentColor = theme.accent
         let installedLabel = l10n.computeAgentsInstalledLabel
         let notInstalledLabel = l10n.computeAgentsNotInstalledLabel
-        let agentChipModels: [ComputeCodingAgentChipModel] = CodingAgentKind.allCases.map { agent in
-            let isInstalled = viewModel.codingAgentStatuses[agent]?.isInstalled == true
-            return ComputeCodingAgentChipModel(
-                agent: agent,
-                isInstalled: isInstalled,
-                isEnabled: viewModel.agentPreferences.enabledAgents.contains(agent),
-                helpText: "\(agent.displayName) · \(isInstalled ? installedLabel : notInstalledLabel)"
+        let codingAgentStatuses = viewModel.codingAgentStatuses
+        let enabledAgents = viewModel.agentPreferences.enabledAgents
+        var agentChipModels: [ComputeCodingAgentChipModel] = []
+        agentChipModels.reserveCapacity(CodingAgentKind.allCases.count)
+        for agent in CodingAgentKind.allCases {
+            let isInstalled = codingAgentStatuses[agent]?.isInstalled == true
+            agentChipModels.append(
+                ComputeCodingAgentChipModel(
+                    agent: agent,
+                    isInstalled: isInstalled,
+                    isEnabled: enabledAgents.contains(agent),
+                    helpText: "\(agent.displayName) · \(isInstalled ? installedLabel : notInstalledLabel)"
+                )
             )
         }
         let onToggleAgent: @MainActor @Sendable (CodingAgentKind) -> Void = { [viewModel] agent in
