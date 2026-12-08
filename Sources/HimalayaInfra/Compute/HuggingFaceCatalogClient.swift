@@ -652,6 +652,7 @@ public struct HuggingFaceCatalogClient: Sendable {
         cache: CatalogCacheActor
     ) async -> [String: Any]? {
         let lowerRepo = repoID.lowercased()
+        let generationAtStart = await cache.currentGeneration()
         if let cachedData = await cache.cachedConfigJSONData(for: lowerRepo),
            let parsed = try? JSONSerialization.jsonObject(with: cachedData) as? [String: Any]
         {
@@ -682,7 +683,7 @@ public struct HuggingFaceCatalogClient: Sendable {
             else {
                 return nil
             }
-            await cache.storeConfigJSONData(resp.data, for: lowerRepo)
+            await cache.storeConfigJSONData(resp.data, for: lowerRepo, expectedGeneration: generationAtStart)
             return parsed
         } catch {
             return nil
@@ -1245,6 +1246,7 @@ private actor CatalogCacheActor {
     private var searchEntries: [SearchCacheKey: CachedSearchEntry] = [:]
     private var searchLRUOrder: [SearchCacheKey] = []
     private var inFlightSearch: [SearchCacheKey: Task<[HuggingFaceCatalogClient.HFModelSearchResult], any Error>] = [:]
+    private var cacheGeneration: UInt64 = 1
 
     init(maxEntries: Int, metadataTTL: TimeInterval, searchTTL: TimeInterval) {
         self.maxEntries = maxEntries
@@ -1252,7 +1254,12 @@ private actor CatalogCacheActor {
         self.searchTTLDuration = .milliseconds(Int((searchTTL * 1000.0).rounded()))
     }
 
+    func currentGeneration() -> UInt64 {
+        cacheGeneration
+    }
+
     func clearAll() {
+        cacheGeneration &+= 1
         metadataEntries.removeAll()
         metadataLRUOrder.removeAll()
         inFlightMetadata.removeAll()
@@ -1291,9 +1298,9 @@ private actor CatalogCacheActor {
 
         if inFlightMetadata[key] == task {
             inFlightMetadata.removeValue(forKey: key)
-        }
-        if outcome.shouldCache {
-            storeMetadata(outcome.metadata, etag: outcome.etag, for: key)
+            if outcome.shouldCache {
+                storeMetadata(outcome.metadata, etag: outcome.etag, for: key)
+            }
         }
         return outcome.metadata
     }
@@ -1327,7 +1334,8 @@ private actor CatalogCacheActor {
         return data
     }
 
-    func storeConfigJSONData(_ data: Data, for lowerRepoID: String) {
+    func storeConfigJSONData(_ data: Data, for lowerRepoID: String, expectedGeneration: UInt64) {
+        guard expectedGeneration == cacheGeneration else { return }
         configJSONByRepo[lowerRepoID] = data
         if let idx = configLRUOrder.firstIndex(of: lowerRepoID) {
             configLRUOrder.remove(at: idx)
@@ -1366,8 +1374,8 @@ private actor CatalogCacheActor {
             let results = try await task.value
             if inFlightSearch[key] == task {
                 inFlightSearch.removeValue(forKey: key)
+                storeSearchResults(results, for: key)
             }
-            storeSearchResults(results, for: key)
             return results
         } catch {
             if inFlightSearch[key] == task {

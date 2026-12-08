@@ -959,9 +959,7 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
             let (existingProfileText, profilePerms, _) = try readUTF8ForWrite(at: resolvedProfileURL)
             let stripped = try Self.removeManagedTOMLBlock(from: existingProfileText)
             if stripped.removed {
-                if stripped.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && profileExistedBefore != true {
-                    try FileManager.default.removeItem(at: resolvedProfileURL)
-                } else if stripped.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                if stripped.content.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     try FileManager.default.removeItem(at: resolvedProfileURL)
                 } else {
                     try writeRawAtomically(Data(stripped.content.utf8), to: resolvedProfileURL, permissions: profilePerms)
@@ -1348,17 +1346,14 @@ public actor CodingAgentConfigManager: CodingAgentBindingManaging {
         return anyUserModified ? .preservedUserEdits : .restoredCleanly
     }
 
+    /// Detects untracked Himalaya-specific Claude env residue strictly via Himalaya's unique token/model
+    /// markers (`"himalaya-local"` or `"himalaya-*"`), never blocking legitimate user local proxies
+    /// (such as Ollama `http://localhost:11434` or LiteLLM `http://127.0.0.1:4000`).
     private static func containsUntrackedHimalayaClaudeResidue(in envDict: [String: Any]) -> Bool {
         if let token = envDict["ANTHROPIC_AUTH_TOKEN"] as? String,
            token.trimmingCharacters(in: .whitespacesAndNewlines) == CodingAgentEndpointDescriptor.localPlaceholderAPIKey
         {
             return true
-        }
-        if let baseURL = envDict["ANTHROPIC_BASE_URL"] as? String {
-            let lower = baseURL.lowercased()
-            if lower.contains("127.0.0.1") || lower.contains("://localhost") {
-                return true
-            }
         }
         if let model = envDict["ANTHROPIC_MODEL"] as? String,
            model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("himalaya-")

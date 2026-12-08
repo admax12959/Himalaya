@@ -943,6 +943,41 @@ struct CodingAgentBindingTests {
             #expect(attempt[.claudeCode]?.phase == .failed)
             #expect(attempt[.claudeCode]?.detailMessage == "untracked_managed_residue")
         }
+
+        // Part C: Legitimate user local proxy (`http://127.0.0.1:4000` / `http://localhost:11434` + real user token & model)
+        //         MUST NOT be misclassified as Himalaya residue — imports cleanly and restores verbatim on cleanup!
+        do {
+            let sb = try makeSandbox("legit-local-proxy")
+            defer { try? FileManager.default.removeItem(at: sb.root) }
+
+            let userLocalGateway: [String: Any] = [
+                "env": [
+                    "ANTHROPIC_BASE_URL": "http://127.0.0.1:4000",
+                    "ANTHROPIC_AUTH_TOKEN": "sk-local-litellm",
+                    "ANTHROPIC_MODEL": "claude-3-7-sonnet"
+                ]
+            ]
+            try AtomicFileStore.writeAtomically(
+                try JSONSerialization.data(withJSONObject: userLocalGateway),
+                to: sb.manager.claudeSettingsURL(),
+                permissions: 0o600
+            )
+
+            let imported = await sb.manager.importBindings(
+                agents: [.claudeCode],
+                descriptor: makeDescriptor(port: 8000, alias: "himalaya-qwen3-32b")
+            )
+            #expect(imported[.claudeCode]?.phase == .imported)
+
+            let cleaned = await sb.manager.cleanupBindings(agents: [.claudeCode])
+            #expect(cleaned[.claudeCode]?.phase == .readyToImport)
+
+            let restored = try readJSONDict(at: sb.manager.claudeSettingsURL())
+            let restoredEnv = try #require(restored["env"] as? [String: Any])
+            #expect(restoredEnv["ANTHROPIC_BASE_URL"] as? String == "http://127.0.0.1:4000")
+            #expect(restoredEnv["ANTHROPIC_AUTH_TOKEN"] as? String == "sk-local-litellm")
+            #expect(restoredEnv["ANTHROPIC_MODEL"] as? String == "claude-3-7-sonnet")
+        }
     }
 
     @Test("Importing into an empty home with zero pre-existing config files removes all 5 empty shell files on cleanup even after re-import")

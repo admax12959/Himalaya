@@ -245,12 +245,23 @@ struct HuggingFaceCatalogAndSecretStoreTests {
         #expect(callsAfter304.count == 2)
         #expect(callsAfter304[1].hasSuffix("|\"v1-etag\""))
 
-        // 4. clearCache() drops cached entry so next fetch performs a clean unconditional GET
+        // 4. clearCache() drops cached entry so next fetch performs a clean unconditional GET,
+        //    AND an in-flight request started BEFORE clearCache() never writes stale data back after clearCache()!
         await client.clearCache()
+        async let inFlightBeforeClear = client.fetchModelMetadata(
+            repoID: "Qwen/Qwen2.5-7B-GGUF",
+            proxyConfig: proxy,
+            hfToken: "hf_tok1"
+        )
+        try await Task.sleep(for: .milliseconds(8))
+        await client.clearCache()
+        _ = await inFlightBeforeClear
+
+        // Because clearCache() ran while inFlightBeforeClear was mid-flight, the next call must NOT hit stale cache!
         _ = await client.fetchModelMetadata(repoID: "Qwen/Qwen2.5-7B-GGUF", proxyConfig: proxy, hfToken: "hf_tok1")
         let callsAfterClear = networkCalls.withLock { $0 }
-        #expect(callsAfterClear.count == 3)
-        #expect(callsAfterClear[2].hasSuffix("|-"))
+        #expect(callsAfterClear.count == 4)
+        #expect(callsAfterClear[3].hasSuffix("|-"))
     }
 
     // MARK: - 3. Live GGUF Model Search (`searchGGUFModels`) & Invalid Token 401 Anonymous Fallback
